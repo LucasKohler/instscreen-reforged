@@ -1,6 +1,7 @@
 //! Desktop UI (egui) + tray icon + global hotkey. Three areas in a sidebar: "Transmitir" (ready /
 //! live), "Assistir" (the native viewer) and "Voz" (voice rooms). Closing the window hides it to the tray (D10, D11).
 
+use crate::sounds::Sound;
 use anyhow::Result;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Rect, RichText, Sense, Stroke,
@@ -138,6 +139,9 @@ pub struct App {
     dc_guild: String,
     import_rx: Option<Receiver<Result<String, String>>>,
     import_status: Arc<Mutex<String>>,
+    sound_watch: crate::sounds::Watcher,
+    /// Deafened: the room is silent for us and our mic is off.
+    deaf: bool,
 }
 
 /// Empties the working set (pages go to the standby list; nothing is lost). M5.4.
@@ -334,6 +338,8 @@ impl App {
             dc_guild: String::new(),
             import_rx: None,
             import_status: Arc::default(),
+            sound_watch: Default::default(),
+            deaf: false,
         };
         let idle = app.idle_hidden.clone();
         std::thread::spawn(move || {
@@ -611,6 +617,14 @@ impl App {
         self.voice_host = None;
         self.community = None;
         self.show_settings = false;
+        self.sound_watch = Default::default();
+        self.deaf = false;
+    }
+
+    fn sound(&self, s: crate::sounds::Sound) {
+        if self.cfg.sounds {
+            crate::sounds::play(s);
+        }
     }
 
     fn copy(&mut self, ui: &egui::Ui, text: &str) {
@@ -1370,10 +1384,14 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
         if let Some(v) = &self.voice {
-            if let voice::Phase::Ended(e) = v.state().phase {
+            let st = v.state();
+            if let voice::Phase::Ended(e) = st.phase {
                 self.error = Some(e);
                 self.leave_voice();
             } else {
+                for s in self.sound_watch.events(&st) {
+                    self.sound(s);
+                }
                 // Our card shows "AO VIVO" while we share the screen in a voice channel.
                 v.set_stream(self.session.as_ref().and_then(|s| s.internet_link.clone()));
                 // Speaking rings follow the voice.
@@ -2304,6 +2322,14 @@ impl App {
                     };
                     if icon_btn(ui, if mic_off { I_MUTED } else { I_MIC }, mic_off, if mic_off { "Ligar microfone" } else { "Mutar" }).clicked() {
                         v.muted.store(!mic_off, relaxed);
+                        self.sound(if mic_off { Sound::Unmute } else { Sound::Mute });
+                    }
+                    let deaf = self.deaf;
+                    if icon_btn(ui, if deaf { "\u{E74F}" } else { "\u{E767}" }, deaf, if deaf { "Voltar a ouvir" } else { "Ensurdecer: não ouvir ninguém (e mutar)" }).clicked() {
+                        self.deaf = !deaf;
+                        v.set_volume(if deaf { self.cfg.volume } else { 0.0 });
+                        v.muted.store(!deaf, relaxed);
+                        self.sound(if deaf { Sound::Undeafen } else { Sound::Deafen });
                     }
                     if vc_name.is_some() {
                         if icon_btn(ui, "\u{E7F6}", echo, "Testar minha voz: você se ouve pelo PC de quem hospeda, com o atraso real").clicked() {
@@ -2327,7 +2353,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("\u{E767}").family(icons()).color(MUT));
                     let r = ui.add(egui::Slider::new(&mut self.cfg.volume, 0.0..=1.0).show_value(false));
-                    if r.changed() {
+                    if r.changed() && !self.deaf {
                         if let Some(v) = &self.voice {
                             v.set_volume(self.cfg.volume);
                         }
@@ -2336,6 +2362,12 @@ impl App {
                         self.cfg.save();
                     }
                 });
+                if ui
+                    .checkbox(&mut self.cfg.sounds, RichText::new("Sons de notificação").size(12.0).color(MUT))
+                    .changed()
+                {
+                    self.cfg.save();
+                }
                 let leave = if self.community.is_some() { "Fechar meu servidor" } else { "Sair do servidor" };
                 if ui
                     .add(egui::Button::new(RichText::new(leave).size(12.5).color(LIVE)).frame(false))

@@ -38,6 +38,8 @@ pub struct AppConfig {
     /// This person's secret: their public id on servers derives from it. Only the host of a
     /// server receives it (encrypted); everyone else sees the derived id.
     pub auth: String,
+    /// Server notification sounds (messages, join/leave, mute).
+    pub sounds: bool,
 }
 
 impl Default for AppConfig {
@@ -58,6 +60,7 @@ impl Default for AppConfig {
             volume: 1.0,
             voice_code: String::new(),
             auth: crate::session::random_id(32),
+            sounds: true,
         }
     }
 }

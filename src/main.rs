@@ -18,6 +18,7 @@ mod relay;
 mod rtc;
 mod session;
 mod signal;
+mod sounds;
 mod stats;
 mod stun;
 mod video;

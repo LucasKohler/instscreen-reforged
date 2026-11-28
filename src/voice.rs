@@ -60,7 +60,7 @@ pub struct Member {
     pub vc: Option<u32>,
     /// Their screen share link while they stream.
     pub stream: Option<String>,
-    seen: Instant,
+    pub(crate) seen: Instant,
 }
 
 impl Member {
