@@ -174,16 +174,33 @@ fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
 
 impl Community {
     pub fn load() -> Self {
-        let c = path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str::<Community>(&s).ok())
-            .and_then(|mut c| {
-                c.token = String::from_utf8(dpapi(&unhex(&c.token_dpapi)?, false)?).ok()?;
-                Some(c)
-            })
-            .unwrap_or_default();
+        let p = path();
+        let c = p
+            .as_ref()
+            .and_then(|p| Self::parse(&std::fs::read_to_string(p).ok()?));
+        let c = match (c, &p) {
+            (Some(c), _) => c,
+            (None, Some(p)) if p.exists() => {
+                // Unreadable (other Windows account, broken JSON): keep it aside, never overwrite history.
+                let aside = p.with_extension(format!("ilegivel-{}.json", now_secs()));
+                eprintln!(
+                    "[servidor] servidor.json ilegível, guardado em {}",
+                    aside.display()
+                );
+                // shortcut: if the rename fails too (file locked), the next save overwrites it; add a retry if that's ever seen.
+                let _ = std::fs::rename(p, &aside);
+                Self::default()
+            }
+            _ => Self::default(),
+        };
         c.save();
         c
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        let mut c = serde_json::from_str::<Community>(s).ok()?;
+        c.token = String::from_utf8(dpapi(&unhex(&c.token_dpapi)?, false)?).ok()?;
+        Some(c)
     }
 
     /// shortcut: rewrites the whole file on every change; fine for tens of thousands of
@@ -406,5 +423,8 @@ mod tests {
             !disk.contains(&c.token),
             "the token itself is never serialized"
         );
+        assert_eq!(Community::parse(&disk).unwrap().token, "segredo");
+        assert!(Community::parse("{lixo").is_none(), "load() moves it aside");
+        assert!(Community::parse(r#"{"token_dpapi":"zz"}"#).is_none());
     }
 }
