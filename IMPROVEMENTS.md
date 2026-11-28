@@ -18,6 +18,8 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 | 2026-11-28 | Servidor / anexos | Ritmo adaptativo (hoje fixo em ~400 pedaços/s, ~3 Mbit/s) | M | aberto |
 | 2026-11-28 | Segurança | Teto de 8 envios simultâneos + expiração de envios parados (60 s) | P | feito `593b904` |
 | 2026-11-28 | Segurança | Prévia automática de fotos = decodificação WIC de arquivo de terceiros sem clique | M | aberto |
+| 2026-11-28 | Privacidade | Token da sala fora do log de início da transmissão | P | feito `b6fa407` |
+| 2026-11-28 | Privacidade | Tópico MQTT com o id da sala em claro (quem assina `instscreen/#` vê quando salas aleatórias estão ativas) | M | aberto, baixo |
 | 2026-11-28 | Servidor / moderação | Expulsar e banir membro (host) | M | aberto, prioridade 1 |
 | 2026-11-28 | Servidor / UX | Volume por pessoa e "silenciar para mim" | M | aberto, prioridade 2 |
 | 2026-11-28 | Servidor / UX | Perfil: nome, cor do avatar, mic/saída, sons | M | aberto, prioridade 3 |
@@ -58,6 +60,11 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 - **Limitação:** páginas que montam as meta tags via JavaScript, ou que bloqueiam bots, ficam sem prévia. Charset diferente de UTF-8 pode trocar acentos.
 
 ## Aberto: design proposto
+
+### Tópico MQTT revela atividade (M, risco baixo)
+- `relay::topic_host` usa `instscreen/v1/<id da sala>/h`. Nos brokers públicos qualquer um pode assinar `instscreen/#` e ver quando uma sala está ativa e quantos viewers entram. O conteúdo é cifrado e o id não dá acesso nem identifica ninguém, mas o convite de um servidor é fixo, então a atividade dele fica ligável ao longo do tempo.
+- **Proposta:** tópico = hash(token, dia), que muda todo dia e só quem tem o link sabe calcular. Muda o formato no fio: app e `web/relay.js` precisam mudar juntos (`v2`).
+
 
 ### Decodificar fotos de terceiros sem clique (M)
 - **Problema:** fotos de até 10 MB baixam e são decodificadas sozinhas (`thumb::decode`, WIC no próprio processo do app). Um bug num decodificador do Windows viraria ataque sem clique (o Discord tem o mesmo risco, mas decodifica em outro processo).
