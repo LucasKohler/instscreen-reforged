@@ -487,9 +487,11 @@ impl App {
         self.cfg.save();
         match Session::start(gpu, cfg) {
             Ok(s) => {
+                // Logs can end up pasted in a bug report: never the room token.
                 eprintln!(
                     "[live] internet: {:?} lan: {:?}",
-                    s.internet_link, s.lan_links
+                    s.internet_link.as_deref().map(redact),
+                    s.lan_links.iter().map(|l| redact(l)).collect::<Vec<_>>()
                 );
                 self.hist.clear();
                 self.session = Some(s);
@@ -1155,6 +1157,14 @@ fn member_row(
 }
 
 /// "dd/mm HH:MM" in the PC's time zone.
+/// A room link without its secret (`t=` and everything after it).
+fn redact(link: &str) -> String {
+    match link.find("t=") {
+        Some(i) => format!("{}t=…", &link[..i]),
+        None => link.to_string(),
+    }
+}
+
 fn fmt_size(b: u64) -> String {
     match b {
         b if b >= 1024 * 1024 => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
@@ -3525,6 +3535,16 @@ fn _assert_send(_: Sender<Cmd>) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn logs_never_carry_the_token() {
+        let l = super::redact("https://x.github.io/instscreen/#s=abc&t=SEGREDO123&n=2");
+        assert_eq!(l, "https://x.github.io/instscreen/#s=abc&t=…");
+        assert_eq!(
+            super::redact("http://192.168.0.2:8787/"),
+            "http://192.168.0.2:8787/"
+        );
+    }
+
     #[test]
     fn links_in_messages() {
         use super::split_links as s;
