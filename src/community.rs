@@ -477,7 +477,10 @@ mod tests {
             s: "é".repeat(40),
             ti: "😀".repeat(100),
             d: "ç".repeat(160),
-            img: Some(f.clone()),
+            img: Some(crate::files::FileRef {
+                name: "previa.jpg".into(),
+                ..f.clone()
+            }),
         };
         let s = seal_msg(&KEY, "Bia", "", None, Some(&e));
         assert!(
