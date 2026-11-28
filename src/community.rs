@@ -59,6 +59,9 @@ pub struct Community {
     /// Post budget per author (uid -> tokens, last refill): memory only.
     #[serde(skip)]
     budget: std::collections::HashMap<String, (f32, std::time::Instant)>,
+    /// Changed since the last save (voice_host.rs saves it off the voice thread).
+    #[serde(skip)]
+    pub dirty: bool,
 }
 
 impl Default for Community {
@@ -82,6 +85,7 @@ impl Default for Community {
             ],
             msgs: vec![],
             budget: Default::default(),
+            dirty: false,
         }
     }
 }
@@ -394,7 +398,7 @@ impl Community {
                 );
                 match m {
                     Some(m) => {
-                        self.save();
+                        self.dirty = true; // saved within a second by the host's saver thread
                         vec![(true, json!({ "op": "msgs", "items": [m] }))]
                     }
                     None => vec![],
@@ -423,6 +427,7 @@ mod tests {
         let r = c.handle(&post(7, "oi"));
         assert_eq!(r.len(), 1);
         assert!(r[0].0, "new messages go to everyone");
+        assert!(c.dirty, "a post is saved later, off the voice thread");
         assert!(
             c.handle(&post(7, "oi")).is_empty(),
             "a resend is not stored twice"

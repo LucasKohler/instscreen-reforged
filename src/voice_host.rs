@@ -255,6 +255,36 @@ impl VoiceHost {
             );
         }
 
+        // Saves the history off the voice threads: at most once a second, and once more on close.
+        {
+            let (com, stop) = (community.clone(), stop.clone());
+            threads.push(
+                std::thread::Builder::new()
+                    .name("instscreen-servidor-salva".into())
+                    .spawn(move || {
+                        loop {
+                            let last = stop.load(Relaxed);
+                            let snap = {
+                                let mut c = com.lock().unwrap();
+                                std::mem::take(&mut c.dirty).then(|| c.clone())
+                            };
+                            if let Some(c) = snap {
+                                c.save(); // the voice threads never wait on the disk
+                            }
+                            if last {
+                                break;
+                            }
+                            for _ in 0..10 {
+                                if stop.load(Relaxed) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                    })?,
+            );
+        }
+
         let handler: crate::relay::Handler = {
             let (token, sockets, room, invite) = (
                 room.token.clone(),
