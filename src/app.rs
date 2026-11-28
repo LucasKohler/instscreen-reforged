@@ -142,6 +142,8 @@ pub struct App {
     sound_watch: crate::sounds::Watcher,
     /// Deafened: the room is silent for us and our mic is off.
     deaf: bool,
+    /// Microphones and outputs, listed when the audio picker opens.
+    devices: Option<(Vec<(String, String)>, Vec<(String, String)>)>,
 }
 
 /// Empties the working set (pages go to the standby list; nothing is lost). M5.4.
@@ -340,7 +342,9 @@ impl App {
             import_status: Arc::default(),
             sound_watch: Default::default(),
             deaf: false,
+            devices: None,
         };
+        crate::audio::set_devices(&app.cfg.mic_device, &app.cfg.out_device);
         let idle = app.idle_hidden.clone();
         std::thread::spawn(move || {
             loop {
@@ -2270,6 +2274,53 @@ impl App {
             });
     }
 
+    /// Microphone and output pickers (open from the user panel). Changes apply right away.
+    fn device_picker(&mut self, ui: &mut egui::Ui) {
+        let Some((mics, outs)) = self.devices.clone() else {
+            return;
+        };
+        let pick = |ui: &mut egui::Ui,
+                    id: &str,
+                    label: &str,
+                    list: &[(String, String)],
+                    cur: &mut String| {
+            let name = list
+                .iter()
+                .find(|(i, _)| i == cur)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_else(|| "Padrão do Windows".into());
+            let mut changed = false;
+            ui.label(muted(label, 11.0));
+            egui::ComboBox::from_id_salt(id)
+                .width(ui.available_width())
+                .selected_text(name)
+                .show_ui(ui, |ui| {
+                    changed |= ui
+                        .selectable_value(cur, String::new(), "Padrão do Windows")
+                        .changed();
+                    for (i, n) in list {
+                        changed |= ui.selectable_value(cur, i.clone(), n).changed();
+                    }
+                });
+            changed
+        };
+        let mic = pick(ui, "mic-dev", "MICROFONE", &mics, &mut self.cfg.mic_device);
+        let out = pick(
+            ui,
+            "out-dev",
+            "SAÍDA (voz e streams)",
+            &outs,
+            &mut self.cfg.out_device,
+        );
+        if mic || out {
+            crate::audio::set_devices(&self.cfg.mic_device, &self.cfg.out_device);
+            self.cfg.save();
+            if let (true, Some(v)) = (mic, &self.voice) {
+                v.reopen_mic();
+            }
+        }
+    }
+
     /// Right click on the server name.
     fn server_menu(&mut self, ui: &mut egui::Ui) {
         if ui
@@ -2479,12 +2530,23 @@ impl App {
                         self.cfg.save();
                     }
                 });
-                if ui
-                    .checkbox(&mut self.cfg.sounds, RichText::new("Sons de notificação").size(12.0).color(MUT))
-                    .changed()
-                {
-                    self.cfg.save();
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut self.cfg.sounds, RichText::new("Sons").size(12.0).color(MUT))
+                        .changed()
+                    {
+                        self.cfg.save();
+                    }
+                    let open = self.devices.is_some();
+                    if ui
+                        .add(egui::Button::new(RichText::new("\u{E713}  Áudio").size(12.0).color(if open { ACC_HI } else { MUT })).frame(false))
+                        .on_hover_text("Escolher microfone e saída de áudio")
+                        .clicked()
+                    {
+                        self.devices = (!open).then(|| (crate::audio::endpoints(false), crate::audio::endpoints(true)));
+                    }
+                });
+                self.device_picker(ui);
                 let leave = if self.community.is_some() { "Fechar meu servidor" } else { "Sair do servidor" };
                 if ui
                     .add(egui::Button::new(RichText::new(leave).size(12.5).color(LIVE)).frame(false))

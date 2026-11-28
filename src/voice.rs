@@ -326,6 +326,15 @@ impl Voice {
         (self.sh.repaint)();
     }
 
+    /// The microphone choice changed: in voice, restart the mic on the new device.
+    pub fn reopen_mic(&self) {
+        let ch = self.state.lock().unwrap().voice_ch;
+        if ch.is_some() {
+            self.sh.stop_mic();
+            self.set_voice(ch);
+        }
+    }
+
     /// Sends a message to a text channel; it is resent until the host has it.
     pub fn post(&self, ch: u32, text: &str) {
         let text = crate::community::clean(text, crate::community::MAX_TEXT);
@@ -845,11 +854,11 @@ fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        // The mic people pick for calls in Windows sound settings, else the default one.
-        let dev = en
-            .GetDefaultAudioEndpoint(eCapture, eCommunications)
-            .or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eConsole))
-            .context("nenhum microfone encontrado")?;
+        // The chosen mic, else the one people pick for calls in Windows sound settings, else the default.
+        let dev =
+            crate::audio::open_device(&en, &crate::audio::MIC_DEVICE, eCapture, eCommunications)
+                .or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eConsole))
+                .context("nenhum microfone encontrado")?;
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
         let event: HANDLE = CreateEventW(None, false, false, None)?;
         client

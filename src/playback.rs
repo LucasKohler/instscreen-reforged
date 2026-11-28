@@ -194,47 +194,50 @@ fn run(
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let dev = en
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .context("sem saída de áudio")?;
-        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
-        let event = CreateEventW(None, false, false, None)?;
-        client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                tuning.device_ms as i64 * 10_000,
-                0,
-                &wave_format(),
-                None,
-            )
-            .context("IAudioClient::Initialize (saída)")?;
-        client.SetEventHandle(event)?;
-        let render: IAudioRenderClient = client.GetService()?;
-        let size = client.GetBufferSize()?;
-        client.Start()?;
-        let _ = ready.try_send(Ok(()));
+        // Reopens on the new device when the person picks another output.
         while !stop.load(Relaxed) {
-            let _ = WaitForSingleObject(event, 50);
-            let free = size - client.GetCurrentPadding()?;
-            if free == 0 {
-                continue;
+            let generation = crate::audio::OUT_GEN.load(Relaxed);
+            let dev = crate::audio::open_device(&en, &crate::audio::OUT_DEVICE, eRender, eConsole)
+                .context("sem saída de áudio")?;
+            let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+            let event = CreateEventW(None, false, false, None)?;
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    tuning.device_ms as i64 * 10_000,
+                    0,
+                    &wave_format(),
+                    None,
+                )
+                .context("IAudioClient::Initialize (saída)")?;
+            client.SetEventHandle(event)?;
+            let render: IAudioRenderClient = client.GetService()?;
+            let size = client.GetBufferSize()?;
+            client.Start()?;
+            let _ = ready.try_send(Ok(()));
+            while !stop.load(Relaxed) && crate::audio::OUT_GEN.load(Relaxed) == generation {
+                let _ = WaitForSingleObject(event, 50);
+                let free = size - client.GetCurrentPadding()?;
+                if free == 0 {
+                    continue;
+                }
+                let p = render.GetBuffer(free)? as *mut f32;
+                let out = std::slice::from_raw_parts_mut(p, free as usize * 2);
+                let vol = f32::from_bits(volume.load(Relaxed));
+                mix(
+                    &mut srcs.lock().unwrap(),
+                    out,
+                    tuning.target_ms * PER_MS,
+                    vol,
+                );
+                render.ReleaseBuffer(free, 0)?;
             }
-            let p = render.GetBuffer(free)? as *mut f32;
-            let out = std::slice::from_raw_parts_mut(p, free as usize * 2);
-            let vol = f32::from_bits(volume.load(Relaxed));
-            mix(
-                &mut srcs.lock().unwrap(),
-                out,
-                tuning.target_ms * PER_MS,
-                vol,
-            );
-            render.ReleaseBuffer(free, 0)?;
+            let _ = client.Stop();
+            let _ = CloseHandle(event);
         }
-        let _ = client.Stop();
-        let _ = CloseHandle(event);
     }
     Ok(())
 }

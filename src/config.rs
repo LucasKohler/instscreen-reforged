@@ -40,6 +40,9 @@ pub struct AppConfig {
     pub auth: String,
     /// Server notification sounds (messages, join/leave, mute).
     pub sounds: bool,
+    /// Voice devices (WASAPI endpoint ids); empty = Windows default.
+    pub mic_device: String,
+    pub out_device: String,
 }
 
 impl Default for AppConfig {
@@ -61,6 +64,8 @@ impl Default for AppConfig {
             voice_code: String::new(),
             auth: crate::session::random_id(32),
             sounds: true,
+            mic_device: String::new(),
+            out_device: String::new(),
         }
     }
 }

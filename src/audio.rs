@@ -312,3 +312,82 @@ pub fn discord_pid() -> Option<u32> {
         .iter()
         .find_map(|e| root_pid(e))
 }
+
+/// Chosen voice devices (endpoint ids; empty = Windows default). Read each time a device opens.
+pub static MIC_DEVICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+pub static OUT_DEVICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Active microphones (`render` false) or outputs (true): (endpoint id, friendly name).
+pub fn endpoints(render: bool) -> Vec<(String, String)> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::System::Com::STGM_READ;
+    let list = || -> Result<Vec<(String, String)>> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let flow = if render { eRender } else { eCapture };
+            let all = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+            let mut out = vec![];
+            for i in 0..all.GetCount()? {
+                let dev = all.Item(i)?;
+                let id = dev.GetId()?;
+                let id_s = id.to_string()?;
+                windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as _));
+                let name = dev
+                    .OpenPropertyStore(STGM_READ)
+                    .and_then(|p| p.GetValue(&PKEY_Device_FriendlyName))
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|_| id_s.clone());
+                out.push((id_s, name));
+            }
+            Ok(out)
+        }
+    };
+    list().unwrap_or_default()
+}
+
+/// The chosen device if it's still there, else the Windows default for that role.
+pub(crate) unsafe fn open_device(
+    en: &IMMDeviceEnumerator,
+    chosen: &std::sync::Mutex<String>,
+    flow: EDataFlow,
+    role: ERole,
+) -> windows::core::Result<IMMDevice> {
+    let id = chosen.lock().unwrap().clone();
+    unsafe {
+        if !id.is_empty() {
+            let w: Vec<u16> = id.encode_utf16().chain([0]).collect();
+            if let Ok(d) = en.GetDevice(windows::core::PCWSTR(w.as_ptr())) {
+                return Ok(d);
+            }
+        }
+        en.GetDefaultAudioEndpoint(flow, role)
+    }
+}
+
+/// Bumped when the output device changes: open players move to it.
+pub static OUT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Applies the person's device choice (empty = Windows default).
+pub fn set_devices(mic: &str, out: &str) {
+    *MIC_DEVICE.lock().unwrap() = mic.to_string();
+    let mut o = OUT_DEVICE.lock().unwrap();
+    if *o != out {
+        *o = out.to_string();
+        OUT_GEN.fetch_add(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    #[test]
+    fn endpoints_have_ids_and_names() {
+        for render in [false, true] {
+            let list = super::endpoints(render);
+            assert!(
+                list.iter()
+                    .all(|(id, name)| !id.is_empty() && !name.is_empty())
+            );
+        }
+    }
+}
