@@ -141,6 +141,36 @@ Revisar mensalmente:
 
 Uma linha por medição. Anexar o CSV/JSON em `bench/results/AAAA-MM-DD-cpN/`.
 
+Medições de 2026-11-28 no PC de desenvolvimento (Ryzen 7 5700X3D, RX 9070 XT / AMDh264Encoder, 1080p60, 6 Mbps), com League of Legends rodando com FPS destravado no monitor capturado. Dados em `bench/results/` (`cp0.csv`, `cp1.csv`, `soak.csv`).
+
+**Pendente = precisa de você ou de amigos.** Inclui o A/B com PresentMon, o teste entre redes diferentes, 5 viewers reais e um amigo que não programa.
+
 | Data | CP | Métrica | Valor | Meta | Passou? | Commit | Obs. |
 |---|---|---|---|---|---|---|---|
-| | | | | | | | |
+| 2026-11-28 | CP0 | M0.1 ΔFPS% | — | ≤ 2% | Pendente | 63d7dcb | Precisa do A/B com PresentMon (§1). O jogo seguiu a ~160–207 FPS durante a captura, mas isso não é medição A/B. |
+| 2026-11-28 | CP0 | M0.2 Δp99 frame time | — | ≤ 0,5 ms | Pendente | 63d7dcb | Idem. |
+| 2026-11-28 | CP0 | M0.3 encode p50 / p99 | 4,9 / 9,6 ms (mediana em 50 min) | ≤ 2 / ≤ 4 ms | **Não** | 63d7dcb | Medido do ProcessInput até a saída, com o jogo disputando a GPU. Acrescenta latência à stream, mas não ao frame time do jogo. Próximo passo: testar `QualityVsSpeed=100`. |
+| 2026-11-28 | CP0 | M0.4 frames descartados | 0% (bench 10 s) / 2,6% (soak 50 min) | ≤ 1% | **Não** no soak | 63d7dcb | Descartes em rajadas quando o jogo apresenta frames em burst. A fila tem tamanho 1 de propósito (N10). |
+| 2026-11-28 | CP0 | M0.5 CPU do instScreen | 0,4–0,9% | ≤ 3% | Sim | 63d7dcb | |
+| 2026-11-28 | CP0 | M0.7 RAM | 62–91 MB | ≤ 150 MB | Sim | 63d7dcb | |
+| 2026-11-28 | CP0 | M0.8 cópias GPU→CPU | 0 | 0 | Sim | 63d7dcb | Caminho: textura WGC → VideoProcessorBlt (NV12) → MFCreateDXGISurfaceBuffer. |
+| 2026-11-28 | CP0 | M0.9 `.h264` decodifica | ffprobe/ffmpeg ok, 571 frames, BT.709 | sim | Sim | 63d7dcb | |
+| 2026-11-28 | CP1 | M1.1 latência p50 | ~20–36 ms (estimada: rtt/2 + jitter buffer + decode) | ≤ 100 ms | Sim (estimado) | 63d7dcb | Não é glass-to-glass. Falta a foto com relógio na tela. |
+| 2026-11-28 | CP1 | M1.2 link → 1º frame | 0,89 s | ≤ 2 s | Sim | 63d7dcb | |
+| 2026-11-28 | CP1 | M1.3 FPS no viewer | 59–61 | ≥ 58 | Sim | 63d7dcb | Depois do fix do limitador (acumulador). Antes ficava em ~50. |
+| 2026-11-28 | CP1 | M1.4 freezes/min | 0 | ≤ 0,2 | Sim | 63d7dcb | Com a fonte a 60 fps. Quando o próprio jogo entrega menos frames, o navegador conta freeze. |
+| 2026-11-28 | CP2 | M2.1 sucesso de conexão | 100% (só na mesma máquina) | ≥ 90% | Pendente | 63d7dcb | Precisa de amigos em outras operadoras. Fica registrado em `connections.csv`. |
+| 2026-11-28 | CP2 | M2.3 tempo até conectar | 2,4–3,2 s via internet (brokers) | ≤ 5 s | Sim (local) | 63d7dcb | Testado pela página real no GitHub Pages. |
+| 2026-11-28 | CP3 | M3.2 áudio concealed | 0% | ≤ 1% | Sim | 63d7dcb | Jitter buffer de ~29 ms. |
+| 2026-11-28 | CP3 | M3.3 sem voz do Discord | por construção (loopback excluindo a árvore do Discord) | sim | Pendente | 63d7dcb | Confirmar de ouvido numa call. |
+| 2026-11-28 | CP4 | M4.1 viewers simultâneos | 3 por 1 min; 2 por 30 min | 5 | Parcial | 63d7dcb | |
+| 2026-11-28 | CP4 | M4.3 encoders com N viewers | 1 | 1 | Sim | 63d7dcb | CPU ficou em ~1% com 3 viewers. |
+| 2026-11-28 | CP4 | M4.7 recusa sem upload | regra testada (`admission_rule`) | sim | Sim | 63d7dcb | |
+| 2026-11-28 | CP4 | Expulsar + reconexão bloqueada | viewer vê "Você foi removido desta transmissão" | sim | Sim | 63d7dcb | |
+| 2026-11-28 | CP5 | M5.2 tamanho do `.exe` | 13,1 MB | ≤ 20 MB | Sim | 63d7dcb | |
+| 2026-11-28 | CP5 | M5.4 idle na bandeja CPU / RAM | 0% / 84 MB | ≈0% / ≤ 40 MB | **RAM não** | 63d7dcb | Quase tudo é o contexto OpenGL da janela (egui/glow, driver AMD). O D3D11 só é criado ao transmitir. |
+| 2026-11-28 | CP5 | M5.5 config persiste | sim (`%APPDATA%\instScreen\config.json`) | sim | Sim | 63d7dcb | |
+| 2026-11-28 | CP5 | M5.1 amigo não-dev | — | ≤ 3 min | Pendente | 63d7dcb | |
+| 2026-11-28 | CP6 | M6.1 crescimento de RAM (soak) | sem crescimento em 50 min (80 → 67 MB) | ≤ 10 MB/h | Sim (50 min de 4 h) | 63d7dcb | Repetir as 4 h completas. |
+| 2026-11-28 | CP6 | M6.2 crashes | 0 | 0 | Sim | 63d7dcb | |
+| 2026-11-28 | CP6 | M6.3–M6.5 3 jogos, anti-cheat, 2 fabricantes | — | — | Pendente | 63d7dcb | Só AMD testado. |
