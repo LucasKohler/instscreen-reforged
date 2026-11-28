@@ -32,7 +32,9 @@ pub struct Room {
 
 fn random_id(n: usize) -> String {
     const A: &[u8] = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    (0..n).map(|_| A[rand::random_range(0..A.len())] as char).collect()
+    (0..n)
+        .map(|_| A[rand::random_range(0..A.len())] as char)
+        .collect()
 }
 
 pub struct Session {
@@ -84,8 +86,12 @@ impl Session {
             }
         };
 
-        let room = Room { id: random_id(10), token: random_id(22) };
-        let http = crate::signal::HttpServer::start(cfg.http_port, hub.clone(), room.token.clone())?;
+        let room = Room {
+            id: random_id(10),
+            token: random_id(22),
+        };
+        let http =
+            crate::signal::HttpServer::start(cfg.http_port, hub.clone(), room.token.clone())?;
         let lan_links = http.lan_links(&room.token);
         let (relay, internet_link) = match &cfg.relay {
             Some(rc) => match crate::signal::Relay::start(rc.clone(), &room, hub.clone()) {
@@ -103,37 +109,47 @@ impl Session {
         let end_reason = Arc::new(Mutex::new(None));
         let last = Arc::new(Mutex::new(Snapshot::default()));
         let control = {
-            let (hub, pipeline, stopped, end_reason, last) =
-                (hub.clone(), pipeline.clone(), stopped.clone(), end_reason.clone(), last.clone());
+            let (hub, pipeline, stopped, end_reason, last) = (
+                hub.clone(),
+                pipeline.clone(),
+                stopped.clone(),
+                end_reason.clone(),
+                last.clone(),
+            );
             let csv = cfg.stats_csv.clone();
-            std::thread::Builder::new().name("instscreen-control".into()).spawn(move || {
-                crate::prio::below_normal("Control");
-                let mut sampler = match Sampler::new(csv.as_deref()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("[stats] csv: {e}");
-                        Sampler::new(None).unwrap()
+            std::thread::Builder::new()
+                .name("instscreen-control".into())
+                .spawn(move || {
+                    crate::prio::below_normal("Control");
+                    let mut sampler = match Sampler::new(csv.as_deref()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("[stats] csv: {e}");
+                            Sampler::new(None).unwrap()
+                        }
+                    };
+                    let mut current = 0u32;
+                    while !stopped.load(Relaxed) {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let guard = pipeline.lock().unwrap();
+                        let Some(p) = guard.as_ref() else { break };
+                        let target = hub.target_kbps();
+                        // Only touch the encoder on >10% changes: rate-control resets cost quality.
+                        if current == 0
+                            || (target as i64 - current as i64).unsigned_abs() * 10 > current as u64
+                        {
+                            p.encoder.set_bitrate(target * 1000);
+                            current = target;
+                        }
+                        let snap = sampler.sample(&p.stats, p.dropped(), hub.len(), current);
+                        *last.lock().unwrap() = snap;
+                        if p.source_closed() {
+                            *end_reason.lock().unwrap() =
+                                Some("A janela transmitida foi fechada.".into());
+                            stopped.store(true, Relaxed);
+                        }
                     }
-                };
-                let mut current = 0u32;
-                while !stopped.load(Relaxed) {
-                    std::thread::sleep(Duration::from_secs(1));
-                    let guard = pipeline.lock().unwrap();
-                    let Some(p) = guard.as_ref() else { break };
-                    let target = hub.target_kbps();
-                    // Only touch the encoder on >10% changes: rate-control resets cost quality.
-                    if current == 0 || (target as i64 - current as i64).unsigned_abs() * 10 > current as u64 {
-                        p.encoder.set_bitrate(target * 1000);
-                        current = target;
-                    }
-                    let snap = sampler.sample(&p.stats, p.dropped(), hub.len(), current);
-                    *last.lock().unwrap() = snap;
-                    if p.source_closed() {
-                        *end_reason.lock().unwrap() = Some("A janela transmitida foi fechada.".into());
-                        stopped.store(true, Relaxed);
-                    }
-                }
-            })?
+                })?
         };
 
         Ok(Self {

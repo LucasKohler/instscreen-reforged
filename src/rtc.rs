@@ -31,7 +31,11 @@ pub struct PeerInfo {
 }
 
 enum Msg {
-    Packet { data: Vec<u8>, source: SocketAddr, dest: SocketAddr },
+    Packet {
+        data: Vec<u8>,
+        source: SocketAddr,
+        dest: SocketAddr,
+    },
     Video(Arc<[u8]>, i64),
     Audio(Arc<[u8]>, u64),
     Close,
@@ -59,7 +63,12 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn new(preset_kbps: u32, upload_kbps: u32, max_peers: usize, on_keyframe: KeyframeFn) -> Arc<Self> {
+    pub fn new(
+        preset_kbps: u32,
+        upload_kbps: u32,
+        max_peers: usize,
+        on_keyframe: KeyframeFn,
+    ) -> Arc<Self> {
         Arc::new(Self {
             peers: Mutex::new(Vec::new()),
             banned: Mutex::new(Vec::new()),
@@ -73,7 +82,12 @@ impl Hub {
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> {
-        self.peers.lock().unwrap().iter().map(|p| p.info.lock().unwrap().clone()).collect()
+        self.peers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.info.lock().unwrap().clone())
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -83,13 +97,26 @@ impl Hub {
     /// Bitrate the encoder should use now (D6, D8).
     pub fn target_kbps(&self) -> u32 {
         let peers = self.peers();
-        let bwes: Vec<Option<u32>> = peers.iter().filter(|p| p.connected).map(|p| p.bwe_kbps).collect();
-        target_kbps(*self.preset_kbps.lock().unwrap(), &bwes, *self.upload_kbps.lock().unwrap(), peers.len())
+        let bwes: Vec<Option<u32>> = peers
+            .iter()
+            .filter(|p| p.connected)
+            .map(|p| p.bwe_kbps)
+            .collect();
+        target_kbps(
+            *self.preset_kbps.lock().unwrap(),
+            &bwes,
+            *self.upload_kbps.lock().unwrap(),
+            peers.len(),
+        )
     }
 
     /// Refusal reason if one more viewer does not fit (M4.7), else None.
     pub fn admission(&self) -> Option<String> {
-        admission(self.len(), *self.max_peers.lock().unwrap(), *self.upload_kbps.lock().unwrap())
+        admission(
+            self.len(),
+            *self.max_peers.lock().unwrap(),
+            *self.upload_kbps.lock().unwrap(),
+        )
     }
 
     pub fn kick(&self, id: u64) {
@@ -114,13 +141,19 @@ impl Hub {
     /// Same encoded access unit to every peer: one encode, N copies (D6).
     pub fn send_video(&self, data: &[u8], capture_time_100ns: i64) {
         let data: Arc<[u8]> = Arc::from(data);
-        self.peers.lock().unwrap().retain(|p| p.tx.send(Msg::Video(data.clone(), capture_time_100ns)).is_ok());
+        self.peers.lock().unwrap().retain(|p| {
+            p.tx.send(Msg::Video(data.clone(), capture_time_100ns))
+                .is_ok()
+        });
     }
 
     /// Opus packet; `rtp_time` in 48 kHz units.
     pub fn send_audio(&self, data: &[u8], rtp_time: u64) {
         let data: Arc<[u8]> = Arc::from(data);
-        self.peers.lock().unwrap().retain(|p| p.tx.send(Msg::Audio(data.clone(), rtp_time)).is_ok());
+        self.peers
+            .lock()
+            .unwrap()
+            .retain(|p| p.tx.send(Msg::Audio(data.clone(), rtp_time)).is_ok());
     }
 
     /// Takes a browser SDP offer (JSON `{type, sdp}`), returns the answer JSON. Spawns the peer.
@@ -151,7 +184,8 @@ impl Hub {
                         let local = s.local_addr().ok()?;
                         // IPv4 behind NAT/CGNAT: learn the public mapping (IPv6 global addresses need none).
                         if local.is_ipv4() && is_private_or_cgnat(local.ip()).0 {
-                            crate::stun::public_addr(s, Duration::from_millis(700)).filter(|p| *p != local)
+                            crate::stun::public_addr(s, Duration::from_millis(700))
+                                .filter(|p| *p != local)
                         } else {
                             None
                         }
@@ -171,62 +205,88 @@ impl Hub {
                 }
             }
         }
-        let answer = rtc.sdp_api().accept_offer(offer).map_err(|e| anyhow!("SDP: {e}"))?;
+        let answer = rtc
+            .sdp_api()
+            .accept_offer(offer)
+            .map_err(|e| anyhow!("SDP: {e}"))?;
         let answer_json = serde_json::to_string(&answer)?;
 
         let id = self.next_id.fetch_add(1, Relaxed);
-        let info = Arc::new(Mutex::new(PeerInfo { id, name: clean_name(name), ..Default::default() }));
+        let info = Arc::new(Mutex::new(PeerInfo {
+            id,
+            name: clean_name(name),
+            ..Default::default()
+        }));
         let (tx, rx) = channel::<Msg>();
         let sockets: Vec<Arc<UdpSocket>> = sockets.into_iter().map(Arc::new).collect();
         for s in &sockets {
             let s = s.clone();
             let tx = tx.clone();
-            std::thread::Builder::new().name("instscreen-udp".into()).spawn(move || {
-                let dest = match s.local_addr() {
-                    Ok(a) => a,
-                    Err(_) => return,
-                };
-                let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
-                let mut buf = vec![0u8; 2048];
-                loop {
-                    match s.recv_from(&mut buf) {
-                        Ok((n, source)) => {
-                            if tx.send(Msg::Packet { data: buf[..n].to_vec(), source, dest }).is_err() {
-                                return;
+            std::thread::Builder::new()
+                .name("instscreen-udp".into())
+                .spawn(move || {
+                    let dest = match s.local_addr() {
+                        Ok(a) => a,
+                        Err(_) => return,
+                    };
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut buf = vec![0u8; 2048];
+                    loop {
+                        match s.recv_from(&mut buf) {
+                            Ok((n, source)) => {
+                                if tx
+                                    .send(Msg::Packet {
+                                        data: buf[..n].to_vec(),
+                                        source,
+                                        dest,
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
-                        }
-                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                            // Peer thread gone? (send of a no-op isn't possible; probe via strong count)
-                            if Arc::strong_count(&s) == 1 {
-                                return;
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                // Peer thread gone? (send of a no-op isn't possible; probe via strong count)
+                                if Arc::strong_count(&s) == 1 {
+                                    return;
+                                }
                             }
-                        }
-                        Err(_) => {
-                            // Windows reports ICMP port-unreachable as a recv error (WSAECONNRESET); ignore.
-                            if Arc::strong_count(&s) == 1 {
-                                return;
+                            Err(_) => {
+                                // Windows reports ICMP port-unreachable as a recv error (WSAECONNRESET); ignore.
+                                if Arc::strong_count(&s) == 1 {
+                                    return;
+                                }
                             }
                         }
                     }
-                }
-            })?;
+                })?;
         }
         let hub = Arc::downgrade(self);
         let info2 = info.clone();
         let kf = self.on_keyframe.clone();
         let qpc = self.qpc;
-        std::thread::Builder::new().name("instscreen-peer".into()).spawn(move || {
-            crate::prio::below_normal("Network");
-            let started = Instant::now();
-            if let Err(e) = run_peer(rtc, sockets, rx, info2.clone(), kf, qpc) {
-                eprintln!("[peer {id}] encerrado: {e:#}");
-            }
-            let i = info2.lock().unwrap().clone();
-            log_connection(i.connected, &i.route, started.elapsed());
-            if let Some(h) = hub.upgrade() {
-                h.peers.lock().unwrap().retain(|p| p.info.lock().unwrap().id != id);
-            }
-        })?;
+        std::thread::Builder::new()
+            .name("instscreen-peer".into())
+            .spawn(move || {
+                crate::prio::below_normal("Network");
+                let started = Instant::now();
+                if let Err(e) = run_peer(rtc, sockets, rx, info2.clone(), kf, qpc) {
+                    eprintln!("[peer {id}] encerrado: {e:#}");
+                }
+                let i = info2.lock().unwrap().clone();
+                log_connection(i.connected, &i.route, started.elapsed());
+                if let Some(h) = hub.upgrade() {
+                    h.peers
+                        .lock()
+                        .unwrap()
+                        .retain(|p| p.info.lock().unwrap().id != id);
+                }
+            })?;
         self.peers.lock().unwrap().push(Peer { tx, info });
         Ok(answer_json)
     }
@@ -257,22 +317,37 @@ pub fn admission(n: usize, max: usize, upload: u32) -> Option<String> {
 /// Local-only connection log for METRICS M2.1 (success rate in real use). No names, no IPs (N9).
 fn log_connection(connected: bool, route: &str, dur: Duration) {
     use std::io::Write;
-    let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("instScreen")) else { return };
+    let Some(dir) =
+        std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("instScreen"))
+    else {
+        return;
+    };
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("connections.csv");
     let new = !path.exists();
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         if new {
             let _ = writeln!(f, "unix_time,connected,route,seconds");
         }
-        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let _ = writeln!(f, "{ts},{},{},{}", connected as u8, route, dur.as_secs());
     }
 }
 
 fn clean_name(n: &str) -> String {
     let n: String = n.chars().filter(|c| !c.is_control()).take(24).collect();
-    if n.trim().is_empty() { "Amigo".into() } else { n.trim().to_string() }
+    if n.trim().is_empty() {
+        "Amigo".into()
+    } else {
+        n.trim().to_string()
+    }
 }
 
 /// (is private/link-local/CGNAT, is NOT public)
@@ -323,14 +398,19 @@ struct QpcClock {
 
 impl QpcClock {
     fn new() -> Self {
-        Self { base_instant: Instant::now(), base_100ns: qpc_now_100ns() }
+        Self {
+            base_instant: Instant::now(),
+            base_100ns: qpc_now_100ns(),
+        }
     }
     fn instant(&self, t_100ns: i64) -> Instant {
         let d = t_100ns - self.base_100ns;
         if d >= 0 {
             self.base_instant + Duration::from_nanos(d as u64 * 100)
         } else {
-            self.base_instant.checked_sub(Duration::from_nanos((-d) as u64 * 100)).unwrap_or(self.base_instant)
+            self.base_instant
+                .checked_sub(Duration::from_nanos((-d) as u64 * 100))
+                .unwrap_or(self.base_instant)
         }
     }
 }
@@ -392,7 +472,10 @@ fn run_peer(
             match rtc.poll_output()? {
                 Output::Timeout(t) => break t,
                 Output::Transmit(t) => {
-                    if let Some(s) = sockets.iter().find(|s| s.local_addr().map(|a| a == t.source).unwrap_or(false)) {
+                    if let Some(s) = sockets
+                        .iter()
+                        .find(|s| s.local_addr().map(|a| a == t.source).unwrap_or(false))
+                    {
                         let _ = s.send_to(&t.contents, t.destination);
                     }
                 }
@@ -415,7 +498,9 @@ fn run_peer(
                             on_keyframe();
                         }
                     }
-                    Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. } | BweKind::Remb { estimate, .. }) => {
+                    Event::EgressBitrateEstimate(
+                        BweKind::Twcc { estimate, .. } | BweKind::Remb { estimate, .. },
+                    ) => {
                         info.lock().unwrap().bwe_kbps = Some((estimate.as_u64() / 1000) as u32);
                     }
                     Event::PeerStats(s) => {
@@ -453,7 +538,15 @@ fn run_peer(
             None => rtc.handle_input(Input::Timeout(now))?,
             Some(Msg::Packet { data, source, dest }) => {
                 if let Ok(contents) = data.as_slice().try_into() {
-                    let input = Input::Receive(now, Receive { proto: Protocol::Udp, source, destination: dest, contents });
+                    let input = Input::Receive(
+                        now,
+                        Receive {
+                            proto: Protocol::Udp,
+                            source,
+                            destination: dest,
+                            contents,
+                        },
+                    );
                     if rtc.accepts(&input) {
                         rtc.handle_input(input)?;
                     }
@@ -472,7 +565,12 @@ fn run_peer(
                 if let (true, Some((mid, pt))) = (connected, audio) {
                     if let Some(w) = rtc.writer(mid) {
                         sent_bytes += data.len() as u64;
-                        w.write(pt, now, MediaTime::new(rtp_time, str0m::media::Frequency::FORTY_EIGHT_KHZ), data)?;
+                        w.write(
+                            pt,
+                            now,
+                            MediaTime::new(rtp_time, str0m::media::Frequency::FORTY_EIGHT_KHZ),
+                            data,
+                        )?;
                     }
                 }
             }
@@ -483,7 +581,8 @@ fn run_peer(
         }
         if sent_mark.0.elapsed() >= Duration::from_secs(1) {
             let dt = sent_mark.0.elapsed().as_secs_f64();
-            info.lock().unwrap().sent_kbps = ((sent_bytes - sent_mark.1) as f64 * 8.0 / 1000.0 / dt) as u32;
+            info.lock().unwrap().sent_kbps =
+                ((sent_bytes - sent_mark.1) as f64 * 8.0 / 1000.0 / dt) as u32;
             sent_mark = (Instant::now(), sent_bytes);
         }
     }

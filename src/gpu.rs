@@ -73,10 +73,16 @@ impl Converter {
         let vctx: ID3D11VideoContext = gpu.context.cast().context("ID3D11VideoContext")?;
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: fps,
+                Denominator: 1,
+            },
             InputWidth: in_w,
             InputHeight: in_h,
-            OutputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: fps,
+                Denominator: 1,
+            },
             OutputWidth: out_w,
             OutputHeight: out_h,
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
@@ -88,7 +94,9 @@ impl Converter {
             vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             // input: RGB full range; output: BT.709 limited range (what browsers assume for HD).
             let input_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
-            let output_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
+            let output_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (1 << 4),
+            };
             vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &input_cs);
             vctx.VideoProcessorSetOutputColorSpace(&vp, &output_cs);
 
@@ -96,8 +104,18 @@ impl Converter {
             let scale = f64::min(out_w as f64 / in_w as f64, out_h as f64 / in_h as f64);
             let (dw, dh) = ((in_w as f64 * scale) as i32, (in_h as f64 * scale) as i32);
             let (dx, dy) = ((out_w as i32 - dw) / 2, (out_h as i32 - dh) / 2);
-            let src = RECT { left: 0, top: 0, right: in_w as i32, bottom: in_h as i32 };
-            let dst = RECT { left: dx, top: dy, right: dx + dw, bottom: dy + dh };
+            let src = RECT {
+                left: 0,
+                top: 0,
+                right: in_w as i32,
+                bottom: in_h as i32,
+            };
+            let dst = RECT {
+                left: dx,
+                top: dy,
+                right: dx + dw,
+                bottom: dy + dh,
+            };
             vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src));
             vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
 
@@ -140,13 +158,20 @@ impl Converter {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
                 },
             };
             let mut iv = None;
             unsafe {
-                self.vdev
-                    .CreateVideoProcessorInputView(src, &self.enumr, &iv_desc, Some(&mut iv))?;
+                self.vdev.CreateVideoProcessorInputView(
+                    src,
+                    &self.enumr,
+                    &iv_desc,
+                    Some(&mut iv),
+                )?;
             }
             self.in_views.insert(key, iv.unwrap());
         }
@@ -174,7 +199,10 @@ fn create_nv12(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D>
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_NV12,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
         CPUAccessFlags: 0,

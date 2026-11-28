@@ -2,12 +2,12 @@
 
 mod app;
 mod audio;
-mod config;
-mod netcheck;
 mod capture;
+mod config;
 mod encoder;
 mod gpu;
 mod loadgen;
+mod netcheck;
 mod pipeline;
 mod prio;
 mod relay;
@@ -32,16 +32,24 @@ impl Args {
         self.0.iter().any(|a| a == name)
     }
     fn get(&self, name: &str) -> Option<&str> {
-        self.0.iter().position(|a| a == name).and_then(|i| self.0.get(i + 1)).map(|s| s.as_str())
+        self.0
+            .iter()
+            .position(|a| a == name)
+            .and_then(|i| self.0.get(i + 1))
+            .map(|s| s.as_str())
     }
     fn num(&self, name: &str, default: u32) -> Result<u32> {
-        self.get(name).map(|v| v.parse().with_context(|| format!("{name} inválido"))).unwrap_or(Ok(default))
+        self.get(name)
+            .map(|v| v.parse().with_context(|| format!("{name} inválido")))
+            .unwrap_or(Ok(default))
     }
 }
 
 fn init_com() {
     unsafe {
-        let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+        let _ = windows::Win32::System::WinRT::RoInitialize(
+            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+        );
     }
 }
 
@@ -53,11 +61,19 @@ fn pick_source(a: &Args) -> Result<Source> {
             .with_context(|| format!("nenhuma janela contém \"{title}\""));
     }
     let idx = a.num("--monitor", 0)? as usize;
-    capture::monitors().into_iter().nth(idx).map(|(_, s)| s).with_context(|| format!("monitor {idx} não existe"))
+    capture::monitors()
+        .into_iter()
+        .nth(idx)
+        .map(|(_, s)| s)
+        .with_context(|| format!("monitor {idx} não existe"))
 }
 
 fn preset(a: &Args) -> Result<Preset> {
-    Ok(Preset { height: a.num("--height", 1080)?, fps: a.num("--fps", 60)?, kbps: a.num("--kbps", 6000)? })
+    Ok(Preset {
+        height: a.num("--height", 1080)?,
+        fps: a.num("--fps", 60)?,
+        kbps: a.num("--kbps", 6000)?,
+    })
 }
 
 /// CP0: capture + encode to an .h264 file, with per-second stats.
@@ -94,7 +110,15 @@ fn bench(a: &Args) -> Result<()> {
             let s = sampler.sample(&pipe.stats, pipe.dropped(), 0, p.kbps);
             println!(
                 "{:5.0}s cap {:5.1} enc {:5.1} fps | encode p50 {:.2} p99 {:.2} ms | {:6.0} kbps | cpu {:.2}% | ram {:.0} MB | drop {}",
-                s.t, s.fps_captured, s.fps_encoded, s.encode_p50, s.encode_p99, s.kbps, s.cpu_pct, s.ram_mb, s.dropped
+                s.t,
+                s.fps_captured,
+                s.fps_encoded,
+                s.encode_p50,
+                s.encode_p99,
+                s.kbps,
+                s.cpu_pct,
+                s.ram_mb,
+                s.dropped
             );
         }
         if pipe.source_closed() {
@@ -122,8 +146,12 @@ fn serve(a: &Args) -> Result<()> {
         audio: if a.flag("--no-audio") {
             audio::AudioMode::Off
         } else if let Some(exe) = a.get("--audio-app") {
-            let pid = audio::root_pid(exe).with_context(|| format!("processo {exe} não encontrado"))?;
-            audio::AudioMode::App { pid, name: exe.to_string() }
+            let pid =
+                audio::root_pid(exe).with_context(|| format!("processo {exe} não encontrado"))?;
+            audio::AudioMode::App {
+                pid,
+                name: exe.to_string(),
+            }
         } else if a.flag("--audio-system") {
             audio::AudioMode::System
         } else {
@@ -136,7 +164,10 @@ fn serve(a: &Args) -> Result<()> {
             None
         } else {
             Some(relay::RelayConfig {
-                viewer_url: a.get("--viewer-url").unwrap_or(relay::DEFAULT_VIEWER_URL).to_string(),
+                viewer_url: a
+                    .get("--viewer-url")
+                    .unwrap_or(relay::DEFAULT_VIEWER_URL)
+                    .to_string(),
                 ..Default::default()
             })
         },
@@ -144,7 +175,13 @@ fn serve(a: &Args) -> Result<()> {
     };
     println!("áudio: {}", cfg.audio.label());
     let s = session::Session::start(gpu, cfg)?;
-    println!("AO VIVO: {} -> {}x{} via {}", src.label(), s.out_size.0, s.out_size.1, s.encoder_name);
+    println!(
+        "AO VIVO: {} -> {}x{} via {}",
+        src.label(),
+        s.out_size.0,
+        s.out_size.1,
+        s.encoder_name
+    );
     for l in &s.lan_links {
         println!("  rede local: {l}");
     }
@@ -176,8 +213,24 @@ fn serve(a: &Args) -> Result<()> {
         let peers = s.hub.peers();
         println!(
             "{:5.0}s enc {:4.1} fps {:5.0} kbps (alvo {}) p99 {:.1} ms cpu {:.1}% | {}",
-            st.t, st.fps_encoded, st.kbps, st.target_kbps, st.encode_p99, st.cpu_pct,
-            peers.iter().map(|p| format!("{}[{}{} rtt {:?} bwe {:?}]", p.name, if p.connected { "" } else { "conectando " }, p.route, p.rtt_ms, p.bwe_kbps)).collect::<Vec<_>>().join(" ")
+            st.t,
+            st.fps_encoded,
+            st.kbps,
+            st.target_kbps,
+            st.encode_p99,
+            st.cpu_pct,
+            peers
+                .iter()
+                .map(|p| format!(
+                    "{}[{}{} rtt {:?} bwe {:?}]",
+                    p.name,
+                    if p.connected { "" } else { "conectando " },
+                    p.route,
+                    p.rtt_ms,
+                    p.bwe_kbps
+                ))
+                .collect::<Vec<_>>()
+                .join(" ")
         );
     }
     if let Some(r) = s.end_reason.lock().unwrap().as_ref() {
@@ -202,7 +255,10 @@ fn main() -> Result<()> {
     if args.0.first().map(|s| s.as_str()) == Some("loadgen") {
         unsafe {
             use windows::Win32::System::Console::*;
-            if GetStdHandle(STD_OUTPUT_HANDLE).map(|h| h.is_invalid() || h.0.is_null()).unwrap_or(true) {
+            if GetStdHandle(STD_OUTPUT_HANDLE)
+                .map(|h| h.is_invalid() || h.0.is_null())
+                .unwrap_or(true)
+            {
                 let _ = AttachConsole(ATTACH_PARENT_PROCESS);
             }
         }
@@ -217,7 +273,9 @@ fn main() -> Result<()> {
     // already redirected (pipes/files) — attaching would hide them.
     unsafe {
         use windows::Win32::System::Console::*;
-        let redirected = GetStdHandle(STD_OUTPUT_HANDLE).map(|h| !h.is_invalid() && !h.0.is_null()).unwrap_or(false);
+        let redirected = GetStdHandle(STD_OUTPUT_HANDLE)
+            .map(|h| !h.is_invalid() && !h.0.is_null())
+            .unwrap_or(false);
         if !redirected {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
@@ -233,7 +291,11 @@ fn main() -> Result<()> {
             // relay-test <internet link>: acts as a viewer through each broker, prints the host reply.
             let link = args.0.get(1).context("uso: relay-test <link>")?;
             let frag = link.split('#').nth(1).context("link sem #")?;
-            let kv = |k: &str| frag.split('&').find_map(|p| p.strip_prefix(&format!("{k}="))).map(String::from);
+            let kv = |k: &str| {
+                frag.split('&')
+                    .find_map(|p| p.strip_prefix(&format!("{k}=")))
+                    .map(String::from)
+            };
             let (room, token) = (kv("s").context("sem s=")?, kv("t").context("sem t=")?);
             for b in relay::DEFAULT_BROKERS {
                 let t = Instant::now();
@@ -250,7 +312,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("help") | Some("--help") => {
-            println!("instscreen [bench|list] [--monitor N | --window TITULO] [--height 1080] [--fps 60] [--kbps 6000] [--seconds 30] [--out f.h264] [--stats-csv f.csv]");
+            println!(
+                "instscreen [bench|list] [--monitor N | --window TITULO] [--height 1080] [--fps 60] [--kbps 6000] [--seconds 30] [--out f.h264] [--stats-csv f.csv]"
+            );
             Ok(())
         }
         Some(other) => bail!("comando desconhecido: {other}"),

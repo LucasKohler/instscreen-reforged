@@ -151,6 +151,7 @@ Medições de 2026-11-28 no PC de desenvolvimento (Ryzen 7 5700X3D, RX 9070 XT /
 | 2026-11-28 | CP0 | M0.2 Δp99 frame time (proxy) | −0,01 ms (4,705 → 4,697 ms) | ≤ 0,5 ms | Sim (proxy) | 3b97ea9 | Dados em `bench/results/ab.txt`. |
 | 2026-11-28 | CP0 | M0.3 encode p50 / p99 | 4,9 / 9,6 ms (mediana em 50 min) | ≤ 2 / ≤ 4 ms | **Não** | 63d7dcb | Medido do ProcessInput até a saída, com o jogo disputando a GPU. Acrescenta latência à stream, mas não ao frame time do jogo. Próximo passo: testar `QualityVsSpeed=100`. |
 | 2026-11-28 | CP0 | M0.3 tuning `QualityVsSpeed` 0 / 50 / 100 | p50 5,0 / 5,0 / 5,5 ms; p99 18,5 / 12,9 / 17,7 ms | — | — | 3b97ea9 | Sem ganho: a latência base de ~5 ms é do AMF via Media Foundation, e o p99 vem da fila 3D disputada com o jogo. Ganhar mais exige o AMF SDK direto (pós-MVP). |
+| 2026-11-28 | CP0 | M0.3 piso do encoder (GPU ociosa) | p50 5,5 ms / p99 11,5 ms | ≤ 2 / ≤ 4 ms | **Não** | e591661+ | O próprio AMF via Media Foundation já fica acima da meta mesmo sem carga, e corrigir o laço de eventos não mudou nada. A meta só é alcançável trocando a API (AMF SDK direto), ou deve ser revista. |
 | 2026-11-28 | CP0 | M0.4 frames descartados | 0% (A/B loadgen e 5 viewers a 60 fps; soak de 4 h: 0 de 72 mil) | ≤ 1% | Sim (sem jogo real) | 3b97ea9 | Antes da fila de 2: 2,6% num soak de 50 min com LoL. Ainda falta confirmar num jogo real. |
 | 2026-11-28 | CP0 | M0.5 CPU do instScreen | 0,4–0,9% | ≤ 3% | Sim | 63d7dcb | |
 | 2026-11-28 | CP0 | M0.7 RAM | 62–91 MB | ≤ 150 MB | Sim | 63d7dcb | |

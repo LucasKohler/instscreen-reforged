@@ -68,7 +68,10 @@ fn process_cpu_100ns() -> u64 {
 }
 
 pub fn ram_mb() -> f64 {
-    let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    let mut m = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
     unsafe {
         let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb);
     }
@@ -92,7 +95,10 @@ impl Sampler {
         let csv = match csv {
             Some(p) => {
                 let mut f = File::create(p)?;
-                writeln!(f, "t_s,fps_captured,fps_encoded,dropped_total,encode_ms_p50,encode_ms_p99,kbps,target_kbps,cpu_pct,ram_mb,peers")?;
+                writeln!(
+                    f,
+                    "t_s,fps_captured,fps_encoded,dropped_total,encode_ms_p50,encode_ms_p99,kbps,target_kbps,cpu_pct,ram_mb,peers"
+                )?;
                 Some(f)
             }
             None => None,
@@ -106,7 +112,9 @@ impl Sampler {
             last_enc: 0,
             last_bytes: 0,
             csv,
-            cores: std::thread::available_parallelism().map(|n| n.get() as f64).unwrap_or(1.0),
+            cores: std::thread::available_parallelism()
+                .map(|n| n.get() as f64)
+                .unwrap_or(1.0),
         })
     }
 
@@ -114,7 +122,11 @@ impl Sampler {
         let now = Instant::now();
         let dt = now.duration_since(self.last_t).as_secs_f64().max(1e-3);
         let cpu = process_cpu_100ns();
-        let (cap, enc, bytes) = (s.captured.load(Relaxed), s.encoded.load(Relaxed), s.bytes.load(Relaxed));
+        let (cap, enc, bytes) = (
+            s.captured.load(Relaxed),
+            s.encoded.load(Relaxed),
+            s.bytes.load(Relaxed),
+        );
         let mut ms = std::mem::take(&mut *s.encode_ms.lock().unwrap());
         let snap = Snapshot {
             t: now.duration_since(self.start).as_secs_f64(),
@@ -129,13 +141,28 @@ impl Sampler {
             peers,
             target_kbps,
         };
-        (self.last_t, self.last_cpu, self.last_cap, self.last_enc, self.last_bytes) = (now, cpu, cap, enc, bytes);
+        (
+            self.last_t,
+            self.last_cpu,
+            self.last_cap,
+            self.last_enc,
+            self.last_bytes,
+        ) = (now, cpu, cap, enc, bytes);
         if let Some(f) = &mut self.csv {
             let _ = writeln!(
                 f,
                 "{:.1},{:.1},{:.1},{},{:.2},{:.2},{:.0},{},{:.2},{:.1},{}",
-                snap.t, snap.fps_captured, snap.fps_encoded, snap.dropped, snap.encode_p50, snap.encode_p99, snap.kbps,
-                snap.target_kbps, snap.cpu_pct, snap.ram_mb, snap.peers
+                snap.t,
+                snap.fps_captured,
+                snap.fps_encoded,
+                snap.dropped,
+                snap.encode_p50,
+                snap.encode_p99,
+                snap.kbps,
+                snap.target_kbps,
+                snap.cpu_pct,
+                snap.ram_mb,
+                snap.peers
             );
         }
         *s.last.lock().unwrap() = snap.clone();

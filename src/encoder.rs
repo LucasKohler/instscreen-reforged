@@ -2,7 +2,7 @@
 //! textures directly (regra 2 do PRD). Runs its own thread; frames are dropped, never queued (N10).
 
 use anyhow::{Context, Result, anyhow, bail};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -85,8 +85,16 @@ impl Encoder {
                     let _ = MFShutdown();
                 }
             })?;
-        let name = ready_rx.recv().map_err(|_| anyhow!("encoder thread died"))??;
-        Ok(Self { tx: Some(tx), pending, thread: Some(thread), name, dropped: Default::default() })
+        let name = ready_rx
+            .recv()
+            .map_err(|_| anyhow!("encoder thread died"))??;
+        Ok(Self {
+            tx: Some(tx),
+            pending,
+            thread: Some(thread),
+            name,
+            dropped: Default::default(),
+        })
     }
 
     /// Non-blocking: if the encoder is still busy with the previous frame this one is dropped.
@@ -95,7 +103,8 @@ impl Encoder {
             match tx.try_send((SendCom(tex), capture_time)) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {
-                    self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.dropped
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 Err(TrySendError::Disconnected(_)) => {}
             }
@@ -161,8 +170,14 @@ fn set_codec(codec: &ICodecAPI, key: &GUID, v: VARIANT) {
 impl Mft {
     fn new(device: &ID3D11Device, cfg: EncoderConfig) -> Result<Self> {
         unsafe {
-            let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-            let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+            let input = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: MFVideoFormat_NV12,
+            };
+            let output = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: MFVideoFormat_H264,
+            };
             let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
             let mut count = 0u32;
             MFTEnumEx(
@@ -187,7 +202,10 @@ impl Mft {
             let mut name = String::from("encoder de hardware");
             let mut pw = windows::core::PWSTR::null();
             let mut len = 0;
-            if act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pw, &mut len).is_ok() {
+            if act
+                .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pw, &mut len)
+                .is_ok()
+            {
                 name = pw.to_string().unwrap_or(name);
                 CoTaskMemFree(Some(pw.0 as _));
             }
@@ -207,7 +225,13 @@ impl Mft {
                 .context("encoder recusou o device D3D11")?;
 
             let (mut in_id, mut out_id) = (0u32, 0u32);
-            if mft.GetStreamIDs(std::slice::from_mut(&mut in_id), std::slice::from_mut(&mut out_id)).is_err() {
+            if mft
+                .GetStreamIDs(
+                    std::slice::from_mut(&mut in_id),
+                    std::slice::from_mut(&mut out_id),
+                )
+                .is_err()
+            {
                 in_id = 0;
                 out_id = 0;
             }
@@ -215,11 +239,24 @@ impl Mft {
             let codec: Option<ICodecAPI> = mft.cast().ok();
             if let Some(c) = &codec {
                 set_codec(c, &CODECAPI_AVLowLatencyMode, var_bool(true));
-                set_codec(c, &CODECAPI_AVEncCommonRateControlMode, var_u32(eAVEncCommonRateControlMode_CBR.0 as u32));
+                set_codec(
+                    c,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    var_u32(eAVEncCommonRateControlMode_CBR.0 as u32),
+                );
                 set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(cfg.bitrate));
                 set_codec(c, &CODECAPI_AVEncMPVGOPSize, var_u32(cfg.fps * 4));
                 set_codec(c, &CODECAPI_AVEncMPVDefaultBPictureCount, var_u32(0u32));
-                set_codec(c, &CODECAPI_AVEncCommonQualityVsSpeed, var_u32(std::env::var("INSTSCREEN_QVS").ok().and_then(|v| v.parse().ok()).unwrap_or(50)));
+                set_codec(
+                    c,
+                    &CODECAPI_AVEncCommonQualityVsSpeed,
+                    var_u32(
+                        std::env::var("INSTSCREEN_QVS")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(50),
+                    ),
+                );
             }
 
             let frame_size = ((cfg.width as u64) << 32) | cfg.height as u64;
@@ -236,7 +273,8 @@ impl Mft {
             out_t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
             out_t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
             out_t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
-            mft.SetOutputType(out_id, &out_t, 0).context("SetOutputType H.264")?;
+            mft.SetOutputType(out_id, &out_t, 0)
+                .context("SetOutputType H.264")?;
 
             let in_t = MFCreateMediaType()?;
             in_t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -246,12 +284,21 @@ impl Mft {
             in_t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             in_t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
             in_t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
-            mft.SetInputType(in_id, &in_t, 0).context("SetInputType NV12")?;
+            mft.SetInputType(in_id, &in_t, 0)
+                .context("SetInputType NV12")?;
 
             mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(Self { mft, events, codec, _manager: manager, name, in_id, out_id })
+            Ok(Self {
+                mft,
+                events,
+                codec,
+                _manager: manager,
+                name,
+                in_id,
+                out_id,
+            })
         }
     }
 
@@ -262,7 +309,8 @@ impl Mft {
             t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).ok()?;
             size = t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).unwrap_or(size);
             let mut buf = vec![0u8; size as usize];
-            t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut buf, None).ok()?;
+            t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut buf, None)
+                .ok()?;
             Some(buf)
         }
     }
@@ -278,50 +326,70 @@ impl Mft {
         let mut in_flight: std::collections::VecDeque<(i64, Instant)> = Default::default();
         let mut draining = false;
         let mut seq_header: Option<Vec<u8>> = None;
+        // Encoder-requested inputs not yet fed. We never block on the capture channel while the
+        // encoder may have output waiting (that used to delay each frame until the next one arrived).
+        let mut need = 0u32;
         loop {
-            let ev = unsafe { self.events.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
+            if need > 0 && !draining {
+                match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                    Ok((tex, ts)) => {
+                        need -= 1;
+                        let p = std::mem::take(&mut *pending.lock().unwrap());
+                        if let Some(c) = &self.codec {
+                            if let Some(b) = p.bitrate {
+                                set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(b));
+                            }
+                            if p.keyframe {
+                                set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, var_u32(1u32));
+                            }
+                        }
+                        unsafe {
+                            let buf =
+                                MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex.0, 0, false)?;
+                            let sample = MFCreateSample()?;
+                            sample.AddBuffer(&buf)?;
+                            sample.SetSampleTime(ts)?;
+                            sample.SetSampleDuration(duration)?;
+                            self.mft.ProcessInput(self.in_id, &sample, 0)?;
+                        }
+                        in_flight.push_back((ts, Instant::now()));
+                        if in_flight.len() > 16 {
+                            in_flight.pop_front();
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        draining = true;
+                        unsafe {
+                            self.mft
+                                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+                            self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+                        }
+                    }
+                }
+            }
+            let flags = if need > 0 && !draining {
+                MF_EVENT_FLAG_NO_WAIT
+            } else {
+                MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)
+            };
+            let ev = match unsafe { self.events.GetEvent(flags) } {
+                Ok(e) => e,
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => continue,
+                Err(e) => return Err(e.into()),
+            };
             let ty = unsafe { ev.GetType()? };
             match ty {
                 t if t == METransformNeedInput.0 as u32 => {
-                    if draining {
-                        continue;
-                    }
-                    // Block until a frame arrives; a closed channel means "stop".
-                    let (tex, ts) = match rx.recv() {
-                        Ok(v) => v,
-                        Err(_) => {
-                            draining = true;
-                            unsafe {
-                                self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
-                                self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
-                            }
-                            continue;
-                        }
-                    };
-                    let p = std::mem::take(&mut *pending.lock().unwrap());
-                    if let Some(c) = &self.codec {
-                        if let Some(b) = p.bitrate {
-                            set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(b));
-                        }
-                        if p.keyframe {
-                            set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, var_u32(1u32));
-                        }
-                    }
-                    unsafe {
-                        let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex.0, 0, false)?;
-                        let sample = MFCreateSample()?;
-                        sample.AddBuffer(&buf)?;
-                        sample.SetSampleTime(ts)?;
-                        sample.SetSampleDuration(duration)?;
-                        self.mft.ProcessInput(self.in_id, &sample, 0)?;
-                    }
-                    in_flight.push_back((ts, Instant::now()));
-                    if in_flight.len() > 16 {
-                        in_flight.pop_front();
+                    if !draining {
+                        need += 1;
                     }
                 }
                 t if t == METransformHaveOutput.0 as u32 => {
-                    let mut out = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: self.out_id, ..Default::default() }];
+                    let mut out = [MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: self.out_id,
+                        ..Default::default()
+                    }];
                     let mut status = 0u32;
                     let r = unsafe { self.mft.ProcessOutput(0, &mut out, &mut status) };
                     let [o] = out;
@@ -372,7 +440,12 @@ impl Mft {
                             data = v;
                         }
                     }
-                    on_output(EncodedFrame { data, capture_time: ts, keyframe: key, encode_ms });
+                    on_output(EncodedFrame {
+                        data,
+                        capture_time: ts,
+                        keyframe: key,
+                        encode_ms,
+                    });
                 }
                 t if t == METransformDrainComplete.0 as u32 => return Ok(()),
                 _ => {}
@@ -416,7 +489,11 @@ pub fn nals(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
         })
         .chain(std::iter::once(data.len()))
         .collect();
-    starts.into_iter().zip(ends).filter(|(s, e)| s < e).map(move |(s, e)| (data[s] & 0x1f, &data[s..e]))
+    starts
+        .into_iter()
+        .zip(ends)
+        .filter(|(s, e)| s < e)
+        .map(move |(s, e)| (data[s] & 0x1f, &data[s..e]))
 }
 
 fn has_sps(data: &[u8]) -> bool {
@@ -428,7 +505,9 @@ mod tests {
     use super::*;
     #[test]
     fn nal_split() {
-        let d = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9, 9];
+        let d = [
+            0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9, 9,
+        ];
         let v: Vec<_> = nals(&d).collect();
         assert_eq!(v.len(), 3);
         assert_eq!(v[0], (7, &[0x67, 1, 2][..]));

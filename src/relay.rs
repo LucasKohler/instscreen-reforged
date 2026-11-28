@@ -20,8 +20,11 @@ use tungstenite::{Message, WebSocket};
 use crate::rtc::Hub;
 use crate::session::Room;
 
-pub const DEFAULT_BROKERS: [&str; 3] =
-    ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
+pub const DEFAULT_BROKERS: [&str; 3] = [
+    "wss://broker.emqx.io:8084/mqtt",
+    "wss://broker.hivemq.com:8884/mqtt",
+    "wss://test.mosquitto.org:8081/mqtt",
+];
 pub const DEFAULT_VIEWER_URL: &str = "https://eduardotai.github.io/instscreen/";
 
 #[derive(Clone, Debug)]
@@ -32,7 +35,10 @@ pub struct RelayConfig {
 
 impl Default for RelayConfig {
     fn default() -> Self {
-        Self { brokers: DEFAULT_BROKERS.iter().map(|s| s.to_string()).collect(), viewer_url: DEFAULT_VIEWER_URL.into() }
+        Self {
+            brokers: DEFAULT_BROKERS.iter().map(|s| s.to_string()).collect(),
+            viewer_url: DEFAULT_VIEWER_URL.into(),
+        }
     }
 }
 
@@ -75,7 +81,10 @@ pub fn open(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 // ---------- minimal MQTT 3.1.1 ----------
@@ -179,12 +188,16 @@ struct Conn {
 impl Conn {
     fn open(url: &str, subscribe: &str) -> Result<Self> {
         let mut req = tungstenite::client::IntoClientRequest::into_client_request(url)?;
-        req.headers_mut().insert("Sec-WebSocket-Protocol", "mqtt".parse()?);
+        req.headers_mut()
+            .insert("Sec-WebSocket-Protocol", "mqtt".parse()?);
         let (mut ws, _) = tungstenite::connect(req).with_context(|| format!("conectar {url}"))?;
         set_timeout(&ws, Some(Duration::from_secs(5)));
         let id = format!("is-{:016x}", rand::random::<u64>());
         ws.send(Message::binary(mqtt_connect(&id, 30)))?;
-        let mut c = Conn { ws, buf: Vec::new() };
+        let mut c = Conn {
+            ws,
+            buf: Vec::new(),
+        };
         match c.read_packet()? {
             Some((2, _, body)) if body.get(1) == Some(&0) => {}
             other => bail!("CONNACK inesperado: {other:?}"),
@@ -204,7 +217,9 @@ impl Conn {
                 Ok(Message::Binary(b)) => self.buf.extend_from_slice(&b),
                 Ok(Message::Close(_)) => bail!("broker fechou"),
                 Ok(_) => {}
-                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Err(tungstenite::Error::Io(e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
                     return Ok(None);
                 }
                 Err(e) => return Err(e.into()),
@@ -253,27 +268,49 @@ impl Relay {
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let mut threads = Vec::new();
         for (i, url) in cfg.brokers.iter().enumerate() {
-            let (url, stop, hub, connected, seen) = (url.clone(), stop.clone(), hub.clone(), connected.clone(), seen.clone());
+            let (url, stop, hub, connected, seen) = (
+                url.clone(),
+                stop.clone(),
+                hub.clone(),
+                connected.clone(),
+                seen.clone(),
+            );
             let (room_id, token) = (room.id.clone(), room.token.clone());
-            threads.push(std::thread::Builder::new().name("instscreen-relay".into()).spawn(move || {
-                let mut backoff = Duration::from_secs(1);
-                while !stop.load(Relaxed) {
-                    let r = host_loop(&url, &room_id, &token, &key, &hub, &stop, &seen, &|ok| connected.lock().unwrap()[i] = ok);
-                    connected.lock().unwrap()[i] = false;
-                    if let Err(e) = r {
-                        eprintln!("[relay] {url}: {e:#}");
-                    }
-                    let until = Instant::now() + backoff;
-                    while Instant::now() < until && !stop.load(Relaxed) {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
-                }
-            })?);
+            threads.push(
+                std::thread::Builder::new()
+                    .name("instscreen-relay".into())
+                    .spawn(move || {
+                        let mut backoff = Duration::from_secs(1);
+                        while !stop.load(Relaxed) {
+                            let r = host_loop(
+                                &url,
+                                &room_id,
+                                &token,
+                                &key,
+                                &hub,
+                                &stop,
+                                &seen,
+                                &|ok| connected.lock().unwrap()[i] = ok,
+                            );
+                            connected.lock().unwrap()[i] = false;
+                            if let Err(e) = r {
+                                eprintln!("[relay] {url}: {e:#}");
+                            }
+                            let until = Instant::now() + backoff;
+                            while Instant::now() < until && !stop.load(Relaxed) {
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            backoff = (backoff * 2).min(Duration::from_secs(30));
+                        }
+                    })?,
+            );
         }
-        Ok(Self { stop, threads, connected })
+        Ok(Self {
+            stop,
+            threads,
+            connected,
+        })
     }
-
 }
 
 impl Drop for Relay {
@@ -308,14 +345,25 @@ fn host_loop(
             c.ws.send(Message::binary(vec![0xC0, 0x00]))?;
             last_ping = Instant::now();
         }
-        let Some((ty, flags, body)) = c.read_packet()? else { continue };
+        let Some((ty, flags, body)) = c.read_packet()? else {
+            continue;
+        };
         if ty != 3 {
             continue;
         }
-        let Some((_, payload)) = mqtt_parse_publish(flags, &body) else { continue };
-        let Some(plain) = open(key, &payload) else { continue }; // not for us / tampered
-        let Ok(env) = serde_json::from_slice::<Envelope>(&plain) else { continue };
-        if now_secs().abs_diff(env.ts) > 120 || env.v.len() > 32 || !env.v.chars().all(|c| c.is_ascii_alphanumeric()) {
+        let Some((_, payload)) = mqtt_parse_publish(flags, &body) else {
+            continue;
+        };
+        let Some(plain) = open(key, &payload) else {
+            continue;
+        }; // not for us / tampered
+        let Ok(env) = serde_json::from_slice::<Envelope>(&plain) else {
+            continue;
+        };
+        if now_secs().abs_diff(env.ts) > 120
+            || env.v.len() > 32
+            || !env.v.chars().all(|c| c.is_ascii_alphanumeric())
+        {
             continue; // stale replay or junk
         }
         {
@@ -341,13 +389,26 @@ fn host_loop(
 }
 
 /// Test helper / CLI: acts as a viewer — sends `body` and waits for the host's reply.
-pub fn viewer_request(url: &str, room: &str, token: &str, body: serde_json::Value, timeout: Duration) -> Result<serde_json::Value> {
+pub fn viewer_request(
+    url: &str,
+    room: &str,
+    token: &str,
+    body: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
     let vid = format!("{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff);
     let key = key_for(token);
     let mut c = Conn::open(url, &topic_viewer(room, &vid))?;
     std::thread::sleep(Duration::from_millis(300)); // let SUBSCRIBE settle
-    let env = Envelope { v: vid, ts: now_secs(), body };
-    c.ws.send(Message::binary(mqtt_publish(&topic_host(room), &seal(&key, &serde_json::to_vec(&env)?))))?;
+    let env = Envelope {
+        v: vid,
+        ts: now_secs(),
+        body,
+    };
+    c.ws.send(Message::binary(mqtt_publish(
+        &topic_host(room),
+        &seal(&key, &serde_json::to_vec(&env)?),
+    )))?;
     let end = Instant::now() + timeout;
     while Instant::now() < end {
         if let Some((3, flags, body)) = c.read_packet()? {

@@ -41,7 +41,10 @@ impl Default for AppConfig {
             upload_mbps: 0.0,
             max_viewers: 5,
             viewer_url: crate::relay::DEFAULT_VIEWER_URL.into(),
-            brokers: crate::relay::DEFAULT_BROKERS.iter().map(|s| s.to_string()).collect(),
+            brokers: crate::relay::DEFAULT_BROKERS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             http_port: 8787,
         }
     }
@@ -71,7 +74,8 @@ impl AppConfig {
             }
             // Write-then-rename so a crash mid-write never leaves a truncated config.
             let tmp = p.with_extension("json.tmp");
-            if std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap_or_default()).is_ok() {
+            if std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap_or_default()).is_ok()
+            {
                 let _ = std::fs::rename(&tmp, &p);
             }
         }
@@ -83,7 +87,11 @@ mod tests {
     use super::*;
     #[test]
     fn roundtrip_and_defaults() {
-        let c = AppConfig { source: SourceChoice::Window("Jogo".into()), audio: AudioChoice::App("game.exe".into()), ..Default::default() };
+        let c = AppConfig {
+            source: SourceChoice::Window("Jogo".into()),
+            audio: AudioChoice::App("game.exe".into()),
+            ..Default::default()
+        };
         let s = serde_json::to_string(&c).unwrap();
         let back: AppConfig = serde_json::from_str(&s).unwrap();
         assert_eq!(back.source, c.source);

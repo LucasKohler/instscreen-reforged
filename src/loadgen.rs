@@ -17,7 +17,8 @@ impl eframe::App for LoadGen {
         let now = Instant::now();
         // Skip the first second (window creation, shader warm-up).
         if now.duration_since(self.start) > Duration::from_secs(1) {
-            self.times.push(now.duration_since(self.last).as_secs_f32() * 1000.0);
+            self.times
+                .push(now.duration_since(self.last).as_secs_f32() * 1000.0);
         }
         self.last = now;
         let t = now.duration_since(self.start).as_secs_f32();
@@ -29,7 +30,11 @@ impl eframe::App for LoadGen {
             let f = i as f32;
             let x = rect.left() + (f * 37.0 + t * 240.0 * (1.0 + (f * 0.01).sin())) % rect.width();
             let y = rect.top() + (f * 91.0 + t * 130.0) % rect.height();
-            let c = Color32::from_rgb((f * 3.0) as u8, (f * 7.0 + t * 90.0) as u8, (255.0 - f) as u8);
+            let c = Color32::from_rgb(
+                (f * 3.0) as u8,
+                (f * 7.0 + t * 90.0) as u8,
+                (255.0 - f) as u8,
+            );
             p.circle(Pos2::new(x, y), 6.0 + (f % 9.0), c, Stroke::NONE);
         }
         if self.out.is_empty() && now.duration_since(self.start) >= Duration::from_secs(self.secs) {
@@ -38,7 +43,8 @@ impl eframe::App for LoadGen {
             let n = v.len().max(1);
             let avg = v.iter().sum::<f32>() / n as f32;
             let p99 = v[((n - 1) as f32 * 0.99) as usize];
-            let low1 = v[(n - 1).saturating_sub(n / 100)..].iter().sum::<f32>() / (n / 100).max(1) as f32;
+            let low1 =
+                v[(n - 1).saturating_sub(n / 100)..].iter().sum::<f32>() / (n / 100).max(1) as f32;
             self.out = format!(
                 "loadgen: frames {} avg_fps {:.1} frametime_avg {:.3} ms p99 {:.3} ms 1%low_fps {:.1}",
                 n,
@@ -56,15 +62,29 @@ impl eframe::App for LoadGen {
 
 pub fn run(secs: u64) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("instScreen loadgen").with_inner_size([1600.0, 900.0]).with_position([40.0, 40.0]),
-        glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
+        viewport: egui::ViewportBuilder::default()
+            .with_title("instScreen loadgen")
+            .with_inner_size([1600.0, 900.0])
+            .with_position([40.0, 40.0]),
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let now = Instant::now();
     eframe::run_native(
         "instScreen loadgen",
         options,
-        Box::new(move |_| Ok(Box::new(LoadGen { times: Vec::with_capacity(100_000), last: now, start: now, secs, out: String::new() }))),
+        Box::new(move |_| {
+            Ok(Box::new(LoadGen {
+                times: Vec::with_capacity(100_000),
+                last: now,
+                start: now,
+                secs,
+                out: String::new(),
+            }))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }

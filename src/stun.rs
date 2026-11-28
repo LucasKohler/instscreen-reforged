@@ -16,7 +16,11 @@ pub fn request(txid: [u8; 12]) -> [u8; 20] {
 
 /// Parses a Binding Success Response and returns XOR-MAPPED-ADDRESS (or MAPPED-ADDRESS).
 pub fn parse_response(buf: &[u8], txid: &[u8; 12]) -> Option<SocketAddr> {
-    if buf.len() < 20 || buf[0..2] != [0x01, 0x01] || buf[4..8] != MAGIC.to_be_bytes() || &buf[8..20] != txid {
+    if buf.len() < 20
+        || buf[0..2] != [0x01, 0x01]
+        || buf[4..8] != MAGIC.to_be_bytes()
+        || &buf[8..20] != txid
+    {
         return None;
     }
     let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
@@ -85,7 +89,10 @@ pub fn public_addr(sock: &UdpSocket, timeout: Duration) -> Option<SocketAddr> {
     let old = sock.read_timeout().ok().flatten();
     let mut result = None;
     while Instant::now() < end {
-        let _ = sock.set_read_timeout(Some(end.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))));
+        let _ = sock.set_read_timeout(Some(
+            end.saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1)),
+        ));
         match sock.recv_from(&mut buf) {
             Ok((n, _)) => {
                 if let Some(a) = parse_response(&buf[..n], &txid) {
@@ -118,7 +125,10 @@ mod tests {
         msg.extend_from_slice(&MAGIC.to_be_bytes());
         msg.extend_from_slice(&txid);
         msg.extend_from_slice(&attr);
-        assert_eq!(parse_response(&msg, &txid), Some("203.0.113.9:54321".parse().unwrap()));
+        assert_eq!(
+            parse_response(&msg, &txid),
+            Some("203.0.113.9:54321".parse().unwrap())
+        );
         assert_eq!(parse_response(&msg, &[0u8; 12]), None);
     }
 }

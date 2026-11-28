@@ -19,10 +19,38 @@ pub struct Preset {
 
 impl Preset {
     pub const ALL: [(&'static str, Preset); 4] = [
-        ("720p · 30", Preset { height: 720, fps: 30, kbps: 2500 }),
-        ("720p · 60", Preset { height: 720, fps: 60, kbps: 4000 }),
-        ("1080p · 60", Preset { height: 1080, fps: 60, kbps: 6000 }),
-        ("1440p · 60", Preset { height: 1440, fps: 60, kbps: 10000 }),
+        (
+            "720p · 30",
+            Preset {
+                height: 720,
+                fps: 30,
+                kbps: 2500,
+            },
+        ),
+        (
+            "720p · 60",
+            Preset {
+                height: 720,
+                fps: 60,
+                kbps: 4000,
+            },
+        ),
+        (
+            "1080p · 60",
+            Preset {
+                height: 1080,
+                fps: 60,
+                kbps: 6000,
+            },
+        ),
+        (
+            "1440p · 60",
+            Preset {
+                height: 1440,
+                fps: 60,
+                kbps: 10000,
+            },
+        ),
     ];
 }
 
@@ -50,11 +78,21 @@ impl Drop for VideoPipeline {
 }
 
 impl VideoPipeline {
-    pub fn start(gpu: Arc<Gpu>, src: &Source, preset: Preset, sink: impl FnMut(&EncodedFrame) + Send + 'static) -> Result<Self> {
+    pub fn start(
+        gpu: Arc<Gpu>,
+        src: &Source,
+        preset: Preset,
+        sink: impl FnMut(&EncodedFrame) + Send + 'static,
+    ) -> Result<Self> {
         let stats = Arc::new(Stats::default());
         let (src_w, src_h) = crate::capture::source_size(src)?;
         let (out_w, out_h) = fit_size(src_w, src_h, preset.height);
-        let cfg = EncoderConfig { width: out_w, height: out_h, fps: preset.fps, bitrate: preset.kbps * 1000 };
+        let cfg = EncoderConfig {
+            width: out_w,
+            height: out_h,
+            fps: preset.fps,
+            bitrate: preset.kbps * 1000,
+        };
         let st = stats.clone();
         let mut sink = sink;
         let encoder = Arc::new(Encoder::start(&gpu.device, cfg, move |f| {
@@ -62,7 +100,9 @@ impl VideoPipeline {
             sink(&f);
         })?);
 
-        let conv = Mutex::new(Converter::new(&gpu, src_w, src_h, out_w, out_h, preset.fps)?);
+        let conv = Mutex::new(Converter::new(
+            &gpu, src_w, src_h, out_w, out_h, preset.fps,
+        )?);
         let enc2 = encoder.clone();
         let st2 = stats.clone();
         // Last converted frame: re-sent when the screen is static so new viewers still get a keyframe.
@@ -99,21 +139,31 @@ impl VideoPipeline {
         let capture = Capture::start(&gpu, src, preset.fps, on_frame)?;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (stop2, enc3) = (stop.clone(), encoder.clone());
-        let heartbeat = std::thread::Builder::new().name("instscreen-heartbeat".into()).spawn(move || {
-            crate::prio::below_normal("Capture");
-            while !stop2.load(Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                let now = crate::rtc::qpc_now_100ns();
-                let mut g = last.lock().unwrap();
-                if let Some((tex, t)) = g.as_mut() {
-                    if now - *t > HEARTBEAT_100NS {
-                        *t = now;
-                        enc3.push(tex.0.clone(), now);
+        let heartbeat = std::thread::Builder::new()
+            .name("instscreen-heartbeat".into())
+            .spawn(move || {
+                crate::prio::below_normal("Capture");
+                while !stop2.load(Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let now = crate::rtc::qpc_now_100ns();
+                    let mut g = last.lock().unwrap();
+                    if let Some((tex, t)) = g.as_mut() {
+                        if now - *t > HEARTBEAT_100NS {
+                            *t = now;
+                            enc3.push(tex.0.clone(), now);
+                        }
                     }
                 }
-            }
-        })?;
-        Ok(Self { capture, heartbeat: Some(heartbeat), stop, encoder, stats, out_w, out_h })
+            })?;
+        Ok(Self {
+            capture,
+            heartbeat: Some(heartbeat),
+            stop,
+            encoder,
+            stats,
+            out_w,
+            out_h,
+        })
     }
 
     pub fn source_closed(&self) -> bool {

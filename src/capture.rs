@@ -4,26 +4,40 @@ use anyhow::{Context, Result, anyhow};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
-use windows::core::BOOL;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
-use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::BOOL;
 use windows::core::{IInspectable, Interface};
 
 use crate::gpu::Gpu;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
-    Monitor { index: usize, name: String, w: u32, h: u32 },
-    Window { hwnd: isize, title: String },
+    Monitor {
+        index: usize,
+        name: String,
+        w: u32,
+        h: u32,
+    },
+    Window {
+        hwnd: isize,
+        title: String,
+    },
 }
 
 impl Source {
@@ -54,9 +68,16 @@ pub fn monitors() -> Vec<(HMONITOR, Source)> {
                 let _ = GetMonitorInfoW(m, &mut info as *mut _ as *mut MONITORINFO);
             }
             let r = info.monitorInfo.rcMonitor;
-            let name = String::from_utf16_lossy(&info.szDevice).trim_end_matches('\0').to_string();
+            let name = String::from_utf16_lossy(&info.szDevice)
+                .trim_end_matches('\0')
+                .to_string();
             let primary = info.monitorInfo.dwFlags & 1 != 0;
-            let src = Source::Monitor { index: 0, name, w: (r.right - r.left) as u32, h: (r.bottom - r.top) as u32 };
+            let src = Source::Monitor {
+                index: 0,
+                name,
+                w: (r.right - r.left) as u32,
+                h: (r.bottom - r.top) as u32,
+            };
             (m, src, primary)
         })
         .collect();
@@ -76,7 +97,11 @@ pub fn windows_list() -> Vec<Source> {
     unsafe extern "system" fn cb(hwnd: HWND, data: LPARAM) -> BOOL {
         let v = unsafe { &mut *(data.0 as *mut Vec<Source>) };
         unsafe {
-            if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).map(|h| !h.is_invalid()).unwrap_or(false) {
+            if !IsWindowVisible(hwnd).as_bool()
+                || GetWindow(hwnd, GW_OWNER)
+                    .map(|h| !h.is_invalid())
+                    .unwrap_or(false)
+            {
                 return TRUE;
             }
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -93,7 +118,10 @@ pub fn windows_list() -> Vec<Source> {
             if n > 0 {
                 let title = String::from_utf16_lossy(&buf[..n as usize]);
                 if title != "Program Manager" {
-                    v.push(Source::Window { hwnd: hwnd.0 as isize, title });
+                    v.push(Source::Window {
+                        hwnd: hwnd.0 as isize,
+                        title,
+                    });
                 }
             }
         }
@@ -111,7 +139,10 @@ fn item_for(src: &Source) -> Result<GraphicsCaptureItem> {
     unsafe {
         match src {
             Source::Monitor { index, .. } => {
-                let (m, _) = monitors().into_iter().nth(*index).ok_or_else(|| anyhow!("monitor {index} não existe"))?;
+                let (m, _) = monitors()
+                    .into_iter()
+                    .nth(*index)
+                    .ok_or_else(|| anyhow!("monitor {index} não existe"))?;
                 Ok(interop.CreateForMonitor(m)?)
             }
             Source::Window { hwnd, .. } => Ok(interop.CreateForWindow(HWND(*hwnd as _))?),
@@ -128,7 +159,11 @@ fn limiter_accept(due: &AtomicI64, t: i64, interval: i64) -> bool {
         return false;
     }
     // Fell far behind (static screen, pause): restart the schedule from now.
-    let next = if t - d > interval { t + interval } else { d + interval };
+    let next = if t - d > interval {
+        t + interval
+    } else {
+        d + interval
+    };
     due.store(next, Ordering::Relaxed);
     true
 }
@@ -154,7 +189,12 @@ impl Capture {
         let dxgi: IDXGIDevice = gpu.device.cast()?;
         let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
         let d3d: IDirect3DDevice = inspectable.cast()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &d3d,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )?;
 
         // Software frame limiter on top of MinUpdateInterval (older Windows ignores it): never
         // capture at 240 Hz to send 60 (PRD §7 "Regras de desempenho").
@@ -163,28 +203,37 @@ impl Capture {
         let on_frame = Arc::new(Mutex::new(on_frame));
         let size_cell = Arc::new(Mutex::new(size));
         let d3d_cb = crate::gpu::SendCom(d3d.clone());
-        pool.FrameArrived(&TypedEventHandler::new(move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
-            let d3d_cb = &d3d_cb; // capture the whole SendCom, not its non-Send field (edition 2024)
-            let Some(pool) = pool.as_ref() else { return Ok(()) };
-            let frame = pool.TryGetNextFrame()?;
-            let t = frame.SystemRelativeTime()?.Duration;
-            let cs = frame.ContentSize()?;
-            {
-                let mut s = size_cell.lock().unwrap();
-                if cs.Width != s.Width || cs.Height != s.Height {
-                    // Window resized: recreate buffers; the frame keeps the old size this time.
-                    *s = cs;
-                    pool.Recreate(&d3d_cb.0, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, cs)?;
+        pool.FrameArrived(&TypedEventHandler::new(
+            move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
+                let d3d_cb = &d3d_cb; // capture the whole SendCom, not its non-Send field (edition 2024)
+                let Some(pool) = pool.as_ref() else {
+                    return Ok(());
+                };
+                let frame = pool.TryGetNextFrame()?;
+                let t = frame.SystemRelativeTime()?.Duration;
+                let cs = frame.ContentSize()?;
+                {
+                    let mut s = size_cell.lock().unwrap();
+                    if cs.Width != s.Width || cs.Height != s.Height {
+                        // Window resized: recreate buffers; the frame keeps the old size this time.
+                        *s = cs;
+                        pool.Recreate(
+                            &d3d_cb.0,
+                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                            2,
+                            cs,
+                        )?;
+                    }
                 }
-            }
-            if !limiter_accept(&last, t, interval) {
-                return Ok(());
-            }
-            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-            let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
-            (on_frame.lock().unwrap())(&tex, t);
-            Ok(())
-        }))?;
+                if !limiter_accept(&last, t, interval) {
+                    return Ok(());
+                }
+                let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+                let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
+                (on_frame.lock().unwrap())(&tex, t);
+                Ok(())
+            },
+        ))?;
 
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closed2 = closed.clone();
@@ -197,10 +246,16 @@ impl Capture {
         let _ = session.SetIsBorderRequired(false);
         // Below the target on purpose: a game presenting on a 5 ms grid with a 16.7 ms minimum
         // would yield frames every 20 ms (50 fps). Our limiter does the exact decimation.
-        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: interval * 3 / 4 });
+        let _ = session.SetMinUpdateInterval(TimeSpan {
+            Duration: interval * 3 / 4,
+        });
         session.SetIsCursorCaptureEnabled(true)?;
         session.StartCapture()?;
-        Ok(Self { session, pool, closed })
+        Ok(Self {
+            session,
+            pool,
+            closed,
+        })
     }
 }
 
@@ -218,14 +273,18 @@ mod tests {
     fn limiter_60_from_200hz() {
         let due = AtomicI64::new(0);
         let interval = 10_000_000 / 60;
-        let accepted = (0..2000).filter(|i| limiter_accept(&due, i * 50_000, interval)).count(); // 10 s at 200 Hz
+        let accepted = (0..2000)
+            .filter(|i| limiter_accept(&due, i * 50_000, interval))
+            .count(); // 10 s at 200 Hz
         assert!((595..=605).contains(&accepted), "{accepted}");
     }
     #[test]
     fn limiter_passes_60hz() {
         let due = AtomicI64::new(0);
         let interval = 10_000_000 / 60;
-        let accepted = (0..600).filter(|i| limiter_accept(&due, i * interval + (i % 3) * 5_000, interval)).count();
+        let accepted = (0..600)
+            .filter(|i| limiter_accept(&due, i * interval + (i % 3) * 5_000, interval))
+            .count();
         assert!(accepted >= 598, "{accepted}");
     }
 }
