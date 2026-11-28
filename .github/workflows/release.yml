@@ -1,0 +1,17 @@
+# Builds instscreen.exe and attaches it to a GitHub Release.
+# Usage: git tag v0.1.0 && git push origin v0.1.0
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --release --locked
+      - run: gh release create "$env:GITHUB_REF_NAME" target/release/instscreen.exe --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

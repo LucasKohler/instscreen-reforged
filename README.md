@@ -31,6 +31,10 @@ Sem servidor intermediário (TURN), algumas combinações de rede não se conect
 1. **Ativar o IPv6 no roteador**, de um dos dois lados.
 2. Testar outra rede (ex.: o roteador do celular).
 
+## Baixar
+
+O `instscreen.exe` pronto fica em [Releases](https://github.com/eduardotai/instscreen/releases/latest). É um arquivo único, sem instalação.
+
 ## Compilar
 
 Requisitos: Rust estável (MSVC) e Windows 10 2004 ou superior. Não precisa de cmake nem de nenhum SDK extra.
