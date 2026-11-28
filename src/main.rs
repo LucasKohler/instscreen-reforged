@@ -1,0 +1,249 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod app;
+mod audio;
+mod config;
+mod netcheck;
+mod capture;
+mod encoder;
+mod gpu;
+mod pipeline;
+mod prio;
+mod relay;
+mod rtc;
+mod session;
+mod signal;
+mod stats;
+mod stun;
+
+use anyhow::{Context, Result, bail};
+use std::io::Write;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use capture::Source;
+use pipeline::{Preset, VideoPipeline};
+
+struct Args(Vec<String>);
+
+impl Args {
+    fn flag(&self, name: &str) -> bool {
+        self.0.iter().any(|a| a == name)
+    }
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0.iter().position(|a| a == name).and_then(|i| self.0.get(i + 1)).map(|s| s.as_str())
+    }
+    fn num(&self, name: &str, default: u32) -> Result<u32> {
+        self.get(name).map(|v| v.parse().with_context(|| format!("{name} inválido"))).unwrap_or(Ok(default))
+    }
+}
+
+fn init_com() {
+    unsafe {
+        let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+    }
+}
+
+fn pick_source(a: &Args) -> Result<Source> {
+    if let Some(title) = a.get("--window") {
+        return capture::windows_list()
+            .into_iter()
+            .find(|s| matches!(s, Source::Window { title: t, .. } if t.to_lowercase().contains(&title.to_lowercase())))
+            .with_context(|| format!("nenhuma janela contém \"{title}\""));
+    }
+    let idx = a.num("--monitor", 0)? as usize;
+    capture::monitors().into_iter().nth(idx).map(|(_, s)| s).with_context(|| format!("monitor {idx} não existe"))
+}
+
+fn preset(a: &Args) -> Result<Preset> {
+    Ok(Preset { height: a.num("--height", 1080)?, fps: a.num("--fps", 60)?, kbps: a.num("--kbps", 6000)? })
+}
+
+/// CP0: capture + encode to an .h264 file, with per-second stats.
+fn bench(a: &Args) -> Result<()> {
+    let src = pick_source(a)?;
+    let p = preset(a)?;
+    let secs = a.num("--seconds", 30)?;
+    let out = a.get("--out").unwrap_or("teste.h264").to_string();
+    let gpu = Arc::new(gpu::Gpu::new()?);
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&out)?);
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let pipe = VideoPipeline::start(gpu, &src, p, move |f| {
+        let _ = tx.send(f.data.clone());
+    })?;
+    println!(
+        "bench: {} -> {}x{}@{} {} kbps, encoder: {}, {}s -> {out}",
+        src.label(),
+        pipe.out_w,
+        pipe.out_h,
+        p.fps,
+        p.kbps,
+        pipe.encoder.name,
+        secs
+    );
+    let mut sampler = stats::Sampler::new(a.get("--stats-csv"))?;
+    let end = Instant::now() + Duration::from_secs(secs as u64);
+    let mut next = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < end {
+        while let Ok(d) = rx.try_recv() {
+            file.write_all(&d)?;
+        }
+        if Instant::now() >= next {
+            next += Duration::from_secs(1);
+            let s = sampler.sample(&pipe.stats, pipe.dropped(), 0, p.kbps);
+            println!(
+                "{:5.0}s cap {:5.1} enc {:5.1} fps | encode p50 {:.2} p99 {:.2} ms | {:6.0} kbps | cpu {:.2}% | ram {:.0} MB | drop {}",
+                s.t, s.fps_captured, s.fps_encoded, s.encode_p50, s.encode_p99, s.kbps, s.cpu_pct, s.ram_mb, s.dropped
+            );
+        }
+        if pipe.source_closed() {
+            println!("fonte fechada");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(pipe);
+    while let Ok(d) = rx.try_recv() {
+        file.write_all(&d)?;
+    }
+    file.flush()?;
+    Ok(())
+}
+
+/// Headless share: prints the links and runs until Ctrl+C / the source closes.
+fn serve(a: &Args) -> Result<()> {
+    let src = pick_source(a)?;
+    let p = preset(a)?;
+    let gpu = Arc::new(gpu::Gpu::new()?);
+    let cfg = session::SessionConfig {
+        source: src.clone(),
+        preset: p,
+        audio: if a.flag("--no-audio") {
+            audio::AudioMode::Off
+        } else if let Some(exe) = a.get("--audio-app") {
+            let pid = audio::root_pid(exe).with_context(|| format!("processo {exe} não encontrado"))?;
+            audio::AudioMode::App { pid, name: exe.to_string() }
+        } else if a.flag("--audio-system") {
+            audio::AudioMode::System
+        } else {
+            audio::AudioMode::default_auto()
+        },
+        upload_kbps: a.num("--upload-kbps", 0)?,
+        max_peers: a.num("--max-viewers", 5)? as usize,
+        http_port: a.num("--port", 8787)? as u16,
+        relay: if a.flag("--no-internet") {
+            None
+        } else {
+            Some(relay::RelayConfig {
+                viewer_url: a.get("--viewer-url").unwrap_or(relay::DEFAULT_VIEWER_URL).to_string(),
+                ..Default::default()
+            })
+        },
+        stats_csv: a.get("--stats-csv").map(String::from),
+    };
+    println!("áudio: {}", cfg.audio.label());
+    let s = session::Session::start(gpu, cfg)?;
+    println!("AO VIVO: {} -> {}x{} via {}", src.label(), s.out_size.0, s.out_size.1, s.encoder_name);
+    for l in &s.lan_links {
+        println!("  rede local: {l}");
+    }
+    if let Some(l) = &s.internet_link {
+        println!("  internet:   {l}");
+    }
+    // stdin commands for headless use: "kick NAME", "stop".
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            let _ = cmd_tx.send(line.trim_start_matches('\u{feff}').to_string()); // .NET pipes start with a BOM
+        }
+    });
+    let secs = a.num("--seconds", 0)?;
+    while !s.is_stopped() && (secs == 0 || s.started.elapsed().as_secs() < secs as u64) {
+        std::thread::sleep(Duration::from_secs(1));
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if cmd.trim() == "stop" {
+                return Ok(());
+            }
+            if let Some(name) = cmd.trim().strip_prefix("kick ") {
+                for p in s.hub.peers().iter().filter(|p| p.name == name) {
+                    s.hub.kick(p.id);
+                    println!("expulso: {name}");
+                }
+            }
+        }
+        let st = s.last.lock().unwrap().clone();
+        let peers = s.hub.peers();
+        println!(
+            "{:5.0}s enc {:4.1} fps {:5.0} kbps (alvo {}) p99 {:.1} ms cpu {:.1}% | {}",
+            st.t, st.fps_encoded, st.kbps, st.target_kbps, st.encode_p99, st.cpu_pct,
+            peers.iter().map(|p| format!("{}[{}{} rtt {:?} bwe {:?}]", p.name, if p.connected { "" } else { "conectando " }, p.route, p.rtt_ms, p.bwe_kbps)).collect::<Vec<_>>().join(" ")
+        );
+    }
+    if let Some(r) = s.end_reason.lock().unwrap().as_ref() {
+        println!("{r}");
+    }
+    Ok(())
+}
+
+fn list() {
+    println!("Monitores:");
+    for (i, (_, s)) in capture::monitors().iter().enumerate() {
+        println!("  --monitor {i}   {}", s.label());
+    }
+    println!("Janelas:");
+    for s in capture::windows_list() {
+        println!("  --window \"{}\"", s.label());
+    }
+}
+
+fn main() -> Result<()> {
+    let args = Args(std::env::args().skip(1).collect());
+    if args.0.is_empty() || args.flag("--gui") {
+        // winit initializes OLE (STA) on this thread itself; capture/encoder threads init their own COM.
+        return app::run();
+    }
+    init_com();
+    // GUI-subsystem exe: reattach to the terminal for CLI commands, unless our std handles are
+    // already redirected (pipes/files) — attaching would hide them.
+    unsafe {
+        use windows::Win32::System::Console::*;
+        let redirected = GetStdHandle(STD_OUTPUT_HANDLE).map(|h| !h.is_invalid() && !h.0.is_null()).unwrap_or(false);
+        if !redirected {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+    match args.0.first().map(|s| s.as_str()) {
+        Some("bench") => bench(&args),
+        Some("serve") => serve(&args),
+        Some("upload-test") => {
+            println!("upload: {:.1} Mbps", netcheck::measure_upload_mbps()?);
+            Ok(())
+        }
+        Some("relay-test") => {
+            // relay-test <internet link>: acts as a viewer through each broker, prints the host reply.
+            let link = args.0.get(1).context("uso: relay-test <link>")?;
+            let frag = link.split('#').nth(1).context("link sem #")?;
+            let kv = |k: &str| frag.split('&').find_map(|p| p.strip_prefix(&format!("{k}="))).map(String::from);
+            let (room, token) = (kv("s").context("sem s=")?, kv("t").context("sem t=")?);
+            for b in relay::DEFAULT_BROKERS {
+                let t = Instant::now();
+                let body = serde_json::json!({"sdp": {"type": "offer", "sdp": "v=0"}, "name": "relay-test", "t": token});
+                match relay::viewer_request(b, &room, &token, body, Duration::from_secs(8)) {
+                    Ok(v) => println!("{b}: resposta em {:?}: status {}", t.elapsed(), v["status"]),
+                    Err(e) => println!("{b}: FALHOU {e:#}"),
+                }
+            }
+            Ok(())
+        }
+        Some("list") => {
+            list();
+            Ok(())
+        }
+        Some("help") | Some("--help") => {
+            println!("instscreen [bench|list] [--monitor N | --window TITULO] [--height 1080] [--fps 60] [--kbps 6000] [--seconds 30] [--out f.h264] [--stats-csv f.csv]");
+            Ok(())
+        }
+        Some(other) => bail!("comando desconhecido: {other}"),
+        None => Ok(()),
+    }
+}

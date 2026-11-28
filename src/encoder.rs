@@ -1,0 +1,443 @@
+//! Hardware H.264 via Media Foundation (NVENC/AMF/QuickSync behind one API), fed D3D11 NV12
+//! textures directly (regra 2 do PRD). Runs its own thread; frames are dropped, never queued (N10).
+
+use anyhow::{Context, Result, anyhow, bail};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{GUID, Interface};
+
+use crate::gpu::SendCom;
+
+#[derive(Clone, Copy, Debug)]
+pub struct EncoderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+}
+
+pub struct EncodedFrame {
+    /// Annex-B H.264 access unit (start codes), SPS/PPS included on keyframes.
+    pub data: Vec<u8>,
+    /// Capture timestamp, 100 ns units (same clock as WGC SystemRelativeTime / QPC).
+    pub capture_time: i64,
+    pub keyframe: bool,
+    /// Time spent inside the encoder for this frame.
+    pub encode_ms: f32,
+}
+
+#[derive(Default)]
+struct Pending {
+    bitrate: Option<u32>,
+    keyframe: bool,
+}
+
+pub struct Encoder {
+    tx: Option<SyncSender<(SendCom<ID3D11Texture2D>, i64)>>,
+    pending: Arc<Mutex<Pending>>,
+    thread: Option<JoinHandle<()>>,
+    pub name: String,
+    pub dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Encoder {
+    pub fn start(
+        device: &ID3D11Device,
+        cfg: EncoderConfig,
+        mut on_output: impl FnMut(EncodedFrame) + Send + 'static,
+    ) -> Result<Self> {
+        let (tx, rx) = sync_channel::<(SendCom<ID3D11Texture2D>, i64)>(1);
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let device = SendCom(device.clone());
+        let (ready_tx, ready_rx) = sync_channel::<Result<String>>(1);
+        let p2 = pending.clone();
+        let thread = std::thread::Builder::new()
+            .name("instscreen-encoder".into())
+            .spawn(move || {
+                let device = device;
+                crate::prio::below_normal("Capture");
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+                }
+                let mft = match Mft::new(&device.0, cfg) {
+                    Ok(m) => {
+                        let _ = ready_tx.send(Ok(m.name.clone()));
+                        m
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if let Err(e) = mft.run(cfg, rx, p2, &mut on_output) {
+                    eprintln!("[encoder] parou: {e:#}");
+                }
+                drop(mft);
+                unsafe {
+                    let _ = MFShutdown();
+                }
+            })?;
+        let name = ready_rx.recv().map_err(|_| anyhow!("encoder thread died"))??;
+        Ok(Self { tx: Some(tx), pending, thread: Some(thread), name, dropped: Default::default() })
+    }
+
+    /// Non-blocking: if the encoder is still busy with the previous frame this one is dropped.
+    pub fn push(&self, tex: ID3D11Texture2D, capture_time: i64) {
+        if let Some(tx) = &self.tx {
+            match tx.try_send((SendCom(tex), capture_time)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+
+    pub fn set_bitrate(&self, bps: u32) {
+        self.pending.lock().unwrap().bitrate = Some(bps);
+    }
+
+    pub fn force_keyframe(&self) {
+        self.pending.lock().unwrap().keyframe = true;
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        self.tx.take(); // ends the input stream -> encoder drains and exits
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Mft {
+    mft: IMFTransform,
+    events: IMFMediaEventGenerator,
+    codec: Option<ICodecAPI>,
+    _manager: IMFDXGIDeviceManager,
+    name: String,
+    in_id: u32,
+    out_id: u32,
+}
+
+fn var_u32(v: u32) -> VARIANT {
+    use windows::Win32::System::Variant::*;
+    let mut var = VARIANT::default();
+    unsafe {
+        let inner = &mut *var.Anonymous.Anonymous;
+        inner.vt = VT_UI4;
+        inner.Anonymous.ulVal = v;
+    }
+    var
+}
+
+fn var_bool(v: bool) -> VARIANT {
+    use windows::Win32::System::Variant::*;
+    let mut var = VARIANT::default();
+    unsafe {
+        let inner = &mut *var.Anonymous.Anonymous;
+        inner.vt = VT_BOOL;
+        inner.Anonymous.boolVal = windows::Win32::Foundation::VARIANT_BOOL(if v { -1 } else { 0 });
+    }
+    var
+}
+
+fn set_codec(codec: &ICodecAPI, key: &GUID, v: VARIANT) {
+    unsafe {
+        let _ = codec.SetValue(key, &v);
+    }
+}
+
+impl Mft {
+    fn new(device: &ID3D11Device, cfg: EncoderConfig) -> Result<Self> {
+        unsafe {
+            let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+            let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+            let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0u32;
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                Some(&input),
+                Some(&output),
+                &mut acts,
+                &mut count,
+            )?;
+            if count == 0 {
+                // shortcut: no software fallback yet (N4 says it must be explicit + warned). Add MS H.264 MFT + CPU copy if users hit this.
+                bail!("nenhum encoder H.264 de hardware encontrado nesta GPU");
+            }
+            let list = std::slice::from_raw_parts_mut(acts, count as usize);
+            let act = list[0].take().unwrap();
+            for a in list.iter_mut() {
+                a.take();
+            }
+            CoTaskMemFree(Some(acts as _));
+
+            let mut name = String::from("encoder de hardware");
+            let mut pw = windows::core::PWSTR::null();
+            let mut len = 0;
+            if act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pw, &mut len).is_ok() {
+                name = pw.to_string().unwrap_or(name);
+                CoTaskMemFree(Some(pw.0 as _));
+            }
+
+            let mft: IMFTransform = act.ActivateObject()?;
+            let attrs = mft.GetAttributes()?;
+            attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            let events: IMFMediaEventGenerator = mft.cast().context("encoder não é assíncrono")?;
+
+            let mut token = 0u32;
+            let mut manager = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.unwrap();
+            manager.ResetDevice(device, token)?;
+            mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+                .context("encoder recusou o device D3D11")?;
+
+            let (mut in_id, mut out_id) = (0u32, 0u32);
+            if mft.GetStreamIDs(std::slice::from_mut(&mut in_id), std::slice::from_mut(&mut out_id)).is_err() {
+                in_id = 0;
+                out_id = 0;
+            }
+
+            let codec: Option<ICodecAPI> = mft.cast().ok();
+            if let Some(c) = &codec {
+                set_codec(c, &CODECAPI_AVLowLatencyMode, var_bool(true));
+                set_codec(c, &CODECAPI_AVEncCommonRateControlMode, var_u32(eAVEncCommonRateControlMode_CBR.0 as u32));
+                set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(cfg.bitrate));
+                set_codec(c, &CODECAPI_AVEncMPVGOPSize, var_u32(cfg.fps * 4));
+                set_codec(c, &CODECAPI_AVEncMPVDefaultBPictureCount, var_u32(0u32));
+                set_codec(c, &CODECAPI_AVEncCommonQualityVsSpeed, var_u32(50u32));
+            }
+
+            let frame_size = ((cfg.width as u64) << 32) | cfg.height as u64;
+            let frame_rate = ((cfg.fps as u64) << 32) | 1;
+
+            let out_t = MFCreateMediaType()?;
+            out_t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            out_t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            out_t.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate)?;
+            out_t.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
+            out_t.SetUINT64(&MF_MT_FRAME_RATE, frame_rate)?;
+            out_t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            // shortcut: Baseline (no CABAC) for max browser compatibility (Firefox/OpenH264). Try High once CP1 works everywhere.
+            out_t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
+            out_t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            out_t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            mft.SetOutputType(out_id, &out_t, 0).context("SetOutputType H.264")?;
+
+            let in_t = MFCreateMediaType()?;
+            in_t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            in_t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            in_t.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
+            in_t.SetUINT64(&MF_MT_FRAME_RATE, frame_rate)?;
+            in_t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            in_t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            in_t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            mft.SetInputType(in_id, &in_t, 0).context("SetInputType NV12")?;
+
+            mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            Ok(Self { mft, events, codec, _manager: manager, name, in_id, out_id })
+        }
+    }
+
+    fn sequence_header(&self) -> Option<Vec<u8>> {
+        unsafe {
+            let t = self.mft.GetOutputCurrentType(self.out_id).ok()?;
+            let mut size = 0u32;
+            t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).ok()?;
+            size = t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).unwrap_or(size);
+            let mut buf = vec![0u8; size as usize];
+            t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut buf, None).ok()?;
+            Some(buf)
+        }
+    }
+
+    fn run(
+        &self,
+        cfg: EncoderConfig,
+        rx: Receiver<(SendCom<ID3D11Texture2D>, i64)>,
+        pending: Arc<Mutex<Pending>>,
+        on_output: &mut dyn FnMut(EncodedFrame),
+    ) -> Result<()> {
+        let duration = 10_000_000 / cfg.fps as i64;
+        let mut in_flight: std::collections::VecDeque<(i64, Instant)> = Default::default();
+        let mut draining = false;
+        let mut seq_header: Option<Vec<u8>> = None;
+        loop {
+            let ev = unsafe { self.events.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
+            let ty = unsafe { ev.GetType()? };
+            match ty {
+                t if t == METransformNeedInput.0 as u32 => {
+                    if draining {
+                        continue;
+                    }
+                    // Block until a frame arrives; a closed channel means "stop".
+                    let (tex, ts) = match rx.recv() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            draining = true;
+                            unsafe {
+                                self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+                                self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+                            }
+                            continue;
+                        }
+                    };
+                    // Newest frame wins if several queued up meanwhile.
+                    let (tex, ts) = match rx.try_recv() {
+                        Ok(newer) => newer,
+                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => (tex, ts),
+                    };
+                    let p = std::mem::take(&mut *pending.lock().unwrap());
+                    if let Some(c) = &self.codec {
+                        if let Some(b) = p.bitrate {
+                            set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(b));
+                        }
+                        if p.keyframe {
+                            set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, var_u32(1u32));
+                        }
+                    }
+                    unsafe {
+                        let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex.0, 0, false)?;
+                        let sample = MFCreateSample()?;
+                        sample.AddBuffer(&buf)?;
+                        sample.SetSampleTime(ts)?;
+                        sample.SetSampleDuration(duration)?;
+                        self.mft.ProcessInput(self.in_id, &sample, 0)?;
+                    }
+                    in_flight.push_back((ts, Instant::now()));
+                    if in_flight.len() > 16 {
+                        in_flight.pop_front();
+                    }
+                }
+                t if t == METransformHaveOutput.0 as u32 => {
+                    let mut out = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: self.out_id, ..Default::default() }];
+                    let mut status = 0u32;
+                    let r = unsafe { self.mft.ProcessOutput(0, &mut out, &mut status) };
+                    let [o] = out;
+                    drop(std::mem::ManuallyDrop::into_inner(o.pEvents));
+                    let sample = std::mem::ManuallyDrop::into_inner(o.pSample);
+                    if let Err(e) = r {
+                        if e.code() == MF_E_TRANSFORM_STREAM_CHANGE {
+                            // Encoder renegotiated; accept its preferred output type.
+                            unsafe {
+                                let t = self.mft.GetOutputAvailableType(self.out_id, 0)?;
+                                self.mft.SetOutputType(self.out_id, &t, 0)?;
+                            }
+                            continue;
+                        }
+                        return Err(e.into());
+                    }
+                    let Some(sample) = sample else { continue };
+                    let (data, ts, key) = unsafe {
+                        let buf = sample.ConvertToContiguousBuffer()?;
+                        let mut ptr = std::ptr::null_mut();
+                        let mut len = 0u32;
+                        buf.Lock(&mut ptr, None, Some(&mut len))?;
+                        let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+                        buf.Unlock()?;
+                        let ts = sample.GetSampleTime().unwrap_or(0);
+                        let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 1;
+                        (data, ts, key)
+                    };
+                    let encode_ms = in_flight
+                        .iter()
+                        .position(|(t, _)| *t == ts)
+                        .map(|i| {
+                            let (_, start) = in_flight.remove(i).unwrap();
+                            for _ in 0..i {
+                                in_flight.pop_front();
+                            }
+                            start.elapsed().as_secs_f32() * 1000.0
+                        })
+                        .unwrap_or(0.0);
+                    let mut data = data;
+                    if key && !has_sps(&data) {
+                        if seq_header.is_none() {
+                            seq_header = self.sequence_header();
+                        }
+                        if let Some(h) = &seq_header {
+                            let mut v = h.clone();
+                            v.extend_from_slice(&data);
+                            data = v;
+                        }
+                    }
+                    on_output(EncodedFrame { data, capture_time: ts, keyframe: key, encode_ms });
+                }
+                t if t == METransformDrainComplete.0 as u32 => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Drop for Mft {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if let Ok(s) = self.mft.cast::<IMFShutdown>() {
+                let _ = s.Shutdown();
+            }
+        }
+    }
+}
+
+/// Iterates NAL units of an Annex-B buffer: yields (nal_type, payload incl. header).
+pub fn nals(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let ends: Vec<usize> = starts
+        .iter()
+        .skip(1)
+        .map(|s| {
+            let mut e = s - 3;
+            while e > 0 && data[e - 1] == 0 {
+                e -= 1;
+            }
+            e
+        })
+        .chain(std::iter::once(data.len()))
+        .collect();
+    starts.into_iter().zip(ends).filter(|(s, e)| s < e).map(move |(s, e)| (data[s] & 0x1f, &data[s..e]))
+}
+
+fn has_sps(data: &[u8]) -> bool {
+    nals(data).any(|(t, _)| t == 7)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nal_split() {
+        let d = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9, 9];
+        let v: Vec<_> = nals(&d).collect();
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], (7, &[0x67, 1, 2][..]));
+        assert_eq!(v[1], (8, &[0x68, 3][..]));
+        assert_eq!(v[2], (5, &[0x65, 9, 9][..]));
+        assert!(has_sps(&d));
+    }
+}

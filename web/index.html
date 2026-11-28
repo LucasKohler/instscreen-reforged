@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>instScreen</title>
+<meta name="referrer" content="no-referrer">
+<style>
+:root{--bg:#0E1014;--s1:#12141A;--s2:#161920;--s3:#1D212A;--line:#2A2F3A;--tx:#ECEEF2;--mut:#A0A8B8;--acc:#7C9CFF;--acc2:#C9D5FF;--live:#FF6B5E;--warn:#FFB86B}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 Inter,"Segoe UI",system-ui,sans-serif}
+a{color:#A9BCFF}a:hover{color:var(--acc2)}
+button,input{font:inherit}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.wrap{max-width:1240px;margin:0 auto;padding:16px 20px 32px;display:flex;flex-direction:column;gap:14px}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:18px;letter-spacing:-.01em}
+.pill{padding:3px 10px;border-radius:999px;background:#3A1714;border:1px solid #6B2A23;color:#FF8A7E;font-size:12px;font-weight:600;display:inline-flex;align-items:center;gap:6px}
+.pill i{width:8px;height:8px;border-radius:50%;background:var(--live)}
+.muted{color:var(--mut)}
+.stage{position:relative;width:100%;aspect-ratio:16/9;border-radius:14px;overflow:hidden;background:#050608;border:1px solid var(--line);display:grid;place-items:center}
+.stage video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.stage:fullscreen{border-radius:0;border:0}
+.overlay{position:absolute;top:12px;left:12px;padding:10px 12px;border-radius:10px;background:rgba(14,16,20,.82);border:1px solid var(--line);font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre;pointer-events:none}
+.bar{position:absolute;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px;background:linear-gradient(transparent,rgba(5,6,8,.9));transition:opacity .2s}
+.stage.idle .bar{opacity:0}
+.btn{height:44px;padding:0 14px;display:inline-flex;align-items:center;gap:8px;background:rgba(29,33,42,.92);color:var(--tx);border:1px solid var(--line);border-radius:10px;cursor:pointer;font-weight:500}
+.btn[aria-pressed=true]{background:rgba(124,156,255,.16);color:var(--acc2);border-color:#3A4870}
+.btn.icon{width:44px;padding:0;justify-content:center}
+.btn.primary{background:var(--acc);color:var(--bg);border:0;font-weight:600;height:48px;padding:0 22px;font-size:15px}
+.card{width:min(560px,100%);display:flex;flex-direction:column;gap:18px;padding:28px 20px}
+.card h1{margin:0;font-size:28px;font-weight:600;letter-spacing:-.01em}
+.card p{margin:0;color:var(--mut);font-size:15px}
+.field{display:flex;flex-direction:column;gap:6px}
+.field input{height:46px;padding:0 14px;background:var(--s2);color:var(--tx);border:1px solid var(--line);border-radius:10px}
+ol.steps{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:10px}
+ol.steps li{display:flex;gap:12px;padding:12px 14px;background:var(--s2);border:1px solid var(--line);border-radius:12px}
+ol.steps b{flex:none;width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:#24304F;color:var(--acc2);font-size:12px}
+pre{margin:8px 0 0;padding:12px;background:#0A0B0E;border:1px solid var(--line);border-radius:10px;color:#C3C9D5;font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap}
+.screen{width:100%;min-height:420px;border-radius:14px;background:var(--s1);border:1px solid var(--line);display:grid;place-items:center;padding:24px 16px}
+.spinner{width:28px;height:28px;border-radius:50%;border:3px solid var(--line);border-top-color:var(--acc);animation:sp 1s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+input[type=range]{accent-color:var(--acc)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#7C9CFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+      instScreen
+      <span class="pill" id="livePill" hidden><i></i>AO VIVO</span>
+    </div>
+    <span class="muted" id="route"></span>
+  </header>
+
+  <!-- entrar -->
+  <section class="screen" id="join">
+    <form class="card" id="joinForm">
+      <h1>Assistir transmissão</h1>
+      <p>O vídeo vai direto do PC de quem transmite para você, criptografado. Nada passa por servidor.</p>
+      <div class="field">
+        <label for="name">Seu nome (aparece para quem transmite)</label>
+        <input id="name" maxlength="24" autocomplete="nickname" required>
+      </div>
+      <div class="row"><button class="btn primary" type="submit">Entrar</button></div>
+    </form>
+  </section>
+
+  <!-- conectando -->
+  <section class="screen" id="connecting" hidden>
+    <div class="card" style="align-items:center;text-align:center">
+      <div class="spinner" aria-hidden="true"></div>
+      <p id="connMsg" role="status">Conectando…</p>
+    </div>
+  </section>
+
+  <!-- assistindo -->
+  <section class="stage" id="stage" aria-label="Transmissão" hidden>
+    <video id="video" autoplay playsinline></video>
+    <div class="overlay" id="overlay" aria-live="off"></div>
+    <div class="bar">
+      <div class="row" style="padding:0 6px">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ECEEF2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg>
+        <label for="vol" class="sr">Volume</label>
+        <input id="vol" type="range" min="0" max="100" value="100" style="width:120px">
+      </div>
+      <span style="flex:1"></span>
+      <button class="btn" id="statsBtn" aria-pressed="true" type="button">Estatísticas</button>
+      <button class="btn" id="copyBtn" type="button">Copiar stats</button>
+      <button class="btn icon" id="fsBtn" type="button" aria-label="Tela cheia">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+      </button>
+    </div>
+  </section>
+
+  <!-- erro / fim -->
+  <section class="screen" id="error" role="alert" hidden>
+    <div class="card">
+      <h1 id="errTitle">Não foi possível conectar</h1>
+      <p id="errText"></p>
+      <ol class="steps" id="errSteps"></ol>
+      <div class="row">
+        <button class="btn primary" id="retryBtn" type="button">Tentar de novo</button>
+        <button class="btn" id="copyDiag" type="button">Copiar diagnóstico</button>
+      </div>
+      <details class="muted"><summary>Detalhes técnicos</summary><pre id="errDetails"></pre></details>
+    </div>
+  </section>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const P = new URLSearchParams(location.hash.slice(1));
+const TOKEN = P.get("t"), ROOM = P.get("s");
+const ICE = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }];
+let pc = null, statTimer = null, prev = null, last = {}, hist = [], diag = {}, retries = 0, myName = "";
+
+function show(id) {
+  for (const s of ["join", "connecting", "stage", "error"]) $(s).hidden = s !== id;
+  $("livePill").hidden = id !== "stage";
+}
+
+function fail(title, text, steps, details) {
+  cleanup();
+  $("errTitle").textContent = title;
+  $("errText").textContent = text;
+  $("errSteps").replaceChildren(...(steps || []).map((s, i) => {
+    const li = document.createElement("li");
+    const b = document.createElement("b"); b.textContent = i + 1;
+    const sp = document.createElement("span"); sp.textContent = s;
+    li.append(b, sp); return li;
+  }));
+  $("errDetails").textContent = details || JSON.stringify(diag, null, 2);
+  show("error");
+}
+
+function cleanup() {
+  clearInterval(statTimer); statTimer = null;
+  if (pc) { pc.onconnectionstatechange = null; pc.close(); pc = null; }
+}
+
+if (!TOKEN) {
+  fail("Link incompleto", "Este link não tem o código da sala. Peça o link de novo para quem transmite (botão Copiar).", [], "hash sem t=");
+} else {
+  try { $("name").value = localStorage.getItem("instscreen.name") || ""; } catch {}
+}
+
+$("joinForm").onsubmit = e => {
+  e.preventDefault();
+  const name = $("name").value.trim();
+  try { localStorage.setItem("instscreen.name", name); } catch {}
+  connect(name);
+};
+$("retryBtn").onclick = () => { retries = 0; connect($("name").value.trim() || "Amigo"); };
+
+function waitGathering(pc, ms) {
+  return new Promise(res => {
+    if (pc.iceGatheringState === "complete") return res();
+    const t = setTimeout(res, ms);
+    pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); res(); } });
+  });
+}
+
+function candSummary(sdp) {
+  const c = (sdp || "").split(/\r?\n/).filter(l => l.startsWith("a=candidate"));
+  const by = t => c.filter(l => l.includes(" typ " + t));
+  const v6 = l => l.split(" ")[4].includes(":");
+  return { total: c.length, host: by("host").length, srflx_v4: by("srflx").filter(l => !v6(l)).length,
+           srflx_v6: by("srflx").filter(v6).length, host_v6_visible: by("host").filter(v6).length };
+}
+
+async function httpSignal(body) {
+  const r = await fetch("/offer", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  return r.json();
+}
+
+async function connect(name) {
+  myName = name;
+  cleanup();
+  show("connecting");
+  $("connMsg").textContent = "Preparando conexão…";
+  diag = { when: new Date().toISOString(), mode: ROOM ? "internet" : "lan", ua: navigator.userAgent };
+  const t0 = performance.now();
+  pc = new RTCPeerConnection({ iceServers: ICE });
+  pc.addTransceiver("video", { direction: "recvonly" });
+  pc.addTransceiver("audio", { direction: "recvonly" });
+  const ms = new MediaStream();
+  $("video").srcObject = ms;
+  pc.ontrack = e => ms.addTrack(e.track);
+  try {
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitGathering(pc, 2500);
+    diag.local = candSummary(pc.localDescription.sdp);
+    $("connMsg").textContent = "Falando com quem transmite…";
+    const body = { sdp: { type: "offer", sdp: pc.localDescription.sdp }, name, t: TOKEN };
+    const res = ROOM ? await window.relaySignal(ROOM, TOKEN, body) : await httpSignal(body);
+    if (res.error) return fail("Não deu para entrar", res.error, [], JSON.stringify(res));
+    diag.remote = candSummary(res.answer.sdp);
+    await pc.setRemoteDescription(res.answer);
+  } catch (err) {
+    diag.error = String(err);
+    return fail("Não foi possível falar com quem transmite",
+      ROOM ? "O serviço de sinalização não respondeu. Quem transmite pode ter parado a transmissão, ou o link é antigo."
+           : "O PC de quem transmite não respondeu nesta rede.",
+      ["Confirme que a transmissão ainda está ao vivo.", "Peça um link novo e tente de novo."]);
+  }
+  $("connMsg").textContent = "Abrindo conexão direta…";
+  const giveUp = setTimeout(() => { if (pc && pc.connectionState !== "connected") iceFailed(); }, 20000);
+  pc.onconnectionstatechange = () => {
+    const s = pc.connectionState;
+    if (s === "connected") {
+      clearTimeout(giveUp);
+      diag.connect_ms = Math.round(performance.now() - t0);
+      retries = 0;
+      show("stage");
+      $("video").play().catch(() => {});
+      startStats();
+    } else if (s === "failed") {
+      clearTimeout(giveUp);
+      hist.length ? ended() : iceFailed();
+    } else if (s === "disconnected") {
+      setTimeout(() => { if (pc && pc.connectionState !== "connected") ended(); }, 4000);
+    }
+  };
+}
+
+function iceFailed() {
+  const l = diag.local || {}, r = diag.remote || {};
+  const noV6 = !l.srflx_v6 && !l.host_v6_visible;
+  fail("Não foi possível conectar",
+    noV6 ? "Sem IPv6 dos dois lados, e a operadora (CGNAT) bloqueou a conexão direta. O instScreen não usa servidor intermediário, então essa combinação de redes não fecha."
+         : "A conexão direta entre as duas redes foi bloqueada (firewall ou NAT restritivo).",
+    ["Ative o IPv6 no seu roteador. Resolve a maioria dos casos.",
+     "Teste outra rede (ex.: roteador do celular) para confirmar que é a rede.",
+     "Peça para quem transmite ativar o IPv6. Basta um dos dois lados ter."]);
+}
+
+function ended() {
+  // Network blip: reconnect by ourselves a few times before showing the end screen (CP6).
+  if (retries < 3) {
+    retries++;
+    cleanup(); show("connecting");
+    $("connMsg").textContent = `Conexão caiu. Reconectando (${retries}/3)…`;
+    setTimeout(() => connect(myName), 2000 * retries);
+    return;
+  }
+  retries = 0;
+  fail("A transmissão terminou", "Quem transmite parou, te removeu da sala, ou a conexão caiu.", ["Tente de novo se a transmissão ainda estiver ao vivo."]);
+}
+
+function startStats() {
+  prev = null; hist = [];
+  statTimer = setInterval(async () => {
+    if (!pc) return;
+    const rep = await pc.getStats();
+    let v, a, pair, codec;
+    rep.forEach(s => {
+      if (s.type === "inbound-rtp" && s.kind === "video") v = s;
+      if (s.type === "inbound-rtp" && s.kind === "audio") a = s;
+      if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded") pair = s;
+    });
+    if (v && v.codecId) codec = rep.get(v.codecId);
+    const now = performance.now();
+    const kbps = prev && v ? (v.bytesReceived - prev.bytes) * 8 / (now - prev.t) : 0;
+    const rtt = pair && pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : null;
+    const jb = v && v.jitterBufferEmittedCount ? v.jitterBufferDelay / v.jitterBufferEmittedCount * 1000 : 0;
+    const dec = v && v.framesDecoded ? v.totalDecodeTime / v.framesDecoded * 1000 : 0;
+    const lost = v ? v.packetsLost / Math.max(1, v.packetsLost + v.packetsReceived) * 100 : 0;
+    const conceal = a && a.totalSamplesReceived ? a.concealedSamples / a.totalSamplesReceived * 100 : null;
+    if (pair) {
+      const lc = rep.get(pair.localCandidateId), rc = rep.get(pair.remoteCandidateId);
+      const ip6 = rc && (rc.address || "").includes(":");
+      $("route").textContent = "Conexão direta (P2P) · " + (ip6 ? "IPv6" : (rc && rc.candidateType === "host" ? "rede local" : "IPv4"));
+      diag.route = { local: lc && lc.candidateType, remote: rc && rc.candidateType, ipv6: ip6 };
+    }
+    last = {
+      t: new Date().toISOString(), w: v && v.frameWidth, h: v && v.frameHeight, fps: v && v.framesPerSecond,
+      kbps: Math.round(kbps), codec: codec && codec.mimeType, rtt_ms: rtt && Math.round(rtt),
+      latency_est_ms: rtt != null ? Math.round(rtt / 2 + jb + dec) : null,
+      loss_pct: +lost.toFixed(2), freezes: v ? v.freezeCount || 0 : 0, audio_concealed_pct: conceal != null ? +conceal.toFixed(2) : null,
+    };
+    hist.push(last); if (hist.length > 3600) hist.shift();
+    prev = { bytes: v ? v.bytesReceived : 0, t: now };
+    $("overlay").textContent =
+      `${last.w || "?"}×${last.h || "?"} · ${last.fps || 0} fps\n` +
+      `${(last.kbps / 1000).toFixed(1)} Mbps · ${(last.codec || "").replace("video/", "")}\n` +
+      `atraso ~${last.latency_est_ms ?? "?"} ms · rtt ${last.rtt_ms ?? "?"} ms\n` +
+      `perda ${last.loss_pct}% · freezes ${last.freezes}`;
+  }, 1000);
+}
+
+function summary() {
+  const n = hist.length || 1, avg = k => +(hist.reduce((s, x) => s + (x[k] || 0), 0) / n).toFixed(1);
+  const mins = n / 60;
+  return { app: "instscreen-viewer", diag, seconds: hist.length, avg_fps: avg("fps"), avg_kbps: avg("kbps"),
+           avg_latency_est_ms: avg("latency_est_ms"), avg_rtt_ms: avg("rtt_ms"),
+           freezes_per_min: +((last.freezes || 0) / Math.max(mins, 1 / 60)).toFixed(2), last };
+}
+
+async function copy(text, btn) {
+  try { await navigator.clipboard.writeText(text); } catch {
+    const ta = document.createElement("textarea"); ta.value = text; document.body.append(ta); ta.select(); document.execCommand("copy"); ta.remove();
+  }
+  const o = btn.textContent; btn.textContent = "Copiado"; setTimeout(() => btn.textContent = o, 1500);
+}
+$("copyBtn").onclick = () => copy(JSON.stringify(summary(), null, 2), $("copyBtn"));
+$("copyDiag").onclick = () => copy(JSON.stringify(diag, null, 2), $("copyDiag"));
+$("statsBtn").onclick = () => {
+  const on = $("statsBtn").getAttribute("aria-pressed") !== "true";
+  $("statsBtn").setAttribute("aria-pressed", on); $("overlay").hidden = !on;
+};
+$("vol").oninput = e => { $("video").volume = e.target.value / 100; };
+$("fsBtn").onclick = () => document.fullscreenElement ? document.exitFullscreen() : $("stage").requestFullscreen();
+$("video").ondblclick = () => $("fsBtn").click();
+let idle; $("stage").onmousemove = () => { $("stage").classList.remove("idle"); clearTimeout(idle); idle = setTimeout(() => $("stage").classList.add("idle"), 2500); };
+</script>
+<script>
+"use strict";
+// Internet signaling: encrypted SDP through public MQTT-over-WebSocket brokers (must match src/relay.rs).
+// Only the offer/answer travels here; video and audio go P2P.
+const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
+const te = new TextEncoder(), td = new TextDecoder();
+const cat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; };
+function mStr(s) { const b = te.encode(s); return cat(new Uint8Array([b.length >> 8, b.length & 255]), b); }
+function mPkt(h, body) {
+  const len = []; let n = body.length;
+  do { let d = n % 128; n = Math.floor(n / 128); if (n > 0) d |= 128; len.push(d); } while (n > 0);
+  return cat(new Uint8Array([h, ...len]), body);
+}
+const mConnect = id => mPkt(0x10, cat(cat(mStr("MQTT"), new Uint8Array([4, 2, 0, 30])), mStr(id)));
+const mSub = t => mPkt(0x82, cat(cat(new Uint8Array([0, 1]), mStr(t)), new Uint8Array([0])));
+const mPub = (t, p) => mPkt(0x30, cat(mStr(t), p));
+function mNext(st) {
+  const b = st.buf; if (b.length < 2) return null;
+  let len = 0, mul = 1, i = 1, c;
+  do { if (i >= b.length) return null; c = b[i++]; len += (c & 127) * mul; mul *= 128; } while (c & 128);
+  if (b.length < i + len) return null;
+  const p = { type: b[0] >> 4, flags: b[0] & 15, body: b.slice(i, i + len) };
+  st.buf = b.slice(i + len); return p;
+}
+function mqttOpen(url, topic) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, "mqtt"); ws.binaryType = "arraybuffer";
+    const st = { buf: new Uint8Array(0), ws, onpub: null };
+    const t = setTimeout(() => { ws.close(); reject(new Error("timeout " + url)); }, 7000);
+    ws.onopen = () => ws.send(mConnect("isv-" + Math.random().toString(36).slice(2, 12)));
+    ws.onerror = () => { clearTimeout(t); reject(new Error("ws " + url)); };
+    ws.onmessage = e => {
+      st.buf = cat(st.buf, new Uint8Array(e.data)); let p;
+      while ((p = mNext(st))) {
+        if (p.type === 2) ws.send(mSub(topic));
+        else if (p.type === 9) { clearTimeout(t); resolve(st); }
+        else if (p.type === 3 && st.onpub) {
+          const tl = (p.body[0] << 8) | p.body[1]; let o = 2 + tl; if ((p.flags >> 1) & 3) o += 2;
+          st.onpub(p.body.slice(o));
+        }
+      }
+    };
+  });
+}
+async function relayKey(token) {
+  const h = await crypto.subtle.digest("SHA-256", te.encode("instscreen-v1:" + token));
+  return crypto.subtle.importKey("raw", h, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+async function seal(key, plain) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  return cat(iv, new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain)));
+}
+async function unseal(key, data) {
+  try { return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: data.slice(0, 12) }, key, data.slice(12))); }
+  catch { return null; }
+}
+window.relaySignal = async (room, token, body) => {
+  if (!crypto.subtle) throw new Error("navegador sem WebCrypto (abra o link em https)");
+  const key = await relayKey(token);
+  const vid = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, "0")).join("");
+  const env = { v: vid, ts: Math.floor(Date.now() / 1000), body };
+  const sealed = await seal(key, te.encode(JSON.stringify(env)));
+  const tH = `instscreen/v1/${room}/h`, tV = `instscreen/v1/${room}/v/${vid}`;
+  return new Promise((resolve, reject) => {
+    let done = false, fails = 0; const conns = [];
+    const finish = (v, err) => {
+      if (done) return; done = true; clearTimeout(timer);
+      conns.forEach(c => { try { c.ws.close(); } catch {} });
+      err ? reject(err) : resolve(v);
+    };
+    const timer = setTimeout(() => finish(null, new Error("sem resposta de quem transmite")), 20000);
+    for (const url of BROKERS) {
+      mqttOpen(url, tV).then(c => {
+        conns.push(c);
+        if (done) { c.ws.close(); return; }
+        c.onpub = async p => { const plain = await unseal(key, p); if (plain) finish(JSON.parse(td.decode(plain)).res); };
+        c.ws.send(mPub(tH, sealed));
+      }).catch(() => { if (++fails === BROKERS.length) finish(null, new Error("nenhum servidor de sinalização respondeu")); });
+    }
+  });
+};
+</script>
+</body>
+</html>

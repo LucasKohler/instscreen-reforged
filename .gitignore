@@ -1,0 +1,5 @@
+bench/results/*.h264
+bench/results/*.png
+bench/results/*.log
+bench/results/kick_pid.txt
+/target

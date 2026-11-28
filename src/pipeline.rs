@@ -1,0 +1,126 @@
+//! capture (WGC) -> GPU convert (NV12) -> hardware encoder, all on the GPU.
+
+use anyhow::Result;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
+use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
+
+use crate::capture::{Capture, Source};
+use crate::encoder::{EncodedFrame, Encoder, EncoderConfig};
+use crate::gpu::{Converter, Gpu, SendCom, fit_size};
+use crate::stats::Stats;
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Preset {
+    pub height: u32,
+    pub fps: u32,
+    pub kbps: u32,
+}
+
+impl Preset {
+    pub const ALL: [(&'static str, Preset); 4] = [
+        ("720p · 30", Preset { height: 720, fps: 30, kbps: 2500 }),
+        ("720p · 60", Preset { height: 720, fps: 60, kbps: 4000 }),
+        ("1080p · 60", Preset { height: 1080, fps: 60, kbps: 6000 }),
+        ("1440p · 60", Preset { height: 1440, fps: 60, kbps: 10000 }),
+    ];
+}
+
+pub struct VideoPipeline {
+    // Field order = drop order: stop capture + heartbeat first, then drain the encoder.
+    capture: Capture,
+    heartbeat: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    pub encoder: Arc<Encoder>,
+    pub stats: Arc<Stats>,
+    pub out_w: u32,
+    pub out_h: u32,
+}
+
+/// Static screen: repeat the last frame at 5 fps (cheap: GPU encoder only, no capture/convert).
+const HEARTBEAT_100NS: i64 = 2_000_000;
+
+impl Drop for VideoPipeline {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(h) = self.heartbeat.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl VideoPipeline {
+    pub fn start(gpu: Arc<Gpu>, src: &Source, preset: Preset, sink: impl FnMut(&EncodedFrame) + Send + 'static) -> Result<Self> {
+        let stats = Arc::new(Stats::default());
+        let (src_w, src_h) = crate::capture::source_size(src)?;
+        let (out_w, out_h) = fit_size(src_w, src_h, preset.height);
+        let cfg = EncoderConfig { width: out_w, height: out_h, fps: preset.fps, bitrate: preset.kbps * 1000 };
+        let st = stats.clone();
+        let mut sink = sink;
+        let encoder = Arc::new(Encoder::start(&gpu.device, cfg, move |f| {
+            st.on_encoded(f.data.len(), f.encode_ms, f.keyframe);
+            sink(&f);
+        })?);
+
+        let conv = Mutex::new(Converter::new(&gpu, src_w, src_h, out_w, out_h, preset.fps)?);
+        let enc2 = encoder.clone();
+        let st2 = stats.clone();
+        // Last converted frame: re-sent when the screen is static so new viewers still get a keyframe.
+        let last: Arc<Mutex<Option<(SendCom<ID3D11Texture2D>, i64)>>> = Arc::new(Mutex::new(None));
+        let last2 = last.clone();
+        let g = gpu.clone();
+        let mut prio_set = false;
+        let on_frame = Box::new(move |tex: &ID3D11Texture2D, t: i64| {
+            if !prio_set {
+                crate::prio::below_normal("Capture");
+                prio_set = true;
+            }
+            st2.captured.fetch_add(1, Relaxed);
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { tex.GetDesc(&mut desc) };
+            let mut c = conv.lock().unwrap();
+            if desc.Width != c.in_w || desc.Height != c.in_h {
+                match Converter::new(&g, desc.Width, desc.Height, out_w, out_h, preset.fps) {
+                    Ok(n) => *c = n,
+                    Err(e) => {
+                        eprintln!("[pipeline] resize falhou: {e:#}");
+                        return;
+                    }
+                }
+            }
+            match c.convert(tex) {
+                Ok(nv12) => {
+                    *last2.lock().unwrap() = Some((SendCom(nv12.clone()), t));
+                    enc2.push(nv12, t)
+                }
+                Err(e) => eprintln!("[pipeline] convert: {e:#}"),
+            }
+        });
+        let capture = Capture::start(&gpu, src, preset.fps, on_frame)?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop2, enc3) = (stop.clone(), encoder.clone());
+        let heartbeat = std::thread::Builder::new().name("instscreen-heartbeat".into()).spawn(move || {
+            crate::prio::below_normal("Capture");
+            while !stop2.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let now = crate::rtc::qpc_now_100ns();
+                let mut g = last.lock().unwrap();
+                if let Some((tex, t)) = g.as_mut() {
+                    if now - *t > HEARTBEAT_100NS {
+                        *t = now;
+                        enc3.push(tex.0.clone(), now);
+                    }
+                }
+            }
+        })?;
+        Ok(Self { capture, heartbeat: Some(heartbeat), stop, encoder, stats, out_w, out_h })
+    }
+
+    pub fn source_closed(&self) -> bool {
+        self.capture.closed.load(Relaxed)
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.encoder.dropped.load(Relaxed)
+    }
+}

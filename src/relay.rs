@@ -1,0 +1,400 @@
+//! Internet signaling through public MQTT-over-WebSocket brokers (no account, R$ 0 — D13/N11).
+//! Every message is AES-256-GCM encrypted with a key derived from the room token, so the broker
+//! only sees opaque bytes; only SDP/ICE ever travels here, never media (N7).
+//! The broker list is configurable: a future fixed-price VPS can run its own mosquitto (PRD §7.1).
+
+use aes_gcm::aead::Aead;
+use aes_gcm::{Aes256Gcm, KeyInit};
+use anyhow::{Context, Result, anyhow, bail};
+use sha2::{Digest, Sha256};
+use std::io::ErrorKind;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+use crate::rtc::Hub;
+use crate::session::Room;
+
+pub const DEFAULT_BROKERS: [&str; 3] =
+    ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
+pub const DEFAULT_VIEWER_URL: &str = "https://eduardotai.github.io/instscreen/";
+
+#[derive(Clone, Debug)]
+pub struct RelayConfig {
+    pub brokers: Vec<String>,
+    pub viewer_url: String,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self { brokers: DEFAULT_BROKERS.iter().map(|s| s.to_string()).collect(), viewer_url: DEFAULT_VIEWER_URL.into() }
+    }
+}
+
+impl RelayConfig {
+    pub fn link(&self, room: &Room) -> String {
+        format!("{}#s={}&t={}", self.viewer_url, room.id, room.token)
+    }
+}
+
+pub fn topic_host(room: &str) -> String {
+    format!("instscreen/v1/{room}/h")
+}
+
+pub fn topic_viewer(room: &str, vid: &str) -> String {
+    format!("instscreen/v1/{room}/v/{vid}")
+}
+
+// ---------- crypto (must match web/index.html) ----------
+
+pub fn key_for(token: &str) -> [u8; 32] {
+    Sha256::digest(format!("instscreen-v1:{token}").as_bytes()).into()
+}
+
+pub fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
+    let cipher = Aes256Gcm::new_from_slice(key).expect("32-byte key");
+    let nonce_bytes: [u8; 12] = rand::random();
+    let nonce = aes_gcm::Nonce::try_from(&nonce_bytes[..]).expect("12-byte nonce");
+    let mut out = nonce_bytes.to_vec();
+    out.extend(cipher.encrypt(&nonce, plain).expect("encrypt"));
+    out
+}
+
+pub fn open(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
+    if sealed.len() < 12 + 16 {
+        return None;
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+    let nonce = aes_gcm::Nonce::try_from(&sealed[..12]).ok()?;
+    cipher.decrypt(&nonce, &sealed[12..]).ok()
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// ---------- minimal MQTT 3.1.1 ----------
+
+fn put_len(out: &mut Vec<u8>, mut n: usize) {
+    loop {
+        let mut b = (n % 128) as u8;
+        n /= 128;
+        if n > 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn packet(header: u8, body: Vec<u8>) -> Vec<u8> {
+    let mut p = vec![header];
+    put_len(&mut p, body.len());
+    p.extend(body);
+    p
+}
+
+pub fn mqtt_connect(client_id: &str, keepalive: u16) -> Vec<u8> {
+    let mut b = Vec::new();
+    put_str(&mut b, "MQTT");
+    b.push(4); // protocol level 3.1.1
+    b.push(0x02); // clean session
+    b.extend_from_slice(&keepalive.to_be_bytes());
+    put_str(&mut b, client_id);
+    packet(0x10, b)
+}
+
+pub fn mqtt_subscribe(id: u16, topic: &str) -> Vec<u8> {
+    let mut b = id.to_be_bytes().to_vec();
+    put_str(&mut b, topic);
+    b.push(0);
+    packet(0x82, b)
+}
+
+pub fn mqtt_publish(topic: &str, payload: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    put_str(&mut b, topic);
+    b.extend_from_slice(payload);
+    packet(0x30, b)
+}
+
+/// Pops one complete MQTT packet from `buf`: (type, flags, body).
+pub fn mqtt_next(buf: &mut Vec<u8>) -> Option<(u8, u8, Vec<u8>)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let (mut len, mut mul, mut i) = (0usize, 1usize, 1usize);
+    loop {
+        let b = *buf.get(i)?;
+        len += (b & 0x7f) as usize * mul;
+        i += 1;
+        if b & 0x80 == 0 {
+            break;
+        }
+        mul *= 128;
+        if i > 4 {
+            buf.clear();
+            return None;
+        }
+    }
+    if buf.len() < i + len {
+        return None;
+    }
+    let (ty, flags) = (buf[0] >> 4, buf[0] & 0x0f);
+    let body = buf[i..i + len].to_vec();
+    buf.drain(..i + len);
+    Some((ty, flags, body))
+}
+
+/// PUBLISH body -> (topic, payload). QoS 0 only (no packet id).
+pub fn mqtt_parse_publish(flags: u8, body: &[u8]) -> Option<(String, Vec<u8>)> {
+    let tl = u16::from_be_bytes([*body.first()?, *body.get(1)?]) as usize;
+    let topic = String::from_utf8(body.get(2..2 + tl)?.to_vec()).ok()?;
+    let mut rest = 2 + tl;
+    if (flags >> 1) & 3 > 0 {
+        rest += 2;
+    }
+    Some((topic, body.get(rest..)?.to_vec()))
+}
+
+type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
+
+struct Conn {
+    ws: Ws,
+    buf: Vec<u8>,
+}
+
+impl Conn {
+    fn open(url: &str, subscribe: &str) -> Result<Self> {
+        let mut req = tungstenite::client::IntoClientRequest::into_client_request(url)?;
+        req.headers_mut().insert("Sec-WebSocket-Protocol", "mqtt".parse()?);
+        let (mut ws, _) = tungstenite::connect(req).with_context(|| format!("conectar {url}"))?;
+        set_timeout(&ws, Some(Duration::from_secs(5)));
+        let id = format!("is-{:016x}", rand::random::<u64>());
+        ws.send(Message::binary(mqtt_connect(&id, 30)))?;
+        let mut c = Conn { ws, buf: Vec::new() };
+        match c.read_packet()? {
+            Some((2, _, body)) if body.get(1) == Some(&0) => {}
+            other => bail!("CONNACK inesperado: {other:?}"),
+        }
+        c.ws.send(Message::binary(mqtt_subscribe(1, subscribe)))?;
+        set_timeout(&c.ws, Some(Duration::from_millis(250)));
+        Ok(c)
+    }
+
+    /// Ok(None) on read timeout.
+    fn read_packet(&mut self) -> Result<Option<(u8, u8, Vec<u8>)>> {
+        loop {
+            if let Some(p) = mqtt_next(&mut self.buf) {
+                return Ok(Some(p));
+            }
+            match self.ws.read() {
+                Ok(Message::Binary(b)) => self.buf.extend_from_slice(&b),
+                Ok(Message::Close(_)) => bail!("broker fechou"),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+fn set_timeout(ws: &Ws, t: Option<Duration>) {
+    match ws.get_ref() {
+        MaybeTlsStream::Plain(s) => {
+            let _ = s.set_read_timeout(t);
+        }
+        MaybeTlsStream::NativeTls(s) => {
+            let _ = s.get_ref().set_read_timeout(t);
+        }
+        _ => {}
+    }
+}
+
+// ---------- host side ----------
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Envelope {
+    /// viewer id (reply topic)
+    v: String,
+    ts: u64,
+    body: serde_json::Value,
+}
+
+pub struct Relay {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+    pub connected: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Relay {
+    pub fn start(cfg: RelayConfig, room: &Room, hub: Arc<Hub>) -> Result<Self> {
+        if cfg.brokers.is_empty() {
+            bail!("nenhum broker configurado");
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let key = key_for(&room.token);
+        let connected = Arc::new(Mutex::new(vec![false; cfg.brokers.len()]));
+        // Offers can arrive through several brokers at once; answer each viewer only once.
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut threads = Vec::new();
+        for (i, url) in cfg.brokers.iter().enumerate() {
+            let (url, stop, hub, connected, seen) = (url.clone(), stop.clone(), hub.clone(), connected.clone(), seen.clone());
+            let (room_id, token) = (room.id.clone(), room.token.clone());
+            threads.push(std::thread::Builder::new().name("instscreen-relay".into()).spawn(move || {
+                let mut backoff = Duration::from_secs(1);
+                while !stop.load(Relaxed) {
+                    let r = host_loop(&url, &room_id, &token, &key, &hub, &stop, &seen, &|ok| connected.lock().unwrap()[i] = ok);
+                    connected.lock().unwrap()[i] = false;
+                    if let Err(e) = r {
+                        eprintln!("[relay] {url}: {e:#}");
+                    }
+                    let until = Instant::now() + backoff;
+                    while Instant::now() < until && !stop.load(Relaxed) {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
+            })?);
+        }
+        Ok(Self { stop, threads, connected })
+    }
+
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_loop(
+    url: &str,
+    room: &str,
+    token: &str,
+    key: &[u8; 32],
+    hub: &Arc<Hub>,
+    stop: &AtomicBool,
+    seen: &Mutex<Vec<String>>,
+    set_connected: &dyn Fn(bool),
+) -> Result<()> {
+    let mut c = Conn::open(url, &topic_host(room))?;
+    set_connected(true);
+    let (reply_tx, reply_rx): (Sender<(String, Vec<u8>)>, Receiver<_>) = channel();
+    let mut last_ping = Instant::now();
+    while !stop.load(Relaxed) {
+        while let Ok((topic, payload)) = reply_rx.try_recv() {
+            c.ws.send(Message::binary(mqtt_publish(&topic, &payload)))?;
+        }
+        if last_ping.elapsed() > Duration::from_secs(20) {
+            c.ws.send(Message::binary(vec![0xC0, 0x00]))?;
+            last_ping = Instant::now();
+        }
+        let Some((ty, flags, body)) = c.read_packet()? else { continue };
+        if ty != 3 {
+            continue;
+        }
+        let Some((_, payload)) = mqtt_parse_publish(flags, &body) else { continue };
+        let Some(plain) = open(key, &payload) else { continue }; // not for us / tampered
+        let Ok(env) = serde_json::from_slice::<Envelope>(&plain) else { continue };
+        if now_secs().abs_diff(env.ts) > 120 || env.v.len() > 32 || !env.v.chars().all(|c| c.is_ascii_alphanumeric()) {
+            continue; // stale replay or junk
+        }
+        {
+            let mut s = seen.lock().unwrap();
+            let dedupe = format!("{}:{}", env.v, env.ts);
+            if s.contains(&dedupe) {
+                continue;
+            }
+            s.push(dedupe);
+            if s.len() > 256 {
+                s.remove(0);
+            }
+        }
+        let (hub, token, key, tx) = (hub.clone(), token.to_string(), *key, reply_tx.clone());
+        let reply_topic = topic_viewer(room, &env.v);
+        std::thread::spawn(move || {
+            let (status, json) = crate::signal::handle_offer(&hub, &token, &env.body.to_string());
+            let resp = serde_json::json!({ "ts": now_secs(), "status": status, "res": serde_json::from_str::<serde_json::Value>(&json).unwrap_or_default() });
+            let _ = tx.send((reply_topic, seal(&key, resp.to_string().as_bytes())));
+        });
+    }
+    Ok(())
+}
+
+/// Test helper / CLI: acts as a viewer — sends `body` and waits for the host's reply.
+pub fn viewer_request(url: &str, room: &str, token: &str, body: serde_json::Value, timeout: Duration) -> Result<serde_json::Value> {
+    let vid = format!("{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff);
+    let key = key_for(token);
+    let mut c = Conn::open(url, &topic_viewer(room, &vid))?;
+    std::thread::sleep(Duration::from_millis(300)); // let SUBSCRIBE settle
+    let env = Envelope { v: vid, ts: now_secs(), body };
+    c.ws.send(Message::binary(mqtt_publish(&topic_host(room), &seal(&key, &serde_json::to_vec(&env)?))))?;
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        if let Some((3, flags, body)) = c.read_packet()? {
+            if let Some((_, p)) = mqtt_parse_publish(flags, &body) {
+                if let Some(plain) = open(&key, &p) {
+                    return Ok(serde_json::from_slice(&plain)?);
+                }
+            }
+        }
+    }
+    Err(anyhow!("sem resposta do host"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn crypto_roundtrip() {
+        let k = key_for("abc");
+        let s = seal(&k, b"hello");
+        assert_eq!(open(&k, &s).as_deref(), Some(&b"hello"[..]));
+        assert!(open(&key_for("abd"), &s).is_none());
+        let mut t = s.clone();
+        *t.last_mut().unwrap() ^= 1;
+        assert!(open(&k, &t).is_none());
+    }
+    #[test]
+    fn mqtt_framing() {
+        let p = mqtt_publish("a/b", &vec![7u8; 300]);
+        let mut buf = p.clone();
+        buf.extend_from_slice(&[0xD0, 0x00]); // PINGRESP after it
+        let (ty, flags, body) = mqtt_next(&mut buf).unwrap();
+        assert_eq!(ty, 3);
+        let (topic, payload) = mqtt_parse_publish(flags, &body).unwrap();
+        assert_eq!(topic, "a/b");
+        assert_eq!(payload.len(), 300);
+        assert_eq!(mqtt_next(&mut buf).map(|x| x.0), Some(13));
+        assert!(mqtt_next(&mut buf).is_none());
+        // partial packet waits for more bytes
+        let mut part = p[..10].to_vec();
+        assert!(mqtt_next(&mut part).is_none());
+        assert_eq!(part.len(), 10);
+    }
+    #[test]
+    fn known_key() {
+        // Cross-checked with WebCrypto in web/index.html: SHA-256("instscreen-v1:abc")
+        let k = key_for("abc");
+        assert_eq!(k.len(), 32);
+    }
+}

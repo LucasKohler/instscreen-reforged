@@ -1,0 +1,262 @@
+//! Audio: WASAPI loopback (whole system, system minus one app, or one app only) -> Opus -> hub (D2).
+//! "Sistema sem o Discord" avoids sending your own Discord voice chat back to your friends.
+
+use anyhow::{Context, Result, anyhow, bail};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Diagnostics::ToolHelp::*;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Variant::VT_BLOB;
+use windows::core::{Interface, implement};
+
+use crate::rtc::Hub;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum AudioMode {
+    Off,
+    /// Everything you hear.
+    System,
+    /// Everything except one app's process tree (e.g. Discord voice).
+    SystemExcept { pid: u32, name: String },
+    /// Only one app's process tree (e.g. the game).
+    App { pid: u32, name: String },
+}
+
+impl AudioMode {
+    /// Default: whole system minus Discord when it's running (no voice echo), else whole system.
+    pub fn default_auto() -> Self {
+        match discord_pid() {
+            Some(pid) => AudioMode::SystemExcept { pid, name: "Discord".into() },
+            None => AudioMode::System,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            AudioMode::Off => "Sem áudio".into(),
+            AudioMode::System => "Todo o sistema".into(),
+            AudioMode::SystemExcept { name, .. } => format!("Sistema sem o {name}"),
+            AudioMode::App { name, .. } => format!("Só {name}"),
+        }
+    }
+}
+
+const RATE: u32 = 48_000;
+const FRAME: usize = 960; // 20 ms
+
+pub struct AudioCapture {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioCapture {
+    pub fn start(mode: AudioMode, hub: Arc<Hub>) -> Result<Option<Self>> {
+        if mode == AudioMode::Off {
+            return Ok(None);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        let thread = std::thread::Builder::new().name("instscreen-audio".into()).spawn(move || {
+            crate::prio::below_normal("Audio");
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let client = match open_client(&mode) {
+                Ok(c) => {
+                    let _ = ready_tx.send(Ok(()));
+                    c
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            if let Err(e) = run(client, hub, &s2) {
+                eprintln!("[audio] parou: {e:#}");
+            }
+        })?;
+        ready_rx.recv().map_err(|_| anyhow!("thread de áudio morreu"))??;
+        Ok(Some(Self { stop, thread: Some(thread) }))
+    }
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn wave_format() -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
+        nChannels: 2,
+        nSamplesPerSec: RATE,
+        nAvgBytesPerSec: RATE * 8,
+        nBlockAlign: 8,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Activated(HANDLE);
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(&self, _op: windows_core::Ref<IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        unsafe { SetEvent(self.0) }
+    }
+}
+
+fn open_client(mode: &AudioMode) -> Result<(IAudioClient, HANDLE)> {
+    unsafe {
+        let event = CreateEventW(None, false, false, None)?;
+        let fmt = wave_format();
+        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let client: IAudioClient = match mode {
+            AudioMode::System => {
+                let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).context("sem saída de áudio")?;
+                dev.Activate(CLSCTX_ALL, None)?
+            }
+            AudioMode::SystemExcept { pid, .. } | AudioMode::App { pid, .. } => {
+                let loopback_mode = if matches!(mode, AudioMode::App { .. }) {
+                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                } else {
+                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                };
+                let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+                    ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                    Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                        ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                            TargetProcessId: *pid,
+                            ProcessLoopbackMode: loopback_mode,
+                        },
+                    },
+                };
+                let mut pv = PROPVARIANT::default();
+                {
+                    let inner = &mut *pv.Anonymous.Anonymous;
+                    inner.vt = VT_BLOB;
+                    inner.Anonymous.blob.cbSize = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32;
+                    inner.Anonymous.blob.pBlobData = &params as *const _ as *mut u8;
+                }
+                let done = CreateEventW(None, false, false, None)?;
+                let handler: IActivateAudioInterfaceCompletionHandler = Activated(done).into();
+                let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&pv), &handler)?;
+                let w = WaitForSingleObject(done, 5000);
+                // The blob points at `params` on our stack: don't let PROPVARIANT's Drop free it.
+                std::mem::forget(pv);
+                let _ = CloseHandle(done);
+                if w != WAIT_OBJECT_0 {
+                    bail!("ativação do loopback por processo expirou");
+                }
+                let mut hr = windows::core::HRESULT(0);
+                let mut iface = None;
+                op.GetActivateResult(&mut hr, &mut iface)?;
+                hr.ok().context("loopback por processo não suportado (Windows 10 2004+ necessário)")?;
+                iface.ok_or_else(|| anyhow!("sem IAudioClient"))?.cast()?
+            }
+            AudioMode::Off => unreachable!(),
+        };
+        // 100 ms buffer: plenty for a 10-20 ms poll, tiny latency cost.
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &fmt, None).context("IAudioClient::Initialize")?;
+        client.SetEventHandle(event)?;
+        Ok((client, event))
+    }
+}
+
+fn run((client, event): (IAudioClient, HANDLE), hub: Arc<Hub>, stop: &AtomicBool) -> Result<()> {
+    let capture: IAudioCaptureClient = unsafe { client.GetService()? };
+    let mut enc = rusty_opus::OpusEncoder::new(RATE as i32, 2, rusty_opus::Application::Audio).map_err(|e| anyhow!("opus: {e:?}"))?;
+    enc.bitrate_bps = 128_000;
+    unsafe { client.Start()? };
+    let mut pcm: Vec<f32> = Vec::with_capacity(FRAME * 8);
+    let mut packet = vec![0u8; 4000];
+    let mut rtp: u64 = 0;
+    let mut last_emit = Instant::now();
+    while !stop.load(Relaxed) {
+        unsafe {
+            let _ = WaitForSingleObject(event, 20);
+            loop {
+                let n = capture.GetNextPacketSize()?;
+                if n == 0 {
+                    break;
+                }
+                let mut data = std::ptr::null_mut();
+                let mut frames = 0u32;
+                let mut flags = 0u32;
+                capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                let samples = frames as usize * 2;
+                if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
+                    pcm.extend(std::iter::repeat_n(0.0, samples));
+                } else {
+                    pcm.extend_from_slice(std::slice::from_raw_parts(data as *const f32, samples));
+                }
+                capture.ReleaseBuffer(frames)?;
+            }
+        }
+        // Loopback delivers nothing while nothing plays: keep the stream alive with silence.
+        if pcm.is_empty() && last_emit.elapsed() > Duration::from_millis(30) {
+            pcm.extend(std::iter::repeat_n(0.0, FRAME * 2));
+        }
+        // Drift guard: never let more than 200 ms pile up (latency over completeness).
+        if pcm.len() > FRAME * 2 * 10 {
+            let excess = pcm.len() - FRAME * 2 * 2;
+            pcm.drain(..excess - excess % (FRAME * 2));
+        }
+        while pcm.len() >= FRAME * 2 {
+            let len = enc.encode(&pcm[..FRAME * 2], FRAME, &mut packet).map_err(|e| anyhow!("opus: {e:?}"))?;
+            pcm.drain(..FRAME * 2);
+            hub.send_audio(&packet[..len], rtp);
+            rtp += FRAME as u64;
+            last_emit = Instant::now();
+        }
+    }
+    unsafe {
+        let _ = client.Stop();
+        let _ = CloseHandle(event);
+    }
+    Ok(())
+}
+
+/// All processes: (pid, parent pid, exe name).
+pub fn processes() -> Vec<(u32, u32, String)> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                let name = String::from_utf16_lossy(&e.szExeFile).trim_end_matches('\0').to_string();
+                out.push((e.th32ProcessID, e.th32ParentProcessID, name));
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// Root process of a multi-process app: the instance of `exe` whose parent isn't also `exe`.
+pub fn root_pid(exe: &str) -> Option<u32> {
+    let ps = processes();
+    let is = |pid: u32| ps.iter().any(|(p, _, n)| *p == pid && n.eq_ignore_ascii_case(exe));
+    ps.iter().find(|(_, parent, n)| n.eq_ignore_ascii_case(exe) && !is(*parent)).map(|(p, _, _)| *p)
+}
+
+pub fn discord_pid() -> Option<u32> {
+    ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"].iter().find_map(|e| root_pid(e))
+}

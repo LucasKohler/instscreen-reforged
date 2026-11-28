@@ -1,0 +1,231 @@
+//! Windows.Graphics.Capture: monitor/window capture without hooks or injection (N1).
+
+use anyhow::{Context, Result, anyhow};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use windows::Foundation::{TimeSpan, TypedEventHandler};
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
+use windows::core::BOOL;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
+use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{IInspectable, Interface};
+
+use crate::gpu::Gpu;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    Monitor { index: usize, name: String, w: u32, h: u32 },
+    Window { hwnd: isize, title: String },
+}
+
+impl Source {
+    pub fn label(&self) -> String {
+        match self {
+            Source::Monitor { index, w, h, .. } => format!("Monitor {} · {w}×{h}", index + 1),
+            Source::Window { title, .. } => title.clone(),
+        }
+    }
+}
+
+pub fn monitors() -> Vec<(HMONITOR, Source)> {
+    unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let v = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+        v.push(m);
+        TRUE
+    }
+    let mut list: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut list as *mut _ as isize));
+    }
+    let mut out: Vec<(HMONITOR, Source, bool)> = list
+        .into_iter()
+        .map(|m| {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            unsafe {
+                let _ = GetMonitorInfoW(m, &mut info as *mut _ as *mut MONITORINFO);
+            }
+            let r = info.monitorInfo.rcMonitor;
+            let name = String::from_utf16_lossy(&info.szDevice).trim_end_matches('\0').to_string();
+            let primary = info.monitorInfo.dwFlags & 1 != 0;
+            let src = Source::Monitor { index: 0, name, w: (r.right - r.left) as u32, h: (r.bottom - r.top) as u32 };
+            (m, src, primary)
+        })
+        .collect();
+    out.sort_by_key(|(_, _, primary)| !primary); // primary first = "Monitor 1"
+    out.into_iter()
+        .enumerate()
+        .map(|(i, (m, mut s, _))| {
+            if let Source::Monitor { index, .. } = &mut s {
+                *index = i;
+            }
+            (m, s)
+        })
+        .collect()
+}
+
+pub fn windows_list() -> Vec<Source> {
+    unsafe extern "system" fn cb(hwnd: HWND, data: LPARAM) -> BOOL {
+        let v = unsafe { &mut *(data.0 as *mut Vec<Source>) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).map(|h| !h.is_invalid()).unwrap_or(false) {
+                return TRUE;
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOOLWINDOW.0 != 0 {
+                return TRUE;
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+            if cloaked != 0 {
+                return TRUE;
+            }
+            let mut buf = [0u16; 256];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if n > 0 {
+                let title = String::from_utf16_lossy(&buf[..n as usize]);
+                if title != "Program Manager" {
+                    v.push(Source::Window { hwnd: hwnd.0 as isize, title });
+                }
+            }
+        }
+        TRUE
+    }
+    let mut v = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
+fn item_for(src: &Source) -> Result<GraphicsCaptureItem> {
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    unsafe {
+        match src {
+            Source::Monitor { index, .. } => {
+                let (m, _) = monitors().into_iter().nth(*index).ok_or_else(|| anyhow!("monitor {index} não existe"))?;
+                Ok(interop.CreateForMonitor(m)?)
+            }
+            Source::Window { hwnd, .. } => Ok(interop.CreateForWindow(HWND(*hwnd as _))?),
+        }
+    }
+}
+
+/// Frame limiter with an accumulator: `due` advances by exactly one interval per accepted frame,
+/// so jittery sources average the target rate instead of snapping to coarser multiples.
+fn limiter_accept(due: &AtomicI64, t: i64, interval: i64) -> bool {
+    let tolerance = interval / 8;
+    let d = due.load(Ordering::Relaxed);
+    if t + tolerance < d {
+        return false;
+    }
+    // Fell far behind (static screen, pause): restart the schedule from now.
+    let next = if t - d > interval { t + interval } else { d + interval };
+    due.store(next, Ordering::Relaxed);
+    true
+}
+
+pub fn source_size(src: &Source) -> Result<(u32, u32)> {
+    let s = item_for(src)?.Size()?;
+    Ok((s.Width as u32, s.Height as u32))
+}
+
+/// Called on the WGC thread for each new frame: texture + capture time in 100 ns units (QPC-based).
+pub type OnFrame = Box<dyn FnMut(&ID3D11Texture2D, i64) + Send>;
+
+pub struct Capture {
+    session: GraphicsCaptureSession,
+    pool: Direct3D11CaptureFramePool,
+    pub closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Capture {
+    pub fn start(gpu: &Gpu, src: &Source, fps: u32, on_frame: OnFrame) -> Result<Self> {
+        let item = item_for(src).context("não foi possível capturar essa fonte")?;
+        let size = item.Size()?;
+        let dxgi: IDXGIDevice = gpu.device.cast()?;
+        let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
+        let d3d: IDirect3DDevice = inspectable.cast()?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+
+        // Software frame limiter on top of MinUpdateInterval (older Windows ignores it): never
+        // capture at 240 Hz to send 60 (PRD §7 "Regras de desempenho").
+        let interval = 10_000_000 / fps as i64;
+        let last = Arc::new(AtomicI64::new(0));
+        let on_frame = Arc::new(Mutex::new(on_frame));
+        let size_cell = Arc::new(Mutex::new(size));
+        let d3d_cb = crate::gpu::SendCom(d3d.clone());
+        pool.FrameArrived(&TypedEventHandler::new(move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
+            let d3d_cb = &d3d_cb; // capture the whole SendCom, not its non-Send field (edition 2024)
+            let Some(pool) = pool.as_ref() else { return Ok(()) };
+            let frame = pool.TryGetNextFrame()?;
+            let t = frame.SystemRelativeTime()?.Duration;
+            let cs = frame.ContentSize()?;
+            {
+                let mut s = size_cell.lock().unwrap();
+                if cs.Width != s.Width || cs.Height != s.Height {
+                    // Window resized: recreate buffers; the frame keeps the old size this time.
+                    *s = cs;
+                    pool.Recreate(&d3d_cb.0, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, cs)?;
+                }
+            }
+            if !limiter_accept(&last, t, interval) {
+                return Ok(());
+            }
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+            let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
+            (on_frame.lock().unwrap())(&tex, t);
+            Ok(())
+        }))?;
+
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed2 = closed.clone();
+        item.Closed(&TypedEventHandler::new(move |_, _| {
+            closed2.store(true, Ordering::SeqCst);
+            Ok(())
+        }))?;
+
+        let session = pool.CreateCaptureSession(&item)?;
+        let _ = session.SetIsBorderRequired(false);
+        // Below the target on purpose: a game presenting on a 5 ms grid with a 16.7 ms minimum
+        // would yield frames every 20 ms (50 fps). Our limiter does the exact decimation.
+        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: interval * 3 / 4 });
+        session.SetIsCursorCaptureEnabled(true)?;
+        session.StartCapture()?;
+        Ok(Self { session, pool, closed })
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn limiter_60_from_200hz() {
+        let due = AtomicI64::new(0);
+        let interval = 10_000_000 / 60;
+        let accepted = (0..2000).filter(|i| limiter_accept(&due, i * 50_000, interval)).count(); // 10 s at 200 Hz
+        assert!((595..=605).contains(&accepted), "{accepted}");
+    }
+    #[test]
+    fn limiter_passes_60hz() {
+        let due = AtomicI64::new(0);
+        let interval = 10_000_000 / 60;
+        let accepted = (0..600).filter(|i| limiter_accept(&due, i * interval + (i % 3) * 5_000, interval)).count();
+        assert!(accepted >= 598, "{accepted}");
+    }
+}
