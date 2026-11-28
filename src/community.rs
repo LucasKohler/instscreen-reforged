@@ -107,15 +107,16 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
 
 /// Seals one message for the room. Long text is cut until the box fits one packet.
 pub fn seal_text(key: &[u8; 32], name: &str, text: &str) -> String {
-    seal_msg(key, name, text, None)
+    seal_msg(key, name, text, None, None)
 }
 
-/// A message with an optional attachment (its name and size stay inside the box).
+/// A message with an optional attachment and link preview (all inside the box).
 pub fn seal_msg(
     key: &[u8; 32],
     name: &str,
     text: &str,
     file: Option<&crate::files::FileRef>,
+    embed: Option<&crate::preview::Embed>,
 ) -> String {
     let name = clean(name, MAX_NAME);
     let mut text: String = clean(text, MAX_TEXT);
@@ -123,31 +124,50 @@ pub fn seal_msg(
         name: clean(&f.name.replace('\n', " "), 60),
         ..f.clone()
     });
+    let mut embed = embed.cloned();
     loop {
         let mut v = json!({ "n": name, "t": text });
         if let Some(f) = &file {
             v["f"] = json!(f);
         }
+        if let Some(e) = &embed {
+            v["e"] = json!(e);
+        }
         let sealed = hex(&crate::relay::seal(key, v.to_string().as_bytes()));
-        if sealed.len() <= MAX_SEALED || text.is_empty() {
+        if sealed.len() <= MAX_SEALED {
             return sealed;
         }
-        let keep = text.chars().count() * 9 / 10;
-        text = text.chars().take(keep).collect();
+        // Too big for one packet: shorten the text, then the preview's description and title.
+        if !text.is_empty() {
+            let keep = text.chars().count() * 9 / 10;
+            text = text.chars().take(keep).collect();
+            continue;
+        }
+        let half = |s: &str| s.chars().take(s.chars().count() / 2).collect::<String>();
+        match embed.as_mut() {
+            Some(e) if !e.d.is_empty() => e.d = half(&e.d),
+            Some(e) if !e.ti.is_empty() => e.ti = half(&e.ti),
+            Some(_) => embed = None,
+            None => return sealed,
+        }
     }
 }
 
 /// (name, text) of a sealed message, None if it isn't for this room.
 #[cfg(test)]
 pub fn open_text(key: &[u8; 32], sealed: &str) -> Option<(String, String)> {
-    open_msg(key, sealed).map(|(n, t, _)| (n, t))
+    open_msg(key, sealed).map(|o| (o.name, o.text))
 }
 
-/// (name, text, attachment) of a sealed message.
-pub fn open_msg(
-    key: &[u8; 32],
-    sealed: &str,
-) -> Option<(String, String, Option<crate::files::FileRef>)> {
+/// A sealed message, opened.
+pub struct Opened {
+    pub name: String,
+    pub text: String,
+    pub file: Option<crate::files::FileRef>,
+    pub embed: Option<crate::preview::Embed>,
+}
+
+pub fn open_msg(key: &[u8; 32], sealed: &str) -> Option<Opened> {
     let v: Value = serde_json::from_slice(&crate::relay::open(key, &unhex(sealed)?)?).ok()?;
     let name = match clean(v["n"].as_str()?, MAX_NAME) {
         n if n.is_empty() => "Amigo".to_string(),
@@ -164,7 +184,15 @@ pub fn open_msg(
             },
             ..f
         });
-    Some((name, clean(v["t"].as_str()?, MAX_TEXT), file))
+    let embed = serde_json::from_value::<crate::preview::Embed>(v["e"].clone())
+        .ok()
+        .and_then(|e| e.sanitized());
+    Some(Opened {
+        name,
+        text: clean(v["t"].as_str()?, MAX_TEXT),
+        file,
+        embed,
+    })
 }
 
 /// Public id derived from a person's secret `auth`: others see it, nobody can derive `auth` back.
@@ -438,12 +466,26 @@ mod tests {
             name: "..\\..\\x.png\n".repeat(20),
             size: 10,
         };
-        let s = seal_msg(&KEY, "Bia", &"t".repeat(450), Some(&f));
+        let s = seal_msg(&KEY, "Bia", &"t".repeat(450), Some(&f), None);
         assert!(s.len() <= MAX_SEALED, "an attachment still fits one packet");
-        let (_, _, back) = open_msg(&KEY, &s).unwrap();
+        let back = open_msg(&KEY, &s).unwrap().file;
         let back = back.unwrap();
         assert_eq!((back.id.as_str(), back.size), ("0102030405060708", 10));
         assert!(!back.name.contains(['\\', '/', '\n']), "never a path");
+        let e = crate::preview::Embed {
+            u: format!("https://a.com/{}", "x".repeat(280)),
+            s: "é".repeat(40),
+            ti: "😀".repeat(100),
+            d: "ç".repeat(160),
+            img: Some(f.clone()),
+        };
+        let s = seal_msg(&KEY, "Bia", "", None, Some(&e));
+        assert!(
+            s.len() <= MAX_SEALED,
+            "a big preview is shortened, not dropped"
+        );
+        let back = open_msg(&KEY, &s).unwrap().embed.unwrap();
+        assert_eq!((back.u, back.img.is_some()), (e.u, true));
     }
 
     #[test]

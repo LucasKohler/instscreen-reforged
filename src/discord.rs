@@ -67,7 +67,7 @@ fn get(local: Option<SocketAddr>, token: &str, path: &str) -> Result<(u16, Value
 }
 
 /// Status and body of an HTTP/1.1 response (plain or chunked).
-fn parse_http(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
+pub(crate) fn parse_http(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")

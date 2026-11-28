@@ -43,6 +43,8 @@ pub struct AppConfig {
     /// Voice devices (WASAPI endpoint ids); empty = Windows default.
     pub mic_device: String,
     pub out_device: String,
+    /// Link previews for our own messages (the site sees our IP, never our friends').
+    pub link_previews: bool,
 }
 
 impl Default for AppConfig {
@@ -66,6 +68,7 @@ impl Default for AppConfig {
             sounds: true,
             mic_device: String::new(),
             out_device: String::new(),
+            link_previews: true,
         }
     }
 }

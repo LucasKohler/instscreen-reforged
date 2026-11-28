@@ -165,6 +165,7 @@ mod tests {
             name: "x".into(),
             text: "oi".into(),
             file: None,
+            embed: None,
         }
     }
 

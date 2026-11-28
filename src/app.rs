@@ -1496,6 +1496,7 @@ impl eframe::App for App {
                 }
                 // Our card shows "AO VIVO" while we share the screen in a voice channel.
                 v.set_stream(self.session.as_ref().and_then(|s| s.internet_link.clone()));
+                v.set_previews(self.cfg.link_previews);
                 // Speaking rings follow the voice.
                 ctx.request_repaint_after(Duration::from_millis(120));
             }
@@ -2413,6 +2414,54 @@ impl App {
         }
     }
 
+    /// A link preview (fetched by the sender's app): site, linked title, description, picture.
+    fn embed_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        e: &crate::preview::Embed,
+        transfers: &std::collections::HashMap<String, crate::files::Progress>,
+    ) {
+        egui::Frame::new()
+            .fill(S1)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(8)
+            .inner_margin(Margin {
+                left: 14,
+                right: 12,
+                top: 10,
+                bottom: 10,
+            })
+            .show(ui, |ui| {
+                ui.set_max_width(420.0);
+                let bar = ui.max_rect();
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        bar.left_top() - vec2(10.0, 4.0),
+                        pos2(bar.left() - 7.0, bar.bottom() + 4.0),
+                    ),
+                    2,
+                    ACC,
+                );
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if !e.s.is_empty() {
+                    ui.label(muted(&e.s, 11.5));
+                }
+                let title = if e.ti.is_empty() {
+                    e.u.as_str()
+                } else {
+                    e.ti.as_str()
+                };
+                ui.hyperlink_to(RichText::new(title).size(14.0).strong(), &e.u)
+                    .on_hover_text(format!("Abrir no navegador: {}", e.u));
+                if !e.d.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&e.d).size(12.5).color(MUT)).wrap());
+                }
+                if let Some(img) = &e.img {
+                    self.attachment(ui, img, transfers);
+                }
+            });
+    }
+
     /// An attachment under a message: image preview, or a file card with download/open.
     fn attachment(
         &mut self,
@@ -2682,6 +2731,13 @@ impl App {
         let muted_now = v.is_some_and(|v| v.muted.load(std::sync::atomic::Ordering::Relaxed));
         if ui
             .checkbox(&mut self.cfg.sounds, "Sons de notificação")
+            .changed()
+        {
+            self.cfg.save();
+        }
+        if ui
+            .checkbox(&mut self.cfg.link_previews, "Prévia dos meus links")
+            .on_hover_text("Seu app busca título e imagem dos links que você manda. O site vê o seu IP; os amigos nunca acessam o site.")
             .changed()
         {
             self.cfg.save();
@@ -3037,6 +3093,9 @@ impl App {
                             if let Some(f) = &m.file {
                                 self.attachment(ui, f, &transfers);
                             }
+                            if let Some(e) = &m.embed {
+                                self.embed_card(ui, e, &transfers);
+                            }
                         });
                     } else {
                         ui.add_space(8.0);
@@ -3058,6 +3117,9 @@ impl App {
                                 }
                                 if let Some(f) = &m.file {
                                     self.attachment(ui, f, &transfers);
+                                }
+                                if let Some(e) = &m.embed {
+                                    self.embed_card(ui, e, &transfers);
                                 }
                             });
                         });

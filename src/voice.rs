@@ -104,6 +104,7 @@ pub struct Line {
     pub name: String,
     pub text: String,
     pub file: Option<crate::files::FileRef>,
+    pub embed: Option<crate::preview::Embed>,
 }
 
 impl State {
@@ -119,23 +120,24 @@ impl State {
             if m.seq != self.have() + 1 {
                 continue;
             }
-            let (name, text, file) =
-                crate::community::open_msg(key, &m.sealed).unwrap_or_else(|| {
-                    (
-                        "?".into(),
-                        "(mensagem que não abre com a chave desta sala)".into(),
-                        None,
-                    )
-                });
+            let o = crate::community::open_msg(key, &m.sealed).unwrap_or_else(|| {
+                crate::community::Opened {
+                    name: "?".into(),
+                    text: "(mensagem que não abre com a chave desta sala)".into(),
+                    file: None,
+                    embed: None,
+                }
+            });
             self.msgs.push(Line {
                 seq: m.seq,
                 ch: m.ch,
                 uid: m.uid,
                 ts: m.ts,
                 cid: m.cid,
-                name,
-                text,
-                file,
+                name: o.name,
+                text: o.text,
+                file: o.file,
+                embed: o.embed,
             });
             added += 1;
         }
@@ -194,6 +196,8 @@ struct Shared {
     mic_stop: Mutex<Option<Arc<AtomicBool>>>,
     /// Attachments going up or coming down.
     files: crate::files::Transfers,
+    /// Fetch link previews for our own messages.
+    previews: AtomicBool,
 }
 
 impl Shared {
@@ -259,6 +263,7 @@ impl Voice {
             mic_stop: Mutex::default(),
             seq: Default::default(),
             files: Default::default(),
+            previews: AtomicBool::new(false),
         });
         let mut v = Self {
             state,
@@ -345,6 +350,26 @@ impl Voice {
     /// Sends a message to a text channel; it is resent until the host has it.
     pub fn post(&self, ch: u32, text: &str) {
         self.sh.post(ch, text, None);
+        // Link preview: fetched here (our IP only), then posted right under the message.
+        let Some(url) = crate::preview::first_link(text).filter(|_| self.sh.previews.load(Relaxed))
+        else {
+            return;
+        };
+        let sh = self.sh.clone();
+        let _ = std::thread::Builder::new()
+            .name("instscreen-previa".into())
+            .spawn(move || {
+                let up = |b: &[u8], name: &str| sh.files.upload(&*sh, b, name).ok();
+                if let Some(e) = crate::preview::fetch(&url, &up) {
+                    sh.post_full(ch, "", None, Some(&e));
+                }
+            });
+    }
+
+    /// Link previews on/off. Off by default: only the desktop app turns it on (a browser member
+    /// goes through the host's app, so a fetch there would expose the host instead of the sender).
+    pub fn set_previews(&self, on: bool) {
+        self.sh.previews.store(on, Relaxed);
     }
 
     /// Uploads a file (photo, video, anything up to 25 MB) and posts it to a text channel.
@@ -485,13 +510,23 @@ impl crate::files::Conn for Shared {
 impl Shared {
     /// Posts a message (text and/or attachment); it is resent until the host has it.
     fn post(&self, ch: u32, text: &str, file: Option<&crate::files::FileRef>) {
+        self.post_full(ch, text, file, None);
+    }
+
+    fn post_full(
+        &self,
+        ch: u32,
+        text: &str,
+        file: Option<&crate::files::FileRef>,
+        embed: Option<&crate::preview::Embed>,
+    ) {
         let text = crate::community::clean(text, crate::community::MAX_TEXT);
-        if text.is_empty() && file.is_none() {
+        if text.is_empty() && file.is_none() && embed.is_none() {
             return;
         }
         let req = serde_json::json!({
             "op": "post", "ch": ch, "cid": rand::random::<u64>() | 1, "auth": self.auth,
-            "sealed": crate::community::seal_msg(&self.key, &self.name, &text, file),
+            "sealed": crate::community::seal_msg(&self.key, &self.name, &text, file, embed),
         });
         self.request(&req);
         self.outbox.lock().unwrap().push(req);

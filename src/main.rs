@@ -14,6 +14,7 @@ mod loadgen;
 mod netcheck;
 mod pipeline;
 mod playback;
+mod preview;
 mod prio;
 mod relay;
 mod rtc;
