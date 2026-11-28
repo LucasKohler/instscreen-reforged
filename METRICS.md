@@ -147,10 +147,11 @@ Medições de 2026-11-28 no PC de desenvolvimento (Ryzen 7 5700X3D, RX 9070 XT /
 
 | Data | CP | Métrica | Valor | Meta | Passou? | Commit | Obs. |
 |---|---|---|---|---|---|---|---|
-| 2026-11-28 | CP0 | M0.1 ΔFPS% | — | ≤ 2% | Pendente | 63d7dcb | Precisa do A/B com PresentMon (§1). O jogo seguiu a ~160–207 FPS durante a captura, mas isso não é medição A/B. |
-| 2026-11-28 | CP0 | M0.2 Δp99 frame time | — | ≤ 0,5 ms | Pendente | 63d7dcb | Idem. |
+| 2026-11-28 | CP0 | M0.1 ΔFPS% (jogo sintético `loadgen`) | 0,03% (295,6 → 295,5 fps, mediana de 3×30 s A/B) | ≤ 2% | Sim (proxy) | 3b97ea9 | `instscreen loadgen`: render sem vsync a ~300 fps no monitor capturado a 1080p60. Ainda falta repetir num jogo real com PresentMon. |
+| 2026-11-28 | CP0 | M0.2 Δp99 frame time (proxy) | −0,01 ms (4,705 → 4,697 ms) | ≤ 0,5 ms | Sim (proxy) | 3b97ea9 | Dados em `bench/results/ab.txt`. |
 | 2026-11-28 | CP0 | M0.3 encode p50 / p99 | 4,9 / 9,6 ms (mediana em 50 min) | ≤ 2 / ≤ 4 ms | **Não** | 63d7dcb | Medido do ProcessInput até a saída, com o jogo disputando a GPU. Acrescenta latência à stream, mas não ao frame time do jogo. Próximo passo: testar `QualityVsSpeed=100`. |
-| 2026-11-28 | CP0 | M0.4 frames descartados | 0% (bench 10 s) / 2,6% (soak 50 min) | ≤ 1% | **Não** no soak | 63d7dcb | Descartes em rajadas quando o jogo apresenta frames em burst. A fila tem tamanho 1 de propósito (N10). |
+| 2026-11-28 | CP0 | M0.3 tuning `QualityVsSpeed` 0 / 50 / 100 | p50 5,0 / 5,0 / 5,5 ms; p99 18,5 / 12,9 / 17,7 ms | — | — | 3b97ea9 | Sem ganho: a latência base de ~5 ms é do AMF via Media Foundation, e o p99 vem da fila 3D disputada com o jogo. Ganhar mais exige o AMF SDK direto (pós-MVP). |
+| 2026-11-28 | CP0 | M0.4 frames descartados | 0% (A/B loadgen e 5 viewers a 60 fps; soak de 4 h: 0 de 72 mil) | ≤ 1% | Sim (sem jogo real) | 3b97ea9 | Antes da fila de 2: 2,6% num soak de 50 min com LoL. Ainda falta confirmar num jogo real. |
 | 2026-11-28 | CP0 | M0.5 CPU do instScreen | 0,4–0,9% | ≤ 3% | Sim | 63d7dcb | |
 | 2026-11-28 | CP0 | M0.7 RAM | 62–91 MB | ≤ 150 MB | Sim | 63d7dcb | |
 | 2026-11-28 | CP0 | M0.8 cópias GPU→CPU | 0 | 0 | Sim | 63d7dcb | Caminho: textura WGC → VideoProcessorBlt (NV12) → MFCreateDXGISurfaceBuffer. |
@@ -163,14 +164,15 @@ Medições de 2026-11-28 no PC de desenvolvimento (Ryzen 7 5700X3D, RX 9070 XT /
 | 2026-11-28 | CP2 | M2.3 tempo até conectar | 2,4–3,2 s via internet (brokers) | ≤ 5 s | Sim (local) | 63d7dcb | Testado pela página real no GitHub Pages. |
 | 2026-11-28 | CP3 | M3.2 áudio concealed | 0% | ≤ 1% | Sim | 63d7dcb | Jitter buffer de ~29 ms. |
 | 2026-11-28 | CP3 | M3.3 sem voz do Discord | por construção (loopback excluindo a árvore do Discord) | sim | Pendente | 63d7dcb | Confirmar de ouvido numa call. |
-| 2026-11-28 | CP4 | M4.1 viewers simultâneos | 3 por 1 min; 2 por 30 min | 5 | Parcial | 63d7dcb | |
+| 2026-11-28 | CP4 | M4.1 viewers simultâneos | 5 (4 Chromium + 1 Firefox headless) a 60 fps, 0 descartes, CPU do host 2% | 5 | Sim | 3b97ea9 | O 6º viewer foi recusado com "A sala está cheia (5 viewers)". |
+| 2026-11-28 | CP1 | Firefox como viewer | conectou e recebeu o stream (headless, IPv6) | — | Sim | 3b97ea9 | Decodificação visual no Firefox não conferida (headless). |
 | 2026-11-28 | CP4 | M4.3 encoders com N viewers | 1 | 1 | Sim | 63d7dcb | CPU ficou em ~1% com 3 viewers. |
 | 2026-11-28 | CP4 | M4.7 recusa sem upload | regra testada (`admission_rule`) | sim | Sim | 63d7dcb | |
 | 2026-11-28 | CP4 | Expulsar + reconexão bloqueada | viewer vê "Você foi removido desta transmissão" | sim | Sim | 63d7dcb | |
 | 2026-11-28 | CP5 | M5.2 tamanho do `.exe` | 13,1 MB | ≤ 20 MB | Sim | 63d7dcb | |
-| 2026-11-28 | CP5 | M5.4 idle na bandeja CPU / RAM | 0% / 84 MB | ≈0% / ≤ 40 MB | **RAM não** | 63d7dcb | Quase tudo é o contexto OpenGL da janela (egui/glow, driver AMD). O D3D11 só é criado ao transmitir. |
+| 2026-11-28 | CP5 | M5.4 idle na bandeja CPU / RAM | 0% / 0,1 MB de working set | ≈0% / ≤ 40 MB | Sim | 3b97ea9 | Escondido na bandeja e sem transmitir, o app esvazia o working set a cada 30 s, e a RAM física volta para o jogo. Com a janela aberta, fica em ~84 MB (contexto OpenGL). |
 | 2026-11-28 | CP5 | M5.5 config persiste | sim (`%APPDATA%\instScreen\config.json`) | sim | Sim | 63d7dcb | |
 | 2026-11-28 | CP5 | M5.1 amigo não-dev | — | ≤ 3 min | Pendente | 63d7dcb | |
-| 2026-11-28 | CP6 | M6.1 crescimento de RAM (soak) | sem crescimento em 50 min (80 → 67 MB) | ≤ 10 MB/h | Sim (50 min de 4 h) | 63d7dcb | Repetir as 4 h completas. |
-| 2026-11-28 | CP6 | M6.2 crashes | 0 | 0 | Sim | 63d7dcb | |
+| 2026-11-28 | CP6 | M6.1 crescimento de RAM (soak) | −0,15 MB/h em 4,08 h (86,8 → 86,3 MB; máx. 97 MB) | ≤ 10 MB/h | Sim | 3b97ea9 | `bench/results/soak4h.csv`. A tela ficou majoritariamente estática (~6 fps), com trechos a 60 fps e 5 viewers. |
+| 2026-11-28 | CP6 | M6.2 crashes | 0 (4 h + 50 min) | 0 | Sim | 3b97ea9 | |
 | 2026-11-28 | CP6 | M6.3–M6.5 3 jogos, anti-cheat, 2 fabricantes | — | — | Pendente | 63d7dcb | Só AMD testado. |
