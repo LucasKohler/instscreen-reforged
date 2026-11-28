@@ -1152,6 +1152,62 @@ fn member_row(
 }
 
 /// "dd/mm HH:MM" in the PC's time zone.
+/// Splits a message into (is_link, piece). Only http(s) links: a message from someone else must
+/// never launch file:, ms-settings: or other protocol handlers.
+fn split_links(text: &str) -> Vec<(bool, &str)> {
+    let mut out = vec![];
+    let mut rest = text;
+    while let Some(start) = ["https://", "http://"]
+        .iter()
+        .filter_map(|p| rest.find(p))
+        .min()
+    {
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'))
+            .unwrap_or(tail.len());
+        // Sentence punctuation right after a link isn't part of it.
+        let url = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '\'']);
+        if url
+            .split_once("://")
+            .is_some_and(|(_, host)| !host.is_empty())
+        {
+            if start > 0 {
+                out.push((false, &rest[..start]));
+            }
+            out.push((true, url));
+            rest = &tail[url.len()..];
+        } else {
+            out.push((false, &rest[..start + end])); // a bare "https://"
+            rest = &tail[end..];
+        }
+    }
+    if !rest.is_empty() {
+        out.push((false, rest));
+    }
+    out
+}
+
+/// A chat message: plain text with clickable http(s) links.
+fn msg_text(ui: &mut egui::Ui, text: &str) {
+    let parts = split_links(text);
+    if !parts.iter().any(|p| p.0) {
+        ui.add(egui::Label::new(RichText::new(text).size(14.0).color(TX)).wrap());
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (link, piece) in parts {
+            if link {
+                ui.hyperlink_to(RichText::new(piece).size(14.0), piece)
+                    .on_hover_text(format!("Abrir no navegador: {piece}"));
+            } else {
+                ui.add(egui::Label::new(RichText::new(piece).size(14.0).color(TX)).wrap());
+            }
+        }
+    });
+}
+
 fn local_time(unix: u64) -> String {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -2749,10 +2805,7 @@ impl App {
                     if grouped {
                         ui.horizontal(|ui| {
                             ui.add_space(46.0);
-                            ui.add(
-                                egui::Label::new(RichText::new(&m.text).size(14.0).color(TX))
-                                    .wrap(),
-                            );
+                            msg_text(ui, &m.text);
                         });
                     } else {
                         ui.add_space(8.0);
@@ -2769,10 +2822,7 @@ impl App {
                                     }
                                     ui.label(muted(local_time(m.ts), 11.5));
                                 });
-                                ui.add(
-                                    egui::Label::new(RichText::new(&m.text).size(14.0).color(TX))
-                                        .wrap(),
-                                );
+                                msg_text(ui, &m.text);
                             });
                         });
                     }
@@ -3177,6 +3227,36 @@ fn _assert_send(_: Sender<Cmd>) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn links_in_messages() {
+        use super::split_links as s;
+        assert_eq!(s("oi"), vec![(false, "oi")]);
+        assert_eq!(
+            s("olha https://a.com/x?y=1, legal"),
+            vec![
+                (false, "olha "),
+                (true, "https://a.com/x?y=1"),
+                (false, ", legal")
+            ]
+        );
+        assert_eq!(
+            s("(http://b.io)"),
+            vec![(false, "("), (true, "http://b.io"), (false, ")")]
+        );
+        assert_eq!(
+            s("https:// nada"),
+            vec![(false, "https://"), (false, " nada")]
+        );
+        assert_eq!(
+            s("file:///C:/x ms-settings:privacy"),
+            vec![(false, "file:///C:/x ms-settings:privacy")]
+        );
+        assert_eq!(
+            s("a\nhttps://c.d"),
+            vec![(false, "a\n"), (true, "https://c.d")]
+        );
+    }
+
     #[test]
     fn signal_levels() {
         use super::signal_level as s;

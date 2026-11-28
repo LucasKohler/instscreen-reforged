@@ -60,6 +60,7 @@ main{display:flex;flex-direction:column;min-width:0;min-height:0}
 .msg .when{color:var(--mut);font-size:11.5px;margin-left:6px}
 .msg .dc{color:var(--acc-hi);font-size:10.5px;margin-left:6px}
 .txt{white-space:pre-wrap;word-break:break-word;font-size:14px}
+.txt a{color:var(--acc-hi)}
 .cont{padding-left:46px}
 .compose{padding:10px 20px 16px}
 .mem{display:flex;align-items:center;gap:8px;margin:6px 0}
@@ -131,6 +132,18 @@ function avatar(name, cls) {
   d.textContent = (name[0] || "?").toUpperCase(); return d;
 }
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+// Message text with clickable http(s) links; built from DOM nodes, never HTML.
+function txt(cls, text) {
+  const d = el("div", cls);
+  for (const part of text.split(/(https?:\/\/[^\s<>"]+)/)) {
+    const m = /^https?:\/\/[^\s<>"]+$/.test(part) && part.replace(/[.,;:!?)\]']+$/, "");
+    if (m && m.length > m.indexOf("//") + 2) {
+      const a = el("a", "", m); a.href = m; a.target = "_blank"; a.rel = "noopener noreferrer";
+      d.append(a, part.slice(m.length));
+    } else d.append(part);
+  }
+  return d;
+}
 function send(o) { if (dc && dc.readyState === "open") dc.send(JSON.stringify(o)); }
 function fmt(ts) { return new Date(ts * 1000).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }); }
 
@@ -262,12 +275,12 @@ function drawMsgs(changed) {
   if (!mine.length && ch) { box.append(el("h2", "", "Bem-vindo a #" + ch.name), el("p", "muted", "Este é o começo do canal.")); }
   let prev = null;
   for (const l of mine) {
-    if (prev && prev.uid === l.uid && l.ts - prev.ts < 300) { box.append(el("div", "txt cont", l.text)); prev = l; continue; }
+    if (prev && prev.uid === l.uid && l.ts - prev.ts < 300) { box.append(txt("txt cont", l.text)); prev = l; continue; }
     const row = el("div", "msg"), body = el("div"), head = el("div");
     head.append(el("span", "who", l.name));
     if (l.uid.startsWith("discord:")) head.append(el("span", "dc", "Discord"));
     head.append(el("span", "when", fmt(l.ts)));
-    body.append(head, el("div", "txt", l.text));
+    body.append(head, txt("txt", l.text));
     row.append(avatar(l.name, "big"), body); box.append(row); prev = l;
   }
   if (atEnd || changed) box.scrollTop = box.scrollHeight;
