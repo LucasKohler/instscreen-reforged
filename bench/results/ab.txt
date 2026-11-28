@@ -1,0 +1,6 @@
+A1 loadgen: frames 8573 avg_fps 295.6 frametime_avg 3.383 ms p99 4.705 ms 1%low_fps 196.2
+B1 loadgen: frames 9709 avg_fps 334.7 frametime_avg 2.987 ms p99 4.385 ms 1%low_fps 211.3
+A2 loadgen: frames 8401 avg_fps 289.6 frametime_avg 3.453 ms p99 4.814 ms 1%low_fps 190.2
+B2 loadgen: frames 8479 avg_fps 292.3 frametime_avg 3.421 ms p99 4.811 ms 1%low_fps 191.9
+A3 loadgen: frames 9130 avg_fps 314.8 frametime_avg 3.177 ms p99 4.496 ms 1%low_fps 208.6
+B3 loadgen: frames 8570 avg_fps 295.5 frametime_avg 3.384 ms p99 4.697 ms 1%low_fps 196.1

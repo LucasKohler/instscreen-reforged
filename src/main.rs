@@ -7,6 +7,7 @@ mod netcheck;
 mod capture;
 mod encoder;
 mod gpu;
+mod loadgen;
 mod pipeline;
 mod prio;
 mod relay;
@@ -198,6 +199,15 @@ fn list() {
 
 fn main() -> Result<()> {
     let args = Args(std::env::args().skip(1).collect());
+    if args.0.first().map(|s| s.as_str()) == Some("loadgen") {
+        unsafe {
+            use windows::Win32::System::Console::*;
+            if GetStdHandle(STD_OUTPUT_HANDLE).map(|h| h.is_invalid() || h.0.is_null()).unwrap_or(true) {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+        return loadgen::run(args.num("--seconds", 30)? as u64);
+    }
     if args.0.is_empty() || args.flag("--gui") {
         // winit initializes OLE (STA) on this thread itself; capture/encoder threads init their own COM.
         return app::run();

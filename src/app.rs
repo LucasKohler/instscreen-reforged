@@ -56,6 +56,16 @@ pub struct App {
     quitting: bool,
     measuring: Option<Receiver<Result<f32, String>>>,
     copied: Option<(String, std::time::Instant)>,
+    hidden: bool,
+    /// Hidden in the tray and not streaming: a helper thread hands our RAM back to Windows (M5.4).
+    idle_hidden: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Empties the working set (pages go to the standby list; nothing is lost). M5.4.
+fn trim_working_set() {
+    unsafe {
+        let _ = windows::Win32::System::ProcessStatus::K32EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+    }
 }
 
 fn icon_rgba(color: [u8; 3], dot: bool) -> Vec<u8> {
@@ -183,7 +193,17 @@ impl App {
             quitting: false,
             measuring: None,
             copied: None,
+            hidden: false,
+            idle_hidden: Arc::default(),
         };
+        let idle = app.idle_hidden.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if idle.load(std::sync::atomic::Ordering::Relaxed) {
+                trim_working_set();
+                std::thread::sleep(Duration::from_secs(28));
+            }
+        });
         app.refresh_sources();
         // Test hook: start live immediately (used for screenshots/soak tests without clicking).
         if std::env::var_os("INSTSCREEN_AUTOSTART").is_some() {
@@ -269,7 +289,9 @@ impl App {
         self.session = None;
     }
 
-    fn set_window_visible(&self, ctx: &egui::Context, v: bool) {
+    fn set_window_visible(&mut self, ctx: &egui::Context, v: bool) {
+        self.hidden = !v;
+        self.idle_hidden.store(!v && self.session.is_none(), std::sync::atomic::Ordering::Relaxed);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(v));
         if v {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -423,6 +445,7 @@ impl eframe::App for App {
             }
         }
         self.sync_tray();
+        self.idle_hidden.store(self.hidden && self.session.is_none(), std::sync::atomic::Ordering::Relaxed);
         // Keep `logic` ticking while live (also when hidden) to watch the session.
         if self.session.is_some() || self.measuring.is_some() {
             ctx.request_repaint_after(Duration::from_millis(500));

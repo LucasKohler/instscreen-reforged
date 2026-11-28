@@ -64,7 +64,7 @@ pub struct Converter {
 }
 
 // shortcut: fixed ring of NV12 textures; reuse is safe because the encoder queue holds at most 1 frame
-// and the low-latency encoder keeps few in flight. Upgrade to sample-release tracking if artifacts appear.
+// (2 slots) and the low-latency encoder keeps few in flight. Upgrade to sample-release tracking if artifacts appear.
 const RING: usize = 8;
 
 impl Converter {

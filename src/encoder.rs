@@ -2,7 +2,7 @@
 //! textures directly (regra 2 do PRD). Runs its own thread; frames are dropped, never queued (N10).
 
 use anyhow::{Context, Result, anyhow, bail};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -52,7 +52,8 @@ impl Encoder {
         cfg: EncoderConfig,
         mut on_output: impl FnMut(EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
-        let (tx, rx) = sync_channel::<(SendCom<ID3D11Texture2D>, i64)>(1);
+        // 2 slots (PRD: "fila de 1 a 2"): absorbs one late encode without dropping; never more.
+        let (tx, rx) = sync_channel::<(SendCom<ID3D11Texture2D>, i64)>(2);
         let pending = Arc::new(Mutex::new(Pending::default()));
         let device = SendCom(device.clone());
         let (ready_tx, ready_rx) = sync_channel::<Result<String>>(1);
@@ -218,7 +219,7 @@ impl Mft {
                 set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(cfg.bitrate));
                 set_codec(c, &CODECAPI_AVEncMPVGOPSize, var_u32(cfg.fps * 4));
                 set_codec(c, &CODECAPI_AVEncMPVDefaultBPictureCount, var_u32(0u32));
-                set_codec(c, &CODECAPI_AVEncCommonQualityVsSpeed, var_u32(50u32));
+                set_codec(c, &CODECAPI_AVEncCommonQualityVsSpeed, var_u32(std::env::var("INSTSCREEN_QVS").ok().and_then(|v| v.parse().ok()).unwrap_or(50)));
             }
 
             let frame_size = ((cfg.width as u64) << 32) | cfg.height as u64;
@@ -296,11 +297,6 @@ impl Mft {
                             }
                             continue;
                         }
-                    };
-                    // Newest frame wins if several queued up meanwhile.
-                    let (tex, ts) = match rx.try_recv() {
-                        Ok(newer) => newer,
-                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => (tex, ts),
                     };
                     let p = std::mem::take(&mut *pending.lock().unwrap());
                     if let Some(c) = &self.codec {

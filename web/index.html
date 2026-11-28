@@ -148,6 +148,8 @@ if (!TOKEN) {
   fail("Link incompleto", "Este link não tem o código da sala. Peça o link de novo para quem transmite (botão Copiar).", [], "hash sem t=");
 } else {
   try { $("name").value = localStorage.getItem("instscreen.name") || ""; } catch {}
+  // &n=Nome no link: entra direto (sem clique o navegador só deixa tocar mudo).
+  if (P.get("n")) { $("name").value = P.get("n").slice(0, 24); $("video").muted = true; connect($("name").value); }
 }
 
 $("joinForm").onsubmit = e => {
