@@ -34,6 +34,10 @@ const SLOT: usize = 12 + 12 + CHUNK + 16;
 pub const MAX_GET: u16 = 32;
 /// Ranges per "fhave" reply: keeps it in one packet.
 const MAX_RANGES: usize = 40;
+/// Uploads in progress at once, and how long one may sit idle: a member who starts uploads and
+/// never finishes them can't pile up open files and .part data on the host.
+const MAX_UPLOADS: usize = 8;
+const STALE: Duration = Duration::from_secs(60);
 
 pub type FileId = [u8; 8];
 
@@ -141,6 +145,8 @@ struct Upload {
     have: Vec<bool>,
     left: u32,
     file: File,
+    /// Last chunk (or start): an upload idle for STALE is dropped.
+    last: Instant,
 }
 
 /// The host's attachment store.
@@ -223,6 +229,10 @@ impl Store {
         if self.uploads.contains_key(&fid) || self.find(&fid).is_some() {
             return Ok(()); // a resent "fnew"
         }
+        self.purge(Instant::now());
+        if self.uploads.len() >= MAX_UPLOADS {
+            return Err("Muitos envios ao mesmo tempo; tente de novo em instantes.".into());
+        }
         let n = chunks(size);
         self.make_room(n as u64 * SLOT as u64);
         let file = File::options()
@@ -238,9 +248,24 @@ impl Store {
                 have: vec![false; n as usize],
                 left: n,
                 file,
+                last: Instant::now(),
             },
         );
         Ok(())
+    }
+
+    /// Drops uploads idle for STALE (and their .part files).
+    fn purge(&mut self, now: Instant) {
+        let stale: Vec<(FileId, u64)> = self
+            .uploads
+            .iter()
+            .filter(|(_, u)| now.duration_since(u.last) >= STALE)
+            .map(|(f, u)| (*f, u.size))
+            .collect();
+        for (fid, size) in stale {
+            self.uploads.remove(&fid); // closes the file first
+            let _ = std::fs::remove_file(self.path(&fid, size, false));
+        }
     }
 
     /// Stores one sealed chunk if it really belongs to an upload in progress.
@@ -265,6 +290,7 @@ impl Store {
             return;
         }
         up.have[i] = true;
+        up.last = Instant::now();
         up.left -= 1;
         if up.left == 0 {
             let size = up.size;
@@ -717,6 +743,34 @@ mod tests {
         // Only sealed bytes on disk.
         let disk = std::fs::read(s.find(&fid).unwrap().0).unwrap();
         assert!(!disk.windows(32).any(|w| w == &data[100..132]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unfinished_uploads_are_bounded() {
+        let dir = std::env::temp_dir().join(format!("instscreen-lim-{}", rand::random::<u32>()));
+        let mut s = Store::at(dir.clone()).unwrap();
+        let fnew = |i: u8| json!({"op":"fnew","id":hex(&[i; 8]),"size":5000});
+        for i in 0..MAX_UPLOADS as u8 {
+            assert!(s.handle(&fnew(i)).unwrap()["missing"].is_array());
+        }
+        assert!(
+            s.handle(&fnew(99)).unwrap()["error"].is_string(),
+            "too many at once"
+        );
+        assert!(
+            s.handle(&fnew(0)).unwrap()["missing"].is_array(),
+            "a resend still works"
+        );
+        let parts = || std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(parts(), MAX_UPLOADS);
+        s.purge(Instant::now() + STALE);
+        assert_eq!(
+            (s.uploads.len(), parts()),
+            (0, 0),
+            "idle uploads and their files are gone"
+        );
+        assert!(s.handle(&fnew(99)).unwrap()["missing"].is_array());
         let _ = std::fs::remove_dir_all(dir);
     }
 

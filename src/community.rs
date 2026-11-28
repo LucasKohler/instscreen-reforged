@@ -56,6 +56,9 @@ pub struct Community {
     pub name: String,
     pub channels: Vec<Channel>,
     pub msgs: Vec<Msg>,
+    /// Post budget per author (uid -> tokens, last refill): memory only.
+    #[serde(skip)]
+    budget: std::collections::HashMap<String, (f32, std::time::Instant)>,
 }
 
 impl Default for Community {
@@ -78,6 +81,7 @@ impl Default for Community {
                 },
             ],
             msgs: vec![],
+            budget: Default::default(),
         }
     }
 }
@@ -371,6 +375,16 @@ impl Community {
                 if auth.len() < 16 {
                     return vec![];
                 }
+                // Flood guard: a burst of 10, then 2 per second. A refused post is resent by its
+                // author's app every second, so it arrives late, never lost.
+                let now = std::time::Instant::now();
+                let b = self.budget.entry(uid(auth)).or_insert((10.0, now));
+                b.0 = (b.0 + now.duration_since(b.1).as_secs_f32() * 2.0).min(10.0);
+                b.1 = now;
+                if b.0 < 1.0 {
+                    return vec![];
+                }
+                b.0 -= 1.0;
                 let m = self.append(
                     req["ch"].as_u64().unwrap_or(0) as u32,
                     &uid(auth),
@@ -422,10 +436,18 @@ mod tests {
             c.handle(&not_hex).is_empty(),
             "only sealed boxes are stored"
         );
+        // A flood from one author: the first burst passes, the rest waits for its resend.
+        c.budget.clear(); // junk and resends above spent tokens too
         for i in 0..30 {
             c.handle(&post(100 + i, &"x".repeat(200)));
         }
-        assert_eq!(c.latest(), 31);
+        assert_eq!(c.latest(), 11, "a burst of 10, the rest refused");
+        // Their apps resend every second; with time passing everything gets in, once.
+        for i in 0..30 {
+            c.budget.clear();
+            c.handle(&post(100 + i, &"x".repeat(200)));
+        }
+        assert_eq!(c.latest(), 31, "every post gets in eventually, none twice");
         assert_eq!(c.msgs[0].uid, uid(auth));
         assert_ne!(c.msgs[0].uid, auth, "the secret is never published");
         // The store never holds the text; only the room key opens it.
