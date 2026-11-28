@@ -16,13 +16,15 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 | 2026-11-28 | Servidor / import | Import do Discord baixa os anexos (os links da CDN expiram) | M | aberto |
 | 2026-11-28 | Servidor / chat | Colar imagem da área de transferência (Ctrl+V) | P | aberto |
 | 2026-11-28 | Servidor / anexos | Ritmo adaptativo (hoje fixo em ~400 pedaços/s, ~3 Mbit/s) | M | aberto |
+| 2026-11-28 | Segurança | Teto de 8 envios simultâneos + expiração de envios parados (60 s) | P | feito `593b904` |
+| 2026-11-28 | Segurança | Prévia automática de fotos = decodificação WIC de arquivo de terceiros sem clique | M | aberto |
 | 2026-11-28 | Servidor / moderação | Expulsar e banir membro (host) | M | aberto, prioridade 1 |
 | 2026-11-28 | Servidor / UX | Volume por pessoa e "silenciar para mim" | M | aberto, prioridade 2 |
 | 2026-11-28 | Servidor / UX | Perfil: nome, cor do avatar, mic/saída, sons | M | aberto, prioridade 3 |
 | 2026-11-28 | Servidor / stream | Assistir a stream dentro da aba Servidor (sem trocar de aba) | G | aberto |
 | 2026-11-28 | Visual | Passada de estilo na aba Servidor (estados vazios, hover, foco, cores dos tokens) | M | aberto |
 | 2026-11-28 | Servidor / voz | Salvar o histórico fora da thread de encaminhamento de voz | M | aberto |
-| 2026-11-28 | Segurança | Limite de taxa de `post` por membro | P | aberto |
+| 2026-11-28 | Segurança | Limite de taxa de `post` por membro (rajada 10, 2/s) | P | feito `593b904` |
 | 2026-11-28 | Servidor / import | Import do Discord que falha no meio deixa canais pela metade | P | aberto |
 | 2026-11-28 | Crypto | Ligar o cabeçalho (versão, tipo, sala) ao AEAD como AAD | M | aberto |
 | 2026-11-28 | Servidor / web | Sons, ensurdecer e faixa "Assistir" também em `web/servidor.html` | P | aberto |
@@ -57,6 +59,12 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 
 ## Aberto: design proposto
 
+### Decodificar fotos de terceiros sem clique (M)
+- **Problema:** fotos de até 10 MB baixam e são decodificadas sozinhas (`thumb::decode`, WIC no próprio processo do app). Um bug num decodificador do Windows viraria ataque sem clique (o Discord tem o mesmo risco, mas decodifica em outro processo).
+- **Proposta:** decodificar num processo filho de baixa integridade (`instscreen.exe thumb <arquivo>`, que devolve o RGBA pelo stdout), com timeout. Alternativa simples: opção "Carregar fotos sozinho" e, quando desligada, a prévia só aparece depois de um clique.
+- **Risco:** um processo extra por foto (só na hora de baixar). Nada no caminho da stream.
+
+
 ### Expulsar e banir (prioridade 1, M)
 - **Problema:** o host não tem como tirar alguém. Quem tem o código entra para sempre.
 - **Proposta:**
@@ -80,7 +88,7 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 - **Proposta:** uma flag "sujo" mais uma thread que salva no máximo uma vez por segundo, e salvar também no `Drop` do `VoiceHost`. **Risco:** perder até ~1 s de mensagens num crash.
 
 ### Limite de taxa de `post` (P)
-- Um membro (ou um navegador via web_bridge) pode inundar `post`. Cada um grava no disco e é repassado a todos. Proposta: no máximo ~5 posts/s por `uid`, contados no `Community`.
+- **Feito.** Um membro (ou um navegador via web_bridge) pode inundar `post`. Cada um grava no disco e é repassado a todos. Proposta: no máximo ~5 posts/s por `uid`, contados no `Community`.
 
 ### Import do Discord pela metade (P)
 - `discord::import_from` adiciona canais antes de baixar as mensagens. Se der erro no meio, os canais ficam na memória (e vão para o disco no próximo `save`), e tentar de novo os duplica. Proposta: montar tudo num `Community` temporário e só mesclar se der certo.
