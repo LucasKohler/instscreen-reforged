@@ -2186,7 +2186,9 @@ impl App {
             }))
             .show(ui, |ui| self.user_panel(ui, st, info));
         ui.horizontal(|ui| {
-            ui.label(sb(&info.name, 16.0));
+            ui.add(egui::Label::new(sb(&info.name, 16.0)).sense(Sense::click()))
+                .on_hover_text("Botão direito: opções do servidor")
+                .context_menu(|ui| self.server_menu(ui));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.community.is_some()
                     && ui
@@ -2219,27 +2221,27 @@ impl App {
             .show(ui, |ui| {
                 ui.label(muted("CANAIS DE TEXTO", 11.0));
                 for c in info.channels.iter().filter(|c| !c.voice) {
-                    if channel_row(ui, self.sel_ch == c.id, "#", &c.name).clicked() {
+                    let r = channel_row(ui, self.sel_ch == c.id, "#", &c.name);
+                    if r.clicked() {
                         self.sel_ch = c.id;
                     }
+                    r.context_menu(|ui| self.channel_menu(ui, c, false));
                 }
                 ui.add_space(10.0);
                 ui.label(muted("CANAIS DE VOZ", 11.0));
                 for c in info.channels.iter().filter(|c| c.voice) {
                     let here = st.voice_ch == Some(c.id);
-                    if channel_row(ui, here, "\u{E767}", &c.name)
-                        .on_hover_text(if here {
-                            "Você está aqui"
-                        } else {
-                            "Entrar na voz"
-                        })
-                        .clicked()
-                        && !here
-                    {
+                    let r = channel_row(ui, here, "\u{E767}", &c.name).on_hover_text(if here {
+                        "Você está aqui"
+                    } else {
+                        "Entrar na voz"
+                    });
+                    if r.clicked() && !here {
                         if let Some(v) = &self.voice {
                             v.set_voice(Some(c.id));
                         }
                     }
+                    r.context_menu(|ui| self.channel_menu(ui, c, here));
                     if here {
                         let muted_me = self
                             .voice
@@ -2255,16 +2257,131 @@ impl App {
                         );
                     }
                     for m in st.members.iter().filter(|m| m.vc == Some(c.id)) {
-                        if voice_member(ui, &m.name, m.speaking(), m.muted, m.stream.is_some())
-                            .clicked()
-                        {
+                        let r =
+                            voice_member(ui, &m.name, m.speaking(), m.muted, m.stream.is_some());
+                        if r.clicked() {
                             if let Some(link) = &m.stream {
                                 self.watch_stream(ui.ctx(), link.clone());
                             }
                         }
+                        r.context_menu(|ui| self.member_menu(ui, m));
                     }
                 }
             });
+    }
+
+    /// Right click on the server name.
+    fn server_menu(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .button("\u{E8C8}  Convidar amigos (copiar código)")
+            .clicked()
+        {
+            let code = self.server_code.clone();
+            self.copy(ui, &code);
+            ui.close();
+        }
+        if self.community.is_some() && ui.button("\u{E713}  Configurações do servidor").clicked()
+        {
+            self.show_settings = true;
+            ui.close();
+        }
+        let v = self.voice.as_ref();
+        let muted_now = v.is_some_and(|v| v.muted.load(std::sync::atomic::Ordering::Relaxed));
+        if ui
+            .checkbox(&mut self.cfg.sounds, "Sons de notificação")
+            .changed()
+        {
+            self.cfg.save();
+        }
+        if ui
+            .button(if muted_now {
+                "Ligar microfone"
+            } else {
+                "Mutar microfone"
+            })
+            .clicked()
+        {
+            if let Some(v) = v {
+                v.muted
+                    .store(!muted_now, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.sound(if muted_now {
+                Sound::Unmute
+            } else {
+                Sound::Mute
+            });
+            ui.close();
+        }
+        ui.separator();
+        let leave = if self.community.is_some() {
+            "Fechar meu servidor"
+        } else {
+            "Sair do servidor"
+        };
+        if ui.button(RichText::new(leave).color(LIVE)).clicked() {
+            self.leave_voice();
+            ui.close();
+        }
+    }
+
+    /// Right click on a channel: join/leave voice; the host can also delete it.
+    fn channel_menu(&mut self, ui: &mut egui::Ui, c: &crate::community::Channel, here: bool) {
+        if c.voice {
+            let (label, to) = if here {
+                ("Sair da voz", None)
+            } else {
+                ("Entrar na voz", Some(c.id))
+            };
+            if ui.button(label).clicked() {
+                if let Some(v) = &self.voice {
+                    v.set_voice(to);
+                }
+                ui.close();
+            }
+        } else if ui.button("Abrir canal").clicked() {
+            self.sel_ch = c.id;
+            ui.close();
+        }
+        let Some(com) = self.community.clone() else {
+            return;
+        };
+        ui.separator();
+        let confirm = self.confirm_delete == Some(c.id);
+        let label = if confirm {
+            "Confirmar: apagar canal e mensagens"
+        } else {
+            "Excluir canal"
+        };
+        if ui.button(RichText::new(label).color(LIVE)).clicked() {
+            if confirm {
+                let mut cm = com.lock().unwrap();
+                cm.remove_channel(c.id);
+                cm.save();
+                self.confirm_delete = None;
+                ui.close();
+            } else {
+                self.confirm_delete = Some(c.id); // menu stays open for the second click
+            }
+        }
+    }
+
+    /// Right click on someone in a voice channel.
+    fn member_menu(&mut self, ui: &mut egui::Ui, m: &voice::Member) {
+        ui.label(sb(&m.name, 13.0));
+        match &m.stream {
+            Some(link) => {
+                if ui
+                    .button(format!("{I_BROADCAST}  Assistir a tela"))
+                    .clicked()
+                {
+                    self.watch_stream(ui.ctx(), link.clone());
+                    ui.close();
+                }
+            }
+            None => {
+                ui.label(muted("Não está transmitindo", 12.0));
+            }
+        }
     }
 
     fn user_panel(&mut self, ui: &mut egui::Ui, st: &voice::State, info: &voice::ServerInfo) {
