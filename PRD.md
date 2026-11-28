@@ -70,7 +70,7 @@ Medidas com [PresentMon](https://github.com/GameTechDev/PresentMon) / CapFrameX 
 
 ## 6. Fora do escopo do MVP (pode entrar depois)
 
-Chat de texto ou voz (vocês continuam usando o Discord para voz), gravação local, transmitir webcam, app nativo para viewer, macOS/Linux como host, mais de 5 viewers ou SFU/servidor de mídia, relay TURN, HEVC/AV1, controle remoto, contas de usuário.
+Chat de texto ou voz (vocês continuam usando o Discord para voz), gravação local, transmitir webcam, macOS/Linux como host, mais de 5 viewers ou SFU/servidor de mídia, relay TURN, HEVC/AV1, controle remoto, contas de usuário.
 
 ## 7. Arquitetura proposta
 
@@ -213,3 +213,4 @@ Cada checkpoint termina com algo **executável e medido**. Só se passa ao próx
 - **2026-11-28 — Signaling pela internet via brokers MQTT públicos cifrados, em vez do Cloudflare Worker.** Motivo: funciona sem conta nem deploy. O Cloudflare exigiria conta e login. A página do viewer fica no GitHub Pages.
 - **2026-11-28 — H.264 Baseline por padrão.** É o perfil com mais compatibilidade de decodificação nos navegadores (inclusive Firefox/OpenH264). Testar High depois, porque rende ~10–15% menos bitrate.
 - **2026-11-28 — Sem fallback de encode por software no MVP.** Toda GPU desde ~2012 tem encoder H.264. Sem ele, o app mostra um erro claro (N4 cumprido: nunca há software silencioso).
+- **2026-11-28 — Viewer nativo opcional no próprio app (aba Assistir), mantendo o navegador como padrão.** Usa o mesmo link e a mesma sinalização, então o host não muda (D3 continua valendo: o navegador segue sem instalar nada). Decode por software no decoder H.264 do Windows e conversão de cor na GPU. Ganha menos atraso (buffer mínimo) e abre caminho para H.264 High/HEVC só entre apps no futuro.

@@ -4,11 +4,13 @@ mod app;
 mod audio;
 mod capture;
 mod config;
+mod decoder;
 mod encoder;
 mod gpu;
 mod loadgen;
 mod netcheck;
 mod pipeline;
+mod playback;
 mod prio;
 mod relay;
 mod rtc;
@@ -16,6 +18,8 @@ mod session;
 mod signal;
 mod stats;
 mod stun;
+mod video;
+mod viewer;
 
 use anyhow::{Context, Result, bail};
 use std::io::Write;
@@ -239,6 +243,43 @@ fn serve(a: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Headless native viewer: connects with a share link and prints what arrives each second.
+fn watch_test(a: &Args) -> Result<()> {
+    let link =
+        a.0.get(1)
+            .context("uso: watch-test <link> [--name NOME] [--seconds N]")?;
+    let cfg = config::AppConfig::load();
+    let w = viewer::Watch::start(
+        link,
+        a.get("--name").unwrap_or("watch-cli"),
+        cfg.brokers,
+        1.0,
+        Arc::new(|| {}),
+    )?;
+    let secs = a.num("--seconds", 0)?;
+    let t0 = Instant::now();
+    while secs == 0 || t0.elapsed().as_secs() < secs as u64 {
+        std::thread::sleep(Duration::from_secs(1));
+        let st = w.stats.lock().unwrap().clone();
+        match w.phase() {
+            viewer::Phase::Ended { title, text } => bail!("{title}: {text}"),
+            p => println!(
+                "{:4.0}s {:?} | {}x{} {:4.1} fps {:5} kbps rtt {:?} {} freezes {}",
+                t0.elapsed().as_secs_f32(),
+                p,
+                st.w,
+                st.h,
+                st.fps,
+                st.kbps,
+                st.rtt_ms,
+                st.route,
+                st.freezes
+            ),
+        }
+    }
+    Ok(())
+}
+
 fn list() {
     println!("Monitores:");
     for (i, (_, s)) in capture::monitors().iter().enumerate() {
@@ -266,7 +307,17 @@ fn main() -> Result<()> {
     }
     if args.0.is_empty() || args.flag("--gui") {
         // winit initializes OLE (STA) on this thread itself; capture/encoder threads init their own COM.
-        return app::run();
+        return app::run(None);
+    }
+    // `instscreen watch <link>` (or just a link): open the app on the "Assistir" tab.
+    let first = args.0[0].as_str();
+    if first == "watch" || first.starts_with("http://") || first.starts_with("https://") {
+        let link = if first == "watch" {
+            args.0.get(1).cloned()
+        } else {
+            Some(first.to_string())
+        };
+        return app::run(link);
     }
     init_com();
     // GUI-subsystem exe: reattach to the terminal for CLI commands, unless our std handles are
@@ -307,6 +358,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("watch-test") => watch_test(&args),
         Some("list") => {
             list();
             Ok(())

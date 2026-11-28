@@ -150,7 +150,7 @@ fn var_u32(v: u32) -> VARIANT {
     var
 }
 
-fn var_bool(v: bool) -> VARIANT {
+pub(crate) fn var_bool(v: bool) -> VARIANT {
     use windows::Win32::System::Variant::*;
     let mut var = VARIANT::default();
     unsafe {
@@ -161,7 +161,7 @@ fn var_bool(v: bool) -> VARIANT {
     var
 }
 
-fn set_codec(codec: &ICodecAPI, key: &GUID, v: VARIANT) {
+pub(crate) fn set_codec(codec: &ICodecAPI, key: &GUID, v: VARIANT) {
     unsafe {
         let _ = codec.SetValue(key, &v);
     }

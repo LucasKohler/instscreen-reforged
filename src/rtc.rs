@@ -174,37 +174,7 @@ impl Hub {
             .set_stats_interval(Some(Duration::from_secs(1)))
             .build(Instant::now());
 
-        let sockets = bind_sockets()?;
-        // STUN all IPv4-behind-NAT sockets in parallel (each waits up to 700 ms).
-        let srflx: Vec<Option<SocketAddr>> = std::thread::scope(|sc| {
-            let hs: Vec<_> = sockets
-                .iter()
-                .map(|s| {
-                    sc.spawn(move || {
-                        let local = s.local_addr().ok()?;
-                        // IPv4 behind NAT/CGNAT: learn the public mapping (IPv6 global addresses need none).
-                        if local.is_ipv4() && is_private_or_cgnat(local.ip()).0 {
-                            crate::stun::public_addr(s, Duration::from_millis(700))
-                                .filter(|p| *p != local)
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
-        });
-        for (s, public) in sockets.iter().zip(srflx) {
-            let local = s.local_addr()?;
-            if let Ok(c) = Candidate::host(local, "udp") {
-                rtc.add_local_candidate(c);
-            }
-            if let Some(public) = public {
-                if let Ok(c) = Candidate::server_reflexive(public, local, "udp") {
-                    rtc.add_local_candidate(c);
-                }
-            }
-        }
+        let sockets = gather_candidates(&mut rtc)?;
         let answer = rtc
             .sdp_api()
             .accept_offer(offer)
@@ -219,52 +189,11 @@ impl Hub {
         }));
         let (tx, rx) = channel::<Msg>();
         let sockets: Vec<Arc<UdpSocket>> = sockets.into_iter().map(Arc::new).collect();
-        for s in &sockets {
-            let s = s.clone();
+        {
             let tx = tx.clone();
-            std::thread::Builder::new()
-                .name("instscreen-udp".into())
-                .spawn(move || {
-                    let dest = match s.local_addr() {
-                        Ok(a) => a,
-                        Err(_) => return,
-                    };
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
-                    let mut buf = vec![0u8; 2048];
-                    loop {
-                        match s.recv_from(&mut buf) {
-                            Ok((n, source)) => {
-                                if tx
-                                    .send(Msg::Packet {
-                                        data: buf[..n].to_vec(),
-                                        source,
-                                        dest,
-                                    })
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                                ) =>
-                            {
-                                // Peer thread gone? (send of a no-op isn't possible; probe via strong count)
-                                if Arc::strong_count(&s) == 1 {
-                                    return;
-                                }
-                            }
-                            Err(_) => {
-                                // Windows reports ICMP port-unreachable as a recv error (WSAECONNRESET); ignore.
-                                if Arc::strong_count(&s) == 1 {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                })?;
+            spawn_udp_readers(&sockets, move |data, source, dest| {
+                tx.send(Msg::Packet { data, source, dest }).is_ok()
+            })?;
         }
         let hub = Arc::downgrade(self);
         let info2 = info.clone();
@@ -290,6 +219,81 @@ impl Hub {
         self.peers.lock().unwrap().push(Peer { tx, info });
         Ok(answer_json)
     }
+}
+
+/// Binds one socket per usable interface and adds host + server-reflexive candidates to `rtc`.
+/// Shared by the host (answerer) and the native viewer (offerer).
+pub fn gather_candidates(rtc: &mut Rtc) -> Result<Vec<UdpSocket>> {
+    let sockets = bind_sockets()?;
+    // STUN all IPv4-behind-NAT sockets in parallel (each waits up to 700 ms).
+    let srflx: Vec<Option<SocketAddr>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = sockets
+            .iter()
+            .map(|s| {
+                sc.spawn(move || {
+                    let local = s.local_addr().ok()?;
+                    // IPv4 behind NAT/CGNAT: learn the public mapping (IPv6 global addresses need none).
+                    if local.is_ipv4() && is_private_or_cgnat(local.ip()).0 {
+                        crate::stun::public_addr(s, Duration::from_millis(700))
+                            .filter(|p| *p != local)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+    for (s, public) in sockets.iter().zip(srflx) {
+        let local = s.local_addr()?;
+        if let Ok(c) = Candidate::host(local, "udp") {
+            rtc.add_local_candidate(c);
+        }
+        if let Some(public) = public {
+            if let Ok(c) = Candidate::server_reflexive(public, local, "udp") {
+                rtc.add_local_candidate(c);
+            }
+        }
+    }
+    Ok(sockets)
+}
+
+/// One reader thread per socket; `on_packet(data, source, dest)` returning false stops it.
+/// A reader also stops once it holds the last reference to its socket (peer gone).
+pub fn spawn_udp_readers(
+    sockets: &[Arc<UdpSocket>],
+    on_packet: impl Fn(Vec<u8>, SocketAddr, SocketAddr) -> bool + Clone + Send + 'static,
+) -> Result<()> {
+    for s in sockets {
+        let s = s.clone();
+        let on_packet = on_packet.clone();
+        std::thread::Builder::new()
+            .name("instscreen-udp".into())
+            .spawn(move || {
+                let dest = match s.local_addr() {
+                    Ok(a) => a,
+                    Err(_) => return,
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+                let mut buf = vec![0u8; 2048];
+                loop {
+                    match s.recv_from(&mut buf) {
+                        Ok((n, source)) => {
+                            if !on_packet(buf[..n].to_vec(), source, dest) {
+                                return;
+                            }
+                        }
+                        // Timeouts, and on Windows ICMP port-unreachable (WSAECONNRESET): keep going.
+                        Err(_) => {
+                            if Arc::strong_count(&s) == 1 {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })?;
+    }
+    Ok(())
 }
 
 /// min(preset, worst connected peer's BWE, 70% of upload / N), never below MIN_KBPS/2.
@@ -588,7 +592,7 @@ fn run_peer(
     }
 }
 
-fn route_label(local: SocketAddr, remote: SocketAddr) -> String {
+pub fn route_label(local: SocketAddr, remote: SocketAddr) -> String {
     let (remote_private, _) = is_private_or_cgnat(remote.ip());
     match (local.is_ipv6(), remote_private) {
         (true, _) => "IPv6 direto".into(),

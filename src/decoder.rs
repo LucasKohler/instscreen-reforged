@@ -1,0 +1,186 @@
+//! Native viewer: H.264 (Annex B) -> NV12 in memory, via the Microsoft Media Foundation decoder.
+//! shortcut: software decode (no D3D manager), fine for 1080p60 on any recent CPU; switch to
+//! DXVA + D3D11/GL interop if viewers report high CPU.
+
+use anyhow::{Context, Result, anyhow};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::core::Interface;
+
+/// One decoded picture. Y plane = `stride * rows` bytes, then the interleaved UV plane.
+pub struct Nv12 {
+    /// Visible size.
+    pub w: u32,
+    pub h: u32,
+    pub stride: u32,
+    /// Coded rows of the Y plane (≥ h; 1080p decodes as 1088).
+    pub rows: u32,
+    pub data: Vec<u8>,
+}
+
+pub struct Decoder {
+    mft: IMFTransform,
+    out_size: u32,
+    w: u32,
+    h: u32,
+    stride: u32,
+    rows: u32,
+}
+
+impl Decoder {
+    /// Call on a thread with COM initialized.
+    pub fn new() -> Result<Self> {
+        unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
+            let mft: IMFTransform =
+                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
+                    .context("decoder H.264 do Windows indisponível")?;
+            if let Ok(c) = mft.cast::<ICodecAPI>() {
+                // Without this the decoder holds frames back for B-frame reordering we never send.
+                crate::encoder::set_codec(
+                    &c,
+                    &CODECAPI_AVLowLatencyMode,
+                    crate::encoder::var_bool(true),
+                );
+            }
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            mft.SetInputType(0, &t, 0)?;
+            let mut d = Self {
+                mft,
+                out_size: 0,
+                w: 0,
+                h: 0,
+                stride: 0,
+                rows: 0,
+            };
+            d.set_output()?;
+            d.mft
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            d.mft
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            Ok(d)
+        }
+    }
+
+    fn set_output(&mut self) -> Result<()> {
+        unsafe {
+            for i in 0.. {
+                let t = self
+                    .mft
+                    .GetOutputAvailableType(0, i)
+                    .map_err(|_| anyhow!("decoder sem saída NV12"))?;
+                if t.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_NV12 {
+                    continue;
+                }
+                self.mft.SetOutputType(0, &t, 0)?;
+                let size = t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+                let (cw, ch) = ((size >> 32) as u32, size as u32);
+                self.stride = t
+                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                    .map(|s| s as i32)
+                    .unwrap_or(0)
+                    .unsigned_abs();
+                if self.stride == 0 {
+                    self.stride = cw;
+                }
+                self.rows = ch;
+                (self.w, self.h) = (cw, ch);
+                let mut area = MFVideoArea::default();
+                if t.GetBlob(
+                    &MF_MT_MINIMUM_DISPLAY_APERTURE,
+                    std::slice::from_raw_parts_mut(
+                        &mut area as *mut _ as *mut u8,
+                        std::mem::size_of::<MFVideoArea>(),
+                    ),
+                    None,
+                )
+                .is_ok()
+                    && area.Area.cx > 0
+                {
+                    (self.w, self.h) = (area.Area.cx as u32, area.Area.cy as u32);
+                }
+                self.out_size = self.mft.GetOutputStreamInfo(0)?.cbSize;
+                return Ok(());
+            }
+            unreachable!()
+        }
+    }
+
+    /// Feeds one access unit; calls `on_frame` for every picture that comes out.
+    pub fn decode(&mut self, au: &[u8], mut on_frame: impl FnMut(Nv12)) -> Result<()> {
+        unsafe {
+            let buf = MFCreateMemoryBuffer(au.len() as u32)?;
+            let mut ptr = std::ptr::null_mut();
+            buf.Lock(&mut ptr, None, None)?;
+            std::ptr::copy_nonoverlapping(au.as_ptr(), ptr, au.len());
+            buf.Unlock()?;
+            buf.SetCurrentLength(au.len() as u32)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buf)?;
+            if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
+                if e.code() != MF_E_NOTACCEPTING {
+                    return Err(e.into());
+                }
+                self.drain(&mut on_frame)?;
+                self.mft.ProcessInput(0, &sample, 0)?;
+            }
+            self.drain(&mut on_frame)
+        }
+    }
+
+    fn drain(&mut self, on_frame: &mut impl FnMut(Nv12)) -> Result<()> {
+        loop {
+            unsafe {
+                let buf = MFCreateMemoryBuffer(self.out_size.max(1))?;
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&buf)?;
+                let mut out = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(Some(sample)),
+                    ..Default::default()
+                }];
+                let mut status = 0u32;
+                let r = self.mft.ProcessOutput(0, &mut out, &mut status);
+                let [o] = out;
+                drop(std::mem::ManuallyDrop::into_inner(o.pEvents));
+                drop(std::mem::ManuallyDrop::into_inner(o.pSample));
+                match r {
+                    Ok(()) => {}
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        self.set_output()?; // first IDR (or a resolution change)
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                let mut p = std::ptr::null_mut();
+                let mut len = 0u32;
+                buf.Lock(&mut p, None, Some(&mut len))?;
+                let need = (self.stride * self.rows * 3 / 2) as usize;
+                let frame = (len as usize >= need).then(|| Nv12 {
+                    w: self.w,
+                    h: self.h,
+                    stride: self.stride,
+                    rows: self.rows,
+                    data: std::slice::from_raw_parts(p, need).to_vec(),
+                });
+                buf.Unlock()?;
+                if let Some(f) = frame {
+                    on_frame(f);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = MFShutdown();
+        }
+    }
+}

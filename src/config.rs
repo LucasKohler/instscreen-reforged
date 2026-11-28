@@ -30,6 +30,9 @@ pub struct AppConfig {
     pub viewer_url: String,
     pub brokers: Vec<String>,
     pub http_port: u16,
+    /// Native viewer: name shown to the host, and playback volume (0..1).
+    pub viewer_name: String,
+    pub volume: f32,
 }
 
 impl Default for AppConfig {
@@ -46,6 +49,8 @@ impl Default for AppConfig {
                 .map(|s| s.to_string())
                 .collect(),
             http_port: 8787,
+            viewer_name: String::new(),
+            volume: 1.0,
         }
     }
 }
@@ -62,6 +67,7 @@ impl AppConfig {
             .map(|mut c: AppConfig| {
                 c.preset = c.preset.min(crate::pipeline::Preset::ALL.len() - 1);
                 c.max_viewers = c.max_viewers.clamp(1, 10);
+                c.volume = c.volume.clamp(0.0, 1.0);
                 c
             })
             .unwrap_or_default()

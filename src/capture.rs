@@ -93,6 +93,75 @@ pub fn monitors() -> Vec<(HMONITOR, Source)> {
         .collect()
 }
 
+/// Small RGBA snapshot of a monitor for the source picker (GDI StretchBlt; UI only, never streamed).
+/// May come out black for exclusive-fullscreen games; the card still works without it.
+pub fn monitor_thumbnail(device: &str, w: u32, h: u32, tw: u32) -> Option<(Vec<u8>, u32, u32)> {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::core::{HSTRING, PCWSTR, w};
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let th = (tw * h / w).max(1);
+    unsafe {
+        let dev = HSTRING::from(device);
+        let src = CreateDCW(w!("DISPLAY"), PCWSTR(dev.as_ptr()), PCWSTR::null(), None);
+        if src.is_invalid() {
+            return None;
+        }
+        let dst = CreateCompatibleDC(Some(src));
+        let bmp = CreateCompatibleBitmap(src, tw as i32, th as i32);
+        let old = SelectObject(dst, bmp.into());
+        SetStretchBltMode(dst, HALFTONE);
+        let ok = StretchBlt(
+            dst,
+            0,
+            0,
+            tw as i32,
+            th as i32,
+            Some(src),
+            0,
+            0,
+            w as i32,
+            h as i32,
+            SRCCOPY,
+        )
+        .as_bool();
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: tw as i32,
+                biHeight: -(th as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut px = vec![0u8; (tw * th * 4) as usize];
+        SelectObject(dst, old);
+        let lines = GetDIBits(
+            dst,
+            bmp,
+            0,
+            th,
+            Some(px.as_mut_ptr() as *mut _),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dst);
+        let _ = DeleteDC(src);
+        if !ok || lines == 0 {
+            return None;
+        }
+        for p in px.chunks_exact_mut(4) {
+            p.swap(0, 2); // BGRA -> RGBA
+            p[3] = 255;
+        }
+        Some((px, tw, th))
+    }
+}
+
 pub fn windows_list() -> Vec<Source> {
     unsafe extern "system" fn cb(hwnd: HWND, data: LPARAM) -> BOOL {
         let v = unsafe { &mut *(data.0 as *mut Vec<Source>) };

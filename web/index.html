@@ -5,68 +5,108 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>instScreen</title>
 <meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
 <style>
-:root{--bg:#0E1014;--s1:#12141A;--s2:#161920;--s3:#1D212A;--line:#2A2F3A;--tx:#ECEEF2;--mut:#A0A8B8;--acc:#7C9CFF;--acc2:#C9D5FF;--live:#FF6B5E;--warn:#FFB86B}
+/* tokens: keep in sync with src/app.rs */
+:root{--bg:#0B0D12;--side:#0F1218;--s1:#14171F;--s2:#1A1E28;--s3:#232835;--sel:#1D243D;--line:#252A37;--tx:#EDEFF4;--mut:#98A0B3;--dim:#676F82;--acc:#7C8CFF;--acc-hi:#B8C1FF;--live:#FF5A5F;--ok:#3DDC97;--warn:#FFB547}
 *{box-sizing:border-box}
-html,body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 Inter,"Segoe UI",system-ui,sans-serif}
-a{color:#A9BCFF}a:hover{color:var(--acc2)}
-button,input{font:inherit}
-button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
-.wrap{max-width:1240px;margin:0 auto;padding:16px 20px 32px;display:flex;flex-direction:column;gap:14px}
-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
-.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:18px;letter-spacing:-.01em}
-.pill{padding:3px 10px;border-radius:999px;background:#3A1714;border:1px solid #6B2A23;color:#FF8A7E;font-size:12px;font-weight:600;display:inline-flex;align-items:center;gap:6px}
-.pill i{width:8px;height:8px;border-radius:50%;background:var(--live)}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--tx);font:15px/1.5 "Segoe UI Variable Text","Segoe UI",Inter,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
+body{background:radial-gradient(1200px 600px at 15% -10%,rgba(124,140,255,.10),transparent 60%),var(--bg)}
+a{color:var(--acc-hi)}a:hover{color:#fff}
+button,input{font:inherit;color:inherit}
+button:focus-visible,input:focus-visible,summary:focus-visible,a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.wrap{max-width:1280px;margin:0 auto;padding:18px 20px 36px;display:flex;flex-direction:column;gap:16px}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;min-height:44px}
+.brand{display:flex;align-items:center;gap:12px;font-weight:600;font-size:18px;letter-spacing:-.01em}
+.mark{width:32px;height:32px;border-radius:10px;background:var(--acc);display:grid;place-items:center;flex:none}
+.pill{padding:4px 11px 4px 9px;border-radius:999px;background:rgba(255,90,95,.11);border:1px solid rgba(255,90,95,.35);color:#FF9C9F;font-size:12px;font-weight:600;display:inline-flex;align-items:center;gap:7px;letter-spacing:.02em}
+.pill i{width:7px;height:7px;border-radius:50%;background:var(--live);box-shadow:0 0 0 0 rgba(255,90,95,.6);animation:pulse 1.8s ease-out infinite}
+@keyframes pulse{to{box-shadow:0 0 0 7px rgba(255,90,95,0)}}
+@media (prefers-reduced-motion:reduce){.pill i,.spinner{animation:none}}
 .muted{color:var(--mut)}
-.stage{position:relative;width:100%;aspect-ratio:16/9;border-radius:14px;overflow:hidden;background:#050608;border:1px solid var(--line);display:grid;place-items:center}
+.route{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--mut)}
+.route:not(:empty)::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.stage{position:relative;width:100%;aspect-ratio:16/9;border-radius:18px;overflow:hidden;background:#000;border:1px solid var(--line);display:grid;place-items:center;box-shadow:0 30px 80px -40px rgba(0,0,0,.8)}
 .stage video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
 .stage:fullscreen{border-radius:0;border:0}
-.overlay{position:absolute;top:12px;left:12px;padding:10px 12px;border-radius:10px;background:rgba(14,16,20,.82);border:1px solid var(--line);font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre;pointer-events:none}
-.bar{position:absolute;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px;background:linear-gradient(transparent,rgba(5,6,8,.9));transition:opacity .2s}
+.stage.idle{cursor:none}
+.overlay{position:absolute;top:14px;left:14px;padding:10px 12px;border-radius:12px;background:rgba(11,13,18,.82);backdrop-filter:blur(8px);border:1px solid var(--line);font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre;pointer-events:none}
+.bar{position:absolute;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:28px 16px 14px;background:linear-gradient(transparent,rgba(5,6,8,.92));transition:opacity .25s}
 .stage.idle .bar{opacity:0}
-.btn{height:44px;padding:0 14px;display:inline-flex;align-items:center;gap:8px;background:rgba(29,33,42,.92);color:var(--tx);border:1px solid var(--line);border-radius:10px;cursor:pointer;font-weight:500}
-.btn[aria-pressed=true]{background:rgba(124,156,255,.16);color:var(--acc2);border-color:#3A4870}
-.btn.icon{width:44px;padding:0;justify-content:center}
-.btn.primary{background:var(--acc);color:var(--bg);border:0;font-weight:600;height:48px;padding:0 22px;font-size:15px}
-.card{width:min(560px,100%);display:flex;flex-direction:column;gap:18px;padding:28px 20px}
-.card h1{margin:0;font-size:28px;font-weight:600;letter-spacing:-.01em}
+.btn{text-decoration:none;color:var(--tx);height:42px;padding:0 15px;display:inline-flex;align-items:center;gap:8px;background:rgba(26,30,40,.9);border:1px solid var(--line);border-radius:11px;cursor:pointer;font-weight:600;font-size:14px;transition:background .15s,border-color .15s}
+.btn:hover{background:var(--s3);border-color:#3A425A}
+.btn[aria-pressed=true]{background:var(--sel);color:var(--acc-hi);border-color:#3A4870}
+.btn.icon{width:42px;padding:0;justify-content:center}
+.btn.primary{background:var(--acc);color:var(--bg);border:0;height:48px;padding:0 24px;font-size:15px}
+.btn.primary:hover{background:#95A2FF}
+.screen{width:100%;min-height:480px;grid-template-columns:minmax(0,1fr);justify-items:center;border-radius:20px;background:linear-gradient(180deg,var(--s1),rgba(20,23,31,.6));border:1px solid var(--line);display:grid;place-items:center;padding:28px 16px}
+.card{width:min(580px,100%);display:flex;flex-direction:column;gap:18px;padding:8px 4px}
+.card h1{margin:0;font-size:30px;font-weight:600;letter-spacing:-.02em;line-height:1.15}
 .card p{margin:0;color:var(--mut);font-size:15px}
-.field{display:flex;flex-direction:column;gap:6px}
-.field input{height:46px;padding:0 14px;background:var(--s2);color:var(--tx);border:1px solid var(--line);border-radius:10px}
+.field{display:flex;flex-direction:column;gap:7px;font-weight:600;font-size:14px}
+.field small{font-weight:400;color:var(--mut);font-size:13px;margin-top:-4px}
+.field input{height:48px;padding:0 14px;background:var(--s2);border:1px solid var(--line);border-radius:12px;font-weight:400;font-size:15px}
+.field input:hover{border-color:#3A425A}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{display:inline-flex;align-items:center;gap:7px;padding:6px 11px;border-radius:999px;background:var(--s2);border:1px solid var(--line);font-size:12.5px;color:var(--mut)}
+.chip svg{color:var(--acc-hi)}
+.app{display:flex;gap:14px;align-items:flex-start;padding:14px 16px;border-radius:14px;background:var(--s2);border:1px solid var(--line)}
+.app .mark{width:36px;height:36px}
+.app b{display:block;font-size:14px}
+.app span{color:var(--mut);font-size:13px}
+.app .row{margin-top:10px}
 ol.steps{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:10px}
-ol.steps li{display:flex;gap:12px;padding:12px 14px;background:var(--s2);border:1px solid var(--line);border-radius:12px}
-ol.steps b{flex:none;width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:#24304F;color:var(--acc2);font-size:12px}
-pre{margin:8px 0 0;padding:12px;background:#0A0B0E;border:1px solid var(--line);border-radius:10px;color:#C3C9D5;font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap}
-.screen{width:100%;min-height:420px;border-radius:14px;background:var(--s1);border:1px solid var(--line);display:grid;place-items:center;padding:24px 16px}
-.spinner{width:28px;height:28px;border-radius:50%;border:3px solid var(--line);border-top-color:var(--acc);animation:sp 1s linear infinite}
+ol.steps li{display:flex;gap:12px;align-items:flex-start;padding:12px 14px;background:var(--s2);border:1px solid var(--line);border-radius:12px}
+ol.steps b{flex:none;width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:var(--sel);color:var(--acc-hi);font-size:12px}
+pre{margin:8px 0 0;padding:12px;background:#08090C;border:1px solid var(--line);border-radius:10px;color:#C3C9D5;font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap}
+.spinner{width:34px;height:34px;border-radius:50%;border:3px solid var(--line);border-top-color:var(--acc);animation:sp 1s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}
 .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 input[type=range]{accent-color:var(--acc)}
+.err h1{color:#FF9C9F}
 [hidden]{display:none!important}
+@media (max-width:600px){.card h1{font-size:25px}.screen{min-height:0;padding:22px 14px}.bar .btn:not(.icon){padding:0 11px}}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <div class="brand">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#7C9CFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+      <span class="mark" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0B0D12" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6"/></svg></span>
       instScreen
       <span class="pill" id="livePill" hidden><i></i>AO VIVO</span>
     </div>
-    <span class="muted" id="route"></span>
+    <span class="route" id="route"></span>
   </header>
 
   <!-- entrar -->
   <section class="screen" id="join">
     <form class="card" id="joinForm">
-      <h1>Assistir transmissão</h1>
+      <h1>Seu amigo está transmitindo.</h1>
       <p>O vídeo vai direto do PC de quem transmite para você, criptografado. Nada passa por servidor.</p>
-      <div class="field">
-        <label for="name">Seu nome (aparece para quem transmite)</label>
-        <input id="name" maxlength="24" autocomplete="nickname" required>
+      <div class="chips" aria-hidden="true">
+        <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Criptografado</span>
+        <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>Direto (P2P)</span>
+        <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20 6 9 17l-5-5"/></svg>Sem instalar nada</span>
       </div>
-      <div class="row"><button class="btn primary" type="submit">Entrar</button></div>
+      <div class="field">
+        <label for="name">Seu nome</label>
+        <small>Aparece para quem transmite.</small>
+        <input id="name" maxlength="24" autocomplete="nickname" placeholder="Amigo" required>
+      </div>
+      <div class="row"><button class="btn primary" type="submit">Assistir agora</button></div>
+      <div class="app">
+        <span class="mark" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0B0D12" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6"/></svg></span>
+        <div>
+          <b>Prefere o app para Windows?</b>
+          <span>Menos atraso e tela cheia sem o navegador. Baixe o instScreen, abra <b style="display:inline">Assistir</b> e cole este mesmo link.</span>
+          <div class="row">
+            <a class="btn" href="https://github.com/eduardotai/instscreen/releases/latest" target="_blank" rel="noopener">Baixar o app</a>
+            <button class="btn" id="copyLink" type="button">Copiar este link</button>
+          </div>
+        </div>
+      </div>
     </form>
   </section>
 
@@ -74,7 +114,8 @@ input[type=range]{accent-color:var(--acc)}
   <section class="screen" id="connecting" hidden>
     <div class="card" style="align-items:center;text-align:center">
       <div class="spinner" aria-hidden="true"></div>
-      <p id="connMsg" role="status">Conectando…</p>
+      <p id="connMsg" role="status" style="color:var(--tx);font-weight:600;font-size:16px">Conectando…</p>
+      <p>A conexão é direta com o PC de quem transmite.</p>
     </div>
   </section>
 
@@ -84,9 +125,9 @@ input[type=range]{accent-color:var(--acc)}
     <div class="overlay" id="overlay" aria-live="off"></div>
     <div class="bar">
       <div class="row" style="padding:0 6px">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ECEEF2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#EDEFF4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg>
         <label for="vol" class="sr">Volume</label>
-        <input id="vol" type="range" min="0" max="100" value="100" style="width:120px">
+        <input id="vol" type="range" min="0" max="100" value="100" style="width:130px">
       </div>
       <span style="flex:1"></span>
       <button class="btn" id="statsBtn" aria-pressed="true" type="button">Estatísticas</button>
@@ -98,7 +139,7 @@ input[type=range]{accent-color:var(--acc)}
   </section>
 
   <!-- erro / fim -->
-  <section class="screen" id="error" role="alert" hidden>
+  <section class="screen err" id="error" role="alert" hidden>
     <div class="card">
       <h1 id="errTitle">Não foi possível conectar</h1>
       <p id="errText"></p>
@@ -193,7 +234,11 @@ async function connect(name) {
   pc.addTransceiver("audio", { direction: "recvonly" });
   const ms = new MediaStream();
   $("video").srcObject = ms;
-  pc.ontrack = e => ms.addTrack(e.track);
+  pc.ontrack = e => {
+    ms.addTrack(e.track);
+    // Smallest jitter buffer the browser allows: screen share favors latency over smoothness.
+    try { if ("jitterBufferTarget" in e.receiver) e.receiver.jitterBufferTarget = 0; } catch {}
+  };
   try {
     await pc.setLocalDescription(await pc.createOffer());
     await waitGathering(pc, 2500);
@@ -312,6 +357,7 @@ async function copy(text, btn) {
 }
 $("copyBtn").onclick = () => copy(JSON.stringify(summary(), null, 2), $("copyBtn"));
 $("copyDiag").onclick = () => copy(JSON.stringify(diag, null, 2), $("copyDiag"));
+$("copyLink").onclick = () => copy(location.href, $("copyLink"));
 $("statsBtn").onclick = () => {
   const on = $("statsBtn").getAttribute("aria-pressed") !== "true";
   $("statsBtn").setAttribute("aria-pressed", on); $("overlay").hidden = !on;

@@ -58,7 +58,7 @@ impl AudioMode {
     }
 }
 
-const RATE: u32 = 48_000;
+pub(crate) const RATE: u32 = 48_000;
 const FRAME: usize = 960; // 20 ms
 
 pub struct AudioCapture {
@@ -114,7 +114,7 @@ impl Drop for AudioCapture {
     }
 }
 
-fn wave_format() -> WAVEFORMATEX {
+pub(crate) fn wave_format() -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
         nChannels: 2,

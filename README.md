@@ -8,7 +8,7 @@ O vídeo vai **direto do seu PC para cada amigo (P2P)**, criptografado, sem serv
 - Captura sem hook nem injeção (Windows.Graphics.Capture): seguro com anti-cheat.
 - O frame fica na GPU e vai direto para o encoder de hardware (AMF, NVENC ou QuickSync), sem cópia para a CPU.
 - **1 encode para todos os amigos**, com até 5 viewers.
-- Os amigos assistem **pelo navegador**, só abrindo o link.
+- Os amigos assistem **pelo navegador**, só abrindo o link, ou **pelo próprio app** (aba Assistir), com o mesmo link.
 - Áudio do sistema **sem a voz do Discord**, ou só o áudio de um app.
 
 Documentação do projeto: [PRD.md](PRD.md) (requisitos) e [METRICS.md](METRICS.md) (metas e medições).
@@ -19,6 +19,12 @@ Documentação do projeto: [PRD.md](PRD.md) (requisitos) e [METRICS.md](METRICS.
 2. Escolha **o que transmitir** (monitor ou janela), o **áudio** e a **qualidade**.
 3. Clique em **Iniciar transmissão** ou aperte **Ctrl + Shift + L**.
 4. Clique em **Copiar** e mande o link para os amigos.
+
+### Assistir pelo app (opcional)
+
+Quem tem o `instscreen.exe` pode assistir sem navegador: abra a aba **Assistir**, cole o link e clique em **Assistir**. É o mesmo link da página; quem transmite não precisa mudar nada. Tela cheia com **F11** ou duplo clique.
+
+Também dá para abrir direto pelo terminal: `instscreen watch "<link>"`.
 
 O app fica no ícone da bandeja. O ícone fica vermelho enquanto está transmitindo. Fechar a janela só a esconde; para sair, use **Sair** no menu da bandeja.
 
@@ -53,6 +59,8 @@ instscreen serve --monitor 0 [--window TITULO] [--height 1080 --fps 60 --kbps 60
                  [--upload-kbps 40000] [--max-viewers 5] [--no-audio | --audio-system | --audio-app jogo.exe]
                  [--no-internet] [--viewer-url URL] [--stats-csv f.csv] [--seconds N]
 instscreen relay-test "<link de internet>"          # testa a sinalização pelos 3 brokers
+instscreen watch "<link>"                           # abre o app já na aba Assistir
+instscreen watch-test "<link>" [--name N] [--seconds 10]   # viewer nativo sem janela: imprime fps/kbps/rtt
 ```
 
 Com `serve`, o stdin aceita os comandos `kick NOME` e `stop`.
@@ -65,6 +73,8 @@ Seu PC: WGC -> textura D3D11 -> conversão NV12 na GPU -> encoder H.264 de hardw
 Sinalização (só SDP, cifrado AES-256-GCM): rede local = HTTP do próprio app;
                                            internet = brokers MQTT públicos via WebSocket.
 Página do viewer: web/index.html (servida pelo app na rede local e pelo GitHub Pages na internet).
+Viewer nativo (aba Assistir): mesma sinalização -> str0m -> decoder H.264 do Windows (Media Foundation)
+                              -> NV12 -> shader na GPU (egui/OpenGL); Opus -> WASAPI com buffer de ~60 ms.
 ```
 
 - O token da sala vai no `#` do link, que o navegador nunca envia a servidor nenhum. A chave da criptografia sai desse token.
