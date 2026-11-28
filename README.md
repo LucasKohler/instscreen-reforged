@@ -40,8 +40,12 @@ O app fica no ícone da bandeja. O ícone fica vermelho enquanto está transmiti
 - **Texto:** clique num canal com `#` e escreva embaixo. A mensagem é reenviada até quem hospeda confirmar, então nada se perde se a rede piscar.
 - **Voz:** clique num canal de voz para entrar. O microfone só abre dentro de um canal de voz, e você só ouve quem está no mesmo canal.
 - **Botões do painel embaixo, à esquerda:** mutar, testar minha voz (você se ouve passando pelo PC de quem hospeda, com o atraso real), transmitir a tela para a chamada, sair da voz.
-- **Transmitir a tela na chamada:** usa as escolhas da aba Transmitir. O áudio vai sem a própria chamada, para ninguém ouvir a própria voz de volta. Os amigos veem **AO VIVO** no seu nome; um clique abre a sua tela na aba Assistir.
+- **Transmitir a tela na chamada:** o botão abre a escolha de monitor ou janela; qualidade e áudio vêm da aba Transmitir. O áudio vai sem a própria chamada, para ninguém ouvir a própria voz de volta. Os amigos veem **AO VIVO** no seu nome; um clique (ou a faixa "está transmitindo · Assistir" no topo do chat) abre a sua tela na aba Assistir.
 - **Configurações** (engrenagem, só quem hospeda): nome do servidor, criar e excluir canais, trazer do Discord.
+- **Botão direito:** no nome do servidor (convidar, sons, prévia de links, mutar, sair), nos canais (entrar/sair da voz; quem hospeda exclui) e em quem está na voz (assistir a tela).
+- **Anexos:** botão **+** ou arraste para o chat (fotos, vídeos e arquivos de até 25 MB). Saem cifrados do seu PC; quem hospeda guarda só os pedaços cifrados (até 2 GB, os mais antigos saem). Fotos aparecem no chat; outros arquivos têm Baixar, Abrir (só mídia e documentos) e Mostrar na pasta. Por enquanto, só no app.
+- **Links** viram clicáveis. Com **Prévia dos meus links** ligada, o seu app busca título e imagem do site e manda junto: o site vê o seu IP, os amigos nunca acessam o site.
+- **Áudio:** botão **Áudio** no painel para escolher microfone e saída (troca na hora); **ensurdecer** silencia a chamada e muta você; sons de notificação para mensagens, entradas e saídas (dá para desligar).
 - **Criptografia de ponta a ponta no texto:** cada mensagem é cifrada no app de quem escreve (AES-256-GCM, chave da sala). O `servidor.json` guarda só as caixas cifradas, e o token da sala fica protegido pelo DPAPI do Windows (só a conta do Windows de quem hospeda consegue ler).
 - **Pelo navegador:** a página fala WebRTC (DTLS) com o PC de quem hospeda, e o app de quem hospeda faz o papel de cliente dessa pessoa: decifra para ela, recebe o microfone dela e devolve a mistura da chamada. Na voz pelo navegador, cancelamento de eco e supressão de ruído vêm do próprio navegador.
 - **Identidade:** cada app tem uma chave secreta no `config.json`; no navegador, ela fica no armazenamento local da página. Quem hospeda recebe essa chave cifrada e mostra só um id derivado dela, então ninguém consegue postar com o seu id.
@@ -92,7 +96,7 @@ instscreen serve --monitor 0 [--window TITULO] [--height 1080 --fps 60 --kbps 60
 instscreen relay-test "<link de internet>"          # testa a sinalização pelos 3 brokers
 instscreen watch "<link>"                           # abre o app já na aba Assistir
 instscreen watch-test "<link>" [--name N] [--seconds 10]   # viewer nativo sem janela: imprime fps/kbps/rtt
-instscreen voz-host [--tone] [--name N] [--say TEXTO] [--seconds N]      # abre o seu servidor sem janela e imprime o código
+instscreen voz-host [--tone] [--name N] [--say TEXTO] [--send ARQUIVO] [--seconds N]    # abre o seu servidor sem janela e imprime o código
 instscreen voz "<código>" [--tone] [--name N] [--say TEXTO] [--seconds N] # entra num servidor e no 1º canal de voz;
                                                                           # --tone manda um tom no lugar do microfone
 ```
