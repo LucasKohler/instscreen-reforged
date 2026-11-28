@@ -23,7 +23,7 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 | 2026-11-28 | Servidor / UX | Perfil: nome, cor do avatar, mic/saída, sons | M | aberto, prioridade 3 |
 | 2026-11-28 | Servidor / stream | Assistir a stream dentro da aba Servidor (sem trocar de aba) | G | aberto |
 | 2026-11-28 | Visual | Passada de estilo na aba Servidor (estados vazios, hover, foco, cores dos tokens) | M | aberto |
-| 2026-11-28 | Servidor / voz | Salvar o histórico fora da thread de encaminhamento de voz | M | aberto |
+| 2026-11-28 | Servidor / voz | Salvar o histórico fora da thread de encaminhamento de voz | M | feito `12b7b5e` |
 | 2026-11-28 | Segurança | Limite de taxa de `post` por membro (rajada 10, 2/s) | P | feito `593b904` |
 | 2026-11-28 | Servidor / import | Import do Discord que falha no meio deixa canais pela metade | P | aberto |
 | 2026-11-28 | Crypto | Ligar o cabeçalho (versão, tipo, sala) ao AEAD como AAD | M | aberto |
@@ -83,7 +83,7 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 ### Assistir dentro do Servidor (G)
 - Hoje "Assistir" troca para a aba Assistir. Mostrar o vídeo na coluna do chat (como no Discord) exige reaproveitar o `VideoView` do `viewer.rs` dentro do layout do Servidor, com alternância entre chat e vídeo. Não mexe no caminho do host, só no viewer.
 
-### Salvar o histórico fora da thread de voz (M)
+### Salvar o histórico fora da thread de voz (M) — feito
 - **Problema:** `Host::request` (`src/voice_host.rs`) chama `Community::handle` → `save()`, que reescreve o JSON inteiro e chama DPAPI. Isso roda na thread UDP que encaminha a voz e segura o lock. Com um histórico grande, cada mensagem atrasa a voz de todos por alguns ms.
 - **Proposta:** uma flag "sujo" mais uma thread que salva no máximo uma vez por segundo, e salvar também no `Drop` do `VoiceHost`. **Risco:** perder até ~1 s de mensagens num crash.
 
