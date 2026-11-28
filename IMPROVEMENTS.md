@@ -4,30 +4,69 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 
 | Data | Área | Título | Compl. | Status |
 |------|------|--------|--------|--------|
-| 2026-11-28 | Servidor / confiabilidade | `servidor.json` ilegível não é mais sobrescrito | P | feito (ver commit "Servidor: não apaga…") |
+| 2026-11-28 | Servidor / confiabilidade | `servidor.json` ilegível não é mais sobrescrito | P | feito `afb6460` |
+| 2026-11-28 | Servidor / UX | Sons de notificação (mensagem, entrar/sair, mutar, ensurdecer) + botão ensurdecer | P | feito `ae7d642` |
+| 2026-11-28 | Servidor / UX | Menus de botão direito: servidor, canal, membro | P | feito `b27e2e7` |
+| 2026-11-28 | Servidor / áudio | Escolher microfone e saída (troca ao vivo) | M | feito `98f96f8` |
+| 2026-11-28 | Servidor / stream | Escolher tela/janela ao transmitir na chamada + faixa "Assistir" | P | feito `e2c062d` |
+| 2026-11-28 | Servidor / moderação | Expulsar e banir membro (host) | M | aberto, prioridade 1 |
+| 2026-11-28 | Servidor / UX | Volume por pessoa e "silenciar para mim" | M | aberto, prioridade 2 |
+| 2026-11-28 | Servidor / UX | Perfil: nome, cor do avatar, mic/saída, sons | M | aberto, prioridade 3 |
+| 2026-11-28 | Servidor / stream | Assistir a stream dentro da aba Servidor (sem trocar de aba) | G | aberto |
+| 2026-11-28 | Visual | Passada de estilo na aba Servidor (estados vazios, hover, foco, cores dos tokens) | M | aberto |
 | 2026-11-28 | Servidor / voz | Salvar o histórico fora da thread de encaminhamento de voz | M | aberto |
 | 2026-11-28 | Segurança | Limite de taxa de `post` por membro | P | aberto |
 | 2026-11-28 | Servidor / import | Import do Discord que falha no meio deixa canais pela metade | P | aberto |
 | 2026-11-28 | Crypto | Ligar o cabeçalho (versão, tipo, sala) ao AEAD como AAD | M | aberto |
+| 2026-11-28 | Servidor / web | Sons, ensurdecer e faixa "Assistir" também em `web/servidor.html` | P | aberto |
 
-## Detalhes
+## Feito
 
-### `servidor.json` ilegível não é mais sobrescrito (feito)
-- **Problema:** `Community::load` (`src/community.rs`) caía em `unwrap_or_default()` e chamava `save()` logo depois quando o arquivo não abria: JSON quebrado, DPAPI de outra conta do Windows, leitura bloqueada por antivírus. O resultado era um servidor novo e vazio gravado por cima, com o histórico e o código de convite perdidos.
-- **Mudança:** se o arquivo existe mas não abre, ele é renomeado para `servidor.ilegivel-<unix>.json` antes de criar um servidor novo. O parse foi separado em `Community::parse` e ganhou teste.
-- **Risco:** nenhum para FPS, P2P ou privacidade. O arquivo guardado só tem caixas cifradas e o token em DPAPI.
+### Sons de notificação (`src/sounds.rs`)
+- Notas senoidais curtas geradas em código, tocadas com `PlaySoundW` (assíncrono, buffer estático). Nenhum arquivo nem dependência nova, e nada no caminho de captura/encode.
+- `Watcher` compara estados seguidos e só toca o que é novo. O histórico que já existia ao entrar, e as mensagens da própria pessoa, ficam em silêncio. Tem teste.
+- Ensurdecer: volume 0 mais microfone mutado. O slider de volume não desfaz isso.
+- **Limitação:** o som vai para a saída padrão do Windows, não para a escolhida no app. Se a pessoa transmite com o áudio de "todo o sistema", o som de notificação entra na stream (igual ao Discord).
 
-### Salvar o histórico fora da thread de voz (aberto, M)
-- **Problema:** `Host::request` (`src/voice_host.rs`) chama `Community::handle` → `save()`, que reescreve o JSON inteiro e chama DPAPI. Isso roda na mesma thread UDP que encaminha a voz e segura o lock da comunidade. Com um histórico grande, cada mensagem atrasa a voz de todos por alguns ms.
-- **Proposta:** uma flag "sujo" mais uma thread que salva no máximo uma vez por segundo, e salvar também no `Drop` do `VoiceHost`.
-- **Benefício:** latência de voz estável. **Risco:** perder até ~1 s de mensagens num crash. Por isso só documentado.
+### Dispositivos de áudio (`audio::endpoints`, `audio::open_device`)
+- Lista os endpoints ativos com o nome amigável do Windows. A escolha fica em `config.json` (`mic_device`, `out_device`).
+- Microfone: `Voice::reopen_mic` reabre a captura na hora. Saída: `OUT_GEN` faz todos os players (voz e streams) reabrirem no novo dispositivo, sem reconectar.
+- Se o dispositivo escolhido sumiu, cai no padrão do Windows.
 
-### Limite de taxa de `post` (aberto, P)
+### Transmitir na chamada
+- O botão de transmitir da voz abre um seletor (monitores com miniatura ou uma janela) antes de começar. Preset e áudio continuam sendo os da aba Transmitir.
+- Quem está transmitindo aparece numa faixa no topo do chat, com botão "Assistir".
+
+## Aberto: design proposto
+
+### Expulsar e banir (prioridade 1, M)
+- **Problema:** o host não tem como tirar alguém. Quem tem o código entra para sempre.
+- **Proposta:**
+  1. O `Forwarder` ganha `kick(addr)` e uma lista de bloqueio por `uid`, guardada no `servidor.json` (só ids, nenhum dado pessoal).
+  2. O host fica sabendo o `uid` de cada membro pelo `post` (já chega lá) e pelo HELLO.
+  3. Banir = bloquear o uid e, opcionalmente, **trocar o token da sala**. Esse é o único jeito forte, porque quem tem o token tem a chave E2E. O app oferece "Gerar novo código de convite", e os amigos recebem o novo código por fora.
+  4. Menu de botão direito no membro: Expulsar / Banir (só para o host).
+- **Risco:** só expulsar não basta contra alguém mal-intencionado (pode voltar com outro `auth`). A troca de token é o que resolve. Deixar isso claro na interface.
+
+### Volume por pessoa (prioridade 2, M)
+- O mixer em `playback.rs` já separa as fontes por `id` (ssrc). Basta um ganho por fonte (`HashMap<u32, f32>`), aplicado em `mix`, e um slider no menu de botão direito do membro. Salvar por `uid` na config.
+
+### Perfil (prioridade 3, M)
+- Hoje o nome vem de `viewer_name`. Proposta: um painel "Perfil" (clique no próprio avatar) com nome, cor do avatar (vai cifrada no HELLO), dispositivos, sons e "copiar meu id".
+
+### Assistir dentro do Servidor (G)
+- Hoje "Assistir" troca para a aba Assistir. Mostrar o vídeo na coluna do chat (como no Discord) exige reaproveitar o `VideoView` do `viewer.rs` dentro do layout do Servidor, com alternância entre chat e vídeo. Não mexe no caminho do host, só no viewer.
+
+### Salvar o histórico fora da thread de voz (M)
+- **Problema:** `Host::request` (`src/voice_host.rs`) chama `Community::handle` → `save()`, que reescreve o JSON inteiro e chama DPAPI. Isso roda na thread UDP que encaminha a voz e segura o lock. Com um histórico grande, cada mensagem atrasa a voz de todos por alguns ms.
+- **Proposta:** uma flag "sujo" mais uma thread que salva no máximo uma vez por segundo, e salvar também no `Drop` do `VoiceHost`. **Risco:** perder até ~1 s de mensagens num crash.
+
+### Limite de taxa de `post` (P)
 - Um membro (ou um navegador via web_bridge) pode inundar `post`. Cada um grava no disco e é repassado a todos. Proposta: no máximo ~5 posts/s por `uid`, contados no `Community`.
 
-### Import do Discord pela metade (aberto, P)
+### Import do Discord pela metade (P)
 - `discord::import_from` adiciona canais antes de baixar as mensagens. Se der erro no meio, os canais ficam na memória (e vão para o disco no próximo `save`), e tentar de novo os duplica. Proposta: montar tudo num `Community` temporário e só mesclar se der certo.
 
-### Cabeçalho no AEAD (aberto, M)
-- `relay::seal` não autentica `[versão][tipo][sala]`. Um membro pode trocar o tipo de um pacote cifrado. Ninguém de fora tem a chave, então o impacto é baixo. Muda o formato no fio e exige versão nova (`VERSION = 2`) para app e página juntos.
-- Nonce aleatório de 96 bits com uma chave por sala: o limite de ~2³² pacotes equivale a meses de voz contínua com 25 pessoas. Rotacionar a chave (novo token) resolve se um dia importar.
+### Cabeçalho no AEAD (M)
+- `relay::seal` não autentica `[versão][tipo][sala]`. Um membro pode trocar o tipo de um pacote cifrado. Ninguém de fora tem a chave, então o impacto é baixo. Muda o formato no fio e exige `VERSION = 2` para app e página juntos.
+- Nonce aleatório de 96 bits com uma chave por sala: o limite de ~2³² pacotes equivale a meses de voz contínua com 25 pessoas.
