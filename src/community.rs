@@ -107,13 +107,28 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
 
 /// Seals one message for the room. Long text is cut until the box fits one packet.
 pub fn seal_text(key: &[u8; 32], name: &str, text: &str) -> String {
+    seal_msg(key, name, text, None)
+}
+
+/// A message with an optional attachment (its name and size stay inside the box).
+pub fn seal_msg(
+    key: &[u8; 32],
+    name: &str,
+    text: &str,
+    file: Option<&crate::files::FileRef>,
+) -> String {
     let name = clean(name, MAX_NAME);
     let mut text: String = clean(text, MAX_TEXT);
+    let file = file.map(|f| crate::files::FileRef {
+        name: clean(&f.name.replace('\n', " "), 60),
+        ..f.clone()
+    });
     loop {
-        let sealed = hex(&crate::relay::seal(
-            key,
-            json!({ "n": name, "t": text }).to_string().as_bytes(),
-        ));
+        let mut v = json!({ "n": name, "t": text });
+        if let Some(f) = &file {
+            v["f"] = json!(f);
+        }
+        let sealed = hex(&crate::relay::seal(key, v.to_string().as_bytes()));
         if sealed.len() <= MAX_SEALED || text.is_empty() {
             return sealed;
         }
@@ -123,13 +138,33 @@ pub fn seal_text(key: &[u8; 32], name: &str, text: &str) -> String {
 }
 
 /// (name, text) of a sealed message, None if it isn't for this room.
+#[cfg(test)]
 pub fn open_text(key: &[u8; 32], sealed: &str) -> Option<(String, String)> {
+    open_msg(key, sealed).map(|(n, t, _)| (n, t))
+}
+
+/// (name, text, attachment) of a sealed message.
+pub fn open_msg(
+    key: &[u8; 32],
+    sealed: &str,
+) -> Option<(String, String, Option<crate::files::FileRef>)> {
     let v: Value = serde_json::from_slice(&crate::relay::open(key, &unhex(sealed)?)?).ok()?;
     let name = match clean(v["n"].as_str()?, MAX_NAME) {
         n if n.is_empty() => "Amigo".to_string(),
         n => n,
     };
-    Some((name, clean(v["t"].as_str()?, MAX_TEXT)))
+    // Someone else's box: only a well-formed reference within the limits counts.
+    let file = serde_json::from_value::<crate::files::FileRef>(v["f"].clone())
+        .ok()
+        .filter(|f| f.fid().is_some() && f.size <= crate::files::MAX_FILE)
+        .map(|f| crate::files::FileRef {
+            name: match clean(&f.name, 60).replace(['/', '\\', ':'], "_") {
+                n if n.is_empty() => "arquivo".into(),
+                n => n,
+            },
+            ..f
+        });
+    Some((name, clean(v["t"].as_str()?, MAX_TEXT), file))
 }
 
 /// Public id derived from a person's secret `auth`: others see it, nobody can derive `auth` back.
@@ -398,6 +433,17 @@ mod tests {
         assert!(!text.is_empty() && worst.starts_with(&text));
         assert_eq!(unhex(&hex(&[0, 255, 16])), Some(vec![0, 255, 16]));
         assert_eq!(unhex("zz"), None);
+        let f = crate::files::FileRef {
+            id: "0102030405060708".into(),
+            name: "..\\..\\x.png\n".repeat(20),
+            size: 10,
+        };
+        let s = seal_msg(&KEY, "Bia", &"t".repeat(450), Some(&f));
+        assert!(s.len() <= MAX_SEALED, "an attachment still fits one packet");
+        let (_, _, back) = open_msg(&KEY, &s).unwrap();
+        let back = back.unwrap();
+        assert_eq!((back.id.as_str(), back.size), ("0102030405060708", 10));
+        assert!(!back.name.contains(['\\', '/', '\n']), "never a path");
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod config;
 mod decoder;
 mod discord;
 mod encoder;
+mod files;
 mod gpu;
 mod loadgen;
 mod netcheck;
@@ -21,6 +22,7 @@ mod signal;
 mod sounds;
 mod stats;
 mod stun;
+mod thumb;
 mod video;
 mod viewer;
 mod voice;
@@ -318,7 +320,7 @@ fn voice_cli(a: &Args, host: bool) -> Result<()> {
         Some(h) => h.code(),
         None => {
             a.0.get(1)
-                .context("uso: voz <código> [--name N] [--tone] [--say TEXTO] [--seconds N]")?
+                .context("uso: voz <código> [--name N] [--tone] [--say TEXTO] [--send ARQUIVO] [--seconds N]")?
                 .clone()
         }
     };
@@ -334,6 +336,7 @@ fn voice_cli(a: &Args, host: bool) -> Result<()> {
         None,
     )?;
     let mut say = a.get("--say").map(String::from);
+    let mut send = a.get("--send").map(std::path::PathBuf::from);
     let mut in_voice = false;
     let secs = a.num("--seconds", 0)?;
     let t0 = Instant::now();
@@ -352,6 +355,24 @@ fn voice_cli(a: &Args, host: bool) -> Result<()> {
                 v.post(ch.id, text);
                 say = None;
             }
+            if let (Some(path), Some(ch)) = (send.take(), info.channels.iter().find(|c| !c.voice)) {
+                v.send_file(ch.id, path, "anexo de teste".into());
+            }
+        }
+        for f in s.msgs.iter().filter_map(|m| m.file.as_ref()) {
+            v.fetch(f);
+        }
+        for (id, p) in v.transfers() {
+            println!(
+                "  anexo {id} {} {} {:.0}% {}",
+                p.name,
+                if p.upload { "envio" } else { "download" },
+                p.done * 100.0,
+                p.error
+                    .clone()
+                    .or(p.path.map(|x| x.display().to_string()))
+                    .unwrap_or_default()
+            );
         }
         println!(
             "{:4.0}s {:?} {} ping {:?} ms | eu {} | {} | {} msgs{}",

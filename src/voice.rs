@@ -103,6 +103,7 @@ pub struct Line {
     pub cid: u64,
     pub name: String,
     pub text: String,
+    pub file: Option<crate::files::FileRef>,
 }
 
 impl State {
@@ -118,12 +119,14 @@ impl State {
             if m.seq != self.have() + 1 {
                 continue;
             }
-            let (name, text) = crate::community::open_text(key, &m.sealed).unwrap_or_else(|| {
-                (
-                    "?".into(),
-                    "(mensagem que não abre com a chave desta sala)".into(),
-                )
-            });
+            let (name, text, file) =
+                crate::community::open_msg(key, &m.sealed).unwrap_or_else(|| {
+                    (
+                        "?".into(),
+                        "(mensagem que não abre com a chave desta sala)".into(),
+                        None,
+                    )
+                });
             self.msgs.push(Line {
                 seq: m.seq,
                 ch: m.ch,
@@ -132,6 +135,7 @@ impl State {
                 cid: m.cid,
                 name,
                 text,
+                file,
             });
             added += 1;
         }
@@ -188,6 +192,8 @@ struct Shared {
     seq: std::sync::atomic::AtomicU32,
     /// Stop flag of the running mic thread.
     mic_stop: Mutex<Option<Arc<AtomicBool>>>,
+    /// Attachments going up or coming down.
+    files: crate::files::Transfers,
 }
 
 impl Shared {
@@ -252,6 +258,7 @@ impl Voice {
             stream: Mutex::default(),
             mic_stop: Mutex::default(),
             seq: Default::default(),
+            files: Default::default(),
         });
         let mut v = Self {
             state,
@@ -337,16 +344,108 @@ impl Voice {
 
     /// Sends a message to a text channel; it is resent until the host has it.
     pub fn post(&self, ch: u32, text: &str) {
-        let text = crate::community::clean(text, crate::community::MAX_TEXT);
-        if text.is_empty() {
+        self.sh.post(ch, text, None);
+    }
+
+    /// Uploads a file (photo, video, anything up to 25 MB) and posts it to a text channel.
+    pub fn send_file(&self, ch: u32, path: std::path::PathBuf, text: String) {
+        let sh = self.sh.clone();
+        let _ = std::thread::Builder::new()
+            .name("instscreen-anexo-envio".into())
+            .spawn(move || {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "arquivo".into());
+                let data = match std::fs::metadata(&path) {
+                    Ok(m) if m.len() > crate::files::MAX_FILE => {
+                        Err("Arquivo maior que 25 MB.".to_string())
+                    }
+                    Ok(_) => {
+                        std::fs::read(&path).map_err(|e| format!("Não deu para ler o arquivo: {e}"))
+                    }
+                    Err(e) => Err(format!("Não deu para ler o arquivo: {e}")),
+                };
+                match data {
+                    // Upload errors land on the upload's own progress entry.
+                    Ok(d) => {
+                        if let Ok(f) = sh.files.upload(&*sh, &d, &name) {
+                            sh.post(ch, &text, Some(&f));
+                        }
+                    }
+                    Err(e) => {
+                        sh.files.progress.lock().unwrap().insert(
+                            format!("local:{}", path.display()),
+                            crate::files::Progress {
+                                name,
+                                upload: true,
+                                error: Some(e),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                (sh.repaint)();
+            });
+    }
+
+    /// Downloads an attachment into the local cache (once); `transfers()` shows where it is.
+    pub fn fetch(&self, f: &crate::files::FileRef) {
+        // Our own finished upload shares the id: it still gets downloaded (and previewed).
+        if self
+            .sh
+            .files
+            .progress
+            .lock()
+            .unwrap()
+            .get(&f.id)
+            .is_some_and(|p| !p.upload)
+        {
             return;
         }
-        let req = serde_json::json!({
-            "op": "post", "ch": ch, "cid": rand::random::<u64>() | 1, "auth": self.sh.auth,
-            "sealed": crate::community::seal_text(&self.sh.key, &self.sh.name, &text),
-        });
-        self.sh.request(&req);
-        self.sh.outbox.lock().unwrap().push(req);
+        self.sh.files.progress.lock().unwrap().insert(
+            f.id.clone(),
+            crate::files::Progress {
+                name: f.name.clone(),
+                ..Default::default()
+            },
+        );
+        let (sh, f) = (self.sh.clone(), f.clone());
+        let _ = std::thread::Builder::new()
+            .name("instscreen-anexo-baixa".into())
+            .spawn(move || {
+                let r = crate::files::cached(&f)
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        let _one = sh.files.gate.lock().unwrap();
+                        sh.files
+                            .download(&*sh, &f)
+                            .and_then(|d| crate::files::save_cache(&f, &d))
+                    })
+                    .map(|path| (crate::thumb::decode(&path, f.is_image()), path));
+                let mut all = sh.files.progress.lock().unwrap();
+                let p = all.entry(f.id.clone()).or_default();
+                match r {
+                    Ok((thumb, path)) => {
+                        p.done = 1.0;
+                        p.thumb = thumb.map(Arc::new);
+                        p.path = Some(path);
+                    }
+                    Err(e) => p.error = Some(e),
+                }
+                drop(all);
+                (sh.repaint)();
+            });
+    }
+
+    /// Uploads and downloads by file id (uploads that failed early: by "local:<path>").
+    pub fn transfers(&self) -> std::collections::HashMap<String, crate::files::Progress> {
+        self.sh.files.progress.lock().unwrap().clone()
+    }
+
+    /// Forget a failed transfer (so it can be retried or dismissed).
+    pub fn forget(&self, id: &str) {
+        self.sh.files.progress.lock().unwrap().remove(id);
     }
 
     /// Our screen share link, shown on our card while we stream in a voice channel.
@@ -364,7 +463,40 @@ impl Drop for Voice {
     }
 }
 
+impl crate::files::Conn for Shared {
+    fn request(&self, v: &serde_json::Value) {
+        Shared::request(self, v);
+    }
+    fn send(&self, kind: u8, payload: &[u8]) {
+        if let Some(t) = self.target.lock().unwrap().as_ref() {
+            let mut p = header(kind, &t.room);
+            p.extend_from_slice(payload);
+            let _ = t.sock.send_to(&p, t.addr);
+        }
+    }
+    fn key(&self) -> [u8; 32] {
+        self.key
+    }
+    fn stopped(&self) -> bool {
+        self.stop.load(Relaxed)
+    }
+}
+
 impl Shared {
+    /// Posts a message (text and/or attachment); it is resent until the host has it.
+    fn post(&self, ch: u32, text: &str, file: Option<&crate::files::FileRef>) {
+        let text = crate::community::clean(text, crate::community::MAX_TEXT);
+        if text.is_empty() && file.is_none() {
+            return;
+        }
+        let req = serde_json::json!({
+            "op": "post", "ch": ch, "cid": rand::random::<u64>() | 1, "auth": self.auth,
+            "sealed": crate::community::seal_msg(&self.key, &self.name, &text, file),
+        });
+        self.request(&req);
+        self.outbox.lock().unwrap().push(req);
+    }
+
     fn set_phase(&self, p: Phase) {
         let mut s = self.state.lock().unwrap();
         if !matches!(s.phase, Phase::Ended(_)) {
@@ -567,6 +699,9 @@ fn net_loop(
                 else {
                     continue;
                 };
+                if sh.files.on_res(&v) {
+                    continue;
+                }
                 let mut s = sh.state.lock().unwrap();
                 match v["op"].as_str() {
                     Some("state") => {
@@ -607,6 +742,7 @@ fn net_loop(
                 drop(s);
                 (sh.repaint)();
             }
+            FDATA => sh.files.on_data(&key, &p[HEADER..]),
             kind @ (VOICE | ECHO | HELLO | BYE) => {
                 let Some(plain) = open(&key, &p[HEADER..]) else {
                     continue;

@@ -11,6 +11,7 @@
 //! - ECHO: back to the sender only ("hear yourself through the host" test).
 //! - REQ (member -> host) / RES (host -> member): the server's text side (community.rs), sealed.
 //! - PING: echoed as-is (round trip), same size.
+//! - FPUT / FGET (member -> host) and FDATA (host -> member): attachment chunks, see files.rs.
 //! - Anything else from an unregistered address (member expired) gets a CHALLENGE; the client
 //!   answers with a JOIN, so a seat heals by itself.
 
@@ -38,6 +39,10 @@ pub const CHALLENGE: u8 = 6;
 pub const JOIN: u8 = 7;
 pub const REQ: u8 = 8;
 pub const RES: u8 = 9;
+/// Attachment chunks (files.rs).
+pub const FPUT: u8 = 10;
+pub const FGET: u8 = 11;
+pub const FDATA: u8 = 12;
 
 pub const HEADER: usize = 18;
 pub const DEFAULT_PORT: u16 = 47800;
@@ -225,6 +230,7 @@ impl VoiceHost {
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = vec![];
         let key = room_key(&room.token);
+        let store = Arc::new(Mutex::new(crate::files::Store::open()));
         for (i, s) in sockets.iter().enumerate() {
             let (s, all, fwd, stop, com) = (
                 s.clone(),
@@ -237,6 +243,7 @@ impl VoiceHost {
                 all,
                 fwd,
                 com,
+                store: store.clone(),
                 key,
                 // One thread announces the server state, so members don't get it twice.
                 announce: i == 0,
@@ -330,6 +337,8 @@ struct Host {
     all: Vec<Arc<UdpSocket>>,
     fwd: Arc<Mutex<Forwarder>>,
     com: Arc<Mutex<Community>>,
+    /// Attachments; None if the folder can't be created.
+    store: Arc<Mutex<Option<crate::files::Store>>>,
     key: [u8; 32],
     announce: bool,
 }
@@ -362,8 +371,12 @@ impl Host {
                 for (dst, bytes) in out {
                     self.send(dst, &bytes);
                 }
-                if pkt.len() > HEADER && pkt[1] == REQ && self.fwd.lock().unwrap().is_member(src) {
-                    self.request(src, &pkt[HEADER..]);
+                if pkt.len() > HEADER && self.fwd.lock().unwrap().is_member(src) {
+                    match pkt[1] {
+                        REQ => self.request(src, &pkt[HEADER..]),
+                        FPUT | FGET => self.file(src, pkt[1], &pkt[HEADER..]),
+                        _ => {}
+                    }
                 }
             }
             if sweep.elapsed() >= Duration::from_secs(1) {
@@ -386,6 +399,15 @@ impl Host {
         else {
             return;
         };
+        if let Some(r) = self
+            .store
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|s| s.handle(&req))
+        {
+            return self.reply(&[src], &r);
+        }
         let replies = self.com.lock().unwrap().handle(&req);
         for (everyone, v) in replies {
             let dst = if everyone {
@@ -394,6 +416,37 @@ impl Host {
                 vec![src]
             };
             self.reply(&dst, &v);
+        }
+    }
+}
+
+impl Host {
+    /// An attachment chunk stored (FPUT) or chunks served (FGET), for a joined member only.
+    fn file(&self, src: SocketAddr, kind: u8, p: &[u8]) {
+        let Some((fid, idx)) = crate::files::parse_id(p) else {
+            return;
+        };
+        let mut store = self.store.lock().unwrap();
+        let Some(store) = store.as_mut() else { return };
+        if kind == FPUT {
+            return store.put(&self.key, fid, idx, &p[12..]);
+        }
+        let count = p
+            .get(12..14)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .unwrap_or(1);
+        let got = store.get(&fid, idx, count);
+        if got.is_empty() && !store.exists(&fid) {
+            let id = crate::community::hex(&fid);
+            return self.reply(&[src], &serde_json::json!({ "op": "fgone", "id": id }));
+        }
+        let room = self.fwd.lock().unwrap().room;
+        for (i, sealed) in got {
+            let mut out = header(FDATA, &room);
+            out.extend_from_slice(&fid);
+            out.extend(i.to_be_bytes());
+            out.extend(sealed);
+            self.send(src, &out);
         }
     }
 }

@@ -164,6 +164,7 @@ mod tests {
             cid: 0,
             name: "x".into(),
             text: "oi".into(),
+            file: None,
         }
     }
 

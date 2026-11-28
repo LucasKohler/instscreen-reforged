@@ -146,6 +146,8 @@ pub struct App {
     go_live: bool,
     /// Microphones and outputs, listed when the audio picker opens.
     devices: Option<(Vec<(String, String)>, Vec<(String, String)>)>,
+    /// Image attachment previews, by file id.
+    thumb_tex: std::collections::HashMap<String, egui::TextureHandle>,
 }
 
 /// Empties the working set (pages go to the standby list; nothing is lost). M5.4.
@@ -346,6 +348,7 @@ impl App {
             deaf: false,
             go_live: false,
             devices: None,
+            thumb_tex: Default::default(),
         };
         crate::audio::set_devices(&app.cfg.mic_device, &app.cfg.out_device);
         let idle = app.idle_hidden.clone();
@@ -1152,6 +1155,42 @@ fn member_row(
 }
 
 /// "dd/mm HH:MM" in the PC's time zone.
+fn fmt_size(b: u64) -> String {
+    match b {
+        b if b >= 1024 * 1024 => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+        b if b >= 1024 => format!("{} KB", b / 1024),
+        b => format!("{b} bytes"),
+    }
+}
+
+/// Opens a downloaded attachment with its default app (callers only pass media/documents), or
+/// shows it selected in Explorer.
+fn open_path(path: &std::path::Path, select: bool) {
+    let mut c = std::process::Command::new("explorer");
+    if select {
+        c.arg(format!("/select,{}", path.display()));
+    } else {
+        c.arg(path);
+    }
+    let _ = c.spawn();
+}
+
+/// Windows' own "open file" dialog.
+fn pick_file() -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    unsafe {
+        let d: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = d.SetTitle(windows::core::w!("Enviar arquivo (até 25 MB)"));
+        d.Show(None).ok()?;
+        let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s.map(std::path::PathBuf::from)
+    }
+}
+
 /// Splits a message into (is_link, piece). Only http(s) links: a message from someone else must
 /// never launch file:, ms-settings: or other protocol handlers.
 fn split_links(text: &str) -> Vec<(bool, &str)> {
@@ -2334,6 +2373,160 @@ impl App {
             });
     }
 
+    /// Uploads in progress (or failed) above the composer.
+    fn upload_status(&mut self, ui: &mut egui::Ui) {
+        let Some(v) = &self.voice else { return };
+        let mut ups: Vec<(String, crate::files::Progress)> = v
+            .transfers()
+            .into_iter()
+            .filter(|(_, p)| p.upload && (p.done < 1.0 || p.error.is_some()))
+            .collect();
+        ups.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        let mut dismiss = None;
+        for (id, p) in &ups {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("\u{E898}").family(icons()).color(MUT));
+                match &p.error {
+                    Some(e) => {
+                        ui.label(
+                            RichText::new(format!("{}: {e}", p.name))
+                                .size(12.5)
+                                .color(WARN),
+                        );
+                        if ui.small_button("Fechar").clicked() {
+                            dismiss = Some(id.clone());
+                        }
+                    }
+                    None => {
+                        ui.label(muted(format!("Enviando {}…", p.name), 12.5));
+                        ui.add(
+                            egui::ProgressBar::new(p.done)
+                                .desired_width(160.0)
+                                .show_percentage(),
+                        );
+                    }
+                }
+            });
+        }
+        if let Some(id) = dismiss {
+            v.forget(&id);
+        }
+    }
+
+    /// An attachment under a message: image preview, or a file card with download/open.
+    fn attachment(
+        &mut self,
+        ui: &mut egui::Ui,
+        f: &crate::files::FileRef,
+        transfers: &std::collections::HashMap<String, crate::files::Progress>,
+    ) {
+        let Some(v) = &self.voice else { return };
+        let p = transfers.get(&f.id);
+        // Pictures load by themselves (up to 10 MB); other files on click.
+        if p.is_none() && f.is_image() && f.size <= 10 * 1024 * 1024 {
+            v.fetch(f);
+        }
+        if let Some(thumb) = p.and_then(|p| p.thumb.clone()) {
+            let tex = self.thumb_tex.entry(f.id.clone()).or_insert_with(|| {
+                ui.ctx().load_texture(
+                    format!("anexo-{}", f.id),
+                    egui::ColorImage::from_rgba_unmultiplied([thumb.0, thumb.1], &thumb.2),
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+            let size = tex.size_vec2();
+            let k = (360.0 / size.x).min(280.0 / size.y).min(1.0);
+            let r = ui
+                .add(
+                    egui::Image::new(&*tex)
+                        .fit_to_exact_size(size * k)
+                        .corner_radius(8)
+                        .sense(Sense::click()),
+                )
+                .on_hover_text(format!(
+                    "{} · {} · clique para abrir",
+                    f.name,
+                    fmt_size(f.size)
+                ))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r.clicked() {
+                if let Some(path) = p.and_then(|p| p.path.as_ref()) {
+                    open_path(path, false);
+                }
+            }
+            if let Some(path) = p.and_then(|p| p.path.clone()) {
+                r.context_menu(|ui| {
+                    if ui.button("Abrir").clicked() {
+                        open_path(&path, false);
+                        ui.close();
+                    }
+                    if ui.button("Mostrar na pasta").clicked() {
+                        open_path(&path, true);
+                        ui.close();
+                    }
+                });
+            }
+            return;
+        }
+        egui::Frame::new()
+            .fill(S1)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_max_width(380.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if f.is_image() { "\u{EB9F}" } else { "\u{E8A5}" })
+                            .family(icons())
+                            .size(22.0)
+                            .color(ACC_HI),
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(sb(&f.name, 13.5));
+                        ui.label(muted(fmt_size(f.size), 11.5));
+                    });
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| match p {
+                            None => {
+                                if ghost(ui, "Baixar", 30.0).clicked() {
+                                    v.fetch(f);
+                                }
+                            }
+                            Some(p) if p.error.is_some() => {
+                                ui.label(
+                                    RichText::new(p.error.clone().unwrap_or_default())
+                                        .size(12.0)
+                                        .color(WARN),
+                                );
+                                if ui.small_button("Tentar de novo").clicked() {
+                                    v.forget(&f.id);
+                                }
+                            }
+                            Some(p) => match &p.path {
+                                Some(path) => {
+                                    if ghost(ui, "Mostrar na pasta", 30.0).clicked() {
+                                        open_path(path, true);
+                                    }
+                                    if f.openable() && ghost(ui, "Abrir", 30.0).clicked() {
+                                        open_path(path, false);
+                                    }
+                                }
+                                None => {
+                                    ui.add(
+                                        egui::ProgressBar::new(p.done)
+                                            .desired_width(90.0)
+                                            .show_percentage(),
+                                    );
+                                }
+                            },
+                        },
+                    );
+                });
+            });
+    }
+
     /// Microphone and output pickers (open from the user panel). Changes apply right away.
     fn device_picker(&mut self, ui: &mut egui::Ui) {
         let Some((mics, outs)) = self.devices.clone() else {
@@ -2772,13 +2965,41 @@ impl App {
                 ..Default::default()
             }))
             .show(ui, |ui| {
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.draft)
-                        .hint_text(format!("Conversar em #{}", ch.name))
-                        .char_limit(crate::community::MAX_TEXT)
-                        .desired_width(f32::INFINITY)
-                        .margin(vec2(14.0, 13.0)),
-                );
+                self.upload_status(ui);
+                let mut pick = false;
+                let r = ui
+                    .horizontal(|ui| {
+                        pick = ui
+                            .add(
+                                egui::Button::new(RichText::new("\u{E710}").family(icons()).size(16.0).color(MUT))
+                                    .fill(S2)
+                                    .min_size(vec2(42.0, 42.0))
+                                    .corner_radius(10),
+                            )
+                            .on_hover_text("Enviar foto, vídeo ou arquivo (até 25 MB). Também dá para arrastar para cá.")
+                            .clicked();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft)
+                                .hint_text(format!("Conversar em #{}", ch.name))
+                                .char_limit(crate::community::MAX_TEXT)
+                                .desired_width(f32::INFINITY)
+                                .margin(vec2(14.0, 13.0)),
+                        )
+                    })
+                    .inner;
+                let mut files: Vec<std::path::PathBuf> = ui
+                    .ctx()
+                    .input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+                if pick {
+                    files.extend(pick_file());
+                }
+                if let Some(v) = &self.voice {
+                    for (k, path) in files.into_iter().enumerate() {
+                        // The typed text goes with the first file.
+                        let text = if k == 0 { std::mem::take(&mut self.draft) } else { String::new() };
+                        v.send_file(ch.id, path, text);
+                    }
+                }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     if let Some(v) = &self.voice {
                         v.post(ch.id, &self.draft);
@@ -2793,6 +3014,11 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let msgs: Vec<&voice::Line> = st.msgs.iter().filter(|m| m.ch == ch.id).collect();
+                let transfers = self
+                    .voice
+                    .as_ref()
+                    .map(|v| v.transfers())
+                    .unwrap_or_default();
                 if msgs.is_empty() {
                     ui.add_space(12.0);
                     ui.label(sb(format!("Bem-vindo a #{}", ch.name), 20.0));
@@ -2805,7 +3031,12 @@ impl App {
                     if grouped {
                         ui.horizontal(|ui| {
                             ui.add_space(46.0);
-                            msg_text(ui, &m.text);
+                            if !m.text.is_empty() {
+                                msg_text(ui, &m.text);
+                            }
+                            if let Some(f) = &m.file {
+                                self.attachment(ui, f, &transfers);
+                            }
                         });
                     } else {
                         ui.add_space(8.0);
@@ -2822,7 +3053,12 @@ impl App {
                                     }
                                     ui.label(muted(local_time(m.ts), 11.5));
                                 });
-                                msg_text(ui, &m.text);
+                                if !m.text.is_empty() {
+                                    msg_text(ui, &m.text);
+                                }
+                                if let Some(f) = &m.file {
+                                    self.attachment(ui, f, &transfers);
+                                }
                             });
                         });
                     }
