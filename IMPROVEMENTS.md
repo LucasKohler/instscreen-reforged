@@ -9,6 +9,13 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 | 2026-11-28 | Servidor / UX | Menus de botão direito: servidor, canal, membro | P | feito `b27e2e7` |
 | 2026-11-28 | Servidor / áudio | Escolher microfone e saída (troca ao vivo) | M | feito `98f96f8` |
 | 2026-11-28 | Servidor / stream | Escolher tela/janela ao transmitir na chamada + faixa "Assistir" | P | feito `e2c062d` |
+| 2026-11-28 | Servidor / chat | Links clicáveis (app e navegador), só http(s) | P | feito `66995b6` |
+| 2026-11-28 | Servidor / chat | Anexos até 25 MB, cifrados, com prévia de foto (WIC) | G | feito `7107d12` |
+| 2026-11-28 | Servidor / chat | Prévia de links buscada por quem envia | M | feito `3b3106e` |
+| 2026-11-28 | Servidor / web | Anexos e prévias no navegador (`servidor.html` + web_bridge) | M | aberto |
+| 2026-11-28 | Servidor / import | Import do Discord baixa os anexos (os links da CDN expiram) | M | aberto |
+| 2026-11-28 | Servidor / chat | Colar imagem da área de transferência (Ctrl+V) | P | aberto |
+| 2026-11-28 | Servidor / anexos | Ritmo adaptativo (hoje fixo em ~400 pedaços/s, ~3 Mbit/s) | M | aberto |
 | 2026-11-28 | Servidor / moderação | Expulsar e banir membro (host) | M | aberto, prioridade 1 |
 | 2026-11-28 | Servidor / UX | Volume por pessoa e "silenciar para mim" | M | aberto, prioridade 2 |
 | 2026-11-28 | Servidor / UX | Perfil: nome, cor do avatar, mic/saída, sons | M | aberto, prioridade 3 |
@@ -36,6 +43,17 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 ### Transmitir na chamada
 - O botão de transmitir da voz abre um seletor (monitores com miniatura ou uma janela) antes de começar. Preset e áudio continuam sendo os da aba Transmitir.
 - Quem está transmitindo aparece numa faixa no topo do chat, com botão "Assistir".
+
+### Anexos (`src/files.rs`, `src/thumb.rs`)
+- Pedaços de 1000 bytes, cada um cifrado com a chave da sala e amarrado a (id, índice). O host confere cada pedaço antes de gravar e guarda só os cifrados. Nome e tamanho vão dentro da mensagem cifrada. Cota de 2 GB, e os mais antigos saem primeiro.
+- Ritmo fixo de ~400 pedaços/s e um download por vez, para não disputar o upload do host com a voz ou a stream. Um arquivo de 3 MB leva ~8 s em cada sentido.
+- Segurança: só mídia e documentos ganham "Abrir"; todo download recebe Mark-of-the-Web (ZoneId=3); o nome do arquivo nunca vira caminho.
+- Testado de ponta a ponta por UDP real (`voz-host --send ARQUIVO`): o hash do arquivo baixado bate com o original.
+- **Limitações:** o navegador ainda não envia nem vê anexos (só o texto). Vídeo não toca dentro do chat: abre no player padrão.
+
+### Prévia de links (`src/preview.rs`)
+- Só o app de quem envia busca o site. A prévia (site, título, descrição, imagem como anexo) segue cifrada logo abaixo da mensagem. Fica desligada na ponte do navegador, que exporia o IP do host. Opção "Prévia dos meus links" no menu do servidor.
+- **Limitação:** páginas que montam as meta tags via JavaScript, ou que bloqueiam bots, ficam sem prévia. Charset diferente de UTF-8 pode trocar acentos.
 
 ## Aberto: design proposto
 
