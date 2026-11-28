@@ -142,6 +142,8 @@ pub struct App {
     sound_watch: crate::sounds::Watcher,
     /// Deafened: the room is silent for us and our mic is off.
     deaf: bool,
+    /// "Transmitir na chamada" picker open.
+    go_live: bool,
     /// Microphones and outputs, listed when the audio picker opens.
     devices: Option<(Vec<(String, String)>, Vec<(String, String)>)>,
 }
@@ -342,6 +344,7 @@ impl App {
             import_status: Arc::default(),
             sound_watch: Default::default(),
             deaf: false,
+            go_live: false,
             devices: None,
         };
         crate::audio::set_devices(&app.cfg.mic_device, &app.cfg.out_device);
@@ -2179,6 +2182,7 @@ impl App {
             .inner_margin(Margin::symmetric(20, 14))
             .show(ui, |ui| self.chat(ui, &st, &info));
         self.server_settings(ui.ctx());
+        self.go_live_window(ui.ctx());
     }
 
     fn channel_list(&mut self, ui: &mut egui::Ui, st: &voice::State, info: &voice::ServerInfo) {
@@ -2319,6 +2323,95 @@ impl App {
                 v.reopen_mic();
             }
         }
+    }
+
+    /// "Transmitir na chamada": pick a monitor or a window, then go live for the voice channel.
+    fn go_live_window(&mut self, ctx: &egui::Context) {
+        if !self.go_live {
+            return;
+        }
+        let mut open = true;
+        let mut start = false;
+        egui::Window::new("Transmitir na chamada")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(muted(
+                    "Quem está na voz vê um botão \"Assistir\" no seu nome.",
+                    12.5,
+                ));
+                ui.add_space(6.0);
+                let col = ((ui.available_width() - 20.0) / 3.0).floor();
+                ui.horizontal_wrapped(|ui| {
+                    for (i, m) in self.monitors.clone().iter().enumerate().take(2) {
+                        let Source::Monitor { w: mw, h: mh, .. } = m else {
+                            continue;
+                        };
+                        let thumb = match self.thumbs.get(i).and_then(|t| t.as_ref()) {
+                            Some(t) => Thumb::Tex(t),
+                            None => Thumb::Placeholder(I_MONITOR),
+                        };
+                        let sel = self.cfg.source == SourceChoice::Monitor(i);
+                        if choice(
+                            ui,
+                            sel,
+                            &format!("Monitor {}", i + 1),
+                            &format!("{mw}×{mh}"),
+                            thumb,
+                            col,
+                        )
+                        .clicked()
+                        {
+                            self.cfg.source = SourceChoice::Monitor(i);
+                        }
+                    }
+                    let is_win = matches!(self.cfg.source, SourceChoice::Window(_));
+                    if choice(
+                        ui,
+                        is_win,
+                        "Uma janela",
+                        "Só o jogo ou um app",
+                        Thumb::Placeholder(I_WINDOW),
+                        col,
+                    )
+                    .clicked()
+                        && !is_win
+                    {
+                        self.cfg.source = SourceChoice::Window(
+                            self.windows.first().map(|w| w.label()).unwrap_or_default(),
+                        );
+                    }
+                });
+                if let SourceChoice::Window(title) = &mut self.cfg.source {
+                    egui::ComboBox::from_id_salt("go-live-win")
+                        .width(ui.available_width())
+                        .selected_text(title.as_str())
+                        .show_ui(ui, |ui| {
+                            for wnd in &self.windows {
+                                ui.selectable_value(title, wnd.label(), wnd.label());
+                            }
+                        });
+                }
+                ui.label(muted(
+                    format!(
+                        "Qualidade e áudio: os da aba Transmitir ({}).",
+                        Preset::ALL[self.cfg.preset].0
+                    ),
+                    12.0,
+                ));
+                ui.add_space(6.0);
+                start = primary(ui, "Transmitir").clicked();
+            });
+        if start {
+            self.cfg.save();
+            self.start();
+            self.tab = Tab::Voice;
+            open = false;
+        }
+        self.go_live = open;
     }
 
     /// Right click on the server name.
@@ -2508,8 +2601,9 @@ impl App {
                             if live {
                                 self.stop();
                             } else {
-                                self.start();
-                                self.tab = Tab::Voice;
+                                let ctx = ui.ctx().clone();
+                                self.refresh_sources(&ctx);
+                                self.go_live = true;
                             }
                         }
                         let v = self.voice.as_ref().unwrap();
@@ -2593,6 +2687,28 @@ impl App {
             });
         });
         ui.separator();
+        // Who is sharing their screen right now: one click to watch.
+        for m in st.members.iter().filter(|m| m.stream.is_some()) {
+            egui::Frame::new()
+                .fill(S1)
+                .stroke(Stroke::new(1.0, LIVE.gamma_multiply(0.5)))
+                .corner_radius(10)
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(I_BROADCAST).family(icons()).color(LIVE));
+                        ui.label(sb(format!("{} está transmitindo a tela", m.name), 13.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost(ui, "Assistir", 30.0).clicked() {
+                                if let Some(link) = &m.stream {
+                                    self.watch_stream(ui.ctx(), link.clone());
+                                }
+                            }
+                        });
+                    });
+                });
+        }
         egui::Panel::bottom("composer")
             .resizable(false)
             .frame(egui::Frame::new().inner_margin(Margin {
