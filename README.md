@@ -128,7 +128,7 @@ Sinalização (só SDP, cifrado AES-256-GCM): rede local = HTTP do próprio app;
 Página do viewer: web/index.html (servida pelo app na rede local e pelo GitHub Pages na internet).
 Página do servidor: web/servidor.html (GitHub Pages). Sinalização MQTT compartilhada: web/relay.js.
 Viewer nativo (aba Assistir): mesma sinalização -> str0m -> decoder H.264 do Windows (Media Foundation)
-                              -> NV12 -> shader na GPU (egui/OpenGL); Opus -> WASAPI com buffer de ~60 ms.
+                              -> NV12 -> shader na GPU (egui/OpenGL); Opus -> WASAPI com buffer de ~40 ms.
 Voz: microfone WASAPI -> Opus 10 ms (64 kbps, FEC) -> AES-256-GCM -> UDP -> PC de quem hospeda
      (só repassa, nunca decodifica) -> cada amigo: um decoder e um buffer de 20 ms por pessoa, mixados.
      Encontrar o PC de quem hospeda: STUN + troca de endereços cifrada pelos brokers MQTT + furo de NAT.

@@ -302,6 +302,9 @@ fn session(
         .clear_codecs()
         .enable_h264(true)
         .enable_opus(true, false)
+        // A lost audio packet held everything back for 15 packets (~300 ms): Opus PLC covers the gap.
+        .set_reordering_size_audio(2)
+        .set_reordering_timeout_audio(Some(Duration::from_millis(40)))
         .set_stats_interval(Some(Duration::from_secs(1)))
         .build(Instant::now());
     let sockets = crate::rtc::gather_candidates(&mut rtc).map_err(sig)?;
