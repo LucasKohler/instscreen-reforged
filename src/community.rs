@@ -155,6 +155,7 @@ pub fn seal_msg(
         match embed.as_mut() {
             Some(e) if !e.d.is_empty() => e.d = half(&e.d),
             Some(e) if !e.ti.is_empty() => e.ti = half(&e.ti),
+            Some(e) if !e.s.is_empty() => e.s.clear(),
             Some(_) => embed = None,
             None => return sealed,
         }
@@ -508,6 +509,10 @@ mod tests {
                 name: "previa.jpg".into(),
                 ..f.clone()
             }),
+            vid: Some(crate::files::FileRef {
+                name: "video.mp4".into(),
+                ..f.clone()
+            }),
         };
         let s = seal_msg(&KEY, "Bia", "", None, Some(&e));
         assert!(
@@ -515,7 +520,7 @@ mod tests {
             "a big preview is shortened, not dropped"
         );
         let back = open_msg(&KEY, &s).unwrap().embed.unwrap();
-        assert_eq!((back.u, back.img.is_some()), (e.u, true));
+        assert_eq!((back.u, back.img.is_some(), back.vid.is_some()), (e.u, true, true));
     }
 
     #[test]
