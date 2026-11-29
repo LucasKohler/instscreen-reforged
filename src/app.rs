@@ -138,6 +138,8 @@ pub struct App {
     community: Option<Arc<Mutex<Community>>>,
     server_code: String,
     sel_ch: u32,
+    /// Chat message heights by seq: (width, height), to skip laying out off-screen messages.
+    chat_heights: std::collections::HashMap<u64, (f32, f32)>,
     draft: String,
     show_settings: bool,
     edit_name: String,
@@ -367,6 +369,7 @@ impl App {
             community: None,
             server_code: String::new(),
             sel_ch: 0,
+            chat_heights: Default::default(),
             draft: String::new(),
             show_settings: false,
             edit_name: String::new(),
@@ -774,6 +777,7 @@ impl App {
 
     fn leave_voice(&mut self) {
         self.voice = None;
+        self.chat_heights.clear();
         self.voice_host = None;
         self.community = None;
         self.show_settings = false;
@@ -3631,8 +3635,9 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .stick_to_bottom(true)
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, view| {
                 ui.set_width(ui.available_width());
+                let (width, origin) = (ui.available_width(), ui.min_rect().top());
                 let msgs: Vec<&voice::Line> = st.msgs.iter().filter(|m| m.ch == ch.id).collect();
                 let transfers = self
                     .voice
@@ -3648,6 +3653,16 @@ impl App {
                 for m in msgs {
                     let grouped =
                         prev.is_some_and(|p| p.uid == m.uid && m.ts.saturating_sub(p.ts) < 300);
+                    prev = Some(m);
+                    // Off screen and measured at this width: reserve its space, skip the layout.
+                    let top = ui.cursor().top() - origin;
+                    if let Some(&(w, h)) = self.chat_heights.get(&m.seq) {
+                        if w == width && (top + h < view.top() - 400.0 || top > view.bottom() + 400.0) {
+                            ui.allocate_space(vec2(width, h));
+                            continue;
+                        }
+                    }
+                    let y0 = ui.cursor().top();
                     if grouped {
                         ui.horizontal_top(|ui| {
                             ui.add_space(46.0);
@@ -3691,7 +3706,7 @@ impl App {
                             });
                         });
                     }
-                    prev = Some(m);
+                    self.chat_heights.insert(m.seq, (width, ui.cursor().top() - y0 - ui.spacing().item_spacing.y));
                 }
                 ui.add_space(6.0);
             });
