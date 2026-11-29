@@ -1,11 +1,12 @@
-//! Plays a downloaded video (mp4) inside the chat: Media Foundation's Source Reader decodes it
+//! Plays a downloaded video (mp4, mov, wmv...) inside the chat, with pause, seek and volume: Media Foundation's Source Reader decodes it
 //! to RGB frames (for an egui texture) and float PCM (to the speakers), paced by the wall clock.
 
 use anyhow::{Context, Result};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::{HSTRING, Interface};
 
@@ -22,43 +23,77 @@ const OUT: Tuning = Tuning {
     device_ms: 20,
 };
 
+/// What the UI and the player thread share.
+#[derive(Default)]
+struct Shared {
+    frame: Mutex<Option<Frame>>,
+    stop: AtomicBool,
+    done: AtomicBool,
+    paused: AtomicBool,
+    /// Jump here (ms) on the next loop turn.
+    seek: Mutex<Option<u64>>,
+    pos_ms: AtomicU64,
+    dur_ms: AtomicU64,
+}
+
 pub struct Clip {
-    frame: Arc<Mutex<Option<Frame>>>,
-    stop: Arc<AtomicBool>,
-    done: Arc<AtomicBool>,
+    sh: Arc<Shared>,
+    /// 0..1 as f32 bits, read by the speakers on every buffer fill.
+    pub volume: Arc<AtomicU32>,
 }
 
 impl Clip {
-    pub fn play(path: std::path::PathBuf, ctx: eframe::egui::Context) -> Self {
-        let frame = Arc::new(Mutex::new(None));
-        let stop = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let (f, s, d) = (frame.clone(), stop.clone(), done.clone());
+    pub fn play(path: std::path::PathBuf, ctx: eframe::egui::Context, volume: f32) -> Self {
+        let sh = Arc::new(Shared::default());
+        let volume = Arc::new(AtomicU32::new(volume.to_bits()));
+        let (s, vol) = (sh.clone(), volume.clone());
         let _ = std::thread::Builder::new()
             .name("instscreen-video".into())
             .spawn(move || {
-                if let Err(e) = run(&path, &f, &s, &ctx) {
+                if let Err(e) = run(&path, &s, vol, &ctx) {
                     eprintln!("video {}: {e:#}", path.display());
                 }
-                d.store(true, Relaxed);
+                s.done.store(true, Relaxed);
                 ctx.request_repaint();
             });
-        Self { frame, stop, done }
+        Self { sh, volume }
     }
 
     /// The newest picture not drawn yet.
     pub fn take(&self) -> Option<Frame> {
-        self.frame.lock().ok()?.take()
+        self.sh.frame.lock().ok()?.take()
     }
 
     pub fn finished(&self) -> bool {
-        self.done.load(Relaxed)
+        self.sh.done.load(Relaxed)
+    }
+
+    pub fn paused(&self) -> bool {
+        self.sh.paused.load(Relaxed)
+    }
+
+    pub fn set_paused(&self, p: bool) {
+        self.sh.paused.store(p, Relaxed);
+    }
+
+    /// (position, duration) in seconds; duration 0 while unknown.
+    pub fn times(&self) -> (f32, f32) {
+        let ms = |a: &AtomicU64| a.load(Relaxed) as f32 / 1000.0;
+        (ms(&self.sh.pos_ms), ms(&self.sh.dur_ms))
+    }
+
+    pub fn seek(&self, secs: f32) {
+        let ms = (secs.max(0.0) * 1000.0) as u64;
+        self.sh.pos_ms.store(ms, Relaxed);
+        if let Ok(mut s) = self.sh.seek.lock() {
+            *s = Some(ms);
+        }
     }
 }
 
 impl Drop for Clip {
     fn drop(&mut self) {
-        self.stop.store(true, Relaxed);
+        self.sh.stop.store(true, Relaxed);
     }
 }
 
@@ -84,10 +119,11 @@ fn read(r: &IMFSourceReader, stream: u32) -> Option<(i64, IMFSample)> {
 
 fn run(
     path: &std::path::Path,
-    frame: &Mutex<Option<Frame>>,
-    stop: &AtomicBool,
+    sh: &Shared,
+    volume: Arc<AtomicU32>,
     ctx: &eframe::egui::Context,
 ) -> Result<()> {
+    let (frame, stop) = (&sh.frame, &sh.stop);
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
@@ -114,24 +150,57 @@ fn run(
             let t = r.GetCurrentMediaType(AUDIO).ok()?;
             let ch = t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).ok()?.max(1) as usize;
             let rate = t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).ok()?;
-            let out = Playback::start(Arc::new(AtomicU32::new(1f32.to_bits())), OUT).ok()?;
+            let out = Playback::start(volume, OUT).ok()?;
             Some((ch, rate, out))
         });
 
-        let start = Instant::now();
-        let at = |ts: i64| start + Duration::from_nanos(ts.max(0) as u64 * 100);
+        if let Ok(d) = r.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) {
+            sh.dur_ms.store(u64::try_from(&d).unwrap_or(0) / 10_000, Relaxed);
+        }
+        let flush = || {
+            if let Some((_, _, out)) = &sound {
+                out.remove(0); // drop queued sound (pause, seek)
+            }
+        };
+        // Wall clock of media time 0; moves forward while paused and on seeks.
+        let mut start = Instant::now();
+        let at = |start: Instant, ts: i64| start + Duration::from_nanos(ts.max(0) as u64 * 100);
         let mut v = read(&r, VIDEO);
         let mut au = sound.as_ref().and_then(|_| read(&r, AUDIO));
+        // After a seek: sound before here is skipped (the reader lands on the keyframe before).
+        let mut skip_to = 0i64;
         while !stop.load(Relaxed) {
+            let jump = sh.seek.lock().ok().and_then(|mut s| s.take());
+            if let Some(ms) = jump {
+                let ts = ms as i64 * 10_000;
+                r.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from(ts))?;
+                flush();
+                v = read(&r, VIDEO);
+                au = sound.as_ref().and_then(|_| read(&r, AUDIO));
+                skip_to = ts;
+                start = Instant::now() - Duration::from_millis(ms);
+                continue;
+            }
+            if sh.paused.load(Relaxed) {
+                flush();
+                let t = Instant::now();
+                std::thread::sleep(Duration::from_millis(30));
+                start += t.elapsed();
+                continue;
+            }
             // Whichever is due first: the next picture, or the next bit of sound (LEAD early).
             let audio_first = match (&v, &au) {
                 (None, None) => break,
                 (Some(_), None) => false,
                 (None, Some(_)) => true,
-                (Some((tv, _)), Some((ta, _))) => at(*ta) - LEAD < at(*tv),
+                (Some((tv, _)), Some((ta, _))) => at(start, *ta) - LEAD < at(start, *tv),
             };
             let (ts, s) = if audio_first { au.as_ref() } else { v.as_ref() }.unwrap();
-            let due = if audio_first { at(*ts) - LEAD } else { at(*ts) };
+            let due = if audio_first { at(start, *ts) - LEAD } else { at(start, *ts) };
+            if audio_first && *ts < skip_to {
+                au = read(&r, AUDIO);
+                continue;
+            }
             if let Some(wait) = due.checked_duration_since(Instant::now()) {
                 std::thread::sleep(wait.min(Duration::from_millis(50)));
                 continue; // re-checks stop
@@ -166,6 +235,7 @@ fn run(
                         px
                     }
                 };
+                sh.pos_ms.store((*ts).max(0) as u64 / 10_000, Relaxed);
                 if !rgba.is_empty() {
                     if let Ok(mut f) = frame.lock() {
                         *f = Some((w, h, rgba));
@@ -223,7 +293,20 @@ mod tests {
     #[ignore = "toca o mp4 em INSTSCREEN_MP4"]
     fn plays_file() {
         let path = std::env::var("INSTSCREEN_MP4").unwrap().into();
-        let c = Clip::play(path, eframe::egui::Context::default());
+        let c = Clip::play(path, eframe::egui::Context::default(), 1.0);
+        std::thread::sleep(Duration::from_millis(500));
+        let (_, dur) = c.times();
+        assert!(dur > 1.0, "duração {dur}");
+        // Pause holds the position; a seek near the end jumps there.
+        c.set_paused(true);
+        std::thread::sleep(Duration::from_millis(100));
+        let held = c.times().0;
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(c.times().0, held);
+        c.seek(dur - 1.0);
+        c.set_paused(false);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(c.times().0 >= dur - 3.0, "seek: {:?}", c.times());
         let mut frames = 0;
         while !c.finished() {
             if let Some((w, h, px)) = c.take() {
@@ -233,6 +316,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         eprintln!("{frames} quadros");
-        assert!(frames > 10);
+        assert!(frames > 5);
     }
 }
