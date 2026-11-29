@@ -198,54 +198,61 @@ fn import_from(
         msgs: 0,
         skipped: vec![],
     };
+    // Everything is fetched first and only then added in one go: an error halfway (network,
+    // rate limit) leaves the server untouched, so trying again never duplicates channels.
+    // (name, voice, [(author uid, sealed, ts)])
+    let mut staged: Vec<(String, bool, Vec<(String, String, u64)>)> = vec![];
     for c in channels {
-        let name = c["name"].as_str().unwrap_or("canal");
+        let name = c["name"].as_str().unwrap_or("canal").to_string();
         let voice = c["type"].as_u64() == Some(2);
-        let Some(ch) = com.lock().unwrap().add_channel(name, voice) else {
+        let mut msgs = vec![];
+        if !voice {
+            let cid = c["id"].as_str().unwrap_or("");
+            let mut all: Vec<Value> = vec![];
+            let mut before = String::new();
+            while all.len() < MAX_PER_CHANNEL {
+                progress(format!("#{name}: {} mensagens…", all.len()));
+                let page = if before.is_empty() {
+                    format!("/channels/{cid}/messages?limit=100")
+                } else {
+                    format!("/channels/{cid}/messages?limit=100&before={before}")
+                };
+                let (status, v) = get(local, token, &page)?;
+                if status != 200 {
+                    done.skipped.push(format!("#{name} (o bot não pode ler)"));
+                    break;
+                }
+                let batch = v.as_array().cloned().unwrap_or_default();
+                let Some(last) = batch.last() else { break };
+                before = last["id"].as_str().unwrap_or("").to_string();
+                let n = batch.len();
+                all.extend(batch);
+                if n < 100 {
+                    break;
+                }
+            }
+            for m in all.iter().rev() {
+                let Some((author, who, text)) = message(m) else {
+                    continue;
+                };
+                let ts = snowflake_secs(m["id"].as_str().unwrap_or(""));
+                for part in chunks(&text) {
+                    msgs.push((format!("discord:{author}"), seal_text(key, &who, &part), ts));
+                }
+            }
+        }
+        staged.push((name, voice, msgs));
+    }
+    let mut c = com.lock().unwrap();
+    for (name, voice, msgs) in staged {
+        let Some(ch) = c.add_channel(&name, voice) else {
             done.skipped.push(format!("{name} (limite de canais)"));
             continue;
         };
         done.channels += 1;
-        if voice {
-            continue;
-        }
-        let cid = c["id"].as_str().unwrap_or("");
-        let mut all: Vec<Value> = vec![];
-        let mut before = String::new();
-        while all.len() < MAX_PER_CHANNEL {
-            progress(format!("#{name}: {} mensagens…", all.len()));
-            let page = if before.is_empty() {
-                format!("/channels/{cid}/messages?limit=100")
-            } else {
-                format!("/channels/{cid}/messages?limit=100&before={before}")
-            };
-            let (status, v) = get(local, token, &page)?;
-            if status != 200 {
-                done.skipped.push(format!("#{name} (o bot não pode ler)"));
-                break;
-            }
-            let batch = v.as_array().cloned().unwrap_or_default();
-            let Some(last) = batch.last() else { break };
-            before = last["id"].as_str().unwrap_or("").to_string();
-            let n = batch.len();
-            all.extend(batch);
-            if n < 100 {
-                break;
-            }
-        }
-        let mut c = com.lock().unwrap();
-        for m in all.iter().rev() {
-            let Some((author, who, text)) = message(m) else {
-                continue;
-            };
-            let ts = snowflake_secs(m["id"].as_str().unwrap_or(""));
-            for part in chunks(&text) {
-                let sealed = seal_text(key, &who, &part);
-                if c.append(ch, &format!("discord:{author}"), &sealed, 0, ts)
-                    .is_some()
-                {
-                    done.msgs += 1;
-                }
+        for (uid, sealed, ts) in msgs {
+            if c.append(ch, &uid, &sealed, 0, ts).is_some() {
+                done.msgs += 1;
             }
         }
     }
@@ -346,6 +353,18 @@ mod tests {
                                 .collect(),
                         ),
                     )
+                } else if url == "/api/v10/guilds/999/channels" {
+                    (
+                        200,
+                        serde_json::json!([
+                            {"id": "20", "type": 0, "name": "baixa", "position": 0},
+                            {"id": "21", "type": 0, "name": "trava", "position": 1},
+                        ]),
+                    )
+                } else if url.starts_with("/api/v10/channels/20/") {
+                    (200, serde_json::json!([msg(5 << 22, "ana", "oi")]))
+                } else if url.starts_with("/api/v10/channels/21/") {
+                    (429, serde_json::json!({"retry_after": 0.1})) // until the importer gives up
                 } else {
                     (403, serde_json::json!({"message": "Missing Access"}))
                 };
@@ -380,6 +399,16 @@ mod tests {
         assert!(
             !serde_json::to_string(&c.msgs).unwrap().contains("m300"),
             "stored sealed"
+        );
+        let (chs, msgs) = (c.channels.len(), c.msgs.len());
+        drop(c);
+        let fail = import_from(Some(addr), "tok.en", "999", &com, &key, &|_| {});
+        assert!(fail.is_err(), "rate limited for good");
+        let c = com.lock().unwrap();
+        assert_eq!(
+            (c.channels.len(), c.msgs.len()),
+            (chs, msgs),
+            "a failed import changes nothing: retrying never duplicates"
         );
     }
 }
