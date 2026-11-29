@@ -469,6 +469,14 @@ impl App {
             AudioChoice::Off => AudioMode::Off,
             AudioChoice::App(exe) => {
                 let pid = audio::root_pid(exe).ok_or(format!("{exe} não está aberto."))?;
+                let fake = audio::adopted(pid);
+                if !fake.is_empty() {
+                    return Err(format!(
+                        "O Windows confundiu o {exe} com o \"pai\" de {} (número de processo \
+                         reaproveitado): o áudio deles vazaria junto. Feche e abra o {exe} de novo.",
+                        fake.join(", ")
+                    ));
+                }
                 AudioMode::App {
                     pid,
                     name: exe.trim_end_matches(".exe").to_string(),

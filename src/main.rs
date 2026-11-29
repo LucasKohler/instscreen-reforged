@@ -162,6 +162,12 @@ fn serve(a: &Args) -> Result<()> {
         } else if let Some(exe) = a.get("--audio-app") {
             let pid =
                 audio::root_pid(exe).with_context(|| format!("processo {exe} não encontrado"))?;
+            let fake = audio::adopted(pid);
+            if !fake.is_empty() {
+                anyhow::bail!(
+                    "{exe} reaproveitou o pid do pai de {fake:?}: o áudio deles vazaria; reabra o {exe}"
+                );
+            }
             audio::AudioMode::App {
                 pid,
                 name: exe.to_string(),
