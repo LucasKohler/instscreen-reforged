@@ -150,6 +150,10 @@ pub struct App {
     thumb_tex: std::collections::HashMap<String, egui::TextureHandle>,
     /// A friend's screen shown in the middle of the server (instead of the chat).
     stage: bool,
+    /// A newer release found at startup (button in the sidebar), and the install in progress.
+    update: Arc<Mutex<Option<crate::update::Release>>>,
+    updating: Option<Receiver<Result<(), String>>>,
+    update_err: Option<String>,
 }
 
 /// Empties the working set (pages go to the standby list; nothing is lost). M5.4.
@@ -352,8 +356,19 @@ impl App {
             devices: None,
             thumb_tex: Default::default(),
             stage: false,
+            update: Arc::default(),
+            updating: None,
+            update_err: None,
         };
         crate::audio::set_devices(&app.cfg.mic_device, &app.cfg.out_device);
+        crate::update::cleanup();
+        {
+            let (slot, ctx) = (app.update.clone(), cc.egui_ctx.clone());
+            std::thread::spawn(move || {
+                *slot.lock().unwrap() = crate::update::check();
+                ctx.request_repaint();
+            });
+        }
         let idle = app.idle_hidden.clone();
         std::thread::spawn(move || {
             loop {
@@ -1625,6 +1640,66 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// "Atualizar para vX": one click downloads, checks and restarts on the new version.
+    fn update_button(&mut self, ui: &mut egui::Ui) {
+        if let Some(rx) = &self.updating {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    // The new version is already starting: close the server and stream cleanly.
+                    self.leave_voice();
+                    self.stop();
+                    std::process::exit(0);
+                }
+                Ok(Err(e)) => {
+                    self.update_err = Some(e);
+                    self.updating = None;
+                }
+                Err(_) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(muted("Baixando a nova versão…", 12.0));
+                    });
+                    ui.ctx().request_repaint_after(Duration::from_millis(200));
+                    return;
+                }
+            }
+        }
+        let Some(r) = self.update.lock().unwrap().clone() else {
+            return;
+        };
+        if let Some(e) = &self.update_err {
+            ui.label(
+                RichText::new(format!("Atualização falhou: {e}"))
+                    .size(11.5)
+                    .color(WARN),
+            );
+        }
+        let tip = "Baixa do GitHub, confere a integridade e reabre o app. A transmissão e o servidor fecham.";
+        if ui
+            .add(
+                egui::Button::new(rich(
+                    &format!("\u{E896}  Atualizar para v{}", r.version),
+                    13.0,
+                    BG,
+                ))
+                .fill(ACC)
+                .min_size(vec2(ui.available_width(), 34.0))
+                .corner_radius(10),
+            )
+            .on_hover_text(tip)
+            .clicked()
+        {
+            let (tx, rx) = channel();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::update::install(&r).map_err(|e| format!("{e:#}")));
+                ctx.request_repaint();
+            });
+            self.update_err = None;
+            self.updating = Some(rx);
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("side-status")
             .resizable(false)
@@ -1675,6 +1750,7 @@ impl App {
                             }
                         });
                     });
+                self.update_button(ui);
                 ui.label(
                     RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                         .size(11.0)

@@ -130,7 +130,7 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// GET with redirects: (content type, body, final url).
-fn get(url: &str, max: usize) -> Result<(String, Vec<u8>, String)> {
+pub(crate) fn get(url: &str, max: usize) -> Result<(String, Vec<u8>, String)> {
     let mut url = url.to_string();
     for _ in 0..4 {
         let (https, host, port, path) = split_url(&url).context("link inválido")?;
