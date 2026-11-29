@@ -38,6 +38,11 @@ pub enum Source {
         hwnd: isize,
         title: String,
     },
+    /// `link` = Media Foundation symbolic link (stable id of the device).
+    Webcam {
+        name: String,
+        link: String,
+    },
 }
 
 impl Source {
@@ -45,6 +50,7 @@ impl Source {
         match self {
             Source::Monitor { index, w, h, .. } => format!("Monitor {} · {w}×{h}", index + 1),
             Source::Window { title, .. } => title.clone(),
+            Source::Webcam { name, .. } => name.clone(),
         }
     }
 }
@@ -215,13 +221,14 @@ fn item_for(src: &Source) -> Result<GraphicsCaptureItem> {
                 Ok(interop.CreateForMonitor(m)?)
             }
             Source::Window { hwnd, .. } => Ok(interop.CreateForWindow(HWND(*hwnd as _))?),
+            Source::Webcam { .. } => Err(anyhow!("webcam não usa WGC")),
         }
     }
 }
 
 /// Frame limiter with an accumulator: `due` advances by exactly one interval per accepted frame,
 /// so jittery sources average the target rate instead of snapping to coarser multiples.
-fn limiter_accept(due: &AtomicI64, t: i64, interval: i64) -> bool {
+pub(crate) fn limiter_accept(due: &AtomicI64, t: i64, interval: i64) -> bool {
     let tolerance = interval / 8;
     let d = due.load(Ordering::Relaxed);
     if t + tolerance < d {
@@ -238,6 +245,9 @@ fn limiter_accept(due: &AtomicI64, t: i64, interval: i64) -> bool {
 }
 
 pub fn source_size(src: &Source) -> Result<(u32, u32)> {
+    if let Source::Webcam { link, .. } = src {
+        return crate::webcam::size(link);
+    }
     let s = item_for(src)?.Size()?;
     Ok((s.Width as u32, s.Height as u32))
 }
@@ -246,13 +256,22 @@ pub fn source_size(src: &Source) -> Result<(u32, u32)> {
 pub type OnFrame = Box<dyn FnMut(&ID3D11Texture2D, i64) + Send>;
 
 pub struct Capture {
-    session: GraphicsCaptureSession,
-    pool: Direct3D11CaptureFramePool,
+    wgc: Option<(GraphicsCaptureSession, Direct3D11CaptureFramePool)>,
+    _cam: Option<crate::webcam::Cam>,
     pub closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Capture {
     pub fn start(gpu: &Gpu, src: &Source, fps: u32, on_frame: OnFrame) -> Result<Self> {
+        if let Source::Webcam { link, .. } = src {
+            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cam = crate::webcam::Cam::start(gpu, link, fps, on_frame, closed.clone())?;
+            return Ok(Self {
+                wgc: None,
+                _cam: Some(cam),
+                closed,
+            });
+        }
         let item = item_for(src).context("não foi possível capturar essa fonte")?;
         let size = item.Size()?;
         let dxgi: IDXGIDevice = gpu.device.cast()?;
@@ -321,8 +340,8 @@ impl Capture {
         session.SetIsCursorCaptureEnabled(true)?;
         session.StartCapture()?;
         Ok(Self {
-            session,
-            pool,
+            wgc: Some((session, pool)),
+            _cam: None,
             closed,
         })
     }
@@ -330,8 +349,10 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        if let Some((session, pool)) = &self.wgc {
+            let _ = session.Close();
+            let _ = pool.Close();
+        }
     }
 }
 

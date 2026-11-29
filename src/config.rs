@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub enum SourceChoice {
     Monitor(usize),
     Window(String),
+    Webcam(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -59,6 +59,7 @@ const I_BROADCAST: &str = "\u{E93E}";
 const I_TV: &str = "\u{E7F4}";
 const I_MONITOR: &str = "\u{E7F4}";
 const I_WINDOW: &str = "\u{E737}";
+const I_WEBCAM: &str = "\u{E8B8}";
 const I_LOCK: &str = "\u{E72E}";
 const I_BOLT: &str = "\u{E945}";
 const I_FULL: &str = "\u{E740}";
@@ -98,6 +99,7 @@ pub struct App {
     monitors: Vec<Source>,
     thumbs: Vec<Option<egui::TextureHandle>>,
     windows: Vec<Source>,
+    webcams: Vec<Source>,
     apps: Vec<String>,
     discord: bool,
     cmd_rx: Receiver<Cmd>,
@@ -324,6 +326,7 @@ impl App {
             monitors: vec![],
             thumbs: vec![],
             windows: vec![],
+            webcams: vec![],
             apps: vec![],
             discord: false,
             cmd_rx,
@@ -445,6 +448,7 @@ impl App {
             .into_iter()
             .filter(|w| w.label() != TITLE)
             .collect();
+        self.webcams = crate::webcam::list();
         let mut apps: Vec<String> = audio::processes()
             .into_iter()
             .map(|(_, _, n)| n)
@@ -468,7 +472,44 @@ impl App {
                 .into_iter()
                 .find(|w| matches!(w, Source::Window { title: t, .. } if t == title))
                 .ok_or(format!("A janela \"{title}\" não está aberta.")),
+            SourceChoice::Webcam(name) => self
+                .webcams
+                .iter()
+                .find(|c| c.label() == *name)
+                .or(self.webcams.first())
+                .cloned()
+                .ok_or("Nenhuma webcam encontrada.".into()),
         }
+    }
+
+    fn webcam_choice(&mut self, ui: &mut egui::Ui, col: f32) {
+        let sel = matches!(self.cfg.source, SourceChoice::Webcam(_));
+        let sub = if self.webcams.is_empty() { "Nenhuma encontrada" } else { "Sua câmera" };
+        if choice(ui, sel, "Webcam", sub, Thumb::Placeholder(I_WEBCAM), col).clicked() && !sel {
+            self.cfg.source =
+                SourceChoice::Webcam(self.webcams.first().map(|c| c.label()).unwrap_or_default());
+        }
+    }
+
+    /// Only shown with more than one camera to pick from.
+    fn webcam_combo(&mut self, ui: &mut egui::Ui, id: &str) {
+        let SourceChoice::Webcam(name) = &mut self.cfg.source else {
+            return;
+        };
+        if self.webcams.len() < 2 {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(muted("Webcam", 13.0));
+            egui::ComboBox::from_id_salt(id)
+                .width(ui.available_width())
+                .selected_text(name.as_str())
+                .show_ui(ui, |ui| {
+                    for c in &self.webcams {
+                        ui.selectable_value(name, c.label(), c.label());
+                    }
+                });
+        });
     }
 
     fn resolve_audio(&self) -> Result<AudioMode, String> {
@@ -1972,7 +2013,9 @@ impl App {
                                 self.windows.first().map(|w| w.label()).unwrap_or_default(),
                             );
                         }
+                        self.webcam_choice(ui, col);
                     });
+                    self.webcam_combo(ui, "cam");
                     if let SourceChoice::Window(title) = &mut self.cfg.source {
                         ui.horizontal(|ui| {
                             ui.label(muted("Janela", 13.0));
@@ -3108,7 +3151,9 @@ impl App {
                             self.windows.first().map(|w| w.label()).unwrap_or_default(),
                         );
                     }
+                    self.webcam_choice(ui, col);
                 });
+                self.webcam_combo(ui, "go-live-cam");
                 if let SourceChoice::Window(title) = &mut self.cfg.source {
                     egui::ComboBox::from_id_salt("go-live-win")
                         .width(ui.available_width())
