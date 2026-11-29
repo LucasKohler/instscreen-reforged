@@ -380,9 +380,15 @@ impl App {
         crate::update::cleanup();
         {
             let (slot, ctx) = (app.update.clone(), cc.egui_ctx.clone());
+            // Re-checks so an app left open still learns of releases (2 req/h, far under GitHub's 60).
             std::thread::spawn(move || {
-                *slot.lock().unwrap() = crate::update::check();
-                ctx.request_repaint();
+                loop {
+                    if let Some(r) = crate::update::check() {
+                        *slot.lock().unwrap() = Some(r);
+                        ctx.request_repaint();
+                    }
+                    std::thread::sleep(Duration::from_secs(30 * 60));
+                }
             });
         }
         let idle = app.idle_hidden.clone();
