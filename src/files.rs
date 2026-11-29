@@ -68,12 +68,22 @@ impl FileRef {
         )
     }
 
+    /// Plays inside the chat (Media Foundation reads these; a codec it lacks shows an error).
+    pub fn is_video(&self) -> bool {
+        matches!(
+            self.ext().as_str(),
+            "mp4" | "m4v" | "mov" | "wmv" | "avi" | "mkv" | "webm"
+        )
+    }
+
     /// Safe to hand to the default app: media and documents only, never anything that runs.
     pub fn openable(&self) -> bool {
         self.is_image()
             || matches!(
                 self.ext().as_str(),
                 "mp4"
+                    | "m4v"
+                    | "wmv"
                     | "mov"
                     | "mkv"
                     | "webm"
@@ -788,6 +798,7 @@ mod tests {
             size: 1,
         };
         assert!(f("a.PNG").is_image() && f("v.mp4").openable());
+        assert!(f("v.MOV").is_video() && !f("a.png").is_video());
         assert!(!f("virus.exe").openable() && !f("x.bat").openable() && !f("semext").openable());
     }
 }
