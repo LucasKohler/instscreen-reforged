@@ -97,6 +97,8 @@ pub struct Event {
     pub text: String,
     /// Text channel of a message (None for voice events).
     pub ch: Option<u32>,
+    /// Who sent a direct message (None otherwise).
+    pub dm: Option<String>,
 }
 
 fn ev(sound: Sound, text: String) -> Event {
@@ -104,6 +106,7 @@ fn ev(sound: Sound, text: String) -> Event {
         sound,
         text,
         ch: None,
+        dm: None,
     }
 }
 
@@ -112,6 +115,9 @@ fn ev(sound: Sound, text: String) -> Event {
 #[derive(Default)]
 pub struct Watcher {
     seen_seq: Option<u64>,
+    /// Last DM seq seen (set once the DMs already there have arrived), friend requests seen.
+    seen_dm: Option<u64>,
+    requests: Vec<String>,
     vc: Option<u32>,
     /// (ssrc, name) of who is in our voice channel.
     peers: Vec<(u32, String)>,
@@ -126,7 +132,8 @@ impl Watcher {
         // History already on the server when we arrived stays silent.
         let seen = *self.seen_seq.get_or_insert(info.latest);
         let fresh = st.msgs.iter().filter(|m| m.seq > seen);
-        if let Some(m) = fresh.clone().filter(|m| m.uid != st.uid).last() {
+        let blocked = |u: &str| st.rel.bl.iter().any(|b| b == u);
+        if let Some(m) = fresh.clone().filter(|m| m.uid != st.uid && !blocked(&m.uid)).last() {
             let ch = info.channels.iter().find(|c| c.id == m.ch);
             let body = if m.text.is_empty() && m.file.is_some() {
                 "enviou um arquivo".to_string()
@@ -140,11 +147,38 @@ impl Watcher {
                     None => format!("{}: {body}", m.name),
                 },
                 ch: Some(m.ch),
+                dm: None,
             });
         }
         if let Some(last) = fresh.map(|m| m.seq).max() {
             self.seen_seq = Some(last);
         }
+        // DMs already on the server when we arrived stay silent: wait for the first full sync.
+        if st.dm_have >= st.dl {
+            let seen = *self
+                .seen_dm
+                .get_or_insert(st.dms.last().map(|m| m.seq).unwrap_or(0));
+            let new = st.dms.iter().filter(|m| m.seq > seen);
+            if let Some(m) = new.clone().filter(|m| m.uid != st.uid && !blocked(&m.uid)).last() {
+                let body: String = match m.text.as_str() {
+                    "" => "enviou um arquivo".into(),
+                    t => t.chars().take(80).collect(),
+                };
+                out.push(Event {
+                    sound: Sound::Message,
+                    text: format!("{} (mensagem direta): {body}", m.name),
+                    ch: None,
+                    dm: Some(m.uid.clone()),
+                });
+            }
+            if let Some(last) = new.map(|m| m.seq).max() {
+                self.seen_dm = Some(last);
+            }
+        }
+        for u in st.rel.inc.iter().filter(|u| !self.requests.contains(u)) {
+            out.push(ev(Sound::Message, format!("{} quer ser seu amigo", st.name_of(u))));
+        }
+        self.requests = st.rel.inc.clone();
         let peers: Vec<(u32, String)> = st
             .members
             .iter()
@@ -176,17 +210,13 @@ impl Watcher {
 mod tests {
     use super::*;
     use crate::voice::{Line, Member, Phase, ServerInfo, State};
-    use std::time::Instant;
 
     fn member(ssrc: u32, vc: Option<u32>) -> Member {
         Member {
             ssrc,
             name: "x".into(),
-            muted: false,
-            last_voice: None,
             vc,
-            stream: None,
-            seen: Instant::now(),
+            ..Default::default()
         }
     }
 
@@ -195,32 +225,33 @@ mod tests {
             seq,
             ch: 1,
             uid: uid.into(),
-            ts: 0,
-            cid: 0,
             name: "x".into(),
             text: "oi".into(),
-            file: None,
-            embed: None,
+            ..Default::default()
+        }
+    }
+
+    fn state(latest: u64, voice_ch: Option<u32>) -> State {
+        State {
+            phase: Phase::Live,
+            server: Some(ServerInfo {
+                name: "s".into(),
+                channels: vec![],
+                latest,
+                dl: 0,
+            }),
+            voice_ch,
+            uid: "me".into(),
+            ..Default::default()
         }
     }
 
     #[test]
     fn watcher_events() {
         let mut st = State {
-            phase: Phase::Live,
             members: vec![member(1, Some(9))],
-            ping_ms: None,
-            me_speaking: false,
-            route: String::new(),
-            server: Some(ServerInfo {
-                name: "s".into(),
-                channels: vec![],
-                latest: 2,
-            }),
             msgs: vec![line(1, "a"), line(2, "a")].into(),
-            voice_ch: None,
-            uid: "me".into(),
-            mic_error: None,
+            ..state(2, None)
         };
         let mut w = Watcher::default();
         let sounds = |w: &mut Watcher, st: &State| -> Vec<Sound> {
@@ -232,6 +263,9 @@ mod tests {
         std::sync::Arc::make_mut(&mut st.msgs).push(line(4, "a"));
         assert_eq!(sounds(&mut w, &st), vec![Sound::Message]);
         assert!(sounds(&mut w, &st).is_empty(), "each message once");
+        st.rel.bl.push("b".into());
+        std::sync::Arc::make_mut(&mut st.msgs).push(line(5, "b"));
+        assert!(sounds(&mut w, &st).is_empty(), "nothing from someone blocked");
         st.voice_ch = Some(9);
         assert_eq!(sounds(&mut w, &st), vec![Sound::Join], "we joined");
         st.members.push(member(2, Some(9)));
@@ -250,23 +284,29 @@ mod tests {
     }
 
     #[test]
-    fn watcher_texts() {
+    fn watcher_dms_and_requests() {
+        // Two old DMs still on their way: silent once they arrive.
         let mut st = State {
-            phase: Phase::Live,
-            members: vec![],
-            ping_ms: None,
-            me_speaking: false,
-            route: String::new(),
-            server: Some(ServerInfo {
-                name: "s".into(),
-                channels: vec![],
-                latest: 0,
-            }),
-            msgs: Default::default(),
-            voice_ch: Some(9),
-            uid: "me".into(),
-            mic_error: None,
+            dl: 2,
+            ..state(0, None)
         };
+        let mut w = Watcher::default();
+        assert!(w.events(&st).is_empty());
+        st.dms = vec![line(1, "a"), line(2, "a")].into();
+        st.dm_have = 2;
+        assert!(w.events(&st).is_empty(), "old DMs are silent");
+        std::sync::Arc::make_mut(&mut st.dms).push(Line { to: "me".into(), ..line(3, "a") });
+        st.dm_have = 3;
+        let e = w.events(&st);
+        assert_eq!((e[0].text.as_str(), e[0].dm.as_deref()), ("x (mensagem direta): oi", Some("a")));
+        st.rel.inc.push("abcdefabcdef".into());
+        assert_eq!(w.events(&st)[0].text, "#abcdef quer ser seu amigo");
+        assert!(w.events(&st).is_empty(), "each request once");
+    }
+
+    #[test]
+    fn watcher_texts() {
+        let mut st = state(0, Some(9));
         let mut w = Watcher::default();
         w.events(&st);
         st.members.push(Member {

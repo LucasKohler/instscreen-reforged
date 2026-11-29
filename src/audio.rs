@@ -29,6 +29,8 @@ pub enum AudioMode {
         pid: u32,
         name: String,
     },
+    /// Only these apps' process trees (e.g. the game and a music player), mixed.
+    Apps(Vec<(u32, String)>),
     /// Only one app's process tree (e.g. the game).
     App {
         pid: u32,
@@ -54,6 +56,13 @@ impl AudioMode {
             AudioMode::System => "Todo o sistema".into(),
             AudioMode::SystemExcept { name, .. } => format!("Sistema sem o {name}"),
             AudioMode::App { name, .. } => format!("Só {name}"),
+            AudioMode::Apps(a) => format!(
+                "Só {}",
+                a.iter()
+                    .map(|x| x.1.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 }
@@ -81,7 +90,20 @@ impl AudioCapture {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }
-                let client = match open_client(&mode) {
+                // One loopback per app; their sound is mixed into one track.
+                let opened: Result<Vec<_>> = match &mode {
+                    AudioMode::Apps(apps) => apps
+                        .iter()
+                        .map(|(pid, name)| {
+                            open_client(&AudioMode::App {
+                                pid: *pid,
+                                name: name.clone(),
+                            })
+                        })
+                        .collect(),
+                    m => open_client(m).map(|c| vec![c]),
+                };
+                let client = match opened {
                     Ok(c) => {
                         let _ = ready_tx.send(Ok(()));
                         c
@@ -200,7 +222,7 @@ fn open_client(mode: &AudioMode) -> Result<(IAudioClient, HANDLE)> {
                     .context("loopback por processo não suportado (Windows 10 2004+ necessário)")?;
                 iface.ok_or_else(|| anyhow!("sem IAudioClient"))?.cast()?
             }
-            AudioMode::Off => unreachable!(),
+            AudioMode::Off | AudioMode::Apps(_) => unreachable!(),
         };
         // 100 ms buffer: plenty for a 10-20 ms poll, tiny latency cost.
         client
@@ -211,59 +233,87 @@ fn open_client(mode: &AudioMode) -> Result<(IAudioClient, HANDLE)> {
     }
 }
 
-fn run((client, event): (IAudioClient, HANDLE), hub: Arc<Hub>, stop: &AtomicBool) -> Result<()> {
-    let capture: IAudioCaptureClient = unsafe { client.GetService()? };
+/// One 20 ms stereo frame summed from every app's queue (a queue short of a frame gives what it
+/// has: a silent app delivers nothing at all).
+fn mix_frame(qs: &mut [Vec<f32>], out: &mut [f32]) {
+    out.fill(0.0);
+    for q in qs {
+        let take = q.len().min(out.len());
+        for (o, s) in out.iter_mut().zip(q.drain(..take)) {
+            *o += s;
+        }
+    }
+}
+
+fn run(clients: Vec<(IAudioClient, HANDLE)>, hub: Arc<Hub>, stop: &AtomicBool) -> Result<()> {
+    let captures: Vec<IAudioCaptureClient> = clients
+        .iter()
+        .map(|(c, _)| unsafe { c.GetService() })
+        .collect::<windows::core::Result<_>>()?;
     let mut enc = rusty_opus::OpusEncoder::new(RATE as i32, 2, rusty_opus::Application::Audio)
         .map_err(|e| anyhow!("opus: {e:?}"))?;
     enc.bitrate_bps = 128_000;
-    unsafe { client.Start()? };
-    let mut pcm: Vec<f32> = Vec::with_capacity(FRAME * 8);
+    for (c, _) in &clients {
+        unsafe { c.Start()? };
+    }
+    let need = FRAME * 2;
+    // Several apps: keep one frame in hand, so an app a few samples late still lands in its frame.
+    let cushion = if clients.len() > 1 { need * 2 } else { need };
+    let mut qs: Vec<Vec<f32>> = vec![Vec::with_capacity(need * 8); clients.len()];
+    let mut frame = vec![0f32; need];
     let mut packet = vec![0u8; 4000];
     let mut rtp: u64 = 0;
     let mut last_emit = Instant::now();
     while !stop.load(Relaxed) {
         unsafe {
-            let _ = WaitForSingleObject(event, 20);
-            loop {
-                let n = capture.GetNextPacketSize()?;
-                if n == 0 {
-                    break;
+            let _ = WaitForSingleObject(clients[0].1, if clients.len() > 1 { 10 } else { 20 });
+            for (capture, pcm) in captures.iter().zip(qs.iter_mut()) {
+                loop {
+                    let n = capture.GetNextPacketSize()?;
+                    if n == 0 {
+                        break;
+                    }
+                    let mut data = std::ptr::null_mut();
+                    let mut frames = 0u32;
+                    let mut flags = 0u32;
+                    capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                    let samples = frames as usize * 2;
+                    if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
+                        pcm.extend(std::iter::repeat_n(0.0, samples));
+                    } else {
+                        pcm.extend_from_slice(std::slice::from_raw_parts(
+                            data as *const f32,
+                            samples,
+                        ));
+                    }
+                    capture.ReleaseBuffer(frames)?;
                 }
-                let mut data = std::ptr::null_mut();
-                let mut frames = 0u32;
-                let mut flags = 0u32;
-                capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-                let samples = frames as usize * 2;
-                if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
-                    pcm.extend(std::iter::repeat_n(0.0, samples));
-                } else {
-                    pcm.extend_from_slice(std::slice::from_raw_parts(data as *const f32, samples));
-                }
-                capture.ReleaseBuffer(frames)?;
             }
         }
         // Loopback delivers nothing while nothing plays: keep the stream alive with silence.
-        if pcm.is_empty() && last_emit.elapsed() > Duration::from_millis(30) {
-            pcm.extend(std::iter::repeat_n(0.0, FRAME * 2));
+        if qs.iter().all(|q| q.is_empty()) && last_emit.elapsed() > Duration::from_millis(30) {
+            qs[0].extend(std::iter::repeat_n(0.0, cushion));
         }
         // Drift guard: never let more than 200 ms pile up (latency over completeness).
-        if pcm.len() > FRAME * 2 * 10 {
-            let excess = pcm.len() - FRAME * 2 * 2;
-            pcm.drain(..excess - excess % (FRAME * 2));
+        for pcm in qs.iter_mut().filter(|q| q.len() > need * 10) {
+            let excess = pcm.len() - need * 2;
+            pcm.drain(..excess - excess % need);
         }
-        while pcm.len() >= FRAME * 2 {
+        while qs.iter().map(|q| q.len()).max().unwrap_or(0) >= cushion {
+            mix_frame(&mut qs, &mut frame);
             let len = enc
-                .encode(&pcm[..FRAME * 2], FRAME, &mut packet)
+                .encode(&frame, FRAME, &mut packet)
                 .map_err(|e| anyhow!("opus: {e:?}"))?;
-            pcm.drain(..FRAME * 2);
             hub.send_audio(&packet[..len], rtp);
             rtp += FRAME as u64;
             last_emit = Instant::now();
         }
     }
     unsafe {
-        let _ = client.Stop();
-        let _ = CloseHandle(event);
+        for (c, e) in clients {
+            let _ = c.Stop();
+            let _ = CloseHandle(e);
+        }
     }
     Ok(())
 }
@@ -508,6 +558,23 @@ mod isolation_tests {
         assert!(
             orphan > 0.01,
             "Windows no longer adopts orphans: `adopted` can go"
+        );
+    }
+
+    #[test]
+    fn mixes_apps_into_one_frame() {
+        let mut qs = vec![vec![0.25; 6], vec![0.5; 2], vec![]];
+        let mut out = vec![9.0; 4];
+        mix_frame(&mut qs, &mut out);
+        assert_eq!(
+            out,
+            [0.75, 0.75, 0.25, 0.25],
+            "a short or silent app adds what it has"
+        );
+        assert_eq!(
+            (qs[0].len(), qs[1].len()),
+            (2, 0),
+            "each queue gives one frame at most"
         );
     }
 

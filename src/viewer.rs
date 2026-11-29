@@ -152,10 +152,24 @@ impl Ctx {
 /// User-facing end states (same wording as the web viewer).
 enum End {
     Refused(String),
+    /// A private stream: waiting for the streamer to let us in (we ask again).
+    Wait(String),
     Signal(String),
     Ice,
     Dropped,
     Stopped,
+}
+
+/// Sleeps `d` unless the viewer is closed meanwhile (then false).
+fn pause(ctx: &Ctx, d: Duration) -> bool {
+    let until = Instant::now() + d;
+    while Instant::now() < until {
+        if ctx.stop.load(Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
 }
 
 fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
@@ -165,6 +179,13 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
         let was_live = match session(ctx, link, name, brokers) {
             Ok(()) => return,
             Err((End::Stopped, _)) => return,
+            Err((End::Wait(msg), _)) => {
+                ctx.set(Phase::Connecting(msg));
+                if !pause(ctx, Duration::from_secs(3)) {
+                    return;
+                }
+                continue;
+            }
             Err((End::Dropped, live)) => live,
             Err((e, _)) => return ctx.set(end_phase(e, link)),
         };
@@ -175,19 +196,15 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
         ctx.set(Phase::Connecting(format!(
             "Conexão caiu. Reconectando ({retries}/3)…"
         )));
-        let until = Instant::now() + Duration::from_secs(2 * retries);
-        while Instant::now() < until {
-            if ctx.stop.load(Relaxed) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        if !pause(ctx, Duration::from_secs(2 * retries)) {
+            return;
         }
     }
 }
 
 fn end_phase(e: End, link: &Link) -> Phase {
     let (title, text) = match e {
-        End::Refused(t) => ("Não deu para entrar".into(), t),
+        End::Refused(t) | End::Wait(t) => ("Não deu para entrar".into(), t),
         End::Signal(detail) => (
             "Não foi possível falar com quem transmite".into(),
             match link {
@@ -298,6 +315,9 @@ fn session(
     };
     let body = serde_json::json!({ "sdp": offer, "name": name, "t": token });
     let res = signal(link, body, brokers).map_err(sig)?;
+    if let Some(w) = res["wait"].as_str() {
+        return Err((End::Wait(w.chars().take(80).collect()), false));
+    }
     if let Some(e) = res["error"].as_str() {
         return Err((End::Refused(e.to_string()), false));
     }

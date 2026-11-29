@@ -51,6 +51,9 @@ pub fn handle_offer(hub: &Arc<Hub>, token: &str, body: &str) -> (u16, String) {
                 .into(),
         );
     }
+    if let Some(wait) = hub.knock(&req.name) {
+        return (200, serde_json::json!({ "wait": wait }).to_string());
+    }
     match hub.accept_offer(&req.sdp.to_string(), &req.name) {
         Ok(answer) => (200, format!(r#"{{"answer":{answer}}}"#)),
         Err(e) => (
@@ -157,5 +160,36 @@ mod tests {
         assert!(super::token_eq("abc", "abc"));
         assert!(!super::token_eq("abc", "abd"));
         assert!(!super::token_eq("abc", "ab"));
+    }
+
+    #[test]
+    fn private_stream_waits_for_the_streamer() {
+        let hub = crate::rtc::Hub::new(4000, 0, 5, std::sync::Arc::new(|| {}));
+        let ask = |name: &str| {
+            let body =
+                serde_json::json!({ "sdp": {"type":"offer","sdp":"x"}, "name": name, "t": "tok" });
+            let (_, r) = super::handle_offer(&hub, "tok", &body.to_string());
+            serde_json::from_str::<serde_json::Value>(&r).unwrap()
+        };
+        // Public: straight to the offer (this junk one fails there, not at the door).
+        assert!(ask("Ana")["wait"].is_null());
+        hub.set_private(true);
+        assert!(ask("Ana")["wait"].is_string(), "private: wait at the door");
+        assert!(ask("Bia")["wait"].is_string());
+        assert_eq!(hub.pending(), ["Ana", "Bia"]);
+        hub.answer("Ana", true);
+        hub.answer("Bia", false);
+        assert!(hub.pending().is_empty());
+        let a = ask("Ana");
+        assert!(
+            a["wait"].is_null() && a["error"].as_str().unwrap().contains("SDP"),
+            "accepted: in"
+        );
+        assert!(
+            ask("Bia")["error"].as_str().unwrap().contains("recusou"),
+            "refused: told so"
+        );
+        hub.set_private(false);
+        assert!(ask("Rui")["wait"].is_null(), "public again: anyone");
     }
 }

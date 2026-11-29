@@ -101,7 +101,11 @@ struct Sample {
 pub struct App {
     gpu: Option<Arc<Gpu>>,
     cfg: AppConfig,
-    session: Option<Session>,
+    /// Our live shares (several screens at once); `cur` is the one the Transmitir tab shows.
+    sessions: Vec<Session>,
+    cur: usize,
+    /// Transmitir tab: the source picker over a live share, to add one more screen.
+    adding_share: bool,
     error: Option<String>,
     monitors: Vec<Source>,
     thumbs: Vec<Option<egui::TextureHandle>>,
@@ -145,8 +149,15 @@ pub struct App {
     community: Option<Arc<Mutex<Community>>>,
     server_code: String,
     sel_ch: u32,
-    /// Chat message heights by seq: (width, height), to skip laying out off-screen messages.
-    chat_heights: std::collections::HashMap<u64, (f32, f32)>,
+    /// Chat message heights by seq (DMs: top bit set): (width, height, line rev), to skip laying out off-screen messages.
+    chat_heights: std::collections::HashMap<u64, (f32, f32, u64)>,
+    /// This frame's attachment transfers (pictures, avatars).
+    tr: std::collections::HashMap<String, crate::files::Progress>,
+    /// The message whose reaction picker is open, and the one whose delete waits for a 2nd click.
+    react_pick: Option<u64>,
+    confirm_del: Option<u64>,
+    /// The edit box takes the keyboard once, when editing starts.
+    edit_focus: bool,
     draft: String,
     show_settings: bool,
     edit_name: String,
@@ -176,6 +187,18 @@ pub struct App {
     )>,
     /// A friend's screen shown in the middle of the server (instead of the chat).
     stage: bool,
+    /// The stage shows our own share `i` (its preview) instead of a friend's screen.
+    stage_mine: Option<usize>,
+    /// The person whose DMs are open in the middle (None: a text channel), or the friends page.
+    dm: Option<String>,
+    friends: bool,
+    friends_tab: usize,
+    friend_code: String,
+    /// A message being edited: (seq, is a DM, text).
+    editing: Option<(u64, bool, String)>,
+    /// The profile dialog (a draft until saved), and someone's profile card.
+    profile_draft: Option<voice::Profile>,
+    card: Option<String>,
     /// A newer release found at startup (button in the sidebar), and the install in progress.
     update: Arc<Mutex<Option<crate::update::Release>>>,
     updating: Option<Receiver<Result<(), String>>>,
@@ -336,7 +359,9 @@ impl App {
         let mut app = Self {
             gpu: None, // created on first start: keeps the idle tray app light (M5.4)
             cfg: AppConfig::load(),
-            session: None,
+            sessions: vec![],
+            cur: 0,
+            adding_share: false,
             error: None,
             monitors: vec![],
             thumbs: vec![],
@@ -377,6 +402,10 @@ impl App {
             server_code: String::new(),
             sel_ch: 0,
             chat_heights: Default::default(),
+            tr: Default::default(),
+            react_pick: None,
+            confirm_del: None,
+            edit_focus: false,
             draft: String::new(),
             show_settings: false,
             edit_name: String::new(),
@@ -395,6 +424,14 @@ impl App {
             thumb_tex: Default::default(),
             playing: None,
             stage: false,
+            stage_mine: None,
+            dm: None,
+            friends: false,
+            friends_tab: 0,
+            friend_code: String::new(),
+            editing: None,
+            profile_draft: None,
+            card: None,
             update: Arc::default(),
             updating: None,
             update_err: None,
@@ -433,7 +470,20 @@ impl App {
         if std::env::var_os("INSTSCREEN_AUTOSERVER").is_some() {
             app.host_voice(&cc.egui_ctx);
             app.tab = Tab::Voice;
-            app.show_settings = std::env::var("INSTSCREEN_AUTOSERVER").as_deref() == Ok("settings");
+            match std::env::var("INSTSCREEN_AUTOSERVER").as_deref() {
+                Ok("settings") => app.show_settings = true,
+                Ok("profile") => app.open_profile(),
+                Ok("friends") => app.friends = true,
+                Ok("golive") => app.go_live = true,
+                Ok("share") => app.tab = Tab::Share,
+                Ok("chat") => {
+                    if let Some(v) = &app.voice {
+                        v.post(&voice::Dest::Ch(1), "Olá! Mensagem de teste.");
+                        v.post(&voice::Dest::Ch(1), "Uma segunda, com link: https://example.com");
+                    }
+                }
+                _ => {}
+            }
         }
         // Opened with a link (`instscreen watch <link>`) and a saved name: join right away.
         if watch_link.is_some() && !app.cfg.viewer_name.trim().is_empty() {
@@ -538,24 +588,26 @@ impl App {
             AudioChoice::Auto => AudioMode::default_auto(),
             AudioChoice::System => AudioMode::System,
             AudioChoice::Off => AudioMode::Off,
-            AudioChoice::App(exe) => {
-                let pid = audio::root_pid(exe).ok_or(format!("{exe} não está aberto."))?;
-                let fake = audio::adopted(pid);
-                if !fake.is_empty() {
-                    return Err(format!(
-                        "O Windows confundiu o {exe} com o \"pai\" de {} (número de processo \
-                         reaproveitado): o áudio deles vazaria junto. Feche e abra o {exe} de novo.",
-                        fake.join(", ")
-                    ));
-                }
-                AudioMode::App {
-                    pid,
-                    name: exe.trim_end_matches(".exe").to_string(),
-                }
+            AudioChoice::App(exe) => AudioMode::Apps(vec![app_audio(exe)?]),
+            AudioChoice::Apps(exes) if exes.is_empty() => {
+                return Err("Escolha pelo menos um app para o áudio.".into());
+            }
+            AudioChoice::Apps(exes) => {
+                AudioMode::Apps(exes.iter().map(|e| app_audio(e)).collect::<Result<_, _>>()?)
             }
         })
     }
 
+    /// The quality to stream at: a preset, or its resolution with our own bitrate.
+    fn preset(&self) -> Preset {
+        let p = Preset::ALL[self.cfg.preset].1;
+        match self.cfg.custom_kbps {
+            0 => p,
+            k => Preset { kbps: k.clamp(500, 50_000), ..p },
+        }
+    }
+
+    /// Starts one more share (the others keep going).
     fn start(&mut self) {
         self.error = None;
         if self.gpu.is_none() {
@@ -586,9 +638,9 @@ impl App {
         };
         let cfg = SessionConfig {
             source,
-            preset: Preset::ALL[self.cfg.preset].1,
+            preset: self.preset(),
             audio,
-            upload_kbps: (self.cfg.upload_mbps * 1000.0) as u32,
+            upload_kbps: (self.cfg.upload_mbps * 1000.0) as u32 / (self.sessions.len() as u32 + 1),
             max_peers: self.cfg.max_viewers,
             http_port: self.cfg.http_port,
             relay: Some(RelayConfig {
@@ -606,16 +658,59 @@ impl App {
                     s.internet_link.as_deref().map(redact),
                     s.lan_links.iter().map(|l| redact(l)).collect::<Vec<_>>()
                 );
+                s.hub.set_private(self.cfg.private_stream);
                 self.hist.clear();
-                self.session = Some(s);
+                self.sessions.push(s);
+                self.show_share(self.sessions.len() - 1);
+                self.split_upload();
+                self.adding_share = false;
                 self.tab = Tab::Share;
             }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
     }
 
+    /// The shown share stops; the others keep going.
     fn stop(&mut self) {
-        self.session = None;
+        if self.cur < self.sessions.len() {
+            self.stop_share(self.cur);
+        }
+    }
+
+    fn stop_share(&mut self, i: usize) {
+        self.sessions.remove(i);
+        self.show_share(self.cur.min(self.sessions.len().saturating_sub(1)));
+        self.split_upload();
+        if self.stage_mine.is_some() {
+            self.stage_mine = None;
+            self.stage = !self.watches.is_empty();
+        }
+    }
+
+    fn stop_all(&mut self) {
+        self.sessions.clear();
+        self.stage_mine = None;
+        self.adding_share = false;
+    }
+
+    /// Shows share `i` on the Transmitir tab (only that one decodes a preview).
+    fn show_share(&mut self, i: usize) {
+        if i != self.cur {
+            self.hist.clear();
+            for s in &self.sessions {
+                s.set_preview(false);
+            }
+        }
+        self.cur = i;
+    }
+
+    /// Several shares split the upload we measured.
+    fn split_upload(&self) {
+        let total = (self.cfg.upload_mbps * 1000.0) as u32;
+        let n = self.sessions.len().max(1) as u32;
+        for s in &self.sessions {
+            *s.hub.upload_kbps.lock().unwrap() = total / n;
+        }
     }
 
     fn start_watch(&mut self, ctx: &egui::Context) {
@@ -689,7 +784,7 @@ impl App {
         v.state()
             .members
             .into_iter()
-            .find(|m| m.stream.as_deref() == Some(link))
+            .find(|m| m.streams.iter().any(|s| s.0 == link))
             .map(|m| m.name)
     }
 
@@ -699,7 +794,7 @@ impl App {
             self.stop_watch(ctx); // nobody watches a hidden window
         }
         self.idle_hidden.store(
-            !v && self.session.is_none(),
+            !v && self.sessions.is_empty(),
             std::sync::atomic::Ordering::Relaxed,
         );
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(v));
@@ -710,7 +805,7 @@ impl App {
     }
 
     fn sync_tray(&mut self) {
-        let live = self.session.is_some();
+        let live = !self.sessions.is_empty();
         if live != self.tray_live {
             self.tray_live = live;
             if let Some(t) = &self.tray {
@@ -739,6 +834,8 @@ impl App {
     fn host_voice(&mut self, ctx: &egui::Context) {
         self.leave_voice();
         let com = Arc::new(Mutex::new(Community::load()));
+        // We host: only we can server-mute (and delete anyone's channel messages).
+        com.lock().unwrap().owner = crate::community::uid(&self.cfg.auth);
         self.edit_name = com.lock().unwrap().name.clone();
         match VoiceHost::start(
             crate::voice_host::DEFAULT_PORT,
@@ -770,6 +867,15 @@ impl App {
             None,
         ) {
             Ok(v) => {
+                v.set_profile(voice::Profile {
+                    name: self.voice_name(),
+                    bio: self.cfg.bio.clone(),
+                    av: None,
+                    st: self.cfg.status.clone(),
+                });
+                if std::path::Path::new(&self.cfg.avatar).is_file() {
+                    v.set_avatar(self.cfg.avatar.clone().into());
+                }
                 self.voice = Some(v);
                 self.server_code = code.to_string();
                 self.error = None;
@@ -791,6 +897,12 @@ impl App {
         self.sound_watch = Default::default();
         self.deaf = false;
         self.stage = false;
+        self.stage_mine = None;
+        self.dm = None;
+        self.friends = false;
+        self.editing = None;
+        self.card = None;
+        self.profile_draft = None;
     }
 
     fn sound(&self, s: crate::sounds::Sound) {
@@ -809,6 +921,20 @@ impl App {
             .as_ref()
             .is_some_and(|(t, at)| t == text && at.elapsed() < Duration::from_secs(2))
     }
+}
+
+/// One app whose sound goes on the stream (its process tree), checked first.
+fn app_audio(exe: &str) -> Result<(u32, String), String> {
+    let pid = audio::root_pid(exe).ok_or(format!("{exe} não está aberto."))?;
+    let fake = audio::adopted(pid);
+    if !fake.is_empty() {
+        return Err(format!(
+            "O Windows confundiu o {exe} com o \"pai\" de {} (número de processo \
+             reaproveitado): o áudio deles vazaria junto. Feche e abra o {exe} de novo.",
+            fake.join(", ")
+        ));
+    }
+    Ok((pid, exe.trim_end_matches(".exe").to_string()))
 }
 
 fn is_system_process(n: &str) -> bool {
@@ -1298,11 +1424,12 @@ fn voice_member(
     name: &str,
     speaking: bool,
     mic_off: bool,
-    live: bool,
+    live: Option<u32>,
+    silenced_for_me: bool,
 ) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
     let p = ui.painter();
-    if resp.hovered() && live {
+    if resp.hovered() {
         p.rect_filled(r, 4, S2);
     }
     let c = r.left_center() + vec2(42.0, 0.0);
@@ -1327,20 +1454,23 @@ fn voice_member(
         if speaking { TX } else { MUT },
     );
     let mut x = r.right() - 6.0;
-    if live {
+    if let Some(n) = live {
+        // "AO VIVO" and, once someone watches, how many.
+        let text = if n > 0 { format!("AO VIVO · {n}") } else { "AO VIVO".to_string() };
+        let w = if n > 0 { 70.0 } else { 50.0 };
         let pill = Rect::from_min_max(
-            pos2(x - 50.0, r.center().y - 8.0),
+            pos2(x - w, r.center().y - 8.0),
             pos2(x, r.center().y + 8.0),
         );
         p.rect_filled(pill, 3, LIVE);
         p.text(
             pill.center(),
             Align2::CENTER_CENTER,
-            "AO VIVO",
+            text,
             FontId::new(9.5, display()),
             Color32::WHITE,
         );
-        x -= 56.0;
+        x -= w + 6.0;
     }
     if mic_off {
         p.text(
@@ -1350,37 +1480,53 @@ fn voice_member(
             FontId::new(12.0, icons()),
             LIVE,
         );
+        x -= 18.0;
     }
-    let resp = if live {
-        resp.on_hover_text("Assistir a tela")
+    if silenced_for_me {
+        p.text(
+            pos2(x, r.center().y),
+            Align2::RIGHT_CENTER,
+            "\u{E74F}",
+            FontId::new(12.0, icons()),
+            DIM,
+        );
+    }
+    let resp = if live.is_some() {
+        resp.on_hover_text("Assistir a tela · botão direito: volume, mutar, perfil")
             .on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
-        resp
+        resp.on_hover_text("Botão direito: volume, mutar, perfil")
     };
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     resp
 }
 
-/// A row in the online list. Returns the stream link when "Assistir" is clicked.
-fn member_row(ui: &mut egui::Ui, name: &str, status: &str, stream: Option<&str>) -> Option<String> {
-    let mut out = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 9.0;
-        avatar(ui, name, 32.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add(egui::Label::new(sb(name, 13.0)).truncate());
-            ui.label(muted(status, 11.5));
-        });
-        if let Some(link) = stream {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ghost(ui, "Assistir", 28.0).clicked() {
-                    out = Some(link.to_string());
-                }
-            });
-        }
-    });
-    out
+/// Status color: online, away, busy, invisible/offline.
+fn status_color(st: &str) -> Color32 {
+    match st {
+        "idle" => WARN,
+        "dnd" => LIVE,
+        "inv" | "off" => DIM,
+        _ => OK,
+    }
+}
+
+fn status_label(st: &str) -> &'static str {
+    match st {
+        "idle" => "ausente",
+        "dnd" => "não perturbe",
+        "inv" => "invisível",
+        "off" => "offline",
+        _ => "online",
+    }
+}
+
+/// A small status light at the bottom right of an avatar.
+fn status_dot(ui: &egui::Ui, face: Rect, st: &str) {
+    let c = face.right_bottom() - vec2(face.width() * 0.15, face.height() * 0.15);
+    let r = (face.width() * 0.17).max(4.0);
+    ui.painter().circle_filled(c, r + 2.0, S1);
+    ui.painter().circle_filled(c, r, status_color(st));
 }
 
 /// A centered dialog: normal-size title, padding inside (egui's default window frame is tight).
@@ -1700,8 +1846,8 @@ impl eframe::App for App {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
                 Cmd::Toggle => {
-                    if self.session.is_some() {
-                        self.stop();
+                    if !self.sessions.is_empty() {
+                        self.stop_all();
                     } else {
                         self.start();
                         if self.error.is_some() {
@@ -1712,23 +1858,25 @@ impl eframe::App for App {
                 Cmd::Show => self.set_window_visible(ctx, true),
                 Cmd::Quit => {
                     self.quitting = true;
-                    self.stop();
+                    self.stop_all();
                     self.watches.clear();
                     self.leave_voice();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
-        if let Some(s) = &self.session {
-            if s.is_stopped() {
-                self.error = s
-                    .end_reason
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .or(Some("A transmissão parou.".into()));
-                self.session = None;
-            } else if self.hist_at.elapsed() >= Duration::from_secs(1) {
+        // A share that ended by itself (its window closed...): say why, keep the others.
+        if let Some(i) = self.sessions.iter().position(|s| s.is_stopped()) {
+            self.error = self.sessions[i]
+                .end_reason
+                .lock()
+                .unwrap()
+                .clone()
+                .or(Some("A transmissão parou.".into()));
+            self.stop_share(i);
+        }
+        if let Some(s) = self.sessions.get(self.cur) {
+            if self.hist_at.elapsed() >= Duration::from_secs(1) {
                 self.hist_at = Instant::now();
                 let snap = s.last.lock().unwrap().clone();
                 let sent: u32 = s.hub.peers().iter().map(|p| p.sent_kbps).sum();
@@ -1776,10 +1924,19 @@ impl eframe::App for App {
                 self.leave_voice();
             } else {
                 let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+                // "Não perturbe": no sounds, banners or taskbar flashing.
+                let dnd = self.cfg.status == "dnd";
                 for e in self.sound_watch.events(&st) {
+                    if dnd {
+                        continue;
+                    }
                     self.sound(e.sound);
-                    // A message in the channel we are reading needs no banner.
-                    let reading = focused && self.tab == Tab::Voice && e.ch == Some(self.sel_ch);
+                    // A message in the channel (or DM) we are reading needs no banner.
+                    let here = match &e.dm {
+                        Some(u) => self.dm.as_ref() == Some(u),
+                        None => self.dm.is_none() && e.ch == Some(self.sel_ch),
+                    };
+                    let reading = focused && self.tab == Tab::Voice && here && !self.friends;
                     if !reading {
                         self.toasts.push((e.text, Instant::now()));
                     }
@@ -1789,9 +1946,26 @@ impl eframe::App for App {
                         ));
                     }
                 }
-                // Our card shows "AO VIVO" while we share the screen in a voice channel.
-                v.set_stream(self.session.as_ref().and_then(|s| s.internet_link.clone()));
+                for why in v.take_refused() {
+                    self.toasts.push((why, Instant::now()));
+                }
+                // Our card shows "AO VIVO" (and who watches) while we share in a voice channel.
+                v.set_stream(
+                    self.sessions
+                        .iter()
+                        .filter_map(|s| {
+                            let n = s.hub.peers().iter().filter(|p| p.connected).count() as u32;
+                            Some((s.internet_link.clone()?, n))
+                        })
+                        .collect(),
+                );
                 v.set_previews(self.cfg.link_previews);
+                // Per-person volume; muted for us or blocked: silent.
+                let mut gains = self.cfg.gains.clone();
+                for u in self.cfg.muted_for_me.iter().chain(&st.rel.bl) {
+                    gains.insert(u.clone(), 0.0);
+                }
+                v.set_gains(gains);
                 // Speaking rings follow the voice.
                 ctx.request_repaint_after(Duration::from_millis(120));
             }
@@ -1807,11 +1981,11 @@ impl eframe::App for App {
         }
         self.sync_tray();
         self.idle_hidden.store(
-            self.hidden && self.session.is_none(),
+            self.hidden && self.sessions.is_empty(),
             std::sync::atomic::Ordering::Relaxed,
         );
         // Keep `logic` ticking while live (also when hidden) to watch the session.
-        if self.session.is_some() || self.measuring.is_some() {
+        if !self.sessions.is_empty() || self.measuring.is_some() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
@@ -1890,7 +2064,7 @@ impl eframe::App for App {
                         });
                 }
                 match self.tab {
-                    Tab::Share if self.session.is_some() => self.live(ui),
+                    Tab::Share if !self.sessions.is_empty() && !self.adding_share => self.live(ui),
                     Tab::Share => self.ready(ui),
                     Tab::Watch => self.watch_page(ui),
                     Tab::Voice => self.voice_page(ui),
@@ -2012,7 +2186,7 @@ impl App {
             logo(ui);
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.x = 0.0;
-            let live = self.session.is_some().then_some(LIVE);
+            let live = (!self.sessions.is_empty()).then_some(LIVE);
             if tab(ui, self.tab == Tab::Share, "Transmitir", live).clicked() {
                 self.tab = Tab::Share;
             }
@@ -2043,19 +2217,28 @@ impl App {
     /// The status light: PRONTO, ASSISTINDO, or red AO VIVO with the time and the audience.
     /// No animation: it is on screen all the time, and a static light costs no frames.
     fn tally(&self, ui: &mut egui::Ui, roomy: bool) {
-        let (fill, line, dot, head, tail) = match &self.session {
+        let first = self.sessions.iter().min_by_key(|s| s.started);
+        let (fill, line, dot, head, tail) = match first {
             Some(s) => {
                 // Only connected viewers: offers racing over several brokers show up briefly as extra peers.
-                let n = s.hub.peers().iter().filter(|p| p.connected).count();
+                let n: usize = self
+                    .sessions
+                    .iter()
+                    .map(|s| s.hub.peers().iter().filter(|p| p.connected).count())
+                    .sum();
+                let screens = match self.sessions.len() {
+                    1 => String::new(),
+                    k => format!("{k} telas · "),
+                };
                 (
                     LIVE,
                     LIVE,
                     Color32::WHITE,
                     format!("AO VIVO  {}", hms(s.started.elapsed())),
                     match n {
-                        0 => "ninguém assistindo ainda".to_string(),
-                        1 => "1 assistindo".to_string(),
-                        n => format!("{n} assistindo"),
+                        0 => format!("{screens}ninguém assistindo ainda"),
+                        1 => format!("{screens}1 assistindo"),
+                        n => format!("{screens}{n} assistindo"),
                     },
                 )
             }
@@ -2080,7 +2263,7 @@ impl App {
                 },
             ),
         };
-        let live = self.session.is_some();
+        let live = !self.sessions.is_empty();
         egui::Frame::new()
             .fill(fill)
             .stroke(Stroke::new(1.0, line))
@@ -2175,10 +2358,32 @@ impl App {
         self.webcam_combo(ui, id);
     }
 
-    /// Upload field, Medir, and how many friends fit at the chosen quality.
+    /// Preset (resolution + bitrate) or the resolution with our own bitrate; upload, Medir, and
+    /// how many friends fit.
     fn quality(&mut self, ui: &mut egui::Ui) {
         let labels: Vec<&str> = Preset::ALL.iter().map(|(n, _)| *n).collect();
         segmented(ui, &labels, &mut self.cfg.preset);
+        let preset_kbps = Preset::ALL[self.cfg.preset].1.kbps;
+        ui.horizontal(|ui| {
+            let mut custom = self.cfg.custom_kbps > 0;
+            if ui
+                .checkbox(&mut custom, "Bitrate próprio")
+                .on_hover_text("Mantém a resolução e os fps do preset e usa o bitrate que você escolher.")
+                .changed()
+            {
+                self.cfg.custom_kbps = if custom { preset_kbps } else { 0 };
+            }
+            if custom {
+                ui.add(
+                    egui::DragValue::new(&mut self.cfg.custom_kbps)
+                        .range(500..=50_000)
+                        .speed(50.0)
+                        .suffix(" kbps"),
+                );
+            } else {
+                ui.label(muted(format!("{:.1} Mbps do preset", preset_kbps as f32 / 1000.0), 12.5));
+            }
+        });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Seu upload").size(13.0));
             ui.add(
@@ -2205,7 +2410,7 @@ impl App {
                 });
             }
         });
-        let per = Preset::ALL[self.cfg.preset].1.kbps as f32 / 1000.0;
+        let per = self.preset().kbps as f32 / 1000.0;
         if self.cfg.upload_mbps > 0.0 {
             let max = self.cfg.max_viewers;
             let fits = (((self.cfg.upload_mbps * 0.7) / per).floor() as usize).min(max);
@@ -2224,6 +2429,54 @@ impl App {
         }
     }
 
+    /// Public (anyone with the link) or private (we accept each one), and who is knocking.
+    fn access(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.sessions.get(self.cur) else {
+            return;
+        };
+        let private = s.hub.private.load(std::sync::atomic::Ordering::Relaxed);
+        let mut sel = private as usize;
+        segmented(ui, &["Qualquer um com o link", "Só quem eu aceitar"], &mut sel);
+        if (sel == 1) != private {
+            s.hub.set_private(sel == 1);
+            self.cfg.private_stream = sel == 1;
+            self.cfg.save();
+        }
+        let waiting = s.hub.pending();
+        if sel == 0 {
+            ui.label(muted("Quem tiver o link entra direto.", 12.5));
+            return;
+        }
+        if waiting.is_empty() {
+            ui.label(muted("Quem abrir o link aparece aqui para você aceitar ou recusar.", 12.5));
+        }
+        for name in waiting {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                avatar(ui, &name, 26.0);
+                ui.add(egui::Label::new(sb(&name, 13.0)).truncate());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost(ui, "Recusar", 28.0).clicked() {
+                        s.hub.answer(&name, false);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(rich("Aceitar", 13.0, INK))
+                                .fill(ACC)
+                                .min_size(vec2(0.0, 28.0))
+                                .corner_radius(4),
+                        )
+                        .clicked()
+                    {
+                        s.hub.answer(&name, true);
+                    }
+                });
+            });
+        }
+        // The knock list changes while we look: keep checking.
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+
     fn ready(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("share-actions")
             .resizable(false)
@@ -2235,26 +2488,35 @@ impl App {
                     .inner_margin(Margin::symmetric(20, 0)),
             )
             .show(ui, |ui| {
+                let more = !self.sessions.is_empty();
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 18.0;
                     ui.label(dt("00:00:00", 26.0).color(DIM));
-                    // The button keeps its room; the note wraps in what is left.
-                    let room = (ui.available_width() - 250.0).max(0.0);
+                    // The buttons keep their room; the note wraps in what is left.
+                    let room = (ui.available_width() - if more { 390.0 } else { 250.0 }).max(0.0);
                     ui.allocate_ui(vec2(room, 40.0), |ui| {
                         ui.add(
                             egui::Label::new(muted(
-                                "O vídeo vai direto do seu PC para cada amigo, criptografado.",
+                                if more {
+                                    "Mais uma tela, com o próprio link: as outras continuam no ar."
+                                } else {
+                                    "O vídeo vai direto do seu PC para cada amigo, criptografado."
+                                },
                                 13.0,
                             ))
                             .wrap(),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary(ui, "\u{E93E}  Iniciar transmissão")
+                        let label = if more { "\u{E93E}  Transmitir esta também" } else { "\u{E93E}  Iniciar transmissão" };
+                        if primary(ui, label)
                             .on_hover_text("Ctrl + Shift + L também inicia e para")
                             .clicked()
                         {
                             self.start();
+                        }
+                        if more && ghost(ui, "Voltar", 44.0).clicked() {
+                            self.adding_share = false;
                         }
                     });
                 });
@@ -2363,8 +2625,42 @@ impl App {
     }
 
     fn live(&mut self, ui: &mut egui::Ui) {
+        // One tab per screen on the air, and "+" for one more.
+        egui::Panel::top("live-screens")
+            .resizable(false)
+            .exact_size(44.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(S1)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .inner_margin(Margin::symmetric(16, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let mut pick = None;
+                    for (i, s) in self.sessions.iter().enumerate() {
+                        let n = s.hub.peers().iter().filter(|p| p.connected).count();
+                        let label = format!("Tela {} · {}×{} · {n} assistindo", i + 1, s.out_size.0, s.out_size.1);
+                        if toggle(ui, i == self.cur, &label, 30.0).clicked() {
+                            pick = Some(i);
+                        }
+                    }
+                    if let Some(i) = pick {
+                        self.show_share(i);
+                    }
+                    if ghost(ui, "\u{E710}  Adicionar tela", 30.0)
+                        .on_hover_text("Transmitir mais um monitor, janela ou câmera ao mesmo tempo")
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.refresh_sources(&ctx);
+                        self.adding_share = true;
+                    }
+                });
+            });
         let (link, lan, peers, snap, relay, upload_kbps, max, started, size, enc) = {
-            let s = self.session.as_ref().unwrap();
+            let s = &self.sessions[self.cur];
             (
                 s.internet_link.clone(),
                 s.lan_links.first().cloned(),
@@ -2430,7 +2726,11 @@ impl App {
                         meter(ui, label, value, &s, c);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if danger(ui, "\u{E71A}  Parar transmissão", 44.0).clicked() {
+                        let label = match self.sessions.len() {
+                            1 => "\u{E71A}  Parar transmissão",
+                            _ => "\u{E71A}  Parar esta tela",
+                        };
+                        if danger(ui, label, 44.0).clicked() {
                             self.stop();
                         }
                     });
@@ -2505,6 +2805,7 @@ impl App {
                             });
                             ui.label(muted("Abre no navegador ou no app, aba Assistir.", 12.5));
                         });
+                        section(ui, "Quem pode entrar", "", |ui| self.access(ui));
                         section(ui, "Assistindo", &format!("{} de {}", peers.len(), max), |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             if peers.is_empty() {
@@ -2562,7 +2863,7 @@ impl App {
                                 ui.label(RichText::new("Bitrate ajustado para a pior rede. Continua 1 encode para todos.").size(12.0).color(WARN));
                             }
                             if let Some(id) = kick {
-                                self.session.as_ref().unwrap().hub.kick(id);
+                                self.sessions[self.cur].hub.kick(id);
                             }
                         });
                     });
@@ -2570,7 +2871,7 @@ impl App {
         egui::Frame::new()
             .inner_margin(Margin::symmetric(24, 22))
             .show(ui, |ui| {
-                let s = self.session.as_ref().unwrap();
+                let s = &self.sessions[self.cur];
                 let on = s.preview_on();
                 let r = self.monitor_rect(ui);
                 screen(ui, r, Stroke::new(3.0, LIVE));
@@ -2607,7 +2908,7 @@ impl App {
                     |app, ui| {
                         let t = if on { "\u{ED1A}  Ocultar prévia" } else { "\u{E890}  Mostrar prévia" };
                         if ghost(ui, t, 30.0).clicked() {
-                            app.session.as_ref().unwrap().set_preview(!on);
+                            app.sessions[app.cur].set_preview(!on);
                         }
                     },
                 );
@@ -2769,6 +3070,11 @@ impl App {
                 .map(|c| c.id)
                 .unwrap_or(0);
         }
+        // A DM with someone we just blocked closes.
+        if self.dm.as_ref().is_some_and(|u| st.rel.bl.contains(u)) {
+            self.dm = None;
+        }
+        self.tr = self.voice.as_ref().map(|v| v.transfers()).unwrap_or_default();
         // The call bar spans the whole width under the three columns.
         egui::Panel::bottom("call-bar")
             .resizable(false)
@@ -2806,7 +3112,7 @@ impl App {
                 )
                 .show(ui, |ui| self.member_list(ui, &st));
         }
-        if self.stage && !self.watches.is_empty() {
+        if self.stage && (!self.watches.is_empty() || self.stage_mine.is_some()) {
             self.stage_view(ui);
         } else {
             egui::Frame::new()
@@ -2816,6 +3122,8 @@ impl App {
         self.server_settings(ui.ctx());
         self.go_live_window(ui.ctx());
         self.audio_window(ui.ctx());
+        self.profile_window(ui.ctx());
+        self.card_window(ui.ctx(), &st);
     }
 
     fn channel_list(&mut self, ui: &mut egui::Ui, st: &voice::State, info: &voice::ServerInfo) {
@@ -2861,12 +3169,46 @@ impl App {
             .auto_shrink(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
+                // Friends, then direct messages (requests from strangers wait apart).
+                let pending = st.rel.inc.len();
+                let label = match pending {
+                    0 => "Amigos".to_string(),
+                    n => format!("Amigos · {n} pedido{}", if n > 1 { "s" } else { "" }),
+                };
+                if channel_row(ui, self.friends, "\u{E716}", &label).clicked() {
+                    self.friends = true;
+                    self.dm = None;
+                    self.stage = false;
+                }
+                let (threads, requests) = self.dm_threads(st);
+                if !requests.is_empty() {
+                    let sel = self.friends && self.friends_tab == 4;
+                    let label = format!("Pedidos de mensagem · {}", requests.len());
+                    if channel_row(ui, sel, "\u{E8BD}", &label).clicked() {
+                        (self.friends, self.friends_tab, self.dm, self.stage) = (true, 4, None, false);
+                    }
+                }
+                if !threads.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(muted("Mensagens diretas", 12.0).color(DIM));
+                }
+                for u in threads {
+                    let name = st.name_of(&u);
+                    let r = channel_row(ui, self.dm.as_ref() == Some(&u) && !self.friends, "@", &name);
+                    if r.clicked() {
+                        self.open_dm(&u);
+                    }
+                    let m = st.members.iter().find(|m| m.uid == u).cloned();
+                    r.context_menu(|ui| self.person_menu(ui, st, &u, m.as_ref()));
+                }
+                ui.add_space(12.0);
                 ui.label(muted("Canais de texto", 12.0).color(DIM));
                 for c in info.channels.iter().filter(|c| !c.voice) {
-                    let r = channel_row(ui, self.sel_ch == c.id, "#", &c.name);
+                    let here = self.sel_ch == c.id && self.dm.is_none() && !self.friends;
+                    let r = channel_row(ui, here, "#", &c.name);
                     if r.clicked() {
                         self.sel_ch = c.id;
-                        self.stage = false;
+                        (self.dm, self.friends, self.stage) = (None, false, false);
                     }
                     r.context_menu(|ui| self.channel_menu(ui, c, false));
                 }
@@ -2886,41 +3228,118 @@ impl App {
                     }
                     r.context_menu(|ui| self.channel_menu(ui, c, here));
                     if here {
-                        let muted_me = self
-                            .voice
-                            .as_ref()
-                            .is_some_and(|v| v.muted.load(std::sync::atomic::Ordering::Relaxed));
-                        let mine = self.session.as_ref().and_then(|s| s.internet_link.clone());
+                        let muted_me = self.voice.as_ref().is_some_and(|v| {
+                            v.muted.load(std::sync::atomic::Ordering::Relaxed)
+                        }) || st.smute.contains(&st.uid);
+                        let watching: Option<u32> = (!self.sessions.is_empty()).then(|| {
+                            self.sessions
+                                .iter()
+                                .map(|s| s.hub.peers().iter().filter(|p| p.connected).count() as u32)
+                                .sum()
+                        });
                         let r = voice_member(
                             ui,
                             &format!("{} (você)", self.voice_name()),
                             st.me_speaking,
                             muted_me,
-                            mine.is_some(),
+                            watching,
+                            false,
                         );
-                        // Clicking our own live badge shows our stream, like a friend's.
-                        if r.clicked() && mine.is_some() {
-                            self.session.as_ref().unwrap().set_preview(true);
-                            self.tab = Tab::Share;
+                        // Our own screens, right here in the server.
+                        if r.clicked() && watching.is_some() {
+                            self.show_mine(0);
                         }
+                        r.context_menu(|ui| {
+                            for i in 0..self.sessions.len() {
+                                if ui.button(format!("Ver minha tela {}", i + 1)).clicked() {
+                                    self.show_mine(i);
+                                    ui.close();
+                                }
+                            }
+                            if ui.button("Editar perfil").clicked() {
+                                self.open_profile();
+                                ui.close();
+                            }
+                        });
                     }
                     for m in st.members.iter().filter(|m| m.vc == Some(c.id)) {
-                        let r =
-                            voice_member(ui, &m.name, m.speaking(), m.muted, m.stream.is_some());
+                        let silenced = self.cfg.muted_for_me.contains(&m.uid)
+                            || st.rel.bl.contains(&m.uid)
+                            || self.cfg.gains.get(&m.uid) == Some(&0.0);
+                        let live = m.stream().map(|_| m.streams.iter().map(|s| s.1).sum());
+                        let r = voice_member(
+                            ui,
+                            &m.name,
+                            m.speaking() && !silenced,
+                            m.muted || st.smute.contains(&m.uid),
+                            live,
+                            silenced,
+                        );
                         if r.clicked() {
-                            if let Some(link) = &m.stream {
-                                self.watch_stream(ui.ctx(), link.clone());
+                            if let Some(link) = m.stream() {
+                                self.watch_stream(ui.ctx(), link.to_string());
                             }
                         }
-                        r.context_menu(|ui| self.member_menu(ui, m));
+                        let m = m.clone();
+                        r.context_menu(|ui| self.person_menu(ui, st, &m.uid.clone(), Some(&m)));
                     }
                 }
             });
     }
 
-    /// A friend's screen in the middle of the server: a slim bar on top, the player below
-    /// (its own controls: volume, stats, full screen, leave).
+    /// Our own share `i` in the middle of the server (its preview), without leaving the server.
+    fn show_mine(&mut self, i: usize) {
+        if i < self.sessions.len() {
+            self.show_share(i);
+            self.sessions[i].set_preview(true);
+            self.stage_mine = Some(i);
+            self.stage = true;
+            self.friends = false;
+        }
+    }
+
+    /// DM threads (other person's id), most recent first, and the requests among them: from
+    /// people who aren't friends, when we only take DMs on request, and we never answered.
+    fn dm_threads(&self, st: &voice::State) -> (Vec<String>, Vec<String>) {
+        let mut seen: Vec<String> = vec![];
+        for l in st.dms.iter().rev() {
+            let u = l.peer(&st.uid).to_string();
+            if !seen.contains(&u) && !st.rel.bl.contains(&u) {
+                seen.push(u);
+            }
+        }
+        // An open conversation with someone new is listed too.
+        if let Some(u) = self.dm.as_ref().filter(|u| !seen.contains(u)) {
+            seen.insert(0, u.clone());
+        }
+        let request = |u: &String| {
+            self.cfg.dm_requests
+                && !st.rel.fr.contains(u)
+                && !self.cfg.dm_ok.contains(u)
+                && !st.dms.iter().any(|l| l.uid == st.uid && l.to == *u)
+                && self.dm.as_ref() != Some(u)
+        };
+        let (requests, threads) = seen.into_iter().partition(request);
+        (threads, requests)
+    }
+
+    fn open_dm(&mut self, uid: &str) {
+        self.card = None;
+        self.dm = Some(uid.to_string());
+        (self.friends, self.stage, self.editing) = (false, false, None);
+        self.tab = Tab::Voice;
+    }
+
+    fn open_profile(&mut self) {
+        self.profile_draft = self.voice.as_ref().map(|v| v.profile());
+    }
+
+    /// A friend's screen (or one of ours) in the middle of the server: a slim bar on top, the
+    /// player below (its own controls: volume, stats, full screen, leave).
     fn stage_view(&mut self, ui: &mut egui::Ui) {
+        if let Some(i) = self.stage_mine {
+            return self.my_stage(ui, i);
+        }
         egui::Panel::top("stage-bar")
             .resizable(false)
             .exact_size(52.0)
@@ -2942,6 +3361,10 @@ impl App {
                             }
                         }
                         Some(Phase::Ended { title, .. }) => title.clone(),
+                        Some(Phase::Connecting(m)) => {
+                            ui.spinner();
+                            m.clone()
+                        }
                         _ => {
                             ui.spinner();
                             "Conectando à tela…".to_string()
@@ -2976,6 +3399,68 @@ impl App {
             let rect = ui.available_rect_before_wrap();
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| self.player(ui));
             ui.allocate_rect(rect, Sense::hover());
+        });
+    }
+
+    /// Our own share in the middle of the server: what friends see, plus who watches.
+    fn my_stage(&mut self, ui: &mut egui::Ui, i: usize) {
+        let Some(s) = self.sessions.get(i) else {
+            self.stage_mine = None;
+            return;
+        };
+        let watching = s.hub.peers().iter().filter(|p| p.connected).count();
+        let (size, started, preview) = (s.out_size, s.started, s.preview.clone());
+        let mut close = false;
+        egui::Panel::top("my-stage-bar")
+            .resizable(false)
+            .exact_size(52.0)
+            .frame(
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(16, 0))
+                    .stroke(Stroke::new(1.0, LINE)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    live_pill(ui, &format!("AO VIVO  {}", hms(started.elapsed())));
+                    let txt = format!("Sua tela {} · {watching} assistindo", i + 1);
+                    let room = (ui.available_width() - 330.0).max(40.0);
+                    ui.allocate_ui(vec2(room, 30.0), |ui| {
+                        ui.add(egui::Label::new(dt(txt, 15.0)).truncate());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ghost(ui, "\u{E71A}  Parar", 30.0).on_hover_text("Parar esta transmissão").clicked() {
+                            self.stop_share(i);
+                            close = true;
+                        }
+                        if ghost(ui, "\u{E713}  Gerenciar", 30.0)
+                            .on_hover_text("Link, quem pode entrar e quem assiste (aba Transmitir)")
+                            .clicked()
+                        {
+                            self.show_share(i);
+                            self.tab = Tab::Share;
+                        }
+                        if ghost(ui, "\u{E8BD}  Chat", 30.0).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if close {
+            self.stage_mine = None;
+            if let Some(s) = self.sessions.get(i) {
+                s.set_preview(false); // decoding our own stream costs CPU: only while shown
+            }
+            self.stage = false;
+            return;
+        }
+        egui::Frame::new().fill(Color32::BLACK).show(ui, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            self.self_view
+                .paint(ui, crate::video::fit(rect, size.0, size.1), preview);
+            ui.allocate_rect(rect, Sense::hover());
+            // The decoder has no egui handle: poll for its frames while shown.
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         });
     }
 
@@ -3159,7 +3644,8 @@ impl App {
                 if p.is_some_and(|p| p.error.is_some()) {
                     v.forget(&vid.id);
                 }
-                if p.is_none_or(|p| p.error.is_some()) {
+                // Our own upload has no local copy in the cache yet: download it like anyone.
+                if p.is_none_or(|p| p.error.is_some() || (p.upload && p.path.is_none())) {
                     v.fetch(vid);
                 }
                 self.playing = Some((vid.id.clone(), None, None));
@@ -3211,6 +3697,10 @@ impl App {
         f: &crate::files::FileRef,
         transfers: &std::collections::HashMap<String, crate::files::Progress>,
     ) {
+        // A video plays right in the chat, like a link preview's (right click: open in the player).
+        if f.ext() == "mp4" {
+            return self.embed_video(ui, None, f, transfers);
+        }
         // Pictures load by themselves; other files on click.
         let pic = self.picture(&ui.ctx().clone(), f, transfers);
         let Some(v) = &self.voice else { return };
@@ -3366,34 +3856,48 @@ impl App {
     /// Audio: whole system / one app / none, what that means, and the app list.
     fn audio_picker(&mut self, ui: &mut egui::Ui) {
         let mut sel = match self.cfg.audio {
-            AudioChoice::App(_) => 1,
+            AudioChoice::App(_) | AudioChoice::Apps(_) => 1,
             AudioChoice::Off => 2,
             _ => 0,
         };
         let before = sel;
-        segmented(ui, &["Sistema", "Só um app", "Sem áudio"], &mut sel);
+        segmented(ui, &["Sistema", "Só alguns apps", "Sem áudio"], &mut sel);
         if sel != before {
             self.cfg.audio = match sel {
                 0 => AudioChoice::Auto,
-                1 => AudioChoice::App(self.apps.first().cloned().unwrap_or_default()),
+                1 => AudioChoice::Apps(self.apps.first().cloned().into_iter().collect()),
                 _ => AudioChoice::Off,
             };
         }
         let hint = match sel {
             0 if self.discord => "Sistema sem o Discord: sua voz do Discord não vaza.",
             0 => "Tudo o que você ouve no PC.",
-            1 => "Só o som do app escolhido, ex.: o jogo.",
+            1 => "Só o som dos apps marcados, ex.: o jogo e a música.",
             _ => "Só vídeo, sem som.",
         };
         ui.label(muted(hint, 12.5));
-        if let AudioChoice::App(exe) = &mut self.cfg.audio {
-            egui::ComboBox::from_id_salt(ui.make_persistent_id("app"))
+        if let AudioChoice::App(a) = &self.cfg.audio {
+            self.cfg.audio = AudioChoice::Apps(vec![a.clone()]);
+        }
+        if let AudioChoice::Apps(list) = &mut self.cfg.audio {
+            let shown = match list.len() {
+                0 => "Escolha os apps".to_string(),
+                _ => list.join(", "),
+            };
+            egui::ComboBox::from_id_salt(ui.make_persistent_id("apps"))
                 .width(ui.available_width())
                 .truncate()
-                .selected_text(exe.as_str())
+                .selected_text(shown)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {
                     for a in &self.apps {
-                        ui.selectable_value(exe, a.clone(), a.as_str());
+                        let mut on = list.contains(a);
+                        if ui.checkbox(&mut on, a.as_str()).changed() {
+                            list.retain(|x| x != a);
+                            if on {
+                                list.push(a.clone());
+                            }
+                        }
                     }
                 });
         }
@@ -3406,13 +3910,35 @@ impl App {
         }
         let mut open = true;
         let mut start = false;
+        let (mut view, mut stop) = (None, None);
         dialog(ctx, "Transmitir na chamada", &mut open, 520.0).show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.label(muted(
-                "Quem está na voz vê \"AO VIVO\" no seu nome e assiste com um clique.",
+                "Quem está na voz vê \"AO VIVO\" no seu nome e assiste com um clique. Dá para ter várias telas no ar.",
                 13.0,
             ));
-            ui.label(dt("O que mostrar", 13.0).color(MUT));
+            if !self.sessions.is_empty() {
+                ui.label(dt("No ar agora", 13.0).color(MUT));
+                for (i, s) in self.sessions.iter().enumerate() {
+                    let n = s.hub.peers().iter().filter(|p| p.connected).count();
+                    ui.horizontal(|ui| {
+                        live_pill(ui, &hms(s.started.elapsed()));
+                        ui.label(sb(format!("Tela {} · {}×{} · {n} assistindo", i + 1, s.out_size.0, s.out_size.1), 13.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost(ui, "Parar", 28.0).clicked() {
+                                stop = Some(i);
+                            }
+                            if ghost(ui, "Ver", 28.0).on_hover_text("Ver aqui no servidor").clicked() {
+                                view = Some(i);
+                            }
+                        });
+                    });
+                }
+                ui.separator();
+                ui.label(dt("Mais uma tela", 13.0).color(MUT));
+            } else {
+                ui.label(dt("O que mostrar", 13.0).color(MUT));
+            }
             self.source_list(ui, "go-live");
             ui.add_space(4.0);
             ui.label(dt("Áudio", 13.0).color(MUT));
@@ -3423,15 +3949,23 @@ impl App {
             ));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(muted(
-                    format!("Qualidade {}, a da aba Transmitir.", Preset::ALL[self.cfg.preset].0),
-                    12.5,
-                ));
+                let q = match self.cfg.custom_kbps {
+                    0 => Preset::ALL[self.cfg.preset].0.to_string(),
+                    k => format!("{} a {:.1} Mbps", Preset::ALL[self.cfg.preset].0, k as f32 / 1000.0),
+                };
+                ui.label(muted(format!("Qualidade {q}, a da aba Transmitir."), 12.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     start = primary(ui, "\u{E93E}  Transmitir").clicked();
                 });
             });
         });
+        if let Some(i) = stop {
+            self.stop_share(i);
+        }
+        if let Some(i) = view {
+            self.show_mine(i);
+            open = false;
+        }
         if start {
             self.cfg.save();
             self.start();
@@ -3554,26 +4088,117 @@ impl App {
         }
     }
 
-    /// Right click on someone in a voice channel.
-    fn member_menu(&mut self, ui: &mut egui::Ui, m: &voice::Member) {
-        ui.label(sb(&m.name, 13.0));
-        match &m.stream {
-            Some(link) => {
-                if ui
-                    .add(egui::Button::new(rich(
-                        &format!("{I_BROADCAST}  Assistir a tela"),
-                        13.0,
-                        TX,
-                    )))
-                    .clicked()
-                {
+    /// Someone's menu (right click on them anywhere): profile, their screens, DM, friendship,
+    /// volume, mute for us, server mute (host), block.
+    fn person_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &voice::State,
+        uid: &str,
+        m: Option<&voice::Member>,
+    ) {
+        ui.set_min_width(220.0);
+        let name = m.map(|m| m.name.clone()).unwrap_or_else(|| st.name_of(uid));
+        ui.label(sb(&name, 14.0));
+        if let Some(m) = m {
+            ui.label(muted(status_label(&m.st), 11.5).color(status_color(&m.st)));
+            if !m.bio.is_empty() {
+                ui.add(egui::Label::new(muted(&m.bio, 12.0)).wrap());
+            }
+            for (k, (link, n)) in m.streams.iter().enumerate() {
+                let t = format!("{I_BROADCAST}  Assistir a tela {} · {n} assistindo", k + 1);
+                if ui.add(egui::Button::new(rich(&t, 13.0, TX))).clicked() {
                     self.watch_stream(ui.ctx(), link.clone());
                     ui.close();
                 }
             }
-            None => {
-                ui.label(muted("Não está transmitindo", 12.0));
+        }
+        if !crate::community::is_uid(uid) || uid == st.uid {
+            if m.is_some() {
+                ui.label(muted("App antigo: atualize para ter perfil e mensagens diretas.", 11.5));
             }
+            return;
+        }
+        ui.separator();
+        if ui.button("\u{E8BD}  Ver perfil").clicked() {
+            self.card = Some(uid.to_string());
+            ui.close();
+        }
+        let blocked = st.rel.bl.iter().any(|b| b == uid);
+        if !blocked && ui.button("Mensagem direta").clicked() {
+            self.open_dm(uid);
+            ui.close();
+        }
+        let (fr, inc, out) = (
+            st.rel.fr.iter().any(|x| x == uid),
+            st.rel.inc.iter().any(|x| x == uid),
+            st.rel.out.iter().any(|x| x == uid),
+        );
+        if !blocked {
+            let (label, a) = match (fr, inc, out) {
+                (true, _, _) => ("Desfazer amizade", "remove"),
+                (_, true, _) => ("Aceitar pedido de amizade", "accept"),
+                (_, _, true) => ("Cancelar pedido de amizade", "remove"),
+                _ => ("Adicionar amigo", "add"),
+            };
+            if ui.button(label).clicked() {
+                self.voice.as_ref().unwrap().friend(a, uid);
+                ui.close();
+            }
+        }
+        if m.is_some_and(|m| m.vc.is_some()) || self.cfg.gains.contains_key(uid) {
+            ui.separator();
+            ui.label(muted("Volume na chamada (só para você)", 11.5));
+            let mut g = self.cfg.gains.get(uid).copied().unwrap_or(1.0);
+            let r = ui.add(
+                egui::Slider::new(&mut g, 0.0..=2.0)
+                    .custom_formatter(|x, _| format!("{:.0}%", x * 100.0)),
+            );
+            if r.changed() {
+                if (g - 1.0).abs() < 0.02 {
+                    self.cfg.gains.remove(uid);
+                } else {
+                    self.cfg.gains.insert(uid.to_string(), g);
+                }
+            }
+            if r.drag_stopped() {
+                self.cfg.save();
+            }
+        }
+        let mut mine = self.cfg.muted_for_me.iter().any(|x| x == uid);
+        if ui.checkbox(&mut mine, "Mutar para mim").changed() {
+            self.cfg.muted_for_me.retain(|x| x != uid);
+            if mine {
+                self.cfg.muted_for_me.push(uid.to_string());
+            }
+            self.cfg.save();
+        }
+        if st.owner == st.uid && !st.owner.is_empty() {
+            let mut on = st.smute.iter().any(|x| x == uid);
+            if ui
+                .checkbox(&mut on, "Mutar no servidor")
+                .on_hover_text("Ninguém ouve essa pessoa até você desmutar")
+                .changed()
+            {
+                self.voice.as_ref().unwrap().server_mute(uid, on);
+            }
+        }
+        ui.separator();
+        let label = if blocked { "Desbloquear" } else { "Bloquear" };
+        if ui
+            .button(RichText::new(label).color(if blocked { TX } else { LIVE }))
+            .on_hover_text("Bloqueado: some do chat, não te manda mensagens nem pedidos, e você não ouve a voz")
+            .clicked()
+        {
+            self.voice.as_ref().unwrap().friend(if blocked { "unblock" } else { "block" }, uid);
+            if !blocked && self.dm.as_deref() == Some(uid) {
+                self.dm = None;
+            }
+            ui.close();
+        }
+        if ui.button("Copiar ID").clicked() {
+            ui.ctx().copy_text(uid.to_string());
+            ui.close();
         }
     }
 
@@ -3588,19 +4213,49 @@ impl App {
             .and_then(|id| info.channels.iter().find(|c| c.id == id))
             .map(|c| c.name.clone());
         // Labels only when there is room for them (the bar holds up to 5 buttons).
-        let wide = ui.available_width() > 1000.0;
+        let wide = ui.available_width() > 1100.0;
+        let me = v.profile();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.allocate_ui(vec2(if wide { 250.0 } else { 170.0 }, 44.0), |ui| {
+            // Us: picture, name and status; a click edits the profile.
+            let chip = ui
+                .scope(|ui| {
+                    ui.set_width(if wide { 170.0 } else { 46.0 });
+                    ui.horizontal(|ui| {
+                        let f = self.face(ui, &me.name, me.av.as_ref(), 34.0);
+                        status_dot(ui, f, &me.st);
+                        if wide {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.add(egui::Label::new(sb(&me.name, 13.0)).truncate());
+                                ui.label(muted(status_label(&me.st), 11.5));
+                            });
+                        }
+                    });
+                })
+                .response
+                .interact(Sense::click())
+                .on_hover_text("Seu perfil: nome, foto, bio e status")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if chip.clicked() {
+                self.open_profile();
+            }
+            ui.add_space(6.0);
+            ui.allocate_ui(vec2(if wide { 230.0 } else { 160.0 }, 44.0), |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     match &vc_name {
                         Some(name) => {
+                            // How long we have been in this call.
+                            let time = st.voice_since.map(|t| format!(" · {}", hms(t.elapsed()))).unwrap_or_default();
                             ui.add(
-                                egui::Label::new(sb(format!("● Na voz · {name}"), 13.5).color(OK))
+                                egui::Label::new(sb(format!("● {name}{time}"), 13.5).color(OK))
                                     .truncate(),
-                            );
-                            if let Some(e) = &st.mic_error {
+                            )
+                            .on_hover_text("Na voz · tempo nesta chamada");
+                            if st.smute.contains(&st.uid) {
+                                ui.label(RichText::new("Mutado no servidor por quem hospeda").size(11.5).color(WARN));
+                            } else if let Some(e) = &st.mic_error {
                                 ui.add(egui::Label::new(RichText::new(e).size(11.5).color(WARN)).truncate())
                                     .on_hover_text(e);
                             } else if echo {
@@ -3652,18 +4307,14 @@ impl App {
                 {
                     v.echo.store(!echo, relaxed);
                 }
-                let live = self.session.is_some();
-                if call_button(ui, I_BROADCAST, label(if live { "Parar a tela" } else { "Transmitir tela" }), live)
-                    .on_hover_text(if live { "Parar de transmitir a tela" } else { "Transmitir a tela para a chamada" })
+                let live = !self.sessions.is_empty();
+                if call_button(ui, I_BROADCAST, label(if live { "Minhas telas" } else { "Transmitir tela" }), live)
+                    .on_hover_text(if live { "Suas telas no ar: ver, parar ou adicionar mais uma" } else { "Transmitir a tela para a chamada" })
                     .clicked()
                 {
-                    if live {
-                        self.stop();
-                    } else {
-                        let ctx = ui.ctx().clone();
-                        self.refresh_sources(&ctx);
-                        self.go_live = true;
-                    }
+                    let ctx = ui.ctx().clone();
+                    self.refresh_sources(&ctx);
+                    self.go_live = true;
                 }
                 let v = self.voice.as_ref().unwrap();
                 if call_button(ui, "\u{E778}", label("Sair da voz"), true)
@@ -3731,41 +4382,231 @@ impl App {
         }
     }
 
+    /// A picture (profile photo) when we have it, else the colored initial.
+    fn face(&mut self, ui: &mut egui::Ui, name: &str, av: Option<&crate::files::FileRef>, size: f32) -> Rect {
+        let tr = std::mem::take(&mut self.tr);
+        let tex = av.and_then(|f| self.picture(&ui.ctx().clone(), f, &tr));
+        self.tr = tr;
+        let Some(t) = tex else {
+            return avatar(ui, name, size);
+        };
+        let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+        // The middle square of the picture, round.
+        let s = t.size_vec2();
+        let (du, dv) = if s.x > s.y {
+            ((1.0 - s.y / s.x) / 2.0, 0.0)
+        } else {
+            (0.0, (1.0 - s.x / s.y) / 2.0)
+        };
+        egui::Image::new(&t)
+            .uv(Rect::from_min_max(pos2(du, dv), pos2(1.0 - du, 1.0 - dv)))
+            .corner_radius((size / 2.0) as u8)
+            .paint_at(ui, r);
+        r
+    }
+
+    /// One person in the people list: picture with status light, name, a second line.
+    fn person_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        name: &str,
+        av: Option<&crate::files::FileRef>,
+        st: &str,
+        sub: &str,
+        stream: Option<&str>,
+    ) -> egui::Response {
+        // The row's click area first, so the "Assistir" button drawn over it gets its own clicks.
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(rect.expand(2.0), 4, S2);
+        }
+        let mut watch = None;
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 9.0;
+                let f = self.face(ui, name, av, 32.0);
+                status_dot(ui, f, st);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_max_width(ui.available_width() - if stream.is_some() { 70.0 } else { 0.0 });
+                    ui.add(egui::Label::new(sb(name, 13.0)).truncate().selectable(false));
+                    ui.add(egui::Label::new(muted(sub, 11.5)).truncate().selectable(false));
+                });
+                if let Some(link) = stream {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ghost(ui, "Assistir", 28.0).clicked() {
+                            watch = Some(link.to_string());
+                        }
+                    });
+                }
+            },
+        );
+        if let Some(link) = watch {
+            self.watch_stream(ui.ctx(), link);
+        }
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
     fn member_list(&mut self, ui: &mut egui::Ui, st: &voice::State) {
-        ui.label(muted(format!("Online · {}", st.members.len() + 1), 12.0).color(DIM));
+        let blocked = |u: &str| st.rel.bl.iter().any(|b| b == u);
+        // Invisible people only show while in a voice channel (there everyone hears them anyway).
+        let online: Vec<&voice::Member> = st
+            .members
+            .iter()
+            .filter(|m| (m.st != "inv" || m.vc.is_some()) && !blocked(&m.uid))
+            .collect();
+        ui.label(muted(format!("Online · {}", online.len() + 1), 12.0).color(DIM));
         ui.add_space(2.0);
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                let me = self.voice_name();
-                member_row(
-                    ui,
-                    &format!("{me} (você)"),
-                    if st.voice_ch.is_some() { "na voz" } else { "online" },
-                    None,
-                );
-                for m in &st.members {
-                    let status = match (&m.stream, m.vc) {
-                        (Some(_), _) => "transmitindo",
-                        (None, Some(_)) => "na voz",
-                        _ => "online",
+                let me = self.voice.as_ref().map(|v| v.profile()).unwrap_or_default();
+                let sub = match (&me.bio, st.voice_ch) {
+                    (b, _) if !b.is_empty() => b.clone(),
+                    (_, Some(_)) => "na voz".into(),
+                    _ => status_label(&me.st).into(),
+                };
+                let r = self.person_row(ui, &format!("{} (você)", me.name), me.av.as_ref(), &me.st, &sub, None);
+                if r.on_hover_text("Editar seu perfil").clicked() {
+                    self.open_profile();
+                }
+                for m in online {
+                    let sub = match (m.stream(), m.vc, m.bio.is_empty()) {
+                        (Some(_), _, _) => "transmitindo".to_string(),
+                        (None, Some(_), _) => "na voz".to_string(),
+                        (_, _, false) => m.bio.clone(),
+                        _ => status_label(&m.st).to_string(),
                     };
-                    if let Some(link) = member_row(ui, &m.name, status, m.stream.as_deref()) {
-                        self.watch_stream(ui.ctx(), link);
+                    let r = self.person_row(ui, &m.name, m.av.as_ref(), &m.st, &sub, m.stream());
+                    if r.clicked() && !m.uid.is_empty() {
+                        self.card = Some(m.uid.clone());
                     }
+                    r.context_menu(|ui| self.person_menu(ui, st, &m.uid, Some(m)));
+                }
+                // Friends who aren't here now.
+                let away: Vec<&String> = st
+                    .rel
+                    .fr
+                    .iter()
+                    .filter(|u| !st.members.iter().any(|m| m.uid == **u && m.st != "inv"))
+                    .collect();
+                if !away.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(muted(format!("Amigos offline · {}", away.len()), 12.0).color(DIM));
+                }
+                for u in away {
+                    let name = st.name_of(u);
+                    let r = self.person_row(ui, &name, None, "off", "offline", None);
+                    if r.clicked() {
+                        self.open_dm(u);
+                    }
+                    r.context_menu(|ui| self.person_menu(ui, st, u, None));
                 }
             });
     }
 
     fn chat(&mut self, ui: &mut egui::Ui, st: &voice::State, info: &voice::ServerInfo) {
-        let Some(ch) = info.channels.iter().find(|c| c.id == self.sel_ch).cloned() else {
-            ui.label(muted("Este servidor não tem canais de texto.", 14.0));
-            return;
+        if self.friends {
+            return self.friends_page(ui, st);
+        }
+        let (dest, hint, dm) = match self.dm.clone() {
+            Some(u) => {
+                let name = st.name_of(&u);
+                self.dm_header(ui, st, &u, &name);
+                (voice::Dest::Dm(u), format!("Mensagem para @{name}"), true)
+            }
+            None => {
+                let Some(ch) = info.channels.iter().find(|c| c.id == self.sel_ch).cloned() else {
+                    ui.label(muted("Este servidor não tem canais de texto.", 14.0));
+                    return;
+                };
+                self.channel_header(ui, st, &ch.name);
+                (voice::Dest::Ch(ch.id), format!("Conversar em #{}", ch.name), false)
+            }
         };
+        let peer = match &dest {
+            voice::Dest::Dm(u) => Some(u.clone()),
+            voice::Dest::Ch(_) => None,
+        };
+        let blocked = |u: &str| st.rel.bl.iter().any(|b| b == u);
+        if let Some(u) = peer.as_ref().filter(|u| blocked(u)) {
+            ui.add_space(12.0);
+            ui.label(muted("Você bloqueou essa pessoa. Desbloqueie para conversar.", 13.5));
+            if ghost(ui, "Desbloquear", 32.0).clicked() {
+                if let Some(v) = &self.voice {
+                    v.friend("unblock", u);
+                }
+            }
+            return;
+        }
+        egui::Panel::bottom("composer")
+            .resizable(false)
+            .frame(egui::Frame::new().inner_margin(Margin {
+                top: 10,
+                ..Default::default()
+            }))
+            .show(ui, |ui| self.composer(ui, &dest, &hint));
+        let lines: Vec<&voice::Line> = match &dest {
+            voice::Dest::Dm(u) => st.dms.iter().filter(|l| l.peer(&st.uid) == u).collect(),
+            voice::Dest::Ch(c) => st.msgs.iter().filter(|l| l.ch == *c && !blocked(&l.uid)).collect(),
+        };
+        let can_delete_any = !dm && !st.owner.is_empty() && st.owner == st.uid;
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .stick_to_bottom(true)
+            .show_viewport(ui, |ui, view| {
+                ui.set_width(ui.available_width());
+                let (width, origin) = (ui.available_width(), ui.min_rect().top());
+                let transfers = self.voice.as_ref().map(|v| v.transfers()).unwrap_or_default();
+                if lines.is_empty() {
+                    ui.add_space(12.0);
+                    match &peer {
+                        Some(u) => {
+                            ui.label(sb(st.name_of(u), 20.0));
+                            ui.label(muted("Este é o começo da conversa de vocês dois. Só vocês veem estas mensagens.", 13.0));
+                        }
+                        None => {
+                            ui.label(sb(hint.replace("Conversar em ", "Bem-vindo a "), 20.0));
+                            ui.label(muted("Este é o começo do canal.", 13.0));
+                        }
+                    }
+                }
+                let mut prev: Option<&voice::Line> = None;
+                for m in lines {
+                    let grouped =
+                        prev.is_some_and(|p| p.uid == m.uid && m.ts.saturating_sub(p.ts) < 300);
+                    prev = Some(m);
+                    let key = m.seq | if dm { 1 << 63 } else { 0 };
+                    let busy = self.editing.as_ref().is_some_and(|e| e.0 == m.seq && e.1 == dm)
+                        || self.react_pick == Some(key);
+                    // Off screen, unchanged and measured at this width: reserve its space, skip the layout.
+                    let top = ui.cursor().top() - origin;
+                    if let Some(&(w, h, rev)) = self.chat_heights.get(&key) {
+                        let off = top + h < view.top() - 400.0 || top > view.bottom() + 400.0;
+                        if w == width && rev == m.rev && off && !busy {
+                            ui.allocate_space(vec2(width, h));
+                            continue;
+                        }
+                    }
+                    let y0 = ui.cursor().top();
+                    self.message(ui, st, m, grouped, dm, &transfers);
+                    let rect = Rect::from_min_max(pos2(ui.min_rect().left(), y0), pos2(ui.min_rect().left() + width, ui.cursor().top()));
+                    let mine = m.uid == st.uid;
+                    self.message_tools(ui, rect, m, dm, mine, mine || can_delete_any);
+                    self.chat_heights.insert(key, (width, ui.cursor().top() - y0 - ui.spacing().item_spacing.y, m.rev));
+                }
+                ui.add_space(6.0);
+            });
+    }
+
+    fn channel_header(&mut self, ui: &mut egui::Ui, st: &voice::State, name: &str) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("#").size(20.0).color(DIM));
-            ui.label(dt(&ch.name, 16.5));
+            ui.label(dt(name, 16.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (txt, c) = match &st.phase {
                     voice::Phase::Live => (format!("Conectado · {}", st.route), OK),
@@ -3777,180 +4618,591 @@ impl App {
             });
         });
         ui.separator();
-        // Who is sharing their screen right now: one click to watch.
-        for m in st.members.iter().filter(|m| m.stream.is_some()) {
+        // Who is sharing their screen right now: one click to watch. Ours too: one click to see it.
+        if !self.sessions.is_empty() {
+            let n = self.sessions.len();
+            let text = format!("Você está transmitindo {n} tela{}", if n > 1 { "s" } else { "" });
+            if self.live_banner(ui, &text, "\u{E890}  Ver") {
+                self.show_mine(0);
+            }
+        }
+        for m in st.members.iter().filter(|m| m.stream().is_some() && !st.rel.bl.contains(&m.uid)) {
+            let watching: u32 = m.streams.iter().map(|s| s.1).sum();
+            let text = format!("{} está transmitindo a tela · {watching} assistindo", m.name);
+            if self.live_banner(ui, &text, "\u{E768}  Assistir") {
+                if let Some(link) = m.stream() {
+                    self.watch_stream(ui.ctx(), link.to_string());
+                }
+            }
+        }
+    }
+
+    /// A red "is live" strip with one button; true when the button was clicked.
+    fn live_banner(&mut self, ui: &mut egui::Ui, text: &str, button: &str) -> bool {
+        let mut clicked = false;
+        egui::Frame::new()
+            .fill(LIVE_BG)
+            .stroke(Stroke::new(1.0, LIVE_LINE))
+            .corner_radius(4)
+            .inner_margin(Margin {
+                left: 12,
+                right: 6,
+                top: 6,
+                bottom: 6,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(icon(I_BROADCAST, 15.0, LIVE));
+                    let room = (ui.available_width() - 100.0).max(30.0);
+                    ui.allocate_ui(vec2(room, 30.0), |ui| {
+                        ui.add(egui::Label::new(sb(text, 13.5)).truncate());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        clicked = ui
+                            .add(
+                                egui::Button::new(rich(button, 13.0, INK))
+                                    .fill(ACC)
+                                    .min_size(vec2(0.0, 30.0))
+                                    .corner_radius(4),
+                            )
+                            .clicked();
+                    });
+                });
+            });
+        clicked
+    }
+
+    /// The top of a DM: who, their status, friendship and the person menu; a request banner.
+    fn dm_header(&mut self, ui: &mut egui::Ui, st: &voice::State, uid: &str, name: &str) {
+        let m = st.members.iter().find(|m| m.uid == uid).cloned();
+        ui.horizontal(|ui| {
+            let f = self.face(ui, name, m.as_ref().and_then(|m| m.av.as_ref()), 30.0);
+            let s = m.as_ref().map(|m| m.st.as_str()).filter(|s| *s != "inv").unwrap_or("off");
+            status_dot(ui, f, s);
+            ui.label(dt(name, 16.5));
+            ui.label(muted(status_label(s), 12.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let more = ui.add(egui::Button::new(icon("\u{E712}", 15.0, MUT)).frame(false)).on_hover_text("Mais");
+                egui::Popup::menu(&more).show(|ui| self.person_menu(ui, st, uid, m.as_ref()));
+            });
+        });
+        ui.separator();
+        let stranger = !st.rel.fr.iter().any(|x| x == uid) && !self.cfg.dm_ok.iter().any(|x| x == uid);
+        let they_wrote = st.dms.iter().any(|l| l.uid == uid);
+        let we_wrote = st.dms.iter().any(|l| l.uid == st.uid && l.to == uid);
+        if self.cfg.dm_requests && stranger && they_wrote && !we_wrote {
             egui::Frame::new()
-                .fill(LIVE_BG)
-                .stroke(Stroke::new(1.0, LIVE_LINE))
+                .fill(S2)
                 .corner_radius(4)
-                .inner_margin(Margin {
-                    left: 12,
-                    right: 6,
-                    top: 6,
-                    bottom: 6,
-                })
+                .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(icon(I_BROADCAST, 15.0, LIVE));
-                        let room = (ui.available_width() - 100.0).max(30.0);
-                        ui.allocate_ui(vec2(room, 30.0), |ui| {
-                            ui.add(
-                                egui::Label::new(sb(
-                                    format!("{} está transmitindo a tela", m.name),
-                                    13.5,
-                                ))
-                                .truncate(),
-                            );
-                        });
+                        ui.label(sb(format!("{name} não é seu amigo e quer conversar."), 13.5));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(rich("\u{E768}  Assistir", 13.0, INK))
-                                        .fill(ACC)
-                                        .min_size(vec2(0.0, 30.0))
-                                        .corner_radius(4),
-                                )
-                                .clicked()
-                            {
-                                if let Some(link) = &m.stream {
-                                    self.watch_stream(ui.ctx(), link.clone());
+                            if ghost(ui, "Bloquear", 28.0).clicked() {
+                                if let Some(v) = &self.voice {
+                                    v.friend("block", uid);
                                 }
+                                self.dm = None;
+                            }
+                            if ghost(ui, "Aceitar", 28.0).clicked() {
+                                self.cfg.dm_ok.push(uid.to_string());
+                                self.cfg.save();
                             }
                         });
                     });
                 });
         }
-        egui::Panel::bottom("composer")
-            .resizable(false)
-            .frame(egui::Frame::new().inner_margin(Margin {
-                top: 10,
-                ..Default::default()
-            }))
-            .show(ui, |ui| {
-                self.upload_status(ui);
-                let mut pick = false;
-                let r = ui
-                    .horizontal(|ui| {
-                        pick = ui
-                            .add(
-                                egui::Button::new(icon("\u{E710}", 16.0, MUT))
-                                    .fill(S1)
-                                    .stroke(Stroke::new(1.0, LINE))
-                                    .min_size(vec2(44.0, 44.0))
-                                    .corner_radius(4),
-                            )
-                            .on_hover_text("Enviar foto, vídeo ou arquivo (até 25 MB). Também dá para arrastar para cá.")
-                            .clicked();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.draft)
-                                .hint_text(format!("Conversar em #{}", ch.name))
+    }
+
+    /// Attach button, text field, uploads; Enter sends.
+    fn composer(&mut self, ui: &mut egui::Ui, dest: &voice::Dest, hint: &str) {
+        self.upload_status(ui);
+        let mut pick = false;
+        let r = ui
+            .horizontal(|ui| {
+                pick = ui
+                    .add(
+                        egui::Button::new(icon("\u{E710}", 16.0, MUT))
+                            .fill(S1)
+                            .stroke(Stroke::new(1.0, LINE))
+                            .min_size(vec2(44.0, 44.0))
+                            .corner_radius(4),
+                    )
+                    .on_hover_text("Enviar foto, GIF, vídeo ou documento (até 25 MB). Também dá para arrastar para cá.")
+                    .clicked();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft)
+                        .hint_text(hint)
+                        .char_limit(crate::community::MAX_TEXT)
+                        .desired_width(f32::INFINITY)
+                        .margin(vec2(14.0, 13.0)),
+                )
+            })
+            .inner;
+        let mut files: Vec<std::path::PathBuf> = ui.ctx().input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if pick {
+            files.extend(pick_file());
+        }
+        if let Some(v) = &self.voice {
+            for (k, path) in files.into_iter().enumerate() {
+                // The typed text goes with the first file.
+                let text = if k == 0 { std::mem::take(&mut self.draft) } else { String::new() };
+                v.send_file(dest.clone(), path, text);
+            }
+        }
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if let Some(v) = &self.voice {
+                v.post(dest, &self.draft);
+            }
+            self.draft.clear();
+            r.request_focus();
+        }
+    }
+
+    /// One message: who and when (unless grouped), text (or the edit box), attachment,
+    /// link preview, reactions.
+    fn message(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &voice::State,
+        m: &voice::Line,
+        grouped: bool,
+        dm: bool,
+        transfers: &std::collections::HashMap<String, crate::files::Progress>,
+    ) {
+        if !grouped {
+            ui.add_space(8.0);
+        }
+        ui.horizontal_top(|ui| {
+            if grouped {
+                ui.add_space(46.0);
+            } else {
+                let av = st.members.iter().find(|x| x.uid == m.uid).and_then(|x| x.av.clone());
+                self.face(ui, &m.name, av.as_ref(), 36.0);
+                ui.add_space(4.0);
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if !grouped {
+                    ui.horizontal(|ui| {
+                        ui.label(sb(&m.name, 14.0));
+                        if m.uid.starts_with("discord:") {
+                            ui.label(RichText::new("Discord").size(10.5).color(ACC_HI))
+                                .on_hover_text("Mensagem importada do Discord");
+                        }
+                        ui.label(muted(local_time(m.ts), 11.5));
+                    });
+                }
+                let editing = self.editing.as_ref().is_some_and(|e| e.0 == m.seq && e.1 == dm);
+                if editing {
+                    let (mut save, mut cancel) = (false, false);
+                    if let Some((_, _, text)) = &mut self.editing {
+                        let r = ui.add(
+                            egui::TextEdit::singleline(text)
                                 .char_limit(crate::community::MAX_TEXT)
                                 .desired_width(f32::INFINITY)
-                                .margin(vec2(14.0, 13.0)),
-                        )
-                    })
-                    .inner;
-                let mut files: Vec<std::path::PathBuf> = ui
-                    .ctx()
-                    .input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-                if pick {
-                    files.extend(pick_file());
-                }
-                if let Some(v) = &self.voice {
-                    for (k, path) in files.into_iter().enumerate() {
-                        // The typed text goes with the first file.
-                        let text = if k == 0 { std::mem::take(&mut self.draft) } else { String::new() };
-                        v.send_file(ch.id, path, text);
+                                .margin(vec2(10.0, 8.0)),
+                        );
+                        if std::mem::take(&mut self.edit_focus) {
+                            r.request_focus();
+                        }
+                        save = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        ui.label(muted("Enter salva · Esc cancela", 11.0));
                     }
-                }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    if let Some(v) = &self.voice {
-                        v.post(ch.id, &self.draft);
+                    if save {
+                        if let (Some((seq, dm, text)), Some(v)) = (self.editing.take(), &self.voice) {
+                            if text.trim() != m.text {
+                                v.edit(seq, dm, &text);
+                            }
+                        }
+                    } else if cancel {
+                        self.editing = None;
                     }
-                    self.draft.clear();
-                    r.request_focus();
+                } else if !m.text.is_empty() {
+                    msg_text(ui, &m.text);
+                }
+                if m.edited && !editing {
+                    ui.label(muted("(editado)", 10.5).color(DIM));
+                }
+                if let Some(f) = &m.file {
+                    self.attachment(ui, f, transfers);
+                }
+                if let Some(e) = &m.embed {
+                    self.embed_card(ui, e, transfers);
+                }
+                if !m.reacts.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (e, who) in &m.reacts {
+                            let mine = who.contains(&st.uid);
+                            let names: Vec<String> = who.iter().map(|u| st.name_of(u)).collect();
+                            let r = ui
+                                .add(
+                                    egui::Button::new(RichText::new(format!("{e} {}", who.len())).size(13.0))
+                                        .fill(if mine { ACC.gamma_multiply(0.25) } else { S2 })
+                                        .stroke(Stroke::new(1.0, if mine { ACC } else { LINE }))
+                                        .corner_radius(10),
+                                )
+                                .on_hover_text(names.join(", "));
+                            if r.clicked() {
+                                if let Some(v) = &self.voice {
+                                    v.react(m.seq, dm, e);
+                                }
+                            }
+                        }
+                    });
                 }
             });
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .stick_to_bottom(true)
-            .show_viewport(ui, |ui, view| {
-                ui.set_width(ui.available_width());
-                let (width, origin) = (ui.available_width(), ui.min_rect().top());
-                let msgs: Vec<&voice::Line> = st.msgs.iter().filter(|m| m.ch == ch.id).collect();
-                let transfers = self
-                    .voice
-                    .as_ref()
-                    .map(|v| v.transfers())
-                    .unwrap_or_default();
-                if msgs.is_empty() {
-                    ui.add_space(12.0);
-                    ui.label(sb(format!("Bem-vindo a #{}", ch.name), 20.0));
-                    ui.label(muted("Este é o começo do canal.", 13.0));
+        });
+    }
+
+    /// While the pointer is over a message: react, edit (ours), delete (ours, or any as host).
+    fn message_tools(&mut self, ui: &mut egui::Ui, rect: Rect, m: &voice::Line, dm: bool, mine: bool, can_delete: bool) {
+        let key = m.seq | if dm { 1 << 63 } else { 0 };
+        let picking = self.react_pick == Some(key);
+        if !picking && !ui.rect_contains_pointer(rect.expand2(vec2(0.0, 6.0))) {
+            if self.confirm_del == Some(key) {
+                self.confirm_del = None;
+            }
+            return;
+        }
+        ui.painter().rect_filled(rect.expand2(vec2(4.0, 1.0)), 4, Color32::from_white_alpha(4));
+        // Painted by hand over the message: nothing here moves the chat's layout.
+        let button = |ui: &mut egui::Ui, b: Rect, k: usize, text: &str, font: FontId, color: Color32| {
+            let r = ui.interact(b, ui.make_persistent_id(("msg-tool", key, k)), Sense::click());
+            if r.hovered() {
+                ui.painter().rect_filled(b.shrink(2.0), 4, S3);
+            }
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, text, font, color);
+            r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        };
+        if picking {
+            // The reaction choices, in place of the tools.
+            let w = 34.0 * crate::community::REACTIONS.len() as f32;
+            let bar = Rect::from_min_size(pos2(rect.right() - w - 6.0, rect.top() - 4.0), vec2(w, 32.0));
+            ui.painter().rect_filled(bar, 6, S2);
+            ui.painter().rect_stroke(bar, 6, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+            for (i, e) in crate::community::REACTIONS.iter().enumerate() {
+                let b = Rect::from_min_size(bar.min + vec2(i as f32 * 34.0, 0.0), vec2(34.0, 32.0));
+                if button(ui, b, i, e, FontId::proportional(17.0), TX).clicked() {
+                    if let Some(v) = &self.voice {
+                        v.react(m.seq, dm, e);
+                    }
+                    self.react_pick = None;
                 }
-                let mut prev: Option<&voice::Line> = None;
-                for m in msgs {
-                    let grouped =
-                        prev.is_some_and(|p| p.uid == m.uid && m.ts.saturating_sub(p.ts) < 300);
-                    prev = Some(m);
-                    // Off screen and measured at this width: reserve its space, skip the layout.
-                    let top = ui.cursor().top() - origin;
-                    if let Some(&(w, h)) = self.chat_heights.get(&m.seq) {
-                        if w == width && (top + h < view.top() - 400.0 || top > view.bottom() + 400.0) {
-                            ui.allocate_space(vec2(width, h));
-                            continue;
+            }
+            let away = !ui.rect_contains_pointer(bar.union(rect)) && ui.input(|i| i.pointer.any_click());
+            if away || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.react_pick = None;
+            }
+            return;
+        }
+        let tools: Vec<(&str, &str)> = [
+            Some(("\u{E76E}", "Reagir")),
+            (mine && !m.uid.starts_with("discord:")).then_some(("\u{E70F}", "Editar")),
+            can_delete.then_some(("\u{E74D}", "Apagar")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let w = 32.0 * tools.len() as f32;
+        let bar = Rect::from_min_size(pos2(rect.right() - w - 6.0, rect.top() - 4.0), vec2(w, 28.0));
+        ui.painter().rect_filled(bar, 6, S2);
+        ui.painter().rect_stroke(bar, 6, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        for (i, (glyph, tip)) in tools.into_iter().enumerate() {
+            let b = Rect::from_min_size(bar.min + vec2(i as f32 * 32.0, 0.0), vec2(32.0, 28.0));
+            let armed = tip == "Apagar" && self.confirm_del == Some(key);
+            let color = if armed { LIVE } else { MUT };
+            let tip = if armed { "Clique de novo para apagar" } else { tip };
+            let r = button(ui, b, 100 + i, glyph, FontId::new(14.0, icons()), color).on_hover_text(tip);
+            if !r.clicked() {
+                continue;
+            }
+            match glyph {
+                "\u{E76E}" => self.react_pick = Some(key),
+                "\u{E70F}" => {
+                    self.editing = Some((m.seq, dm, m.text.clone()));
+                    self.edit_focus = true;
+                }
+                _ if armed => {
+                    if let Some(v) = &self.voice {
+                        v.delete(m.seq, dm);
+                    }
+                    self.confirm_del = None;
+                }
+                _ => self.confirm_del = Some(key),
+            }
+        }
+    }
+
+    /// Friends: online, all, pending requests, blocked, DM requests; add someone by id.
+    fn friends_page(&mut self, ui: &mut egui::Ui, st: &voice::State) {
+        let Some(v) = self.voice.as_ref() else { return };
+        ui.horizontal(|ui| {
+            ui.label(icon("\u{E716}", 18.0, DIM));
+            ui.label(dt("Amigos", 16.5));
+        });
+        ui.separator();
+        let (_, requests) = self.dm_threads(st);
+        let labels = [
+            "Online".to_string(),
+            "Todos".to_string(),
+            format!("Pendentes ({})", st.rel.inc.len() + st.rel.out.len()),
+            format!("Bloqueados ({})", st.rel.bl.len()),
+            format!("Pedidos de mensagem ({})", requests.len()),
+        ];
+        let labels: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        segmented(ui, &labels, &mut self.friends_tab);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(muted("Adicionar pelo ID", 13.0));
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.friend_code)
+                    .hint_text("ex.: 3fa9c01b77d2")
+                    .char_limit(12)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(150.0),
+            );
+            let code = self.friend_code.trim().to_lowercase();
+            let ok = crate::community::is_uid(&code) && code != st.uid;
+            let go = ui.add_enabled_ui(ok, |ui| ghost(ui, "Enviar pedido", 30.0)).inner.clicked()
+                || (ok && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if go {
+                v.friend("add", &code);
+                self.friend_code.clear();
+                self.toasts.push(("Pedido de amizade enviado".into(), Instant::now()));
+            }
+            ui.label(muted(format!("Seu ID: {}", st.uid), 12.0));
+            if ui.small_button("Copiar").clicked() {
+                ui.ctx().copy_text(st.uid.clone());
+            }
+        });
+        ui.add_space(6.0);
+        let online = |u: &str| st.members.iter().find(|m| m.uid == u && m.st != "inv").cloned();
+        // (id, second line, buttons)
+        let rows: Vec<(String, String, Vec<(&str, &str)>)> = match self.friends_tab {
+            0 | 1 => st
+                .rel
+                .fr
+                .iter()
+                .filter(|u| self.friends_tab == 1 || online(u).is_some())
+                .map(|u| {
+                    let sub = online(u).map(|m| status_label(&m.st).to_string()).unwrap_or("offline".into());
+                    (u.clone(), sub, vec![("Mensagem", "dm"), ("Desfazer amizade", "remove")])
+                })
+                .collect(),
+            2 => st
+                .rel
+                .inc
+                .iter()
+                .map(|u| (u.clone(), "quer ser seu amigo".to_string(), vec![("Aceitar", "accept"), ("Recusar", "decline")]))
+                .chain(st.rel.out.iter().map(|u| (u.clone(), "pedido enviado".to_string(), vec![("Cancelar", "remove")])))
+                .collect(),
+            3 => st
+                .rel
+                .bl
+                .iter()
+                .map(|u| (u.clone(), "bloqueado".to_string(), vec![("Desbloquear", "unblock")]))
+                .collect(),
+            _ => requests
+                .iter()
+                .map(|u| (u.clone(), "quer conversar".to_string(), vec![("Ver mensagem", "dm"), ("Aceitar", "ok"), ("Bloquear", "block")]))
+                .collect(),
+        };
+        if rows.is_empty() {
+            ui.add_space(20.0);
+            ui.label(muted(
+                match self.friends_tab {
+                    0 => "Nenhum amigo online agora.",
+                    1 => "Nenhum amigo ainda. Clique com o botão direito em alguém e escolha \"Adicionar amigo\", ou use o ID.",
+                    2 => "Nenhum pedido pendente.",
+                    3 => "Ninguém bloqueado.",
+                    _ => "Nenhum pedido de mensagem.",
+                },
+                13.5,
+            ));
+        }
+        let mut act: Option<(String, &str)> = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for (u, sub, buttons) in &rows {
+                let m = online(u);
+                let name = st.name_of(u);
+                ui.horizontal(|ui| {
+                    let f = self.face(ui, &name, m.as_ref().and_then(|m| m.av.as_ref()), 34.0);
+                    status_dot(ui, f, m.as_ref().map(|m| m.st.as_str()).unwrap_or("off"));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(sb(&name, 13.5));
+                        ui.label(muted(sub, 11.5));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for (label, a) in buttons.iter().rev() {
+                            if ghost(ui, label, 28.0).clicked() {
+                                act = Some((u.clone(), a));
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+            }
+        });
+        match act {
+            Some((u, "dm")) => self.open_dm(&u),
+            Some((u, "ok")) => {
+                self.cfg.dm_ok.push(u.clone());
+                self.cfg.save();
+                self.open_dm(&u);
+            }
+            Some((u, a)) => {
+                if let Some(v) = &self.voice {
+                    v.friend(a, &u);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Our name, picture, bio, status and who can DM us.
+    fn profile_window(&mut self, ctx: &egui::Context) {
+        let Some(mut p) = self.profile_draft.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let uid = crate::community::uid(&self.cfg.auth);
+        let current = self.voice.as_ref().map(|v| v.profile()).unwrap_or_default();
+        dialog(ctx, "Seu perfil", &mut open, 460.0).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.horizontal(|ui| {
+                let f = self.face(ui, &p.name, current.av.as_ref(), 72.0);
+                status_dot(ui, f, &p.st);
+                ui.vertical(|ui| {
+                    if ghost(ui, "\u{EB9F}  Trocar foto", 30.0)
+                        .on_hover_text("PNG, JPG, GIF ou WebP de até 2 MB")
+                        .clicked()
+                    {
+                        if let Some(path) = pick_file() {
+                            let ok = ["png", "jpg", "jpeg", "gif", "bmp", "webp"].iter().any(|e| {
+                                path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e))
+                            });
+                            if ok {
+                                self.cfg.avatar = path.display().to_string();
+                                self.cfg.save();
+                                if let Some(v) = &self.voice {
+                                    v.set_avatar(path);
+                                }
+                            } else {
+                                self.toasts.push(("Escolha uma imagem (PNG, JPG, GIF ou WebP).".into(), Instant::now()));
+                            }
                         }
                     }
-                    let y0 = ui.cursor().top();
-                    if grouped {
-                        ui.horizontal_top(|ui| {
-                            ui.add_space(46.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                if !m.text.is_empty() {
-                                    msg_text(ui, &m.text);
-                                }
-                                if let Some(f) = &m.file {
-                                    self.attachment(ui, f, &transfers);
-                                }
-                                if let Some(e) = &m.embed {
-                                    self.embed_card(ui, e, &transfers);
-                                }
-                            });
-                        });
-                    } else {
-                        ui.add_space(8.0);
-                        ui.horizontal_top(|ui| {
-                            avatar(ui, &m.name, 36.0);
-                            ui.add_space(4.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.horizontal(|ui| {
-                                    ui.label(sb(&m.name, 14.0));
-                                    if m.uid.starts_with("discord:") {
-                                        ui.label(RichText::new("Discord").size(10.5).color(ACC_HI))
-                                            .on_hover_text("Mensagem importada do Discord");
-                                    }
-                                    ui.label(muted(local_time(m.ts), 11.5));
-                                });
-                                if !m.text.is_empty() {
-                                    msg_text(ui, &m.text);
-                                }
-                                if let Some(f) = &m.file {
-                                    self.attachment(ui, f, &transfers);
-                                }
-                                if let Some(e) = &m.embed {
-                                    self.embed_card(ui, e, &transfers);
-                                }
-                            });
-                        });
+                    if current.av.is_some() && ui.small_button("Remover foto").clicked() {
+                        self.cfg.avatar.clear();
+                        self.cfg.save();
+                        if let Some(v) = &self.voice {
+                            v.set_profile(voice::Profile { av: None, ..current.clone() });
+                        }
                     }
-                    self.chat_heights.insert(m.seq, (width, ui.cursor().top() - y0 - ui.spacing().item_spacing.y));
-                }
-                ui.add_space(6.0);
+                });
             });
+            ui.label(muted("Nome", 12.0));
+            ui.add(egui::TextEdit::singleline(&mut p.name).char_limit(24).desired_width(f32::INFINITY));
+            ui.label(muted("Bio", 12.0));
+            ui.add(
+                egui::TextEdit::multiline(&mut p.bio)
+                    .char_limit(voice::MAX_BIO)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Algo sobre você"),
+            );
+            ui.label(muted("Status", 12.0));
+            let codes = ["on", "idle", "dnd", "inv"];
+            let mut sel = codes.iter().position(|c| *c == p.st).unwrap_or(0);
+            segmented(ui, &["Online", "Ausente", "Não perturbe", "Invisível"], &mut sel);
+            p.st = codes[sel].to_string();
+            ui.label(muted(
+                match sel {
+                    2 => "Sem sons nem avisos de mensagens.",
+                    3 => "Você aparece offline na lista (na voz, quem está no canal ainda te vê).",
+                    _ => "Todos veem você na lista de quem está online.",
+                },
+                12.0,
+            ));
+            ui.label(muted("Mensagens diretas", 12.0));
+            let mut dm = self.cfg.dm_requests as usize;
+            segmented(ui, &["Qualquer pessoa", "Só com pedido"], &mut dm);
+            if (dm == 1) != self.cfg.dm_requests {
+                self.cfg.dm_requests = dm == 1;
+                self.cfg.save();
+            }
+            ui.label(muted(
+                if dm == 1 {
+                    "Mensagens de quem não é seu amigo ficam em \"Pedidos de mensagem\" até você aceitar."
+                } else {
+                    "Qualquer pessoa do servidor pode te mandar mensagem."
+                },
+                12.0,
+            ));
+            ui.horizontal(|ui| {
+                ui.label(muted(format!("Seu ID: {uid}"), 12.0));
+                if ui.small_button("Copiar").clicked() {
+                    ui.ctx().copy_text(uid.clone());
+                }
+            });
+            ui.add_space(4.0);
+            save = primary(ui, "Salvar").clicked();
+        });
+        if save {
+            self.cfg.viewer_name = crate::community::clean(&p.name, 24);
+            self.cfg.bio = crate::community::clean(&p.bio.replace('\n', " "), voice::MAX_BIO);
+            self.cfg.status = p.st.clone();
+            self.cfg.save();
+            if let Some(v) = &self.voice {
+                // The picture may have changed meanwhile: keep the latest.
+                v.set_profile(voice::Profile { av: v.profile().av, ..p });
+            }
+        } else if open {
+            self.profile_draft = Some(p);
+        }
     }
+
+    /// Someone's profile: picture, status, bio and what we can do.
+    fn card_window(&mut self, ctx: &egui::Context, st: &voice::State) {
+        let Some(uid) = self.card.clone() else { return };
+        let m = st.members.iter().find(|m| m.uid == uid).cloned();
+        let name = m.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| st.name_of(&uid));
+        let mut open = true;
+        dialog(ctx, &name, &mut open, 380.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let f = self.face(ui, &name, m.as_ref().and_then(|m| m.av.as_ref()), 64.0);
+                let s = m.as_ref().map(|m| m.st.as_str()).filter(|s| *s != "inv").unwrap_or("off");
+                status_dot(ui, f, s);
+                ui.vertical(|ui| {
+                    ui.label(sb(&name, 16.0));
+                    ui.label(muted(status_label(s), 12.0).color(status_color(s)));
+                    ui.label(muted(format!("ID {uid}"), 11.0).color(DIM));
+                });
+            });
+            ui.separator();
+            self.person_menu(ui, st, &uid, m.as_ref());
+        });
+        if !open {
+            self.card = None;
+        }
+    }
+
 
     /// Host only: name, channels and the Discord import.
     fn server_settings(&mut self, ctx: &egui::Context) {
@@ -4067,11 +5319,13 @@ impl App {
         if let Some(i) = self.watches.iter().position(|s| s.link == link) {
             self.set_focus(i);
             self.stage = true;
+            self.stage_mine = None;
             return;
         }
         self.watch_link = link;
         self.start_watch(ctx);
         self.stage = true; // shown inside the server, next to the channels and people
+        self.stage_mine = None;
     }
 
     fn voice_lobby(&mut self, ui: &mut egui::Ui) {

@@ -30,7 +30,7 @@ pub struct Channel {
     pub voice: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Msg {
     pub seq: u64,
     pub ch: u32,
@@ -41,8 +41,56 @@ pub struct Msg {
     /// Author's own id for this message: lets a resend be recognized.
     #[serde(default)]
     pub cid: u64,
-    /// hex(AES-256-GCM(room key, {"n": name, "t": text})).
+    /// hex(AES-256-GCM(room key, {"n": name, "t": text})). Empty once deleted.
     pub sealed: String,
+    /// Direct message: the recipient's id (DMs live in their own log, `dms`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub to: String,
+    /// "" a message; "edit" | "del" | "react": a change to message `re` (same log).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub k: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub re: u64,
+    /// Reaction emoji (one of REACTIONS).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub e: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The reactions people can add to a message.
+pub const REACTIONS: [&str; 8] = ["👍", "❤️", "😂", "😮", "😢", "🔥", "🎉", "👀"];
+/// Friends, requests in and out, people blocked (each list capped so one reply fits a packet).
+const MAX_FRIENDS: usize = 40;
+const MAX_REQUESTS: usize = 10;
+const MAX_BLOCKED: usize = 20;
+
+/// One person's friends and blocks, as the host keeps them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rel {
+    pub fr: Vec<String>,
+    #[serde(rename = "in")]
+    pub inc: Vec<String>,
+    pub out: Vec<String>,
+    pub bl: Vec<String>,
+}
+
+/// Who a reply goes to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum To {
+    All,
+    /// Only the member who asked.
+    Me,
+    /// Every app signed in as this id.
+    Uid(String),
+}
+
+/// A public id (12 hex chars).
+pub fn is_uid(s: &str) -> bool {
+    s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -56,6 +104,16 @@ pub struct Community {
     pub name: String,
     pub channels: Vec<Channel>,
     pub msgs: Vec<Msg>,
+    /// Direct messages: their own log and seq, each one only sent to its two people.
+    pub dms: Vec<Msg>,
+    /// The host's id: the only one who can server-mute.
+    pub owner: String,
+    /// Server-muted ids: the host drops their voice.
+    pub smute: Vec<String>,
+    /// Friends and blocks, by id.
+    pub rels: std::collections::HashMap<String, Rel>,
+    /// Last name each id used.
+    pub names: std::collections::HashMap<String, String>,
     /// Post budget per author (uid -> tokens, last refill): memory only.
     #[serde(skip)]
     budget: std::collections::HashMap<String, (f32, std::time::Instant)>,
@@ -84,6 +142,11 @@ impl Default for Community {
                 },
             ],
             msgs: vec![],
+            dms: vec![],
+            owner: String::new(),
+            smute: vec![],
+            rels: Default::default(),
+            names: Default::default(),
             budget: Default::default(),
             dirty: false,
         }
@@ -308,8 +371,12 @@ impl Community {
         self.msgs.last().map(|m| m.seq).unwrap_or(0)
     }
 
+    pub fn dlatest(&self) -> u64 {
+        self.dms.last().map(|m| m.seq).unwrap_or(0)
+    }
+
     pub fn info(&self) -> Value {
-        json!({ "op": "state", "name": self.name, "channels": self.channels, "latest": self.latest() })
+        json!({ "op": "state", "name": self.name, "channels": self.channels, "latest": self.latest(), "dl": self.dlatest() })
     }
 
     pub fn add_channel(&mut self, name: &str, voice: bool) -> Option<u32> {
@@ -329,32 +396,20 @@ impl Community {
 
     /// Appends a sealed message to a text channel. None if rejected or a resend already kept.
     pub fn append(&mut self, ch: u32, uid: &str, sealed: &str, cid: u64, ts: u64) -> Option<Msg> {
-        let well_formed = !sealed.is_empty()
-            && sealed.len() <= MAX_SEALED
-            && sealed.bytes().all(|b| b.is_ascii_hexdigit());
-        if !well_formed || !self.channels.iter().any(|c| c.id == ch && !c.voice) {
+        if !well_formed(sealed) || !self.channels.iter().any(|c| c.id == ch && !c.voice) {
             return None;
         }
-        if cid != 0
-            && self
-                .msgs
-                .iter()
-                .rev()
-                .take(500)
-                .any(|m| m.cid == cid && m.uid == uid)
-        {
-            return None;
-        }
-        let m = Msg {
-            seq: self.latest() + 1,
-            ch,
-            uid: uid.to_string(),
-            ts,
-            cid,
-            sealed: sealed.to_string(),
-        };
-        self.msgs.push(m.clone());
-        Some(m)
+        push(
+            &mut self.msgs,
+            Msg {
+                ch,
+                uid: uid.to_string(),
+                ts,
+                cid,
+                sealed: sealed.to_string(),
+                ..Default::default()
+            },
+        )
     }
 
     /// Messages after `from`, as many as fit in one packet (at least one).
@@ -372,46 +427,279 @@ impl Community {
         out
     }
 
-    /// One request from a member. Returns (send to everyone?, reply).
-    pub fn handle(&mut self, req: &Value) -> Vec<(bool, Value)> {
-        match req["op"].as_str() {
-            Some("post") => {
-                let auth = req["auth"].as_str().unwrap_or("");
-                if auth.len() < 16 {
-                    return vec![];
+    /// `me`'s direct messages after `from` (one packet), and the seq the scan reached.
+    pub fn dsince(&self, me: &str, from: u64) -> (Vec<Msg>, u64) {
+        let start = self.dms.partition_point(|m| m.seq <= from);
+        let (mut out, mut size, mut upto) = (vec![], 0, from);
+        for m in &self.dms[start..] {
+            if m.uid == me || m.to == me {
+                size += serde_json::to_string(m).map(|s| s.len()).unwrap_or(0);
+                if !out.is_empty() && size > SYNC_BUDGET {
+                    break;
                 }
-                // Flood guard: a burst of 10, then 2 per second. A refused post is resent by its
-                // author's app every second, so it arrives late, never lost.
-                let now = std::time::Instant::now();
-                let b = self.budget.entry(uid(auth)).or_insert((10.0, now));
-                b.0 = (b.0 + now.duration_since(b.1).as_secs_f32() * 2.0).min(10.0);
-                b.1 = now;
-                if b.0 < 1.0 {
-                    return vec![];
-                }
-                b.0 -= 1.0;
-                let m = self.append(
-                    req["ch"].as_u64().unwrap_or(0) as u32,
-                    &uid(auth),
-                    req["sealed"].as_str().unwrap_or(""),
-                    req["cid"].as_u64().unwrap_or(0),
-                    now_secs(),
-                );
-                match m {
-                    Some(m) => {
-                        self.dirty = true; // saved within a second by the host's saver thread
-                        vec![(true, json!({ "op": "msgs", "items": [m] }))]
-                    }
-                    None => vec![],
-                }
+                out.push(m.clone());
             }
-            Some("sync") => {
-                let items = self.since(req["from"].as_u64().unwrap_or(0));
-                vec![(false, json!({ "op": "msgs", "items": items }))]
-            }
-            _ => vec![],
+            upto = m.seq;
+        }
+        (out, upto)
+    }
+
+    fn rel(&mut self, id: &str) -> &mut Rel {
+        self.rels.entry(id.to_string()).or_default()
+    }
+
+    /// Someone's friends and blocks, as sent to them.
+    fn me(&self, id: &str) -> Value {
+        let mut v = json!(self.rels.get(id).cloned().unwrap_or_default());
+        v["op"] = "me".into();
+        v
+    }
+
+    fn mods(&self) -> Value {
+        json!({ "op": "mod", "owner": self.owner, "smute": self.smute })
+    }
+
+    /// Both people of a DM: there is something new in the DM log.
+    fn dm_note(&self, m: &Msg) -> Vec<(To, Value)> {
+        let v = json!({ "op": "dl", "latest": self.dlatest() });
+        vec![(To::Uid(m.uid.clone()), v.clone()), (To::Uid(m.to.clone()), v)]
+    }
+
+    /// No friendship, request or pending request between `a` and `b` any more.
+    fn unlink(&mut self, a: &str, b: &str) {
+        for (x, y) in [(a, b), (b, a)] {
+            let r = self.rel(x);
+            r.fr.retain(|v| v != y);
+            r.inc.retain(|v| v != y);
+            r.out.retain(|v| v != y);
         }
     }
+
+    fn friend(&mut self, me: &str, a: &str, other: &str) -> Vec<(To, Value)> {
+        if !is_uid(other) || other == me {
+            return vec![];
+        }
+        let o = other.to_string();
+        let blocked = self.rel(me).bl.contains(&o) || self.rel(other).bl.iter().any(|v| v == me);
+        match a {
+            "add" | "accept" if blocked || self.rel(me).fr.contains(&o) => {}
+            "add" | "accept" if self.rel(me).inc.contains(&o) => {
+                self.unlink(me, other);
+                if self.rel(me).fr.len() < MAX_FRIENDS && self.rel(other).fr.len() < MAX_FRIENDS {
+                    self.rel(me).fr.push(o.clone());
+                    self.rel(other).fr.push(me.to_string());
+                }
+            }
+            "add" => {
+                let room = self.rel(me).out.len() < MAX_REQUESTS
+                    && self.rel(other).inc.len() < MAX_REQUESTS;
+                if room && !self.rel(me).out.contains(&o) {
+                    self.rel(me).out.push(o.clone());
+                    self.rel(other).inc.push(me.to_string());
+                }
+            }
+            "accept" => {}
+            "decline" | "remove" => self.unlink(me, other),
+            "block" => {
+                self.unlink(me, other);
+                let bl = &mut self.rel(me).bl;
+                if bl.len() < MAX_BLOCKED && !bl.contains(&o) {
+                    bl.push(o.clone());
+                }
+            }
+            "unblock" => self.rel(me).bl.retain(|v| *v != o),
+            _ => return vec![],
+        }
+        self.dirty = true;
+        vec![(To::Uid(me.into()), self.me(me)), (To::Uid(o), self.me(other))]
+    }
+
+    /// An edit, delete or reaction by `me` to a message (channel or DM). The change is a new
+    /// entry in the same log, so everyone who has the message learns of it by the usual sync.
+    fn change(&mut self, me: &str, req: &Value) -> Option<(bool, Msg)> {
+        let dm = req["dm"].as_bool().unwrap_or(false);
+        let k = req["op"].as_str()?;
+        let re = req["seq"].as_u64()?;
+        let owner = !self.owner.is_empty() && self.owner == me;
+        let log = if dm { &mut self.dms } else { &mut self.msgs };
+        let i = log.binary_search_by_key(&re, |m| m.seq).ok()?;
+        let t = log[i].clone();
+        if !t.k.is_empty() || t.sealed.is_empty() {
+            return None; // not a message, or already deleted
+        }
+        let mut m = Msg {
+            ch: t.ch,
+            uid: me.to_string(),
+            ts: now_secs(),
+            cid: req["cid"].as_u64().unwrap_or(0),
+            k: k.to_string(),
+            re,
+            to: t.to.clone(),
+            ..Default::default()
+        };
+        match k {
+            "edit" => {
+                let sealed = req["sealed"].as_str().unwrap_or("");
+                if t.uid != me || !well_formed(sealed) {
+                    return None;
+                }
+                m.sealed = sealed.to_string();
+            }
+            // The author; in a channel also the host.
+            "del" if t.uid == me || (owner && !dm) => {}
+            "react" => {
+                let e = req["e"].as_str().unwrap_or("");
+                if !REACTIONS.contains(&e) || (dm && t.uid != me && t.to != me) {
+                    return None;
+                }
+                if dm {
+                    m.to = if t.uid == me { t.to.clone() } else { t.uid.clone() };
+                }
+                m.e = e.to_string();
+            }
+            _ => return None,
+        }
+        let m = push(log, m)?;
+        match k {
+            "edit" => log[i].sealed = m.sealed.clone(),
+            "del" => {
+                // The text leaves the disk: the message and every edit of it.
+                log[i].sealed.clear();
+                for x in log.iter_mut().filter(|x| x.re == re && x.k == "edit") {
+                    x.sealed.clear();
+                }
+            }
+            _ => {}
+        }
+        Some((dm, m))
+    }
+
+    /// Flood guard: a burst of 10, then 2 per second. A refused write is resent by its
+    /// author's app every second, so it arrives late, never lost.
+    fn spend(&mut self, me: &str) -> bool {
+        let now = std::time::Instant::now();
+        let b = self.budget.entry(me.to_string()).or_insert((10.0, now));
+        b.0 = (b.0 + now.duration_since(b.1).as_secs_f32() * 2.0).min(10.0);
+        b.1 = now;
+        if b.0 < 1.0 {
+            return false;
+        }
+        b.0 -= 1.0;
+        true
+    }
+
+    /// One request from a member: the replies and who each one goes to.
+    pub fn handle(&mut self, req: &Value) -> Vec<(To, Value)> {
+        let op = req["op"].as_str().unwrap_or("");
+        let from = req["from"].as_u64().unwrap_or(0);
+        if op == "sync" {
+            return vec![(To::Me, json!({ "op": "msgs", "items": self.since(from) }))];
+        }
+        let auth = req["auth"].as_str().unwrap_or("");
+        if auth.len() < 16 {
+            return vec![];
+        }
+        let me = uid(auth);
+        match op {
+            "hi" => {
+                let name = clean(req["name"].as_str().unwrap_or(""), MAX_NAME);
+                if !name.is_empty() && self.names.get(&me) != Some(&name) {
+                    self.names.insert(me.clone(), name);
+                    self.dirty = true;
+                }
+                return vec![(To::Me, self.me(&me)), (To::Me, self.mods())];
+            }
+            "dsync" => {
+                let (items, upto) = self.dsince(&me, from);
+                return vec![(To::Me, json!({ "op": "dms", "items": items, "upto": upto }))];
+            }
+            "names" => {
+                let items: serde_json::Map<String, Value> = req["uids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(10)
+                    .filter_map(|u| {
+                        let u = u.as_str()?;
+                        Some((u.to_string(), json!(self.names.get(u)?)))
+                    })
+                    .collect();
+                return vec![(To::Me, json!({ "op": "names", "items": items }))];
+            }
+            _ => {}
+        }
+        if !self.spend(&me) {
+            return vec![];
+        }
+        let cid = req["cid"].as_u64().unwrap_or(0);
+        let sealed = req["sealed"].as_str().unwrap_or("");
+        let out = match op {
+            "post" => match req["to"].as_str().unwrap_or("") {
+                "" => self
+                    .append(req["ch"].as_u64().unwrap_or(0) as u32, &me, sealed, cid, now_secs())
+                    .map(|m| vec![(To::All, json!({ "op": "msgs", "items": [m] }))]),
+                to if !is_uid(to) || to == me || !well_formed(sealed) => None,
+                to if self.rel(to).bl.contains(&me) => {
+                    return vec![(
+                        To::Me,
+                        json!({ "op": "refused", "cid": cid, "why": "Essa pessoa não recebe mensagens suas." }),
+                    )];
+                }
+                to => {
+                    let m = Msg {
+                        uid: me.clone(),
+                        to: to.to_string(),
+                        ts: now_secs(),
+                        cid,
+                        sealed: sealed.to_string(),
+                        ..Default::default()
+                    };
+                    push(&mut self.dms, m).map(|m| self.dm_note(&m))
+                }
+            },
+            "edit" | "del" | "react" => self.change(&me, req).map(|(dm, m)| match dm {
+                true => self.dm_note(&m),
+                false => vec![(To::All, json!({ "op": "msgs", "items": [m] }))],
+            }),
+            "friend" => {
+                let (a, o) = (req["a"].as_str().unwrap_or(""), req["uid"].as_str().unwrap_or(""));
+                return self.friend(&me, a, o);
+            }
+            "smute" => {
+                let o = req["uid"].as_str().unwrap_or("");
+                if self.owner != me || !is_uid(o) {
+                    return vec![];
+                }
+                self.smute.retain(|v| v != o);
+                if req["on"].as_bool().unwrap_or(false) && self.smute.len() < 50 {
+                    self.smute.push(o.to_string());
+                }
+                Some(vec![(To::All, self.mods())])
+            }
+            _ => None,
+        };
+        match out {
+            Some(r) => {
+                self.dirty = true; // saved within a second by the host's saver thread
+                r
+            }
+            None => vec![],
+        }
+    }
+}
+
+fn well_formed(sealed: &str) -> bool {
+    !sealed.is_empty() && sealed.len() <= MAX_SEALED && sealed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Numbers `m` at the end of `log`; None if it is a resend of one already there.
+fn push(log: &mut Vec<Msg>, mut m: Msg) -> Option<Msg> {
+    if m.cid != 0 && log.iter().rev().take(500).any(|x| x.cid == m.cid && x.uid == m.uid) {
+        return None;
+    }
+    m.seq = log.last().map(|x| x.seq).unwrap_or(0) + 1;
+    log.push(m.clone());
+    Some(m)
 }
 
 #[cfg(test)]
@@ -427,7 +715,7 @@ mod tests {
         let post = |cid: u64, text: &str| json!({ "op": "post", "ch": 1, "sealed": seal_text(&KEY, "Bia", text), "cid": cid, "auth": auth });
         let r = c.handle(&post(7, "oi"));
         assert_eq!(r.len(), 1);
-        assert!(r[0].0, "new messages go to everyone");
+        assert_eq!(r[0].0, To::All, "new messages go to everyone");
         assert!(c.dirty, "a post is saved later, off the voice thread");
         assert!(
             c.handle(&post(7, "oi")).is_empty(),
@@ -521,6 +809,101 @@ mod tests {
         );
         let back = open_msg(&KEY, &s).unwrap().embed.unwrap();
         assert_eq!((back.u, back.img.is_some(), back.vid.is_some()), (e.u, true, true));
+    }
+
+    #[test]
+    fn edits_deletes_reactions() {
+        let mut c = Community::default();
+        let (bia, ana) = ("bia-secret-long-enough", "ana-secret-long-enough");
+        let req = |auth: &str, v: Value| {
+            let mut v = v;
+            v["auth"] = auth.into();
+            v
+        };
+        c.handle(&req(bia, json!({"op":"post","ch":1,"cid":1,"sealed":seal_text(&KEY,"Bia","oi")})));
+        let edit = json!({"op":"edit","seq":1,"cid":2,"sealed":seal_text(&KEY,"Bia","olá")});
+        assert!(c.handle(&req(ana, edit.clone())).is_empty(), "only the author edits");
+        let r = c.handle(&req(bia, edit.clone()));
+        assert_eq!(r[0].0, To::All);
+        assert!(c.handle(&req(bia, edit)).is_empty(), "a resend changes nothing twice");
+        assert_eq!(open_text(&KEY, &c.msgs[0].sealed).unwrap().1, "olá");
+        assert_eq!((c.msgs[1].k.as_str(), c.msgs[1].re), ("edit", 1));
+        let react = |e: &str, cid: u64| json!({"op":"react","seq":1,"cid":cid,"e":e});
+        assert!(c.handle(&req(ana, react("💩", 3))).is_empty(), "only the listed emoji");
+        assert_eq!(c.handle(&req(ana, react("🔥", 3)))[0].0, To::All);
+        assert!(c.handle(&req(ana, json!({"op":"react","seq":3,"cid":4,"e":"👍"}))).is_empty(), "no reacting to a reaction");
+        assert!(c.handle(&req(ana, json!({"op":"del","seq":1,"cid":5}))).is_empty(), "not hers");
+        c.handle(&req(bia, json!({"op":"del","seq":1,"cid":6})));
+        assert!(c.msgs[0].sealed.is_empty() && c.msgs[1].sealed.is_empty(), "text and edits leave the disk");
+        assert_eq!(c.msgs.last().unwrap().k, "del");
+        assert!(c.handle(&req(bia, json!({"op":"edit","seq":1,"cid":7,"sealed":"ab"}))).is_empty(), "deleted stays deleted");
+        // The host can delete anyone's channel message.
+        c.owner = uid(ana);
+        c.handle(&req(bia, json!({"op":"post","ch":1,"cid":8,"sealed":"abcd"})));
+        let seq = c.latest();
+        assert!(!c.handle(&req(ana, json!({"op":"del","seq":seq,"cid":9}))).is_empty());
+    }
+
+    #[test]
+    fn dms_friends_blocks() {
+        let mut c = Community::default();
+        let (bia, ana, rui) = ("bia-secret-long-enough", "ana-secret-long-enough", "rui-secret-long-enough");
+        let (b, a) = (uid(bia), uid(ana));
+        let req = |auth: &str, v: Value| {
+            let mut v = v;
+            v["auth"] = auth.into();
+            v
+        };
+        let dm = |to: &str, cid: u64| json!({"op":"post","to":to,"cid":cid,"sealed":"abcd"});
+        let r = c.handle(&req(bia, dm(&a, 1)));
+        assert_eq!(r.iter().map(|x| x.0.clone()).collect::<Vec<_>>(), vec![To::Uid(b.clone()), To::Uid(a.clone())], "only the two people hear of it");
+        assert!(c.msgs.is_empty(), "DMs are not in the channel log");
+        assert_eq!((c.dms[0].uid.as_str(), c.dms[0].to.as_str()), (b.as_str(), a.as_str()));
+        c.handle(&req(rui, dm(&b, 1)));
+        let dsync = |c: &mut Community, auth: &str, from: u64| {
+            let r = c.handle(&req(auth, json!({"op":"dsync","from":from})));
+            let items: Vec<Msg> = serde_json::from_value(r[0].1["items"].clone()).unwrap();
+            (items.len(), r[0].1["upto"].as_u64().unwrap())
+        };
+        assert_eq!(dsync(&mut c, ana, 0), (1, 2), "Ana sees only hers, and the scan reached 2");
+        assert_eq!(dsync(&mut c, bia, 0), (2, 2));
+        assert_eq!(dsync(&mut c, rui, 1), (1, 2));
+        // A DM reaction goes to the other person; strangers can't touch it.
+        assert!(c.handle(&req(rui, json!({"op":"react","dm":true,"seq":1,"cid":5,"e":"👍"}))).is_empty());
+        c.handle(&req(ana, json!({"op":"react","dm":true,"seq":1,"cid":5,"e":"👍"})));
+        assert_eq!(c.dms.last().unwrap().to, b);
+        // Friends: request, accept, remove.
+        let me = |c: &mut Community, auth: &str| c.handle(&req(auth, json!({"op":"hi","name":"X"})))[0].1.clone();
+        let f = |a2: &str, o: &str| json!({"op":"friend","a":a2,"uid":o});
+        c.handle(&req(bia, f("add", &a)));
+        assert_eq!(me(&mut c, ana)["in"], json!([b]));
+        assert_eq!(me(&mut c, bia)["out"], json!([a]));
+        c.handle(&req(ana, f("accept", &b)));
+        assert_eq!((me(&mut c, ana)["fr"].clone(), me(&mut c, bia)["fr"].clone()), (json!([b]), json!([a])));
+        assert_eq!(me(&mut c, bia)["out"], json!([]));
+        c.handle(&req(bia, f("remove", &a)));
+        assert_eq!(me(&mut c, ana)["fr"], json!([]));
+        // Two requests crossing make friends right away.
+        c.handle(&req(bia, f("add", &a)));
+        c.handle(&req(ana, f("add", &b)));
+        assert_eq!(me(&mut c, ana)["fr"], json!([b]));
+        // Blocking ends the friendship, stops DMs and requests.
+        c.handle(&req(ana, f("block", &b)));
+        assert_eq!((me(&mut c, ana)["bl"].clone(), me(&mut c, bia)["fr"].clone()), (json!([b]), json!([])));
+        let r = c.handle(&req(bia, dm(&a, 9)));
+        assert_eq!((r[0].0.clone(), r[0].1["op"].as_str()), (To::Me, Some("refused")));
+        c.handle(&req(bia, f("add", &a)));
+        assert_eq!(me(&mut c, ana)["in"], json!([]), "no requests from someone blocked");
+        c.handle(&req(ana, f("unblock", &b)));
+        assert_eq!(me(&mut c, ana)["bl"], json!([]));
+        assert_eq!(c.handle(&req(rui, json!({"op":"names","uids":[a]})))[0].1["items"][&a], "X");
+        // Server mute: only the host.
+        c.owner = a.clone();
+        assert!(c.handle(&req(bia, json!({"op":"smute","uid":uid(rui),"on":true}))).is_empty());
+        c.handle(&req(ana, json!({"op":"smute","uid":uid(rui),"on":true})));
+        assert_eq!(c.smute, vec![uid(rui)]);
+        c.handle(&req(ana, json!({"op":"smute","uid":uid(rui),"on":false})));
+        assert!(c.smute.is_empty());
     }
 
     #[test]

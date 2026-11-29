@@ -53,14 +53,39 @@ pub enum Phase {
 #[derive(Clone, Debug)]
 pub struct Member {
     pub ssrc: u32,
+    /// Their id, checked by the host ("" for an older app).
+    pub uid: String,
     pub name: String,
     pub muted: bool,
     pub last_voice: Option<Instant>,
     /// Voice channel they are in.
     pub vc: Option<u32>,
-    /// Their screen share link while they stream.
-    pub stream: Option<String>,
+    /// Their screen share links while they stream (link, people watching).
+    pub streams: Vec<(String, u32)>,
+    pub bio: String,
+    /// Profile picture (an attachment).
+    pub av: Option<crate::files::FileRef>,
+    /// "on" | "idle" | "dnd" | "inv".
+    pub st: String,
     pub(crate) seen: Instant,
+}
+
+impl Default for Member {
+    fn default() -> Self {
+        Self {
+            ssrc: 0,
+            uid: String::new(),
+            name: String::new(),
+            muted: false,
+            last_voice: None,
+            vc: None,
+            streams: vec![],
+            bio: String::new(),
+            av: None,
+            st: String::new(),
+            seen: Instant::now(),
+        }
+    }
 }
 
 impl Member {
@@ -68,6 +93,29 @@ impl Member {
         self.last_voice
             .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
     }
+
+    /// Their first screen share link.
+    pub fn stream(&self) -> Option<&str> {
+        self.streams.first().map(|s| s.0.as_str())
+    }
+}
+
+/// What we show others about ourselves.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    pub bio: String,
+    pub av: Option<crate::files::FileRef>,
+    pub st: String,
+}
+
+pub const MAX_BIO: usize = 100;
+
+/// Where a message goes: a text channel or one person.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Dest {
+    Ch(u32),
+    Dm(String),
 }
 
 #[derive(Clone, Debug)]
@@ -78,12 +126,64 @@ pub struct State {
     pub me_speaking: bool,
     pub route: String,
     pub server: Option<ServerInfo>,
-    /// History, ordered by seq, no gaps. Shared so the per-frame `state()` clone stays cheap.
+    /// Channel messages, ordered by seq (deleted ones gone). Shared so the per-frame `state()`
+    /// clone stays cheap.
     pub msgs: Arc<Vec<Line>>,
+    /// Our direct messages (sent and received), ordered by seq.
+    pub dms: Arc<Vec<Line>>,
+    /// Channel log seq we hold with no gap before it (changes included).
+    pub have: u64,
+    /// DM log seq our view reached, and the host's latest.
+    pub dm_have: u64,
+    pub dl: u64,
     /// Voice channel we are in (None = text only, mic closed).
     pub voice_ch: Option<u32>,
+    /// When we entered it (the call timer).
+    pub voice_since: Option<Instant>,
     pub uid: String,
     pub mic_error: Option<String>,
+    /// Our friends, requests and blocks (kept by the host).
+    pub rel: crate::community::Rel,
+    /// The host's id, and who it server-muted.
+    pub owner: String,
+    pub smute: Vec<String>,
+    /// Names by id: from members, messages and the host's directory.
+    pub names: Arc<std::collections::HashMap<String, String>>,
+    /// Bumped by every edit, delete or reaction (a line's `rev` says when it changed).
+    pub edits: u64,
+    /// Channel messages deleted after we had them (the web page drops them too).
+    pub deleted: Arc<Vec<u64>>,
+    /// Why the host refused something of ours (shown once by the app, then cleared).
+    pub refused: Vec<String>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Connecting("Preparando…".into()),
+            members: vec![],
+            ping_ms: None,
+            me_speaking: false,
+            route: String::new(),
+            server: None,
+            msgs: Default::default(),
+            dms: Default::default(),
+            have: 0,
+            dm_have: 0,
+            dl: 0,
+            voice_ch: None,
+            voice_since: None,
+            uid: String::new(),
+            mic_error: None,
+            rel: Default::default(),
+            owner: String::new(),
+            smute: vec![],
+            names: Default::default(),
+            edits: 0,
+            deleted: Default::default(),
+            refused: vec![],
+        }
+    }
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -91,10 +191,12 @@ pub struct ServerInfo {
     pub name: String,
     pub channels: Vec<Channel>,
     pub latest: u64,
+    #[serde(default)]
+    pub dl: u64,
 }
 
 /// A message opened with the room key, ready to show.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Line {
     pub seq: u64,
     pub ch: u32,
@@ -105,43 +207,146 @@ pub struct Line {
     pub text: String,
     pub file: Option<crate::files::FileRef>,
     pub embed: Option<crate::preview::Embed>,
+    /// DM recipient ("" in a channel).
+    pub to: String,
+    pub edited: bool,
+    /// (emoji, ids who reacted), in order of the first reaction.
+    pub reacts: Vec<(String, Vec<String>)>,
+    /// `State::edits` when it last changed (0: never).
+    pub rev: u64,
+}
+
+impl Line {
+    /// The other person of a DM, seen from `me`.
+    pub fn peer(&self, me: &str) -> &str {
+        if self.uid == me { &self.to } else { &self.uid }
+    }
+}
+
+/// Applies one log entry to a list of lines: a new message, or a change to one we hold.
+/// Returns the seq of a line it deleted.
+fn apply(
+    lines: &mut Vec<Line>,
+    key: &[u8; 32],
+    m: Msg,
+    edits: &mut u64,
+    names: &mut std::collections::HashMap<String, String>,
+) -> Option<u64> {
+    if m.k.is_empty() {
+        if m.sealed.is_empty() {
+            return None; // deleted before we got it
+        }
+        let o = crate::community::open_msg(key, &m.sealed).unwrap_or_else(|| {
+            crate::community::Opened {
+                name: "?".into(),
+                text: "(mensagem que não abre com a chave desta sala)".into(),
+                file: None,
+                embed: None,
+            }
+        });
+        if !m.uid.starts_with("discord:") {
+            names.insert(m.uid.clone(), o.name.clone());
+        }
+        lines.push(Line {
+            seq: m.seq,
+            ch: m.ch,
+            uid: m.uid,
+            ts: m.ts,
+            cid: m.cid,
+            name: o.name,
+            text: o.text,
+            file: o.file,
+            embed: o.embed,
+            to: m.to,
+            ..Default::default()
+        });
+        return None;
+    }
+    let i = lines.binary_search_by_key(&m.re, |l| l.seq).ok()?;
+    *edits += 1;
+    match m.k.as_str() {
+        "edit" => {
+            // An emptied edit belongs to a message deleted later: its delete comes next.
+            let o = crate::community::open_msg(key, &m.sealed)?;
+            let l = &mut lines[i];
+            (l.text, l.edited, l.rev) = (o.text, true, *edits);
+        }
+        "del" => return Some(lines.remove(i).seq),
+        "react" => {
+            let l = &mut lines[i];
+            l.rev = *edits;
+            match l.reacts.iter_mut().position(|r| r.0 == m.e) {
+                Some(k) => {
+                    let who = &mut l.reacts[k].1;
+                    match who.iter().position(|u| *u == m.uid) {
+                        Some(j) => {
+                            who.remove(j);
+                            if who.is_empty() {
+                                l.reacts.remove(k);
+                            }
+                        }
+                        None => who.push(m.uid),
+                    }
+                }
+                None => l.reacts.push((m.e, vec![m.uid])),
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 impl State {
-    /// Highest seq we hold (no gap before it).
-    fn have(&self) -> u64 {
-        self.msgs.last().map(|m| m.seq).unwrap_or(0)
-    }
-
-    /// Opens and keeps only the next messages in order; anything after a gap is pulled again by sync.
+    /// Opens and keeps only the next entries in order; anything after a gap is pulled again by sync.
     fn add(&mut self, key: &[u8; 32], items: Vec<Msg>) -> usize {
         let mut added = 0;
         for m in items {
-            if m.seq != self.have() + 1 {
+            if m.seq != self.have + 1 {
                 continue;
             }
-            let o = crate::community::open_msg(key, &m.sealed).unwrap_or_else(|| {
-                crate::community::Opened {
-                    name: "?".into(),
-                    text: "(mensagem que não abre com a chave desta sala)".into(),
-                    file: None,
-                    embed: None,
-                }
-            });
-            Arc::make_mut(&mut self.msgs).push(Line {
-                seq: m.seq,
-                ch: m.ch,
-                uid: m.uid,
-                ts: m.ts,
-                cid: m.cid,
-                name: o.name,
-                text: o.text,
-                file: o.file,
-                embed: o.embed,
-            });
+            self.have = m.seq;
+            let names = Arc::make_mut(&mut self.names);
+            if let Some(gone) = apply(
+                Arc::make_mut(&mut self.msgs),
+                key,
+                m,
+                &mut self.edits,
+                names,
+            ) {
+                Arc::make_mut(&mut self.deleted).push(gone);
+            }
             added += 1;
         }
         added
+    }
+
+    /// A DM page: every entry of ours in (from, upto], in order.
+    fn add_dms(&mut self, key: &[u8; 32], items: Vec<Msg>, upto: u64) {
+        for m in items {
+            if m.seq <= self.dm_have || !(m.uid == self.uid || m.to == self.uid) {
+                continue;
+            }
+            self.dm_have = m.seq;
+            let names = Arc::make_mut(&mut self.names);
+            apply(Arc::make_mut(&mut self.dms), key, m, &mut self.edits, names);
+        }
+        self.dm_have = self.dm_have.max(upto);
+    }
+
+    /// Our own message (channel or DM) by seq.
+    pub fn line(&self, seq: u64, dm: bool) -> Option<&Line> {
+        let l = if dm { &self.dms } else { &self.msgs };
+        l.binary_search_by_key(&seq, |l| l.seq).ok().map(|i| &l[i])
+    }
+
+    /// A name for an id: a member online, else the last one we saw.
+    pub fn name_of(&self, uid: &str) -> String {
+        self.members
+            .iter()
+            .find(|m| m.uid == uid)
+            .map(|m| m.name.clone())
+            .or_else(|| self.names.get(uid).cloned())
+            .unwrap_or_else(|| format!("#{}", uid.chars().take(6).collect::<String>()))
     }
 }
 
@@ -183,13 +388,19 @@ struct Shared {
     stop: Arc<AtomicBool>,
     target: Mutex<Option<Arc<Target>>>,
     repaint: Repaint,
-    name: String,
+    /// Our name, bio, picture and status (the name also goes inside every message we seal).
+    profile: Mutex<Profile>,
+    /// The profile changed: tell everyone on the next tick.
+    profile_new: AtomicBool,
     auth: String,
     /// Room key: seals what we post, opens what we read.
     key: [u8; 32],
-    /// Posts not yet seen in the history (resent every second).
-    outbox: Mutex<Vec<serde_json::Value>>,
-    stream: Mutex<Option<String>>,
+    /// Writes not yet seen in the history (resent every second), and when they were made.
+    outbox: Mutex<Vec<(Instant, serde_json::Value)>>,
+    /// Our screen shares (link, people watching), shown on our card in a voice channel.
+    stream: Mutex<Vec<(String, u32)>>,
+    /// Volume per person by id (0 = muted for us; 1 = as is; up to 2).
+    gains: Mutex<std::collections::HashMap<String, f32>>,
     /// Our voice packet counter: survives leaving and rejoining voice, so friends never see it go back.
     seq: std::sync::atomic::AtomicU32,
     /// Stop flag of the running mic thread.
@@ -237,16 +448,8 @@ impl Voice {
         };
         let key = room_key(token);
         let state = Arc::new(Mutex::new(State {
-            phase: Phase::Connecting("Preparando…".into()),
-            members: vec![],
-            ping_ms: None,
-            me_speaking: false,
-            route: String::new(),
-            server: None,
-            msgs: Default::default(),
-            voice_ch: None,
             uid: crate::community::uid(auth),
-            mic_error: None,
+            ..Default::default()
         }));
         let sh = Arc::new(Shared {
             state: state.clone(),
@@ -255,11 +458,17 @@ impl Voice {
             stop: Arc::default(),
             target: Mutex::new(None),
             repaint,
-            name: name.to_string(),
+            profile: Mutex::new(Profile {
+                name: name.to_string(),
+                st: "on".into(),
+                ..Default::default()
+            }),
+            profile_new: AtomicBool::new(true),
             auth: auth.to_string(),
             key,
             outbox: Mutex::default(),
             stream: Mutex::default(),
+            gains: Mutex::default(),
             mic_stop: Mutex::default(),
             seq: Default::default(),
             files: Default::default(),
@@ -309,7 +518,13 @@ impl Voice {
 
     /// Enters a voice channel (opens the mic) or leaves voice (None: closes the mic).
     pub fn set_voice(&self, ch: Option<u32>) {
-        self.state.lock().unwrap().voice_ch = ch;
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.voice_ch != ch {
+                s.voice_since = ch.map(|_| Instant::now());
+            }
+            s.voice_ch = ch;
+        }
         if ch.is_none() {
             self.sh.stop_mic();
         } else if self.sh.mic_stop.lock().unwrap().is_none() {
@@ -347,21 +562,21 @@ impl Voice {
         }
     }
 
-    /// Sends a message to a text channel; it is resent until the host has it.
-    pub fn post(&self, ch: u32, text: &str) {
-        self.sh.post(ch, text, None);
+    /// Sends a message to a text channel or a person; it is resent until the host has it.
+    pub fn post(&self, to: &Dest, text: &str) {
+        self.sh.post(to, text, None);
         // Link preview: fetched here (our IP only), then posted right under the message.
         let Some(url) = crate::preview::first_link(text).filter(|_| self.sh.previews.load(Relaxed))
         else {
             return;
         };
-        let sh = self.sh.clone();
+        let (sh, to) = (self.sh.clone(), to.clone());
         let _ = std::thread::Builder::new()
             .name("instscreen-previa".into())
             .spawn(move || {
                 let up = |b: &[u8], name: &str| sh.files.upload(&*sh, b, name).ok();
                 if let Some(e) = crate::preview::fetch(&url, &up) {
-                    sh.post_full(ch, "", None, Some(&e));
+                    sh.post_full(&to, "", None, Some(&e));
                 }
             });
     }
@@ -372,46 +587,93 @@ impl Voice {
         self.sh.previews.store(on, Relaxed);
     }
 
-    /// Uploads a file (photo, video, anything up to 25 MB) and posts it to a text channel.
-    pub fn send_file(&self, ch: u32, path: std::path::PathBuf, text: String) {
-        let sh = self.sh.clone();
-        let _ = std::thread::Builder::new()
-            .name("instscreen-anexo-envio".into())
-            .spawn(move || {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "arquivo".into());
-                let data = match std::fs::metadata(&path) {
-                    Ok(m) if m.len() > crate::files::MAX_FILE => {
-                        Err("Arquivo maior que 25 MB.".to_string())
-                    }
-                    Ok(_) => {
-                        std::fs::read(&path).map_err(|e| format!("Não deu para ler o arquivo: {e}"))
-                    }
-                    Err(e) => Err(format!("Não deu para ler o arquivo: {e}")),
-                };
-                match data {
-                    // Upload errors land on the upload's own progress entry.
-                    Ok(d) => {
-                        if let Ok(f) = sh.files.upload(&*sh, &d, &name) {
-                            sh.post(ch, &text, Some(&f));
-                        }
-                    }
-                    Err(e) => {
-                        sh.files.progress.lock().unwrap().insert(
-                            format!("local:{}", path.display()),
-                            crate::files::Progress {
-                                name,
-                                upload: true,
-                                error: Some(e),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-                (sh.repaint)();
-            });
+    /// Uploads a file (photo, video, anything up to 25 MB) and posts it to a channel or a person.
+    pub fn send_file(&self, to: Dest, path: std::path::PathBuf, text: String) {
+        upload_file(&self.sh, path, crate::files::MAX_FILE, move |sh, f| {
+            sh.post(&to, &text, Some(&f))
+        });
+    }
+
+    /// Our picture: an image of up to 2 MB, uploaded like an attachment and shown on our card.
+    pub fn set_avatar(&self, path: std::path::PathBuf) {
+        upload_file(&self.sh, path, 2 * 1024 * 1024, |sh, f| {
+            sh.profile.lock().unwrap().av = Some(f);
+            sh.profile_new.store(true, Relaxed);
+        });
+    }
+
+    /// What the host refused since the last call (e.g. a DM to someone who blocked us).
+    pub fn take_refused(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().unwrap().refused)
+    }
+
+    pub fn profile(&self) -> Profile {
+        self.sh.profile.lock().unwrap().clone()
+    }
+
+    /// New name, bio, status (picture: `set_avatar`, or None here to remove it). Friends see it
+    /// within a second; new messages carry the new name.
+    pub fn set_profile(&self, p: Profile) {
+        let p = Profile {
+            name: match crate::community::clean(&p.name, 24) {
+                n if n.is_empty() => "Amigo".into(),
+                n => n,
+            },
+            bio: crate::community::clean(&p.bio.replace('\n', " "), MAX_BIO),
+            ..p
+        };
+        *self.sh.profile.lock().unwrap() = p;
+        self.sh.profile_new.store(true, Relaxed);
+    }
+
+    /// Volume per person by id; 0 silences them for us only.
+    pub fn set_gains(&self, g: std::collections::HashMap<String, f32>) {
+        *self.sh.gains.lock().unwrap() = g;
+    }
+
+    /// Edits one of our messages (text only; its attachment and preview stay).
+    pub fn edit(&self, seq: u64, dm: bool, text: &str) {
+        let text = crate::community::clean(text, crate::community::MAX_TEXT);
+        let Some(l) = self.state.lock().unwrap().line(seq, dm).cloned() else {
+            return;
+        };
+        if text.is_empty() && l.file.is_none() {
+            return self.delete(seq, dm);
+        }
+        let name = self.sh.profile.lock().unwrap().name.clone();
+        let sealed = crate::community::seal_msg(
+            &self.sh.key,
+            &name,
+            &text,
+            l.file.as_ref(),
+            l.embed.as_ref(),
+        );
+        self.sh
+            .write(serde_json::json!({ "op": "edit", "seq": seq, "dm": dm, "sealed": sealed }));
+    }
+
+    pub fn delete(&self, seq: u64, dm: bool) {
+        self.sh
+            .write(serde_json::json!({ "op": "del", "seq": seq, "dm": dm }));
+    }
+
+    /// Adds our reaction, or takes it back if it is there.
+    pub fn react(&self, seq: u64, dm: bool, emoji: &str) {
+        self.sh
+            .write(serde_json::json!({ "op": "react", "seq": seq, "dm": dm, "e": emoji }));
+    }
+
+    /// "add" | "accept" | "decline" | "remove" | "block" | "unblock" someone.
+    pub fn friend(&self, action: &str, uid: &str) {
+        let req =
+            serde_json::json!({ "op": "friend", "a": action, "uid": uid, "auth": self.sh.auth });
+        self.sh.request(&req);
+    }
+
+    /// Host only: silences someone's voice for everyone (or gives it back).
+    pub fn server_mute(&self, uid: &str, on: bool) {
+        let req = serde_json::json!({ "op": "smute", "uid": uid, "on": on, "auth": self.sh.auth });
+        self.sh.request(&req);
     }
 
     /// Downloads an attachment into the local cache (once); `transfers()` shows where it is.
@@ -473,10 +735,65 @@ impl Voice {
         self.sh.files.progress.lock().unwrap().remove(id);
     }
 
-    /// Our screen share link, shown on our card while we stream in a voice channel.
-    pub fn set_stream(&self, link: Option<String>) {
-        *self.sh.stream.lock().unwrap() = link;
+    /// Our screen shares (link, people watching), shown on our card while we are in a voice channel.
+    pub fn set_stream(&self, links: Vec<(String, u32)>) {
+        *self.sh.stream.lock().unwrap() = links;
     }
+}
+
+/// Reads a file of up to `max` bytes on its own thread, uploads it, then hands its reference
+/// to `then`. Errors land on the upload's progress entry.
+fn upload_file(
+    sh: &Arc<Shared>,
+    path: std::path::PathBuf,
+    max: u64,
+    then: impl FnOnce(&Shared, crate::files::FileRef) + Send + 'static,
+) {
+    let sh = sh.clone();
+    let _ = std::thread::Builder::new()
+        .name("instscreen-anexo-envio".into())
+        .spawn(move || {
+            // Right after joining (our picture): wait until the host answered.
+            let t = Instant::now();
+            while sh.target.lock().unwrap().is_none() && t.elapsed() < Duration::from_secs(30) {
+                if sh.stop.load(Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "arquivo".into());
+            let data = match std::fs::metadata(&path) {
+                Ok(m) if m.len() > max => {
+                    Err(format!("Arquivo maior que {} MB.", max / (1024 * 1024)))
+                }
+                Ok(_) => {
+                    std::fs::read(&path).map_err(|e| format!("Não deu para ler o arquivo: {e}"))
+                }
+                Err(e) => Err(format!("Não deu para ler o arquivo: {e}")),
+            };
+            match data {
+                Ok(d) => {
+                    if let Ok(f) = sh.files.upload(&*sh, &d, &name) {
+                        then(&sh, f);
+                    }
+                }
+                Err(e) => {
+                    sh.files.progress.lock().unwrap().insert(
+                        format!("local:{}", path.display()),
+                        crate::files::Progress {
+                            name,
+                            upload: true,
+                            error: Some(e),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            (sh.repaint)();
+        });
 }
 
 impl Drop for Voice {
@@ -509,13 +826,13 @@ impl crate::files::Conn for Shared {
 
 impl Shared {
     /// Posts a message (text and/or attachment); it is resent until the host has it.
-    fn post(&self, ch: u32, text: &str, file: Option<&crate::files::FileRef>) {
-        self.post_full(ch, text, file, None);
+    fn post(&self, to: &Dest, text: &str, file: Option<&crate::files::FileRef>) {
+        self.post_full(to, text, file, None);
     }
 
     fn post_full(
         &self,
-        ch: u32,
+        to: &Dest,
         text: &str,
         file: Option<&crate::files::FileRef>,
         embed: Option<&crate::preview::Embed>,
@@ -524,12 +841,21 @@ impl Shared {
         if text.is_empty() && file.is_none() && embed.is_none() {
             return;
         }
-        let req = serde_json::json!({
-            "op": "post", "ch": ch, "cid": rand::random::<u64>() | 1, "auth": self.auth,
-            "sealed": crate::community::seal_msg(&self.key, &self.name, &text, file, embed),
+        let name = self.profile.lock().unwrap().name.clone();
+        let sealed = crate::community::seal_msg(&self.key, &name, &text, file, embed);
+        self.write(match to {
+            Dest::Ch(ch) => serde_json::json!({ "op": "post", "ch": ch, "sealed": sealed }),
+            Dest::Dm(uid) => serde_json::json!({ "op": "post", "to": uid, "sealed": sealed }),
         });
+    }
+
+    /// A write to the history (post, edit, delete, reaction): signed, numbered, and resent
+    /// every second until it shows up in the history (the host keeps it once).
+    fn write(&self, mut req: serde_json::Value) {
+        req["cid"] = (rand::random::<u64>() | 1).into();
+        req["auth"] = self.auth.clone().into();
         self.request(&req);
-        self.outbox.lock().unwrap().push(req);
+        self.outbox.lock().unwrap().push((Instant::now(), req));
     }
 
     fn set_phase(&self, p: Phase) {
@@ -658,29 +984,71 @@ fn net_loop(
     let mut last_tick = Instant::now() - Duration::from_secs(2);
     let mut last_heard = Instant::now();
     let mut stereo: Vec<f32> = Vec::with_capacity(FRAME * 2);
+    let mut tick = 0u32;
     while !sh.stop.load(Relaxed) {
         if last_tick.elapsed() >= Duration::from_secs(1) {
             last_tick = Instant::now();
-            let (vc, have, latest) = {
+            tick += 1;
+            let (vc, have, latest, dm_have, dl, unknown) = {
                 let s = sh.state.lock().unwrap();
+                let r = &s.rel;
+                let unknown: Vec<String> = [&r.fr, &r.inc, &r.out, &r.bl]
+                    .into_iter()
+                    .flatten()
+                    .filter(|u| {
+                        !s.names.contains_key(*u) && !s.members.iter().any(|m| m.uid == **u)
+                    })
+                    .take(10)
+                    .cloned()
+                    .collect();
                 (
                     s.voice_ch,
-                    s.have(),
+                    s.have,
                     s.server.as_ref().map(|i| i.latest).unwrap_or(0),
+                    s.dm_have,
+                    s.dl,
+                    unknown,
                 )
             };
-            let hello = serde_json::json!({
-                "name": sh.name, "muted": sh.muted.load(Relaxed), "vc": vc,
-                "stream": vc.and(sh.stream.lock().unwrap().clone()),
+            // The profile (bio, picture) rides every 5th hello, and right after it changes.
+            let p = sh.profile.lock().unwrap().clone();
+            let fresh = sh.profile_new.swap(false, Relaxed);
+            let streams: Vec<(String, u32)> = match vc {
+                Some(_) => sh.stream.lock().unwrap().iter().take(3).cloned().collect(),
+                None => vec![],
+            };
+            let mut hello = serde_json::json!({
+                "name": p.name, "uid": crate::community::uid(&sh.auth), "muted": sh.muted.load(Relaxed),
+                "vc": vc, "st": p.st, "stream": streams.first().map(|s| &s.0), "ss": streams,
             });
+            if fresh || tick % 5 == 1 {
+                hello["bio"] = p.bio.clone().into();
+                hello["av"] = serde_json::json!(p.av);
+            }
+            // Signs us in first (the host forwards our hello only once it knows which id this
+            // address is) and fetches friends and blocks.
+            if fresh || tick % 3 == 1 {
+                sh.request(&serde_json::json!({ "op": "hi", "auth": sh.auth, "name": p.name }));
+            }
             let mut plain = ssrc.to_be_bytes().to_vec();
             plain.extend(hello.to_string().bytes());
             target.send(HELLO, &plain);
-            for req in sh.outbox.lock().unwrap().iter() {
-                sh.request(req);
+            {
+                let mut out = sh.outbox.lock().unwrap();
+                // A change the host never takes (its message was deleted meanwhile) stops after a while.
+                out.retain(|(t, r)| r["op"] == "post" || t.elapsed() < Duration::from_secs(30));
+                for (_, req) in out.iter() {
+                    sh.request(req);
+                }
             }
             if have < latest {
                 sh.request(&serde_json::json!({ "op": "sync", "from": have }));
+            }
+            if dm_have < dl {
+                sh.request(&serde_json::json!({ "op": "dsync", "from": dm_have, "auth": sh.auth }));
+            }
+            if !unknown.is_empty() && tick % 5 == 3 {
+                sh.request(&serde_json::json!({ "op": "names", "uids": unknown, "auth": sh.auth }));
             }
             let mut ping = header(PING, &room);
             ping.extend_from_slice(&now_us(t0).to_be_bytes());
@@ -737,44 +1105,7 @@ fn net_loop(
                 if sh.files.on_res(&v) {
                     continue;
                 }
-                let mut s = sh.state.lock().unwrap();
-                match v["op"].as_str() {
-                    Some("state") => {
-                        if let Ok(info) = serde_json::from_value::<ServerInfo>(v) {
-                            if info.latest > s.have() {
-                                sh.request(&serde_json::json!({ "op": "sync", "from": s.have() }));
-                            }
-                            // Our voice channel was deleted: leave voice.
-                            if s.voice_ch.is_some_and(|c| {
-                                !info.channels.iter().any(|x| x.id == c && x.voice)
-                            }) {
-                                s.voice_ch = None;
-                                sh.stop_mic();
-                            }
-                            s.server = Some(info);
-                        }
-                    }
-                    Some("msgs") => {
-                        let items: Vec<Msg> =
-                            serde_json::from_value(v["items"].clone()).unwrap_or_default();
-                        let fresh = s.add(&key, items);
-                        let mine: Vec<u64> = s.msgs[s.msgs.len() - fresh..]
-                            .iter()
-                            .filter(|m| m.uid == s.uid)
-                            .map(|m| m.cid)
-                            .collect();
-                        sh.outbox
-                            .lock()
-                            .unwrap()
-                            .retain(|r| !mine.contains(&r["cid"].as_u64().unwrap_or(0)));
-                        let latest = s.server.as_ref().map(|i| i.latest).unwrap_or(0);
-                        if fresh > 0 && s.have() < latest {
-                            sh.request(&serde_json::json!({ "op": "sync", "from": s.have() }));
-                        }
-                    }
-                    _ => {}
-                }
-                drop(s);
+                on_reply(sh, &key, v);
                 (sh.repaint)();
             }
             FDATA => sh.files.on_data(&key, &p[HEADER..]),
@@ -792,39 +1123,7 @@ fn net_loop(
                         let Ok(j) = serde_json::from_slice::<serde_json::Value>(body) else {
                             continue;
                         };
-                        let name: String = j["name"]
-                            .as_str()
-                            .unwrap_or("Amigo")
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .take(24)
-                            .collect();
-                        let muted = j["muted"].as_bool().unwrap_or(false);
-                        let vc = j["vc"].as_u64().map(|c| c as u32);
-                        // Only links we can open as a stream get a button.
-                        let stream = j["stream"]
-                            .as_str()
-                            .filter(|l| l.len() < 300 && crate::viewer::parse_link(l).is_ok())
-                            .map(String::from);
-                        let mut s = sh.state.lock().unwrap();
-                        match s.members.iter_mut().find(|m| m.ssrc == from) {
-                            Some(m) => {
-                                m.name = name;
-                                m.muted = muted;
-                                m.vc = vc;
-                                m.stream = stream;
-                                m.seen = Instant::now();
-                            }
-                            None => s.members.push(Member {
-                                ssrc: from,
-                                name,
-                                muted,
-                                last_voice: None,
-                                vc,
-                                stream,
-                                seen: Instant::now(),
-                            }),
-                        }
+                        on_hello(sh, from, &j);
                     }
                     BYE => {
                         sh.state.lock().unwrap().members.retain(|m| m.ssrc != from);
@@ -836,18 +1135,23 @@ fn net_loop(
                             continue;
                         }
                         let seq = u32::from_be_bytes(body[..4].try_into().unwrap());
-                        // Only voices from our own voice channel (and our own echo test).
-                        let same = {
+                        // Only voices from our own voice channel (and our own echo test), at
+                        // the volume we chose for that person.
+                        let gain = {
                             let s = sh.state.lock().unwrap();
-                            s.voice_ch.is_some()
-                                && (from == ssrc
-                                    || s.members
-                                        .iter()
-                                        .any(|m| m.ssrc == from && m.vc == s.voice_ch))
+                            let m = s.members.iter().find(|m| m.ssrc == from);
+                            match (s.voice_ch, m) {
+                                (None, _) => None,
+                                _ if from == ssrc => Some(1.0),
+                                (vc, Some(m)) if m.vc == vc => Some(
+                                    sh.gains.lock().unwrap().get(&m.uid).copied().unwrap_or(1.0),
+                                ),
+                                _ => None,
+                            }
                         };
-                        if !same {
+                        let Some(gain) = gain else {
                             continue;
-                        }
+                        };
                         let i = match peers.iter().position(|p| p.ssrc == from) {
                             Some(i) => i,
                             None => {
@@ -858,7 +1162,7 @@ fn net_loop(
                         let mut speaking = false;
                         for f in peers[i].receive(seq, &body[4..]) {
                             stereo.clear();
-                            stereo.extend(f.iter().flat_map(|x| [*x, *x]));
+                            stereo.extend(f.iter().flat_map(|x| [*x * gain, *x * gain]));
                             speaking |= rms(f) > SPEAKING_RMS;
                             playback.push_from(from, &stereo);
                         }
@@ -878,6 +1182,164 @@ fn net_loop(
         }
     }
     Ok(())
+}
+
+/// Someone's presence: name, voice channel, screen shares, profile.
+fn on_hello(sh: &Shared, from: u32, j: &serde_json::Value) {
+    let text = |k: &str, max: usize| -> String {
+        crate::community::clean(&j[k].as_str().unwrap_or("").replace('\n', " "), max)
+    };
+    let name = match text("name", 24) {
+        n if n.is_empty() => "Amigo".to_string(),
+        n => n,
+    };
+    let uid = j["uid"]
+        .as_str()
+        .filter(|u| crate::community::is_uid(u))
+        .unwrap_or("")
+        .to_string();
+    // Only links we can open as a stream get a button.
+    let link_ok = |l: &str| l.len() < 300 && crate::viewer::parse_link(l).is_ok();
+    let mut streams: Vec<(String, u32)> = j["ss"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(3)
+        .filter_map(|s| {
+            let l = s[0].as_str().filter(|l| link_ok(l))?;
+            Some((l.to_string(), s[1].as_u64().unwrap_or(0).min(99) as u32))
+        })
+        .collect();
+    if streams.is_empty() {
+        // An older app: one link, no audience count.
+        streams.extend(
+            j["stream"]
+                .as_str()
+                .filter(|l| link_ok(l))
+                .map(|l| (l.to_string(), 0)),
+        );
+    }
+    let st = match j["st"].as_str() {
+        Some(s @ ("idle" | "dnd" | "inv")) => s.to_string(),
+        _ => "on".to_string(),
+    };
+    let mut s = sh.state.lock().unwrap();
+    if !uid.is_empty() {
+        Arc::make_mut(&mut s.names).insert(uid.clone(), name.clone());
+    }
+    let i = match s.members.iter().position(|m| m.ssrc == from) {
+        Some(i) => i,
+        None => {
+            s.members.push(Member {
+                ssrc: from,
+                ..Default::default()
+            });
+            s.members.len() - 1
+        }
+    };
+    let m = &mut s.members[i];
+    (m.name, m.uid, m.streams, m.st) = (name, uid, streams, st);
+    m.muted = j["muted"].as_bool().unwrap_or(false);
+    m.vc = j["vc"].as_u64().map(|c| c as u32);
+    m.seen = Instant::now();
+    // Bio and picture come every few hellos; between them, keep what we have.
+    if j.get("bio").is_some() {
+        m.bio = text("bio", MAX_BIO);
+        m.av = serde_json::from_value::<crate::files::FileRef>(j["av"].clone())
+            .ok()
+            .filter(|f| f.fid().is_some() && f.is_image() && f.size <= 2 * 1024 * 1024);
+    }
+}
+
+/// A reply from the host (sealed text side).
+fn on_reply(sh: &Shared, key: &[u8; 32], v: serde_json::Value) {
+    let mut s = sh.state.lock().unwrap();
+    let dsync = |s: &State| {
+        sh.request(&serde_json::json!({ "op": "dsync", "from": s.dm_have, "auth": sh.auth }))
+    };
+    match v["op"].as_str() {
+        Some("state") => {
+            if let Ok(info) = serde_json::from_value::<ServerInfo>(v) {
+                if info.latest > s.have {
+                    sh.request(&serde_json::json!({ "op": "sync", "from": s.have }));
+                }
+                s.dl = info.dl;
+                if info.dl > s.dm_have {
+                    dsync(&s);
+                }
+                // Our voice channel was deleted: leave voice.
+                if s.voice_ch
+                    .is_some_and(|c| !info.channels.iter().any(|x| x.id == c && x.voice))
+                {
+                    s.voice_ch = None;
+                    s.voice_since = None;
+                    sh.stop_mic();
+                }
+                s.server = Some(info);
+            }
+        }
+        Some(op @ ("msgs" | "dms")) => {
+            let items: Vec<Msg> = serde_json::from_value(v["items"].clone()).unwrap_or_default();
+            // Our writes that made it into the history leave the outbox.
+            let mine: Vec<u64> = items
+                .iter()
+                .filter(|m| m.uid == s.uid)
+                .map(|m| m.cid)
+                .collect();
+            sh.outbox
+                .lock()
+                .unwrap()
+                .retain(|(_, r)| !mine.contains(&r["cid"].as_u64().unwrap_or(0)));
+            if op == "dms" {
+                s.add_dms(key, items, v["upto"].as_u64().unwrap_or(0));
+                if s.dm_have < s.dl {
+                    dsync(&s);
+                }
+            } else {
+                let fresh = s.add(key, items);
+                let latest = s.server.as_ref().map(|i| i.latest).unwrap_or(0);
+                if fresh > 0 && s.have < latest {
+                    sh.request(&serde_json::json!({ "op": "sync", "from": s.have }));
+                }
+            }
+        }
+        Some("dl") => {
+            s.dl = s.dl.max(v["latest"].as_u64().unwrap_or(0));
+            if s.dl > s.dm_have {
+                dsync(&s);
+            }
+        }
+        Some("me") => {
+            if let Ok(r) = serde_json::from_value(v) {
+                s.rel = r;
+            }
+        }
+        Some("mod") => {
+            s.owner = v["owner"].as_str().unwrap_or("").to_string();
+            s.smute = serde_json::from_value(v["smute"].clone()).unwrap_or_default();
+        }
+        Some("names") => {
+            if let Some(items) = v["items"].as_object() {
+                let names = Arc::make_mut(&mut s.names);
+                for (u, n) in items {
+                    if let (true, Some(n)) = (crate::community::is_uid(u), n.as_str()) {
+                        names.insert(u.clone(), crate::community::clean(n, 24));
+                    }
+                }
+            }
+        }
+        Some("refused") => {
+            let cid = v["cid"].as_u64().unwrap_or(0);
+            sh.outbox
+                .lock()
+                .unwrap()
+                .retain(|(_, r)| r["cid"].as_u64() != Some(cid));
+            let why =
+                crate::community::clean(v["why"].as_str().unwrap_or("Não foi entregue."), 120);
+            s.refused.push(why);
+        }
+        _ => {}
+    }
 }
 
 fn is(p: &[u8], kind: u8, room: &RoomId) -> bool {
@@ -1084,6 +1546,128 @@ fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait(what: &str, ok: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed() < Duration::from_secs(15), "timeout: {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A real host and two members on this PC: presence with checked ids, DMs, reactions,
+    /// edits, deletes, friends, blocks and server mute, all through the wire.
+    #[test]
+    fn social_end_to_end() {
+        let com = Arc::new(Mutex::new(crate::community::Community::default()));
+        // A broker nobody answers: members join directly, like the host's own app.
+        let host =
+            VoiceHost::start(47950, vec!["wss://127.0.0.1:9/mqtt".into()], com.clone()).unwrap();
+        let (code, local) = (host.code(), host.local_addr());
+        let join = |name: &str, auth: &str| {
+            let out: Speaker = Box::new(|_| {});
+            Voice::join(
+                &code,
+                name,
+                auth,
+                vec![],
+                Some(local),
+                Mic::Tone,
+                1.0,
+                Arc::new(|| {}),
+                Some(out),
+            )
+            .unwrap()
+        };
+        let (a, b) = (
+            join("Ana", "ana-secret-long-enough-1"),
+            join("Bia", "bia-secret-long-enough-1"),
+        );
+        let (au, bu) = (a.state().uid, b.state().uid);
+        com.lock().unwrap().owner = au.clone();
+        wait("each sees the other, with the id the host checked", || {
+            a.state()
+                .members
+                .iter()
+                .any(|m| m.uid == bu && m.name == "Bia")
+                && b.state().members.iter().any(|m| m.uid == au)
+        });
+        b.set_profile(Profile {
+            name: "Bia Nova".into(),
+            bio: "oi, eu sou a Bia".into(),
+            av: None,
+            st: "dnd".into(),
+        });
+        wait("new nick, bio and status", || {
+            a.state()
+                .members
+                .iter()
+                .any(|m| m.name == "Bia Nova" && m.bio == "oi, eu sou a Bia" && m.st == "dnd")
+        });
+
+        // Direct messages: only the two of them, then a reaction, an edit, a delete.
+        a.post(&Dest::Dm(bu.clone()), "só pra você");
+        wait("DM arrives", || {
+            b.state()
+                .dms
+                .iter()
+                .any(|l| l.text == "só pra você" && l.uid == au)
+        });
+        assert!(b.state().msgs.is_empty(), "never in a channel");
+        let seq = b.state().dms[0].seq;
+        b.react(seq, true, "👍");
+        wait("DM reaction", || {
+            a.state().dms[0].reacts == vec![("👍".to_string(), vec![bu.clone()])]
+        });
+        a.edit(seq, true, "editado");
+        wait("DM edit", || {
+            b.state().dms[0].text == "editado" && b.state().dms[0].edited
+        });
+        a.delete(seq, true);
+        wait("DM delete", || {
+            b.state().dms.is_empty() && a.state().dms.is_empty()
+        });
+
+        // A channel message: someone else can't edit it; its author can.
+        a.post(&Dest::Ch(1), "no canal");
+        wait("channel message", || {
+            b.state().msgs.iter().any(|l| l.text == "no canal")
+        });
+        let seq = b.state().msgs[0].seq;
+        b.edit(seq, false, "hackeado");
+        b.react(seq, false, "🔥");
+        wait("reaction", || a.state().msgs[0].reacts.len() == 1);
+        assert_eq!(a.state().msgs[0].text, "no canal", "only the author edits");
+        a.edit(seq, false, "no canal (corrigido)");
+        wait("edit", || b.state().msgs[0].text == "no canal (corrigido)");
+        b.react(seq, false, "🔥");
+        wait("reaction taken back", || {
+            a.state().msgs[0].reacts.is_empty()
+        });
+        a.delete(seq, false);
+        wait("delete", || {
+            b.state().msgs.is_empty() && b.state().deleted.contains(&seq)
+        });
+
+        // Friends, then a block: no friendship, no DMs.
+        a.friend("add", &bu);
+        wait("request", || b.state().rel.inc == vec![au.clone()]);
+        b.friend("accept", &au);
+        wait("friends", || a.state().rel.fr == vec![bu.clone()]);
+        b.friend("block", &au);
+        wait("blocked", || {
+            a.state().rel.fr.is_empty() && b.state().rel.bl == vec![au.clone()]
+        });
+        a.post(&Dest::Dm(bu.clone()), "oi?");
+        wait("DM refused", || a.state().refused.len() == 1);
+        assert!(b.state().dms.is_empty());
+
+        // Server mute: only the host's id can.
+        b.server_mute(&au, true);
+        a.server_mute(&bu, true);
+        wait("server-muted", || b.state().smute == vec![bu.clone()]);
+        assert!(!com.lock().unwrap().smute.contains(&au));
+    }
 
     #[test]
     fn opus_10ms_roundtrip_and_loss_concealment() {

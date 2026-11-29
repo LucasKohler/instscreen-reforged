@@ -362,11 +362,11 @@ fn voice_cli(a: &Args, host: bool) -> Result<()> {
                 v.set_voice(info.channels.iter().find(|c| c.voice).map(|c| c.id));
             }
             if let (Some(text), Some(ch)) = (&say, info.channels.iter().find(|c| !c.voice)) {
-                v.post(ch.id, text);
+                v.post(&voice::Dest::Ch(ch.id), text);
                 say = None;
             }
             if let (Some(path), Some(ch)) = (send.take(), info.channels.iter().find(|c| !c.voice)) {
-                v.send_file(ch.id, path, "anexo de teste".into());
+                v.send_file(voice::Dest::Ch(ch.id), path, "anexo de teste".into());
             }
         }
         for f in s.msgs.iter().filter_map(|m| m.file.as_ref()) {

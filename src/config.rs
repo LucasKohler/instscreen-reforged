@@ -16,6 +16,8 @@ pub enum AudioChoice {
     Auto,
     System,
     App(String),
+    /// Only these apps, mixed (older configs hold one `App`).
+    Apps(Vec<String>),
     Off,
 }
 
@@ -46,6 +48,22 @@ pub struct AppConfig {
     pub out_device: String,
     /// Link previews for our own messages (the site sees our IP, never our friends').
     pub link_previews: bool,
+    /// Our own bitrate for the chosen resolution (kbps); 0 = the preset's.
+    pub custom_kbps: u32,
+    /// Private stream: we accept each viewer (else anyone with the link gets in).
+    pub private_stream: bool,
+    /// Profile shown on servers; the picture is a local image, sent to each server we join.
+    pub bio: String,
+    pub avatar: String,
+    /// "on" | "idle" | "dnd" | "inv".
+    pub status: String,
+    /// Call volume per person by id (0..2), and who is muted for us only.
+    pub gains: std::collections::HashMap<String, f32>,
+    pub muted_for_me: Vec<String>,
+    /// DMs from people who aren't friends wait as requests (else they arrive like any DM).
+    pub dm_requests: bool,
+    /// People whose DM request we accepted.
+    pub dm_ok: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -70,6 +88,15 @@ impl Default for AppConfig {
             mic_device: String::new(),
             out_device: String::new(),
             link_previews: true,
+            custom_kbps: 0,
+            private_stream: false,
+            bio: String::new(),
+            avatar: String::new(),
+            status: "on".into(),
+            gains: Default::default(),
+            muted_for_me: vec![],
+            dm_requests: false,
+            dm_ok: vec![],
         }
     }
 }
@@ -103,6 +130,11 @@ impl AppConfig {
         c.preset = c.preset.min(crate::pipeline::Preset::ALL.len() - 1);
         c.max_viewers = c.max_viewers.clamp(1, 10);
         c.volume = c.volume.clamp(0.0, 1.0);
+        c.custom_kbps = c.custom_kbps.min(50_000);
+        c.gains.values_mut().for_each(|g| *g = g.clamp(0.0, 2.0));
+        if let AudioChoice::App(a) = &c.audio {
+            c.audio = AudioChoice::Apps(vec![a.clone()]);
+        }
         Some(c)
     }
 
