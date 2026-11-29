@@ -116,7 +116,7 @@ const P = new URLSearchParams(location.hash.slice(1));
 const TOKEN = P.get("t"), ROOM = P.get("s");
 const ICE = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }];
 const COLORS = ["#7C8CFF", "#3DDC97", "#FFB547", "#F472B6", "#38BDF8", "#C084FC"];
-let pc, dc, sender, micTrack = null, st = null, sel = 0, lines = [], me = "";
+let pc, dc, sender, micTrack = null, st = null, sel = 0, lines = [], me = "", rev = 0;
 
 function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch { return null; } }
 function auth() {
@@ -217,6 +217,9 @@ function render(s) {
   if (s.op !== "state" || !s.server) return;
   const first = !st; st = s;
   for (const l of s.lines) if (!lines.length || l.seq > lines[lines.length - 1].seq) lines.push(l);
+  // Edits and deletions of lines we already show.
+  for (const p of s.patch || []) { const i = lines.findIndex(l => l.seq === p.seq); if (i >= 0) { lines[i] = p; rev++; } }
+  if ((s.gone || []).length) { lines = lines.filter(l => !s.gone.includes(l.seq)); rev++; }
   if (first) show("app");
   const chans = s.server.channels;
   if (!chans.some(c => c.id === sel && !c.voice)) sel = (chans.find(c => !c.voice) || {}).id || 0;
@@ -266,7 +269,7 @@ function drawMsgs(changed) {
   const ch = st.server.channels.find(c => c.id === sel);
   $("chName").textContent = ch ? ch.name : "";
   $("draft").placeholder = ch ? `Conversar em #${ch.name}` : "";
-  const key = sel + ":" + lines.length;
+  const key = sel + ":" + lines.length + ":" + rev;
   if (!changed && key === drawn) return;
   drawn = key;
   const box = $("msgs"), atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
@@ -275,12 +278,13 @@ function drawMsgs(changed) {
   if (!mine.length && ch) { box.append(el("h2", "", "Bem-vindo a #" + ch.name), el("p", "muted", "Este é o começo do canal.")); }
   let prev = null;
   for (const l of mine) {
-    if (prev && prev.uid === l.uid && l.ts - prev.ts < 300) { box.append(txt("txt cont", l.text)); prev = l; continue; }
+    const t = l.edited ? l.text + " (editado)" : l.text;
+    if (prev && prev.uid === l.uid && l.ts - prev.ts < 300) { box.append(txt("txt cont", t)); prev = l; continue; }
     const row = el("div", "msg"), body = el("div"), head = el("div");
     head.append(el("span", "who", l.name));
     if (l.uid.startsWith("discord:")) head.append(el("span", "dc", "Discord"));
     head.append(el("span", "when", fmt(l.ts)));
-    body.append(head, txt("txt", l.text));
+    body.append(head, txt("txt", t));
     row.append(avatar(l.name, "big"), body); box.append(row); prev = l;
   }
   if (atEnd || changed) box.scrollTop = box.scrollHeight;

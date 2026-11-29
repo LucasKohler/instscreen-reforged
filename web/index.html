@@ -222,11 +222,12 @@ async function httpSignal(body) {
   return r.json();
 }
 
+let waitMsg = "";
 async function connect(name) {
   myName = name;
   cleanup();
   show("connecting");
-  $("connMsg").textContent = "Preparando conexão…";
+  $("connMsg").textContent = waitMsg || "Preparando conexão…";
   diag = { when: new Date().toISOString(), mode: ROOM ? "internet" : "lan", ua: navigator.userAgent };
   const t0 = performance.now();
   pc = new RTCPeerConnection({ iceServers: ICE });
@@ -243,9 +244,12 @@ async function connect(name) {
     await pc.setLocalDescription(await pc.createOffer());
     await waitGathering(pc, 2500);
     diag.local = candSummary(pc.localDescription.sdp);
-    $("connMsg").textContent = "Falando com quem transmite…";
+    $("connMsg").textContent = waitMsg || "Falando com quem transmite…";
     const body = { sdp: { type: "offer", sdp: pc.localDescription.sdp }, name, t: TOKEN };
     const res = ROOM ? await window.relaySignal(ROOM, TOKEN, body) : await httpSignal(body);
+    // Private stream: wait for the streamer to let us in, asking again every 3 s.
+    if (res.wait) { waitMsg = res.wait; cleanup(); $("connMsg").textContent = waitMsg; return setTimeout(() => connect(name), 3000); }
+    waitMsg = "";
     if (res.error) return fail("Não deu para entrar", res.error, [], JSON.stringify(res));
     diag.remote = candSummary(res.answer.sdp);
     await pc.setRemoteDescription(res.answer);

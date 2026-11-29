@@ -71,8 +71,10 @@ struct Bridge {
     feed_rx: Option<Receiver<Vec<f32>>>,
     dec: rusty_opus::OpusDecoder,
     pcm: Vec<f32>,
-    /// Lines already sent to the browser.
-    sent: usize,
+    /// Highest seq sent to the browser, the edit counter it has seen, deletions sent.
+    sent: u64,
+    edits: u64,
+    gone: usize,
 }
 
 impl Bridge {
@@ -87,6 +89,8 @@ impl Bridge {
             dec: rusty_opus::OpusDecoder::new(48_000, 1).expect("opus 48k mono"),
             pcm: vec![],
             sent: 0,
+            edits: 0,
+            gone: 0,
         }
     }
 
@@ -144,7 +148,7 @@ impl Bridge {
             }
             (Some("post"), Some(voice)) => {
                 if let (Some(ch), Some(text)) = (v["ch"].as_u64(), v["text"].as_str()) {
-                    voice.post(ch as u32, text);
+                    voice.post(&crate::voice::Dest::Ch(ch as u32), text);
                 }
             }
             (Some("voice"), Some(voice)) => voice.set_voice(v["ch"].as_u64().map(|c| c as u32)),
@@ -167,21 +171,35 @@ impl Bridge {
         }
     }
 
-    /// What the page shows, plus up to 120 new messages.
+    /// What the page shows, plus up to 120 new messages and the ones changed since last time.
     fn snapshot(&mut self) -> Option<Value> {
         let st = self.voice.as_ref()?.state();
-        let lines: Vec<Value> = st
-            .msgs
+        let line = |l: &crate::voice::Line| json!({ "seq": l.seq, "ch": l.ch, "uid": l.uid, "ts": l.ts, "name": l.name, "text": l.text, "edited": l.edited });
+        let start = st.msgs.partition_point(|l| l.seq <= self.sent);
+        let lines: Vec<Value> = st.msgs[start..].iter().take(120).map(line).collect();
+        self.sent = st.msgs[start..]
             .iter()
-            .skip(self.sent)
             .take(120)
-            .map(|l| json!({ "seq": l.seq, "ch": l.ch, "uid": l.uid, "ts": l.ts, "name": l.name, "text": l.text }))
-            .collect();
-        self.sent += lines.len();
+            .last()
+            .map_or(self.sent, |l| l.seq);
+        // Edited lines we already sent; a line edited before it was sent goes as is.
+        let patch: Vec<Value> = if st.edits > self.edits {
+            st.msgs[..start]
+                .iter()
+                .filter(|l| l.rev > self.edits)
+                .map(line)
+                .collect()
+        } else {
+            vec![]
+        };
+        self.edits = st.edits;
+        let gone = st.deleted[self.gone.min(st.deleted.len())..].to_vec();
+        self.gone = st.deleted.len();
         let members: Vec<Value> = st
             .members
             .iter()
-            .map(|m| json!({ "name": m.name, "vc": m.vc, "muted": m.muted, "speaking": m.speaking(), "stream": m.stream }))
+            .filter(|m| m.st != "inv" || m.vc.is_some())
+            .map(|m| json!({ "name": m.name, "vc": m.vc, "muted": m.muted, "speaking": m.speaking(), "stream": m.stream() }))
             .collect();
         let muted = self.voice.as_ref()?.muted.load(Relaxed);
         Some(json!({
@@ -193,6 +211,8 @@ impl Bridge {
             "me": { "uid": st.uid, "voice_ch": st.voice_ch, "speaking": st.me_speaking, "muted": muted },
             "ping": st.ping_ms,
             "lines": lines,
+            "patch": patch,
+            "gone": gone,
         }))
     }
 

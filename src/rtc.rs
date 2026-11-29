@@ -53,6 +53,11 @@ pub struct Hub {
     peers: Mutex<Vec<Peer>>,
     /// Names kicked this session: refused on (auto-)reconnect.
     banned: Mutex<Vec<String>>,
+    /// Private: only names the streamer accepted get in; the others wait in `pending`.
+    pub private: std::sync::atomic::AtomicBool,
+    allowed: Mutex<Vec<String>>,
+    /// Names knocking (and when they last asked): their viewer asks again every few seconds.
+    pending: Mutex<Vec<(String, Instant)>>,
     next_id: AtomicU64,
     pub max_peers: Mutex<usize>,
     /// Upload budget in kbps (0 = unknown, rely on BWE only).
@@ -72,6 +77,9 @@ impl Hub {
         Arc::new(Self {
             peers: Mutex::new(Vec::new()),
             banned: Mutex::new(Vec::new()),
+            private: Default::default(),
+            allowed: Mutex::new(Vec::new()),
+            pending: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             max_peers: Mutex::new(max_peers),
             upload_kbps: Mutex::new(upload_kbps),
@@ -132,6 +140,48 @@ impl Hub {
         });
     }
 
+    /// Private stream and `name` not accepted yet: keeps them in the waiting list and returns
+    /// what their viewer shows while it asks again. None: let them in.
+    pub fn knock(&self, name: &str) -> Option<String> {
+        let name = clean_name(name);
+        // Refused or kicked: accept_offer turns them away with the reason.
+        if !self.private.load(Relaxed)
+            || self.allowed.lock().unwrap().contains(&name)
+            || self.banned.lock().unwrap().contains(&name)
+        {
+            return None;
+        }
+        let mut p = self.pending.lock().unwrap();
+        p.retain(|(n, _)| *n != name);
+        if p.len() < 20 {
+            p.push((name, Instant::now()));
+        }
+        Some("Aguardando quem transmite aceitar você…".into())
+    }
+
+    /// Who is waiting to get in (a viewer that stopped asking for 10 s gave up).
+    pub fn pending(&self) -> Vec<String> {
+        let mut p = self.pending.lock().unwrap();
+        p.retain(|(_, t)| t.elapsed() < Duration::from_secs(10));
+        p.iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Accept (they get in on their next ask) or refuse (they are told, and stay out).
+    pub fn answer(&self, name: &str, accept: bool) {
+        self.pending.lock().unwrap().retain(|(n, _)| n != name);
+        let list = if accept { &self.allowed } else { &self.banned };
+        list.lock().unwrap().push(name.to_string());
+    }
+
+    /// Public or private. Going private keeps whoever is already watching.
+    pub fn set_private(&self, on: bool) {
+        if on {
+            let names = self.peers().into_iter().map(|p| p.name);
+            self.allowed.lock().unwrap().extend(names);
+        }
+        self.private.store(on, Relaxed);
+    }
+
     pub fn close_all(&self) {
         for p in self.peers.lock().unwrap().drain(..) {
             let _ = p.tx.send(Msg::Close);
@@ -159,7 +209,7 @@ impl Hub {
     /// Takes a browser SDP offer (JSON `{type, sdp}`), returns the answer JSON. Spawns the peer.
     pub fn accept_offer(self: &Arc<Self>, offer_json: &str, name: &str) -> Result<String> {
         if self.banned.lock().unwrap().contains(&clean_name(name)) {
-            bail!("Você foi removido desta transmissão.");
+            bail!("Quem transmite removeu ou recusou você nesta transmissão.");
         }
         if let Some(reason) = self.admission() {
             bail!(reason);

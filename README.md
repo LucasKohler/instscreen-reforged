@@ -17,9 +17,13 @@ Documentação do projeto: [PRD.md](PRD.md) (requisitos) e [METRICS.md](METRICS.
 ## Usar
 
 1. Abra `instscreen.exe`.
-2. Escolha **o que transmitir** (monitor ou janela), o **áudio** e a **qualidade**.
+2. Escolha **o que transmitir** (monitor, janela ou webcam), o **áudio** (sistema, só os apps que você marcar, ou nenhum) e a **qualidade** (um preset de resolução e bitrate, ou a resolução do preset com **Bitrate próprio**).
 3. Clique em **Iniciar transmissão** ou aperte **Ctrl + Shift + L**.
 4. Clique em **Copiar** e mande o link para os amigos.
+
+- **Várias telas ao mesmo tempo:** ao vivo, **Adicionar tela** põe mais um monitor, janela ou câmera no ar, cada um com o próprio link e a sua aba no topo (o upload medido é dividido entre elas).
+- **Quem pode entrar:** **Qualquer um com o link**, ou **Só quem eu aceitar** — quem abre o link espera ("Aguardando quem transmite aceitar você…") até você clicar em **Aceitar** ou **Recusar**. Ao trocar para privada, quem já assiste continua.
+- **Quantos assistem:** no indicador AO VIVO, na aba de cada tela e, no servidor, no selo AO VIVO do seu nome.
 
 ### Assistir pelo app (opcional)
 
@@ -44,8 +48,15 @@ O app fica no ícone da bandeja. O ícone fica vermelho enquanto está transmiti
 - **Barra da chamada, embaixo:** mutar, ensurdecer, testar minha voz (você se ouve passando pelo PC de quem hospeda, com o atraso real), transmitir a tela para a chamada, sair da voz; à direita, volume, **Áudio** (microfone, saída e sons) e sair do servidor.
 - **Transmitir a tela na chamada:** o botão abre a escolha de monitor ou janela; qualidade e áudio vêm da aba Transmitir. O áudio vai sem a própria chamada, para ninguém ouvir a própria voz de volta. Os amigos veem **AO VIVO** no seu nome; um clique (ou a faixa "está transmitindo · Assistir" no topo do chat) abre a sua tela no meio do servidor, com canais e pessoas à vista; **Chat** volta ao chat sem desconectar.
 - **Configurações** (engrenagem, só quem hospeda): nome do servidor, criar e excluir canais, trazer do Discord.
-- **Botão direito:** no nome do servidor (convidar, sons, prévia de links, mutar, sair), nos canais (entrar/sair da voz; quem hospeda exclui) e em quem está na voz (assistir a tela).
-- **Anexos:** botão **+** ou arraste para o chat (fotos, vídeos e arquivos de até 25 MB). Saem cifrados do seu PC; quem hospeda guarda só os pedaços cifrados (até 2 GB, os mais antigos saem). Fotos aparecem no chat; outros arquivos têm Baixar, Abrir (só mídia e documentos) e Mostrar na pasta. Por enquanto, só no app.
+- **Botão direito:** no nome do servidor (convidar, sons, prévia de links, mutar, sair), nos canais (entrar/sair da voz; quem hospeda exclui) e em qualquer pessoa: perfil, assistir as telas dela, mensagem direta, amizade, **volume só para você** (0–200%), **mutar para mim**, **mutar no servidor** (só quem hospeda: ninguém mais ouve aquela voz), bloquear e copiar o ID.
+- **Seu perfil** (sua foto na barra da chamada ou seu nome na lista): nome no servidor, foto (imagem de até 2 MB, enviada a cada servidor em que você entra), bio e status: **Online**, **Ausente**, **Não perturbe** (sem sons nem avisos) ou **Invisível** (some da lista; na voz, quem está no canal ainda te vê).
+- **Mensagens:** passe o mouse numa mensagem para **reagir**, **editar** (só as suas; aparece "(editado)") ou **apagar** (as suas; quem hospeda apaga qualquer uma do canal; o texto sai também do disco de quem hospeda). Clique numa reação para somar a sua ou tirar.
+- **Mensagens diretas:** em **Mensagem direta** no menu de alguém. Só vocês dois recebem (passam pelo PC de quem hospeda, como todo o texto). Em **Seu perfil → Mensagens diretas**, escolha **Qualquer pessoa** ou **Só com pedido** (mensagens de quem não é amigo ficam em **Pedidos de mensagem** até você aceitar).
+- **Amigos:** no topo da lista de canais. Peça amizade pelo menu de alguém ou pelo ID; aceite, recuse, desfaça, desbloqueie. Amigos, bloqueios e DMs ficam no servidor de quem hospeda (cada servidor tem os seus).
+- **Bloquear:** a pessoa some do chat, não te manda DM nem pedido de amizade, e a voz dela fica muda para você.
+- **Suas telas no servidor:** clique no seu nome AO VIVO no canal de voz (ou em **Ver** na faixa "Você está transmitindo") para ver a sua transmissão no meio do servidor; **Minhas telas** na barra da chamada adiciona ou para uma tela.
+- **Tempo da chamada:** ao lado do nome do canal de voz, na barra da chamada.
+- **Anexos:** botão **+** ou arraste para o chat (fotos, GIFs, vídeos e documentos de até 25 MB). Saem cifrados do seu PC; quem hospeda guarda só os pedaços cifrados (até 2 GB, os mais antigos saem). Fotos aparecem no chat (GIF: o primeiro quadro; clique para abrir animado), vídeos MP4 tocam ali mesmo; outros arquivos têm Baixar, Abrir (só mídia e documentos) e Mostrar na pasta. Por enquanto, só no app; pelo navegador dá para ler (edições e exclusões aparecem) e escrever, mas não reagir, editar, mandar DM ou gerenciar amigos.
 - **Links** viram clicáveis. Com **Prévia dos meus links** ligada, o seu app busca título e imagem do site e manda junto: o site vê o seu IP, os amigos nunca acessam o site.
 - **Áudio:** botão **Áudio** na barra da chamada para escolher microfone e saída (troca na hora); **ensurdecer** silencia a chamada e muta você; sons de notificação para mensagens, entradas e saídas (dá para desligar).
 - **Criptografia de ponta a ponta no texto:** cada mensagem é cifrada no app de quem escreve (AES-256-GCM, chave da sala). O `servidor.json` guarda só as caixas cifradas, e o token da sala fica protegido pelo DPAPI do Windows (só a conta do Windows de quem hospeda consegue ler).

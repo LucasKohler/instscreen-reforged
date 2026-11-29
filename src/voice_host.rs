@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::community::Community;
+use crate::community::{Community, To};
 use crate::relay::{Relay, RelayConfig, open, seal};
 use crate::session::Room;
 
@@ -231,6 +231,8 @@ impl VoiceHost {
         let mut threads = vec![];
         let key = room_key(&room.token);
         let store = Arc::new(Mutex::new(crate::files::Store::open()));
+        let uids = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let smute = Arc::new(Mutex::new(community.lock().unwrap().smute.clone()));
         for (i, s) in sockets.iter().enumerate() {
             let (s, all, fwd, stop, com) = (
                 s.clone(),
@@ -244,6 +246,8 @@ impl VoiceHost {
                 fwd,
                 com,
                 store: store.clone(),
+                uids: uids.clone(),
+                smute: smute.clone(),
                 key,
                 // One thread announces the server state, so members don't get it twice.
                 announce: i == 0,
@@ -369,6 +373,10 @@ struct Host {
     com: Arc<Mutex<Community>>,
     /// Attachments; None if the folder can't be created.
     store: Arc<Mutex<Option<crate::files::Store>>>,
+    /// The id each member's address signed in with (from the `auth` in its requests).
+    uids: Arc<Mutex<std::collections::HashMap<SocketAddr, String>>>,
+    /// Server-muted ids (copy of the community's, so voice never waits on the history lock).
+    smute: Arc<Mutex<Vec<String>>>,
     key: [u8; 32],
     announce: bool,
 }
@@ -397,6 +405,9 @@ impl Host {
             // Errors include Windows' ICMP "port unreachable" (WSAECONNRESET) after a peer leaves: keep going.
             if let Ok((n, src)) = sock.recv_from(&mut buf) {
                 let pkt = &buf[..n];
+                if self.dropped(src, pkt) {
+                    continue;
+                }
                 let out = self.fwd.lock().unwrap().route(Instant::now(), src, pkt);
                 for (dst, bytes) in out {
                     self.send(dst, &bytes);
@@ -416,6 +427,7 @@ impl Host {
                     f.expire(sweep);
                     f.members()
                 };
+                self.uids.lock().unwrap().retain(|a, _| members.contains(a));
                 if self.announce {
                     let info = self.com.lock().unwrap().info();
                     self.reply(&members, &info);
@@ -438,15 +450,52 @@ impl Host {
         {
             return self.reply(&[src], &r);
         }
-        let replies = self.com.lock().unwrap().handle(&req);
-        for (everyone, v) in replies {
-            let dst = if everyone {
-                self.fwd.lock().unwrap().members()
-            } else {
-                vec![src]
+        if let Some(a) = req["auth"].as_str().filter(|a| a.len() >= 16) {
+            self.uids
+                .lock()
+                .unwrap()
+                .insert(src, crate::community::uid(a));
+        }
+        let replies = {
+            let mut c = self.com.lock().unwrap();
+            let r = c.handle(&req);
+            *self.smute.lock().unwrap() = c.smute.clone();
+            r
+        };
+        for (to, v) in replies {
+            let dst = match to {
+                To::All => self.fwd.lock().unwrap().members(),
+                To::Me => vec![src],
+                To::Uid(u) => {
+                    let ids = self.uids.lock().unwrap();
+                    self.fwd
+                        .lock()
+                        .unwrap()
+                        .members()
+                        .into_iter()
+                        .filter(|a| ids.get(a) == Some(&u))
+                        .collect()
+                }
             };
             self.reply(&dst, &v);
         }
+    }
+
+    /// Presence must carry the id its sender signed in with (none: an older app, shown without
+    /// one); a server-muted member's voice goes nowhere.
+    fn dropped(&self, src: SocketAddr, pkt: &[u8]) -> bool {
+        if pkt.len() < HEADER || !matches!(pkt[1], HELLO | VOICE) {
+            return false;
+        }
+        let id = self.uids.lock().unwrap().get(&src).cloned();
+        if pkt[1] == VOICE {
+            return id.is_some_and(|u| self.smute.lock().unwrap().contains(&u));
+        }
+        let claimed = open(&self.key, &pkt[HEADER..])
+            .filter(|p| p.len() > 4)
+            .and_then(|p| serde_json::from_slice::<serde_json::Value>(&p[4..]).ok())
+            .and_then(|j| j["uid"].as_str().map(String::from));
+        claimed.is_some() && claimed != id
     }
 }
 
