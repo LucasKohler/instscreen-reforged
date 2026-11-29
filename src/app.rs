@@ -140,6 +140,8 @@ pub struct App {
     import_rx: Option<Receiver<Result<String, String>>>,
     import_status: Arc<Mutex<String>>,
     sound_watch: crate::sounds::Watcher,
+    /// On-screen notifications (text, when shown), newest last.
+    toasts: Vec<(String, Instant)>,
     /// Deafened: the room is silent for us and our mic is off.
     deaf: bool,
     /// "Transmitir na chamada" picker open.
@@ -351,6 +353,7 @@ impl App {
             import_rx: None,
             import_status: Arc::default(),
             sound_watch: Default::default(),
+            toasts: vec![],
             deaf: false,
             go_live: false,
             devices: None,
@@ -1540,8 +1543,19 @@ impl eframe::App for App {
                 self.error = Some(e);
                 self.leave_voice();
             } else {
-                for s in self.sound_watch.events(&st) {
-                    self.sound(s);
+                let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+                for e in self.sound_watch.events(&st) {
+                    self.sound(e.sound);
+                    // A message in the channel we are reading needs no banner.
+                    let reading = focused && self.tab == Tab::Voice && e.ch == Some(self.sel_ch);
+                    if !reading {
+                        self.toasts.push((e.text, Instant::now()));
+                    }
+                    if !focused {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                    }
                 }
                 // Our card shows "AO VIVO" while we share the screen in a voice channel.
                 v.set_stream(self.session.as_ref().and_then(|s| s.internet_link.clone()));
@@ -1636,10 +1650,41 @@ impl eframe::App for App {
                     Tab::Voice => self.voice_page(ui),
                 }
             });
+        self.toasts(ui.ctx());
     }
 }
 
 impl App {
+    /// Notification banners stacked at the top right, each for a few seconds.
+    fn toasts(&mut self, ctx: &egui::Context) {
+        const SHOW: Duration = Duration::from_secs(4);
+        self.toasts.retain(|t| t.1.elapsed() < SHOW);
+        let skip = self.toasts.len().saturating_sub(4);
+        self.toasts.drain(..skip);
+        if self.toasts.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("toasts"))
+            .anchor(egui::Align2::RIGHT_TOP, [-16.0, 16.0])
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                for (text, _) in &self.toasts {
+                    egui::Frame::new()
+                        .fill(S2)
+                        .stroke(Stroke::new(1.0, ACC))
+                        .corner_radius(10)
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_max_width(300.0);
+                            ui.label(RichText::new(text).color(TX));
+                        });
+                    ui.add_space(6.0);
+                }
+            });
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
     /// "Atualizar para vX": one click downloads, checks and restarts on the new version.
     fn update_button(&mut self, ui: &mut egui::Ui) {
         if let Some(rx) = &self.updating {
@@ -1879,44 +1924,7 @@ impl App {
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     card_title(ui, "Áudio", "O que os amigos vão ouvir.");
-                    ui.horizontal_wrapped(|ui| {
-                        let (auto_title, auto_sub) = if self.discord {
-                            ("Sistema sem o Discord", "Sua voz do Discord não vaza")
-                        } else {
-                            ("Todo o sistema", "Tudo que você ouve")
-                        };
-                        let opts: [(AudioChoice, &str, &str); 3] = [
-                            (AudioChoice::Auto, auto_title, auto_sub),
-                            (
-                                AudioChoice::App(self.apps.first().cloned().unwrap_or_default()),
-                                "Só um app",
-                                "Ex.: só o jogo",
-                            ),
-                            (AudioChoice::Off, "Sem áudio", "Só vídeo"),
-                        ];
-                        for (c, t, s) in opts {
-                            let sel = std::mem::discriminant(&self.cfg.audio)
-                                == std::mem::discriminant(&c)
-                                || (matches!(c, AudioChoice::Auto)
-                                    && self.cfg.audio == AudioChoice::System);
-                            if choice(ui, sel, t, s, Thumb::None, col).clicked() && !sel {
-                                self.cfg.audio = c;
-                            }
-                        }
-                    });
-                    if let AudioChoice::App(exe) = &mut self.cfg.audio {
-                        ui.horizontal(|ui| {
-                            ui.label(muted("App", 13.0));
-                            egui::ComboBox::from_id_salt("app")
-                                .width(ui.available_width())
-                                .selected_text(exe.as_str())
-                                .show_ui(ui, |ui| {
-                                    for a in &self.apps {
-                                        ui.selectable_value(exe, a.clone(), a.as_str());
-                                    }
-                                });
-                        });
-                    }
+                    self.audio_picker(ui, col);
                 });
                 ui.add_space(4.0);
 
@@ -2816,6 +2824,46 @@ impl App {
         }
     }
 
+    /// Audio options (whole system / one app / none) plus the app list; shared by both pickers.
+    fn audio_picker(&mut self, ui: &mut egui::Ui, col: f32) {
+        ui.horizontal_wrapped(|ui| {
+            let (auto_title, auto_sub) = if self.discord {
+                ("Sistema sem o Discord", "Sua voz do Discord não vaza")
+            } else {
+                ("Todo o sistema", "Tudo que você ouve")
+            };
+            let opts: [(AudioChoice, &str, &str); 3] = [
+                (AudioChoice::Auto, auto_title, auto_sub),
+                (
+                    AudioChoice::App(self.apps.first().cloned().unwrap_or_default()),
+                    "Só um app",
+                    "Ex.: só o jogo",
+                ),
+                (AudioChoice::Off, "Sem áudio", "Só vídeo"),
+            ];
+            for (c, t, s) in opts {
+                let sel = std::mem::discriminant(&self.cfg.audio) == std::mem::discriminant(&c)
+                    || (matches!(c, AudioChoice::Auto) && self.cfg.audio == AudioChoice::System);
+                if choice(ui, sel, t, s, Thumb::None, col).clicked() && !sel {
+                    self.cfg.audio = c;
+                }
+            }
+        });
+        if let AudioChoice::App(exe) = &mut self.cfg.audio {
+            ui.horizontal(|ui| {
+                ui.label(muted("App", 13.0));
+                egui::ComboBox::from_id_salt(ui.make_persistent_id("app"))
+                    .width(ui.available_width())
+                    .selected_text(exe.as_str())
+                    .show_ui(ui, |ui| {
+                        for a in &self.apps {
+                            ui.selectable_value(exe, a.clone(), a.as_str());
+                        }
+                    });
+            });
+        }
+    }
+
     /// "Transmitir na chamada": pick a monitor or a window, then go live for the voice channel.
     fn go_live_window(&mut self, ctx: &egui::Context) {
         if !self.go_live {
@@ -2882,9 +2930,12 @@ impl App {
                             }
                         });
                 }
+                ui.add_space(6.0);
+                ui.label(muted("Áudio", 13.0));
+                self.audio_picker(ui, col);
                 ui.label(muted(
                     format!(
-                        "Qualidade e áudio: os da aba Transmitir ({}).",
+                        "Qualidade: a da aba Transmitir ({}).",
                         Preset::ALL[self.cfg.preset].0
                     ),
                     12.0,
