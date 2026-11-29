@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use str0m::bwe::{Bitrate, BweKind};
+use str0m::bwe::BweKind;
 use str0m::change::SdpOffer;
 use str0m::format::Codec;
 use str0m::media::{MediaKind, MediaTime, Mid, Pt};
@@ -215,12 +215,12 @@ impl Hub {
             bail!(reason);
         }
         let offer: SdpOffer = serde_json::from_str(offer_json).context("oferta SDP inválida")?;
-        let preset = *self.preset_kbps.lock().unwrap();
+        // No BWE: its pacer queues up to ~2 s when the encoder overshoots the estimate. We prefer loss to lag.
         let mut rtc = RtcConfig::new()
             .clear_codecs()
             .enable_h264(true)
             .enable_opus(true, false)
-            .enable_bwe(Some(Bitrate::kbps(preset as u64)))
+            .enable_bwe(None)
             .set_stats_interval(Some(Duration::from_secs(1)))
             .build(Instant::now());
 
