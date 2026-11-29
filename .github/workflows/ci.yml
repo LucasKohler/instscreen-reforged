@@ -1,0 +1,16 @@
+# Runs the tests on master and PRs. Built in release so the cache it saves on master
+# is the same one release.yml restores (a tag build can only read master's cache).
+name: ci
+on:
+  push:
+    branches: [master]
+  pull_request:
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+      - run: cargo test --release --locked
