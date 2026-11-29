@@ -21,6 +21,7 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 | 2026-11-28 | Privacidade | Token da sala fora do log de início da transmissão | P | feito `b6fa407` |
 | 2026-11-28 | Privacidade | Tópico MQTT com o id da sala em claro (quem assina `instscreen/#` vê quando salas aleatórias estão ativas) | M | aberto, baixo |
 | 2026-11-28 | Visual | Cortes e sobreposições (lobby, painel de voz, player estreito, janelas, textos longos, tamanho mínimo) | M | feito `4f30998` |
+| 2026-11-28 | Confiabilidade | config.json com BOM ou ilegível não apaga mais a identidade (auth) | P | feito `40a002a` |
 | 2026-11-28 | Servidor / moderação | Expulsar e banir membro (host) | M | aberto, prioridade 1 |
 | 2026-11-28 | Servidor / UX | Volume por pessoa e "silenciar para mim" | M | aberto, prioridade 2 |
 | 2026-11-28 | Servidor / UX | Perfil: nome, cor do avatar, mic/saída, sons | M | aberto, prioridade 3 |
