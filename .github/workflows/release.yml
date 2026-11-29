@@ -11,6 +11,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      # Restores the deps that ci.yml compiled on master, so only instscreen itself rebuilds.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
       - run: cargo build --release --locked
       - run: gh release create "$env:GITHUB_REF_NAME" target/release/instscreen.exe --generate-notes
         env:
