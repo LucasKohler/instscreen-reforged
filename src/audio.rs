@@ -307,6 +307,50 @@ pub fn root_pid(exe: &str) -> Option<u32> {
         .map(|(p, _, _)| *p)
 }
 
+/// Processes Windows would wrongly count as `pid`'s children. Process loopback picks "the app
+/// and its children" by recorded parent pid, even a dead parent's: when the game reuses the pid
+/// of, say, explorer's long-gone parent, "só o jogo" captures the whole system. A real child is
+/// always born after its parent; one born before is an orphan of the pid's previous owner.
+pub fn adopted(pid: u32) -> Vec<String> {
+    adopted_in(&processes(), birth, pid)
+}
+
+fn adopted_in(
+    ps: &[(u32, u32, String)],
+    birth: impl Fn(u32) -> Option<u64>,
+    pid: u32,
+) -> Vec<String> {
+    let mut tree = vec![pid];
+    let mut fake = vec![];
+    while let Some(p) = tree.pop() {
+        let Some(born) = birth(p) else { continue };
+        for (c, _, name) in ps.iter().filter(|(c, parent, _)| *parent == p && *c != p) {
+            match birth(*c) {
+                Some(b) if b < born => fake.push(name.clone()),
+                _ => tree.push(*c),
+            }
+        }
+    }
+    fake.sort();
+    fake.dedup();
+    fake
+}
+
+/// Process creation time (FILETIME ticks), if we may ask.
+fn birth(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let [mut c, mut e, mut k, mut u] = [FILETIME::default(); 4];
+        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
+    }
+}
+
 pub fn discord_pid() -> Option<u32> {
     ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"]
         .iter()
@@ -389,5 +433,102 @@ mod device_tests {
                     .all(|(id, name)| !id.is_empty() && !name.is_empty())
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+
+    /// Peak sample captured in ~2 s with `mode`.
+    fn peak(mode: AudioMode) -> f32 {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let (client, event) = open_client(&mode).unwrap();
+            let cap: IAudioCaptureClient = client.GetService().unwrap();
+            client.Start().unwrap();
+            let t = Instant::now();
+            let mut peak = 0f32;
+            while t.elapsed() < Duration::from_secs(2) {
+                let _ = WaitForSingleObject(event, 20);
+                while cap.GetNextPacketSize().unwrap() > 0 {
+                    let (mut d, mut f, mut fl) = (std::ptr::null_mut(), 0u32, 0u32);
+                    cap.GetBuffer(&mut d, &mut f, &mut fl, None, None).unwrap();
+                    if fl & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) == 0 && !d.is_null() {
+                        for s in std::slice::from_raw_parts(d as *const f32, f as usize * 2) {
+                            peak = peak.max(s.abs());
+                        }
+                    }
+                    cap.ReleaseBuffer(f).unwrap();
+                }
+            }
+            let _ = client.Stop();
+            peak
+        }
+    }
+
+    fn ps(cmd: &str) -> std::process::Child {
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", cmd])
+            .spawn()
+            .unwrap()
+    }
+
+    /// "Só um app" hears that app only, and Windows still counts an orphan as the child of
+    /// its dead parent's pid (the reason `adopted` exists).
+    #[test]
+    #[ignore] // plays sound out loud
+    fn app_mode_isolation() {
+        let mut player = ps(
+            "(New-Object Media.SoundPlayer 'C:/Windows/Media/Alarm01.wav').PlayLooping(); Start-Sleep 12",
+        );
+        let mut idle = ps("Start-Sleep 12");
+        std::thread::sleep(Duration::from_secs(3));
+        let other = peak(AudioMode::App {
+            pid: idle.id(),
+            name: "idle".into(),
+        });
+        let it = peak(AudioMode::App {
+            pid: player.id(),
+            name: "ps".into(),
+        });
+        let _ = (player.kill(), idle.kill());
+        let mut a = ps(
+            "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',\"(New-Object Media.SoundPlayer 'C:/Windows/Media/Alarm02.wav').PlayLooping(); Start-Sleep 8\"",
+        );
+        let dead = a.id();
+        let _ = a.wait();
+        std::thread::sleep(Duration::from_secs(2));
+        let orphan = peak(AudioMode::App {
+            pid: dead,
+            name: "dead".into(),
+        });
+        eprintln!("other={other} app={it} orphan-under-dead-pid={orphan}");
+        assert!(it > 0.01 && other < 0.001);
+        assert!(
+            orphan > 0.01,
+            "Windows no longer adopts orphans: `adopted` can go"
+        );
+    }
+
+    #[test]
+    fn adopted_spots_fake_children_only() {
+        let mut child = ps("Start-Sleep 5");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            adopted(std::process::id()).is_empty(),
+            "a real child isn't adopted"
+        );
+        let _ = child.kill();
+        // 9 reused the pid of 1's dead parent: 1 and its child 2 are fake, 10 is real.
+        let ps = [
+            (1, 9, "explorer.exe"),
+            (2, 1, "firefox.exe"),
+            (10, 9, "launcher.exe"),
+        ]
+        .map(|(p, pp, n)| (p, pp, n.to_string()));
+        let birth = |p| Some([0, 100, 200, 0, 0, 0, 0, 0, 0, 500, 600][p as usize]);
+        assert_eq!(adopted_in(&ps, birth, 9), ["explorer.exe"]);
+        assert!(adopted_in(&ps, birth, 10).is_empty());
     }
 }
