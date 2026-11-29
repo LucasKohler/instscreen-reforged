@@ -25,6 +25,8 @@ Documentação do projeto: [PRD.md](PRD.md) (requisitos) e [METRICS.md](METRICS.
 
 Quem tem o `instscreen.exe` pode assistir sem navegador: abra a aba **Assistir**, cole o link e clique em **Assistir**. É o mesmo link da página; quem transmite não precisa mudar nada. Tela cheia com **F11** ou duplo clique.
 
+**Várias telas ao mesmo tempo:** no player, o botão **+** abre mais um link (no servidor, é só clicar em outra pessoa AO VIVO). A tela em foco fica grande e as outras ficam em miniatura à direita; clique numa miniatura para focar nela, ou no **×** para parar de assistir. Só a tela em foco tem som.
+
 Também dá para abrir direto pelo terminal: `instscreen watch "<link>"`.
 
 O app fica no ícone da bandeja. O ícone fica vermelho enquanto está transmitindo. Fechar a janela só a esconde; para sair, use **Sair** no menu da bandeja.

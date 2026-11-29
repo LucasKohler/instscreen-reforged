@@ -116,9 +116,14 @@ pub struct App {
     hist: VecDeque<Sample>,
     hist_at: Instant,
     // native viewer
-    watch: Option<Watch>,
+    /// Every screen being watched; `focus` is the one shown big (the others are tiles).
+    watches: Vec<Stream>,
+    focus: usize,
+    /// GL textures of closed streams, reused by the next one (they can't be freed off the GL thread).
+    spare_views: Vec<VideoView>,
+    /// Watch tab: show the link form over a live player, to add one more screen.
+    adding: bool,
     watch_link: String,
-    video: VideoView,
     fullscreen: bool,
     show_stats: bool,
     last_move: Instant,
@@ -156,6 +161,12 @@ pub struct App {
     update: Arc<Mutex<Option<crate::update::Release>>>,
     updating: Option<Receiver<Result<(), String>>>,
     update_err: Option<String>,
+}
+
+struct Stream {
+    link: String,
+    watch: Watch,
+    view: VideoView,
 }
 
 /// Empties the working set (pages go to the standby list; nothing is lost). M5.4.
@@ -331,9 +342,11 @@ impl App {
             },
             hist: VecDeque::new(),
             hist_at: Instant::now(),
-            watch: None,
+            watches: Vec::new(),
+            focus: 0,
+            spare_views: Vec::new(),
+            adding: false,
             watch_link: watch_link.clone().unwrap_or_default(),
-            video: VideoView::default(),
             fullscreen: false,
             show_stats: false,
             last_move: Instant::now(),
@@ -533,27 +546,67 @@ impl App {
         };
         self.cfg.save();
         let c = ctx.clone();
+        let link = self.watch_link.trim().to_string();
         match Watch::start(
-            &self.watch_link,
+            &link,
             &name,
             self.cfg.brokers.clone(),
             self.cfg.volume,
             Arc::new(move || c.request_repaint()),
         ) {
-            Ok(w) => {
-                self.watch = Some(w);
+            Ok(watch) => {
+                // Same link again ("Tentar de novo"): replace it in place.
+                if let Some(i) = self.watches.iter().position(|s| s.link == link) {
+                    self.close_stream(i);
+                }
+                let view = self.spare_views.pop().unwrap_or_default();
+                self.watches.push(Stream { link, watch, view });
+                self.set_focus(self.watches.len() - 1);
+                self.adding = false;
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
     }
 
+    /// Shows stream `i` big. Only the focused screen is heard, so several at once don't mix.
+    fn set_focus(&mut self, i: usize) {
+        self.focus = i;
+        for (j, s) in self.watches.iter().enumerate() {
+            s.watch.set_volume(if j == i { self.cfg.volume } else { 0.0 });
+        }
+    }
+
+    fn focused(&self) -> Option<&Stream> {
+        self.watches.get(self.focus)
+    }
+
+    fn close_stream(&mut self, i: usize) {
+        let s = self.watches.remove(i);
+        self.spare_views.push(s.view);
+        let f = if self.focus > i { self.focus - 1 } else { self.focus };
+        self.set_focus(f.min(self.watches.len().saturating_sub(1)));
+    }
+
+    /// Leaves the focused stream; the next one takes its place.
     fn stop_watch(&mut self, ctx: &egui::Context) {
-        self.watch = None;
-        if self.fullscreen {
+        if self.focus < self.watches.len() {
+            self.close_stream(self.focus);
+        }
+        if self.fullscreen && self.watches.is_empty() {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
+    }
+
+    /// Name of who shares `link` in the server, if we know.
+    fn stream_name(&self, link: &str) -> Option<String> {
+        let v = self.voice.as_ref()?;
+        v.state()
+            .members
+            .into_iter()
+            .find(|m| m.stream.as_deref() == Some(link))
+            .map(|m| m.name)
     }
 
     fn set_window_visible(&mut self, ctx: &egui::Context, v: bool) {
@@ -1480,7 +1533,7 @@ impl eframe::App for App {
                 Cmd::Quit => {
                     self.quitting = true;
                     self.stop();
-                    self.watch = None;
+                    self.watches.clear();
                     self.leave_voice();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -1530,9 +1583,8 @@ impl eframe::App for App {
         // The stream ended while in full screen: give the window back.
         if self.fullscreen
             && !self
-                .watch
-                .as_ref()
-                .is_some_and(|w| w.phase() == Phase::Live)
+                .focused()
+                .is_some_and(|s| s.watch.phase() == Phase::Live)
         {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -1586,9 +1638,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let watching_live = self
-            .watch
-            .as_ref()
-            .is_some_and(|w| w.phase() == Phase::Live);
+            .focused()
+            .is_some_and(|s| s.watch.phase() == Phase::Live);
         if !(watching_live && self.fullscreen) {
             egui::Panel::left("nav")
                 .resizable(false)
@@ -1602,7 +1653,7 @@ impl eframe::App for App {
                 .show(ui, |ui| self.sidebar(ui));
         }
         // Full screen from the server shows only the video too.
-        let in_player = (self.tab == Tab::Watch
+        let in_player = ((self.tab == Tab::Watch && !self.adding)
             || (self.tab == Tab::Voice && self.stage && self.fullscreen))
             && watching_live;
         let in_server = self.tab == Tab::Voice && self.voice.is_some();
@@ -1773,7 +1824,7 @@ impl App {
                                 ));
                             }
                             None => {
-                                let watching = self.watch.is_some();
+                                let watching = !self.watches.is_empty();
                                 ui.horizontal(|ui| {
                                     let (r, _) =
                                         ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
@@ -1810,7 +1861,7 @@ impl App {
         if nav(ui, self.tab == Tab::Share, I_BROADCAST, "Transmitir", live).clicked() {
             self.tab = Tab::Share;
         }
-        let watching = self.watch.is_some().then_some(("", OK));
+        let watching = (!self.watches.is_empty()).then_some(("", OK));
         if nav(ui, self.tab == Tab::Watch, I_TV, "Assistir", watching).clicked() {
             self.tab = Tab::Watch;
         }
@@ -2224,7 +2275,7 @@ impl App {
     }
 
     fn watch_page(&mut self, ui: &mut egui::Ui) {
-        let phase = self.watch.as_ref().map(|w| w.phase());
+        let phase = self.focused().map(|s| s.watch.phase()).filter(|_| !self.adding);
         match phase {
             Some(Phase::Connecting(msg)) => {
                 ui.vertical_centered(|ui| {
@@ -2301,8 +2352,10 @@ impl App {
                         .inner
                         .clicked()
                     {
-                        self.watch = None;
                         self.start_watch(ui.ctx());
+                    }
+                    if self.adding && ghost(ui, "Voltar à tela", 38.0).clicked() {
+                        self.adding = false;
                     }
                 });
                 ui.add_space(8.0);
@@ -2409,7 +2462,7 @@ impl App {
                 )
                 .show(ui, |ui| self.member_list(ui, &st));
         }
-        if self.stage && self.watch.is_some() {
+        if self.stage && !self.watches.is_empty() {
             self.stage_view(ui);
         } else {
             egui::Frame::new()
@@ -2528,12 +2581,11 @@ impl App {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 4.0, LIVE);
-                    let phase = self.watch.as_ref().map(|w| w.phase());
+                    let phase = self.focused().map(|s| s.watch.phase());
+                    let who = self.focused().and_then(|s| self.stream_name(&s.link));
                     let txt = match &phase {
-                        Some(Phase::Live) => match self.voice.as_ref().and_then(|v| {
-                            v.state().members.into_iter().find(|m| m.stream.as_deref() == Some(self.watch_link.as_str()))
-                        }) {
-                            Some(m) => format!("Tela de {}", m.name),
+                        Some(Phase::Live) => match who {
+                            Some(n) => format!("Tela de {n}"),
                             None => "Assistindo a tela".to_string(),
                         },
                         Some(Phase::Ended { title, .. }) => title.clone(),
@@ -2547,7 +2599,7 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ghost(ui, "\u{E711}  Parar", 30.0).on_hover_text("Parar de assistir").clicked() {
                             self.stop_watch(ui.ctx());
-                            self.stage = false;
+                            self.stage = !self.watches.is_empty(); // the next screen takes its place
                         }
                         if ghost(ui, "\u{E8BD}  Chat", 30.0)
                             .on_hover_text(
@@ -2560,7 +2612,7 @@ impl App {
                     });
                 });
             });
-        if self.watch.is_none() {
+        if self.watches.is_empty() {
             return;
         }
         egui::Frame::new().fill(Color32::BLACK).show(ui, |ui| {
@@ -3512,12 +3564,12 @@ impl App {
     }
 
     fn watch_stream(&mut self, ctx: &egui::Context, link: String) {
-        // Already watching this screen (went back to the chat): just show it again.
-        if self.watch.is_some() && self.watch_link == link {
+        // Already watching this screen: just bring it to the front.
+        if let Some(i) = self.watches.iter().position(|s| s.link == link) {
+            self.set_focus(i);
             self.stage = true;
             return;
         }
-        self.watch = None;
         self.watch_link = link;
         self.start_watch(ctx);
         self.stage = true; // shown inside the server, next to the channels and people
@@ -3619,12 +3671,13 @@ impl App {
 
     /// Full-bleed video with auto-hiding controls.
     fn player(&mut self, ui: &mut egui::Ui) {
-        let Some(w) = &self.watch else { return };
+        let Some(s) = self.watches.get(self.focus) else { return };
+        let (w, view) = (&s.watch, s.view.clone());
         let full = ui.max_rect();
         let st = w.stats.lock().unwrap().clone();
         let rect = crate::video::fit(full, st.w, st.h);
         let resp = ui.interact(full, ui.scope_id().with("video"), Sense::click());
-        self.video.paint(ui, rect, w.frame.clone());
+        view.paint(ui, rect, w.frame.clone());
 
         let (moved, f11, esc) = ui.input(|i| {
             (
@@ -3644,7 +3697,7 @@ impl App {
         if !show_ui && self.fullscreen {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         }
-        if let Some(e) = self.video.error() {
+        if let Some(e) = view.error() {
             ui.painter().text(
                 full.center(),
                 Align2::CENTER_CENTER,
@@ -3740,6 +3793,13 @@ impl App {
                 if ghost(ui, "Sair", 38.0).clicked() {
                     leave = true;
                 }
+                if self.tab == Tab::Watch
+                    && ghost(ui, "\u{E710}", 38.0)
+                        .on_hover_text("Assistir mais uma tela")
+                        .clicked()
+                {
+                    self.adding = true;
+                }
                 let (fs_icon, fs_text) = if self.fullscreen {
                     ("\u{E73F}", "\u{E73F}  Sair da tela cheia")
                 } else {
@@ -3768,6 +3828,7 @@ impl App {
                 }
             });
         }
+        self.tiles(ui, full);
         if toggle_fs {
             self.fullscreen = if esc { false } else { !self.fullscreen };
             ui.ctx()
@@ -3776,6 +3837,76 @@ impl App {
         if leave {
             self.cfg.save();
             self.stop_watch(ui.ctx());
+        }
+    }
+    /// The other screens being watched, small on the right of the player. Click one to
+    /// focus it; × leaves it.
+    fn tiles(&mut self, ui: &mut egui::Ui, full: Rect) {
+        if self.watches.len() < 2 {
+            return;
+        }
+        let tw = (full.width() * 0.22).clamp(120.0, 240.0);
+        let size = vec2(tw, tw * 9.0 / 16.0);
+        let mut pos = pos2(full.right() - 12.0 - size.x, full.top() + 12.0);
+        let (mut focus, mut close) = (None, None);
+        for (i, s) in self.watches.iter().enumerate() {
+            if i == self.focus {
+                continue;
+            }
+            if pos.y + size.y > full.bottom() - 80.0 {
+                break; // no room left above the controls
+            }
+            let r = Rect::from_min_size(pos, size);
+            pos.y += size.y + 8.0;
+            let p = ui.painter();
+            p.rect_filled(r, 8, Color32::BLACK);
+            let st = s.watch.stats.lock().unwrap().clone();
+            s.view.paint(ui, crate::video::fit(r, st.w, st.h), s.watch.frame.clone());
+            let resp = ui.interact(r, ui.scope_id().with(("tile", &s.link)), Sense::click());
+            let p = ui.painter();
+            p.rect_stroke(
+                r,
+                8,
+                Stroke::new(1.0, if resp.hovered() { ACC_HI } else { LINE }),
+                egui::StrokeKind::Inside,
+            );
+            let name = self.stream_name(&s.link).unwrap_or_else(|| format!("Tela {}", i + 1));
+            let label = match s.watch.phase() {
+                Phase::Live if st.w > 0 => name,
+                Phase::Ended { title, .. } => format!("{name} · {title}"),
+                _ => format!("{name} · conectando…"),
+            };
+            let bar = Rect::from_min_max(pos2(r.left(), r.bottom() - 22.0), r.max);
+            p.rect_filled(bar, 0, Color32::from_rgba_unmultiplied(5, 6, 8, 170));
+            p.text(
+                pos2(bar.left() + 8.0, bar.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(12.0),
+                TX,
+            );
+            let x = Rect::from_min_size(pos2(r.right() - 26.0, r.top() + 4.0), vec2(22.0, 22.0));
+            let xr = ui.interact(x, ui.scope_id().with(("tile-x", &s.link)), Sense::click());
+            if resp.hovered() || xr.hovered() {
+                ui.painter().circle_filled(x.center(), 11.0, Color32::from_rgba_unmultiplied(5, 6, 8, 200));
+                ui.painter().text(
+                    x.center(),
+                    Align2::CENTER_CENTER,
+                    "\u{E711}",
+                    FontId::new(10.0, icons()),
+                    TX,
+                );
+            }
+            if xr.on_hover_text("Parar de assistir esta tela").clicked() {
+                close = Some(i);
+            } else if resp.on_hover_text("Focar esta tela").clicked() {
+                focus = Some(i);
+            }
+        }
+        if let Some(i) = close {
+            self.close_stream(i);
+        } else if let Some(i) = focus {
+            self.set_focus(i);
         }
     }
 }
