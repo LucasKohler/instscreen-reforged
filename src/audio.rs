@@ -294,8 +294,8 @@ fn run(clients: Vec<(IAudioClient, HANDLE)>, hub: Arc<Hub>, stop: &AtomicBool) -
         if qs.iter().all(|q| q.is_empty()) && last_emit.elapsed() > Duration::from_millis(30) {
             qs[0].extend(std::iter::repeat_n(0.0, cushion));
         }
-        // Drift guard: never let more than 200 ms pile up (latency over completeness).
-        for pcm in qs.iter_mut().filter(|q| q.len() > need * 10) {
+        // Drift guard: never let more than 100 ms pile up (latency over completeness).
+        for pcm in qs.iter_mut().filter(|q| q.len() > need * 5) {
             let excess = pcm.len() - need * 2;
             pcm.drain(..excess - excess % need);
         }

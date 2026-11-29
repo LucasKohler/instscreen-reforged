@@ -161,7 +161,11 @@ async function connect() {
   pc = new RTCPeerConnection({ iceServers: ICE });
   dc = pc.createDataChannel("srv");
   sender = pc.addTransceiver("audio", { direction: "sendrecv" }).sender;
-  pc.ontrack = e => { $("remote").srcObject = new MediaStream([e.track]); };
+  pc.ontrack = e => {
+    $("remote").srcObject = new MediaStream([e.track]);
+    // Smallest jitter buffer the browser allows: voice favors latency over smoothness.
+    try { if ("jitterBufferTarget" in e.receiver) e.receiver.jitterBufferTarget = 0; } catch {}
+  };
   dc.onopen = () => { send({ op: "hello", name: me, auth: auth() }); };
   dc.onmessage = e => { try { render(JSON.parse(e.data)); } catch {} };
   dc.onclose = () => fail("A conexão com o servidor caiu.");

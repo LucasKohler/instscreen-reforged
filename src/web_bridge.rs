@@ -38,6 +38,9 @@ pub fn accept(offer: &Value, code: String, local: SocketAddr) -> Result<String> 
     let mut rtc = RtcConfig::new()
         .clear_codecs()
         .enable_opus(true, false)
+        // Same as the viewer: don't stall the browser's mic for ~300 ms on one lost packet.
+        .set_reordering_size_audio(2)
+        .set_reordering_timeout_audio(Some(std::time::Duration::from_millis(40)))
         .build(Instant::now());
     let sockets = crate::rtc::gather_candidates(&mut rtc)?;
     let answer = rtc

@@ -29,9 +29,9 @@ pub struct Tuning {
 
 /// Screen share: smooth over the internet.
 pub const STREAM: Tuning = Tuning {
-    target_ms: 60,
-    max_ms: 160,
-    device_ms: 20,
+    target_ms: 40,
+    max_ms: 100,
+    device_ms: 10,
 };
 /// Voice chat: 10 ms Opus frames, two frames of cushion, a tight cap.
 pub const VOICE: Tuning = Tuning {
