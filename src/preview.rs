@@ -140,8 +140,9 @@ pub(crate) fn get(url: &str, max: usize) -> Result<(String, Vec<u8>, String)> {
             .context("site não encontrado")?;
         let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(4))?;
         tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+        // Sites like YouTube put og: tags past 512 KB unless the client looks like a link unfurler.
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (compatible; instScreenBot/1.0)\r\n\
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: facebookexternalhit/1.1 (compatible; instScreenBot/1.0)\r\n\
              Accept: text/html,image/*;q=0.9,*/*;q=0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
         );
         let mut raw = vec![];
@@ -371,6 +372,9 @@ mod tests {
         let e = fetch("https://www.rust-lang.org/", &up).unwrap();
         eprintln!("{e:?}");
         assert!(!e.ti.is_empty());
+        let e = fetch("https://www.youtube.com/watch?v=BX9PcmFGJ90", &up).unwrap();
+        eprintln!("{e:?}");
+        assert!(!e.ti.is_empty() && e.img.is_some());
     }
 
     #[test]
