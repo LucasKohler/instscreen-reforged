@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod capture;
+mod clip;
 mod community;
 mod config;
 mod decoder;

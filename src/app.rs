@@ -155,6 +155,8 @@ pub struct App {
     devices: Option<(Vec<(String, String)>, Vec<(String, String)>)>,
     /// Image attachment previews, by file id.
     thumb_tex: std::collections::HashMap<String, egui::TextureHandle>,
+    /// The chat video playing (file id, player once downloaded, its latest picture).
+    playing: Option<(String, Option<crate::clip::Clip>, Option<egui::TextureHandle>)>,
     /// A friend's screen shown in the middle of the server (instead of the chat).
     stage: bool,
     /// A newer release found at startup (button in the sidebar), and the install in progress.
@@ -371,6 +373,7 @@ impl App {
             go_live: false,
             devices: None,
             thumb_tex: Default::default(),
+            playing: None,
             stage: false,
             update: Arc::default(),
             updating: None,
@@ -2694,7 +2697,7 @@ impl App {
                 bottom: 10,
             })
             .show(ui, |ui| {
-                ui.set_max_width(420.0);
+                ui.set_width(ui.available_width().min(400.0));
                 let bar = ui.max_rect();
                 ui.painter().rect_filled(
                     Rect::from_min_max(
@@ -2718,10 +2721,139 @@ impl App {
                 if !e.d.is_empty() {
                     ui.add(egui::Label::new(RichText::new(&e.d).size(12.5).color(MUT)).wrap());
                 }
-                if let Some(img) = &e.img {
+                if let Some(vid) = &e.vid {
+                    ui.add_space(4.0);
+                    self.embed_video(ui, e.img.as_ref(), vid, transfers);
+                } else if let Some(img) = &e.img {
+                    ui.add_space(4.0);
                     self.attachment(ui, img, transfers);
                 }
             });
+    }
+
+    /// A preview's video: its poster with a play button; plays right here when clicked.
+    fn embed_video(
+        &mut self,
+        ui: &mut egui::Ui,
+        poster: Option<&crate::files::FileRef>,
+        vid: &crate::files::FileRef,
+        transfers: &std::collections::HashMap<String, crate::files::Progress>,
+    ) {
+        let ctx = ui.ctx().clone();
+        let poster = poster.and_then(|f| self.picture(&ctx, f, transfers));
+        let p = transfers.get(&vid.id);
+        let mut ended = false;
+        if let Some((id, clip, tex)) = &mut self.playing {
+            if *id == vid.id {
+                if clip.is_none() {
+                    if let Some(path) = p.and_then(|p| p.path.clone()) {
+                        *clip = Some(crate::clip::Clip::play(path, ctx.clone()));
+                    }
+                }
+                if let Some((w, h, px)) = clip.as_ref().and_then(|c| c.take()) {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &px);
+                    match tex {
+                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                        None => {
+                            *tex = Some(ctx.load_texture("video-chat", img, egui::TextureOptions::LINEAR))
+                        }
+                    }
+                }
+                ended = clip.as_ref().is_some_and(|c| c.finished());
+            }
+        }
+        if ended {
+            self.playing = None; // back to the poster
+        }
+        let mine = self.playing.as_ref().filter(|c| c.0 == vid.id);
+        let frame = mine.and_then(|c| c.2.clone());
+        let started = mine.is_some();
+        let shown = frame.clone().or(poster);
+        let size = shown.as_ref().map(|t| t.size_vec2()).unwrap_or(vec2(320.0, 180.0));
+        let k = (ui.available_width().min(360.0) / size.x).min(320.0 / size.y);
+        let (rect, r) = ui.allocate_exact_size(size * k, Sense::click());
+        match &shown {
+            Some(t) => egui::Image::new(t).corner_radius(8).paint_at(ui, rect),
+            None => {
+                ui.painter().rect_filled(rect, 8, Color32::BLACK);
+            }
+        }
+        if frame.is_none() {
+            let c = rect.center();
+            ui.painter().circle_filled(c, 26.0, Color32::from_black_alpha(170));
+            match p.filter(|p| started && p.path.is_none() && p.error.is_none()) {
+                Some(p) => ui.painter().text(
+                    c,
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.0}%", p.done * 100.0),
+                    egui::FontId::proportional(13.0),
+                    TX,
+                ),
+                None => ui.painter().text(
+                    c + vec2(2.0, 0.0),
+                    egui::Align2::CENTER_CENTER,
+                    "\u{E768}",
+                    egui::FontId::new(22.0, icons()),
+                    TX,
+                ),
+            };
+        }
+        if let Some(err) = p.and_then(|p| p.error.clone()) {
+            ui.label(RichText::new(err).size(12.0).color(WARN));
+        }
+        let r = r
+            .on_hover_text(if started { "Parar" } else { "Assistir aqui" })
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if r.clicked() {
+            if started {
+                self.playing = None;
+            } else if let Some(v) = &self.voice {
+                if p.is_some_and(|p| p.error.is_some()) {
+                    v.forget(&vid.id);
+                }
+                if p.is_none_or(|p| p.error.is_some()) {
+                    v.fetch(vid);
+                }
+                self.playing = Some((vid.id.clone(), None, None));
+            }
+        }
+        if let Some(path) = p.and_then(|p| p.path.clone()) {
+            r.context_menu(|ui| {
+                if ui.button("Abrir no player").clicked() {
+                    open_path(&path, false);
+                    ui.close();
+                }
+            });
+        }
+    }
+
+    /// Starts loading a picture (up to 10 MB) and returns it once it is here.
+    fn picture(
+        &mut self,
+        ctx: &egui::Context,
+        f: &crate::files::FileRef,
+        transfers: &std::collections::HashMap<String, crate::files::Progress>,
+    ) -> Option<egui::TextureHandle> {
+        let v = self.voice.as_ref()?;
+        let p = transfers.get(&f.id);
+        // Our own finished upload has no picture yet: fetch it too (fetch() replaces that entry).
+        let fetchable = p.is_none_or(|p| p.upload && p.done >= 1.0 && p.error.is_none());
+        if fetchable && f.is_image() && f.size <= 10 * 1024 * 1024 {
+            v.fetch(f);
+        }
+        let thumb = p?.thumb.clone()?;
+        Some(
+            self.thumb_tex
+                .entry(f.id.clone())
+                .or_insert_with(|| {
+                    ctx.load_texture(
+                        format!("anexo-{}", f.id),
+                        egui::ColorImage::from_rgba_unmultiplied([thumb.0, thumb.1], &thumb.2),
+                        egui::TextureOptions::LINEAR,
+                    )
+                })
+                .clone(),
+        )
     }
 
     /// An attachment under a message: image preview, or a file card with download/open.
@@ -2731,27 +2863,16 @@ impl App {
         f: &crate::files::FileRef,
         transfers: &std::collections::HashMap<String, crate::files::Progress>,
     ) {
+        // Pictures load by themselves; other files on click.
+        let pic = self.picture(&ui.ctx().clone(), f, transfers);
         let Some(v) = &self.voice else { return };
         let p = transfers.get(&f.id);
-        // Pictures load by themselves (up to 10 MB); other files on click.
-        // Our own finished upload has no picture yet: fetch it too (fetch() replaces that entry).
-        let fetchable = p.is_none_or(|p| p.upload && p.done >= 1.0 && p.error.is_none());
-        if fetchable && f.is_image() && f.size <= 10 * 1024 * 1024 {
-            v.fetch(f);
-        }
-        if let Some(thumb) = p.and_then(|p| p.thumb.clone()) {
-            let tex = self.thumb_tex.entry(f.id.clone()).or_insert_with(|| {
-                ui.ctx().load_texture(
-                    format!("anexo-{}", f.id),
-                    egui::ColorImage::from_rgba_unmultiplied([thumb.0, thumb.1], &thumb.2),
-                    egui::TextureOptions::LINEAR,
-                )
-            });
+        if let Some(tex) = pic {
             let size = tex.size_vec2();
-            let k = (360.0 / size.x).min(280.0 / size.y).min(1.0);
+            let k = (ui.available_width().min(360.0) / size.x).min(280.0 / size.y).min(1.0);
             let r = ui
                 .add(
-                    egui::Image::new(&*tex)
+                    egui::Image::new(&tex)
                         .fit_to_exact_size(size * k)
                         .corner_radius(8)
                         .sense(Sense::click()),
@@ -3420,17 +3541,20 @@ impl App {
                     let grouped =
                         prev.is_some_and(|p| p.uid == m.uid && m.ts.saturating_sub(p.ts) < 300);
                     if grouped {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_top(|ui| {
                             ui.add_space(46.0);
-                            if !m.text.is_empty() {
-                                msg_text(ui, &m.text);
-                            }
-                            if let Some(f) = &m.file {
-                                self.attachment(ui, f, &transfers);
-                            }
-                            if let Some(e) = &m.embed {
-                                self.embed_card(ui, e, &transfers);
-                            }
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if !m.text.is_empty() {
+                                    msg_text(ui, &m.text);
+                                }
+                                if let Some(f) = &m.file {
+                                    self.attachment(ui, f, &transfers);
+                                }
+                                if let Some(e) = &m.embed {
+                                    self.embed_card(ui, e, &transfers);
+                                }
+                            });
                         });
                     } else {
                         ui.add_space(8.0);

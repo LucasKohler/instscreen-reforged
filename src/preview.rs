@@ -13,6 +13,7 @@ use crate::files::FileRef;
 
 const MAX_HTML: usize = 512 * 1024;
 const MAX_IMAGE: usize = 3 * 1024 * 1024;
+const MAX_VIDEO: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Embed {
@@ -27,6 +28,9 @@ pub struct Embed {
     pub d: String,
     #[serde(default)]
     pub img: Option<FileRef>,
+    /// A video (mp4) playable in the chat; `img` is its poster.
+    #[serde(default)]
+    pub vid: Option<FileRef>,
 }
 
 impl Embed {
@@ -44,6 +48,9 @@ impl Embed {
         self.img = self
             .img
             .filter(|f| f.fid().is_some() && f.is_image() && f.size <= MAX_IMAGE as u64);
+        self.vid = self
+            .vid
+            .filter(|f| f.fid().is_some() && f.ext() == "mp4" && f.size <= MAX_VIDEO as u64);
         (!self.ti.is_empty() || !self.d.is_empty() || self.img.is_some()).then_some(self)
     }
 }
@@ -270,31 +277,101 @@ fn parse_meta(html: &str) -> (String, String, String, Option<String>) {
     (site, title, desc, image)
 }
 
-/// Fetches the preview of `url`. `upload` stores the picture as an attachment.
+/// The post id of an X/Twitter link (`x.com/<user>/status/<id>`).
+fn x_status(url: &str) -> Option<&str> {
+    let (_, host, _, path) = split_url(url)?;
+    let host = host.trim_start_matches("www.").trim_start_matches("mobile.");
+    if !matches!(host, "x.com" | "twitter.com" | "fxtwitter.com" | "vxtwitter.com") {
+        return None;
+    }
+    let id = url.split("/status/").nth(1)?.split(['/', '?', '#']).next()?;
+    (!path.is_empty() && !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(id)
+}
+
+/// X pages show nothing to unfurlers; its embed API has the post, poster and mp4 files.
+fn fetch_x(url: &str, id: &str, upload: &dyn Fn(&[u8], &str) -> Option<FileRef>) -> Option<Embed> {
+    let api = format!("https://cdn.syndication.twimg.com/tweet-result?id={id}&token=a");
+    let (_, body, _) = get(&api, MAX_HTML).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let user = &v["user"];
+    let text = v["text"].as_str().unwrap_or_default();
+    // The trailing t.co link is the media itself.
+    let text = match text.rfind("https://t.co/") {
+        Some(i) if !text[i..].contains(' ') => text[..i].trim_end(),
+        _ => text,
+    };
+    let media = &v["mediaDetails"][0];
+    let img = media["media_url_https"]
+        .as_str()
+        .and_then(|u| get(u, MAX_IMAGE).ok())
+        .and_then(|(t, b, _)| picture(&b, &t, upload));
+    // The best mp4 that should fit (bitrate × duration), then checked for real.
+    let secs = media["video_info"]["duration_millis"].as_f64().unwrap_or(30_000.0) / 1000.0;
+    let mut mp4s: Vec<(f64, &str)> = media["video_info"]["variants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| x["content_type"] == "video/mp4")
+        .filter_map(|x| Some((x["bitrate"].as_f64().unwrap_or(0.0), x["url"].as_str()?)))
+        .collect();
+    mp4s.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let pick = mp4s
+        .iter()
+        .find(|(br, _)| br * secs / 8.0 < MAX_VIDEO as f64 * 0.8)
+        .or(mp4s.last());
+    let vid = pick
+        .and_then(|(_, u)| get(u, MAX_VIDEO + 1).ok())
+        .filter(|(_, b, _)| b.len() <= MAX_VIDEO) // longer = cut off, unplayable
+        .and_then(|(_, b, _)| upload(&b, "video.mp4"));
+    Embed {
+        u: url.into(),
+        s: "X".into(),
+        ti: format!(
+            "{} (@{})",
+            user["name"].as_str().unwrap_or_default(),
+            user["screen_name"].as_str().unwrap_or_default()
+        ),
+        d: text.into(),
+        img,
+        vid,
+    }
+    .sanitized()
+}
+
+/// Uploads a picture, only if Windows can actually decode it.
+fn picture(
+    bytes: &[u8],
+    ctype: &str,
+    upload: &dyn Fn(&[u8], &str) -> Option<FileRef>,
+) -> Option<FileRef> {
+    let ext = match ctype.split(';').next()?.trim() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => return None,
+    };
+    let tmp =
+        std::env::temp_dir().join(format!("instscreen-previa-{}.{ext}", rand::random::<u32>()));
+    std::fs::write(&tmp, bytes).ok()?;
+    let ok = crate::thumb::decode(&tmp, true).is_some();
+    let _ = std::fs::remove_file(&tmp);
+    ok.then(|| upload(bytes, &format!("previa.{ext}")))?
+}
+
+/// Fetches the preview of `url`. `upload` stores the picture (and an X video) as attachments.
 pub fn fetch(url: &str, upload: &dyn Fn(&[u8], &str) -> Option<FileRef>) -> Option<Embed> {
+    if let Some(e) = x_status(url).and_then(|id| fetch_x(url, id, upload)) {
+        return Some(e);
+    }
     let (ctype, body, final_url) = get(url, MAX_HTML).ok()?;
     let host = split_url(&final_url).map(|u| u.1).unwrap_or_default();
-    let picture = |bytes: &[u8], ctype: &str| -> Option<FileRef> {
-        let ext = match ctype.split(';').next()?.trim() {
-            "image/png" => "png",
-            "image/jpeg" | "image/jpg" => "jpg",
-            "image/gif" => "gif",
-            "image/webp" => "webp",
-            _ => return None,
-        };
-        // Only a picture Windows can actually decode goes up.
-        let tmp =
-            std::env::temp_dir().join(format!("instscreen-previa-{}.{ext}", rand::random::<u32>()));
-        std::fs::write(&tmp, bytes).ok()?;
-        let ok = crate::thumb::decode(&tmp, true).is_some();
-        let _ = std::fs::remove_file(&tmp);
-        ok.then(|| upload(bytes, &format!("previa.{ext}")))?
-    };
     let e = if ctype.starts_with("image/") {
         Embed {
             u: url.into(),
             s: host,
-            img: picture(&body, &ctype),
+            img: picture(&body, &ctype, upload),
             ..Default::default()
         }
     } else if ctype.starts_with("text/html") || ctype.is_empty() {
@@ -302,13 +379,14 @@ pub fn fetch(url: &str, upload: &dyn Fn(&[u8], &str) -> Option<FileRef>) -> Opti
         let img = image
             .and_then(|i| join(&final_url, &i))
             .and_then(|i| get(&i, MAX_IMAGE).ok())
-            .and_then(|(t, b, _)| picture(&b, &t));
+            .and_then(|(t, b, _)| picture(&b, &t, upload));
         Embed {
             u: url.into(),
             s: if site.is_empty() { host } else { site },
             ti: title,
             d: desc,
             img,
+            vid: None,
         }
     } else {
         return None;
@@ -356,6 +434,10 @@ mod tests {
             Some("https://a.b/c".into())
         );
         assert_eq!(first_link("nada aqui"), None);
+        assert_eq!(x_status("https://x.com/a/status/123/video/1"), Some("123"));
+        assert_eq!(x_status("https://twitter.com/a/status/9?s=20"), Some("9"));
+        assert_eq!(x_status("https://evil.com/a/status/123"), None);
+        assert_eq!(x_status("https://x.com/a/status/12a"), None);
     }
 
     #[test]
@@ -375,6 +457,9 @@ mod tests {
         let e = fetch("https://www.youtube.com/watch?v=BX9PcmFGJ90", &up).unwrap();
         eprintln!("{e:?}");
         assert!(!e.ti.is_empty() && e.img.is_some());
+        let e = fetch("https://x.com/114514ipbs/status/2126680982069915776/video/1", &up).unwrap();
+        eprintln!("{e:?}");
+        assert!(e.ti.contains("@114514ipbs") && e.vid.is_some());
     }
 
     #[test]
