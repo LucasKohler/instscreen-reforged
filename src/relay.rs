@@ -58,7 +58,7 @@ pub fn topic_viewer(room: &str, vid: &str) -> String {
     format!("instscreen/v1/{room}/v/{vid}")
 }
 
-// ---------- crypto (must match web/index.html) ----------
+// ---------- crypto (must match web/relay.js) ----------
 
 pub fn key_for(token: &str) -> [u8; 32] {
     Sha256::digest(format!("instscreen-v1:{token}").as_bytes()).into()
@@ -449,7 +449,7 @@ mod tests {
     }
     #[test]
     fn known_key() {
-        // Cross-checked with WebCrypto in web/index.html: SHA-256("instscreen-v1:abc")
+        // Cross-checked with WebCrypto in web/relay.js: SHA-256("instscreen-v1:abc")
         let k = key_for("abc");
         assert_eq!(k.len(), 32);
     }

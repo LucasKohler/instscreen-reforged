@@ -177,7 +177,7 @@ impl Bridge {
     /// What the page shows, plus up to 120 new messages and the ones changed since last time.
     fn snapshot(&mut self) -> Option<Value> {
         let st = self.voice.as_ref()?.state();
-        let line = |l: &crate::voice::Line| json!({ "seq": l.seq, "ch": l.ch, "uid": l.uid, "ts": l.ts, "name": l.name, "text": l.text, "edited": l.edited });
+        let line = |l: &crate::voice::Line| json!({ "seq": l.seq, "ch": l.ch, "uid": l.uid, "ts": l.ts, "name": l.name, "text": l.text, "file": l.file.as_ref().map(|f| &f.name), "edited": l.edited });
         let start = st.msgs.partition_point(|l| l.seq <= self.sent);
         let lines: Vec<Value> = st.msgs[start..].iter().take(120).map(line).collect();
         self.sent = st.msgs[start..]

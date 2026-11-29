@@ -278,11 +278,13 @@ function drawMsgs(changed) {
   drawn = key;
   const box = $("msgs"), atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   box.replaceChildren();
-  const mine = lines.filter(l => l.ch === sel);
+  // Link previews arrive as lines with no text (embed only): the link is already in the line above.
+  const mine = lines.filter(l => l.ch === sel && (l.text || l.file));
   if (!mine.length && ch) { box.append(el("h2", "", "Bem-vindo a #" + ch.name), el("p", "muted", "Este é o começo do canal.")); }
   let prev = null;
   for (const l of mine) {
-    const t = l.edited ? l.text + " (editado)" : l.text;
+    let t = l.file ? `📎 ${l.file} (abra no app para ver)` + (l.text ? "\n" + l.text : "") : l.text;
+    if (l.edited) t += " (editado)";
     if (prev && prev.uid === l.uid && l.ts - prev.ts < 300) { box.append(txt("txt cont", t)); prev = l; continue; }
     const row = el("div", "msg"), body = el("div"), head = el("div");
     head.append(el("span", "who", l.name));
