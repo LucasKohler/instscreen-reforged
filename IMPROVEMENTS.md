@@ -27,7 +27,7 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 | 2026-11-28 | Visual | Passada de estilo na aba Servidor (estados vazios, hover, foco, cores dos tokens) | M | aberto |
 | 2026-11-28 | Servidor / voz | Salvar o histórico fora da thread de encaminhamento de voz | M | feito `12b7b5e` |
 | 2026-11-28 | Segurança | Limite de taxa de `post` por membro (rajada 10, 2/s) | P | feito `593b904` |
-| 2026-11-28 | Servidor / import | Import do Discord que falha no meio deixa canais pela metade | P | aberto |
+| 2026-11-28 | Servidor / import | Import do Discord que falha no meio deixa canais pela metade | P | feito `61c6e68` |
 | 2026-11-28 | Crypto | Ligar o cabeçalho (versão, tipo, sala) ao AEAD como AAD | M | aberto |
 | 2026-11-28 | Servidor / web | Sons, ensurdecer e faixa "Assistir" também em `web/servidor.html` | P | aberto |
 
@@ -97,7 +97,7 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 ### Limite de taxa de `post` (P)
 - **Feito.** Um membro (ou um navegador via web_bridge) pode inundar `post`. Cada um grava no disco e é repassado a todos. Proposta: no máximo ~5 posts/s por `uid`, contados no `Community`.
 
-### Import do Discord pela metade (P)
+### Import do Discord pela metade (P) — feito
 - `discord::import_from` adiciona canais antes de baixar as mensagens. Se der erro no meio, os canais ficam na memória (e vão para o disco no próximo `save`), e tentar de novo os duplica. Proposta: montar tudo num `Community` temporário e só mesclar se der certo.
 
 ### Cabeçalho no AEAD (M)
