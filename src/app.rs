@@ -185,6 +185,8 @@ pub struct App {
         Option<crate::clip::Clip>,
         Option<egui::TextureHandle>,
     )>,
+    /// Chat video volume (0..1), kept from one clip to the next.
+    video_volume: f32,
     /// A friend's screen shown in the middle of the server (instead of the chat).
     stage: bool,
     /// The stage shows our own share `i` (its preview) instead of a friend's screen.
@@ -423,6 +425,7 @@ impl App {
             devices: None,
             thumb_tex: Default::default(),
             playing: None,
+            video_volume: 1.0,
             stage: false,
             stage_mine: None,
             dm: None,
@@ -3556,7 +3559,8 @@ impl App {
             });
     }
 
-    /// A preview's video: its poster with a play button; plays right here when clicked.
+    /// A video (a preview's or an attachment): poster with a play button; plays right here with
+    /// player controls (pause, seek, volume, open outside).
     fn embed_video(
         &mut self,
         ui: &mut egui::Ui,
@@ -3572,7 +3576,7 @@ impl App {
             if *id == vid.id {
                 if clip.is_none() {
                     if let Some(path) = p.and_then(|p| p.path.clone()) {
-                        *clip = Some(crate::clip::Clip::play(path, ctx.clone()));
+                        *clip = Some(crate::clip::Clip::play(path, ctx.clone(), self.video_volume));
                     }
                 }
                 if let Some((w, h, px)) = clip.as_ref().and_then(|c| c.take()) {
@@ -3591,12 +3595,11 @@ impl App {
                 ended = clip.as_ref().is_some_and(|c| c.finished());
             }
         }
-        if ended {
-            self.playing = None; // back to the poster
-        }
+        // An ended clip keeps its last picture under a replay button.
         let mine = self.playing.as_ref().filter(|c| c.0 == vid.id);
         let frame = mine.and_then(|c| c.2.clone());
         let started = mine.is_some();
+        let paused = mine.and_then(|c| c.1.as_ref()).is_some_and(|c| c.paused());
         let shown = frame.clone().or(poster);
         let size = shown
             .as_ref()
@@ -3610,7 +3613,7 @@ impl App {
                 ui.painter().rect_filled(rect, 8, Color32::BLACK);
             }
         }
-        if frame.is_none() {
+        if frame.is_none() || paused || ended {
             let c = rect.center();
             ui.painter()
                 .circle_filled(c, 26.0, Color32::from_black_alpha(170));
@@ -3623,9 +3626,9 @@ impl App {
                     TX,
                 ),
                 None => ui.painter().text(
-                    c + vec2(2.0, 0.0),
+                    c + vec2(if ended { 0.0 } else { 2.0 }, 0.0),
                     egui::Align2::CENTER_CENTER,
-                    "\u{E768}",
+                    if ended { "\u{E72C}" } else { "\u{E768}" },
                     egui::FontId::new(22.0, icons()),
                     TX,
                 ),
@@ -3635,11 +3638,22 @@ impl App {
             ui.label(RichText::new(err).size(12.0).color(WARN));
         }
         let r = r
-            .on_hover_text(if started { "Parar" } else { "Assistir aqui" })
+            .on_hover_text(match (started, ended, paused) {
+                (false, ..) => "Assistir aqui",
+                (_, true, _) => "Ver de novo",
+                (_, _, true) => "Continuar",
+                _ => "Pausar",
+            })
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if r.clicked() {
-            if started {
-                self.playing = None;
+        let path = p.and_then(|p| p.path.clone());
+        let toggle = started && self.video_controls(ui, rect.width(), ended, path.as_deref());
+        if r.clicked() || toggle {
+            if let Some((_, clip, _)) = self.playing.as_mut().filter(|_| started) {
+                match clip {
+                    Some(_) if ended => *clip = None, // replays from the start next frame
+                    Some(c) => c.set_paused(!c.paused()),
+                    None => self.playing = None, // still downloading: cancel
+                }
             } else if let Some(v) = &self.voice {
                 if p.is_some_and(|p| p.error.is_some()) {
                     v.forget(&vid.id);
@@ -3651,7 +3665,7 @@ impl App {
                 self.playing = Some((vid.id.clone(), None, None));
             }
         }
-        if let Some(path) = p.and_then(|p| p.path.clone()) {
+        if let Some(path) = path {
             r.context_menu(|ui| {
                 if ui.button("Abrir no player").clicked() {
                     open_path(&path, false);
@@ -3659,6 +3673,75 @@ impl App {
                 }
             });
         }
+    }
+
+    /// The bar under the playing chat video: play/pause, position, time, volume, open outside.
+    /// True when play/pause was clicked (the caller handles it like a click on the picture).
+    fn video_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: f32,
+        ended: bool,
+        path: Option<&std::path::Path>,
+    ) -> bool {
+        let vol = &mut self.video_volume;
+        let Some(c) = self.playing.as_ref().and_then(|p| p.1.as_ref()) else {
+            return false;
+        };
+        let (pos, dur) = c.times();
+        let mut toggle = false;
+        ui.horizontal(|ui| {
+            ui.set_width(w);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let btn = |ui: &mut egui::Ui, g: &str, tip: &str| {
+                ui.add(
+                    egui::Button::new(icon(g, 14.0, TX))
+                        .frame(false)
+                        .min_size(vec2(26.0, 26.0)),
+                )
+                .on_hover_text(tip)
+            };
+            let on = !c.paused() && !ended;
+            toggle = btn(
+                ui,
+                if on { "\u{E769}" } else { "\u{E768}" },
+                if on { "Pausar" } else { "Reproduzir" },
+            )
+            .clicked();
+            let clock = |s: f32| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
+            // Room left for the timeline: total minus buttons, clock and volume.
+            let fixed = 26.0 * 2.0 + 70.0 + 60.0 + if path.is_some() { 30.0 } else { 0.0 } + 4.0 * 6.0;
+            ui.spacing_mut().slider_width = (ui.available_width() - fixed).max(40.0);
+            let mut at = pos.min(dur);
+            let seek = ui.add_enabled(
+                dur > 0.0 && !ended,
+                egui::Slider::new(&mut at, 0.0..=dur.max(0.1)).show_value(false),
+            );
+            if seek.changed() {
+                c.seek(at);
+            }
+            ui.label(muted(format!("{} / {}", clock(pos), clock(dur)), 11.5));
+            let silent = *vol == 0.0;
+            if btn(
+                ui,
+                if silent { "\u{E74F}" } else { "\u{E767}" },
+                if silent { "Ativar som" } else { "Sem som" },
+            )
+            .clicked()
+            {
+                *vol = if silent { 1.0 } else { 0.0 };
+            }
+            ui.spacing_mut().slider_width = 60.0;
+            ui.add(egui::Slider::new(vol, 0.0..=1.0).show_value(false))
+                .on_hover_text("Volume");
+            c.volume.store(vol.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            if let Some(path) = path {
+                if btn(ui, "\u{E8A7}", "Abrir no player do Windows").clicked() {
+                    open_path(path, false);
+                }
+            }
+        });
+        toggle
     }
 
     /// Starts loading a picture (up to 10 MB) and returns it once it is here.
@@ -3698,7 +3781,7 @@ impl App {
         transfers: &std::collections::HashMap<String, crate::files::Progress>,
     ) {
         // A video plays right in the chat, like a link preview's (right click: open in the player).
-        if f.ext() == "mp4" {
+        if f.is_video() {
             return self.embed_video(ui, None, f, transfers);
         }
         // Pictures load by themselves; other files on click.
