@@ -79,16 +79,30 @@ fn path() -> Option<PathBuf> {
 
 impl AppConfig {
     pub fn load() -> Self {
-        path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .map(|mut c: AppConfig| {
-                c.preset = c.preset.min(crate::pipeline::Preset::ALL.len() - 1);
-                c.max_viewers = c.max_viewers.clamp(1, 10);
-                c.volume = c.volume.clamp(0.0, 1.0);
-                c
-            })
-            .unwrap_or_default()
+        let Some(p) = path() else {
+            return Self::default();
+        };
+        match std::fs::read_to_string(&p).ok().map(|s| Self::parse(&s)) {
+            Some(Some(c)) => c,
+            Some(None) => {
+                // Unreadable: keep it aside. The next save would otherwise replace it and its
+                // `auth` (this person's identity on servers) with a fresh one.
+                let aside =
+                    p.with_extension(format!("ilegivel-{}.json", crate::community::now_secs()));
+                let _ = std::fs::rename(&p, aside);
+                Self::default()
+            }
+            None => Self::default(),
+        }
+    }
+
+    /// Settings from JSON (a UTF-8 BOM, as old Notepad writes, is fine), values kept in range.
+    fn parse(s: &str) -> Option<Self> {
+        let mut c: AppConfig = serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()?;
+        c.preset = c.preset.min(crate::pipeline::Preset::ALL.len() - 1);
+        c.max_viewers = c.max_viewers.clamp(1, 10);
+        c.volume = c.volume.clamp(0.0, 1.0);
+        Some(c)
     }
 
     pub fn save(&self) {
@@ -124,5 +138,18 @@ mod tests {
         let partial: AppConfig = serde_json::from_str(r#"{"preset":1}"#).unwrap();
         assert_eq!(partial.preset, 1);
         assert_eq!(partial.max_viewers, 5);
+        // Saved by old Notepad (UTF-8 BOM): still read, identity kept.
+        let bom = format!("\u{feff}{s}");
+        assert_eq!(AppConfig::parse(&bom).unwrap().auth, c.auth);
+        assert_eq!(
+            AppConfig::parse(r#"{"preset":99,"volume":7}"#)
+                .unwrap()
+                .preset,
+            3
+        );
+        assert!(
+            AppConfig::parse("{quebrado").is_none(),
+            "load() moves it aside"
+        );
     }
 }

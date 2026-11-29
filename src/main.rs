@@ -24,6 +24,7 @@ mod sounds;
 mod stats;
 mod stun;
 mod thumb;
+mod update;
 mod video;
 mod viewer;
 mod voice;

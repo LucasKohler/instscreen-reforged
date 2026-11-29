@@ -40,7 +40,7 @@ O app fica no ícone da bandeja. O ícone fica vermelho enquanto está transmiti
 - **Texto:** clique num canal com `#` e escreva embaixo. A mensagem é reenviada até quem hospeda confirmar, então nada se perde se a rede piscar.
 - **Voz:** clique num canal de voz para entrar. O microfone só abre dentro de um canal de voz, e você só ouve quem está no mesmo canal.
 - **Botões do painel embaixo, à esquerda:** mutar, testar minha voz (você se ouve passando pelo PC de quem hospeda, com o atraso real), transmitir a tela para a chamada, sair da voz.
-- **Transmitir a tela na chamada:** o botão abre a escolha de monitor ou janela; qualidade e áudio vêm da aba Transmitir. O áudio vai sem a própria chamada, para ninguém ouvir a própria voz de volta. Os amigos veem **AO VIVO** no seu nome; um clique (ou a faixa "está transmitindo · Assistir" no topo do chat) abre a sua tela na aba Assistir.
+- **Transmitir a tela na chamada:** o botão abre a escolha de monitor ou janela; qualidade e áudio vêm da aba Transmitir. O áudio vai sem a própria chamada, para ninguém ouvir a própria voz de volta. Os amigos veem **AO VIVO** no seu nome; um clique (ou a faixa "está transmitindo · Assistir" no topo do chat) abre a sua tela no meio do servidor, com canais e pessoas à vista; **Chat** volta ao chat sem desconectar.
 - **Configurações** (engrenagem, só quem hospeda): nome do servidor, criar e excluir canais, trazer do Discord.
 - **Botão direito:** no nome do servidor (convidar, sons, prévia de links, mutar, sair), nos canais (entrar/sair da voz; quem hospeda exclui) e em quem está na voz (assistir a tela).
 - **Anexos:** botão **+** ou arraste para o chat (fotos, vídeos e arquivos de até 25 MB). Saem cifrados do seu PC; quem hospeda guarda só os pedaços cifrados (até 2 GB, os mais antigos saem). Fotos aparecem no chat; outros arquivos têm Baixar, Abrir (só mídia e documentos) e Mostrar na pasta. Por enquanto, só no app.
@@ -75,6 +75,8 @@ Sem servidor intermediário (TURN), algumas combinações de rede não se conect
 ## Baixar
 
 O `instscreen.exe` pronto fica em [Releases](https://github.com/eduardotai/instscreen/releases/latest). É um arquivo único, sem instalação.
+
+**Atualizações:** ao abrir, o app pergunta ao GitHub se existe versão nova (uma requisição anônima, sem nenhum identificador). Se existir, aparece o botão **Atualizar para vX** na lateral: um clique baixa, confere o SHA-256 publicado pelo GitHub, troca o `.exe` e reabre o app. Nada é baixado sem o clique.
 
 ## Compilar
 
