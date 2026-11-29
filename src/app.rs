@@ -148,6 +148,8 @@ pub struct App {
     devices: Option<(Vec<(String, String)>, Vec<(String, String)>)>,
     /// Image attachment previews, by file id.
     thumb_tex: std::collections::HashMap<String, egui::TextureHandle>,
+    /// A friend's screen shown in the middle of the server (instead of the chat).
+    stage: bool,
 }
 
 /// Empties the working set (pages go to the standby list; nothing is lost). M5.4.
@@ -349,6 +351,7 @@ impl App {
             go_live: false,
             devices: None,
             thumb_tex: Default::default(),
+            stage: false,
         };
         crate::audio::set_devices(&app.cfg.mic_device, &app.cfg.out_device);
         let idle = app.idle_hidden.clone();
@@ -631,6 +634,7 @@ impl App {
         self.show_settings = false;
         self.sound_watch = Default::default();
         self.deaf = false;
+        self.stage = false;
     }
 
     fn sound(&self, s: crate::sounds::Sound) {
@@ -898,12 +902,16 @@ fn choice(
                     if selected {
                         ui.painter().circle_filled(dot.center(), 3.5, ACC);
                     }
-                    ui.label(sb(title, 14.0).color(if selected { ACC_HI } else { TX }));
+                    // Narrow windows: cut with … (full text on hover) instead of widening the tile.
+                    ui.add(
+                        egui::Label::new(sb(title, 14.0).color(if selected { ACC_HI } else { TX }))
+                            .truncate(),
+                    );
                 });
                 ui.add_space(-4.0);
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
-                    ui.label(muted(sub, 12.5));
+                    ui.add(egui::Label::new(muted(sub, 12.5)).truncate());
                 });
             });
         })
@@ -1157,6 +1165,22 @@ fn member_row(
 }
 
 /// "dd/mm HH:MM" in the PC's time zone.
+/// A centered dialog: normal-size title, padding inside (egui's default window frame is tight).
+fn dialog<'a>(title: &str, open: &'a mut bool) -> egui::Window<'a> {
+    egui::Window::new(sb(title, 16.0))
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .frame(
+            egui::Frame::new()
+                .fill(S1)
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(14)
+                .inner_margin(18),
+        )
+}
+
 /// A room link without its secret (`t=` and everything after it).
 fn redact(link: &str) -> String {
     match link.find("t=") {
@@ -1548,7 +1572,10 @@ impl eframe::App for App {
                 )
                 .show(ui, |ui| self.sidebar(ui));
         }
-        let in_player = self.tab == Tab::Watch && watching_live;
+        // Full screen from the server shows only the video too.
+        let in_player = (self.tab == Tab::Watch
+            || (self.tab == Tab::Voice && self.stage && self.fullscreen))
+            && watching_live;
         let in_server = self.tab == Tab::Voice && self.voice.is_some();
         egui::CentralPanel::default()
             .frame(
@@ -1614,7 +1641,8 @@ impl App {
                         ui.vertical(|ui| match &self.session {
                             Some(s) => {
                                 live_pill(ui, &format!("AO VIVO · {}", hms(s.started.elapsed())));
-                                let n = s.hub.len();
+                                // Only connected viewers: offers racing over several brokers show up briefly as extra peers.
+                                let n = s.hub.peers().iter().filter(|p| p.connected).count();
                                 ui.label(muted(
                                     match n {
                                         0 => "Ninguém assistindo ainda".to_string(),
@@ -1680,10 +1708,17 @@ impl App {
             }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(muted(
-                        "O vídeo vai direto do seu PC para cada amigo, criptografado.",
-                        12.5,
-                    ));
+                    // The button keeps its room; the note wraps in what is left.
+                    let room = (ui.available_width() - 240.0).max(0.0);
+                    ui.allocate_ui(vec2(room, 46.0), |ui| {
+                        ui.add(
+                            egui::Label::new(muted(
+                                "O vídeo vai direto do seu PC para cada amigo, criptografado.",
+                                12.5,
+                            ))
+                            .wrap(),
+                        );
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if primary(ui, "\u{E93E}  Iniciar transmissão").clicked() {
                             self.start();
@@ -1692,6 +1727,7 @@ impl App {
                 });
             });
         egui::ScrollArea::vertical()
+            .id_salt("page-share")
             .auto_shrink(false)
             .show(ui, |ui| {
                 page_title(
@@ -1827,18 +1863,20 @@ impl App {
                                 .suffix(" Mbps"),
                         );
                         let per = Preset::ALL[self.cfg.preset].1.kbps as f32 / 1000.0;
-                        if self.cfg.upload_mbps > 0.0 {
+                        let note = if self.cfg.upload_mbps > 0.0 {
                             let fits = ((self.cfg.upload_mbps * 0.7) / per).floor() as usize;
-                            ui.label(muted(
-                                format!(
-                                    "cabe até {} amigo(s) a {per:.1} Mbps",
-                                    fits.min(self.cfg.max_viewers)
-                                ),
-                                13.0,
-                            ));
+                            format!(
+                                "cabe até {} amigo(s) a {per:.1} Mbps",
+                                fits.min(self.cfg.max_viewers)
+                            )
                         } else {
-                            ui.label(muted("desconhecido: ajuste automático pela rede", 13.0));
-                        }
+                            "desconhecido: ajuste automático pela rede".to_string()
+                        };
+                        // "Medir" keeps its room; the note is cut with … (full text on hover).
+                        let room = (ui.available_width() - 110.0).max(0.0);
+                        ui.allocate_ui(vec2(room, 32.0), |ui| {
+                            ui.add(egui::Label::new(muted(note, 13.0)).truncate());
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.measuring.is_some() {
                                 ui.spinner();
@@ -1905,6 +1943,7 @@ impl App {
                 });
             });
         egui::ScrollArea::vertical()
+            .id_salt("page-live")
             .auto_shrink(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2124,6 +2163,7 @@ impl App {
             _ => {}
         }
         egui::ScrollArea::vertical()
+            .id_salt("page-watch")
             .auto_shrink(false)
             .show(ui, |ui| {
                 page_title(
@@ -2272,10 +2312,11 @@ impl App {
         if self.voice.is_none() {
             return; // left from the user panel
         }
-        if ui.available_width() > 640.0 {
+        // The people list needs ~200 px; it hides only when the chat would get too narrow.
+        if ui.available_width() > 560.0 {
             egui::Panel::right("members")
                 .resizable(false)
-                .exact_size(220.0)
+                .exact_size(196.0)
                 .frame(
                     egui::Frame::new()
                         .fill(SIDE)
@@ -2284,9 +2325,13 @@ impl App {
                 )
                 .show(ui, |ui| self.member_list(ui, &st));
         }
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(20, 14))
-            .show(ui, |ui| self.chat(ui, &st, &info));
+        if self.stage && self.watch.is_some() {
+            self.stage_view(ui);
+        } else {
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(20, 14))
+                .show(ui, |ui| self.chat(ui, &st, &info));
+        }
         self.server_settings(ui.ctx());
         self.go_live_window(ui.ctx());
     }
@@ -2382,6 +2427,63 @@ impl App {
                     }
                 }
             });
+    }
+
+    /// A friend's screen in the middle of the server: a slim bar on top, the player below
+    /// (its own controls: volume, stats, full screen, leave).
+    fn stage_view(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("stage-bar")
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDE)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .stroke(Stroke::new(1.0, LINE)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, LIVE);
+                    let phase = self.watch.as_ref().map(|w| w.phase());
+                    let txt = match &phase {
+                        Some(Phase::Live) => match self.voice.as_ref().and_then(|v| {
+                            v.state().members.into_iter().find(|m| m.stream.as_deref() == Some(self.watch_link.as_str()))
+                        }) {
+                            Some(m) => format!("Tela de {}", m.name),
+                            None => "Assistindo a tela".to_string(),
+                        },
+                        Some(Phase::Ended { title, .. }) => title.clone(),
+                        _ => "Conectando à tela…".to_string(),
+                    };
+                    // Room for the two buttons; the title gets the rest, cut with … if needed.
+                    let room = (ui.available_width() - 190.0).max(40.0);
+                    ui.allocate_ui(vec2(room, 30.0), |ui| {
+                        ui.add(egui::Label::new(sb(txt, 14.0)).truncate());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ghost(ui, "\u{E711}  Parar", 30.0).on_hover_text("Parar de assistir").clicked() {
+                            self.stop_watch(ui.ctx());
+                            self.stage = false;
+                        }
+                        if ghost(ui, "\u{E8BD}  Chat", 30.0)
+                            .on_hover_text(
+                                "Voltar ao chat. A tela continua aberta: volte pelo \"Assistir\" no topo do chat",
+                            )
+                            .clicked()
+                        {
+                            self.stage = false;
+                        }
+                    });
+                });
+            });
+        if self.watch.is_none() {
+            return;
+        }
+        egui::Frame::new().fill(Color32::BLACK).show(ui, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| self.player(ui));
+            ui.allocate_rect(rect, Sense::hover());
+        });
     }
 
     /// Uploads in progress (or failed) above the composer.
@@ -2603,8 +2705,11 @@ impl App {
                 .unwrap_or_else(|| "Padrão do Windows".into());
             let mut changed = false;
             ui.label(muted(label, 11.0));
+            // Device names are long: one line, cut with …, full name on hover.
+            let tip = name.clone();
             egui::ComboBox::from_id_salt(id)
                 .width(ui.available_width())
+                .truncate()
                 .selected_text(name)
                 .show_ui(ui, |ui| {
                     changed |= ui
@@ -2613,7 +2718,9 @@ impl App {
                     for (i, n) in list {
                         changed |= ui.selectable_value(cur, i.clone(), n).changed();
                     }
-                });
+                })
+                .response
+                .on_hover_text(tip);
             changed
         };
         let mic = pick(ui, "mic-dev", "MICROFONE", &mics, &mut self.cfg.mic_device);
@@ -2640,12 +2747,8 @@ impl App {
         }
         let mut open = true;
         let mut start = false;
-        egui::Window::new("Transmitir na chamada")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
+        dialog("Transmitir na chamada", &mut open)
             .default_width(520.0)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.label(muted(
                     "Quem está na voz vê um botão \"Assistir\" no seu nome.",
@@ -2725,14 +2828,25 @@ impl App {
     /// Right click on the server name.
     fn server_menu(&mut self, ui: &mut egui::Ui) {
         if ui
-            .button("\u{E8C8}  Convidar amigos (copiar código)")
+            .add(egui::Button::new(rich(
+                "\u{E8C8}  Convidar amigos (copiar código)",
+                13.0,
+                TX,
+            )))
             .clicked()
         {
             let code = self.server_code.clone();
             self.copy(ui, &code);
             ui.close();
         }
-        if self.community.is_some() && ui.button("\u{E713}  Configurações do servidor").clicked()
+        if self.community.is_some()
+            && ui
+                .add(egui::Button::new(rich(
+                    "\u{E713}  Configurações do servidor",
+                    13.0,
+                    TX,
+                )))
+                .clicked()
         {
             self.show_settings = true;
             ui.close();
@@ -2830,7 +2944,11 @@ impl App {
         match &m.stream {
             Some(link) => {
                 if ui
-                    .button(format!("{I_BROADCAST}  Assistir a tela"))
+                    .add(egui::Button::new(rich(
+                        &format!("{I_BROADCAST}  Assistir a tela"),
+                        13.0,
+                        TX,
+                    )))
                     .clicked()
                 {
                     self.watch_stream(ui.ctx(), link.clone());
@@ -2884,6 +3002,9 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    // Up to 5 buttons (mic, deafen, test, share, leave) must fit the panel width.
+                    ui.spacing_mut().button_padding = vec2(2.0, 4.0);
+                    let bw = ((ui.available_width() - 16.0) / 5.0).floor().clamp(28.0, 40.0);
                     let v = self.voice.as_ref().unwrap();
                     let icon_btn = |ui: &mut egui::Ui, glyph: &str, on: bool, tip: &str| {
                         ui.add(
@@ -2891,7 +3012,7 @@ impl App {
                                 RichText::new(glyph).family(icons()).size(15.0).color(if on { LIVE } else { TX }),
                             )
                             .fill(if on { Color32::from_rgb(0x2A, 0x13, 0x16) } else { S2 })
-                            .min_size(vec2(34.0, 32.0))
+                            .min_size(vec2(bw, 32.0))
                             .corner_radius(8),
                         )
                         .on_hover_text(tip)
@@ -2948,7 +3069,7 @@ impl App {
                     }
                     let open = self.devices.is_some();
                     if ui
-                        .add(egui::Button::new(RichText::new("\u{E713}  Áudio").size(12.0).color(if open { ACC_HI } else { MUT })).frame(false))
+                        .add(egui::Button::new(rich("\u{E713}  Áudio", 12.0, if open { ACC_HI } else { MUT })).frame(false))
                         .on_hover_text("Escolher microfone e saída de áudio")
                         .clicked()
                     {
@@ -3013,7 +3134,16 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(I_BROADCAST).family(icons()).color(LIVE));
-                        ui.label(sb(format!("{} está transmitindo a tela", m.name), 13.5));
+                        let room = (ui.available_width() - 100.0).max(30.0);
+                        ui.allocate_ui(vec2(room, 30.0), |ui| {
+                            ui.add(
+                                egui::Label::new(sb(
+                                    format!("{} está transmitindo a tela", m.name),
+                                    13.5,
+                                ))
+                                .truncate(),
+                            );
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ghost(ui, "Assistir", 30.0).clicked() {
                                 if let Some(link) = &m.stream {
@@ -3146,12 +3276,11 @@ impl App {
             return;
         };
         let mut open = self.show_settings;
-        egui::Window::new("Configurações do servidor")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
+        dialog("Configurações do servidor", &mut open)
             .default_width(460.0)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            // Taller than a small window: scroll instead of running off the bottom.
+            .vscroll(true)
+            .max_height(ctx.content_rect().height() - 140.0)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(sb("Nome do servidor", 13.5));
@@ -3256,14 +3385,19 @@ impl App {
     }
 
     fn watch_stream(&mut self, ctx: &egui::Context, link: String) {
+        // Already watching this screen (went back to the chat): just show it again.
+        if self.watch.is_some() && self.watch_link == link {
+            self.stage = true;
+            return;
+        }
         self.watch = None;
         self.watch_link = link;
         self.start_watch(ctx);
-        self.tab = Tab::Watch;
+        self.stage = true; // shown inside the server, next to the channels and people
     }
 
     fn voice_lobby(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::vertical().id_salt("page-lobby")
             .auto_shrink(false)
             .show(ui, |ui| {
                 page_title(
@@ -3289,6 +3423,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     card().show(ui, |ui| {
                         ui.set_width(half - 38.0);
+                        ui.vertical(|ui| {
                         card_title(
                             ui,
                             "Hospedar meu servidor",
@@ -3298,9 +3433,11 @@ impl App {
                         if primary(ui, "\u{E774}  Abrir meu servidor").clicked() {
                             self.host_voice(ui.ctx());
                         }
+                        });
                     });
                     card().show(ui, |ui| {
                         ui.set_width(half - 38.0);
+                        ui.vertical(|ui| {
                         card_title(ui, "Entrar num servidor", "Cole o código que quem hospeda mandou.");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.cfg.voice_code)
@@ -3318,6 +3455,7 @@ impl App {
                         {
                             self.join_voice(ui.ctx(), &code, None);
                         }
+                        });
                     });
                 });
                 ui.add_space(8.0);
@@ -3455,6 +3593,10 @@ impl App {
                 .size(16.0),
             );
             b.spacing_mut().interact_size.y = 18.0;
+            // Narrow player (inside the server): icon-only buttons and a shorter volume bar.
+            let narrow = bar.width() < 600.0;
+            b.spacing_mut().slider_width =
+                (b.available_width() - if narrow { 190.0 } else { 380.0 }).clamp(50.0, 160.0);
             let mut vol = self.cfg.volume * 100.0;
             if b.add(
                 egui::Slider::new(&mut vol, 0.0..=100.0)
@@ -3471,16 +3613,14 @@ impl App {
                 if ghost(ui, "Sair", 38.0).clicked() {
                     leave = true;
                 }
-                if ghost(
-                    ui,
-                    if self.fullscreen {
-                        "\u{E73F}  Sair da tela cheia"
-                    } else {
-                        "\u{E740}  Tela cheia"
-                    },
-                    38.0,
-                )
-                .clicked()
+                let (fs_icon, fs_text) = if self.fullscreen {
+                    ("\u{E73F}", "\u{E73F}  Sair da tela cheia")
+                } else {
+                    ("\u{E740}", "\u{E740}  Tela cheia")
+                };
+                if ghost(ui, if narrow { fs_icon } else { fs_text }, 38.0)
+                    .on_hover_text("Tela cheia (F11 ou dois cliques)")
+                    .clicked()
                 {
                     self.fullscreen = !self.fullscreen;
                     ui.ctx()
@@ -3488,9 +3628,13 @@ impl App {
                 }
                 if ui
                     .add(
-                        egui::Button::selectable(self.show_stats, "Estatísticas")
-                            .min_size(vec2(0.0, 38.0)),
+                        egui::Button::selectable(
+                            self.show_stats,
+                            rich(if narrow { "\u{E9D9}" } else { "Estatísticas" }, 14.0, TX),
+                        )
+                        .min_size(vec2(38.0, 38.0)),
                     )
+                    .on_hover_text("Estatísticas da conexão")
                     .clicked()
                 {
                     self.show_stats = !self.show_stats;
