@@ -1,0 +1,307 @@
+//! Webcam as a stream source: Media Foundation's Source Reader hands RGB32 frames that we upload
+//! into one BGRA texture, so the rest of the pipeline (convert + encode) is the same as for WGC.
+
+use anyhow::{Context, Result, anyhow};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::core::{GUID, PWSTR};
+
+use crate::capture::{OnFrame, Source};
+use crate::gpu::{Gpu, SendCom};
+
+const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+fn devices() -> Result<Vec<IMFActivate>> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.context("atributos")?;
+        attrs.SetGUID(
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        )?;
+        let (mut list, mut n) = (std::ptr::null_mut(), 0u32);
+        MFEnumDeviceSources(&attrs, &mut list, &mut n)?;
+        if list.is_null() {
+            return Ok(vec![]);
+        }
+        let out = std::slice::from_raw_parts_mut(list, n as usize)
+            .iter_mut()
+            .filter_map(|a| a.take())
+            .collect();
+        CoTaskMemFree(Some(list as _));
+        Ok(out)
+    }
+}
+
+fn string(a: &IMFActivate, key: &GUID) -> Option<String> {
+    unsafe {
+        let (mut p, mut len) = (PWSTR::null(), 0u32);
+        a.GetAllocatedString(key, &mut p, &mut len).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s
+    }
+}
+
+pub fn list() -> Vec<Source> {
+    devices()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|a| {
+            Some(Source::Webcam {
+                name: string(a, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)?,
+                link: string(a, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)?,
+            })
+        })
+        .collect()
+}
+
+/// Some cameras drop off the device list for 1-3 s after being closed, so stop -> start
+/// (or the size probe right before streaming) retries instead of failing.
+fn open(link: &str) -> Result<(IMFSourceReader, u32, u32)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match open_once(link) {
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(250))
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Opens the camera at its largest mode up to 1080p (then highest fps), delivering RGB32.
+fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32)> {
+    let act = devices()?
+        .into_iter()
+        .find(|a| {
+            string(a, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK).as_deref()
+                == Some(link)
+        })
+        .ok_or_else(|| anyhow!("webcam desconectada"))?;
+    unsafe {
+        let src: IMFMediaSource = act.ActivateObject().context("webcam em uso ou bloqueada")?;
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.context("atributos")?;
+        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+        let r = MFCreateSourceReaderFromMediaSource(&src, &attrs)?;
+
+        let mut best: Option<((u64, u32), IMFMediaType)> = None;
+        for i in 0.. {
+            let Ok(t) = r.GetNativeMediaType(VIDEO, i) else {
+                break;
+            };
+            let (Ok(size), Ok(rate)) = (
+                t.GetUINT64(&MF_MT_FRAME_SIZE),
+                t.GetUINT64(&MF_MT_FRAME_RATE),
+            ) else {
+                continue;
+            };
+            let area = ((size >> 32) * (size & 0xffff_ffff)).min(1920 * 1080);
+            let fps = ((rate >> 32) / (rate & 0xffff_ffff).max(1)) as u32;
+            if best.as_ref().is_none_or(|(k, _)| (area, fps) > *k) {
+                best = Some(((area, fps), t));
+            }
+        }
+        if let Some((_, native)) = best {
+            r.SetCurrentMediaType(VIDEO, None, &native)?;
+        }
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        r.SetCurrentMediaType(VIDEO, None, &t)
+            .context("formato da webcam não suportado")?;
+        let size = r.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        Ok((r, (size >> 32) as u32, (size & 0xffff_ffff) as u32))
+    }
+}
+
+pub fn size(link: &str) -> Result<(u32, u32)> {
+    open(link).map(|(_, w, h)| (w, h))
+}
+
+/// Reader thread; stops (and releases the camera) on drop.
+pub struct Cam {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Cam {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join(); // ReadSample returns within one frame
+        }
+    }
+}
+
+impl Cam {
+    pub fn start(
+        gpu: &Gpu,
+        link: &str,
+        fps: u32,
+        mut on_frame: OnFrame,
+        closed: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let (dev, ctx) = (SendCom(gpu.device.clone()), SendCom(gpu.context.clone()));
+        let link = link.to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("instscreen-webcam".into())
+            .spawn(move || {
+                let (dev, ctx) = (&dev, &ctx);
+                let (r, w, h) = match open(&link) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let tex = match texture(&dev.0, w, h) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                let interval = 10_000_000 / fps.max(1) as i64;
+                let due = AtomicI64::new(0);
+                let mut px = vec![0u8; (w * h * 4) as usize];
+                while !stop2.load(Relaxed) {
+                    let (mut flags, mut s) = (0u32, None);
+                    let ok = unsafe {
+                        r.ReadSample(VIDEO, 0, None, Some(&mut flags), None, Some(&mut s))
+                    };
+                    if ok.is_err() || flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                        closed.store(true, Relaxed); // unplugged or taken by another app
+                        return;
+                    }
+                    let Some(s) = s else { continue };
+                    let t = crate::rtc::qpc_now_100ns();
+                    if !crate::capture::limiter_accept(&due, t, interval) {
+                        continue;
+                    }
+                    if unsafe { copy(&s, &mut px, w, h) }.is_err() {
+                        continue;
+                    }
+                    unsafe {
+                        ctx.0
+                            .UpdateSubresource(&tex, 0, None, px.as_ptr() as _, w * 4, 0)
+                    };
+                    on_frame(&tex, t);
+                }
+            })?;
+        ready_rx
+            .recv()
+            .map_err(|_| anyhow!("webcam: thread morreu"))??;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+fn texture(dev: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        ..Default::default()
+    };
+    let mut tex = None;
+    unsafe { dev.CreateTexture2D(&desc, None, Some(&mut tex))? };
+    tex.context("textura da webcam")
+}
+
+/// Sample -> tightly packed top-down BGRX rows (the 2D buffer may be bottom-up: negative pitch).
+unsafe fn copy(s: &IMFSample, out: &mut [u8], w: u32, h: u32) -> Result<()> {
+    let row = (w * 4) as usize;
+    unsafe {
+        let buf = s.ConvertToContiguousBuffer()?;
+        let (p, pitch, b2) = match windows::core::Interface::cast::<IMF2DBuffer>(&buf) {
+            Ok(b2) => {
+                let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
+                b2.Lock2D(&mut p, &mut pitch)?;
+                (p, pitch as isize, Some(b2))
+            }
+            Err(_) => {
+                let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+                buf.Lock(&mut p, None, Some(&mut len))?;
+                if (len as usize) < row * h as usize {
+                    buf.Unlock()?;
+                    return Err(anyhow!("frame curto"));
+                }
+                (p, row as isize, None)
+            }
+        };
+        for y in 0..h as usize {
+            let src = std::slice::from_raw_parts(p.offset(y as isize * pitch), row);
+            out[y * row..(y + 1) * row].copy_from_slice(src);
+        }
+        match b2 {
+            Some(b2) => b2.Unlock2D()?,
+            None => buf.Unlock()?,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Needs a camera: `cargo test webcam -- --ignored`.
+    #[test]
+    #[ignore]
+    fn webcam_delivers_frames() {
+        let cams = super::list();
+        let Some(super::Source::Webcam { link, .. }) = cams.first() else {
+            panic!("nenhuma webcam");
+        };
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let n2 = n.clone();
+        let closed = std::sync::Arc::new(super::AtomicBool::new(false));
+        let cb = Box::new(move |_: &super::ID3D11Texture2D, _| {
+            n2.fetch_add(1, super::Relaxed);
+        });
+        let cam = super::Cam::start(&gpu, link, 30, cb, closed).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        drop(cam);
+        assert!(n.load(super::Relaxed) > 10, "{cams:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn webcam_encodes() {
+        let src = super::list().into_iter().next().expect("nenhuma webcam");
+        let gpu = std::sync::Arc::new(crate::gpu::Gpu::new().unwrap());
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let n2 = n.clone();
+        let preset = crate::pipeline::Preset::ALL[0].1;
+        let p = crate::pipeline::VideoPipeline::start(gpu, &src, preset, move |_| {
+            n2.fetch_add(1, super::Relaxed);
+        })
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        drop(p);
+        assert!(n.load(super::Relaxed) > 10);
+    }
+}

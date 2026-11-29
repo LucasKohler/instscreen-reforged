@@ -31,6 +31,7 @@ mod viewer;
 mod voice;
 mod voice_host;
 mod web_bridge;
+mod webcam;
 
 use anyhow::{Context, Result, bail};
 use std::io::Write;
