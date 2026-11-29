@@ -2720,7 +2720,9 @@ impl App {
         let Some(v) = &self.voice else { return };
         let p = transfers.get(&f.id);
         // Pictures load by themselves (up to 10 MB); other files on click.
-        if p.is_none() && f.is_image() && f.size <= 10 * 1024 * 1024 {
+        // Our own finished upload has no picture yet: fetch it too (fetch() replaces that entry).
+        let fetchable = p.is_none_or(|p| p.upload && p.done >= 1.0 && p.error.is_none());
+        if fetchable && f.is_image() && f.size <= 10 * 1024 * 1024 {
             v.fetch(f);
         }
         if let Some(thumb) = p.and_then(|p| p.thumb.clone()) {
