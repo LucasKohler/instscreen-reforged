@@ -20,10 +20,11 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 | 2026-11-28 | Segurança | Prévia automática de fotos = decodificação WIC de arquivo de terceiros sem clique | M | aberto |
 | 2026-11-28 | Privacidade | Token da sala fora do log de início da transmissão | P | feito `b6fa407` |
 | 2026-11-28 | Privacidade | Tópico MQTT com o id da sala em claro (quem assina `instscreen/#` vê quando salas aleatórias estão ativas) | M | aberto, baixo |
+| 2026-11-28 | Visual | Cortes e sobreposições (lobby, painel de voz, player estreito, janelas, textos longos, tamanho mínimo) | M | feito `4f30998` |
 | 2026-11-28 | Servidor / moderação | Expulsar e banir membro (host) | M | aberto, prioridade 1 |
 | 2026-11-28 | Servidor / UX | Volume por pessoa e "silenciar para mim" | M | aberto, prioridade 2 |
 | 2026-11-28 | Servidor / UX | Perfil: nome, cor do avatar, mic/saída, sons | M | aberto, prioridade 3 |
-| 2026-11-28 | Servidor / stream | Assistir a stream dentro da aba Servidor (sem trocar de aba) | G | aberto |
+| 2026-11-28 | Servidor / stream | Assistir a stream dentro da aba Servidor (sem trocar de aba) | G | feito `4f30998` |
 | 2026-11-28 | Visual | Passada de estilo na aba Servidor (estados vazios, hover, foco, cores dos tokens) | M | aberto |
 | 2026-11-28 | Servidor / voz | Salvar o histórico fora da thread de encaminhamento de voz | M | feito `12b7b5e` |
 | 2026-11-28 | Segurança | Limite de taxa de `post` por membro (rajada 10, 2/s) | P | feito `593b904` |
