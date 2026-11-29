@@ -1,5 +1,5 @@
-//! Desktop UI (egui) + tray icon + global hotkey. Three areas in a sidebar: "Transmitir" (ready /
-//! live), "Assistir" (the native viewer) and "Voz" (voice rooms). Closing the window hides it to the tray (D10, D11).
+//! Desktop UI (egui) + tray icon + global hotkey. Three tabs in the top bar: "Transmitir" (ready /
+//! live), "Assistir" (the native viewer) and "Servidor" (text and voice). Closing the window hides it to the tray (D10, D11).
 
 use crate::sounds::Sound;
 use anyhow::Result;
@@ -29,34 +29,41 @@ use crate::viewer::{Phase, Watch};
 use crate::voice::{self, Voice};
 use crate::voice_host::VoiceHost;
 
-// ---------- design tokens (keep in sync with web/index.html :root) ----------
-const BG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
-const SIDE: Color32 = Color32::from_rgb(0x0F, 0x12, 0x18);
-const S1: Color32 = Color32::from_rgb(0x14, 0x17, 0x1F);
-const S2: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x28);
-const S3: Color32 = Color32::from_rgb(0x23, 0x28, 0x35);
-const SEL: Color32 = Color32::from_rgb(0x1D, 0x24, 0x3D);
-const LINE: Color32 = Color32::from_rgb(0x25, 0x2A, 0x37);
-const TX: Color32 = Color32::from_rgb(0xED, 0xEF, 0xF4);
-const MUT: Color32 = Color32::from_rgb(0x98, 0xA0, 0xB3);
-const DIM: Color32 = Color32::from_rgb(0x67, 0x6F, 0x82);
-const ACC: Color32 = Color32::from_rgb(0x7C, 0x8C, 0xFF);
-const ACC_HI: Color32 = Color32::from_rgb(0xB8, 0xC1, 0xFF);
-const LIVE: Color32 = Color32::from_rgb(0xFF, 0x5A, 0x5F);
-const OK: Color32 = Color32::from_rgb(0x3D, 0xDC, 0x97);
+// ---------- design tokens: "Sala de Controle" (graphite + amber tally) ----------
+const BG: Color32 = Color32::from_rgb(0x14, 0x16, 0x19);
+/// Panels: top bar, rack, channel list, transport bars.
+const S1: Color32 = Color32::from_rgb(0x1B, 0x1E, 0x22);
+const S2: Color32 = Color32::from_rgb(0x24, 0x28, 0x2E);
+const S3: Color32 = Color32::from_rgb(0x30, 0x35, 0x3C);
+/// Text fields and the unselected segments: a step darker than the panels.
+const INPUT: Color32 = Color32::from_rgb(0x11, 0x13, 0x16);
+/// The empty "monitor" frames (preview, watch).
+const SCREEN: Color32 = Color32::from_rgb(0x0E, 0x10, 0x12);
+const LINE: Color32 = Color32::from_rgb(0x2E, 0x32, 0x38);
+const TX: Color32 = Color32::from_rgb(0xEE, 0xEB, 0xE4);
+const MUT: Color32 = Color32::from_rgb(0xA3, 0xA0, 0x9A);
+const DIM: Color32 = Color32::from_rgb(0x6E, 0x6C, 0x68);
+const ACC: Color32 = Color32::from_rgb(0xF5, 0xB2, 0x3D);
+const ACC_HI: Color32 = Color32::from_rgb(0xFF, 0xD2, 0x7A);
+/// Text on the amber accent.
+const INK: Color32 = Color32::from_rgb(0x1C, 0x14, 0x06);
+const LIVE: Color32 = Color32::from_rgb(0xFF, 0x4B, 0x3E);
+const LIVE_BG: Color32 = Color32::from_rgb(0x3B, 0x24, 0x26);
+const LIVE_LINE: Color32 = Color32::from_rgb(0x82, 0x32, 0x2F);
+const LIVE_TX: Color32 = Color32::from_rgb(0xFF, 0x8F, 0x86);
+const OK: Color32 = Color32::from_rgb(0x4F, 0xD6, 0x9C);
 const WARN: Color32 = Color32::from_rgb(0xFF, 0xB5, 0x47);
 const AVATARS: [Color32; 6] = [
-    Color32::from_rgb(0x7C, 0x8C, 0xFF),
-    Color32::from_rgb(0x3D, 0xDC, 0x97),
-    Color32::from_rgb(0xFF, 0xB5, 0x47),
-    Color32::from_rgb(0xF4, 0x72, 0xB6),
-    Color32::from_rgb(0x38, 0xBD, 0xF8),
-    Color32::from_rgb(0xC0, 0x84, 0xFC),
+    Color32::from_rgb(0xF5, 0xB2, 0x3D),
+    Color32::from_rgb(0x4F, 0xD6, 0x9C),
+    Color32::from_rgb(0x7F, 0xB4, 0xFF),
+    Color32::from_rgb(0xFF, 0x8A, 0x7A),
+    Color32::from_rgb(0xC9, 0xA3, 0xFF),
+    Color32::from_rgb(0x5F, 0xD3, 0xD9),
 ];
 
 // Segoe Fluent Icons / MDL2 Assets code points (Windows icon font).
 const I_BROADCAST: &str = "\u{E93E}";
-const I_TV: &str = "\u{E7F4}";
 const I_MONITOR: &str = "\u{E7F4}";
 const I_WINDOW: &str = "\u{E737}";
 const I_WEBCAM: &str = "\u{E8B8}";
@@ -224,7 +231,7 @@ fn icon_rgba(color: [u8; 3], dot: bool) -> Vec<u8> {
             for x in 0..32 {
                 let (dx, dy) = (x - 16, y - 13);
                 if dx * dx + dy * dy <= 16 {
-                    put(x, y, [0xFF, 0x5A, 0x5F]);
+                    put(x, y, [0xFF, 0x4B, 0x3E]);
                 }
             }
         }
@@ -234,16 +241,16 @@ fn icon_rgba(color: [u8; 3], dot: bool) -> Vec<u8> {
 
 fn tray_icon(live: bool) -> tray_icon::Icon {
     let c = if live {
-        [0xFF, 0x5A, 0x5F]
+        [0xFF, 0x4B, 0x3E]
     } else {
-        [0x98, 0xA0, 0xB3]
+        [0xA3, 0xA0, 0x9A]
     };
     tray_icon::Icon::from_rgba(icon_rgba(c, live), 32, 32).expect("icon")
 }
 
 pub fn window_icon() -> egui::IconData {
     egui::IconData {
-        rgba: icon_rgba([0x7C, 0x8C, 0xFF], false),
+        rgba: icon_rgba([0xF5, 0xB2, 0x3D], false),
         width: 32,
         height: 32,
     }
@@ -492,14 +499,14 @@ impl App {
         }
     }
 
-    fn webcam_choice(&mut self, ui: &mut egui::Ui, col: f32) {
+    fn webcam_choice(&mut self, ui: &mut egui::Ui) {
         let sel = matches!(self.cfg.source, SourceChoice::Webcam(_));
         let sub = if self.webcams.is_empty() {
             "Nenhuma encontrada"
         } else {
             "Sua câmera"
         };
-        if choice(ui, sel, "Webcam", sub, Thumb::Placeholder(I_WEBCAM), col).clicked() && !sel {
+        if source_row(ui, sel, "Webcam", sub, Thumb::Placeholder(I_WEBCAM)).clicked() && !sel {
             self.cfg.source =
                 SourceChoice::Webcam(self.webcams.first().map(|c| c.label()).unwrap_or_default());
         }
@@ -826,10 +833,18 @@ fn is_system_process(n: &str) -> bool {
 
 // ---------- look ----------
 
-/// Segoe UI (+ Semibold, Consolas) from the Windows fonts folder: native look, nothing to ship.
-/// egui's built-in fonts stay as fallbacks (symbols, emoji).
+/// Archivo (bundled, OFL) for text, its SemiExpanded Bold for titles and numbers; Consolas and
+/// the Segoe icon font come from the Windows fonts folder. egui's fonts stay as fallbacks.
 fn fonts(ctx: &egui::Context) {
     let mut f = egui::FontDefinitions::default();
+    for (key, bytes) in [
+        ("ui", &include_bytes!("../assets/fonts/Archivo-Regular.ttf")[..]),
+        ("sb", &include_bytes!("../assets/fonts/Archivo-SemiBold.ttf")[..]),
+        ("disp", &include_bytes!("../assets/fonts/ArchivoSemiExpanded-Bold.ttf")[..]),
+    ] {
+        f.font_data
+            .insert(key.into(), Arc::new(egui::FontData::from_static(bytes)));
+    }
     let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or("C:\\Windows".into()))
         .join("Fonts");
     let mut load = |key: &str, file: &str| match std::fs::read(dir.join(file)) {
@@ -840,32 +855,24 @@ fn fonts(ctx: &egui::Context) {
         }
         Err(_) => false,
     };
-    let (ui, sb, mono) = (
-        load("ui", "segoeui.ttf"),
-        load("sb", "seguisb.ttf"),
-        load("mono", "consola.ttf"),
-    );
+    let mono = load("mono", "consola.ttf");
     let icon = load("icons", "SegoeIcons.ttf") || load("icons", "segmdl2.ttf");
     let base = f.families[&FontFamily::Proportional].clone();
-    let mut semi = base.clone();
-    if sb {
-        semi.insert(0, "sb".into());
-    } else if ui {
-        semi.insert(0, "ui".into());
-    }
-    if ui {
-        f.families
-            .get_mut(&FontFamily::Proportional)
-            .unwrap()
-            .insert(0, "ui".into());
-    }
+    f.families
+        .get_mut(&FontFamily::Proportional)
+        .unwrap()
+        .insert(0, "ui".into());
     if mono {
         f.families
             .get_mut(&FontFamily::Monospace)
             .unwrap()
             .insert(0, "mono".into());
     }
-    f.families.insert(FontFamily::Name("sb".into()), semi);
+    for (name, first) in [("sb", "sb"), ("disp", "disp")] {
+        let mut fam = base.clone();
+        fam.insert(0, first.into());
+        f.families.insert(FontFamily::Name(name.into()), fam);
+    }
     let mut ic = base.clone();
     if icon {
         ic.insert(0, "icons".into());
@@ -876,6 +883,15 @@ fn fonts(ctx: &egui::Context) {
 
 fn icons() -> FontFamily {
     FontFamily::Name("icons".into())
+}
+
+fn semibold() -> FontFamily {
+    FontFamily::Name("sb".into())
+}
+
+/// Titles, the clocks and the meter values.
+fn display() -> FontFamily {
+    FontFamily::Name("disp".into())
 }
 
 /// Button text where Private Use Area chars (icons) use the icon font and the rest is semibold.
@@ -901,17 +917,22 @@ fn rich(text: &str, size: f32, color: Color32) -> egui::text::LayoutJob {
     j
 }
 
-fn semibold() -> FontFamily {
-    FontFamily::Name("sb".into())
-}
-
 /// Semibold text.
 fn sb(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text.into()).size(size).family(semibold())
 }
 
+/// Title text (semi-expanded bold).
+fn dt(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text.into()).size(size).family(display())
+}
+
 fn muted(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text.into()).size(size).color(MUT)
+}
+
+fn icon(glyph: &str, size: f32, color: Color32) -> RichText {
+    RichText::new(glyph).family(icons()).size(size).color(color)
 }
 
 fn style(ctx: &egui::Context) {
@@ -919,22 +940,25 @@ fn style(ctx: &egui::Context) {
     v.panel_fill = BG;
     v.window_fill = S1;
     v.window_stroke = Stroke::new(1.0, LINE);
-    v.extreme_bg_color = S2;
+    v.extreme_bg_color = INPUT;
     v.faint_bg_color = S2;
     v.override_text_color = Some(TX);
-    v.selection.bg_fill = Color32::from_rgb(0x2B, 0x35, 0x66);
-    v.selection.stroke = Stroke::new(1.0, ACC_HI);
+    v.selection.bg_fill = Color32::from_rgb(0x5C, 0x45, 0x1C);
+    v.selection.stroke = Stroke::new(1.0, ACC);
+    v.slider_trailing_fill = true;
     v.widgets.inactive.bg_fill = S2;
     v.widgets.inactive.weak_bg_fill = S2;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
     v.widgets.hovered.bg_fill = S3;
     v.widgets.hovered.weak_bg_fill = S3;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x3A, 0x42, 0x5A));
-    v.widgets.active.bg_fill = SEL;
-    v.widgets.active.weak_bg_fill = SEL;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x46, 0x4C, 0x55));
+    v.widgets.active.bg_fill = S3;
+    v.widgets.active.weak_bg_fill = S3;
     v.widgets.active.bg_stroke = Stroke::new(1.0, ACC);
+    v.widgets.open.bg_fill = S2;
+    v.widgets.open.weak_bg_fill = S2;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    v.hyperlink_color = ACC_HI;
+    v.hyperlink_color = ACC;
     for w in [
         &mut v.widgets.inactive,
         &mut v.widgets.hovered,
@@ -942,269 +966,322 @@ fn style(ctx: &egui::Context) {
         &mut v.widgets.open,
         &mut v.widgets.noninteractive,
     ] {
-        w.corner_radius = CornerRadius::same(10);
+        w.corner_radius = CornerRadius::same(4);
     }
+    v.menu_corner_radius = CornerRadius::same(6);
+    v.window_corner_radius = CornerRadius::same(6);
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.set_visuals_of(egui::Theme::Dark, v);
     ctx.style_mut_of(egui::Theme::Dark, |s| {
         use egui::TextStyle::*;
         s.spacing.item_spacing = Vec2::new(10.0, 10.0);
-        s.spacing.button_padding = Vec2::new(14.0, 8.0);
-        s.spacing.interact_size.y = 36.0;
+        s.spacing.button_padding = Vec2::new(12.0, 7.0);
+        s.spacing.interact_size.y = 34.0;
         s.spacing.slider_width = 140.0;
         s.text_styles = [
             (Small, FontId::proportional(12.0)),
-            (Body, FontId::proportional(14.5)),
-            (Button, FontId::new(14.0, semibold())),
-            (Heading, FontId::new(26.0, semibold())),
-            (Monospace, FontId::monospace(13.5)),
+            (Body, FontId::proportional(14.0)),
+            (Button, FontId::new(13.5, semibold())),
+            (Heading, FontId::new(26.0, display())),
+            (Monospace, FontId::monospace(13.0)),
         ]
         .into();
     });
 }
 
-fn card() -> egui::Frame {
-    egui::Frame::new()
-        .fill(S1)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(16)
-        .inner_margin(18)
+/// A rack section: muted title (+ optional note), its content, a hairline under it.
+fn section<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    note: &str,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let full = ui.max_rect().x_range();
+    let r = egui::Frame::new()
+        .inner_margin(Margin::symmetric(18, 16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(dt(title, 13.0).color(MUT));
+                if !note.is_empty() {
+                    ui.add(egui::Label::new(muted(note, 12.0).color(DIM)).truncate());
+                }
+            });
+            add(ui)
+        });
+    ui.painter()
+        .hline(full, r.response.rect.bottom(), Stroke::new(1.0, LINE));
+    r.inner
 }
 
-fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
-    ui.label(sb(title, 26.0));
-    ui.add_space(-6.0);
-    ui.label(muted(sub, 14.0));
-    ui.add_space(6.0);
+/// A dark "monitor" frame: the preview and the watch page live inside one.
+fn screen(ui: &egui::Ui, r: Rect, border: Stroke) {
+    ui.painter().rect_filled(r, 6, SCREEN);
+    ui.painter()
+        .rect_stroke(r, 6, border, egui::StrokeKind::Inside);
 }
 
-fn card_title(ui: &mut egui::Ui, title: &str, sub: &str) {
-    ui.label(sb(title, 15.5));
-    if !sub.is_empty() {
-        ui.add_space(-6.0);
-        ui.label(muted(sub, 12.5));
-    }
-    ui.add_space(2.0);
+/// A small label in a screen's top-left corner ("PRÉVIA", "AO VIVO").
+fn screen_tag(ui: &egui::Ui, r: Rect, text: &str, fill: Color32) {
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.into(), FontId::new(11.0, display()), Color32::WHITE);
+    let tag = Rect::from_min_size(r.min + vec2(12.0, 12.0), g.size() + vec2(16.0, 8.0));
+    ui.painter().rect_filled(tag, 3, fill);
+    ui.painter()
+        .galley(tag.min + vec2(8.0, 4.0), g, Color32::WHITE);
 }
 
 enum Thumb<'a> {
-    None,
     Tex(&'a egui::TextureHandle),
     Placeholder(&'a str),
 }
 
-/// A radio "card": big target (≥44 px), selected = accent border + filled dot.
-fn choice(
+/// A source in the rack: thumbnail, name, detail, radio. Selected = raised + amber bar.
+fn source_row(
     ui: &mut egui::Ui,
     selected: bool,
     title: &str,
     sub: &str,
     thumb: Thumb,
-    width: f32,
 ) -> egui::Response {
-    let fill = if selected { SEL } else { S2 };
-    let stroke = if selected {
-        Stroke::new(1.5, ACC)
-    } else {
-        Stroke::new(1.0, LINE)
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
+    let p = ui.painter();
+    if selected || resp.hovered() {
+        p.rect_filled(r, 4, S2);
+    }
+    if selected {
+        p.rect_stroke(r, 4, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        p.rect_filled(
+            Rect::from_min_size(r.left_top() + vec2(0.0, 9.0), vec2(3.0, r.height() - 18.0)),
+            2,
+            ACC,
+        );
+    }
+    let th = Rect::from_min_size(r.left_top() + vec2(8.0, 7.0), vec2(74.0, 42.0));
+    match thumb {
+        Thumb::Tex(t) => egui::Image::new(t).corner_radius(3).paint_at(ui, th),
+        Thumb::Placeholder(glyph) => {
+            p.rect_filled(th, 3, S3);
+            p.text(
+                th.center(),
+                Align2::CENTER_CENTER,
+                glyph,
+                FontId::new(18.0, icons()),
+                DIM,
+            );
+        }
+    }
+    let x = th.right() + 12.0;
+    let room = r.right() - 34.0 - x;
+    let line = |text: &str, font: FontId, color: Color32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(20.0));
+        ui.painter().layout_job(job)
     };
-    let r = egui::Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(12)
-        .inner_margin(10)
-        .show(ui, |ui| {
-            ui.set_width(width - 23.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                let tw = ui.available_width();
-                let th = tw * 9.0 / 16.0;
-                match thumb {
-                    Thumb::Tex(t) => {
-                        ui.add(
-                            egui::Image::new(t)
-                                .fit_to_exact_size(vec2(tw, th))
-                                .corner_radius(8),
-                        );
-                    }
-                    Thumb::Placeholder(glyph) => {
-                        let (rect, _) = ui.allocate_exact_size(vec2(tw, th), Sense::hover());
-                        ui.painter().rect_filled(rect, 8, S3);
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            glyph,
-                            FontId::new(30.0, icons()),
-                            DIM,
-                        );
-                    }
-                    Thumb::None => {}
-                }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let (dot, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                    ui.painter().circle_stroke(
-                        dot.center(),
-                        6.0,
-                        Stroke::new(1.5, if selected { ACC } else { DIM }),
-                    );
-                    if selected {
-                        ui.painter().circle_filled(dot.center(), 3.5, ACC);
-                    }
-                    // Narrow windows: cut with … (full text on hover) instead of widening the tile.
-                    ui.add(
-                        egui::Label::new(sb(title, 14.0).color(if selected { ACC_HI } else { TX }))
-                            .truncate(),
-                    );
-                });
-                ui.add_space(-4.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(22.0);
-                    ui.add(egui::Label::new(muted(sub, 12.5)).truncate());
-                });
-            });
-        })
-        .response;
-    let r = r
-        .interact(Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, title));
-    r
+    let t = line(title, FontId::new(13.5, semibold()), TX);
+    let s = line(sub, FontId::proportional(12.0), MUT);
+    let y = r.center().y - (t.size().y + s.size().y) / 2.0;
+    ui.painter().galley(pos2(x, y), t.clone(), TX);
+    ui.painter().galley(pos2(x, y + t.size().y), s, MUT);
+    let dot = pos2(r.right() - 18.0, r.center().y);
+    if selected {
+        ui.painter().circle_filled(dot, 8.0, ACC);
+        ui.painter().circle_filled(dot, 4.5, S2);
+        ui.painter().circle_filled(dot, 3.0, ACC);
+    } else {
+        ui.painter().circle_stroke(dot, 7.5, Stroke::new(1.5, DIM));
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, title));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// How many friends fit: one slot per viewer allowed, amber when the upload covers it.
+fn slots(ui: &mut egui::Ui, fit: usize, total: usize) {
+    let (r, _) = ui.allocate_exact_size(vec2(total as f32 * 26.0 - 4.0, 8.0), Sense::hover());
+    for i in 0..total {
+        let s = Rect::from_min_size(r.min + vec2(i as f32 * 26.0, 0.0), vec2(22.0, 8.0));
+        ui.painter()
+            .rect_filled(s, 2, if i < fit { ACC } else { S3 });
+    }
 }
 
 fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(rich(text, 15.0, BG))
+        egui::Button::new(rich(text, 14.5, INK))
             .fill(ACC)
-            .min_size(vec2(0.0, 46.0))
-            .corner_radius(12),
+            .stroke(Stroke::NONE)
+            .min_size(vec2(0.0, 44.0))
+            .corner_radius(4),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn ghost(ui: &mut egui::Ui, text: &str, h: f32) -> egui::Response {
     ui.add(
-        egui::Button::new(rich(text, 14.0, TX))
+        egui::Button::new(rich(text, 13.5, TX))
             .fill(S2)
+            .stroke(Stroke::new(1.0, LINE))
             .min_size(vec2(0.0, h))
-            .corner_radius(10),
+            .corner_radius(4),
     )
 }
 
-fn danger(ui: &mut egui::Ui, text: &str) -> egui::Response {
+/// Red-tinted button: stop, leave. `h` 44 for the main action, smaller in bars.
+fn danger(ui: &mut egui::Ui, text: &str, h: f32) -> egui::Response {
     ui.add(
-        egui::Button::new(rich(text, 15.0, LIVE))
-            .fill(Color32::from_rgb(0x2A, 0x13, 0x16))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(0x6B, 0x26, 0x2B)))
-            .min_size(vec2(0.0, 46.0))
-            .corner_radius(12),
+        egui::Button::new(rich(text, if h >= 44.0 { 14.5 } else { 13.5 }, LIVE_TX))
+            .fill(LIVE_BG)
+            .stroke(Stroke::new(1.0, LIVE_LINE))
+            .min_size(vec2(0.0, h))
+            .corner_radius(4),
     )
 }
 
-/// Segmented control: one row, the selected segment filled with the accent.
-fn segmented(ui: &mut egui::Ui, labels: &[&str], sel: &mut usize) {
-    egui::Frame::new()
-        .fill(S2)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(12)
-        .inner_margin(4)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (i, l) in labels.iter().enumerate() {
-                    let on = *sel == i;
-                    let b = egui::Button::new(sb(*l, 13.5).color(if on { BG } else { MUT }))
-                        .fill(if on { ACC } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(9)
-                        .min_size(vec2(0.0, 34.0));
-                    let r = ui.add(b);
-                    r.widget_info(|| {
-                        egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *l)
-                    });
-                    if r.clicked() {
-                        *sel = i;
-                    }
-                }
-            });
-        });
+/// A toggle that reads as pressed when on (light fill).
+fn toggle(ui: &mut egui::Ui, on: bool, text: &str, h: f32) -> egui::Response {
+    let r = ui.add(
+        egui::Button::new(rich(text, 13.5, if on { BG } else { TX }))
+            .fill(if on { TX } else { S2 })
+            .stroke(Stroke::new(1.0, if on { TX } else { LINE }))
+            .min_size(vec2(h, h))
+            .corner_radius(4),
+    );
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, text));
+    r
 }
 
-/// "AO VIVO" pill with a breathing dot.
+/// Segmented control: one bordered strip, equal segments, the selected one amber.
+fn segmented(ui: &mut egui::Ui, labels: &[&str], sel: &mut usize) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    let n = labels.len();
+    let w = rect.width() / n as f32;
+    for (i, l) in labels.iter().enumerate() {
+        let r = Rect::from_min_size(rect.min + vec2(i as f32 * w, 0.0), vec2(w, rect.height()));
+        let resp = ui
+            .interact(r, ui.scope_id().with(("seg", labels[0], i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let on = *sel == i;
+        let (l4, r4) = (if i == 0 { 4 } else { 0 }, if i + 1 == n { 4 } else { 0 });
+        let cr = CornerRadius {
+            nw: l4,
+            sw: l4,
+            ne: r4,
+            se: r4,
+        };
+        let fill = if on {
+            ACC
+        } else if resp.hovered() {
+            S2
+        } else {
+            INPUT
+        };
+        let p = ui.painter();
+        p.rect_filled(r, cr, fill);
+        if i > 0 {
+            p.vline(r.left(), r.y_range(), Stroke::new(1.0, LINE));
+        }
+        p.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            *l,
+            FontId::new(12.5, semibold()),
+            if on {
+                INK
+            } else if resp.hovered() {
+                TX
+            } else {
+                MUT
+            },
+        );
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *l));
+        if resp.clicked() {
+            *sel = i;
+        }
+    }
+    ui.painter()
+        .rect_stroke(rect, 4, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+}
+
+/// "AO VIVO" tag with a breathing dot (only shown over video, which repaints anyway).
 fn live_pill(ui: &mut egui::Ui, text: &str) {
     let t = ui.input(|i| i.time) as f32;
     let a = 0.5 + 0.5 * (t * 2.6).sin();
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(0xFF, 0x5A, 0x5F, 28))
-        .stroke(Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(0xFF, 0x5A, 0x5F, 90),
-        ))
-        .corner_radius(99)
-        .inner_margin(Margin::symmetric(10, 4))
+        .fill(LIVE)
+        .corner_radius(3)
+        .inner_margin(Margin::symmetric(9, 4))
         .show(ui, |ui| {
             ui.spacing_mut().interact_size.y = 16.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
-                ui.spacing_mut().interact_size.y = 16.0;
-                let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                ui.painter().circle_filled(
-                    r.center(),
-                    3.0 + 2.0 * a,
-                    LIVE.gamma_multiply(0.25 * (1.0 - a)),
-                );
-                ui.painter().circle_filled(r.center(), 3.5, LIVE);
-                ui.label(sb(text, 12.0).color(Color32::from_rgb(0xFF, 0x9C, 0x9F)));
+                let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(r.center(), 2.5 + 1.5 * a, Color32::WHITE);
+                ui.label(dt(text, 11.5).color(Color32::WHITE));
             });
         });
     ui.ctx().request_repaint_after(Duration::from_millis(80));
 }
 
-fn avatar(ui: &mut egui::Ui, name: &str, size: f32) -> Rect {
-    let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+fn avatar_color(name: &str) -> Color32 {
     let h = name
         .bytes()
         .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-    let c = AVATARS[h as usize % AVATARS.len()];
+    AVATARS[h as usize % AVATARS.len()]
+}
+
+fn avatar(ui: &mut egui::Ui, name: &str, size: f32) -> Rect {
+    let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let c = avatar_color(name);
     ui.painter()
-        .circle_filled(r.center(), size / 2.0, c.gamma_multiply(0.22));
+        .circle_filled(r.center(), size / 2.0, c.gamma_multiply(0.2));
     let initial: String = name.chars().next().unwrap_or('?').to_uppercase().collect();
     ui.painter().text(
         r.center(),
         Align2::CENTER_CENTER,
         initial,
-        FontId::new(size * 0.46, semibold()),
+        FontId::new(size * 0.44, display()),
         c,
     );
     r
 }
 
-/// A channel in the channel list.
+/// A channel in the channel list. Selected = raised + amber bar on the left.
 fn channel_row(ui: &mut egui::Ui, selected: bool, glyph: &str, name: &str) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
     let p = ui.painter();
-    let fill = if selected {
-        SEL
-    } else if resp.hovered() {
-        S2
-    } else {
-        Color32::TRANSPARENT
-    };
-    p.rect_filled(r, 8, fill);
+    if selected || resp.hovered() {
+        p.rect_filled(r, 4, S2);
+    }
+    if selected {
+        p.rect_filled(
+            Rect::from_min_size(r.left_top(), vec2(3.0, r.height())),
+            CornerRadius {
+                nw: 4,
+                sw: 4,
+                ne: 0,
+                se: 0,
+            },
+            ACC,
+        );
+    }
     let family = if glyph == "#" {
         FontFamily::Proportional
     } else {
         icons()
     };
     p.text(
-        r.left_center() + vec2(10.0, 0.0),
+        r.left_center() + vec2(12.0, 0.0),
         Align2::LEFT_CENTER,
         glyph,
         FontId::new(15.0, family),
         DIM,
     );
     p.text(
-        r.left_center() + vec2(30.0, 0.0),
+        r.left_center() + vec2(32.0, 0.0),
         Align2::LEFT_CENTER,
         name,
         FontId::new(14.0, semibold()),
@@ -1214,7 +1291,7 @@ fn channel_row(ui: &mut egui::Ui, selected: bool, glyph: &str, name: &str) -> eg
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Someone inside a voice channel: small avatar (ring while speaking), mic state, "AO VIVO".
+/// Someone inside a voice channel: small avatar (green ring while speaking), mic state, "AO VIVO".
 /// Clicking a streaming member opens their screen.
 fn voice_member(
     ui: &mut egui::Ui,
@@ -1223,30 +1300,27 @@ fn voice_member(
     mic_off: bool,
     live: bool,
 ) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() && live {
-        p.rect_filled(r, 6, S2);
+        p.rect_filled(r, 4, S2);
     }
-    let c = r.left_center() + vec2(40.0, 0.0);
-    let h = name
-        .bytes()
-        .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-    let col = AVATARS[h as usize % AVATARS.len()];
-    p.circle_filled(c, 10.0, col.gamma_multiply(0.22));
+    let c = r.left_center() + vec2(42.0, 0.0);
+    let col = avatar_color(name);
+    p.circle_filled(c, 11.0, col.gamma_multiply(0.2));
     let initial: String = name.chars().next().unwrap_or('?').to_uppercase().collect();
     p.text(
         c,
         Align2::CENTER_CENTER,
         initial,
-        FontId::new(10.0, semibold()),
+        FontId::new(10.0, display()),
         col,
     );
     if speaking {
-        p.circle_stroke(c, 12.0, Stroke::new(2.0, OK));
+        p.circle_stroke(c, 13.5, Stroke::new(1.8, OK));
     }
     p.text(
-        c + vec2(18.0, 0.0),
+        c + vec2(20.0, 0.0),
         Align2::LEFT_CENTER,
         name,
         FontId::new(13.0, FontFamily::Proportional),
@@ -1255,18 +1329,18 @@ fn voice_member(
     let mut x = r.right() - 6.0;
     if live {
         let pill = Rect::from_min_max(
-            pos2(x - 46.0, r.center().y - 8.0),
+            pos2(x - 50.0, r.center().y - 8.0),
             pos2(x, r.center().y + 8.0),
         );
-        p.rect_filled(pill, 4, LIVE);
+        p.rect_filled(pill, 3, LIVE);
         p.text(
             pill.center(),
             Align2::CENTER_CENTER,
             "AO VIVO",
-            FontId::new(9.5, semibold()),
+            FontId::new(9.5, display()),
             Color32::WHITE,
         );
-        x -= 52.0;
+        x -= 56.0;
     }
     if mic_off {
         p.text(
@@ -1288,23 +1362,19 @@ fn voice_member(
 }
 
 /// A row in the online list. Returns the stream link when "Assistir" is clicked.
-fn member_row(
-    ui: &mut egui::Ui,
-    name: &str,
-    in_voice: bool,
-    stream: Option<&str>,
-) -> Option<String> {
+fn member_row(ui: &mut egui::Ui, name: &str, status: &str, stream: Option<&str>) -> Option<String> {
     let mut out = None;
     ui.horizontal(|ui| {
-        avatar(ui, name, 30.0);
+        ui.spacing_mut().item_spacing.x = 9.0;
+        avatar(ui, name, 32.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(sb(name, 13.5));
-            ui.label(muted(if in_voice { "na voz" } else { "online" }, 11.5));
+            ui.add(egui::Label::new(sb(name, 13.0)).truncate());
+            ui.label(muted(status, 11.5));
         });
         if let Some(link) = stream {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Assistir").clicked() {
+                if ghost(ui, "Assistir", 28.0).clicked() {
                     out = Some(link.to_string());
                 }
             });
@@ -1313,7 +1383,6 @@ fn member_row(
     out
 }
 
-/// "dd/mm HH:MM" in the PC's time zone.
 /// A centered dialog: normal-size title, padding inside (egui's default window frame is tight).
 /// Fixed width clamped to the app window, scrolls when taller than it: an auto-sized
 /// egui window reports the whole screen as `available_width`, so content sized from it
@@ -1321,7 +1390,7 @@ fn member_row(
 fn dialog<'a>(ctx: &egui::Context, title: &str, open: &'a mut bool, width: f32) -> egui::Window<'a> {
     let screen = ctx.content_rect();
     let w = width.min(screen.width() - 80.0); // 80 = margins + the frame's 2×18 padding
-    egui::Window::new(sb(title, 16.0))
+    egui::Window::new(dt(title, 17.0))
         .min_width(w)
         .max_width(w)
         .max_height(screen.height() - 140.0)
@@ -1334,8 +1403,14 @@ fn dialog<'a>(ctx: &egui::Context, title: &str, open: &'a mut bool, width: f32) 
             egui::Frame::new()
                 .fill(S1)
                 .stroke(Stroke::new(1.0, LINE))
-                .corner_radius(14)
-                .inner_margin(18),
+                .corner_radius(6)
+                .inner_margin(18)
+                .shadow(egui::Shadow {
+                    offset: [0, 16],
+                    blur: 40,
+                    spread: 0,
+                    color: Color32::from_black_alpha(140),
+                }),
         )
 }
 
@@ -1492,62 +1567,59 @@ fn signal_bars(ui: &mut egui::Ui, level: u8) -> egui::Response {
     resp
 }
 
-/// Stat tile with a 60 s sparkline.
-fn tile(ui: &mut egui::Ui, label: &str, value: String, series: &[f32], color: Color32, w: f32) {
-    egui::Frame::new()
-        .fill(S1)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(14)
-        .inner_margin(14)
-        .show(ui, |ui| {
-            ui.set_width(w - 30.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(muted(label, 12.0));
-                ui.label(sb(value, 20.0));
-                ui.add_space(6.0);
-                let (r, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-                ui.painter()
-                    .line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, LINE));
-                if series.len() >= 2 {
-                    let max = series.iter().cloned().fold(0.0f32, f32::max).max(1e-3) * 1.15;
-                    let step = r.width() / 59.0;
-                    let n = series.len();
-                    let pts: Vec<_> = series
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            pos2(
-                                r.right() - (n - 1 - i) as f32 * step,
-                                r.bottom() - (v / max).clamp(0.0, 1.0) * r.height(),
-                            )
-                        })
-                        .collect();
-                    ui.painter().line(pts, Stroke::new(1.6, color));
-                }
-            });
-        });
+/// 60 s sparkline in `r`, scaled to its own peak.
+fn sparkline(ui: &egui::Ui, r: Rect, series: &[f32], color: Color32) {
+    if series.len() < 2 {
+        ui.painter()
+            .hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, LINE));
+        return;
+    }
+    let max = series.iter().cloned().fold(0.0f32, f32::max).max(1e-3) * 1.15;
+    let step = r.width() / 59.0;
+    let n = series.len();
+    let pts: Vec<_> = series
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            pos2(
+                r.right() - (n - 1 - i) as f32 * step,
+                r.bottom() - (v / max).clamp(0.0, 1.0) * r.height(),
+            )
+        })
+        .collect();
+    ui.painter().line(pts, Stroke::new(1.6, color));
 }
 
-/// Brand mark: accent tile with a monitor glyph, drawn in code like the tray icon.
-fn logo(ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(r, 9, ACC);
-        let screen = Rect::from_center_size(r.center() - vec2(0.0, 2.0), vec2(16.0, 11.0));
-        p.rect_stroke(screen, 2, Stroke::new(2.0, BG), egui::StrokeKind::Middle);
-        p.line_segment(
-            [
-                pos2(r.center().x - 4.0, r.bottom() - 7.0),
-                pos2(r.center().x + 4.0, r.bottom() - 7.0),
-            ],
-            Stroke::new(2.0, BG),
-        );
-        ui.add_space(2.0);
-        ui.label(sb("instScreen", 18.0));
+/// A meter in the live transport bar: divider, label over value, sparkline.
+fn meter(ui: &mut egui::Ui, label: &str, value: String, series: &[f32], color: Color32) {
+    let (d, _) = ui.allocate_exact_size(vec2(1.0, 40.0), Sense::hover());
+    ui.painter()
+        .vline(d.center().x, d.y_range(), Stroke::new(1.0, LINE));
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.label(muted(label, 11.5));
+        ui.label(dt(value, 15.5));
     });
+    let (r, _) = ui.allocate_exact_size(vec2(72.0, 28.0), Sense::hover());
+    sparkline(ui, r, series, color);
+}
+
+/// Brand mark: amber tile with a monitor glyph, drawn in code like the tray icon.
+fn logo(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, 5, ACC);
+    let screen = Rect::from_center_size(r.center() - vec2(0.0, 2.0), vec2(14.0, 10.0));
+    p.rect_stroke(screen, 2, Stroke::new(2.0, INK), egui::StrokeKind::Middle);
+    p.line_segment(
+        [
+            pos2(r.center().x - 3.5, r.bottom() - 6.0),
+            pos2(r.center().x + 3.5, r.bottom() - 6.0),
+        ],
+        Stroke::new(2.0, INK),
+    );
+    ui.add_space(-2.0);
+    ui.label(dt("instScreen", 16.0));
 }
 
 fn hms(d: Duration) -> String {
@@ -1555,51 +1627,72 @@ fn hms(d: Duration) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-fn nav(
-    ui: &mut egui::Ui,
-    selected: bool,
-    icon: &str,
-    label: &str,
-    badge: Option<(&str, Color32)>,
-) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+/// A tab in the top bar: full bar height, amber underline when selected, status dot.
+fn tab(ui: &mut egui::Ui, selected: bool, label: &str, dot: Option<Color32>) -> egui::Response {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::new(14.0, semibold()), TX);
+    let w = g.size().x + 32.0 + if dot.is_some() { 14.0 } else { 0.0 };
+    let (r, resp) = ui.allocate_exact_size(vec2(w, ui.available_height()), Sense::click());
     let p = ui.painter();
-    let fill = if selected {
-        SEL
-    } else if resp.hovered() {
-        S2
-    } else {
-        Color32::TRANSPARENT
-    };
-    p.rect_filled(r, 10, fill);
+    let c = if selected || resp.hovered() { TX } else { MUT };
+    p.galley(pos2(r.left() + 16.0, r.center().y - g.size().y / 2.0), g, c);
+    if let Some(d) = dot {
+        p.circle_filled(pos2(r.right() - 20.0, r.center().y), 3.0, d);
+    }
     if selected {
         p.rect_filled(
-            Rect::from_min_size(r.left_top() + vec2(0.0, 11.0), vec2(3.0, 20.0)),
-            2,
+            Rect::from_min_max(pos2(r.left(), r.bottom() - 2.0), r.right_bottom()),
+            0,
             ACC,
         );
     }
-    let c = if selected { ACC_HI } else { MUT };
-    p.text(
-        r.left_center() + vec2(16.0, 0.0),
-        Align2::LEFT_CENTER,
-        icon,
-        FontId::new(16.0, icons()),
-        c,
-    );
-    p.text(
-        r.left_center() + vec2(44.0, 0.0),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::new(14.5, semibold()),
-        if selected { TX } else { MUT },
-    );
-    if let Some((b, bc)) = badge {
-        p.circle_filled(r.right_center() - vec2(16.0, 0.0), 4.0, bc);
-        let _ = b;
-    }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A button in the call bar: icon + label (icon only when narrow); `on` = red (muted, leave).
+fn call_button(ui: &mut egui::Ui, glyph: &str, label: Option<&str>, on: bool) -> egui::Response {
+    let text = match label {
+        Some(l) => format!("{glyph}  {l}"),
+        None => glyph.to_string(),
+    };
+    ui.add(
+        egui::Button::new(rich(&text, 13.5, if on { LIVE_TX } else { TX }))
+            .fill(if on { LIVE_BG } else { S2 })
+            .stroke(Stroke::new(1.0, if on { LIVE_LINE } else { LINE }))
+            .min_size(vec2(40.0, 40.0))
+            .corner_radius(4),
+    )
+}
+
+/// Icon + bold + muted facts in one row; only the bold part when narrow.
+fn facts_row(ui: &mut egui::Ui, items: &[(&str, &str, &str)]) {
+    let full = ui.available_width() > 720.0;
+    ui.spacing_mut().item_spacing.x = 6.0;
+    for (k, (g, b, s)) in items.iter().enumerate() {
+        if k > 0 {
+            ui.add_space(18.0);
+        }
+        ui.label(icon(g, 14.0, ACC));
+        ui.label(sb(*b, 13.0));
+        if full {
+            ui.label(muted(*s, 13.0));
+        }
+    }
+}
+
+/// The amber glyph tile on the lobby's two halves.
+fn lobby_icon(ui: &mut egui::Ui, glyph: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
+    ui.painter().rect_filled(r, 6, S2);
+    ui.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::new(19.0, icons()),
+        ACC,
+    );
 }
 
 impl eframe::App for App {
@@ -1728,58 +1821,73 @@ impl eframe::App for App {
             .focused()
             .is_some_and(|s| s.watch.phase() == Phase::Live);
         if !(watching_live && self.fullscreen) {
-            egui::Panel::left("nav")
+            egui::Panel::top("top")
                 .resizable(false)
-                .exact_size(212.0)
+                .exact_size(54.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(SIDE)
-                        .inner_margin(Margin::symmetric(14, 18))
+                        .fill(S1)
+                        .inner_margin(Margin {
+                            left: 18,
+                            right: 14,
+                            top: 0,
+                            bottom: 0,
+                        })
                         .stroke(Stroke::new(1.0, LINE)),
                 )
-                .show(ui, |ui| self.sidebar(ui));
+                .show(ui, |ui| self.top_bar(ui));
         }
         // Full screen from the server shows only the video too.
         let in_player = ((self.tab == Tab::Watch && !self.adding)
             || (self.tab == Tab::Voice && self.stage && self.fullscreen))
             && watching_live;
-        let in_server = self.tab == Tab::Voice && self.voice.is_some();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(if in_player { Color32::BLACK } else { BG })
-                    .inner_margin(if in_player || in_server {
-                        Margin::ZERO
-                    } else {
-                        Margin::symmetric(32, 26)
-                    }),
+                    .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
                 if in_player {
                     return self.player(ui);
                 }
                 if let Some(e) = self.error.clone() {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(0x2B, 0x22, 0x14))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(0x6B, 0x4E, 0x23)))
-                        .corner_radius(12)
-                        .inner_margin(12)
+                    egui::Panel::top("error")
+                        .resizable(false)
+                        .frame(egui::Frame::new().inner_margin(Margin {
+                            left: 16,
+                            right: 16,
+                            top: 12,
+                            bottom: 4,
+                        }))
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(I_WARN).family(icons()).color(WARN));
-                                ui.label(RichText::new(e).color(WARN));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Fechar").clicked() {
-                                            self.error = None;
-                                        }
-                                    },
-                                );
-                            });
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(0x2E, 0x26, 0x18))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(0x6B, 0x52, 0x26)))
+                                .corner_radius(4)
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(icon(I_WARN, 15.0, WARN));
+                                        let room = (ui.available_width() - 80.0).max(40.0);
+                                        ui.allocate_ui(vec2(room, 20.0), |ui| {
+                                            ui.add(
+                                                egui::Label::new(RichText::new(e).color(WARN))
+                                                    .wrap(),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ghost(ui, "Fechar", 28.0).clicked() {
+                                                    self.error = None;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
                         });
-                    ui.add_space(8.0);
                 }
                 match self.tab {
                     Tab::Share if self.session.is_some() => self.live(ui),
@@ -1803,20 +1911,43 @@ impl App {
             return;
         }
         egui::Area::new(egui::Id::unique("toasts"))
-            .anchor(egui::Align2::RIGHT_TOP, [-16.0, 16.0])
+            .anchor(egui::Align2::RIGHT_TOP, [-16.0, 66.0])
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
                 for (text, _) in &self.toasts {
-                    egui::Frame::new()
+                    let r = egui::Frame::new()
                         .fill(S2)
-                        .stroke(Stroke::new(1.0, ACC))
-                        .corner_radius(10)
-                        .inner_margin(Margin::symmetric(12, 8))
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(4)
+                        .inner_margin(Margin {
+                            left: 15,
+                            right: 12,
+                            top: 9,
+                            bottom: 9,
+                        })
+                        .shadow(egui::Shadow {
+                            offset: [0, 10],
+                            blur: 30,
+                            spread: 0,
+                            color: Color32::from_black_alpha(120),
+                        })
                         .show(ui, |ui| {
                             ui.set_max_width(300.0);
                             ui.label(RichText::new(text).color(TX));
-                        });
+                        })
+                        .response
+                        .rect;
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(r.min, vec2(3.0, r.height())),
+                        CornerRadius {
+                            nw: 4,
+                            sw: 4,
+                            ne: 0,
+                            se: 0,
+                        },
+                        ACC,
+                    );
                     ui.add_space(6.0);
                 }
             });
@@ -1838,10 +1969,8 @@ impl App {
                     self.updating = None;
                 }
                 Err(_) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(muted("Baixando a nova versão…", 12.0));
-                    });
+                    ui.label(muted("Baixando a nova versão…", 12.5));
+                    ui.spinner();
                     ui.ctx().request_repaint_after(Duration::from_millis(200));
                     return;
                 }
@@ -1850,26 +1979,19 @@ impl App {
         let Some(r) = self.update.lock().unwrap().clone() else {
             return;
         };
+        let mut tip = "Baixa do GitHub, confere a integridade e reabre o app. A transmissão e o servidor fecham.".to_string();
         if let Some(e) = &self.update_err {
-            ui.label(
-                RichText::new(format!("Atualização falhou: {e}"))
-                    .size(11.5)
-                    .color(WARN),
-            );
+            tip = format!("A última tentativa falhou: {e}\n\n{tip}");
         }
-        let tip = "Baixa do GitHub, confere a integridade e reabre o app. A transmissão e o servidor fecham.";
+        let (text, c) = if self.update_err.is_some() {
+            (format!("{I_WARN}  Tentar atualizar de novo"), WARN)
+        } else {
+            (format!("\u{E896}  Atualizar para v{}", r.version), ACC)
+        };
         if ui
-            .add(
-                egui::Button::new(rich(
-                    &format!("\u{E896}  Atualizar para v{}", r.version),
-                    13.0,
-                    BG,
-                ))
-                .fill(ACC)
-                .min_size(vec2(ui.available_width(), 34.0))
-                .corner_radius(10),
-            )
+            .add(egui::Button::new(rich(&text, 13.0, c)).frame(false))
             .on_hover_text(tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
         {
             let (tx, rx) = channel();
@@ -1883,244 +2005,361 @@ impl App {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("side-status")
-            .resizable(false)
-            .frame(egui::Frame::new())
-            .show(ui, |ui| {
-                egui::Frame::new()
-                    .fill(S1)
-                    .stroke(Stroke::new(1.0, LINE))
-                    .corner_radius(12)
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.vertical(|ui| match &self.session {
-                            Some(s) => {
-                                live_pill(ui, &format!("AO VIVO · {}", hms(s.started.elapsed())));
-                                // Only connected viewers: offers racing over several brokers show up briefly as extra peers.
-                                let n = s.hub.peers().iter().filter(|p| p.connected).count();
-                                ui.label(muted(
-                                    match n {
-                                        0 => "Ninguém assistindo ainda".to_string(),
-                                        1 => "1 amigo assistindo".to_string(),
-                                        n => format!("{n} amigos assistindo"),
-                                    },
-                                    12.5,
-                                ));
-                            }
-                            None => {
-                                let watching = !self.watches.is_empty();
-                                ui.horizontal(|ui| {
-                                    let (r, _) =
-                                        ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                                    let c = if watching { OK } else { DIM };
-                                    ui.painter().circle_filled(r.center(), 4.0, c);
-                                    ui.label(sb(
-                                        if watching { "Assistindo" } else { "Pronto" },
-                                        13.5,
-                                    ));
-                                });
-                                ui.label(muted(
-                                    if self.hotkey_ok {
-                                        "Ctrl + Shift + L inicia e para"
-                                    } else {
-                                        "Atalho em uso por outro app"
-                                    },
-                                    12.0,
-                                ));
-                            }
-                        });
-                    });
+    /// Logo, the three tabs, and on the right the update button and the tally light.
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            logo(ui);
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let live = self.session.is_some().then_some(LIVE);
+            if tab(ui, self.tab == Tab::Share, "Transmitir", live).clicked() {
+                self.tab = Tab::Share;
+            }
+            let watching = (!self.watches.is_empty()).then_some(OK);
+            if tab(ui, self.tab == Tab::Watch, "Assistir", watching).clicked() {
+                self.tab = Tab::Watch;
+            }
+            let talking = self.voice.is_some().then_some(OK);
+            if tab(ui, self.tab == Tab::Voice, "Servidor", talking).clicked() {
+                self.tab = Tab::Voice;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                let roomy = ui.available_width() > 560.0;
+                self.tally(ui, roomy);
+                if roomy {
+                    ui.label(
+                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .size(11.5)
+                            .color(DIM),
+                    );
+                }
                 self.update_button(ui);
-                ui.label(
-                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                        .size(11.0)
-                        .color(DIM),
-                );
             });
-        logo(ui);
-        ui.add_space(22.0);
-        ui.label(muted("MENU", 11.0));
-        ui.add_space(-4.0);
-        let live = self.session.is_some().then_some(("", LIVE));
-        if nav(ui, self.tab == Tab::Share, I_BROADCAST, "Transmitir", live).clicked() {
-            self.tab = Tab::Share;
+        });
+    }
+
+    /// The status light: PRONTO, ASSISTINDO, or red AO VIVO with the time and the audience.
+    /// No animation: it is on screen all the time, and a static light costs no frames.
+    fn tally(&self, ui: &mut egui::Ui, roomy: bool) {
+        let (fill, line, dot, head, tail) = match &self.session {
+            Some(s) => {
+                // Only connected viewers: offers racing over several brokers show up briefly as extra peers.
+                let n = s.hub.peers().iter().filter(|p| p.connected).count();
+                (
+                    LIVE,
+                    LIVE,
+                    Color32::WHITE,
+                    format!("AO VIVO  {}", hms(s.started.elapsed())),
+                    match n {
+                        0 => "ninguém assistindo ainda".to_string(),
+                        1 => "1 assistindo".to_string(),
+                        n => format!("{n} assistindo"),
+                    },
+                )
+            }
+            None if !self.watches.is_empty() => (
+                INPUT,
+                LINE,
+                OK,
+                "ASSISTINDO".to_string(),
+                self.focused()
+                    .and_then(|s| self.stream_name(&s.link))
+                    .unwrap_or_default(),
+            ),
+            None => (
+                INPUT,
+                LINE,
+                DIM,
+                "PRONTO".to_string(),
+                if self.hotkey_ok {
+                    "Ctrl + Shift + L inicia e para".to_string()
+                } else {
+                    "Atalho em uso por outro app".to_string()
+                },
+            ),
+        };
+        let live = self.session.is_some();
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0, line))
+            .corner_radius(4)
+            .inner_margin(Margin::symmetric(12, 7))
+            .show(ui, |ui| {
+                // The bar is right-to-left and `horizontal` inherits it: add right to left.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 9.0;
+                    if roomy && !tail.is_empty() {
+                        ui.label(RichText::new(tail).size(12.5).color(if live {
+                            Color32::from_rgb(0xFF, 0xE1, 0xDE)
+                        } else {
+                            MUT
+                        }));
+                    }
+                    ui.label(dt(head, 12.5).color(if live { Color32::WHITE } else { TX }));
+                    let (r, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.5, dot);
+                });
+            });
+    }
+
+    /// What the selected source is called, for the preview caption.
+    fn source_caption(&self) -> (String, String) {
+        match &self.cfg.source {
+            SourceChoice::Monitor(i) => {
+                let sub = match self.monitors.get(*i) {
+                    Some(Source::Monitor { w, h, .. }) => {
+                        format!("{w}×{h}{}", if *i == 0 { " · principal" } else { "" })
+                    }
+                    _ => "Não encontrado: escolha outro".into(),
+                };
+                (format!("Monitor {}", i + 1), sub)
+            }
+            SourceChoice::Window(t) if t.is_empty() => {
+                ("Uma janela".into(), "Escolha a janela na lista".into())
+            }
+            SourceChoice::Window(t) => ("Uma janela".into(), t.clone()),
+            SourceChoice::Webcam(n) if n.is_empty() => {
+                ("Webcam".into(), "Nenhuma encontrada".into())
+            }
+            SourceChoice::Webcam(n) => ("Webcam".into(), n.clone()),
         }
-        let watching = (!self.watches.is_empty()).then_some(("", OK));
-        if nav(ui, self.tab == Tab::Watch, I_TV, "Assistir", watching).clicked() {
-            self.tab = Tab::Watch;
+    }
+
+    /// Monitors, a window, the webcam: one row each, plus the window/camera lists.
+    fn source_list(&mut self, ui: &mut egui::Ui, id: &str) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (i, m) in self.monitors.clone().iter().enumerate().take(2) {
+            let Source::Monitor { w: mw, h: mh, .. } = m else {
+                continue;
+            };
+            let sel = self.cfg.source == SourceChoice::Monitor(i);
+            let sub = format!("{mw}×{mh}{}", if i == 0 { " · principal" } else { "" });
+            let thumb = match self.thumbs.get(i).and_then(|t| t.as_ref()) {
+                Some(t) => Thumb::Tex(t),
+                None => Thumb::Placeholder(I_MONITOR),
+            };
+            if source_row(ui, sel, &format!("Monitor {}", i + 1), &sub, thumb).clicked() {
+                self.cfg.source = SourceChoice::Monitor(i);
+            }
         }
-        let talking = self.voice.is_some().then_some(("", OK));
-        if nav(ui, self.tab == Tab::Voice, I_MIC, "Servidor", talking).clicked() {
-            self.tab = Tab::Voice;
+        let is_win = matches!(self.cfg.source, SourceChoice::Window(_));
+        if source_row(
+            ui,
+            is_win,
+            "Uma janela",
+            "Só o jogo ou um app",
+            Thumb::Placeholder(I_WINDOW),
+        )
+        .clicked()
+            && !is_win
+        {
+            self.cfg.source =
+                SourceChoice::Window(self.windows.first().map(|w| w.label()).unwrap_or_default());
+        }
+        if let SourceChoice::Window(title) = &mut self.cfg.source {
+            ui.add_space(4.0);
+            egui::ComboBox::from_id_salt((id, "win"))
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(title.as_str())
+                .show_ui(ui, |ui| {
+                    for wnd in &self.windows {
+                        ui.selectable_value(title, wnd.label(), wnd.label());
+                    }
+                });
+            ui.add_space(4.0);
+        }
+        self.webcam_choice(ui);
+        self.webcam_combo(ui, id);
+    }
+
+    /// Upload field, Medir, and how many friends fit at the chosen quality.
+    fn quality(&mut self, ui: &mut egui::Ui) {
+        let labels: Vec<&str> = Preset::ALL.iter().map(|(n, _)| *n).collect();
+        segmented(ui, &labels, &mut self.cfg.preset);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Seu upload").size(13.0));
+            ui.add(
+                egui::DragValue::new(&mut self.cfg.upload_mbps)
+                    .range(0.0..=2000.0)
+                    .speed(1.0)
+                    .suffix(" Mbps"),
+            );
+            if self.measuring.is_some() {
+                ui.spinner();
+                ui.label(muted("medindo…", 13.0));
+            } else if ghost(ui, "Medir", 30.0)
+                .on_hover_text("Mede o upload agora. O app usa para dividir a banda entre os amigos.")
+                .clicked()
+            {
+                let (tx, rx) = channel();
+                self.measuring = Some(rx);
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(
+                        crate::netcheck::measure_upload_mbps().map_err(|e| e.to_string()),
+                    );
+                    ctx.request_repaint();
+                });
+            }
+        });
+        let per = Preset::ALL[self.cfg.preset].1.kbps as f32 / 1000.0;
+        if self.cfg.upload_mbps > 0.0 {
+            let max = self.cfg.max_viewers;
+            let fits = (((self.cfg.upload_mbps * 0.7) / per).floor() as usize).min(max);
+            ui.horizontal(|ui| {
+                slots(ui, fits, max);
+                ui.label(muted(
+                    format!("Cabe {fits} de {max} amigos a {per:.1} Mbps"),
+                    12.5,
+                ));
+            });
+        } else {
+            ui.label(muted(
+                "Upload desconhecido: o app ajusta pela rede. Clique em Medir.",
+                12.5,
+            ));
         }
     }
 
     fn ready(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("share-actions")
             .resizable(false)
-            .frame(egui::Frame::new().inner_margin(Margin {
-                top: 14,
-                ..Default::default()
-            }))
+            .exact_size(76.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(S1)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .inner_margin(Margin::symmetric(20, 0)),
+            )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    ui.label(dt("00:00:00", 26.0).color(DIM));
                     // The button keeps its room; the note wraps in what is left.
-                    let room = (ui.available_width() - 240.0).max(0.0);
-                    ui.allocate_ui(vec2(room, 46.0), |ui| {
+                    let room = (ui.available_width() - 250.0).max(0.0);
+                    ui.allocate_ui(vec2(room, 40.0), |ui| {
                         ui.add(
                             egui::Label::new(muted(
                                 "O vídeo vai direto do seu PC para cada amigo, criptografado.",
-                                12.5,
+                                13.0,
                             ))
                             .wrap(),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary(ui, "\u{E93E}  Iniciar transmissão").clicked() {
+                        if primary(ui, "\u{E93E}  Iniciar transmissão")
+                            .on_hover_text("Ctrl + Shift + L também inicia e para")
+                            .clicked()
+                        {
                             self.start();
                         }
                     });
                 });
             });
-        egui::ScrollArea::vertical()
-            .id_salt("page-share")
-            .auto_shrink(false)
+        egui::Panel::right("share-rack")
+            .resizable(false)
+            .exact_size(if ui.available_width() > 900.0 { 380.0 } else { 330.0 })
+            .frame(egui::Frame::new().fill(S1).stroke(Stroke::new(1.0, LINE)))
             .show(ui, |ui| {
-                page_title(
-                    ui,
-                    "Transmitir",
-                    "Escolha o que mostrar, o áudio e a qualidade.",
-                );
-                let w = ui.available_width();
-                let col = ((w - 36.0 - 20.0) / 3.0).floor();
-
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        card_title(ui, "O que transmitir", "");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ghost(ui, "\u{E72C}  Atualizar", 30.0).clicked() {
-                                let ctx = ui.ctx().clone();
-                                self.refresh_sources(&ctx);
-                            }
-                        });
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        for (i, m) in self.monitors.clone().iter().enumerate().take(2) {
-                            let Source::Monitor { w: mw, h: mh, .. } = m else {
-                                continue;
-                            };
-                            let sel = self.cfg.source == SourceChoice::Monitor(i);
-                            let sub =
-                                format!("{mw}×{mh}{}", if i == 0 { " · principal" } else { "" });
-                            let thumb = match self.thumbs.get(i).and_then(|t| t.as_ref()) {
-                                Some(t) => Thumb::Tex(t),
-                                None => Thumb::Placeholder(I_MONITOR),
-                            };
-                            if choice(ui, sel, &format!("Monitor {}", i + 1), &sub, thumb, col)
-                                .clicked()
-                            {
-                                self.cfg.source = SourceChoice::Monitor(i);
-                            }
-                        }
-                        let is_win = matches!(self.cfg.source, SourceChoice::Window(_));
-                        if choice(
+                egui::ScrollArea::vertical()
+                    .id_salt("rack")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        section(ui, "Fonte", "", |ui| self.source_list(ui, "rack"));
+                        section(ui, "Áudio", "", |ui| self.audio_picker(ui));
+                        section(
                             ui,
-                            is_win,
-                            "Uma janela",
-                            "Só o jogo ou um app",
-                            Thumb::Placeholder(I_WINDOW),
-                            col,
-                        )
-                        .clicked()
-                            && !is_win
-                        {
-                            self.cfg.source = SourceChoice::Window(
-                                self.windows.first().map(|w| w.label()).unwrap_or_default(),
-                            );
-                        }
-                        self.webcam_choice(ui, col);
+                            "Qualidade",
+                            "cai sozinha se a rede de alguém não aguentar",
+                            |ui| self.quality(ui),
+                        );
                     });
-                    self.webcam_combo(ui, "cam");
-                    if let SourceChoice::Window(title) = &mut self.cfg.source {
-                        ui.horizontal(|ui| {
-                            ui.label(muted("Janela", 13.0));
-                            egui::ComboBox::from_id_salt("win")
-                                .width(ui.available_width())
-                                .selected_text(title.as_str())
-                                .show_ui(ui, |ui| {
-                                    for wnd in &self.windows {
-                                        ui.selectable_value(title, wnd.label(), wnd.label());
-                                    }
-                                });
-                        });
+            });
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(24, 22))
+            .show(ui, |ui| {
+                let (title, sub) = self.source_caption();
+                let r = self.monitor_rect(ui);
+                screen(ui, r, Stroke::new(1.0, LINE));
+                let tex = match self.cfg.source {
+                    SourceChoice::Monitor(i) => self.thumbs.get(i).and_then(|t| t.clone()),
+                    _ => None,
+                };
+                match tex {
+                    Some(t) => {
+                        let s = t.size_vec2();
+                        let fit = crate::video::fit(r.shrink(1.0), s.x as u32, s.y as u32);
+                        egui::Image::new(&t).corner_radius(5).paint_at(ui, fit);
+                    }
+                    None => {
+                        let glyph = match self.cfg.source {
+                            SourceChoice::Window(_) => I_WINDOW,
+                            SourceChoice::Webcam(_) => I_WEBCAM,
+                            _ => I_MONITOR,
+                        };
+                        ui.painter().text(
+                            r.center() - vec2(0.0, 12.0),
+                            Align2::CENTER_CENTER,
+                            glyph,
+                            FontId::new(34.0, icons()),
+                            DIM,
+                        );
+                        ui.painter().text(
+                            r.center() + vec2(0.0, 22.0),
+                            Align2::CENTER_CENTER,
+                            "A imagem aparece quando a transmissão começar",
+                            FontId::proportional(13.0),
+                            DIM,
+                        );
+                    }
+                }
+                screen_tag(ui, r, "PRÉVIA", Color32::from_rgba_unmultiplied(10, 10, 12, 210));
+                ui.add_space(14.0);
+                self.caption(ui, &title, &sub, |app, ui| {
+                    if ghost(ui, "\u{E72C}  Atualizar fontes", 30.0)
+                        .on_hover_text("Procura de novo monitores, janelas e câmeras")
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        app.refresh_sources(&ctx);
                     }
                 });
-                ui.add_space(4.0);
+            });
+    }
 
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    card_title(ui, "Áudio", "O que os amigos vão ouvir.");
-                    self.audio_picker(ui, col);
-                });
-                ui.add_space(4.0);
+    /// The biggest 16:9 rect that fits the area, leaving room for the caption under it.
+    fn monitor_rect(&self, ui: &mut egui::Ui) -> Rect {
+        let w = ui.available_width();
+        let h = (w * 9.0 / 16.0).min(ui.available_height() - 64.0).max(120.0);
+        let (r, _) = ui.allocate_exact_size(vec2(h * 16.0 / 9.0, h), Sense::hover());
+        r
+    }
 
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    card_title(
-                        ui,
-                        "Qualidade",
-                        "Cai sozinha se a rede de algum amigo não aguentar.",
-                    );
-                    let labels: Vec<&str> = Preset::ALL.iter().map(|(n, _)| *n).collect();
-                    segmented(ui, &labels, &mut self.cfg.preset);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Seu upload");
-                        ui.add(
-                            egui::DragValue::new(&mut self.cfg.upload_mbps)
-                                .range(0.0..=2000.0)
-                                .speed(1.0)
-                                .suffix(" Mbps"),
-                        );
-                        let per = Preset::ALL[self.cfg.preset].1.kbps as f32 / 1000.0;
-                        let note = if self.cfg.upload_mbps > 0.0 {
-                            let fits = ((self.cfg.upload_mbps * 0.7) / per).floor() as usize;
-                            format!(
-                                "cabe até {} amigo(s) a {per:.1} Mbps",
-                                fits.min(self.cfg.max_viewers)
-                            )
-                        } else {
-                            "desconhecido: ajuste automático pela rede".to_string()
-                        };
-                        // "Medir" keeps its room; the note is cut with … (full text on hover).
-                        let room = (ui.available_width() - 110.0).max(0.0);
-                        ui.allocate_ui(vec2(room, 32.0), |ui| {
-                            ui.add(egui::Label::new(muted(note, 13.0)).truncate());
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.measuring.is_some() {
-                                ui.spinner();
-                                ui.label(muted("medindo…", 13.0));
-                            } else if ghost(ui, "Medir", 32.0).clicked() {
-                                let (tx, rx) = channel();
-                                self.measuring = Some(rx);
-                                let ctx = ui.ctx().clone();
-                                std::thread::spawn(move || {
-                                    let _ = tx.send(
-                                        crate::netcheck::measure_upload_mbps()
-                                            .map_err(|e| e.to_string()),
-                                    );
-                                    ctx.request_repaint();
-                                });
-                            }
-                        });
-                    });
+    /// Title + detail under the monitor, an action on the right.
+    fn caption(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        sub: &str,
+        action: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        ui.horizontal(|ui| {
+            let room = (ui.available_width() - 190.0).max(60.0);
+            ui.allocate_ui(vec2(room, 44.0), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add(egui::Label::new(dt(title, 20.0)).truncate());
+                    ui.add(egui::Label::new(muted(sub, 13.0)).truncate());
                 });
             });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                action(self, ui)
+            });
+        });
     }
 
     fn live(&mut self, ui: &mut egui::Ui) {
@@ -2141,218 +2380,19 @@ impl App {
         };
         egui::Panel::bottom("live-actions")
             .resizable(false)
-            .frame(egui::Frame::new().inner_margin(Margin {
-                top: 14,
-                ..Default::default()
-            }))
+            .exact_size(76.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(S1)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .inner_margin(Margin::symmetric(20, 0)),
+            )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let limited = peers.iter().any(|p| {
-                        p.bwe_kbps
-                            .is_some_and(|b| b < snap.target_kbps.max(1) + 200)
-                    });
-                    ui.label(muted(
-                        if limited {
-                            "Bitrate ajustado para a pior rede · 1 encode para todos"
-                        } else {
-                            "1 encode para todos os amigos"
-                        },
-                        12.5,
-                    ));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if danger(ui, "\u{E71A}  Parar transmissão").clicked() {
-                            self.stop();
-                        }
-                    });
-                });
-            });
-        egui::ScrollArea::vertical()
-            .id_salt("page-live")
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(sb("Ao vivo", 26.0));
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.label(dt(hms(started.elapsed()), 26.0).color(LIVE));
                     ui.add_space(4.0);
-                    live_pill(ui, &hms(started.elapsed()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(muted(format!("{}×{} · {}", size.0, size.1, enc), 12.5));
-                    });
-                });
-                ui.add_space(6.0);
-
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let s = self.session.as_ref().unwrap();
-                    let on = s.preview_on();
-                    ui.horizontal(|ui| {
-                        card_title(ui, "Sua transmissão", "O que os amigos estão vendo.");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let t = if on { "Ocultar" } else { "\u{E768}  Assistir" };
-                            if ghost(ui, t, 36.0).clicked() {
-                                s.set_preview(!on);
-                            }
-                        });
-                    });
-                    if on {
-                        let w = ui.available_width();
-                        let h = w * size.1 as f32 / size.0.max(1) as f32;
-                        let (r, _) = ui.allocate_exact_size(vec2(w, h.min(480.0)), Sense::hover());
-                        ui.painter().rect_filled(r, 8, Color32::BLACK);
-                        self.self_view.paint(
-                            ui,
-                            crate::video::fit(r, size.0, size.1),
-                            s.preview.clone(),
-                        );
-                        // The decoder has no egui handle: poll for its frames while shown.
-                        ui.ctx().request_repaint_after(Duration::from_millis(16));
-                    }
-                });
-                ui.add_space(4.0);
-
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    card_title(
-                        ui,
-                        "Link para os amigos",
-                        "Abre no navegador ou no app instScreen (aba Assistir). É o mesmo link.",
-                    );
-                    if let Some(link) = &link {
-                        ui.horizontal(|ui| {
-                            let mut shown = link.clone();
-                            ui.add(
-                                egui::TextEdit::singleline(&mut shown)
-                                    .desired_width(ui.available_width() - 230.0)
-                                    .font(egui::TextStyle::Monospace)
-                                    .margin(vec2(12.0, 13.0)),
-                            );
-                            let label = if self.was_copied(link) {
-                                "\u{E73E}  Copiado"
-                            } else {
-                                "\u{E8C8}  Copiar link"
-                            };
-                            if primary(ui, label).clicked() {
-                                self.copy(ui, link);
-                            }
-                            if ghost(ui, "Novo link", 46.0)
-                                .on_hover_text("Gera um link novo e derruba quem está com o antigo")
-                                .clicked()
-                            {
-                                self.stop();
-                                self.start();
-                            }
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        let (txt, c) = match relay {
-                            Some((c, n)) if c > 0 => {
-                                (format!("Sinalização pela internet: ok ({c}/{n})"), OK)
-                            }
-                            Some((_, n)) => (
-                                format!("Sinalização pela internet: conectando (0/{n})"),
-                                WARN,
-                            ),
-                            None => ("Sinalização pela internet desativada".to_string(), WARN),
-                        };
-                        let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 3.5, c);
-                        ui.label(muted(txt, 12.5));
-                        if let Some(lan) = &lan {
-                            ui.label(muted("·", 12.5));
-                            let t = if self.was_copied(lan) {
-                                "copiado!"
-                            } else {
-                                "copiar link da rede local"
-                            };
-                            if ui.link(RichText::new(t).size(12.5)).clicked() {
-                                self.copy(ui, lan);
-                            }
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        card_title(ui, "Assistindo", "");
-                        ui.label(muted(format!("{} de {}", peers.len(), max), 13.0));
-                    });
-                    if peers.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(muted("Ninguém ainda. Mande o link para os amigos.", 13.5));
-                    }
-                    let mut kick = None;
-                    for p in &peers {
-                        egui::Frame::new()
-                            .fill(S2)
-                            .corner_radius(12)
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    avatar(ui, &p.name, 30.0);
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        ui.label(sb(&p.name, 14.0));
-                                        ui.label(muted(
-                                            if p.connected {
-                                                p.route.clone()
-                                            } else {
-                                                "conectando…".into()
-                                            },
-                                            12.0,
-                                        ));
-                                    });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new("Expulsar")
-                                                        .min_size(vec2(0.0, 32.0)),
-                                                )
-                                                .on_hover_text(format!("Expulsar {}", p.name))
-                                                .clicked()
-                                            {
-                                                kick = Some(p.id);
-                                            }
-                                            ui.label(muted(
-                                                format!("{:.1} Mbps", p.sent_kbps as f32 / 1000.0),
-                                                13.0,
-                                            ));
-                                            let lvl =
-                                                signal_level(p.connected, p.rtt_ms, p.loss_pct);
-                                            signal_bars(ui, lvl).on_hover_text(format!(
-                                                "RTT {} · perda {}",
-                                                p.rtt_ms
-                                                    .map(|r| format!("{r} ms"))
-                                                    .unwrap_or("–".into()),
-                                                p.loss_pct
-                                                    .map(|l| format!("{l:.1}%"))
-                                                    .unwrap_or("–".into())
-                                            ));
-                                            if lvl == 1 {
-                                                ui.label(
-                                                    RichText::new("rede instável")
-                                                        .size(12.0)
-                                                        .color(WARN),
-                                                );
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                    }
-                    if let Some(id) = kick {
-                        self.session.as_ref().unwrap().hub.kick(id);
-                    }
-                });
-                ui.add_space(4.0);
-
-                let w = ui.available_width();
-                let tw = ((w - 30.0) / 4.0).floor();
-                let series = |f: fn(&Sample) -> f32| self.hist.iter().map(f).collect::<Vec<f32>>();
-                ui.horizontal(|ui| {
+                    let series = |f: fn(&Sample) -> f32| self.hist.iter().map(f).collect::<Vec<f32>>();
                     let sent: u32 = peers.iter().map(|p| p.sent_kbps).sum();
                     let up = if upload_kbps > 0 {
                         format!(
@@ -2363,32 +2403,214 @@ impl App {
                     } else {
                         format!("{:.1} Mbps", sent as f32 / 1000.0)
                     };
-                    tile(ui, "Upload usado", up, &series(|s| s.sent_mbps), ACC, tw);
-                    tile(
-                        ui,
-                        "Stream",
-                        format!("{:.0} fps", snap.fps_encoded),
-                        &series(|s| s.fps),
-                        OK,
-                        tw,
-                    );
-                    tile(
-                        ui,
-                        "Encode p99",
-                        format!("{:.1} ms", snap.encode_p99),
-                        &series(|s| s.p99),
-                        WARN,
-                        tw,
-                    );
-                    tile(
-                        ui,
-                        "Bitrate",
-                        format!("{:.1} Mbps", snap.target_kbps as f32 / 1000.0),
-                        &series(|s| s.target_mbps),
-                        Color32::from_rgb(0xC0, 0x84, 0xFC),
-                        tw,
-                    );
+                    let meters = [
+                        ("Upload usado", up, series(|s| s.sent_mbps), ACC),
+                        (
+                            "Stream",
+                            format!("{:.0} fps", snap.fps_encoded),
+                            series(|s| s.fps),
+                            OK,
+                        ),
+                        (
+                            "Encode p99",
+                            format!("{:.1} ms", snap.encode_p99),
+                            series(|s| s.p99),
+                            Color32::from_rgb(0x7F, 0xB4, 0xFF),
+                        ),
+                        (
+                            "Bitrate",
+                            format!("{:.1} Mbps", snap.target_kbps as f32 / 1000.0),
+                            series(|s| s.target_mbps),
+                            Color32::from_rgb(0xC9, 0xA3, 0xFF),
+                        ),
+                    ];
+                    // As many meters as fit next to the stop button (~190 px each).
+                    let n = ((ui.available_width() - 230.0) / 190.0).clamp(0.0, 4.0) as usize;
+                    for (label, value, s, c) in meters.into_iter().take(n) {
+                        meter(ui, label, value, &s, c);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if danger(ui, "\u{E71A}  Parar transmissão", 44.0).clicked() {
+                            self.stop();
+                        }
+                    });
                 });
+            });
+        egui::Panel::right("live-rack")
+            .resizable(false)
+            .exact_size(if ui.available_width() > 900.0 { 380.0 } else { 330.0 })
+            .frame(egui::Frame::new().fill(S1).stroke(Stroke::new(1.0, LINE)))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("live-rack")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        section(ui, "Link para os amigos", "", |ui| {
+                            if let Some(link) = &link {
+                                let mut shown = link.clone();
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut shown)
+                                        .desired_width(f32::INFINITY)
+                                        .font(egui::TextStyle::Monospace)
+                                        .margin(vec2(12.0, 11.0)),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let label = if self.was_copied(link) {
+                                        "\u{E73E}  Copiado"
+                                    } else {
+                                        "\u{E8C8}  Copiar link"
+                                    };
+                                    let w = ui.available_width() - 110.0;
+                                    if ui
+                                        .add_sized(vec2(w, 40.0), |ui: &mut egui::Ui| primary(ui, label))
+                                        .clicked()
+                                    {
+                                        self.copy(ui, link);
+                                    }
+                                    if ghost(ui, "Novo link", 40.0)
+                                        .on_hover_text("Gera um link novo e derruba quem está com o antigo")
+                                        .clicked()
+                                    {
+                                        self.stop();
+                                        self.start();
+                                    }
+                                });
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (txt, c) = match relay {
+                                    Some((c, n)) if c > 0 => {
+                                        (format!("Sinalização pela internet: ok ({c}/{n})"), OK)
+                                    }
+                                    Some((_, n)) => {
+                                        (format!("Sinalização: conectando (0/{n})"), WARN)
+                                    }
+                                    None => ("Sinalização pela internet desativada".to_string(), WARN),
+                                };
+                                let (r, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                                ui.painter().circle_filled(r.center(), 3.5, c);
+                                ui.label(muted(txt, 12.5));
+                                if let Some(lan) = &lan {
+                                    let t = if self.was_copied(lan) {
+                                        "copiado!"
+                                    } else {
+                                        "copiar link da rede local"
+                                    };
+                                    if ui.link(RichText::new(t).size(12.5)).clicked() {
+                                        self.copy(ui, lan);
+                                    }
+                                }
+                            });
+                            ui.label(muted("Abre no navegador ou no app, aba Assistir.", 12.5));
+                        });
+                        section(ui, "Assistindo", &format!("{} de {}", peers.len(), max), |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            if peers.is_empty() {
+                                ui.label(muted("Ninguém ainda. Mande o link para os amigos.", 13.0));
+                            }
+                            let limited = peers.iter().any(|p| {
+                                p.bwe_kbps
+                                    .is_some_and(|b| b < snap.target_kbps.max(1) + 200)
+                            });
+                            let mut kick = None;
+                            for (k, p) in peers.iter().enumerate() {
+                                if k > 0 {
+                                    let x = ui.max_rect().x_range();
+                                    let y = ui.cursor().top();
+                                    ui.painter().hline(x, y, Stroke::new(1.0, LINE));
+                                }
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    avatar(ui, &p.name, 30.0);
+                                    let lvl = signal_level(p.connected, p.rtt_ms, p.loss_pct);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.add(egui::Label::new(sb(&p.name, 13.5)).truncate());
+                                        if lvl == 1 {
+                                            ui.label(RichText::new("rede instável").size(12.0).color(WARN));
+                                        } else {
+                                            ui.label(muted(
+                                                if p.connected { p.route.clone() } else { "conectando…".into() },
+                                                12.0,
+                                            ));
+                                        }
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if ui
+                                            .add(egui::Button::new(icon("\u{E711}", 12.0, MUT)).frame(false).min_size(vec2(28.0, 28.0)))
+                                            .on_hover_text(format!("Expulsar {}", p.name))
+                                            .clicked()
+                                        {
+                                            kick = Some(p.id);
+                                        }
+                                        ui.label(muted(format!("{:.1} Mbps", p.sent_kbps as f32 / 1000.0), 12.5));
+                                        signal_bars(ui, lvl).on_hover_text(format!(
+                                            "RTT {} · perda {}",
+                                            p.rtt_ms.map(|r| format!("{r} ms")).unwrap_or("–".into()),
+                                            p.loss_pct.map(|l| format!("{l:.1}%")).unwrap_or("–".into())
+                                        ));
+                                    });
+                                });
+                                ui.add_space(8.0);
+                            }
+                            if limited {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("Bitrate ajustado para a pior rede. Continua 1 encode para todos.").size(12.0).color(WARN));
+                            }
+                            if let Some(id) = kick {
+                                self.session.as_ref().unwrap().hub.kick(id);
+                            }
+                        });
+                    });
+            });
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(24, 22))
+            .show(ui, |ui| {
+                let s = self.session.as_ref().unwrap();
+                let on = s.preview_on();
+                let r = self.monitor_rect(ui);
+                screen(ui, r, Stroke::new(3.0, LIVE));
+                if on {
+                    self.self_view.paint(
+                        ui,
+                        crate::video::fit(r.shrink(3.0), size.0, size.1),
+                        s.preview.clone(),
+                    );
+                    // The decoder has no egui handle: poll for its frames while shown.
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                } else {
+                    ui.painter().text(
+                        r.center() - vec2(0.0, 12.0),
+                        Align2::CENTER_CENTER,
+                        "\u{E890}",
+                        FontId::new(30.0, icons()),
+                        DIM,
+                    );
+                    ui.painter().text(
+                        r.center() + vec2(0.0, 22.0),
+                        Align2::CENTER_CENTER,
+                        "Prévia desligada: \"Mostrar prévia\" exibe o que os amigos veem",
+                        FontId::proportional(13.0),
+                        DIM,
+                    );
+                }
+                screen_tag(ui, r, "AO VIVO", LIVE);
+                ui.add_space(14.0);
+                self.caption(
+                    ui,
+                    "Sua transmissão",
+                    &format!("{}×{} · {}", size.0, size.1, enc),
+                    |app, ui| {
+                        let t = if on { "\u{ED1A}  Ocultar prévia" } else { "\u{E890}  Mostrar prévia" };
+                        if ghost(ui, t, 30.0).clicked() {
+                            app.session.as_ref().unwrap().set_preview(!on);
+                        }
+                    },
+                );
             });
     }
 
@@ -2397,123 +2619,113 @@ impl App {
             .focused()
             .map(|s| s.watch.phase())
             .filter(|_| !self.adding);
-        match phase {
-            Some(Phase::Connecting(msg)) => {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() * 0.3);
-                    ui.add(egui::Spinner::new().size(34.0).color(ACC));
-                    ui.add_space(8.0);
-                    ui.label(sb(msg, 16.0));
-                    ui.label(muted(
-                        "A conexão é direta com o PC de quem transmite.",
-                        13.0,
-                    ));
-                    ui.add_space(10.0);
-                    if ghost(ui, "Cancelar", 38.0).clicked() {
-                        self.stop_watch(ui.ctx());
-                    }
-                });
-                return;
-            }
-            Some(Phase::Live) => return, // the player takes the whole area (see ui())
-            _ => {}
+        if let Some(Phase::Live) = phase {
+            return; // the player takes the whole area (see ui())
         }
-        egui::ScrollArea::vertical()
-            .id_salt("page-watch")
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                page_title(
-                    ui,
-                    "Assistir",
-                    "Cole o link que seu amigo mandou. É o mesmo link que abre no navegador.",
-                );
+        // An empty "monitor" in the middle; the form (or the spinner) sits inside it.
+        let area = ui.available_rect_before_wrap().shrink(24.0);
+        let w = area.width().min(820.0);
+        let h = (w * 9.0 / 16.0).min(area.height() - 56.0).max(320.0);
+        let top = area.top() + ((area.height() - 56.0 - h) / 2.0).max(0.0);
+        let mon = Rect::from_min_size(pos2(area.center().x - w / 2.0, top), vec2(w, h));
+        screen(ui, mon, Stroke::new(1.0, LINE));
+        let form_w = (w - 64.0).min(560.0);
+        let connecting = matches!(phase, Some(Phase::Connecting(_)));
+        let est = if connecting { 170.0 } else { 250.0 };
+        let inner = Rect::from_min_size(
+            pos2(mon.center().x - form_w / 2.0, mon.top() + ((h - est) / 2.0).max(16.0)),
+            vec2(form_w, h - 32.0),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                if let Some(Phase::Connecting(msg)) = &phase {
+                    ui.vertical_centered(|ui| {
+                        ui.add(egui::Spinner::new().size(34.0).color(ACC));
+                        ui.add_space(6.0);
+                        ui.label(dt(msg, 19.0));
+                        ui.label(muted("A conexão é direta com o PC de quem transmite, criptografada.", 13.0));
+                        ui.add_space(6.0);
+                        if ghost(ui, "Cancelar", 36.0).clicked() {
+                            self.stop_watch(ui.ctx());
+                        }
+                    });
+                    return;
+                }
                 if let Some(Phase::Ended { title, text }) = &phase {
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(0x24, 0x15, 0x18))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(0x5C, 0x27, 0x2D)))
-                        .corner_radius(14)
-                        .inner_margin(16)
+                        .fill(LIVE_BG)
+                        .stroke(Stroke::new(1.0, LIVE_LINE))
+                        .corner_radius(4)
+                        .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(sb(title, 15.5).color(Color32::from_rgb(0xFF, 0x9C, 0x9F)));
-                            ui.label(RichText::new(text).size(13.5).color(TX));
+                            ui.label(sb(title, 14.0).color(LIVE_TX));
+                            ui.label(RichText::new(text).size(13.0).color(TX));
                         });
                     ui.add_space(4.0);
                 }
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width().min(720.0));
-                    ui.label(sb("Link da transmissão", 13.5));
-                    ui.add(
+                ui.label(dt("Cole o link do seu amigo", 26.0));
+                ui.add_space(-6.0);
+                ui.label(muted("É o mesmo link que abre no navegador.", 14.0));
+                ui.add_space(4.0);
+                let ready = !self.watch_link.trim().is_empty();
+                let label = if matches!(phase, Some(Phase::Ended { .. })) {
+                    "\u{E72C}  Tentar de novo"
+                } else {
+                    "\u{E768}  Assistir"
+                };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut self.watch_link)
                             .hint_text("https://…/#s=…&t=…")
                             .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .margin(vec2(12.0, 12.0)),
+                            .desired_width(ui.available_width() - 160.0)
+                            .margin(vec2(12.0, 13.0)),
                     );
-                    ui.add_space(4.0);
-                    ui.label(sb("Seu nome", 13.5));
-                    ui.add_space(-6.0);
-                    ui.label(muted("Aparece para quem transmite.", 12.5));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let go = ui.add_enabled_ui(ready, |ui| primary(ui, label)).inner.clicked();
+                    if ready && (go || enter) {
+                        self.start_watch(ui.ctx());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(muted("Seu nome", 13.0));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.cfg.viewer_name)
                             .hint_text("Amigo")
                             .char_limit(24)
-                            .desired_width(320.0)
-                            .margin(vec2(12.0, 12.0)),
+                            .desired_width(180.0),
                     );
-                    ui.add_space(8.0);
-                    let ready = !self.watch_link.trim().is_empty();
-                    let label = if matches!(phase, Some(Phase::Ended { .. })) {
-                        "\u{E72C}  Tentar de novo"
-                    } else {
-                        "\u{E768}  Assistir"
-                    };
-                    if ui
-                        .add_enabled_ui(ready, |ui| primary(ui, label))
-                        .inner
-                        .clicked()
-                    {
-                        self.start_watch(ui.ctx());
-                    }
-                    if self.adding && ghost(ui, "Voltar à tela", 38.0).clicked() {
+                    ui.label(muted("aparece para quem transmite", 12.5).color(DIM));
+                });
+                if self.adding {
+                    ui.add_space(4.0);
+                    if ghost(ui, "Voltar à tela", 34.0).clicked() {
                         self.adding = false;
                     }
-                });
-                ui.add_space(8.0);
-                let w = ui.available_width().min(756.0);
-                let tw = ((w - 20.0) / 3.0).floor();
-                ui.horizontal(|ui| {
-                    for (icon, t, s) in [
-                        (I_LOCK, "Direto e criptografado", "Nada passa por servidor."),
-                        (
-                            I_BOLT,
-                            "Menos atraso",
-                            "Buffer mínimo, decodificação local.",
-                        ),
-                        (I_FULL, "Tela cheia", "F11 ou duplo clique no vídeo."),
-                    ] {
-                        egui::Frame::new()
-                            .fill(S1)
-                            .stroke(Stroke::new(1.0, LINE))
-                            .corner_radius(14)
-                            .inner_margin(14)
-                            .show(ui, |ui| {
-                                ui.set_width(tw - 30.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(icon)
-                                            .family(icons())
-                                            .size(18.0)
-                                            .color(ACC_HI),
-                                    );
-                                    ui.label(sb(t, 13.5));
-                                    ui.add_space(-6.0);
-                                    ui.label(muted(s, 12.5));
-                                });
-                            });
-                    }
-                });
-            });
+                }
+            },
+        );
+        let facts = Rect::from_min_size(pos2(mon.left(), mon.bottom() + 16.0), vec2(w, 24.0));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(facts)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                facts_row(
+                    ui,
+                    &[
+                        (I_LOCK, "Direto e criptografado", "nada passa por servidor"),
+                        (I_BOLT, "Menos atraso", "buffer mínimo"),
+                        (I_FULL, "Tela cheia", "F11 ou duplo clique"),
+                    ],
+                );
+            },
+        );
     }
 
     fn voice_page(&mut self, ui: &mut egui::Ui) {
@@ -2533,13 +2745,13 @@ impl App {
                 ui.add_space(ui.available_height() * 0.3);
                 ui.add(egui::Spinner::new().size(34.0).color(ACC));
                 ui.add_space(8.0);
-                ui.label(sb(msg, 16.0));
+                ui.label(dt(msg, 19.0));
                 ui.label(muted(
                     "A conexão vai direto para o PC de quem hospeda, criptografada.",
                     13.0,
                 ));
                 ui.add_space(10.0);
-                if ghost(ui, "Cancelar", 38.0).clicked() {
+                if ghost(ui, "Cancelar", 36.0).clicked() {
                     self.leave_voice();
                 }
             });
@@ -2557,28 +2769,39 @@ impl App {
                 .map(|c| c.id)
                 .unwrap_or(0);
         }
-        egui::Panel::left("channels")
+        // The call bar spans the whole width under the three columns.
+        egui::Panel::bottom("call-bar")
             .resizable(false)
-            .exact_size(240.0)
+            .exact_size(64.0)
             .frame(
                 egui::Frame::new()
-                    .fill(SIDE)
+                    .fill(S1)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .inner_margin(Margin::symmetric(16, 0)),
+            )
+            .show(ui, |ui| self.call_bar(ui, &st, &info));
+        if self.voice.is_none() {
+            return; // left from the call bar
+        }
+        egui::Panel::left("channels")
+            .resizable(false)
+            .exact_size(236.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(S1)
                     .inner_margin(Margin::symmetric(12, 14))
                     .stroke(Stroke::new(1.0, LINE)),
             )
             .show(ui, |ui| self.channel_list(ui, &st, &info));
-        if self.voice.is_none() {
-            return; // left from the user panel
-        }
         // The people list needs ~200 px; it hides only when the chat would get too narrow.
         if ui.available_width() > 560.0 {
             egui::Panel::right("members")
                 .resizable(false)
-                .exact_size(196.0)
+                .exact_size(212.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(SIDE)
-                        .inner_margin(Margin::symmetric(12, 16))
+                        .fill(S1)
+                        .inner_margin(Margin::symmetric(12, 14))
                         .stroke(Stroke::new(1.0, LINE)),
                 )
                 .show(ui, |ui| self.member_list(ui, &st));
@@ -2587,32 +2810,30 @@ impl App {
             self.stage_view(ui);
         } else {
             egui::Frame::new()
-                .inner_margin(Margin::symmetric(20, 14))
+                .inner_margin(Margin::symmetric(20, 12))
                 .show(ui, |ui| self.chat(ui, &st, &info));
         }
         self.server_settings(ui.ctx());
         self.go_live_window(ui.ctx());
+        self.audio_window(ui.ctx());
     }
 
     fn channel_list(&mut self, ui: &mut egui::Ui, st: &voice::State, info: &voice::ServerInfo) {
-        egui::Panel::bottom("me-panel")
-            .resizable(false)
-            .frame(egui::Frame::new().inner_margin(Margin {
-                top: 10,
-                ..Default::default()
-            }))
-            .show(ui, |ui| self.user_panel(ui, st, info));
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(sb(&info.name, 16.0)).sense(Sense::click()))
-                .on_hover_text("Botão direito: opções do servidor")
-                .context_menu(|ui| self.server_menu(ui));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let name = ui
+                .add(
+                    egui::Button::new(rich(&format!("{}  \u{E70D}", info.name), 15.5, TX))
+                        .frame(false),
+                )
+                .on_hover_text("Opções do servidor")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            egui::Popup::menu(&name).show(|ui| self.server_menu(ui));
+            name.context_menu(|ui| self.server_menu(ui));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.community.is_some()
                     && ui
-                        .add(
-                            egui::Button::new(RichText::new("\u{E713}").family(icons()).color(MUT))
-                                .frame(false),
-                        )
+                        .add(egui::Button::new(icon("\u{E713}", 15.0, MUT)).frame(false))
                         .on_hover_text("Configurações do servidor")
                         .clicked()
                 {
@@ -2624,28 +2845,33 @@ impl App {
         let label = if self.was_copied(&code) {
             "\u{E73E}  Código copiado"
         } else {
-            "\u{E8C8}  Convidar amigos"
+            "\u{E71B}  Convidar amigos"
         };
-        if ghost(ui, label, 34.0)
+        if ui
+            .add_sized(vec2(ui.available_width(), 32.0), |ui: &mut egui::Ui| {
+                ghost(ui, label, 32.0)
+            })
             .on_hover_text("Copia o código do servidor. O amigo cola em Servidor → Entrar.")
             .clicked()
         {
             self.copy(ui, &code);
         }
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                ui.label(muted("CANAIS DE TEXTO", 11.0));
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(muted("Canais de texto", 12.0).color(DIM));
                 for c in info.channels.iter().filter(|c| !c.voice) {
                     let r = channel_row(ui, self.sel_ch == c.id, "#", &c.name);
                     if r.clicked() {
                         self.sel_ch = c.id;
+                        self.stage = false;
                     }
                     r.context_menu(|ui| self.channel_menu(ui, c, false));
                 }
-                ui.add_space(10.0);
-                ui.label(muted("CANAIS DE VOZ", 11.0));
+                ui.add_space(12.0);
+                ui.label(muted("Canais de voz", 12.0).color(DIM));
                 for c in info.channels.iter().filter(|c| c.voice) {
                     let here = st.voice_ch == Some(c.id);
                     let r = channel_row(ui, here, "\u{E767}", &c.name).on_hover_text(if here {
@@ -2667,7 +2893,7 @@ impl App {
                         let mine = self.session.as_ref().and_then(|s| s.internet_link.clone());
                         let r = voice_member(
                             ui,
-                            &self.voice_name(),
+                            &format!("{} (você)", self.voice_name()),
                             st.me_speaking,
                             muted_me,
                             mine.is_some(),
@@ -2697,32 +2923,37 @@ impl App {
     fn stage_view(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("stage-bar")
             .resizable(false)
+            .exact_size(52.0)
             .frame(
                 egui::Frame::new()
-                    .fill(SIDE)
-                    .inner_margin(Margin::symmetric(16, 10))
+                    .inner_margin(Margin::symmetric(16, 0))
                     .stroke(Stroke::new(1.0, LINE)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, LIVE);
+                ui.horizontal_centered(|ui| {
                     let phase = self.focused().map(|s| s.watch.phase());
                     let who = self.focused().and_then(|s| self.stream_name(&s.link));
                     let txt = match &phase {
-                        Some(Phase::Live) => match who {
-                            Some(n) => format!("Tela de {n}"),
-                            None => "Assistindo a tela".to_string(),
-                        },
+                        Some(Phase::Live) => {
+                            live_pill(ui, "AO VIVO");
+                            match who {
+                                Some(n) => format!("Tela de {n}"),
+                                None => "Assistindo a tela".to_string(),
+                            }
+                        }
                         Some(Phase::Ended { title, .. }) => title.clone(),
-                        _ => "Conectando à tela…".to_string(),
+                        _ => {
+                            ui.spinner();
+                            "Conectando à tela…".to_string()
+                        }
                     };
                     // Room for the two buttons; the title gets the rest, cut with … if needed.
-                    let room = (ui.available_width() - 190.0).max(40.0);
+                    let room = (ui.available_width() - 200.0).max(40.0);
                     ui.allocate_ui(vec2(room, 30.0), |ui| {
-                        ui.add(egui::Label::new(sb(txt, 14.0)).truncate());
+                        ui.add(egui::Label::new(dt(txt, 15.0)).truncate());
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if ghost(ui, "\u{E711}  Parar", 30.0).on_hover_text("Parar de assistir").clicked() {
                             self.stop_watch(ui.ctx());
                             self.stage = !self.watches.is_empty(); // the next screen takes its place
@@ -3115,11 +3346,11 @@ impl App {
                 .on_hover_text(tip);
             changed
         };
-        let mic = pick(ui, "mic-dev", "MICROFONE", &mics, &mut self.cfg.mic_device);
+        let mic = pick(ui, "mic-dev", "Microfone", &mics, &mut self.cfg.mic_device);
         let out = pick(
             ui,
             "out-dev",
-            "SAÍDA (voz e streams)",
+            "Saída (voz e streams)",
             &outs,
             &mut self.cfg.out_device,
         );
@@ -3132,126 +3363,75 @@ impl App {
         }
     }
 
-    /// Audio options (whole system / one app / none) plus the app list; shared by both pickers.
-    fn audio_picker(&mut self, ui: &mut egui::Ui, col: f32) {
-        ui.horizontal_wrapped(|ui| {
-            let (auto_title, auto_sub) = if self.discord {
-                ("Sistema sem o Discord", "Sua voz do Discord não vaza")
-            } else {
-                ("Todo o sistema", "Tudo que você ouve")
+    /// Audio: whole system / one app / none, what that means, and the app list.
+    fn audio_picker(&mut self, ui: &mut egui::Ui) {
+        let mut sel = match self.cfg.audio {
+            AudioChoice::App(_) => 1,
+            AudioChoice::Off => 2,
+            _ => 0,
+        };
+        let before = sel;
+        segmented(ui, &["Sistema", "Só um app", "Sem áudio"], &mut sel);
+        if sel != before {
+            self.cfg.audio = match sel {
+                0 => AudioChoice::Auto,
+                1 => AudioChoice::App(self.apps.first().cloned().unwrap_or_default()),
+                _ => AudioChoice::Off,
             };
-            let opts: [(AudioChoice, &str, &str); 3] = [
-                (AudioChoice::Auto, auto_title, auto_sub),
-                (
-                    AudioChoice::App(self.apps.first().cloned().unwrap_or_default()),
-                    "Só um app",
-                    "Ex.: só o jogo",
-                ),
-                (AudioChoice::Off, "Sem áudio", "Só vídeo"),
-            ];
-            for (c, t, s) in opts {
-                let sel = std::mem::discriminant(&self.cfg.audio) == std::mem::discriminant(&c)
-                    || (matches!(c, AudioChoice::Auto) && self.cfg.audio == AudioChoice::System);
-                if choice(ui, sel, t, s, Thumb::None, col).clicked() && !sel {
-                    self.cfg.audio = c;
-                }
-            }
-        });
+        }
+        let hint = match sel {
+            0 if self.discord => "Sistema sem o Discord: sua voz do Discord não vaza.",
+            0 => "Tudo o que você ouve no PC.",
+            1 => "Só o som do app escolhido, ex.: o jogo.",
+            _ => "Só vídeo, sem som.",
+        };
+        ui.label(muted(hint, 12.5));
         if let AudioChoice::App(exe) = &mut self.cfg.audio {
-            ui.horizontal(|ui| {
-                ui.label(muted("App", 13.0));
-                egui::ComboBox::from_id_salt(ui.make_persistent_id("app"))
-                    .width(ui.available_width())
-                    .selected_text(exe.as_str())
-                    .show_ui(ui, |ui| {
-                        for a in &self.apps {
-                            ui.selectable_value(exe, a.clone(), a.as_str());
-                        }
-                    });
-            });
+            egui::ComboBox::from_id_salt(ui.make_persistent_id("app"))
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(exe.as_str())
+                .show_ui(ui, |ui| {
+                    for a in &self.apps {
+                        ui.selectable_value(exe, a.clone(), a.as_str());
+                    }
+                });
         }
     }
 
-    /// "Transmitir na chamada": pick a monitor or a window, then go live for the voice channel.
+    /// "Transmitir na chamada": pick what to show and the audio, then go live for the voice channel.
     fn go_live_window(&mut self, ctx: &egui::Context) {
         if !self.go_live {
             return;
         }
         let mut open = true;
         let mut start = false;
-        dialog(ctx, "Transmitir na chamada", &mut open, 560.0)
-            .show(ctx, |ui| {
+        dialog(ctx, "Transmitir na chamada", &mut open, 520.0).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.label(muted(
+                "Quem está na voz vê \"AO VIVO\" no seu nome e assiste com um clique.",
+                13.0,
+            ));
+            ui.label(dt("O que mostrar", 13.0).color(MUT));
+            self.source_list(ui, "go-live");
+            ui.add_space(4.0);
+            ui.label(dt("Áudio", 13.0).color(MUT));
+            self.audio_picker(ui);
+            ui.label(muted(
+                "O áudio vai sem a própria chamada: ninguém ouve a própria voz de volta.",
+                12.5,
+            ));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
                 ui.label(muted(
-                    "Quem está na voz vê um botão \"Assistir\" no seu nome.",
+                    format!("Qualidade {}, a da aba Transmitir.", Preset::ALL[self.cfg.preset].0),
                     12.5,
                 ));
-                ui.add_space(6.0);
-                let col = ((ui.available_width() - 20.0) / 3.0).floor();
-                ui.horizontal_wrapped(|ui| {
-                    for (i, m) in self.monitors.clone().iter().enumerate().take(2) {
-                        let Source::Monitor { w: mw, h: mh, .. } = m else {
-                            continue;
-                        };
-                        let thumb = match self.thumbs.get(i).and_then(|t| t.as_ref()) {
-                            Some(t) => Thumb::Tex(t),
-                            None => Thumb::Placeholder(I_MONITOR),
-                        };
-                        let sel = self.cfg.source == SourceChoice::Monitor(i);
-                        if choice(
-                            ui,
-                            sel,
-                            &format!("Monitor {}", i + 1),
-                            &format!("{mw}×{mh}"),
-                            thumb,
-                            col,
-                        )
-                        .clicked()
-                        {
-                            self.cfg.source = SourceChoice::Monitor(i);
-                        }
-                    }
-                    let is_win = matches!(self.cfg.source, SourceChoice::Window(_));
-                    if choice(
-                        ui,
-                        is_win,
-                        "Uma janela",
-                        "Só o jogo ou um app",
-                        Thumb::Placeholder(I_WINDOW),
-                        col,
-                    )
-                    .clicked()
-                        && !is_win
-                    {
-                        self.cfg.source = SourceChoice::Window(
-                            self.windows.first().map(|w| w.label()).unwrap_or_default(),
-                        );
-                    }
-                    self.webcam_choice(ui, col);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    start = primary(ui, "\u{E93E}  Transmitir").clicked();
                 });
-                self.webcam_combo(ui, "go-live-cam");
-                if let SourceChoice::Window(title) = &mut self.cfg.source {
-                    egui::ComboBox::from_id_salt("go-live-win")
-                        .width(ui.available_width())
-                        .selected_text(title.as_str())
-                        .show_ui(ui, |ui| {
-                            for wnd in &self.windows {
-                                ui.selectable_value(title, wnd.label(), wnd.label());
-                            }
-                        });
-                }
-                ui.add_space(6.0);
-                ui.label(muted("Áudio", 13.0));
-                self.audio_picker(ui, col);
-                ui.label(muted(
-                    format!(
-                        "Qualidade: a da aba Transmitir ({}).",
-                        Preset::ALL[self.cfg.preset].0
-                    ),
-                    12.0,
-                ));
-                ui.add_space(6.0);
-                start = primary(ui, "Transmitir").clicked();
             });
+        });
         if start {
             self.cfg.save();
             self.start();
@@ -3397,7 +3577,9 @@ impl App {
         }
     }
 
-    fn user_panel(&mut self, ui: &mut egui::Ui, st: &voice::State, info: &voice::ServerInfo) {
+    /// The call bar under the server: where you are, the call buttons with labels, volume,
+    /// audio devices and leaving the server.
+    fn call_bar(&mut self, ui: &mut egui::Ui, st: &voice::State, info: &voice::ServerInfo) {
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         let Some(v) = self.voice.as_ref() else { return };
         let (mic_off, echo) = (v.muted.load(relaxed), v.echo.load(relaxed));
@@ -3405,135 +3587,171 @@ impl App {
             .voice_ch
             .and_then(|id| info.channels.iter().find(|c| c.id == id))
             .map(|c| c.name.clone());
-        egui::Frame::new()
-            .fill(S1)
-            .stroke(Stroke::new(1.0, LINE))
-            .corner_radius(12)
-            .inner_margin(10)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 6.0;
-                if let Some(e) = &st.mic_error {
-                    ui.label(RichText::new(e).size(12.0).color(WARN));
-                }
-                if let Some(name) = &vc_name {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 4.0, OK);
-                        ui.label(sb(format!("Na voz · {name}"), 13.0).color(OK));
-                    });
-                    if let Some(p) = st.ping_ms {
-                        ui.label(muted(
-                            format!("ping {p} ms · ~{} ms boca-ouvido", p + voice::PIPELINE_MS),
-                            11.5,
-                        ))
-                        .on_hover_text(
-                            "Estimativa: ping até quem hospeda + captura, frame de 10 ms, \
-                             buffer de 20 ms e saída de áudio.",
-                        );
-                    }
-                    if echo {
-                        ui.label(RichText::new("Teste: você está se ouvindo").size(11.5).color(WARN));
-                    }
-                }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    // Up to 5 buttons (mic, deafen, test, share, leave) must fit the panel width.
-                    ui.spacing_mut().button_padding = vec2(2.0, 4.0);
-                    let bw = ((ui.available_width() - 16.0) / 5.0).floor().clamp(28.0, 40.0);
-                    let v = self.voice.as_ref().unwrap();
-                    let icon_btn = |ui: &mut egui::Ui, glyph: &str, on: bool, tip: &str| {
-                        ui.add(
-                            egui::Button::new(
-                                RichText::new(glyph).family(icons()).size(15.0).color(if on { LIVE } else { TX }),
-                            )
-                            .fill(if on { Color32::from_rgb(0x2A, 0x13, 0x16) } else { S2 })
-                            .min_size(vec2(bw, 32.0))
-                            .corner_radius(8),
-                        )
-                        .on_hover_text(tip)
-                    };
-                    if icon_btn(ui, if mic_off { I_MUTED } else { I_MIC }, mic_off, if mic_off { "Ligar microfone" } else { "Mutar" }).clicked() {
-                        v.muted.store(!mic_off, relaxed);
-                        self.sound(if mic_off { Sound::Unmute } else { Sound::Mute });
-                    }
-                    let deaf = self.deaf;
-                    if icon_btn(ui, if deaf { "\u{E74F}" } else { "\u{E767}" }, deaf, if deaf { "Voltar a ouvir" } else { "Ensurdecer: não ouvir ninguém (e mutar)" }).clicked() {
-                        self.deaf = !deaf;
-                        v.set_volume(if deaf { self.cfg.volume } else { 0.0 });
-                        v.muted.store(!deaf, relaxed);
-                        self.sound(if deaf { Sound::Undeafen } else { Sound::Deafen });
-                    }
-                    if vc_name.is_some() {
-                        if icon_btn(ui, "\u{E7F6}", echo, "Testar minha voz: você se ouve pelo PC de quem hospeda, com o atraso real").clicked() {
-                            v.echo.store(!echo, relaxed);
-                        }
-                        let live = self.session.is_some();
-                        if icon_btn(ui, I_BROADCAST, live, if live { "Parar de transmitir a tela" } else { "Transmitir a tela para a chamada" }).clicked() {
-                            if live {
-                                self.stop();
-                            } else {
-                                let ctx = ui.ctx().clone();
-                                self.refresh_sources(&ctx);
-                                self.go_live = true;
+        // Labels only when there is room for them (the bar holds up to 5 buttons).
+        let wide = ui.available_width() > 1000.0;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.allocate_ui(vec2(if wide { 250.0 } else { 170.0 }, 44.0), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    match &vc_name {
+                        Some(name) => {
+                            ui.add(
+                                egui::Label::new(sb(format!("● Na voz · {name}"), 13.5).color(OK))
+                                    .truncate(),
+                            );
+                            if let Some(e) = &st.mic_error {
+                                ui.add(egui::Label::new(RichText::new(e).size(11.5).color(WARN)).truncate())
+                                    .on_hover_text(e);
+                            } else if echo {
+                                ui.label(RichText::new("Teste: você está se ouvindo").size(11.5).color(WARN));
+                            } else if let Some(p) = st.ping_ms {
+                                ui.add(
+                                    egui::Label::new(muted(
+                                        format!("ping {p} ms · ~{} ms boca-ouvido", p + voice::PIPELINE_MS),
+                                        11.5,
+                                    ))
+                                    .truncate(),
+                                )
+                                .on_hover_text(
+                                    "Estimativa: ping até quem hospeda + captura, frame de 10 ms, \
+                                     buffer de 20 ms e saída de áudio.",
+                                );
                             }
                         }
-                        let v = self.voice.as_ref().unwrap();
-                        if icon_btn(ui, "\u{E778}", false, "Sair da voz").clicked() {
-                            v.set_voice(None);
+                        None => {
+                            ui.label(sb("Fora da voz", 13.5).color(MUT));
+                            ui.add(egui::Label::new(muted("Clique num canal de voz para entrar", 11.5)).truncate());
                         }
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("\u{E767}").family(icons()).color(MUT));
-                    let r = ui.add(egui::Slider::new(&mut self.cfg.volume, 0.0..=1.0).show_value(false));
-                    if r.changed() && !self.deaf {
-                        if let Some(v) = &self.voice {
-                            v.set_volume(self.cfg.volume);
-                        }
+            });
+            let label = |l: &'static str| wide.then_some(l);
+            let v = self.voice.as_ref().unwrap();
+            if call_button(ui, if mic_off { I_MUTED } else { I_MIC }, label(if mic_off { "Ligar mic" } else { "Mutar" }), mic_off)
+                .on_hover_text(if mic_off { "Ligar microfone" } else { "Mutar microfone" })
+                .clicked()
+            {
+                v.muted.store(!mic_off, relaxed);
+                self.sound(if mic_off { Sound::Unmute } else { Sound::Mute });
+            }
+            let deaf = self.deaf;
+            if call_button(ui, if deaf { "\u{E74F}" } else { "\u{E7F6}" }, label(if deaf { "Voltar a ouvir" } else { "Ensurdecer" }), deaf)
+                .on_hover_text(if deaf { "Voltar a ouvir" } else { "Ensurdecer: não ouvir ninguém (e mutar)" })
+                .clicked()
+            {
+                self.deaf = !deaf;
+                v.set_volume(if deaf { self.cfg.volume } else { 0.0 });
+                v.muted.store(!deaf, relaxed);
+                self.sound(if deaf { Sound::Undeafen } else { Sound::Deafen });
+            }
+            if vc_name.is_some() {
+                if call_button(ui, "\u{E8D6}", label("Testar voz"), echo)
+                    .on_hover_text("Testar minha voz: você se ouve pelo PC de quem hospeda, com o atraso real")
+                    .clicked()
+                {
+                    v.echo.store(!echo, relaxed);
+                }
+                let live = self.session.is_some();
+                if call_button(ui, I_BROADCAST, label(if live { "Parar a tela" } else { "Transmitir tela" }), live)
+                    .on_hover_text(if live { "Parar de transmitir a tela" } else { "Transmitir a tela para a chamada" })
+                    .clicked()
+                {
+                    if live {
+                        self.stop();
+                    } else {
+                        let ctx = ui.ctx().clone();
+                        self.refresh_sources(&ctx);
+                        self.go_live = true;
                     }
-                    if r.drag_stopped() {
-                        self.cfg.save();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(&mut self.cfg.sounds, RichText::new("Sons").size(12.0).color(MUT))
-                        .changed()
-                    {
-                        self.cfg.save();
-                    }
-                    let open = self.devices.is_some();
-                    if ui
-                        .add(egui::Button::new(rich("\u{E713}  Áudio", 12.0, if open { ACC_HI } else { MUT })).frame(false))
-                        .on_hover_text("Escolher microfone e saída de áudio")
-                        .clicked()
-                    {
-                        self.devices = (!open).then(|| (crate::audio::endpoints(false), crate::audio::endpoints(true)));
-                    }
-                });
-                self.device_picker(ui);
+                }
+                let v = self.voice.as_ref().unwrap();
+                if call_button(ui, "\u{E778}", label("Sair da voz"), true)
+                    .on_hover_text("Sair da voz")
+                    .clicked()
+                {
+                    v.set_voice(None);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 let leave = if self.community.is_some() { "Fechar meu servidor" } else { "Sair do servidor" };
                 if ui
-                    .add(egui::Button::new(RichText::new(leave).size(12.5).color(LIVE)).frame(false))
+                    .add(egui::Button::new(icon("\u{E7E8}", 15.0, LIVE_TX)).frame(false).min_size(vec2(30.0, 30.0)))
+                    .on_hover_text(leave)
                     .clicked()
                 {
                     self.leave_voice();
+                    return;
                 }
+                let open = self.devices.is_some();
+                if toggle(ui, open, "\u{E713}  Áudio", 32.0)
+                    .on_hover_text("Microfone, saída e sons de notificação")
+                    .clicked()
+                {
+                    self.devices = (!open).then(|| (crate::audio::endpoints(false), crate::audio::endpoints(true)));
+                }
+                ui.spacing_mut().slider_width = if wide { 110.0 } else { 70.0 };
+                let r = ui
+                    .add(egui::Slider::new(&mut self.cfg.volume, 0.0..=1.0).show_value(false))
+                    .on_hover_text("Volume da chamada");
+                if r.changed() && !self.deaf {
+                    if let Some(v) = &self.voice {
+                        v.set_volume(self.cfg.volume);
+                    }
+                }
+                if r.drag_stopped() {
+                    self.cfg.save();
+                }
+                ui.label(icon("\u{E767}", 15.0, MUT));
             });
+        });
+    }
+
+    /// Microphone, output and notification sounds (the "Áudio" button in the call bar).
+    fn audio_window(&mut self, ctx: &egui::Context) {
+        if self.devices.is_none() {
+            return;
+        }
+        let mut open = true;
+        dialog(ctx, "Áudio", &mut open, 420.0).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            self.device_picker(ui);
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut self.cfg.sounds, "Sons de notificação (mensagens, entradas e saídas)")
+                .changed()
+            {
+                self.cfg.save();
+            }
+            ui.label(muted("A troca vale na hora, inclusive no meio da chamada.", 12.5));
+        });
+        if !open {
+            self.devices = None;
+        }
     }
 
     fn member_list(&mut self, ui: &mut egui::Ui, st: &voice::State) {
-        ui.label(muted(format!("ONLINE — {}", st.members.len() + 1), 11.0));
-        ui.add_space(4.0);
+        ui.label(muted(format!("Online · {}", st.members.len() + 1), 12.0).color(DIM));
+        ui.add_space(2.0);
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
                 let me = self.voice_name();
-                member_row(ui, &format!("{me} (você)"), st.voice_ch.is_some(), None);
+                member_row(
+                    ui,
+                    &format!("{me} (você)"),
+                    if st.voice_ch.is_some() { "na voz" } else { "online" },
+                    None,
+                );
                 for m in &st.members {
-                    if let Some(link) = member_row(ui, &m.name, m.vc.is_some(), m.stream.as_deref())
-                    {
+                    let status = match (&m.stream, m.vc) {
+                        (Some(_), _) => "transmitindo",
+                        (None, Some(_)) => "na voz",
+                        _ => "online",
+                    };
+                    if let Some(link) = member_row(ui, &m.name, status, m.stream.as_deref()) {
                         self.watch_stream(ui.ctx(), link);
                     }
                 }
@@ -3547,7 +3765,7 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new("#").size(20.0).color(DIM));
-            ui.label(sb(&ch.name, 17.0));
+            ui.label(dt(&ch.name, 16.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (txt, c) = match &st.phase {
                     voice::Phase::Live => (format!("Conectado · {}", st.route), OK),
@@ -3562,14 +3780,19 @@ impl App {
         // Who is sharing their screen right now: one click to watch.
         for m in st.members.iter().filter(|m| m.stream.is_some()) {
             egui::Frame::new()
-                .fill(S1)
-                .stroke(Stroke::new(1.0, LIVE.gamma_multiply(0.5)))
-                .corner_radius(10)
-                .inner_margin(Margin::symmetric(12, 8))
+                .fill(LIVE_BG)
+                .stroke(Stroke::new(1.0, LIVE_LINE))
+                .corner_radius(4)
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 6,
+                    top: 6,
+                    bottom: 6,
+                })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(I_BROADCAST).family(icons()).color(LIVE));
+                        ui.label(icon(I_BROADCAST, 15.0, LIVE));
                         let room = (ui.available_width() - 100.0).max(30.0);
                         ui.allocate_ui(vec2(room, 30.0), |ui| {
                             ui.add(
@@ -3581,7 +3804,15 @@ impl App {
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ghost(ui, "Assistir", 30.0).clicked() {
+                            if ui
+                                .add(
+                                    egui::Button::new(rich("\u{E768}  Assistir", 13.0, INK))
+                                        .fill(ACC)
+                                        .min_size(vec2(0.0, 30.0))
+                                        .corner_radius(4),
+                                )
+                                .clicked()
+                            {
                                 if let Some(link) = &m.stream {
                                     self.watch_stream(ui.ctx(), link.clone());
                                 }
@@ -3603,10 +3834,11 @@ impl App {
                     .horizontal(|ui| {
                         pick = ui
                             .add(
-                                egui::Button::new(RichText::new("\u{E710}").family(icons()).size(16.0).color(MUT))
-                                    .fill(S2)
-                                    .min_size(vec2(42.0, 42.0))
-                                    .corner_radius(10),
+                                egui::Button::new(icon("\u{E710}", 16.0, MUT))
+                                    .fill(S1)
+                                    .stroke(Stroke::new(1.0, LINE))
+                                    .min_size(vec2(44.0, 44.0))
+                                    .corner_radius(4),
                             )
                             .on_hover_text("Enviar foto, vídeo ou arquivo (até 25 MB). Também dá para arrastar para cá.")
                             .clicked();
@@ -3843,96 +4075,107 @@ impl App {
     }
 
     fn voice_lobby(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().id_salt("page-lobby")
+        egui::ScrollArea::vertical()
+            .id_salt("page-lobby")
             .auto_shrink(false)
             .show(ui, |ui| {
-                page_title(
-                    ui,
-                    "Servidor",
-                    "Canais de texto e de voz com os amigos. Um de vocês hospeda o servidor no próprio PC.",
-                );
-                let w = ui.available_width().min(756.0);
-                card().show(ui, |ui| {
-                    ui.set_width(w - 38.0);
-                    ui.label(sb("Seu nome", 13.5));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.cfg.viewer_name)
-                            .hint_text("Amigo")
-                            .char_limit(24)
-                            .desired_width(320.0)
-                            .margin(vec2(12.0, 12.0)),
-                    );
-                });
-                ui.add_space(8.0);
-                let half = ((w - 12.0) / 2.0).floor();
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    card().show(ui, |ui| {
-                        ui.set_width(half - 38.0);
-                        ui.vertical(|ui| {
-                        card_title(
-                            ui,
-                            "Hospedar meu servidor",
-                            "Seu PC guarda os canais e as mensagens. O código de convite não muda.",
-                        );
-                        ui.add_space(4.0);
-                        if primary(ui, "\u{E774}  Abrir meu servidor").clicked() {
-                            self.host_voice(ui.ctx());
-                        }
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(36, 30))
+                    .show(ui, |ui| {
+                        let w = ui.available_width().min(980.0);
+                        ui.set_max_width(w);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.label(dt("Servidor", 28.0));
+                        ui.add_space(-6.0);
+                        ui.label(muted(
+                            "Canais de texto e de voz com os amigos. Um de vocês hospeda o servidor no próprio PC.",
+                            14.0,
+                        ));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(muted("Você aparece como", 13.5));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.cfg.viewer_name)
+                                    .hint_text("Amigo")
+                                    .char_limit(24)
+                                    .desired_width(200.0),
+                            );
                         });
-                    });
-                    card().show(ui, |ui| {
-                        ui.set_width(half - 38.0);
-                        ui.vertical(|ui| {
-                        card_title(ui, "Entrar num servidor", "Cole o código que quem hospeda mandou.");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.cfg.voice_code)
-                                .hint_text("https://…/servidor.html#s=…&t=…")
-                                .font(egui::TextStyle::Monospace)
-                                .desired_width(f32::INFINITY)
-                                .margin(vec2(12.0, 12.0)),
-                        );
-                        ui.add_space(4.0);
-                        let code = self.cfg.voice_code.trim().to_string();
-                        if ui
-                            .add_enabled_ui(!code.is_empty(), |ui| primary(ui, "\u{E768}  Entrar"))
-                            .inner
-                            .clicked()
-                        {
-                            self.join_voice(ui.ctx(), &code, None);
-                        }
-                        });
-                    });
-                });
-                ui.add_space(8.0);
-                let tw = ((w - 20.0) / 3.0).floor();
-                ui.horizontal(|ui| {
-                    for (icon, t, s) in [
-                        (I_LOCK, "Criptografado", "Texto e voz cifrados entre vocês. Sem empresa no meio."),
-                        (I_BOLT, "Atraso mínimo", "Voz em pacotes de 10 ms, direto entre os PCs."),
-                        (I_MIC, "Voz em alta", "Opus 64 kbps com correção de perda."),
-                    ] {
-                        egui::Frame::new()
+                        ui.add_space(10.0);
+                        let half = (w / 2.0).floor();
+                        let r = egui::Frame::new()
                             .fill(S1)
                             .stroke(Stroke::new(1.0, LINE))
-                            .corner_radius(14)
-                            .inner_margin(14)
+                            .corner_radius(6)
                             .show(ui, |ui| {
-                                ui.set_width(tw - 30.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(icon)
-                                            .family(icons())
-                                            .size(18.0)
-                                            .color(ACC_HI),
-                                    );
-                                    ui.label(sb(t, 13.5));
-                                    ui.add_space(-6.0);
-                                    ui.label(muted(s, 12.5));
+                                ui.set_width(w);
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let col = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+                                        ui.allocate_ui_with_layout(vec2(half, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                            egui::Frame::new()
+                                                .inner_margin(Margin::symmetric(28, 26))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(half - 56.0);
+                                                    ui.spacing_mut().item_spacing.y = 10.0;
+                                                    add(ui)
+                                                });
+                                        });
+                                    };
+                                    col(ui, &mut |ui| {
+                                        lobby_icon(ui, "\u{E774}");
+                                        ui.label(dt("Hospedar meu servidor", 19.0));
+                                        ui.add(egui::Label::new(muted(
+                                            "Seu PC guarda os canais e as mensagens. O código de convite não muda de um dia para o outro.",
+                                            13.5,
+                                        )).wrap());
+                                        ui.add_space(4.0);
+                                        if primary(ui, "\u{E774}  Abrir meu servidor").clicked() {
+                                            self.host_voice(ui.ctx());
+                                        }
+                                    });
+                                    col(ui, &mut |ui| {
+                                        lobby_icon(ui, "\u{E71B}");
+                                        ui.label(dt("Entrar num servidor", 19.0));
+                                        ui.label(muted("Cole o convite que quem hospeda mandou.", 13.5));
+                                        let r = ui.add(
+                                            egui::TextEdit::singleline(&mut self.cfg.voice_code)
+                                                .hint_text("https://…/servidor.html#s=…&t=…")
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY)
+                                                .margin(vec2(12.0, 12.0)),
+                                        );
+                                        let code = self.cfg.voice_code.trim().to_string();
+                                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let go = ui
+                                            .add_enabled_ui(!code.is_empty(), |ui| ghost(ui, "\u{E768}  Entrar", 44.0))
+                                            .inner
+                                            .clicked();
+                                        if !code.is_empty() && (go || enter) {
+                                            self.join_voice(ui.ctx(), &code, None);
+                                        }
+                                    });
                                 });
-                            });
-                    }
-                });
+                            })
+                            .response
+                            .rect;
+                        ui.painter().vline(
+                            r.left() + half,
+                            r.y_range().shrink(1.0),
+                            Stroke::new(1.0, LINE),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            facts_row(
+                                ui,
+                                &[
+                                    (I_LOCK, "Criptografado", "sem empresa no meio"),
+                                    (I_BOLT, "Atraso mínimo", "voz em pacotes de 10 ms"),
+                                    (I_MIC, "Voz em alta", "Opus 64 kbps"),
+                                ],
+                            );
+                        });
+                    });
             });
     }
 
@@ -3994,15 +4237,21 @@ impl App {
             top.horizontal(|ui| {
                 live_pill(ui, "AO VIVO");
                 if !st.route.is_empty() {
-                    ui.label(muted(format!("Conexão direta · {}", st.route), 12.5));
+                    egui::Frame::new()
+                        .fill(Color32::from_black_alpha(150))
+                        .corner_radius(3)
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(format!("Conexão direta · {}", st.route)).size(12.5).color(TX));
+                        });
                 }
             });
         }
         if self.show_stats {
             egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(11, 13, 18, 215))
+                .fill(Color32::from_rgba_unmultiplied(0x14, 0x16, 0x19, 225))
                 .stroke(Stroke::new(1.0, LINE))
-                .corner_radius(10)
+                .corner_radius(6)
                 .inner_margin(10)
                 .show(&mut top, |ui| {
                     ui.label(
@@ -4021,53 +4270,50 @@ impl App {
                 });
         }
 
-        // bottom: controls
+        // bottom: the transport bar
         let mut leave = false;
         if show_ui {
-            let bar = Rect::from_min_max(pos2(full.left(), full.bottom() - 76.0), full.max);
+            let bar = Rect::from_min_max(pos2(full.left(), full.bottom() - 64.0), full.max);
             ui.painter()
-                .rect_filled(bar, 0, Color32::from_rgba_unmultiplied(5, 6, 8, 170));
+                .rect_filled(bar, 0, Color32::from_rgba_unmultiplied(0x1B, 0x1E, 0x22, 240));
+            ui.painter()
+                .hline(bar.x_range(), bar.top(), Stroke::new(1.0, LINE));
             let mut b = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(bar.shrink2(vec2(18.0, 16.0)))
+                    .max_rect(bar.shrink2(vec2(18.0, 12.0)))
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            b.label(
-                RichText::new(if self.cfg.volume == 0.0 {
-                    "\u{E74F}"
-                } else {
-                    "\u{E767}"
-                })
-                .family(icons())
-                .size(16.0),
-            );
+            b.spacing_mut().item_spacing.x = 10.0;
+            b.label(icon(
+                if self.cfg.volume == 0.0 { "\u{E74F}" } else { "\u{E767}" },
+                16.0,
+                TX,
+            ));
             b.spacing_mut().interact_size.y = 18.0;
             // Narrow player (inside the server): icon-only buttons and a shorter volume bar.
-            let narrow = bar.width() < 600.0;
-            b.spacing_mut().slider_width =
-                (b.available_width() - if narrow { 190.0 } else { 380.0 }).clamp(50.0, 160.0);
+            let narrow = bar.width() < 760.0;
+            b.spacing_mut().slider_width = if narrow { 80.0 } else { 140.0 };
             let mut vol = self.cfg.volume * 100.0;
-            if b.add(
-                egui::Slider::new(&mut vol, 0.0..=100.0)
-                    .show_value(false)
-                    .trailing_fill(true),
-            )
-            .on_hover_text("Volume")
-            .changed()
+            if b.add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false))
+                .on_hover_text("Volume")
+                .changed()
             {
                 self.cfg.volume = vol / 100.0;
                 w.set_volume(self.cfg.volume);
             }
-            b.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ghost(ui, "Sair", 38.0).clicked() {
-                    leave = true;
+            if !narrow {
+                if let Some(n) = self.stream_name(&s.link) {
+                    b.add_space(6.0);
+                    b.label(dt(format!("Tela de {n}"), 14.5));
                 }
-                if self.tab == Tab::Watch
-                    && ghost(ui, "\u{E710}", 38.0)
-                        .on_hover_text("Assistir mais uma tela")
-                        .clicked()
+            }
+            b.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ghost(ui, if narrow { "\u{E711}" } else { "Sair" }, 38.0)
+                    .on_hover_text("Parar de assistir")
+                    .clicked()
                 {
-                    self.adding = true;
+                    leave = true;
                 }
                 let (fs_icon, fs_text) = if self.fullscreen {
                     ("\u{E73F}", "\u{E73F}  Sair da tela cheia")
@@ -4082,16 +4328,21 @@ impl App {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                 }
-                if ui
-                    .add(
-                        egui::Button::selectable(
-                            self.show_stats,
-                            rich(if narrow { "\u{E9D9}" } else { "Estatísticas" }, 14.0, TX),
-                        )
-                        .min_size(vec2(38.0, 38.0)),
-                    )
-                    .on_hover_text("Estatísticas da conexão")
-                    .clicked()
+                if self.tab == Tab::Watch
+                    && ghost(ui, if narrow { "\u{E710}" } else { "\u{E710}  Mais uma tela" }, 38.0)
+                        .on_hover_text("Assistir mais uma tela")
+                        .clicked()
+                {
+                    self.adding = true;
+                }
+                if toggle(
+                    ui,
+                    self.show_stats,
+                    if narrow { "\u{E9D9}" } else { "\u{E9D9}  Estatísticas" },
+                    38.0,
+                )
+                .on_hover_text("Estatísticas da conexão")
+                .clicked()
                 {
                     self.show_stats = !self.show_stats;
                 }
@@ -4137,7 +4388,7 @@ impl App {
             p.rect_stroke(
                 r,
                 8,
-                Stroke::new(1.0, if resp.hovered() { ACC_HI } else { LINE }),
+                Stroke::new(1.0, if resp.hovered() { ACC } else { LINE }),
                 egui::StrokeKind::Inside,
             );
             let name = self
