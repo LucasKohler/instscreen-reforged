@@ -217,7 +217,7 @@ mod tests {
                 channels: vec![],
                 latest: 2,
             }),
-            msgs: vec![line(1, "a"), line(2, "a")],
+            msgs: vec![line(1, "a"), line(2, "a")].into(),
             voice_ch: None,
             uid: "me".into(),
             mic_error: None,
@@ -227,9 +227,9 @@ mod tests {
             w.events(st).into_iter().map(|e| e.sound).collect()
         };
         assert!(sounds(&mut w, &st).is_empty(), "old history is silent");
-        st.msgs.push(line(3, "me"));
+        std::sync::Arc::make_mut(&mut st.msgs).push(line(3, "me"));
         assert!(sounds(&mut w, &st).is_empty(), "our own message is silent");
-        st.msgs.push(line(4, "a"));
+        std::sync::Arc::make_mut(&mut st.msgs).push(line(4, "a"));
         assert_eq!(sounds(&mut w, &st), vec![Sound::Message]);
         assert!(sounds(&mut w, &st).is_empty(), "each message once");
         st.voice_ch = Some(9);
@@ -262,7 +262,7 @@ mod tests {
                 channels: vec![],
                 latest: 0,
             }),
-            msgs: vec![],
+            msgs: Default::default(),
             voice_ch: Some(9),
             uid: "me".into(),
             mic_error: None,
@@ -273,7 +273,7 @@ mod tests {
             name: "Ana".into(),
             ..member(2, Some(9))
         });
-        st.msgs.push(line(1, "a"));
+        std::sync::Arc::make_mut(&mut st.msgs).push(line(1, "a"));
         let e = w.events(&st);
         assert_eq!(e[0].text, "x: oi");
         assert_eq!(e[0].ch, Some(1));

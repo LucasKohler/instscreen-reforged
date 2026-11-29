@@ -78,8 +78,8 @@ pub struct State {
     pub me_speaking: bool,
     pub route: String,
     pub server: Option<ServerInfo>,
-    /// History, ordered by seq, no gaps.
-    pub msgs: Vec<Line>,
+    /// History, ordered by seq, no gaps. Shared so the per-frame `state()` clone stays cheap.
+    pub msgs: Arc<Vec<Line>>,
     /// Voice channel we are in (None = text only, mic closed).
     pub voice_ch: Option<u32>,
     pub uid: String,
@@ -128,7 +128,7 @@ impl State {
                     embed: None,
                 }
             });
-            self.msgs.push(Line {
+            Arc::make_mut(&mut self.msgs).push(Line {
                 seq: m.seq,
                 ch: m.ch,
                 uid: m.uid,
@@ -243,7 +243,7 @@ impl Voice {
             me_speaking: false,
             route: String::new(),
             server: None,
-            msgs: vec![],
+            msgs: Default::default(),
             voice_ch: None,
             uid: crate::community::uid(auth),
             mic_error: None,
