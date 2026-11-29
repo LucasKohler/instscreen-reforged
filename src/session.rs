@@ -53,6 +53,11 @@ pub struct Session {
     relay: Option<crate::signal::Relay>,
     audio: Option<crate::audio::AudioCapture>,
     pipeline: Arc<Mutex<Option<VideoPipeline>>>,
+    /// Our own stream decoded back, as friends see it (only while `preview_on`).
+    pub preview: Arc<Mutex<Option<crate::decoder::Nv12>>>,
+    preview_on: Arc<AtomicBool>,
+    /// The preview decoder needs a keyframe (just turned on, or it lost a frame).
+    preview_kf: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -70,8 +75,26 @@ impl Session {
             }),
         );
         let h2 = hub.clone();
+        let preview = Arc::new(Mutex::new(None));
+        let (preview_on, preview_kf) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (ptx, prx) = std::sync::mpsc::sync_channel::<Arc<[u8]>>(4);
+        {
+            let (frame, kf) = (preview.clone(), preview_kf.clone());
+            std::thread::Builder::new()
+                .name("instscreen-preview".into())
+                .spawn(move || {
+                    crate::viewer::decode_loop(prx, frame, Default::default(), Arc::new(|| {}), kf)
+                })?;
+        }
+        let (on, kf) = (preview_on.clone(), preview_kf.clone());
         let pipeline = VideoPipeline::start(gpu, &cfg.source, cfg.preset, move |f| {
             h2.send_video(&f.data, f.capture_time);
+            if on.load(Relaxed) && ptx.try_send(f.data.as_slice().into()).is_err() {
+                kf.store(true, Relaxed);
+            }
         })
         .context("falha ao iniciar captura/encoder")?;
         let _ = encoder.set(pipeline.encoder.clone());
@@ -112,12 +135,13 @@ impl Session {
         let end_reason = Arc::new(Mutex::new(None));
         let last = Arc::new(Mutex::new(Snapshot::default()));
         let control = {
-            let (hub, pipeline, stopped, end_reason, last) = (
+            let (hub, pipeline, stopped, end_reason, last, preview_kf) = (
                 hub.clone(),
                 pipeline.clone(),
                 stopped.clone(),
                 end_reason.clone(),
                 last.clone(),
+                preview_kf.clone(),
             );
             let csv = cfg.stats_csv.clone();
             std::thread::Builder::new()
@@ -136,6 +160,9 @@ impl Session {
                         std::thread::sleep(Duration::from_secs(1));
                         let guard = pipeline.lock().unwrap();
                         let Some(p) = guard.as_ref() else { break };
+                        if preview_kf.swap(false, Relaxed) {
+                            p.encoder.force_keyframe();
+                        }
                         let target = hub.target_kbps();
                         // Only touch the encoder on >10% changes: rate-control resets cost quality.
                         if current == 0
@@ -170,7 +197,22 @@ impl Session {
             relay,
             audio,
             pipeline,
+            preview,
+            preview_on,
+            preview_kf,
         })
+    }
+
+    pub fn preview_on(&self) -> bool {
+        self.preview_on.load(Relaxed)
+    }
+
+    /// Watch our own stream (decodes it locally; off by default to spare the CPU).
+    pub fn set_preview(&self, on: bool) {
+        if on && !self.preview_on() {
+            self.preview_kf.store(true, Relaxed);
+        }
+        self.preview_on.store(on, Relaxed);
     }
 
     /// (brokers connected, brokers configured) for the internet signaling.
