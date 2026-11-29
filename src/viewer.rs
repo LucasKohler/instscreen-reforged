@@ -465,7 +465,7 @@ fn run(
     result
 }
 
-fn decode_loop(
+pub fn decode_loop(
     rx: std::sync::mpsc::Receiver<Arc<[u8]>>,
     frame: Arc<Mutex<Option<Nv12>>>,
     stats: Arc<Mutex<WatchStats>>,

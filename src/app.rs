@@ -123,6 +123,8 @@ pub struct App {
     focus: usize,
     /// GL textures of closed streams, reused by the next one (they can't be freed off the GL thread).
     spare_views: Vec<VideoView>,
+    /// Our own stream, on the live page.
+    self_view: VideoView,
     /// Watch tab: show the link form over a live player, to add one more screen.
     adding: bool,
     watch_link: String,
@@ -158,7 +160,11 @@ pub struct App {
     /// Image attachment previews, by file id.
     thumb_tex: std::collections::HashMap<String, egui::TextureHandle>,
     /// The chat video playing (file id, player once downloaded, its latest picture).
-    playing: Option<(String, Option<crate::clip::Clip>, Option<egui::TextureHandle>)>,
+    playing: Option<(
+        String,
+        Option<crate::clip::Clip>,
+        Option<egui::TextureHandle>,
+    )>,
     /// A friend's screen shown in the middle of the server (instead of the chat).
     stage: bool,
     /// A newer release found at startup (button in the sidebar), and the install in progress.
@@ -350,6 +356,7 @@ impl App {
             watches: Vec::new(),
             focus: 0,
             spare_views: Vec::new(),
+            self_view: VideoView::default(),
             adding: false,
             watch_link: watch_link.clone().unwrap_or_default(),
             fullscreen: false,
@@ -484,7 +491,11 @@ impl App {
 
     fn webcam_choice(&mut self, ui: &mut egui::Ui, col: f32) {
         let sel = matches!(self.cfg.source, SourceChoice::Webcam(_));
-        let sub = if self.webcams.is_empty() { "Nenhuma encontrada" } else { "Sua câmera" };
+        let sub = if self.webcams.is_empty() {
+            "Nenhuma encontrada"
+        } else {
+            "Sua câmera"
+        };
         if choice(ui, sel, "Webcam", sub, Thumb::Placeholder(I_WEBCAM), col).clicked() && !sel {
             self.cfg.source =
                 SourceChoice::Webcam(self.webcams.first().map(|c| c.label()).unwrap_or_default());
@@ -631,7 +642,8 @@ impl App {
     fn set_focus(&mut self, i: usize) {
         self.focus = i;
         for (j, s) in self.watches.iter().enumerate() {
-            s.watch.set_volume(if j == i { self.cfg.volume } else { 0.0 });
+            s.watch
+                .set_volume(if j == i { self.cfg.volume } else { 0.0 });
         }
     }
 
@@ -642,7 +654,11 @@ impl App {
     fn close_stream(&mut self, i: usize) {
         let s = self.watches.remove(i);
         self.spare_views.push(s.view);
-        let f = if self.focus > i { self.focus - 1 } else { self.focus };
+        let f = if self.focus > i {
+            self.focus - 1
+        } else {
+            self.focus
+        };
         self.set_focus(f.min(self.watches.len().saturating_sub(1)));
     }
 
@@ -2153,6 +2169,35 @@ impl App {
 
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let s = self.session.as_ref().unwrap();
+                    let on = s.preview_on();
+                    ui.horizontal(|ui| {
+                        card_title(ui, "Sua transmissão", "O que os amigos estão vendo.");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let t = if on { "Ocultar" } else { "\u{E768}  Assistir" };
+                            if ghost(ui, t, 36.0).clicked() {
+                                s.set_preview(!on);
+                            }
+                        });
+                    });
+                    if on {
+                        let w = ui.available_width();
+                        let h = w * size.1 as f32 / size.0.max(1) as f32;
+                        let (r, _) = ui.allocate_exact_size(vec2(w, h.min(480.0)), Sense::hover());
+                        ui.painter().rect_filled(r, 8, Color32::BLACK);
+                        self.self_view.paint(
+                            ui,
+                            crate::video::fit(r, size.0, size.1),
+                            s.preview.clone(),
+                        );
+                        // The decoder has no egui handle: poll for its frames while shown.
+                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    }
+                });
+                ui.add_space(4.0);
+
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     card_title(
                         ui,
                         "Link para os amigos",
@@ -2335,7 +2380,10 @@ impl App {
     }
 
     fn watch_page(&mut self, ui: &mut egui::Ui) {
-        let phase = self.focused().map(|s| s.watch.phase()).filter(|_| !self.adding);
+        let phase = self
+            .focused()
+            .map(|s| s.watch.phase())
+            .filter(|_| !self.adding);
         match phase {
             Some(Phase::Connecting(msg)) => {
                 ui.vertical_centered(|ui| {
@@ -2604,13 +2652,18 @@ impl App {
                             .as_ref()
                             .is_some_and(|v| v.muted.load(std::sync::atomic::Ordering::Relaxed));
                         let mine = self.session.as_ref().and_then(|s| s.internet_link.clone());
-                        voice_member(
+                        let r = voice_member(
                             ui,
                             &self.voice_name(),
                             st.me_speaking,
                             muted_me,
                             mine.is_some(),
                         );
+                        // Clicking our own live badge shows our stream, like a friend's.
+                        if r.clicked() && mine.is_some() {
+                            self.session.as_ref().unwrap().set_preview(true);
+                            self.tab = Tab::Share;
+                        }
                     }
                     for m in st.members.iter().filter(|m| m.vc == Some(c.id)) {
                         let r =
@@ -2798,7 +2851,11 @@ impl App {
                     match tex {
                         Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                         None => {
-                            *tex = Some(ctx.load_texture("video-chat", img, egui::TextureOptions::LINEAR))
+                            *tex = Some(ctx.load_texture(
+                                "video-chat",
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            ))
                         }
                     }
                 }
@@ -2812,7 +2869,10 @@ impl App {
         let frame = mine.and_then(|c| c.2.clone());
         let started = mine.is_some();
         let shown = frame.clone().or(poster);
-        let size = shown.as_ref().map(|t| t.size_vec2()).unwrap_or(vec2(320.0, 180.0));
+        let size = shown
+            .as_ref()
+            .map(|t| t.size_vec2())
+            .unwrap_or(vec2(320.0, 180.0));
         let k = (ui.available_width().min(360.0) / size.x).min(320.0 / size.y);
         let (rect, r) = ui.allocate_exact_size(size * k, Sense::click());
         match &shown {
@@ -2823,7 +2883,8 @@ impl App {
         }
         if frame.is_none() {
             let c = rect.center();
-            ui.painter().circle_filled(c, 26.0, Color32::from_black_alpha(170));
+            ui.painter()
+                .circle_filled(c, 26.0, Color32::from_black_alpha(170));
             match p.filter(|p| started && p.path.is_none() && p.error.is_none()) {
                 Some(p) => ui.painter().text(
                     c,
@@ -2912,7 +2973,9 @@ impl App {
         let p = transfers.get(&f.id);
         if let Some(tex) = pic {
             let size = tex.size_vec2();
-            let k = (ui.available_width().min(360.0) / size.x).min(280.0 / size.y).min(1.0);
+            let k = (ui.available_width().min(360.0) / size.x)
+                .min(280.0 / size.y)
+                .min(1.0);
             let r = ui
                 .add(
                     egui::Image::new(&tex)
@@ -3856,7 +3919,9 @@ impl App {
 
     /// Full-bleed video with auto-hiding controls.
     fn player(&mut self, ui: &mut egui::Ui) {
-        let Some(s) = self.watches.get(self.focus) else { return };
+        let Some(s) = self.watches.get(self.focus) else {
+            return;
+        };
         let (w, view) = (&s.watch, s.view.clone());
         let full = ui.max_rect();
         let st = w.stats.lock().unwrap().clone();
@@ -4046,7 +4111,8 @@ impl App {
             let p = ui.painter();
             p.rect_filled(r, 8, Color32::BLACK);
             let st = s.watch.stats.lock().unwrap().clone();
-            s.view.paint(ui, crate::video::fit(r, st.w, st.h), s.watch.frame.clone());
+            s.view
+                .paint(ui, crate::video::fit(r, st.w, st.h), s.watch.frame.clone());
             let resp = ui.interact(r, ui.scope_id().with(("tile", &s.link)), Sense::click());
             let p = ui.painter();
             p.rect_stroke(
@@ -4055,7 +4121,9 @@ impl App {
                 Stroke::new(1.0, if resp.hovered() { ACC_HI } else { LINE }),
                 egui::StrokeKind::Inside,
             );
-            let name = self.stream_name(&s.link).unwrap_or_else(|| format!("Tela {}", i + 1));
+            let name = self
+                .stream_name(&s.link)
+                .unwrap_or_else(|| format!("Tela {}", i + 1));
             let label = match s.watch.phase() {
                 Phase::Live if st.w > 0 => name,
                 Phase::Ended { title, .. } => format!("{name} · {title}"),
@@ -4073,7 +4141,11 @@ impl App {
             let x = Rect::from_min_size(pos2(r.right() - 26.0, r.top() + 4.0), vec2(22.0, 22.0));
             let xr = ui.interact(x, ui.scope_id().with(("tile-x", &s.link)), Sense::click());
             if resp.hovered() || xr.hovered() {
-                ui.painter().circle_filled(x.center(), 11.0, Color32::from_rgba_unmultiplied(5, 6, 8, 200));
+                ui.painter().circle_filled(
+                    x.center(),
+                    11.0,
+                    Color32::from_rgba_unmultiplied(5, 6, 8, 200),
+                );
                 ui.painter().text(
                     x.center(),
                     Align2::CENTER_CENTER,
