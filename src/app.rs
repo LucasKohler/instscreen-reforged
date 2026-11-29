@@ -1315,8 +1315,17 @@ fn member_row(
 
 /// "dd/mm HH:MM" in the PC's time zone.
 /// A centered dialog: normal-size title, padding inside (egui's default window frame is tight).
-fn dialog<'a>(title: &str, open: &'a mut bool) -> egui::Window<'a> {
+/// Fixed width clamped to the app window, scrolls when taller than it: an auto-sized
+/// egui window reports the whole screen as `available_width`, so content sized from it
+/// would widen the dialog past the app's edges.
+fn dialog<'a>(ctx: &egui::Context, title: &str, open: &'a mut bool, width: f32) -> egui::Window<'a> {
+    let screen = ctx.content_rect();
+    let w = width.min(screen.width() - 80.0); // 80 = margins + the frame's 2×18 padding
     egui::Window::new(sb(title, 16.0))
+        .min_width(w)
+        .max_width(w)
+        .max_height(screen.height() - 140.0)
+        .vscroll(true)
         .open(open)
         .collapsible(false)
         .resizable(false)
@@ -3170,8 +3179,7 @@ impl App {
         }
         let mut open = true;
         let mut start = false;
-        dialog("Transmitir na chamada", &mut open)
-            .default_width(520.0)
+        dialog(ctx, "Transmitir na chamada", &mut open, 560.0)
             .show(ctx, |ui| {
                 ui.label(muted(
                     "Quem está na voz vê um botão \"Assistir\" no seu nome.",
@@ -3718,11 +3726,7 @@ impl App {
             return;
         };
         let mut open = self.show_settings;
-        dialog("Configurações do servidor", &mut open)
-            .default_width(460.0)
-            // Taller than a small window: scroll instead of running off the bottom.
-            .vscroll(true)
-            .max_height(ctx.content_rect().height() - 140.0)
+        dialog(ctx, "Configurações do servidor", &mut open, 460.0)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(sb("Nome do servidor", 13.5));
