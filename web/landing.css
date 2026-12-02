@@ -35,6 +35,7 @@ html[data-mode="landing"] {
   --acc-hi: #ffd27a;
   --ink: #1c1406;
   --on-acc: #1b1e22;
+  --btn-line: #6b717a;
   --live: #ff4b3e;
   --ok: #4fd69c;
   --warn: #ffb547;
@@ -204,13 +205,13 @@ html[data-mode="landing"] a:hover {
   justify-content: flex-end;
 }
 .lp-links a {
-  color: var(--mut);
+  color: var(--tx);
   text-decoration: none;
   font-size: 14px;
   font-weight: 600;
 }
 .lp-links a:hover {
-  color: var(--tx);
+  color: #fff;
 }
 .lp-links .lp-btn {
   margin-left: 6px;
@@ -224,7 +225,7 @@ html[data-mode="landing"] a:hover {
   height: 48px;
   padding: 0 20px;
   border-radius: 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--btn-line);
   background: var(--s2);
   color: var(--tx);
   font: 600 15px/1 Archivo, system-ui, sans-serif;
@@ -234,7 +235,7 @@ html[data-mode="landing"] a:hover {
 }
 .lp-btn:hover {
   background: var(--s3);
-  border-color: #464c55;
+  border-color: #7a8088;
   color: #fff;
 }
 .lp-btn:focus-visible,
@@ -246,7 +247,7 @@ html[data-mode="landing"] a:hover {
 .lp-btn-primary {
   background: var(--acc);
   color: var(--on-acc);
-  border: 0;
+  border-color: transparent;
   box-shadow: 0 10px 30px -12px rgba(245, 178, 61, 0.7);
 }
 .lp-btn-primary:hover {
@@ -254,7 +255,67 @@ html[data-mode="landing"] a:hover {
   color: var(--on-acc);
   box-shadow: 0 14px 36px -10px rgba(245, 178, 61, 0.85);
 }
-/* Beat `html[data-mode=landing] a` / `a:hover` (light text) on amber fills. */
+.lp-btn-ghost {
+  background: transparent;
+  color: var(--tx);
+  border: 1px solid var(--btn-line);
+}
+.lp-btn-ghost:hover {
+  background: var(--s3);
+  color: #fff;
+  border-color: #7a8088;
+}
+.lp-btn svg {
+  flex: none;
+  color: inherit;
+}
+
+/*
+ * Beat `html[data-mode=landing] a` / `a:hover` (gold/white) on every CTA.
+ * Amber fills: charcoal text. Secondary/ghost: off-white on dark + 3:1 border.
+ */
+html[data-mode="landing"] #landing .lp-links a:not(.lp-btn),
+html[data-mode="landing"] #landing .lp-links a:not(.lp-btn):visited {
+  color: var(--tx);
+}
+html[data-mode="landing"] #landing .lp-links a:not(.lp-btn):hover,
+html[data-mode="landing"] #landing .lp-links a:not(.lp-btn):focus {
+  color: #fff;
+}
+html[data-mode="landing"] #landing a.lp-btn,
+html[data-mode="landing"] #landing a.lp-btn:visited,
+html[data-mode="landing"] #landing a.lp-btn:hover,
+html[data-mode="landing"] #landing a.lp-btn:focus,
+html[data-mode="landing"] #landing a.lp-btn:focus-visible,
+html[data-mode="landing"] #landing a.lp-btn:active,
+html[data-mode="landing"] #landing .lp-links a.lp-btn,
+html[data-mode="landing"] #landing .lp-links a.lp-btn:hover {
+  color: var(--tx);
+  background: var(--s2);
+  border: 1px solid var(--btn-line);
+  text-decoration: none;
+}
+html[data-mode="landing"] #landing a.lp-btn:hover,
+html[data-mode="landing"] #landing .lp-links a.lp-btn:hover {
+  color: #fff;
+  background: var(--s3);
+  border-color: #7a8088;
+}
+html[data-mode="landing"] #landing a.lp-btn svg {
+  color: inherit;
+}
+html[data-mode="landing"] #landing a.lp-btn-ghost,
+html[data-mode="landing"] #landing a.lp-btn-ghost:visited {
+  background: transparent;
+  color: var(--tx);
+  border: 1px solid var(--btn-line);
+}
+html[data-mode="landing"] #landing a.lp-btn-ghost:hover,
+html[data-mode="landing"] #landing a.lp-btn-ghost:focus {
+  background: var(--s3);
+  color: #fff;
+  border-color: #7a8088;
+}
 html[data-mode="landing"] #landing a.lp-btn-primary,
 html[data-mode="landing"] #landing a.lp-btn-primary:visited,
 html[data-mode="landing"] #landing a.lp-btn-primary:hover,
@@ -266,6 +327,14 @@ html[data-mode="landing"] #landing .lp-links a.lp-btn-primary:hover,
 html[data-mode="landing"] #landing a.lp-skip,
 html[data-mode="landing"] #landing a.lp-skip:hover,
 html[data-mode="landing"] #landing a.lp-skip:focus {
+  color: var(--on-acc);
+  background: var(--acc);
+  border: 0;
+  text-decoration: none;
+}
+html[data-mode="landing"] #landing a.lp-btn-primary:hover,
+html[data-mode="landing"] #landing .lp-links a.lp-btn-primary:hover {
+  background: var(--acc-hi);
   color: var(--on-acc);
 }
 html[data-mode="landing"] #landing a.lp-btn-primary svg {
@@ -281,12 +350,6 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
   height: 40px;
   padding: 0 14px;
   font-size: 13.5px;
-}
-.lp-btn-ghost {
-  background: transparent;
-}
-.lp-btn svg {
-  flex: none;
 }
 
 .lp-wrap {
@@ -342,7 +405,7 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
 }
 .lp-lead {
   margin: 0 0 28px;
-  max-width: 36em;
+  max-width: 22em;
   color: var(--mut);
   font-size: 18px;
   line-height: 1.5;
@@ -368,12 +431,15 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   margin-top: 32px;
+  align-items: stretch;
 }
 .lp-step {
   display: flex;
   gap: 10px;
-  align-items: flex-start;
-  padding: 12px 12px 12px 10px;
+  align-items: center;
+  min-height: 52px;
+  height: 100%;
+  padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: color-mix(in srgb, var(--side) 80%, transparent);
@@ -388,18 +454,14 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
   background: var(--sel);
   color: var(--acc-hi);
   font-size: 12px;
+  line-height: 1;
 }
 .lp-step p {
   margin: 0;
-  font-size: 13.5px;
-  color: var(--mut);
-  line-height: 1.35;
-}
-.lp-step p strong {
-  display: block;
-  color: var(--tx);
   font-size: 14px;
-  margin-bottom: 2px;
+  font-weight: 600;
+  color: var(--tx);
+  line-height: 1.2;
 }
 
 /* ---- product mockup ---- */
@@ -803,7 +865,7 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
 }
 
 .lp-section {
-  padding: 72px 0;
+  padding: 64px 0;
 }
 .lp-section h2 {
   margin: 0 0 12px;
@@ -813,8 +875,8 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
   line-height: 1.1;
 }
 .lp-section .lp-sub {
-  margin: 0 0 36px;
-  max-width: 40em;
+  margin: 0 0 28px;
+  max-width: 28em;
   color: var(--mut);
   font-size: 17px;
 }
@@ -822,30 +884,39 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
+  align-items: stretch;
 }
 .lp-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  height: 100%;
   padding: 22px 20px;
   border-radius: 16px;
   background: color-mix(in srgb, var(--side) 88%, transparent);
   border: 1px solid var(--line);
-  min-height: 148px;
 }
 .lp-card h3 {
-  margin: 14px 0 8px;
+  margin: 0 0 8px;
   font-size: 17px;
+  line-height: 1.25;
   letter-spacing: -0.02em;
 }
 .lp-card p {
   margin: 0;
   color: var(--mut);
   font-size: 14.5px;
+  line-height: 1.45;
+  flex: 1;
 }
 .lp-ico {
   width: 36px;
   height: 36px;
+  margin: 0 0 16px;
   border-radius: 10px;
   display: grid;
   place-items: center;
+  flex: none;
   background: var(--sel);
   color: var(--acc);
 }
@@ -854,7 +925,10 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
   display: grid;
   grid-template-columns: 1.1fr 0.9fr;
   gap: 40px;
-  align-items: start;
+  align-items: center;
+}
+.lp-why .lp-sub {
+  margin: 0;
 }
 .lp-quote {
   margin: 0;
@@ -876,8 +950,12 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
+  align-items: stretch;
 }
 .lp-metric {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
   padding: 20px 18px;
   border-radius: 14px;
   border: 1px solid var(--line);
@@ -885,71 +963,20 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
 }
 .lp-metric b {
   display: block;
+  min-height: 1.15em;
   font-family: "Archivo Expanded", Archivo, sans-serif;
   font-size: 28px;
+  line-height: 1.15;
   letter-spacing: -0.03em;
   color: var(--acc);
+  font-variant-numeric: tabular-nums;
 }
 .lp-metric span {
   display: block;
-  margin-top: 6px;
+  margin-top: 8px;
   color: var(--mut);
   font-size: 13.5px;
-}
-.lp-note {
-  margin: 22px 0 0;
-  padding: 14px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: #111316;
-  color: var(--mut);
-  font-size: 13.5px;
-}
-.lp-note strong {
-  color: var(--warn);
-}
-
-.lp-split {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 18px;
-}
-.lp-panel {
-  padding: 28px 26px;
-  border-radius: 18px;
-  border: 1px solid var(--line);
-  background: linear-gradient(180deg, var(--side), #16181c);
-}
-.lp-panel h3 {
-  margin: 0 0 10px;
-  font-size: 22px;
-  letter-spacing: -0.025em;
-}
-.lp-panel p {
-  margin: 0 0 16px;
-  color: var(--mut);
-}
-.lp-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: grid;
-  gap: 8px;
-}
-.lp-list li {
-  display: flex;
-  gap: 10px;
-  color: var(--tx);
-  font-size: 14.5px;
-}
-.lp-list li::before {
-  content: "";
-  width: 7px;
-  height: 7px;
-  margin-top: 7px;
-  border-radius: 50%;
-  background: var(--acc);
-  flex: none;
+  line-height: 1.35;
 }
 
 .lp-final {
@@ -960,7 +987,7 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
   margin: 0 0 14px;
 }
 .lp-final .lp-sub {
-  margin-inline: auto;
+  margin: 0 auto 28px;
 }
 .lp-final .lp-cta-row {
   justify-content: center;
@@ -991,8 +1018,7 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
 
 @media (max-width: 960px) {
   .lp-hero,
-  .lp-why,
-  .lp-split {
+  .lp-why {
     grid-template-columns: 1fr;
   }
   .lp-scene {
@@ -1001,7 +1027,6 @@ html[data-mode="landing"] #landing a.lp-btn-primary svg {
   .lp-app {
     transform: rotateY(8deg) rotateX(6deg);
   }
-  .lp-grid,
   .lp-metrics {
     grid-template-columns: 1fr 1fr;
   }

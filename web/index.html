@@ -129,8 +129,7 @@ if (document.documentElement.dataset.mode === "landing") {
       <img src="logo.png" alt="instScreen" width="152" height="45">
     </a>
     <nav class="lp-links" aria-label="Seções">
-      <a class="lp-hide-sm" href="#como">Como funciona</a>
-      <a class="lp-hide-sm" href="#por-que">Por que existe</a>
+      <a class="lp-hide-sm" href="#por-que">Por que</a>
       <a class="lp-hide-sm" href="#numeros">Números</a>
       <a href="https://github.com/eduardotai/instscreen" rel="noopener">GitHub</a>
       <a class="lp-btn lp-btn-primary lp-btn-sm" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Baixar</a>
@@ -143,7 +142,7 @@ if (document.documentElement.dataset.mode === "landing") {
         <div>
           <p class="lp-kicker"><i></i> Grátis · Windows · código aberto</p>
           <h1>Manda a tela.<br><em>O jogo continua.</em></h1>
-          <p class="lp-lead">Quem transmite usa o app no Windows. Quem assiste abre um link no navegador. Sem conta, sem servidor de vídeo, sem instalar nada do outro lado.</p>
+          <p class="lp-lead">App no Windows. Link no navegador. Sem conta.</p>
           <div class="lp-cta-row">
             <a class="lp-btn lp-btn-primary lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 4v12M7 11l5 5 5-5"/><path d="M5 20h14"/></svg>
@@ -154,11 +153,11 @@ if (document.documentElement.dataset.mode === "landing") {
               Ver no GitHub
             </a>
           </div>
-          <p class="lp-cta-note">Um único <strong>.exe</strong> · Windows 10 (2004+) · <strong data-release>v0.8.0</strong> · MIT</p>
+          <p class="lp-cta-note"><strong>.exe</strong> · Windows 10+ · <strong data-release>v0.8.0</strong> · MIT</p>
           <ol class="lp-steps-inline">
-            <li class="lp-step"><b>1</b><p><strong>Baixa</strong> o instScreen no Windows.</p></li>
-            <li class="lp-step"><b>2</b><p><strong>Clica em compartilhar</strong> (ou Ctrl+Shift+L).</p></li>
-            <li class="lp-step"><b>3</b><p><strong>Manda o link</strong> pros amigos.</p></li>
+            <li class="lp-step"><b>1</b><p>Baixa</p></li>
+            <li class="lp-step"><b>2</b><p>Compartilha</p></li>
+            <li class="lp-step"><b>3</b><p>Manda o link</p></li>
           </ol>
         </div>
 
@@ -249,78 +248,37 @@ atraso ~40 ms</div>
       </section>
     </div>
 
-    <section class="lp-section" id="como">
-      <div class="lp-wrap">
-        <h2>Baixa, compartilha, manda o link.</h2>
-        <p class="lp-sub">O link nasce no app. Não tem “criar sala” neste site — o Windows gera o convite, os amigos só abrem.</p>
-        <div class="lp-grid">
-          <article class="lp-card">
-            <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v12M7 11l5 5 5-5"/><path d="M5 20h14"/></svg></div>
-            <h3>1. Baixa</h3>
-            <p>Um único <code>instscreen.exe</code>. Sem instalador. Atualização opcional pelo GitHub, com SHA-256 conferido.</p>
-          </article>
-          <article class="lp-card">
-            <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6"/></svg></div>
-            <h3>2. Clica em compartilhar</h3>
-            <p>Escolhe o monitor, a janela ou a webcam. Inicia a transmissão — ou aperta Ctrl+Shift+L.</p>
-          </article>
-          <article class="lp-card">
-            <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.07 0l1.41-1.41a5 5 0 0 0-7.07-7.07L10 5.93"/><path d="M14 11a5 5 0 0 0-7.07 0L5.52 12.4a5 5 0 0 0 7.07 7.07L14 18.07"/></svg></div>
-            <h3>3. Manda o link</h3>
-            <p>Os amigos assistem no Chrome, Edge, Firefox ou no celular. Quem tem o app cola o mesmo link em Assistir.</p>
-          </article>
-        </div>
-      </div>
-    </section>
-
     <section class="lp-section" id="por-que">
       <div class="lp-wrap lp-why">
         <div>
-          <h2>O Discord cortou o Go Live. A gente abriu outro caminho.</h2>
-          <p class="lp-sub">Em meados de 2026, as transmissões in-game e a câmera do Discord foram bloqueadas no Brasil. OBS, câmera virtual e compartilhar pelo navegador ou pesam no jogo, ou passam o vídeo por um servidor.</p>
-          <p class="lp-sub" style="margin:0">O instScreen é para o recorte simples: poucos amigos vendo a tela de quem está jogando, com o jogo em primeiro lugar. Sem hook, sem injeção, sem copiar o frame da GPU para a RAM.</p>
+          <h2>O Discord cortou o Go Live.</h2>
+          <p class="lp-sub">Transmissões in-game bloqueadas no Brasil. A tela vai direto do PC — sem servidor de vídeo.</p>
         </div>
         <blockquote class="lp-quote">
           “Abre aí, vou mostrar o jogo.”
-          <footer>O uso típico — um link, uma sessão, ninguém cria conta.</footer>
+          <footer>Um link. Ninguém cria conta.</footer>
         </blockquote>
       </div>
     </section>
 
     <section class="lp-section">
       <div class="lp-wrap">
-        <h2>Feito para o jogo ficar na frente.</h2>
-        <p class="lp-sub">Cada escolha abaixo está no código, não só no texto.</p>
+        <h2>O jogo fica na frente.</h2>
         <div class="lp-grid">
           <article class="lp-card">
             <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="7" height="7" rx="1"/><rect x="14" y="4" width="7" height="7" rx="1"/><rect x="3" y="15" width="7" height="7" rx="1"/><rect x="14" y="15" width="7" height="7" rx="1"/></svg></div>
-            <h3>Frame na GPU até o encode</h3>
-            <p>Captura do Windows, conversão e H.264 de hardware (NVENC, AMF ou QuickSync) na VRAM. Zero cópia GPU→CPU no caminho principal.</p>
-          </article>
-          <article class="lp-card">
-            <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v18M5 8l7-5 7 5M5 16l7 5 7-5"/></svg></div>
-            <h3>Um encode para todo mundo</h3>
-            <p>Até 5 amigos por padrão (teto 10). Os mesmos pacotes H.264 vão para cada um. O custo de encode não cresce com a sala.</p>
+            <h3>Frame na GPU</h3>
+            <p>Captura e H.264 na VRAM. Zero cópia GPU→CPU.</p>
           </article>
           <article class="lp-card">
             <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div>
             <h3>Direto, cifrado</h3>
-            <p>O vídeo sai do seu PC para cada amigo (P2P). Nada de servidor de mídia. A chave da sala vai no <code>#</code> do link, que o navegador não envia a servidor nenhum.</p>
-          </article>
-          <article class="lp-card">
-            <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H2v6h4l5 4V5z"/></svg></div>
-            <h3>Áudio do jogo, sem a call</h3>
-            <p>Sistema inteiro, só os apps que você marcar, ou nenhum. A voz do Discord não precisa ir junto.</p>
+            <p>P2P. A chave da sala fica no <code>#</code> do link.</p>
           </article>
           <article class="lp-card">
             <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg></div>
-            <h3>Sem hook, sem injeção</h3>
-            <p>Usa a captura oficial do Windows. Não toca no processo do jogo — o recorte certo para anti-cheat.</p>
-          </article>
-          <article class="lp-card">
-            <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h10M4 17h7"/></svg></div>
-            <h3>Atalhos e bandeja</h3>
-            <p>Ctrl+Shift+L inicia e para. G pega o jogo em foco. R salva o Instant Replay. Fecha a janela e o app continua na bandeja.</p>
+            <h3>Sem hook</h3>
+            <p>Captura oficial do Windows. Não toca no jogo.</p>
           </article>
         </div>
       </div>
@@ -328,52 +286,25 @@ atraso ~40 ms</div>
 
     <section class="lp-section" id="numeros">
       <div class="lp-wrap">
-        <h2>Números medidos — com ressalva.</h2>
-        <p class="lp-sub">Um PC de desenvolvimento, 28/11/2026: Ryzen 7 5700X3D + RX 9070 XT, stream 1080p60 6 Mbps. Não é “qualquer jogo, qualquer placa”.</p>
+        <h2>Números</h2>
+        <p class="lp-sub">Um PC de dev, 1080p60. Não é qualquer jogo.</p>
         <div class="lp-metrics">
-          <div class="lp-metric"><b>0</b><span>cópias GPU→CPU no caminho principal</span></div>
-          <div class="lp-metric"><b>0,4–0,9%</b><span>CPU do instScreen nesse PC, transmitindo</span></div>
-          <div class="lp-metric"><b>0,03%</b><span>ΔFPS no proxy de carga — não é jogo real</span></div>
-          <div class="lp-metric"><b>13 MB</b><span>tamanho do .exe (meta ≤ 20 MB)</span></div>
-        </div>
-        <p class="lp-note"><strong>Não use o ΔFPS de proxy como “não pesa em qualquer jogo”.</strong> O teste foi carga sintética (<code>loadgen</code>), não PresentMon em partida. O que o código garante hoje: zero-copy, encoder de hardware, um encode, threads abaixo do normal. Detalhe em METRICS.md.</p>
-      </div>
-    </section>
-
-    <section class="lp-section">
-      <div class="lp-wrap lp-split">
-        <div class="lp-panel">
-          <h3>Servidor próprio</h3>
-          <p>Texto e voz no PC de um dos amigos, cifrado. Quem não instalou o app entra pelo navegador, no celular inclusive.</p>
-          <ul class="lp-list">
-            <li>Convite por link — <code>servidor.html#s=…&amp;t=…</code></li>
-            <li>Voz em pacotes de 10 ms; o host só repassa</li>
-            <li>Transmitir a tela dentro da chamada</li>
-            <li>Importar canais e histórico do Discord</li>
-          </ul>
-        </div>
-        <div class="lp-panel">
-          <h3>Rust nativo, MIT</h3>
-          <p>Um binário, sem Electron, sem conta. Captura, encode e rede não podem ganhar da thread do jogo.</p>
-          <ul class="lp-list">
-            <li>Código aberto em GitHub</li>
-            <li>Atualização opcional, SHA-256 conferido</li>
-            <li>Infra de mídia: R$ 0 — P2P puro</li>
-            <li>Feito por Eduardo Tai de Salles Rodrigues, Orbits</li>
-          </ul>
+          <div class="lp-metric"><b>0</b><span>cópias GPU→CPU</span></div>
+          <div class="lp-metric"><b>0,4–0,9%</b><span>CPU do instScreen</span></div>
+          <div class="lp-metric"><b>0,03%</b><span>ΔFPS no proxy</span></div>
+          <div class="lp-metric"><b>13 MB</b><span>tamanho do .exe</span></div>
         </div>
       </div>
     </section>
 
     <section class="lp-final">
       <div class="lp-wrap">
-        <h2>Baixa. Compartilha. Manda o link.</h2>
-        <p class="lp-sub">O resto é com os amigos — no navegador deles.</p>
+        <h2>Baixa. Manda o link.</h2>
+        <p class="lp-sub">Os amigos abrem no navegador.</p>
         <div class="lp-cta-row">
-          <a class="lp-btn lp-btn-primary lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Baixar instScreen <span data-release>v0.8.0</span></a>
-          <a class="lp-btn lp-btn-lg" href="https://github.com/eduardotai/instscreen" rel="noopener">Estrela no GitHub</a>
+          <a class="lp-btn lp-btn-primary lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Baixar <span data-release>v0.8.0</span></a>
+          <a class="lp-btn lp-btn-lg lp-btn-ghost" href="https://github.com/eduardotai/instscreen" rel="noopener">Ver no GitHub</a>
         </div>
-        <p class="lp-cta-note">Windows 10 2004 ou superior · arquivo único · <a href="https://github.com/eduardotai/instscreen/releases/latest">todas as releases</a></p>
       </div>
     </section>
   </main>
