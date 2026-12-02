@@ -4,20 +4,52 @@
 use std::path::Path;
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::core::{Interface, w};
+
+use crate::audio::ComGuard;
 
 /// Longest side of a preview.
 const MAX_SIDE: u32 = 640;
+
+fn exif_transform(frame: &IWICBitmapFrameDecode) -> WICBitmapTransformOptions {
+    let Ok(meta) = (unsafe { frame.GetMetadataQueryReader() }) else {
+        return WICBitmapTransformRotate0;
+    };
+    let mut pv = PROPVARIANT::default();
+    let ok = unsafe {
+        meta.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut pv)
+            .or_else(|_| meta.GetMetadataByName(w!("/ifd/{ushort=274}"), &mut pv))
+            .is_ok()
+    };
+    if !ok {
+        return WICBitmapTransformRotate0;
+    }
+    let orient = u16::try_from(&pv).unwrap_or(1);
+    match orient {
+        2 => WICBitmapTransformFlipHorizontal,
+        3 => WICBitmapTransformRotate180,
+        4 => WICBitmapTransformFlipVertical,
+        5 => WICBitmapTransformOptions(
+            WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0,
+        ),
+        6 => WICBitmapTransformRotate90,
+        7 => WICBitmapTransformOptions(
+            WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0,
+        ),
+        8 => WICBitmapTransformRotate270,
+        _ => WICBitmapTransformRotate0,
+    }
+}
 
 /// RGBA preview (w, h, pixels) of an image file, scaled to fit MAX_SIDE. None if not an image.
 pub fn decode(path: &Path, is_image: bool) -> Option<(usize, usize, Vec<u8>)> {
     if !is_image {
         return None;
     }
+    let _com = ComGuard::init();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let f: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wide: Vec<u16> = path.as_os_str().encode_wide_z();
@@ -30,8 +62,16 @@ pub fn decode(path: &Path, is_image: bool) -> Option<(usize, usize, Vec<u8>)> {
             )
             .ok()?;
         let frame = dec.GetFrame(0).ok()?;
+        let xform = exif_transform(&frame);
+        let source: IWICBitmapSource = if xform != WICBitmapTransformRotate0 {
+            let rot = f.CreateBitmapFlipRotator().ok()?;
+            rot.Initialize(&frame, xform).ok()?;
+            rot.cast().ok()?
+        } else {
+            frame.cast().ok()?
+        };
         let (mut w, mut h) = (0u32, 0u32);
-        frame.GetSize(&mut w, &mut h).ok()?;
+        source.GetSize(&mut w, &mut h).ok()?;
         if w == 0 || h == 0 {
             return None;
         }
@@ -42,7 +82,7 @@ pub fn decode(path: &Path, is_image: bool) -> Option<(usize, usize, Vec<u8>)> {
         );
         let scaler = f.CreateBitmapScaler().ok()?;
         scaler
-            .Initialize(&frame, tw, th, WICBitmapInterpolationModeFant)
+            .Initialize(&source, tw, th, WICBitmapInterpolationModeFant)
             .ok()?;
         let conv = f.CreateFormatConverter().ok()?;
         conv.Initialize(

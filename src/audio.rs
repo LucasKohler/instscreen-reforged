@@ -10,14 +10,45 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::*;
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{Interface, implement};
 
 use crate::rtc::Hub;
+
+/// RAII wrapper for a Win32 event HANDLE: never leaked on early error and never closed while
+/// an async COM callback still holds an `Arc<Event>`.
+pub(crate) struct Event(pub(crate) HANDLE);
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// RAII COM initializer for worker threads.
+pub(crate) struct ComGuard(bool);
+impl ComGuard {
+    pub(crate) fn init() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self(ok)
+    }
+}
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AudioMode {
@@ -87,23 +118,25 @@ impl AudioCapture {
             .name("instscreen-audio".into())
             .spawn(move || {
                 crate::prio::below_normal("Audio");
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
-                // One loopback per app; their sound is mixed into one track.
-                let opened: Result<Vec<_>> = match &mode {
-                    AudioMode::Apps(apps) => apps
-                        .iter()
-                        .map(|(pid, name)| {
-                            open_client(&AudioMode::App {
-                                pid: *pid,
-                                name: name.clone(),
+                let _com = ComGuard::init();
+                let open_all = || -> Result<Vec<(IAudioClient, Event)>> {
+                    match &mode {
+                        AudioMode::Apps(apps) if apps.is_empty() => {
+                            bail!("nenhum app selecionado para o áudio")
+                        }
+                        AudioMode::Apps(apps) => apps
+                            .iter()
+                            .map(|(pid, name)| {
+                                open_client(&AudioMode::App {
+                                    pid: *pid,
+                                    name: name.clone(),
+                                })
                             })
-                        })
-                        .collect(),
-                    m => open_client(m).map(|c| vec![c]),
+                            .collect(),
+                        m => open_client(m).map(|c| vec![c]),
+                    }
                 };
-                let client = match opened {
+                let mut client = match open_all() {
                     Ok(c) => {
                         let _ = ready_tx.send(Ok(()));
                         c
@@ -113,8 +146,29 @@ impl AudioCapture {
                         return;
                     }
                 };
-                if let Err(e) = run(client, hub, &s2) {
-                    eprintln!("[audio] parou: {e:#}");
+                let mut rtp: u64 = 0;
+                while !s2.load(Relaxed) {
+                    match run(client, &hub, &s2, &mut rtp) {
+                        Ok(()) => break,
+                        Err(e) => {
+                            // Device unplugged or default output switched: try reopening on the new endpoint.
+                            let invalidated = e.downcast_ref::<windows::core::Error>().is_some_and(
+                                |we| we.code() == AUDCLNT_E_DEVICE_INVALIDATED,
+                            );
+                            if !invalidated || s2.load(Relaxed) {
+                                eprintln!("[audio] parou: {e:#}");
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                            match open_all() {
+                                Ok(c) => client = c,
+                                Err(e) => {
+                                    eprintln!("[audio] reabrir falhou: {e:#}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             })?;
         ready_rx
@@ -149,20 +203,20 @@ pub(crate) fn wave_format() -> WAVEFORMATEX {
 }
 
 #[implement(IActivateAudioInterfaceCompletionHandler)]
-struct Activated(HANDLE);
+struct Activated(Arc<Event>);
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
     fn ActivateCompleted(
         &self,
         _op: windows_core::Ref<IActivateAudioInterfaceAsyncOperation>,
     ) -> windows::core::Result<()> {
-        unsafe { SetEvent(self.0) }
+        unsafe { SetEvent(self.0.0) }
     }
 }
 
-fn open_client(mode: &AudioMode) -> Result<(IAudioClient, HANDLE)> {
+fn open_client(mode: &AudioMode) -> Result<(IAudioClient, Event)> {
     unsafe {
-        let event = CreateEventW(None, false, false, None)?;
+        let event = Event(CreateEventW(None, false, false, None)?);
         let fmt = wave_format();
         let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
             | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -192,7 +246,9 @@ fn open_client(mode: &AudioMode) -> Result<(IAudioClient, HANDLE)> {
                         },
                     },
                 };
-                let mut pv = PROPVARIANT::default();
+                // ManuallyDrop from the start: `pBlobData` points to `params` on our stack, so
+                // `PropVariantClear` must NEVER run on it (even if an early `?` unwinds).
+                let mut pv = std::mem::ManuallyDrop::new(PROPVARIANT::default());
                 {
                     let inner = &mut *pv.Anonymous.Anonymous;
                     inner.vt = VT_BLOB;
@@ -200,18 +256,16 @@ fn open_client(mode: &AudioMode) -> Result<(IAudioClient, HANDLE)> {
                         std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32;
                     inner.Anonymous.blob.pBlobData = &params as *const _ as *mut u8;
                 }
-                let done = CreateEventW(None, false, false, None)?;
-                let handler: IActivateAudioInterfaceCompletionHandler = Activated(done).into();
+                let done = Arc::new(Event(CreateEventW(None, false, false, None)?));
+                let handler: IActivateAudioInterfaceCompletionHandler =
+                    Activated(done.clone()).into();
                 let op = ActivateAudioInterfaceAsync(
                     VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
                     &IAudioClient::IID,
-                    Some(&pv),
+                    Some(&*pv),
                     &handler,
                 )?;
-                let w = WaitForSingleObject(done, 5000);
-                // The blob points at `params` on our stack: don't let PROPVARIANT's Drop free it.
-                std::mem::forget(pv);
-                let _ = CloseHandle(done);
+                let w = WaitForSingleObject(done.0, 5000);
                 if w != WAIT_OBJECT_0 {
                     bail!("ativação do loopback por processo expirou");
                 }
@@ -228,13 +282,13 @@ fn open_client(mode: &AudioMode) -> Result<(IAudioClient, HANDLE)> {
         client
             .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &fmt, None)
             .context("IAudioClient::Initialize")?;
-        client.SetEventHandle(event)?;
+        client.SetEventHandle(event.0)?;
         Ok((client, event))
     }
 }
 
 /// One 20 ms stereo frame summed from every app's queue (a queue short of a frame gives what it
-/// has: a silent app delivers nothing at all).
+/// has: a silent app delivers nothing at all), clamped so loud apps never clip Opus.
 fn mix_frame(qs: &mut [Vec<f32>], out: &mut [f32]) {
     out.fill(0.0);
     for q in qs {
@@ -243,9 +297,20 @@ fn mix_frame(qs: &mut [Vec<f32>], out: &mut [f32]) {
             *o += s;
         }
     }
+    for o in out.iter_mut() {
+        *o = o.clamp(-1.0, 1.0);
+    }
 }
 
-fn run(clients: Vec<(IAudioClient, HANDLE)>, hub: Arc<Hub>, stop: &AtomicBool) -> Result<()> {
+fn run(
+    clients: Vec<(IAudioClient, Event)>,
+    hub: &Arc<Hub>,
+    stop: &AtomicBool,
+    rtp: &mut u64,
+) -> Result<()> {
+    if clients.is_empty() {
+        return Ok(());
+    }
     let captures: Vec<IAudioCaptureClient> = clients
         .iter()
         .map(|(c, _)| unsafe { c.GetService() })
@@ -256,17 +321,33 @@ fn run(clients: Vec<(IAudioClient, HANDLE)>, hub: Arc<Hub>, stop: &AtomicBool) -
     for (c, _) in &clients {
         unsafe { c.Start()? };
     }
+    struct StopGuard<'a>(&'a [(IAudioClient, Event)]);
+    impl Drop for StopGuard<'_> {
+        fn drop(&mut self) {
+            for (c, _) in self.0 {
+                unsafe {
+                    let _ = c.Stop();
+                }
+            }
+        }
+    }
+    let _stop_guard = StopGuard(&clients);
+
+    let handles: Vec<HANDLE> = clients.iter().map(|(_, e)| e.0).collect();
     let need = FRAME * 2;
-    // Several apps: keep one frame in hand, so an app a few samples late still lands in its frame.
+    // Several apps: keep one extra frame in hand while active, so a slightly late app lands in its frame.
     let cushion = if clients.len() > 1 { need * 2 } else { need };
     let mut qs: Vec<Vec<f32>> = vec![Vec::with_capacity(need * 8); clients.len()];
     let mut frame = vec![0f32; need];
     let mut packet = vec![0u8; 4000];
-    let mut rtp: u64 = 0;
-    let mut last_emit = Instant::now();
+    let mut next_silence = Instant::now() + Duration::from_millis(20);
     while !stop.load(Relaxed) {
         unsafe {
-            let _ = WaitForSingleObject(clients[0].1, if clients.len() > 1 { 10 } else { 20 });
+            if handles.len() == 1 {
+                let _ = WaitForSingleObject(handles[0], 10);
+            } else {
+                let _ = WaitForMultipleObjects(&handles, false, 10);
+            }
             for (capture, pcm) in captures.iter().zip(qs.iter_mut()) {
                 loop {
                     let n = capture.GetNextPacketSize()?;
@@ -290,29 +371,41 @@ fn run(clients: Vec<(IAudioClient, HANDLE)>, hub: Arc<Hub>, stop: &AtomicBool) -
                 }
             }
         }
-        // Loopback delivers nothing while nothing plays: keep the stream alive with silence.
-        if qs.iter().all(|q| q.is_empty()) && last_emit.elapsed() > Duration::from_millis(30) {
-            qs[0].extend(std::iter::repeat_n(0.0, cushion));
-        }
         // Drift guard: never let more than 100 ms pile up (latency over completeness).
         for pcm in qs.iter_mut().filter(|q| q.len() > need * 5) {
             let excess = pcm.len() - need * 2;
             pcm.drain(..excess - excess % need);
         }
+        let mut emitted = false;
         while qs.iter().map(|q| q.len()).max().unwrap_or(0) >= cushion {
             mix_frame(&mut qs, &mut frame);
             let len = enc
                 .encode(&frame, FRAME, &mut packet)
                 .map_err(|e| anyhow!("opus: {e:?}"))?;
-            hub.send_audio(&packet[..len], rtp);
-            rtp += FRAME as u64;
-            last_emit = Instant::now();
+            hub.send_audio(&packet[..len], *rtp);
+            *rtp += FRAME as u64;
+            emitted = true;
         }
-    }
-    unsafe {
-        for (c, e) in clients {
-            let _ = c.Stop();
-            let _ = CloseHandle(e);
+        let now = Instant::now();
+        if emitted {
+            next_silence = now + Duration::from_millis(20);
+        } else if now >= next_silence {
+            // Loopback delivers nothing while nothing plays: keep audio RTP advancing at real-time 20 ms
+            // (and drain any partial multi-app cushion without stalling).
+            while now >= next_silence {
+                mix_frame(&mut qs, &mut frame);
+                let len = enc
+                    .encode(&frame, FRAME, &mut packet)
+                    .map_err(|e| anyhow!("opus: {e:?}"))?;
+                hub.send_audio(&packet[..len], *rtp);
+                *rtp += FRAME as u64;
+                next_silence += Duration::from_millis(20);
+                // If we woke up after a long sleep, don't burst more than 3 frames.
+                if now.saturating_duration_since(next_silence) > Duration::from_millis(60) {
+                    next_silence = now + Duration::from_millis(20);
+                    break;
+                }
+            }
         }
     }
     Ok(())
@@ -370,6 +463,7 @@ fn adopted_in(
     birth: impl Fn(u32) -> Option<u64>,
     pid: u32,
 ) -> Vec<String> {
+    let mut visited = std::collections::HashSet::from([pid]);
     let mut tree = vec![pid];
     let mut fake = vec![];
     while let Some(p) = tree.pop() {
@@ -377,7 +471,8 @@ fn adopted_in(
         for (c, _, name) in ps.iter().filter(|(c, parent, _)| *parent == p && *c != p) {
             match birth(*c) {
                 Some(b) if b < born => fake.push(name.clone()),
-                _ => tree.push(*c),
+                _ if visited.insert(*c) => tree.push(*c),
+                _ => {}
             }
         }
     }
@@ -416,8 +511,8 @@ pub fn endpoints(render: bool) -> Vec<(String, String)> {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::System::Com::STGM_READ;
     let list = || -> Result<Vec<(String, String)>> {
+        let _com = ComGuard::init();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let flow = if render { eRender } else { eCapture };
             let all = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
@@ -440,7 +535,7 @@ pub fn endpoints(render: bool) -> Vec<(String, String)> {
     list().unwrap_or_default()
 }
 
-/// The chosen device if it's still there, else the Windows default for that role.
+/// The chosen device if it's still active, else the Windows default for that role.
 pub(crate) unsafe fn open_device(
     en: &IMMDeviceEnumerator,
     chosen: &std::sync::Mutex<String>,
@@ -451,7 +546,9 @@ pub(crate) unsafe fn open_device(
     unsafe {
         if !id.is_empty() {
             let w: Vec<u16> = id.encode_utf16().chain([0]).collect();
-            if let Ok(d) = en.GetDevice(windows::core::PCWSTR(w.as_ptr())) {
+            if let Ok(d) = en.GetDevice(windows::core::PCWSTR(w.as_ptr()))
+                && d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE)
+            {
                 return Ok(d);
             }
         }
@@ -500,7 +597,7 @@ mod isolation_tests {
             let t = Instant::now();
             let mut peak = 0f32;
             while t.elapsed() < Duration::from_secs(2) {
-                let _ = WaitForSingleObject(event, 20);
+                let _ = WaitForSingleObject(event.0, 20);
                 while cap.GetNextPacketSize().unwrap() > 0 {
                     let (mut d, mut f, mut fl) = (std::ptr::null_mut(), 0u32, 0u32);
                     cap.GetBuffer(&mut d, &mut f, &mut fl, None, None).unwrap();

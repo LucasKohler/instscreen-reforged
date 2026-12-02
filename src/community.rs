@@ -106,10 +106,16 @@ pub struct Community {
     pub msgs: Vec<Msg>,
     /// Direct messages: their own log and seq, each one only sent to its two people.
     pub dms: Vec<Msg>,
-    /// The host's id: the only one who can server-mute.
+    /// The host's id: the only one who can server-mute, kick, or ban.
     pub owner: String,
     /// Server-muted ids: the host drops their voice.
     pub smute: Vec<String>,
+    /// Server-banned ids: host rejects their packets and connections.
+    pub banned: Vec<String>,
+    /// Monotonic channel log sequence (never rolls back when a channel is deleted).
+    pub next_seq: u64,
+    /// Monotonic channel id (never reuses a deleted channel's id).
+    pub next_ch: u32,
     /// Friends and blocks, by id.
     pub rels: std::collections::HashMap<String, Rel>,
     /// Last name each id used.
@@ -145,6 +151,9 @@ impl Default for Community {
             dms: vec![],
             owner: String::new(),
             smute: vec![],
+            banned: vec![],
+            next_seq: 0,
+            next_ch: 2,
             rels: Default::default(),
             names: Default::default(),
             budget: Default::default(),
@@ -335,7 +344,20 @@ impl Community {
     fn parse(s: &str) -> Option<Self> {
         let mut c = serde_json::from_str::<Community>(s).ok()?;
         c.token = String::from_utf8(dpapi(&unhex(&c.token_dpapi)?, false)?).ok()?;
+        c.next_seq = c
+            .next_seq
+            .max(c.msgs.last().map(|m| m.seq).unwrap_or(0));
+        c.next_ch = c
+            .next_ch
+            .max(c.channels.iter().map(|ch| ch.id).max().unwrap_or(0));
         Some(c)
+    }
+
+    /// Generates a new room token, invalidating the previous invite link.
+    pub fn rotate_token(&mut self) {
+        self.token = random_id(22);
+        self.dirty = true;
+        self.save();
     }
 
     /// shortcut: rewrites the whole file on every change; fine for tens of thousands of
@@ -350,12 +372,19 @@ impl Community {
         };
         let mut disk = self.clone();
         disk.token_dpapi = hex(&protected);
+        let Ok(bytes) = serde_json::to_vec(&disk) else {
+            return;
+        };
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        // Write-then-rename: a crash mid-write never loses the history.
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, serde_json::to_vec(&disk).unwrap_or_default()).is_ok() {
+        // Write-then-rename with unique temp name: a crash or concurrent save never corrupts history.
+        let tmp = p.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        if std::fs::write(&tmp, bytes).is_ok() {
             let _ = std::fs::rename(&tmp, &p);
         }
     }
@@ -368,7 +397,8 @@ impl Community {
     }
 
     pub fn latest(&self) -> u64 {
-        self.msgs.last().map(|m| m.seq).unwrap_or(0)
+        self.next_seq
+            .max(self.msgs.last().map(|m| m.seq).unwrap_or(0))
     }
 
     pub fn dlatest(&self) -> u64 {
@@ -384,12 +414,15 @@ impl Community {
         if name.is_empty() || self.channels.len() >= MAX_CHANNELS {
             return None;
         }
-        let id = self.channels.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        let max_existing = self.channels.iter().map(|c| c.id).max().unwrap_or(0);
+        let id = self.next_ch.max(max_existing) + 1;
+        self.next_ch = id;
         self.channels.push(Channel { id, name, voice });
         Some(id)
     }
 
     pub fn remove_channel(&mut self, id: u32) {
+        self.next_seq = self.latest();
         self.channels.retain(|c| c.id != id);
         self.msgs.retain(|m| m.ch != id);
     }
@@ -399,8 +432,9 @@ impl Community {
         if !well_formed(sealed) || !self.channels.iter().any(|c| c.id == ch && !c.voice) {
             return None;
         }
-        push(
+        push_seq(
             &mut self.msgs,
+            &mut self.next_seq,
             Msg {
                 ch,
                 uid: uid.to_string(),
@@ -412,19 +446,27 @@ impl Community {
         )
     }
 
-    /// Messages after `from`, as many as fit in one packet (at least one).
-    pub fn since(&self, from: u64) -> Vec<Msg> {
+    /// Messages after `from`, as many as fit in one packet, plus `upto` seq reached
+    /// (so clients cleanly skip over gaps left by deleted channels).
+    pub fn since(&self, from: u64) -> (Vec<Msg>, u64) {
         let start = self.msgs.partition_point(|m| m.seq <= from);
         let mut out = vec![];
         let mut size = 0;
+        let mut upto = from;
+        let mut truncated = false;
         for m in &self.msgs[start..] {
             size += serde_json::to_string(m).map(|s| s.len()).unwrap_or(0);
             if !out.is_empty() && size > SYNC_BUDGET {
+                truncated = true;
                 break;
             }
+            upto = m.seq;
             out.push(m.clone());
         }
-        out
+        if !truncated {
+            upto = upto.max(self.latest());
+        }
+        (out, upto)
     }
 
     /// `me`'s direct messages after `from` (one packet), and the seq the scan reached.
@@ -448,6 +490,12 @@ impl Community {
         self.rels.entry(id.to_string()).or_default()
     }
 
+    fn is_blocked(&self, by: &str, who: &str) -> bool {
+        self.rels
+            .get(by)
+            .is_some_and(|r| r.bl.iter().any(|v| v == who))
+    }
+
     /// Someone's friends and blocks, as sent to them.
     fn me(&self, id: &str) -> Value {
         let mut v = json!(self.rels.get(id).cloned().unwrap_or_default());
@@ -456,7 +504,7 @@ impl Community {
     }
 
     fn mods(&self) -> Value {
-        json!({ "op": "mod", "owner": self.owner, "smute": self.smute })
+        json!({ "op": "mod", "owner": self.owner, "smute": self.smute, "banned": self.banned })
     }
 
     /// Both people of a DM: there is something new in the DM log.
@@ -480,7 +528,7 @@ impl Community {
             return vec![];
         }
         let o = other.to_string();
-        let blocked = self.rel(me).bl.contains(&o) || self.rel(other).bl.iter().any(|v| v == me);
+        let blocked = self.is_blocked(me, other) || self.is_blocked(other, me);
         match a {
             "add" | "accept" if blocked || self.rel(me).fr.contains(&o) => {}
             "add" | "accept" if self.rel(me).inc.contains(&o) => {
@@ -521,11 +569,20 @@ impl Community {
         let k = req["op"].as_str()?;
         let re = req["seq"].as_u64()?;
         let owner = !self.owner.is_empty() && self.owner == me;
-        let log = if dm { &mut self.dms } else { &mut self.msgs };
-        let i = log.binary_search_by_key(&re, |m| m.seq).ok()?;
-        let t = log[i].clone();
+        let t = {
+            let log = if dm { &self.dms } else { &self.msgs };
+            let i = log.binary_search_by_key(&re, |m| m.seq).ok()?;
+            log[i].clone()
+        };
         if !t.k.is_empty() || t.sealed.is_empty() {
             return None; // not a message, or already deleted
+        }
+        // A blocked person cannot edit or react on old DMs with whoever blocked them.
+        if dm && k != "del" {
+            let other = if t.uid == me { &t.to } else { &t.uid };
+            if self.is_blocked(other, me) || self.is_blocked(me, other) {
+                return None;
+            }
         }
         let mut m = Msg {
             ch: t.ch,
@@ -559,17 +616,24 @@ impl Community {
             }
             _ => return None,
         }
-        let m = push(log, m)?;
-        match k {
-            "edit" => log[i].sealed = m.sealed.clone(),
-            "del" => {
-                // The text leaves the disk: the message and every edit of it.
-                log[i].sealed.clear();
-                for x in log.iter_mut().filter(|x| x.re == re && x.k == "edit") {
-                    x.sealed.clear();
+        let m = if dm {
+            push(&mut self.dms, m)?
+        } else {
+            push_seq(&mut self.msgs, &mut self.next_seq, m)?
+        };
+        let log = if dm { &mut self.dms } else { &mut self.msgs };
+        if let Ok(i) = log.binary_search_by_key(&re, |x| x.seq) {
+            match k {
+                "edit" => log[i].sealed = m.sealed.clone(),
+                "del" => {
+                    // The text leaves the disk: the message and every edit of it.
+                    log[i].sealed.clear();
+                    for x in log.iter_mut().filter(|x| x.re == re && x.k == "edit") {
+                        x.sealed.clear();
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
         Some((dm, m))
     }
@@ -593,13 +657,20 @@ impl Community {
         let op = req["op"].as_str().unwrap_or("");
         let from = req["from"].as_u64().unwrap_or(0);
         if op == "sync" {
-            return vec![(To::Me, json!({ "op": "msgs", "items": self.since(from) }))];
+            let (items, upto) = self.since(from);
+            return vec![(To::Me, json!({ "op": "msgs", "items": items, "upto": upto }))];
         }
         let auth = req["auth"].as_str().unwrap_or("");
         if auth.len() < 16 {
             return vec![];
         }
         let me = uid(auth);
+        if self.banned.iter().any(|b| b == &me) {
+            return vec![(
+                To::Me,
+                json!({ "op": "banned", "why": "Você foi banido deste servidor." }),
+            )];
+        }
         match op {
             "hi" => {
                 let name = clean(req["name"].as_str().unwrap_or(""), MAX_NAME);
@@ -635,11 +706,19 @@ impl Community {
         let sealed = req["sealed"].as_str().unwrap_or("");
         let out = match op {
             "post" => match req["to"].as_str().unwrap_or("") {
-                "" => self
-                    .append(req["ch"].as_u64().unwrap_or(0) as u32, &me, sealed, cid, now_secs())
-                    .map(|m| vec![(To::All, json!({ "op": "msgs", "items": [m] }))]),
+                "" => {
+                    let ch = req["ch"].as_u64().unwrap_or(0) as u32;
+                    if !self.channels.iter().any(|c| c.id == ch) {
+                        return vec![(
+                            To::Me,
+                            json!({ "op": "refused", "cid": cid, "why": "Esse canal não existe mais." }),
+                        )];
+                    }
+                    self.append(ch, &me, sealed, cid, now_secs())
+                        .map(|m| vec![(To::All, json!({ "op": "msgs", "items": [m] }))])
+                }
                 to if !is_uid(to) || to == me || !well_formed(sealed) => None,
-                to if self.rel(to).bl.contains(&me) => {
+                to if self.is_blocked(to, &me) => {
                     return vec![(
                         To::Me,
                         json!({ "op": "refused", "cid": cid, "why": "Essa pessoa não recebe mensagens suas." }),
@@ -676,6 +755,34 @@ impl Community {
                 }
                 Some(vec![(To::All, self.mods())])
             }
+            "kick" => {
+                let o = req["uid"].as_str().unwrap_or("");
+                if self.owner != me || !is_uid(o) || o == me {
+                    return vec![];
+                }
+                return vec![(
+                    To::Uid(o.to_string()),
+                    json!({ "op": "kicked", "why": "Você foi expulso deste servidor." }),
+                )];
+            }
+            "ban" => {
+                let o = req["uid"].as_str().unwrap_or("");
+                if self.owner != me || !is_uid(o) || o == me {
+                    return vec![];
+                }
+                let on = req["on"].as_bool().unwrap_or(true);
+                self.banned.retain(|v| v != o);
+                let mut r = vec![];
+                if on && self.banned.len() < 100 {
+                    self.banned.push(o.to_string());
+                    r.push((
+                        To::Uid(o.to_string()),
+                        json!({ "op": "banned", "why": "Você foi banido deste servidor." }),
+                    ));
+                }
+                r.push((To::All, self.mods()));
+                Some(r)
+            }
             _ => None,
         };
         match out {
@@ -690,6 +797,24 @@ impl Community {
 
 fn well_formed(sealed: &str) -> bool {
     !sealed.is_empty() && sealed.len() <= MAX_SEALED && sealed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Numbers `m` at the end of `log` using monotonic `next_seq`; None if it is a resend.
+fn push_seq(log: &mut Vec<Msg>, next_seq: &mut u64, mut m: Msg) -> Option<Msg> {
+    if m.cid != 0
+        && log
+            .iter()
+            .rev()
+            .take(500)
+            .any(|x| x.cid == m.cid && x.uid == m.uid)
+    {
+        return None;
+    }
+    let seq = (*next_seq).max(log.last().map(|x| x.seq).unwrap_or(0)) + 1;
+    *next_seq = seq;
+    m.seq = seq;
+    log.push(m.clone());
+    Some(m)
 }
 
 /// Numbers `m` at the end of `log`; None if it is a resend of one already there.
@@ -932,5 +1057,85 @@ mod tests {
         assert_eq!(Community::parse(&disk).unwrap().token, "segredo");
         assert!(Community::parse("{lixo").is_none(), "load() moves it aside");
         assert!(Community::parse(r#"{"token_dpapi":"zz"}"#).is_none());
+    }
+
+    #[test]
+    fn monotonic_seqs_channels_moderation_and_blocks() {
+        let mut c = Community::default();
+        let (owner, bia, ana) = (
+            "owner-secret-long-enough",
+            "bia-secret-long-enough",
+            "ana-secret-long-enough",
+        );
+        c.owner = uid(owner);
+        let req = |auth: &str, v: Value| {
+            let mut v = v;
+            v["auth"] = auth.into();
+            v
+        };
+        let old_tok = c.token.clone();
+        c.rotate_token();
+        assert_ne!(c.token, old_tok, "rotate_token generates a fresh secret");
+
+        // Deleting a channel with messages leaves a monotonic seq gap and never reuses channel IDs.
+        let ch_tmp = c.add_channel("temp", false).unwrap();
+        c.append(1, &uid(bia), "abcd", 1, 1).unwrap(); // seq 1
+        c.append(ch_tmp, &uid(bia), "abcd", 2, 2).unwrap(); // seq 2
+        c.append(ch_tmp, &uid(bia), "abcd", 3, 3).unwrap(); // seq 3
+        c.remove_channel(ch_tmp);
+        let ch_next = c.add_channel("novo", false).unwrap();
+        assert!(ch_next > ch_tmp, "channel IDs never reuse deleted IDs");
+        assert_eq!(c.latest(), 3, "latest advances past deleted-channel seqs");
+        let (items, upto) = c.since(1);
+        assert!(items.is_empty());
+        assert_eq!(upto, 3, "since advances upto past deleted-channel gaps");
+        // Posting to a deleted channel is explicitly refused.
+        let r = c.handle(&req(
+            bia,
+            json!({"op":"post","ch":ch_tmp,"cid":4,"sealed":"abcd"}),
+        ));
+        assert_eq!(r[0].1["op"], "refused");
+
+        // Blocking prevents editing/reacting on earlier DMs too.
+        c.handle(&req(
+            bia,
+            json!({"op":"post","to":uid(ana),"cid":10,"sealed":"abcd"}),
+        ));
+        c.handle(&req(
+            ana,
+            json!({"op":"friend","a":"block","uid":uid(bia)}),
+        ));
+        assert!(
+            c.handle(&req(
+                bia,
+                json!({"op":"react","dm":true,"seq":1,"cid":11,"e":"👍"})
+            ))
+            .is_empty(),
+            "blocked sender cannot react on existing DM"
+        );
+        assert!(
+            c.handle(&req(
+                bia,
+                json!({"op":"edit","dm":true,"seq":1,"cid":12,"sealed":"ef01"})
+            ))
+            .is_empty(),
+            "blocked sender cannot edit existing DM"
+        );
+
+        // Owner can kick and ban/unban; non-owners cannot; banned users are rejected.
+        assert!(
+            c.handle(&req(bia, json!({"op":"kick","uid":uid(ana)})))
+                .is_empty()
+        );
+        let k = c.handle(&req(owner, json!({"op":"kick","uid":uid(bia)})));
+        assert_eq!(k[0].0, To::Uid(uid(bia)));
+        assert_eq!(k[0].1["op"], "kicked");
+        let b = c.handle(&req(owner, json!({"op":"ban","uid":uid(bia),"on":true})));
+        assert!(b.iter().any(|(to, v)| *to == To::Uid(uid(bia)) && v["op"] == "banned"));
+        let rej = c.handle(&req(bia, json!({"op":"hi","name":"Bia"})));
+        assert_eq!(rej[0].1["op"], "banned");
+        c.handle(&req(owner, json!({"op":"ban","uid":uid(bia),"on":false})));
+        let ok = c.handle(&req(bia, json!({"op":"hi","name":"Bia"})));
+        assert_eq!(ok[0].1["op"], "me");
     }
 }

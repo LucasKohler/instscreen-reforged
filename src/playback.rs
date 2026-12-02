@@ -7,14 +7,11 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-use crate::audio::{RATE, wave_format};
+use crate::audio::{ComGuard, Event, RATE, wave_format};
 
 /// Interleaved stereo samples per millisecond.
 const PER_MS: usize = RATE as usize * 2 / 1000;
@@ -94,11 +91,16 @@ impl Playback {
         let thread = std::thread::Builder::new()
             .name("instscreen-mix".into())
             .spawn(move || {
-                let t0 = std::time::Instant::now();
+                crate::prio::below_normal("Audio");
+                let mut next = std::time::Instant::now();
                 let mut buf = vec![0f32; 20 * PER_MS];
-                let mut sent = 0u64;
                 while !s.load(Relaxed) {
-                    while sent * 20 <= t0.elapsed().as_millis() as u64 {
+                    let now = std::time::Instant::now();
+                    // Cap catch-up burst after sleep/stall to at most 3 frames (60 ms).
+                    if now.saturating_duration_since(next) > std::time::Duration::from_millis(60) {
+                        next = now - std::time::Duration::from_millis(40);
+                    }
+                    while now >= next {
                         mix(
                             &mut b.lock().unwrap(),
                             &mut buf,
@@ -106,7 +108,7 @@ impl Playback {
                             1.0,
                         );
                         out(&buf);
-                        sent += 1;
+                        next += std::time::Duration::from_millis(20);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(3));
                 }
@@ -191,40 +193,72 @@ fn run(
     tuning: Tuning,
     ready: &std::sync::mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
+    crate::prio::below_normal("Audio");
+    let _com = ComGuard::init();
+    let mut signaled_ready = false;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        // Reopens on the new device when the person picks another output.
+        // Reopens on the new device when the person picks another output or the endpoint hot-swaps.
         while !stop.load(Relaxed) {
             let generation = crate::audio::OUT_GEN.load(Relaxed);
-            let dev = crate::audio::open_device(&en, &crate::audio::OUT_DEVICE, eRender, eConsole)
-                .context("sem saída de áudio")?;
-            let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
-            let event = CreateEventW(None, false, false, None)?;
-            client
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                    tuning.device_ms as i64 * 10_000,
-                    0,
-                    &wave_format(),
-                    None,
-                )
-                .context("IAudioClient::Initialize (saída)")?;
-            client.SetEventHandle(event)?;
-            let render: IAudioRenderClient = client.GetService()?;
-            let size = client.GetBufferSize()?;
-            client.Start()?;
-            let _ = ready.try_send(Ok(()));
+            let open_res = (|| -> Result<(IAudioClient, Event, IAudioRenderClient, u32)> {
+                let dev =
+                    crate::audio::open_device(&en, &crate::audio::OUT_DEVICE, eRender, eConsole)
+                        .context("sem saída de áudio")?;
+                let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+                let event = Event(CreateEventW(None, false, false, None)?);
+                client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                        tuning.device_ms as i64 * 10_000,
+                        0,
+                        &wave_format(),
+                        None,
+                    )
+                    .context("IAudioClient::Initialize (saída)")?;
+                client.SetEventHandle(event.0)?;
+                let render: IAudioRenderClient = client.GetService()?;
+                let size = client.GetBufferSize()?;
+                client.Start()?;
+                Ok((client, event, render, size))
+            })();
+            let (client, event, render, size) = match open_res {
+                Ok(v) => v,
+                Err(e) if !signaled_ready => return Err(e),
+                Err(_) => {
+                    // Device temporarily absent after unplug: wait and retry until a device returns.
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    continue;
+                }
+            };
+            if !signaled_ready {
+                let _ = ready.try_send(Ok(()));
+                signaled_ready = true;
+            }
+            let mut loop_err: Option<windows::core::Error> = None;
             while !stop.load(Relaxed) && crate::audio::OUT_GEN.load(Relaxed) == generation {
-                let _ = WaitForSingleObject(event, 50);
-                let free = size - client.GetCurrentPadding()?;
+                let _ = WaitForSingleObject(event.0, 50);
+                let pad = match client.GetCurrentPadding() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        loop_err = Some(e);
+                        break;
+                    }
+                };
+                let free = size.saturating_sub(pad);
                 if free == 0 {
                     continue;
                 }
-                let p = render.GetBuffer(free)? as *mut f32;
+                let p = match render.GetBuffer(free) {
+                    Ok(p) => p as *mut f32,
+                    Err(e) => {
+                        loop_err = Some(e);
+                        break;
+                    }
+                };
                 let out = std::slice::from_raw_parts_mut(p, free as usize * 2);
                 let vol = f32::from_bits(volume.load(Relaxed));
                 mix(
@@ -233,10 +267,20 @@ fn run(
                     tuning.target_ms * PER_MS,
                     vol,
                 );
-                render.ReleaseBuffer(free, 0)?;
+                if let Err(e) = render.ReleaseBuffer(free, 0) {
+                    loop_err = Some(e);
+                    break;
+                }
             }
             let _ = client.Stop();
-            let _ = CloseHandle(event);
+            drop(event);
+            if let Some(e) = loop_err {
+                if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                }
+                return Err(e.into());
+            }
         }
     }
     Ok(())

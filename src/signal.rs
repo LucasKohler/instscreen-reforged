@@ -5,6 +5,7 @@
 use anyhow::{Result, bail};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -63,61 +64,86 @@ pub fn handle_offer(hub: &Arc<Hub>, token: &str, body: &str) -> (u16, String) {
     }
 }
 
+const MAX_HTTP_WORKERS: usize = 32;
+
+struct WorkerGuard(Arc<AtomicUsize>);
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 impl HttpServer {
     pub fn start(port: u16, hub: Arc<Hub>, token: String) -> Result<Self> {
+        let last_port = port.saturating_add(9);
         let mut server = None;
-        for p in port..port + 10 {
+        for p in port..=last_port {
             if let Ok(s) = tiny_http::Server::http(("0.0.0.0", p)) {
                 server = Some((s, p));
                 break;
             }
         }
         let Some((server, port)) = server else {
-            bail!("nenhuma porta livre entre {port} e {}", port + 9)
+            bail!("nenhuma porta livre entre {port} e {last_port}")
         };
         let server = Arc::new(server);
         let s2 = server.clone();
+        let active = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::Builder::new()
             .name("instscreen-http".into())
             .spawn(move || {
                 for mut req in s2.incoming_requests() {
+                    if active.fetch_add(1, Relaxed) >= MAX_HTTP_WORKERS {
+                        active.fetch_sub(1, Relaxed);
+                        let resp = tiny_http::Response::from_string(
+                            r#"{"error":"muitos pedidos simultâneos"}"#,
+                        )
+                        .with_status_code(503);
+                        let _ = req.respond(resp);
+                        continue;
+                    }
                     let hub = hub.clone();
                     let token = token.clone();
-                    std::thread::spawn(move || {
-                        let path = req.url().split('?').next().unwrap_or("/").to_string();
-                        let (status, body, ctype) = match (req.method(), path.as_str()) {
-                            (tiny_http::Method::Get, "/" | "/index.html") => {
-                                (200, VIEWER_HTML.to_string(), "text/html; charset=utf-8")
-                            }
-                            (tiny_http::Method::Get, "/relay.js") => {
-                                (200, RELAY_JS.to_string(), "text/javascript; charset=utf-8")
-                            }
-                            (tiny_http::Method::Post, "/offer") => {
-                                let mut body = String::new();
-                                if std::io::Read::read_to_string(
-                                    &mut std::io::Read::take(req.as_reader(), 256 * 1024),
-                                    &mut body,
-                                )
-                                .is_err()
-                                {
-                                    (400, "{}".into(), "application/json")
-                                } else {
-                                    let (s, b) = handle_offer(&hub, &token, &body);
-                                    (s, b, "application/json")
+                    let guard = WorkerGuard(active.clone());
+                    let _ = std::thread::Builder::new()
+                        .name("instscreen-http-req".into())
+                        .spawn(move || {
+                            let _guard = guard;
+                            let path = req.url().split('?').next().unwrap_or("/").to_string();
+                            let (status, body, ctype) = match (req.method(), path.as_str()) {
+                                (tiny_http::Method::Get, "/" | "/index.html") => {
+                                    (200, VIEWER_HTML.to_string(), "text/html; charset=utf-8")
                                 }
-                            }
-                            _ => (404, "não encontrado".into(), "text/plain; charset=utf-8"),
-                        };
-                        let resp = tiny_http::Response::from_string(body)
-                            .with_status_code(status)
-                            .with_header(
-                                tiny_http::Header::from_bytes("Content-Type", ctype).unwrap(),
-                            )
-                            .with_header(
-                                tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap(),
-                            );
-                        let _ = req.respond(resp);
-                    });
+                                (tiny_http::Method::Get, "/relay.js") => {
+                                    (200, RELAY_JS.to_string(), "text/javascript; charset=utf-8")
+                                }
+                                (tiny_http::Method::Post, "/offer") => {
+                                    let mut body = String::new();
+                                    if std::io::Read::read_to_string(
+                                        &mut std::io::Read::take(req.as_reader(), 256 * 1024),
+                                        &mut body,
+                                    )
+                                    .is_err()
+                                    {
+                                        (400, "{}".into(), "application/json")
+                                    } else {
+                                        let (s, b) = handle_offer(&hub, &token, &body);
+                                        (s, b, "application/json")
+                                    }
+                                }
+                                _ => (404, "não encontrado".into(), "text/plain; charset=utf-8"),
+                            };
+                            let resp = tiny_http::Response::from_string(body)
+                                .with_status_code(status)
+                                .with_header(
+                                    tiny_http::Header::from_bytes("Content-Type", ctype).unwrap(),
+                                )
+                                .with_header(
+                                    tiny_http::Header::from_bytes("Cache-Control", "no-store")
+                                        .unwrap(),
+                                );
+                            let _ = req.respond(resp);
+                        });
                 }
             })?;
         Ok(Self {
@@ -138,6 +164,7 @@ impl HttpServer {
                 _ => None,
             })
             .collect();
+        v.sort();
         v.dedup();
         v
     }

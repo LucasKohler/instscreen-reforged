@@ -8,7 +8,7 @@ use aes_gcm::{Aes256Gcm, KeyInit};
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -192,7 +192,36 @@ impl Conn {
         let mut req = tungstenite::client::IntoClientRequest::into_client_request(url)?;
         req.headers_mut()
             .insert("Sec-WebSocket-Protocol", "mqtt".parse()?);
-        let (mut ws, _) = tungstenite::connect(req).with_context(|| format!("conectar {url}"))?;
+        let uri = req.uri();
+        let host = uri
+            .host()
+            .ok_or_else(|| anyhow!("URL de broker sem host: {url}"))?;
+        let is_tls = uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("wss"));
+        let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .with_context(|| format!("resolver {host}:{port}"))?
+            .collect();
+        let mut tcp = None;
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                Ok(s) => {
+                    tcp = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let tcp = tcp.ok_or_else(|| {
+            last_err
+                .map(anyhow::Error::from)
+                .unwrap_or_else(|| anyhow!("sem endereço para {host}:{port}"))
+        })?;
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+        let (mut ws, _) = tungstenite::client_tls(req, tcp)
+            .map_err(|e| anyhow!("conectar {url}: {e}"))?;
         set_timeout(&ws, Some(Duration::from_secs(5)));
         let id = format!("is-{:016x}", rand::random::<u64>());
         ws.send(Message::binary(mqtt_connect(&id, 30)))?;
@@ -205,6 +234,20 @@ impl Conn {
             other => bail!("CONNACK inesperado: {other:?}"),
         }
         c.ws.send(Message::binary(mqtt_subscribe(1, subscribe)))?;
+        // Wait for SUBACK (type 9) so callers never race SUBSCRIBE vs PUBLISH.
+        let sub_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < sub_deadline {
+            match c.read_packet()? {
+                Some((9, _, body)) if body.len() >= 3 && body[0] == 0 && body[1] == 1 => {
+                    if body[2] == 0x80 {
+                        bail!("SUBSCRIBE recusado pelo broker");
+                    }
+                    break;
+                }
+                Some(_) => continue,
+                None => bail!("tempo esgotado aguardando SUBACK"),
+            }
+        }
         set_timeout(&c.ws, Some(Duration::from_millis(250)));
         Ok(c)
     }
@@ -284,11 +327,19 @@ impl Relay {
                     .spawn(move || {
                         let mut backoff = Duration::from_secs(1);
                         while !stop.load(Relaxed) {
+                            let started = Instant::now();
+                            let was_ok = AtomicBool::new(false);
                             let r =
                                 host_loop(&url, &room_id, &key, &handler, &stop, &seen, &|ok| {
+                                    if ok {
+                                        was_ok.store(true, Relaxed);
+                                    }
                                     connected.lock().unwrap()[i] = ok
                                 });
                             connected.lock().unwrap()[i] = false;
+                            if was_ok.load(Relaxed) && started.elapsed() > Duration::from_secs(15) {
+                                backoff = Duration::from_secs(1);
+                            }
                             if let Err(e) = r {
                                 eprintln!("[relay] {url}: {e:#}");
                             }
@@ -332,17 +383,28 @@ fn host_loop(
     set_connected(true);
     let (reply_tx, reply_rx): (Sender<(String, Vec<u8>)>, Receiver<_>) = channel();
     let mut last_ping = Instant::now();
+    let mut awaiting_pong: Option<Instant> = None;
     while !stop.load(Relaxed) {
         while let Ok((topic, payload)) = reply_rx.try_recv() {
             c.ws.send(Message::binary(mqtt_publish(&topic, &payload)))?;
         }
-        if last_ping.elapsed() > Duration::from_secs(20) {
+        if let Some(sent_at) = awaiting_pong
+            && sent_at.elapsed() > Duration::from_secs(10)
+        {
+            bail!("broker não respondeu PINGREQ");
+        }
+        if awaiting_pong.is_none() && last_ping.elapsed() > Duration::from_secs(20) {
             c.ws.send(Message::binary(vec![0xC0, 0x00]))?;
             last_ping = Instant::now();
+            awaiting_pong = Some(last_ping);
         }
         let Some((ty, flags, body)) = c.read_packet()? else {
             continue;
         };
+        if ty == 13 {
+            awaiting_pong = None;
+            continue;
+        }
         if ty != 3 {
             continue;
         }
@@ -356,6 +418,7 @@ fn host_loop(
             continue;
         };
         if now_secs().abs_diff(env.ts) > 120
+            || env.v.is_empty()
             || env.v.len() > 32
             || !env.v.chars().all(|c| c.is_ascii_alphanumeric())
         {
@@ -383,21 +446,38 @@ fn host_loop(
     Ok(())
 }
 
-/// Test helper / CLI: acts as a viewer — sends `body` and waits for the host's reply.
-pub fn viewer_request(
+/// Generates a viewer id + timestamp pair so multiple brokers share one deduplication key.
+pub fn new_viewer_id() -> (String, u64) {
+    (
+        format!("{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff),
+        now_secs(),
+    )
+}
+
+/// Sends `body` on one broker using a shared `(vid, ts)` so the host deduplicates parallel requests,
+/// and aborts early if `cancel` is set by another winning broker.
+#[allow(clippy::too_many_arguments)]
+pub fn viewer_request_with_vid(
     url: &str,
     room: &str,
     token: &str,
+    vid: &str,
+    ts: u64,
     body: serde_json::Value,
     timeout: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> Result<serde_json::Value> {
-    let vid = format!("{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff);
+    if cancel.is_some_and(|c| c.load(Relaxed)) {
+        bail!("cancelado");
+    }
     let key = key_for(token);
-    let mut c = Conn::open(url, &topic_viewer(room, &vid))?;
-    std::thread::sleep(Duration::from_millis(300)); // let SUBSCRIBE settle
+    let mut c = Conn::open(url, &topic_viewer(room, vid))?;
+    if cancel.is_some_and(|c| c.load(Relaxed)) {
+        bail!("cancelado");
+    }
     let env = Envelope {
-        v: vid,
-        ts: now_secs(),
+        v: vid.to_string(),
+        ts,
         body,
     };
     c.ws.send(Message::binary(mqtt_publish(
@@ -406,15 +486,31 @@ pub fn viewer_request(
     )))?;
     let end = Instant::now() + timeout;
     while Instant::now() < end {
-        if let Some((3, flags, body)) = c.read_packet()? {
-            if let Some((_, p)) = mqtt_parse_publish(flags, &body) {
-                if let Some(plain) = open(&key, &p) {
-                    return Ok(serde_json::from_slice(&plain)?);
-                }
-            }
+        if cancel.is_some_and(|c| c.load(Relaxed)) {
+            bail!("cancelado");
+        }
+        if let Some((3, flags, body)) = c.read_packet()?
+            && let Some((_, p)) = mqtt_parse_publish(flags, &body)
+            && let Some(plain) = open(&key, &p)
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain)
+            && v.get("res").is_some()
+        {
+            return Ok(v);
         }
     }
     Err(anyhow!("sem resposta do host"))
+}
+
+/// Test helper / CLI: acts as a viewer — sends `body` and waits for the host's reply.
+pub fn viewer_request(
+    url: &str,
+    room: &str,
+    token: &str,
+    body: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    let (vid, ts) = new_viewer_id();
+    viewer_request_with_vid(url, room, token, &vid, ts, body, timeout, None)
 }
 
 #[cfg(test)]

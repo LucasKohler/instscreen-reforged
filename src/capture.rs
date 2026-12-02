@@ -104,10 +104,10 @@ pub fn monitors() -> Vec<(HMONITOR, Source)> {
 pub fn monitor_thumbnail(device: &str, w: u32, h: u32, tw: u32) -> Option<(Vec<u8>, u32, u32)> {
     use windows::Win32::Graphics::Gdi::*;
     use windows::core::{HSTRING, PCWSTR, w};
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || tw == 0 {
         return None;
     }
-    let th = (tw * h / w).max(1);
+    let th = ((tw as u64 * h as u64) / w as u64).max(1) as u32;
     unsafe {
         let dev = HSTRING::from(device);
         let src = CreateDCW(w!("DISPLAY"), PCWSTR(dev.as_ptr()), PCWSTR::null(), None);
@@ -115,9 +115,19 @@ pub fn monitor_thumbnail(device: &str, w: u32, h: u32, tw: u32) -> Option<(Vec<u
             return None;
         }
         let dst = CreateCompatibleDC(Some(src));
+        if dst.is_invalid() {
+            let _ = DeleteDC(src);
+            return None;
+        }
         let bmp = CreateCompatibleBitmap(src, tw as i32, th as i32);
+        if bmp.is_invalid() {
+            let _ = DeleteDC(dst);
+            let _ = DeleteDC(src);
+            return None;
+        }
         let old = SelectObject(dst, bmp.into());
         SetStretchBltMode(dst, HALFTONE);
+        let _ = SetBrushOrgEx(dst, 0, 0, None);
         let ok = StretchBlt(
             dst,
             0,
@@ -213,12 +223,15 @@ fn item_for(src: &Source) -> Result<GraphicsCaptureItem> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     unsafe {
         match src {
-            Source::Monitor { index, .. } => {
-                let (m, _) = monitors()
-                    .into_iter()
-                    .nth(*index)
+            Source::Monitor { index, name, .. } => {
+                let list = monitors();
+                // Prefer matching by device name (survives display hot-plug reordering), else by index.
+                let (m, _) = list
+                    .iter()
+                    .find(|(_, s)| matches!(s, Source::Monitor { name: n, .. } if !name.is_empty() && n == name))
+                    .or_else(|| list.get(*index))
                     .ok_or_else(|| anyhow!("monitor {index} não existe"))?;
-                Ok(interop.CreateForMonitor(m)?)
+                Ok(interop.CreateForMonitor(*m)?)
             }
             Source::Window { hwnd, .. } => Ok(interop.CreateForWindow(HWND(*hwnd as _))?),
             Source::Webcam { .. } => Err(anyhow!("webcam não usa WGC")),
@@ -256,13 +269,19 @@ pub fn source_size(src: &Source) -> Result<(u32, u32)> {
 pub type OnFrame = Box<dyn FnMut(&ID3D11Texture2D, i64) + Send>;
 
 pub struct Capture {
-    wgc: Option<(GraphicsCaptureSession, Direct3D11CaptureFramePool)>,
+    // Keep `GraphicsCaptureItem` alive so its `Closed` event handler stays registered.
+    wgc: Option<(
+        GraphicsCaptureSession,
+        Direct3D11CaptureFramePool,
+        GraphicsCaptureItem,
+    )>,
     _cam: Option<crate::webcam::Cam>,
     pub closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Capture {
     pub fn start(gpu: &Gpu, src: &Source, fps: u32, on_frame: OnFrame) -> Result<Self> {
+        let fps = fps.max(1);
         if let Source::Webcam { link, .. } = src {
             let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let cam = crate::webcam::Cam::start(gpu, link, fps, on_frame, closed.clone())?;
@@ -274,6 +293,9 @@ impl Capture {
         }
         let item = item_for(src).context("não foi possível capturar essa fonte")?;
         let size = item.Size()?;
+        if size.Width <= 0 || size.Height <= 0 {
+            anyhow::bail!("A janela está minimizada ou sem tamanho válido.");
+        }
         let dxgi: IDXGIDevice = gpu.device.cast()?;
         let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
         let d3d: IDirect3DDevice = inspectable.cast()?;
@@ -300,17 +322,21 @@ impl Capture {
                 let frame = pool.TryGetNextFrame()?;
                 let t = frame.SystemRelativeTime()?.Duration;
                 let cs = frame.ContentSize()?;
+                if cs.Width <= 0 || cs.Height <= 0 {
+                    // Window minimized: ignore until it has a visible size again.
+                    return Ok(());
+                }
                 {
                     let mut s = size_cell.lock().unwrap();
                     if cs.Width != s.Width || cs.Height != s.Height {
-                        // Window resized: recreate buffers; the frame keeps the old size this time.
-                        *s = cs;
+                        // Window resized: recreate buffers; only update `s` if Recreate succeeds.
                         pool.Recreate(
                             &d3d_cb.0,
                             DirectXPixelFormat::B8G8R8A8UIntNormalized,
                             2,
                             cs,
                         )?;
+                        *s = cs;
                     }
                 }
                 if !limiter_accept(&last, t, interval) {
@@ -340,7 +366,7 @@ impl Capture {
         session.SetIsCursorCaptureEnabled(true)?;
         session.StartCapture()?;
         Ok(Self {
-            wgc: Some((session, pool)),
+            wgc: Some((session, pool, item)),
             _cam: None,
             closed,
         })
@@ -349,7 +375,7 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        if let Some((session, pool)) = &self.wgc {
+        if let Some((session, pool, _item)) = &self.wgc {
             let _ = session.Close();
             let _ = pool.Close();
         }
