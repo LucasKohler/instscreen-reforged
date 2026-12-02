@@ -382,8 +382,7 @@ struct Target {
 
 impl Target {
     fn send(&self, kind: u8, plain: &[u8]) {
-        let mut p = header(kind, &self.room);
-        p.extend(self.cipher.seal(plain));
+        let p = seal_packet(&self.cipher, kind, &self.room, plain);
         let _ = self.sock.send_to(&p, self.addr);
     }
 }
@@ -435,8 +434,7 @@ struct Shared {
 impl Shared {
     fn request(&self, v: &serde_json::Value) {
         if let Some(t) = self.target.lock().unwrap().as_ref() {
-            let mut p = header(REQ, &t.room);
-            p.extend(t.cipher.seal(v.to_string().as_bytes()));
+            let p = seal_packet(&t.cipher, REQ, &t.room, v.to_string().as_bytes());
             let _ = t.sock.send_to(&p, t.addr);
         }
     }
@@ -651,6 +649,45 @@ impl Voice {
         upload_file(&self.sh, path, crate::files::MAX_FILE, move |sh, f| {
             sh.post(&to, &text, Some(&f))
         });
+    }
+
+    /// Uploads raw in-memory bytes (e.g. from browser web_bridge or clipboard) and posts it.
+    pub fn send_bytes(&self, to: Dest, name: String, data: Vec<u8>, text: String) {
+        let sh = self.sh.clone();
+        let _ = std::thread::Builder::new()
+            .name("instscreen-anexo-bytes".into())
+            .spawn(move || {
+                if data.len() as u64 > crate::files::MAX_FILE {
+                    return;
+                }
+                if let Ok(f) = sh.files.upload(&*sh, &data, &name) {
+                    sh.post(&to, &text, Some(&f));
+                }
+            });
+    }
+
+    /// Downloads an attachment's raw decrypted bytes on a background thread (used by `web_bridge`).
+    pub fn fetch_bytes_async(
+        &self,
+        f: crate::files::FileRef,
+        done: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static,
+    ) {
+        let sh = self.sh.clone();
+        let _ = std::thread::Builder::new()
+            .name("instscreen-anexo-web".into())
+            .spawn(move || {
+                let res = if let Some(path) = crate::files::cached(&f) {
+                    std::fs::read(&path).map_err(|e| format!("Erro ao ler cache: {e}"))
+                } else {
+                    let _one = sh.files.gate.lock().unwrap();
+                    let data = sh.files.download(&*sh, &f);
+                    if let Ok(bytes) = &data {
+                        let _ = crate::files::save_cache(&f, bytes);
+                    }
+                    data
+                };
+                done(res);
+            });
     }
 
     /// Our picture: an image of up to 2 MB, uploaded like an attachment and shown on our card.
@@ -1194,7 +1231,7 @@ fn net_loop(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Err(anyhow!("rede parou")),
         };
-        if src != addr || p.len() < HEADER || p[0] != VERSION || p[2..HEADER] != room {
+        if src != addr || p.len() < HEADER || !version_ok(p[0]) || p[2..HEADER] != room {
             continue;
         }
         last_heard = Instant::now();
@@ -1211,8 +1248,7 @@ fn net_loop(
                 }
             }
             RES => {
-                let Some(v) = cipher
-                    .open(&p[HEADER..])
+                let Some(v) = open_packet(&cipher, &p)
                     .and_then(|p| serde_json::from_slice::<serde_json::Value>(&p).ok())
                 else {
                     continue;
@@ -1225,7 +1261,7 @@ fn net_loop(
             }
             FDATA => sh.files.on_data(&key, &p[HEADER..]),
             kind @ (VOICE | ECHO | HELLO | BYE) => {
-                let Some(plain) = cipher.open(&p[HEADER..]) else {
+                let Some(plain) = open_packet(&cipher, &p) else {
                     continue;
                 };
                 if plain.len() < 4 {
@@ -1279,7 +1315,7 @@ fn net_loop(
                             }
                         };
                         let mut speaking = false;
-                        for f in peers[i].receive(seq, &body[4..]).chunks_exact(FRAME) {
+                        for f in peers[i].receive(seq, &body[4..]).as_chunks::<FRAME>().0 {
                             stereo.clear();
                             stereo.extend(f.iter().flat_map(|x| [*x * gain, *x * gain]));
                             speaking |= rms(f) > SPEAKING_RMS;
@@ -1494,7 +1530,7 @@ fn on_reply(sh: &Shared, key: &[u8; 32], v: serde_json::Value) {
 }
 
 fn is(p: &[u8], kind: u8, room: &RoomId) -> bool {
-    p.len() >= HEADER && p[0] == VERSION && p[1] == kind && p[2..HEADER] == *room
+    p.len() >= HEADER && version_ok(p[0]) && p[1] == kind && p[2..HEADER] == *room
 }
 
 fn rms(x: &[f32]) -> f32 {
@@ -1742,7 +1778,7 @@ fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
                     mono.extend(std::iter::repeat_n(0.0, frames as usize));
                 } else {
                     let st = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
-                    mono.extend(st.chunks_exact(2).map(|lr| (lr[0] + lr[1]) * 0.5));
+                    mono.extend(st.as_chunks::<2>().0.iter().map(|lr| (lr[0] + lr[1]) * 0.5));
                 }
                 capture.ReleaseBuffer(frames)?;
             }
