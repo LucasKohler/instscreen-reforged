@@ -345,7 +345,7 @@ mod tests {
         let mut out = [0f32; 4];
         mix(&mut srcs, &mut out, 2, 1.0);
         assert_eq!(out, [0.75; 4]); // 3 is below the cushion: silent, not choppy
-        assert!(!srcs[0].primed && srcs[2].primed == false && srcs[2].q.len() == 1);
+        assert!(!srcs[0].primed && !srcs[2].primed && srcs[2].q.len() == 1);
         let mut loud = vec![src(1, 2, 0.9), src(2, 2, 0.9)];
         mix(&mut loud, &mut out[..2], 2, 1.0);
         assert_eq!(out[..2], [1.0, 1.0]); // clipped, never wraps

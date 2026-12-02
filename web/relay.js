@@ -1,6 +1,8 @@
 "use strict";
 // Internet signaling: encrypted SDP through public MQTT-over-WebSocket brokers (must match src/relay.rs).
 // Only the offer/answer travels here; video and audio go P2P.
+// Uses v2 daily-rotating opaque topics with topic-bound AEAD AAD, falling back to legacy v1 after 4 s
+// if the host is still running an older build.
 const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
 const te = new TextEncoder(), td = new TextDecoder();
 const cat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; };
@@ -11,7 +13,7 @@ function mPkt(h, body) {
   return cat(new Uint8Array([h, ...len]), body);
 }
 const mConnect = id => mPkt(0x10, cat(cat(mStr("MQTT"), new Uint8Array([4, 2, 0, 30])), mStr(id)));
-const mSub = t => mPkt(0x82, cat(cat(new Uint8Array([0, 1]), mStr(t)), new Uint8Array([0])));
+const mSub = (pid, t) => mPkt(0x82, cat(cat(new Uint8Array([pid >> 8, pid & 255]), mStr(t)), new Uint8Array([0])));
 const mPub = (t, p) => mPkt(0x30, cat(mStr(t), p));
 function mNext(st) {
   const b = st.buf; if (b.length < 2) return null;
@@ -25,9 +27,9 @@ function mNext(st) {
   const p = { type: b[0] >> 4, flags: b[0] & 15, body: b.slice(i, i + len) };
   st.buf = b.slice(i + len); return p;
 }
-function mqttOpen(url, topic) {
+function mqttOpen(url, topics) {
   return new Promise((resolve, reject) => {
-    let settled = false;
+    let settled = false, subIdx = 0;
     const ok = v => { if (!settled) { settled = true; clearTimeout(t); resolve(v); } };
     const err = e => { if (!settled) { settled = true; clearTimeout(t); try { ws.close(); } catch {} reject(e); } };
     const ws = new WebSocket(url, "mqtt"); ws.binaryType = "arraybuffer";
@@ -41,14 +43,17 @@ function mqttOpen(url, topic) {
       while ((p = mNext(st))) {
         if (p.type === 2) {
           if (p.body.length < 2 || p.body[1] !== 0) return err(new Error("connack " + (p.body[1] ?? "?")));
-          ws.send(mSub(topic));
+          ws.send(mSub(subIdx + 1, topics[subIdx]));
         } else if (p.type === 9) {
           if (p.body.length >= 3 && p.body[2] === 0x80) return err(new Error("suback refused"));
-          ok(st);
+          if (++subIdx < topics.length) ws.send(mSub(subIdx + 1, topics[subIdx]));
+          else ok(st);
         } else if (p.type === 3 && st.onpub) {
           if (p.body.length < 2) continue;
-          const tl = (p.body[0] << 8) | p.body[1]; let o = 2 + tl; if ((p.flags >> 1) & 3) o += 2;
-          if (o <= p.body.length) st.onpub(p.body.slice(o));
+          const tl = (p.body[0] << 8) | p.body[1];
+          const topic = td.decode(p.body.slice(2, 2 + tl));
+          let o = 2 + tl; if ((p.flags >> 1) & 3) o += 2;
+          if (o <= p.body.length) st.onpub(topic, p.body.slice(o));
         }
       }
     };
@@ -58,13 +63,19 @@ async function relayKey(token) {
   const h = await crypto.subtle.digest("SHA-256", te.encode("instscreen-v1:" + token));
   return crypto.subtle.importKey("raw", h, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
-async function seal(key, plain) {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  return cat(iv, new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain)));
+async function topicTagV2(token, day) {
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", te.encode(`instscreen-v2-topic:${token}:${day}`)));
+  return Array.from(h.slice(0, 8), b => b.toString(16).padStart(2, "0")).join("");
 }
-async function unseal(key, data) {
+async function seal(key, plain, aad) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const alg = aad ? { name: "AES-GCM", iv, additionalData: te.encode(aad) } : { name: "AES-GCM", iv };
+  return cat(iv, new Uint8Array(await crypto.subtle.encrypt(alg, key, plain)));
+}
+async function unseal(key, data, aad) {
   if (!data || data.length < 28) return null;
-  try { return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: data.slice(0, 12) }, key, data.slice(12))); }
+  const alg = aad ? { name: "AES-GCM", iv: data.slice(0, 12), additionalData: te.encode(aad) } : { name: "AES-GCM", iv: data.slice(0, 12) };
+  try { return new Uint8Array(await crypto.subtle.decrypt(alg, key, data.slice(12))); }
   catch { return null; }
 }
 window.relaySignal = async (room, token, body, customBrokers) => {
@@ -73,23 +84,35 @@ window.relaySignal = async (room, token, body, customBrokers) => {
   const list = extra.length ? extra : BROKERS;
   const key = await relayKey(token);
   const vid = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, "0")).join("");
-  const env = { v: vid, ts: Math.floor(Date.now() / 1000), body };
-  const sealed = await seal(key, te.encode(JSON.stringify(env)));
-  const tH = `instscreen/v1/${room}/h`, tV = `instscreen/v1/${room}/v/${vid}`;
+  const ts = Math.floor(Date.now() / 1000);
+  const day = Math.floor(ts / 86400);
+  const tag = await topicTagV2(token, day);
+  const tH2 = `instscreen/v2/${tag}/h`, tV2 = `instscreen/v2/${tag}/v/${vid}`;
+  const tH1 = `instscreen/v1/${room}/h`, tV1 = `instscreen/v1/${room}/v/${vid}`;
+  const raw = te.encode(JSON.stringify({ v: vid, ts, body }));
+  const sealedV2 = await seal(key, raw, tH2);
+  const sealedV1 = await seal(key, raw, null);
   return new Promise((resolve, reject) => {
     let done = false, fails = 0; const conns = [];
     const finish = (v, err) => {
-      if (done) return; done = true; clearTimeout(timer);
+      if (done) return; done = true; clearTimeout(timer); clearTimeout(fbTimer);
       conns.forEach(c => { try { c.ws.close(); } catch {} });
       err ? reject(err) : resolve(v);
     };
     const timer = setTimeout(() => finish(null, new Error("sem resposta de quem transmite")), 20000);
+    // Fallback to legacy v1 only if no v2 host answered within 4 s.
+    const fbTimer = setTimeout(() => {
+      if (done) return;
+      for (const c of conns) { try { c.ws.send(mPub(tH1, sealedV1)); } catch {} }
+    }, 4000);
     for (const url of list) {
-      mqttOpen(url, tV).then(c => {
+      mqttOpen(url, [tV2, tV1]).then(c => {
         conns.push(c);
         if (done) { c.ws.close(); return; }
-        c.onpub = async p => {
-          const plain = await unseal(key, p);
+        c.onpub = async (topic, p) => {
+          const aad = topic === tV2 ? tV2 : (topic === tV1 ? null : undefined);
+          if (aad === undefined) return;
+          const plain = await unseal(key, p, aad);
           if (!plain) return;
           try {
             const parsed = JSON.parse(td.decode(plain));
@@ -97,8 +120,109 @@ window.relaySignal = async (room, token, body, customBrokers) => {
             if (parsed && parsed.res !== undefined) finish(parsed.res);
           } catch {}
         };
-        c.ws.send(mPub(tH, sealed));
+        c.ws.send(mPub(tH2, sealedV2));
       }).catch(() => { if (++fails === list.length) finish(null, new Error("nenhum servidor de sinalização respondeu")); });
     }
   });
+};
+
+// Host-side signaling (mirrors src/relay.rs): subscribes to all brokers, deduplicates viewer offers,
+// and replies with encrypted SDP answers so both web/index.html and the native Windows app can watch.
+window.relayRandomId = n => {
+  const A = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from(crypto.getRandomValues(new Uint8Array(n)), b => A[b % A.length]).join("");
+};
+
+window.relayHost = async (room, token, onOffer, customBrokers) => {
+  if (!crypto.subtle) throw new Error("navegador sem WebCrypto (abra o link em https)");
+  const extra = (customBrokers || []).filter(u => typeof u === "string" && /^wss:\/\/\S+$/.test(u));
+  const list = extra.length ? extra : BROKERS;
+  const key = await relayKey(token);
+  const tH = `instscreen/v1/${room}/h`;
+  const seen = [];
+  const state = { stopped: false, conns: new Map(), timers: [] };
+
+  const startBroker = url => {
+    let backoff = 1000;
+    const loop = async () => {
+      while (!state.stopped) {
+        let c = null, ping = null;
+        try {
+          c = await mqttOpen(url, tH);
+          if (state.stopped) { try { c.ws.close(); } catch {} return; }
+          const openedAt = Date.now();
+          state.conns.set(url, c);
+          ping = setInterval(() => {
+            if (c.ws.readyState === 1) try { c.ws.send(new Uint8Array([0xC0, 0x00])); } catch {}
+          }, 20000);
+          c.onpub = async payload => {
+            if (state.stopped) return;
+            const plain = await unseal(key, payload);
+            if (!plain) return;
+            let env;
+            try { env = JSON.parse(td.decode(plain)); } catch { return; }
+            const now = Math.floor(Date.now() / 1000);
+            if (!env || typeof env.v !== "string" || !/^[A-Za-z0-9]{1,32}$/.test(env.v)) return;
+            if (typeof env.ts !== "number" || Math.abs(now - env.ts) > 120) return;
+            const dedupe = `${env.v}:${env.ts}`;
+            if (seen.includes(dedupe)) return;
+            seen.push(dedupe);
+            if (seen.length > 256) seen.shift();
+            let res;
+            try {
+              res = await onOffer(env.body || {});
+            } catch (e) {
+              res = { error: (e && e.message) || "Erro ao aceitar viewer." };
+            }
+            if (state.stopped) return;
+            const reply = { ts: Math.floor(Date.now() / 1000), status: res && res.error ? 409 : 200, res };
+            const sealed = await seal(key, te.encode(JSON.stringify(reply)));
+            const tV = `instscreen/v1/${room}/v/${env.v}`;
+            for (const conn of state.conns.values()) {
+              if (conn.ws.readyState === 1) {
+                try { conn.ws.send(mPub(tV, sealed)); } catch {}
+              }
+            }
+          };
+          await new Promise(resolve => {
+            c.ws.addEventListener("close", resolve, { once: true });
+            c.ws.addEventListener("error", resolve, { once: true });
+          });
+          if (Date.now() - openedAt > 15000) backoff = 1000;
+        } catch {}
+        if (ping) clearInterval(ping);
+        state.conns.delete(url);
+        if (c) try { c.ws.close(); } catch {}
+        if (state.stopped) return;
+        await new Promise(r => {
+          const t = setTimeout(r, backoff);
+          state.timers.push(t);
+        });
+        backoff = Math.min(backoff * 2, 30000);
+      }
+    };
+    loop();
+  };
+
+  list.forEach(startBroker);
+  // Wait briefly for at least one broker to subscribe before returning the share link.
+  await new Promise(resolve => {
+    const start = Date.now();
+    const poll = setInterval(() => {
+      if (state.stopped || state.conns.size > 0 || Date.now() - start > 5000) {
+        clearInterval(poll);
+        resolve();
+      }
+    }, 100);
+  });
+  return {
+    connectedCount: () => state.conns.size,
+    stop: () => {
+      state.stopped = true;
+      state.timers.forEach(clearTimeout);
+      state.timers.length = 0;
+      for (const c of state.conns.values()) try { c.ws.close(); } catch {}
+      state.conns.clear();
+    },
+  };
 };

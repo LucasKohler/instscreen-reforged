@@ -201,13 +201,14 @@ fn write_mp4(
     let first_chunk_offset = (ftyp.len() + mdat_header_len) as u32;
 
     // Build avcC
-    let mut avcc_body = Vec::new();
-    avcc_body.push(1); // configurationVersion
-    avcc_body.push(*sps.get(1).unwrap_or(&0x42)); // profile
-    avcc_body.push(*sps.get(2).unwrap_or(&0xE0)); // compat
-    avcc_body.push(*sps.get(3).unwrap_or(&0x28)); // level
-    avcc_body.push(0xFF); // 4-byte NAL length size
-    avcc_body.push(0xE1); // 1 SPS
+    let mut avcc_body = vec![
+        1,                            // configurationVersion
+        *sps.get(1).unwrap_or(&0x42), // profile
+        *sps.get(2).unwrap_or(&0xE0), // compat
+        *sps.get(3).unwrap_or(&0x28), // level
+        0xFF,                         // 4-byte NAL length size
+        0xE1,                         // 1 SPS
+    ];
     avcc_body.extend_from_slice(&(sps.len() as u16).to_be_bytes());
     avcc_body.extend_from_slice(&sps);
     avcc_body.push(1); // 1 PPS

@@ -6,6 +6,7 @@ mod capture;
 mod clip;
 mod clipboard_img;
 mod community;
+mod companion;
 mod config;
 mod decoder;
 mod discord;
@@ -484,6 +485,15 @@ fn main() -> Result<()> {
         }
     }
     let args = Args(raw_args);
+    if args.0.first().map(|s| s.as_str()) == Some("thumb") {
+        let Some(p) = args.0.get(1) else {
+            std::process::exit(2);
+        };
+        if thumb::run_helper(std::path::Path::new(p)).is_err() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.0.first().map(|s| s.as_str()) == Some("loadgen") {
         unsafe {
             use windows::Win32::System::Console::*;

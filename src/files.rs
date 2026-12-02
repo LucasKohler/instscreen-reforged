@@ -221,9 +221,61 @@ impl Store {
         ))
     }
 
-    /// (path, size) of a complete file.
+    /// (path, size) of a complete file; falls back to scanning `dir` on an index miss so
+    /// files added out-of-band (e.g. Discord import) are served immediately without restarting.
     fn find(&self, fid: &FileId) -> Option<(PathBuf, u64)> {
-        self.index.get(fid).cloned()
+        if let Some(hit) = self.index.get(fid) {
+            return Some(hit.clone());
+        }
+        let prefix = format!("{}_", hex(fid));
+        for e in std::fs::read_dir(&self.dir).ok()?.flatten() {
+            if let Ok(name) = e.file_name().into_string()
+                && let Some(rest) = name.strip_prefix(&prefix)
+                && let Some(size_s) = rest.strip_suffix(".bin")
+                && let Ok(size) = size_s.parse::<u64>()
+            {
+                return Some((e.path(), size));
+            }
+        }
+        None
+    }
+
+    /// Seals and stores a whole file directly into the encrypted store (used by Discord import).
+    pub fn store_bytes(
+        &mut self,
+        cipher: &Cipher,
+        name: &str,
+        data: &[u8],
+    ) -> Result<FileRef, String> {
+        let size = data.len() as u64;
+        if size == 0 {
+            return Err("Arquivo vazio.".into());
+        }
+        if size > MAX_FILE {
+            return Err("Arquivo maior que 25 MB.".into());
+        }
+        let fid: FileId = rand::random();
+        self.create(fid, size)?;
+        let n = chunks(size);
+        for i in 0..n {
+            let start = i as usize * CHUNK;
+            let part = &data[start..start + chunk_len(size, i)];
+            let sealed = seal_chunk_with(cipher, &fid, i, part);
+            self.put_with(cipher, fid, i, &sealed);
+        }
+        if !self.exists(&fid) {
+            return Err("Não deu para gravar o anexo cifrado.".into());
+        }
+        let clean_name = crate::community::clean(&name.replace('\n', " "), 60);
+        Ok(FileRef {
+            id: hex(&fid),
+            name: if clean_name.is_empty() {
+                "anexo".into()
+            } else {
+                clean_name
+            },
+            size,
+        })
     }
 
     /// Deletes the oldest complete files until `need` more bytes fit in the quota.
@@ -404,11 +456,10 @@ impl Store {
         }
         let id = req["id"].as_str().unwrap_or("");
         let fid: FileId = unhex(id)?.try_into().ok()?;
-        if op == "fnew" {
-            if let Err(e) = self.create(fid, req["size"].as_u64().unwrap_or(u64::MAX)) {
+        if op == "fnew"
+            && let Err(e) = self.create(fid, req["size"].as_u64().unwrap_or(u64::MAX)) {
                 return Some(json!({ "op": "fhave", "id": id, "error": e }));
             }
-        }
         let missing = match self.uploads.get(&fid) {
             Some(up) => ranges(&up.have),
             None if self.exists(&fid) => vec![],
@@ -539,10 +590,12 @@ struct Down {
     gone: bool,
 }
 
+type UploadReply = Result<Vec<(u32, u32)>, String>;
+
 #[derive(Default)]
 pub struct Transfers {
     /// Host's answer per upload: missing ranges, or why it refused.
-    ups: Mutex<HashMap<FileId, Result<Vec<(u32, u32)>, String>>>,
+    ups: Mutex<HashMap<FileId, UploadReply>>,
     downs: Mutex<HashMap<FileId, Down>>,
     /// By file id (hex).
     pub progress: Mutex<HashMap<String, Progress>>,

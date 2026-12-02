@@ -183,7 +183,7 @@ pub fn hex(b: &[u8]) -> String {
 
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let nib = |c: u8| -> Option<u8> {
@@ -195,7 +195,7 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push((nib(pair[0])? << 4) | nib(pair[1])?);
     }
     Some(out)
@@ -1070,8 +1070,10 @@ mod tests {
         let p = dpapi(b"segredo", true).unwrap();
         assert!(!p.windows(7).any(|w| w == b"segredo"));
         assert_eq!(dpapi(&p, false).unwrap(), b"segredo");
-        let mut c = Community::default();
-        c.token_dpapi = hex(&p);
+        let c = Community {
+            token_dpapi: hex(&p),
+            ..Default::default()
+        };
         let disk = serde_json::to_string(&c).unwrap();
         assert!(
             !disk.contains(&c.token),

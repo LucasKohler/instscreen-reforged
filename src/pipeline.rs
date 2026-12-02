@@ -110,8 +110,8 @@ impl VideoPipeline {
         let enc2 = encoder.clone();
         let st2 = stats.clone();
         // Last converted frame: re-sent when the screen is static so new viewers still get a keyframe.
-        let last: Arc<Mutex<Option<(Arc<SendCom<ID3D11Texture2D>>, i64)>>> =
-            Arc::new(Mutex::new(None));
+        type LastFrame = Arc<Mutex<Option<(Arc<SendCom<ID3D11Texture2D>>, i64)>>>;
+        let last: LastFrame = Arc::new(Mutex::new(None));
         let last_ts = Arc::new(AtomicI64::new(0));
         let last2 = last.clone();
         let last_ts2 = last_ts.clone();
@@ -172,13 +172,12 @@ impl VideoPipeline {
                         continue;
                     }
                     let mut g = last.lock().unwrap();
-                    if let Some((tex, t)) = g.as_mut() {
-                        if now - *t > HEARTBEAT_100NS {
+                    if let Some((tex, t)) = g.as_mut()
+                        && now - *t > HEARTBEAT_100NS {
                             *t = now;
                             last_ts.store(now, Relaxed);
                             enc3.push(tex.clone(), now);
                         }
-                    }
                 }
             })?;
         Ok(Self {

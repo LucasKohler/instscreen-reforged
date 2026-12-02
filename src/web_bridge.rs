@@ -2,11 +2,13 @@
 //! server client (voice.rs) joins the host's own server on the browser's behalf:
 //! - the browser's mic arrives as Opus/RTP, is decoded and fed to that client as its microphone;
 //! - the room's mix (only the browser user's voice channel) goes back as one Opus track;
-//! - channels, members and messages travel as JSON on a data channel.
+//! - channels, members, messages, and attachments travel as JSON over the data channel.
+//!
 //! Browser <-> this PC is DTLS-encrypted; the browser user trusts the host's app as their client.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
@@ -20,10 +22,15 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
 use crate::community::clean;
-use crate::voice::{Mic, Phase, Voice};
+use crate::files::{FileRef, MAX_FILE};
+use crate::voice::{Dest, Mic, Phase, Voice};
 
 const MAX_WEB_BRIDGES: usize = 16;
 const MAX_SNAPSHOT_BYTES: usize = 28 * 1024;
+/// Raw bytes per DataChannel attachment chunk (12 KB raw -> 16 KB base64, well below SCTP cap).
+const WEB_FILE_CHUNK: usize = 12 * 1024;
+/// Maximum concurrent downloads triggered by one browser tab.
+const MAX_WEB_FETCHES: usize = 2;
 
 struct BridgeGuard(Arc<AtomicUsize>);
 impl Drop for BridgeGuard {
@@ -40,6 +47,20 @@ enum Ev {
     },
     /// One 20 ms Opus packet of the room mix, for the browser.
     Out(Vec<u8>),
+    /// Completed attachment download ready to stream to the browser over the data channel.
+    FileReady {
+        id: String,
+        res: Result<Vec<u8>, String>,
+    },
+}
+
+struct WebUpload {
+    uid: String,
+    ch: u32,
+    name: String,
+    expected_size: usize,
+    text: String,
+    data: Vec<u8>,
 }
 
 /// Answers a browser's offer and serves it on its own thread. `code`/`local`: our own server.
@@ -105,6 +126,12 @@ struct Bridge {
     edits: u64,
     gone: usize,
     pending_error: Option<String>,
+    /// Queued JSON control/file messages to flush cleanly over the data channel.
+    dc_queue: VecDeque<String>,
+    /// Active attachment download count (capped to MAX_WEB_FETCHES).
+    fetching: Arc<AtomicUsize>,
+    /// In-progress file upload from the browser (max 1 at a time).
+    upload: Option<WebUpload>,
 }
 
 impl Bridge {
@@ -125,7 +152,14 @@ impl Bridge {
             edits: 0,
             gone: 0,
             pending_error: None,
+            dc_queue: VecDeque::new(),
+            fetching: Arc::new(AtomicUsize::new(0)),
+            upload: None,
         }
+    }
+
+    fn enqueue(&mut self, v: Value) {
+        self.dc_queue.push_back(v.to_string());
     }
 
     /// One command from the page.
@@ -167,7 +201,7 @@ impl Bridge {
                     if !in_vc.load(Relaxed) {
                         return;
                     }
-                    for (m, lr) in mono.iter_mut().zip(stereo.chunks_exact(2)) {
+                    for (m, lr) in mono.iter_mut().zip(stereo.as_chunks::<2>().0) {
                         *m = (lr[0] + lr[1]) * 0.5;
                     }
                     if let Ok(n) = enc.encode(&mono, 960, &mut packet) {
@@ -194,18 +228,127 @@ impl Bridge {
             }
             (Some("post"), Some(voice)) => {
                 if let (Some(ch), Some(text)) = (v["ch"].as_u64(), v["text"].as_str()) {
-                    voice.post(&crate::voice::Dest::Ch(ch as u32), text);
+                    voice.post(&Dest::Ch(ch as u32), text);
                 }
             }
             (Some("voice"), Some(voice)) => {
                 let ch = v["ch"].as_u64().map(|c| c as u32);
                 self.in_vc.store(ch.is_some(), Relaxed);
+                if ch.is_none() {
+                    voice.set_stream(vec![]);
+                }
                 voice.set_voice(ch);
+            }
+            (Some("stream"), Some(voice)) => {
+                if self.in_vc.load(Relaxed) {
+                    voice.set_stream(parse_streams(&v["links"]));
+                } else {
+                    voice.set_stream(vec![]);
+                }
             }
             (Some("mute"), Some(voice)) => voice
                 .muted
                 .store(v["on"].as_bool().unwrap_or(false), Relaxed),
+            (Some("fget"), Some(voice)) => {
+                let id = v["id"].as_str().unwrap_or("").to_string();
+                let name = clean(v["name"].as_str().unwrap_or("arquivo"), 60);
+                let size = v["size"].as_u64().unwrap_or(0);
+                let fref = FileRef {
+                    id: id.clone(),
+                    name,
+                    size,
+                };
+                if fref.fid().is_none() || size == 0 || size > MAX_FILE {
+                    self.enqueue(json!({ "op": "ferr", "id": id, "error": "Anexo inválido." }));
+                    return;
+                }
+                if self.fetching.fetch_add(1, Relaxed) >= MAX_WEB_FETCHES {
+                    self.fetching.fetch_sub(1, Relaxed);
+                    self.enqueue(json!({ "op": "ferr", "id": id, "error": "Aguarde os downloads em andamento." }));
+                    return;
+                }
+                let out = out.clone();
+                let fetching = self.fetching.clone();
+                voice.fetch_bytes_async(fref, move |res| {
+                    fetching.fetch_sub(1, Relaxed);
+                    let _ = out.send(Ev::FileReady { id, res });
+                });
+            }
+            (Some("fup_start"), Some(_)) => {
+                let uid = clean(v["uid"].as_str().unwrap_or(""), 32);
+                let ch = v["ch"].as_u64().unwrap_or(0) as u32;
+                let name = clean(v["name"].as_str().unwrap_or("arquivo"), 60);
+                let size = v["size"].as_u64().unwrap_or(0);
+                let text = clean(v["text"].as_str().unwrap_or(""), crate::community::MAX_TEXT);
+                if uid.is_empty() || ch == 0 || size == 0 || size > MAX_FILE {
+                    self.enqueue(json!({ "op": "fup_err", "uid": uid, "error": "Arquivo inválido ou maior que 25 MB." }));
+                    return;
+                }
+                self.upload = Some(WebUpload {
+                    uid,
+                    ch,
+                    name: if name.is_empty() {
+                        "arquivo".into()
+                    } else {
+                        name
+                    },
+                    expected_size: size as usize,
+                    text,
+                    data: Vec::with_capacity((size as usize).min(256 * 1024)),
+                });
+            }
+            (Some("fup_chunk"), Some(_)) => {
+                let uid = v["uid"].as_str().unwrap_or("");
+                let b64 = v["b64"].as_str().unwrap_or("");
+                let Some(up) = self.upload.as_mut().filter(|u| u.uid == uid) else {
+                    return;
+                };
+                match b64_decode(b64) {
+                    Some(bytes) if up.data.len() + bytes.len() <= up.expected_size => {
+                        up.data.extend_from_slice(&bytes);
+                    }
+                    _ => {
+                        let uid = up.uid.clone();
+                        self.upload = None;
+                        self.enqueue(json!({ "op": "fup_err", "uid": uid, "error": "Pedaço de envio inválido." }));
+                    }
+                }
+            }
+            (Some("fup_end"), Some(voice)) => {
+                let uid = v["uid"].as_str().unwrap_or("");
+                let Some(up) = self.upload.take() else {
+                    return;
+                };
+                if up.uid != uid || up.data.len() != up.expected_size {
+                    self.enqueue(
+                        json!({ "op": "fup_err", "uid": uid, "error": "Envio incompleto." }),
+                    );
+                    return;
+                }
+                voice.send_bytes(Dest::Ch(up.ch), up.name, move || Ok(up.data), up.text);
+                self.enqueue(json!({ "op": "fup_ok", "uid": up.uid }));
+            }
             _ => {}
+        }
+    }
+
+    fn queue_file_chunks(&mut self, id: String, res: Result<Vec<u8>, String>) {
+        match res {
+            Ok(bytes) => {
+                let total = bytes.len().div_ceil(WEB_FILE_CHUNK).max(1);
+                for (i, chunk) in bytes.chunks(WEB_FILE_CHUNK).enumerate() {
+                    self.enqueue(json!({
+                        "op": "fdata",
+                        "id": id,
+                        "i": i,
+                        "n": total,
+                        "b64": b64_encode(chunk),
+                    }));
+                }
+            }
+            Err(error) => {
+                self.enqueue(json!({ "op": "ferr", "id": id, "error": error }));
+            }
         }
     }
 
@@ -230,14 +373,24 @@ impl Bridge {
         let st = self.voice.as_ref()?.state();
         self.in_vc.store(st.voice_ch.is_some(), Relaxed);
         let line = |l: &crate::voice::Line| {
-            let embed = l.embed.as_ref().map(|e| {
-                json!({ "u": e.u, "s": e.s, "ti": e.ti, "d": e.d })
-            });
+            let embed = l
+                .embed
+                .as_ref()
+                .map(|e| json!({ "u": e.u, "s": e.s, "ti": e.ti, "d": e.d }));
             let reacts: Vec<Value> = l
                 .reacts
                 .iter()
                 .map(|(e, who)| json!({ "e": e, "n": who.len() }))
                 .collect();
+            let file = l.file.as_ref().map(|f| {
+                json!({
+                    "id": f.id,
+                    "name": f.name,
+                    "size": f.size,
+                    "img": f.is_image(),
+                    "vid": f.is_video(),
+                })
+            });
             json!({
                 "seq": l.seq,
                 "ch": l.ch,
@@ -245,7 +398,7 @@ impl Bridge {
                 "ts": l.ts,
                 "name": l.name,
                 "text": l.text,
-                "file": l.file.as_ref().map(|f| &f.name),
+                "file": file,
                 "edited": l.edited,
                 "reacts": reacts,
                 "embed": embed,
@@ -335,6 +488,7 @@ impl Bridge {
         let started = Instant::now();
         let mut rtp = 0u64;
         let mut last_push = Instant::now();
+        let mut last_dc_flush = Instant::now();
         loop {
             if self.host_stop.load(Relaxed) {
                 rtc.disconnect();
@@ -388,14 +542,33 @@ impl Bridge {
                 let msg = json!({ "op": "error", "text": err });
                 let _ = c.write(false, msg.to_string().as_bytes());
             }
+            // Pace queued attachment chunks so DataChannel transfers never stall voice audio.
+            if !self.dc_queue.is_empty()
+                && last_dc_flush.elapsed() >= Duration::from_millis(12)
+                && let Some(id) = chan
+                && let Some(mut c) = rtc.channel(id)
+            {
+                last_dc_flush = Instant::now();
+                for _ in 0..3 {
+                    let Some(front) = self.dc_queue.front() else {
+                        break;
+                    };
+                    if c.write(false, front.as_bytes()).is_ok() {
+                        self.dc_queue.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+            }
             let now = Instant::now();
             if now >= timeout {
                 rtc.handle_input(Input::Timeout(now))?;
                 continue;
             }
+            let max_wait = if self.dc_queue.is_empty() { 50 } else { 12 };
             let wait = timeout
                 .saturating_duration_since(now)
-                .min(Duration::from_millis(50));
+                .min(Duration::from_millis(max_wait));
             match rx.recv_timeout(wait) {
                 Ok(Ev::Packet { data, source, dest }) => {
                     if let Ok(contents) = (&*data).try_into() {
@@ -426,7 +599,10 @@ impl Bridge {
                     }
                     rtp += 960;
                 }
-                Err(RecvTimeoutError::Timeout) => rtc.handle_input(Input::Timeout(Instant::now()))?,
+                Ok(Ev::FileReady { id, res }) => self.queue_file_chunks(id, res),
+                Err(RecvTimeoutError::Timeout) => {
+                    rtc.handle_input(Input::Timeout(Instant::now()))?
+                }
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
             if last_push.elapsed() >= Duration::from_millis(300) {
@@ -447,5 +623,177 @@ impl Bridge {
                 }
             }
         }
+    }
+}
+
+/// Validates stream links sent by a browser member (`op: "stream"`).
+/// Only genuine instScreen viewer links (capped at 4, ≤ 256 chars) are forwarded to the room.
+fn parse_streams(v: &Value) -> Vec<(String, u32)> {
+    let Some(arr) = v.as_array() else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(4) {
+        let (url, n) = match item {
+            Value::String(s) => (s.as_str(), 0u32),
+            Value::Object(m) => (
+                m.get("url").and_then(|u| u.as_str()).unwrap_or(""),
+                m.get("n").and_then(|x| x.as_u64()).unwrap_or(0).min(99) as u32,
+            ),
+            _ => continue,
+        };
+        if url.len() <= 256
+            && crate::viewer::parse_link(url).is_ok()
+            && !out.iter().any(|(u, _)| u == url)
+        {
+            out.push((url.to_string(), n));
+        }
+    }
+    out
+}
+
+const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn b64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ENC[((n >> 18) & 63) as usize] as char);
+        out.push(B64_ENC[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64_ENC[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_ENC[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub(crate) fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for q in bytes.as_chunks::<4>().0 {
+        let a = val(q[0])?;
+        let b = val(q[1])?;
+        let pad2 = q[2] == b'=';
+        let pad3 = q[3] == b'=';
+        if pad2 && !pad3 {
+            return None;
+        }
+        let c = if pad2 { 0 } else { val(q[2])? };
+        let d = if pad3 { 0 } else { val(q[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if !pad2 {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if !pad3 {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_streams_validates_and_caps() {
+        let v = json!([
+            { "url": "https://eduardotai.github.io/instscreen/#s=room1&t=tok123", "n": 2 },
+            "https://eduardotai.github.io/instscreen/#s=room2&t=tok456",
+            "javascript:alert(1)",
+            "https://example.com/no-token",
+            { "url": "https://eduardotai.github.io/instscreen/#s=room1&t=tok123", "n": 5 },
+        ]);
+        let res = parse_streams(&v);
+        assert_eq!(res.len(), 2);
+        assert_eq!(
+            res[0],
+            (
+                "https://eduardotai.github.io/instscreen/#s=room1&t=tok123".to_string(),
+                2
+            )
+        );
+        assert_eq!(
+            res[1],
+            (
+                "https://eduardotai.github.io/instscreen/#s=room2&t=tok456".to_string(),
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn base64_roundtrip_and_invalid() {
+        for sample in [
+            &b""[..],
+            &b"a"[..],
+            &b"ab"[..],
+            &b"abc"[..],
+            &b"hello instScreen \x00\xff\x7f"[..],
+        ] {
+            let enc = b64_encode(sample);
+            assert_eq!(b64_decode(&enc).as_deref(), Some(sample));
+        }
+        assert_eq!(b64_encode(b"Man"), "TWFu");
+        assert_eq!(b64_encode(b"Ma"), "TWE=");
+        assert_eq!(b64_encode(b"M"), "TQ==");
+        assert!(b64_decode("abc").is_none());
+        assert!(b64_decode("ab=a").is_none());
+        assert!(b64_decode("!!!!").is_none());
+    }
+
+    #[test]
+    fn queue_file_chunks_splits_and_handles_errors() {
+        let mut b = Bridge::new(
+            String::new(),
+            "127.0.0.1:47800".parse().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let payload: Vec<u8> = (0..(WEB_FILE_CHUNK * 2 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        b.queue_file_chunks("0123456789abcdef".into(), Ok(payload.clone()));
+        assert_eq!(b.dc_queue.len(), 3);
+        let mut rebuilt = Vec::new();
+        for (idx, msg) in b.dc_queue.iter().enumerate() {
+            let v: Value = serde_json::from_str(msg).unwrap();
+            assert_eq!(v["op"], "fdata");
+            assert_eq!(v["i"], idx);
+            assert_eq!(v["n"], 3);
+            rebuilt.extend(b64_decode(v["b64"].as_str().unwrap()).unwrap());
+        }
+        assert_eq!(rebuilt, payload);
+
+        b.dc_queue.clear();
+        b.queue_file_chunks("deadbeef00000000".into(), Err("sumiu".into()));
+        assert_eq!(b.dc_queue.len(), 1);
+        let err: Value = serde_json::from_str(&b.dc_queue[0]).unwrap();
+        assert_eq!(err["op"], "ferr");
+        assert_eq!(err["error"], "sumiu");
     }
 }

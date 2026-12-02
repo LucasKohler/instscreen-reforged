@@ -27,7 +27,7 @@ pub const DEFAULT_BROKERS: [&str; 3] = [
     "wss://broker.hivemq.com:8884/mqtt",
     "wss://test.mosquitto.org:8081/mqtt",
 ];
-pub const DEFAULT_VIEWER_URL: &str = "https://eduardotai.github.io/instscreen/";
+pub const DEFAULT_VIEWER_URL: &str = "https://instscreen.com.br/";
 
 #[derive(Clone, Debug)]
 pub struct RelayConfig {
@@ -48,6 +48,25 @@ impl RelayConfig {
     pub fn link(&self, room: &Room) -> String {
         format!("{}#s={}&t={}", self.viewer_url, room.id, room.token)
     }
+}
+
+pub fn utc_day(secs: u64) -> u64 {
+    secs / 86_400
+}
+
+/// Opaque daily-rotating topic tag derived from the room token: observers on public brokers
+/// cannot read the room id or correlate server activity across days.
+pub fn topic_tag_v2(token: &str, day: u64) -> String {
+    let h = Sha256::digest(format!("instscreen-v2-topic:{token}:{day}").as_bytes());
+    crate::community::hex(&h[..8])
+}
+
+pub fn topic_host_v2(token: &str, day: u64) -> String {
+    format!("instscreen/v2/{}/h", topic_tag_v2(token, day))
+}
+
+pub fn topic_viewer_v2(token: &str, day: u64, vid: &str) -> String {
+    format!("instscreen/v2/{}/v/{vid}", topic_tag_v2(token, day))
 }
 
 pub fn topic_host(room: &str) -> String {
@@ -71,7 +90,7 @@ impl Cipher {
     }
 
     /// Appends `[nonce: 12][ciphertext][tag: 16]` directly onto `out` in place (zero temp allocs).
-    pub fn seal_append(&self, plain: &[u8], out: &mut Vec<u8>) {
+    pub fn seal_append(&self, aad: &[u8], plain: &[u8], out: &mut Vec<u8>) {
         let nonce_bytes: [u8; 12] = rand::random();
         let nonce = aes_gcm::Nonce::try_from(&nonce_bytes[..]).expect("12-byte nonce");
         out.reserve(12 + plain.len() + 16);
@@ -80,13 +99,13 @@ impl Cipher {
         out.extend_from_slice(plain);
         let tag = self
             .0
-            .encrypt_inout_detached(&nonce, b"", (&mut out[ct_start..]).into())
+            .encrypt_inout_detached(&nonce, aad, (&mut out[ct_start..]).into())
             .expect("encrypt");
         out.extend_from_slice(tag.as_slice());
     }
 
     /// Decrypts `sealed` into caller-owned `out` in place (zero heap allocations in steady state).
-    pub fn open_into(&self, sealed: &[u8], out: &mut Vec<u8>) -> bool {
+    pub fn open_into(&self, aad: &[u8], sealed: &[u8], out: &mut Vec<u8>) -> bool {
         out.clear();
         if sealed.len() < 12 + 16 {
             return false;
@@ -101,7 +120,7 @@ impl Cipher {
         out.extend_from_slice(&sealed[12..tag_start]);
         if self
             .0
-            .decrypt_inout_detached(&nonce, b"", out.as_mut_slice().into(), &tag)
+            .decrypt_inout_detached(&nonce, aad, out.as_mut_slice().into(), &tag)
             .is_err()
         {
             out.clear();
@@ -112,7 +131,7 @@ impl Cipher {
 
     pub fn seal(&self, plain: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(12 + plain.len() + 16);
-        self.seal_append(plain, &mut out);
+        self.seal_append(b"", plain, &mut out);
         out
     }
 
@@ -121,10 +140,9 @@ impl Cipher {
             return None;
         }
         let mut out = Vec::with_capacity(sealed.len() - 28);
-        self.open_into(sealed, &mut out).then_some(out)
+        self.open_into(b"", sealed, &mut out).then_some(out)
     }
 
-    #[allow(dead_code)]
     pub fn seal_aad(&self, aad: &[u8], plain: &[u8]) -> Vec<u8> {
         let nonce_bytes: [u8; 12] = rand::random();
         let nonce = aes_gcm::Nonce::try_from(&nonce_bytes[..]).expect("12-byte nonce");
@@ -138,7 +156,6 @@ impl Cipher {
         out
     }
 
-    #[allow(dead_code)]
     pub fn open_aad(&self, aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
         if sealed.len() < 12 + 16 {
             return None;
@@ -160,6 +177,14 @@ pub fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
 
 pub fn open(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
     Cipher::new(key).open(sealed)
+}
+
+pub fn seal_aad(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Vec<u8> {
+    Cipher::new(key).seal_aad(aad, plain)
+}
+
+pub fn open_aad(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    Cipher::new(key).open_aad(aad, sealed)
 }
 
 fn now_secs() -> u64 {
@@ -268,7 +293,7 @@ struct Conn {
 }
 
 impl Conn {
-    fn open(url: &str, subscribe: &str) -> Result<Self> {
+    fn open(url: &str, topics: &[String]) -> Result<Self> {
         let mut req = tungstenite::client::IntoClientRequest::into_client_request(url)?;
         req.headers_mut()
             .insert("Sec-WebSocket-Protocol", "mqtt".parse()?);
@@ -313,19 +338,24 @@ impl Conn {
             Some((2, _, body)) if body.get(1) == Some(&0) => {}
             other => bail!("CONNACK inesperado: {other:?}"),
         }
-        c.ws.send(Message::binary(mqtt_subscribe(1, subscribe)))?;
-        // Wait for SUBACK (type 9) so callers never race SUBSCRIBE vs PUBLISH.
-        let sub_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < sub_deadline {
-            match c.read_packet()? {
-                Some((9, _, body)) if body.len() >= 3 && body[0] == 0 && body[1] == 1 => {
-                    if body[2] == 0x80 {
-                        bail!("SUBSCRIBE recusado pelo broker");
+        for (i, topic) in topics.iter().enumerate() {
+            let pid = (i as u16) + 1;
+            c.ws.send(Message::binary(mqtt_subscribe(pid, topic)))?;
+            // Wait for SUBACK (type 9) so callers never race SUBSCRIBE vs PUBLISH.
+            let sub_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < sub_deadline {
+                match c.read_packet()? {
+                    Some((9, _, body))
+                        if body.len() >= 3 && body[0..2] == pid.to_be_bytes() =>
+                    {
+                        if body[2] == 0x80 {
+                            bail!("SUBSCRIBE recusado pelo broker");
+                        }
+                        break;
                     }
-                    break;
+                    Some(_) => continue,
+                    None => bail!("tempo esgotado aguardando SUBACK"),
                 }
-                Some(_) => continue,
-                None => bail!("tempo esgotado aguardando SUBACK"),
             }
         }
         set_timeout(&c.ws, Some(Duration::from_millis(250)));
@@ -401,6 +431,7 @@ impl Relay {
                 seen.clone(),
             );
             let room_id = room.id.clone();
+            let token = room.token.clone();
             threads.push(
                 std::thread::Builder::new()
                     .name("instscreen-relay".into())
@@ -409,13 +440,21 @@ impl Relay {
                         while !stop.load(Relaxed) {
                             let started = Instant::now();
                             let was_ok = AtomicBool::new(false);
-                            let r =
-                                host_loop(&url, &room_id, &key, &handler, &stop, &seen, &|ok| {
+                            let r = host_loop(
+                                &url,
+                                &room_id,
+                                &token,
+                                &key,
+                                &handler,
+                                &stop,
+                                &seen,
+                                &|ok| {
                                     if ok {
                                         was_ok.store(true, Relaxed);
                                     }
                                     connected.lock().unwrap()[i] = ok
-                                });
+                                },
+                            );
                             connected.lock().unwrap()[i] = false;
                             if was_ok.load(Relaxed) && started.elapsed() > Duration::from_secs(15) {
                                 backoff = Duration::from_secs(1);
@@ -453,18 +492,37 @@ impl Drop for Relay {
 fn host_loop(
     url: &str,
     room: &str,
+    token: &str,
     key: &[u8; 32],
     handler: &Handler,
     stop: &AtomicBool,
     seen: &Mutex<Vec<String>>,
     set_connected: &dyn Fn(bool),
 ) -> Result<()> {
-    let mut c = Conn::open(url, &topic_host(room))?;
+    let mut sub_day = utc_day(now_secs());
+    let mut sub_pid = 4u16;
+    // Subscribe to today's v2 topic, yesterday's v2 topic (smooth UTC midnight rollover),
+    // and legacy v1 topic so older clients can still connect during rollout.
+    let topics = vec![
+        topic_host_v2(token, sub_day),
+        topic_host_v2(token, sub_day.saturating_sub(1)),
+        topic_host(room),
+    ];
+    let mut c = Conn::open(url, &topics)?;
     set_connected(true);
     let (reply_tx, reply_rx): (Sender<(String, Vec<u8>)>, Receiver<_>) = channel();
     let mut last_ping = Instant::now();
     let mut awaiting_pong: Option<Instant> = None;
     while !stop.load(Relaxed) {
+        let cur_day = utc_day(now_secs());
+        if cur_day != sub_day {
+            sub_day = cur_day;
+            sub_pid = sub_pid.wrapping_add(1).max(1);
+            c.ws.send(Message::binary(mqtt_subscribe(
+                sub_pid,
+                &topic_host_v2(token, sub_day),
+            )))?;
+        }
         while let Ok((topic, payload)) = reply_rx.try_recv() {
             c.ws.send(Message::binary(mqtt_publish(&topic, &payload)))?;
         }
@@ -488,10 +546,15 @@ fn host_loop(
         if ty != 3 {
             continue;
         }
-        let Some((_, payload)) = mqtt_parse_publish(flags, &body) else {
+        let Some((pub_topic, payload)) = mqtt_parse_publish(flags, &body) else {
             continue;
         };
-        let Some(plain) = open(key, &payload) else {
+        let is_v2 = pub_topic.starts_with("instscreen/v2/");
+        let Some(plain) = (if is_v2 {
+            open_aad(key, pub_topic.as_bytes(), &payload)
+        } else {
+            open(key, &payload)
+        }) else {
             continue;
         }; // not for us / tampered
         let Ok(env) = serde_json::from_slice::<Envelope>(&plain) else {
@@ -516,11 +579,21 @@ fn host_loop(
             }
         }
         let (handler, key, tx) = (handler.clone(), *key, reply_tx.clone());
-        let reply_topic = topic_viewer(room, &env.v);
+        let reply_topic = if is_v2 {
+            let prefix = pub_topic.strip_suffix("/h").unwrap_or(&pub_topic);
+            format!("{prefix}/v/{}", env.v)
+        } else {
+            topic_viewer(room, &env.v)
+        };
         std::thread::spawn(move || {
             let (status, json) = handler(&env.body.to_string());
             let resp = serde_json::json!({ "ts": now_secs(), "status": status, "res": serde_json::from_str::<serde_json::Value>(&json).unwrap_or_default() });
-            let _ = tx.send((reply_topic, seal(&key, resp.to_string().as_bytes())));
+            let bytes = if is_v2 {
+                seal_aad(&key, reply_topic.as_bytes(), resp.to_string().as_bytes())
+            } else {
+                seal(&key, resp.to_string().as_bytes())
+            };
+            let _ = tx.send((reply_topic, bytes));
         });
     }
     Ok(())
@@ -551,7 +624,12 @@ pub fn viewer_request_with_vid(
         bail!("cancelado");
     }
     let key = key_for(token);
-    let mut c = Conn::open(url, &topic_viewer(room, vid))?;
+    let day = utc_day(ts);
+    let t_v2_h = topic_host_v2(token, day);
+    let t_v2_v = topic_viewer_v2(token, day, vid);
+    let t_v1_h = topic_host(room);
+    let t_v1_v = topic_viewer(room, vid);
+    let mut c = Conn::open(url, &[t_v2_v.clone(), t_v1_v.clone()])?;
     if cancel.is_some_and(|c| c.load(Relaxed)) {
         bail!("cancelado");
     }
@@ -560,22 +638,43 @@ pub fn viewer_request_with_vid(
         ts,
         body,
     };
+    let env_bytes = serde_json::to_vec(&env)?;
+    // Always try v2 first (opaque daily topic + topic bound as AEAD AAD).
     c.ws.send(Message::binary(mqtt_publish(
-        &topic_host(room),
-        &seal(&key, &serde_json::to_vec(&env)?),
+        &t_v2_h,
+        &seal_aad(&key, t_v2_h.as_bytes(), &env_bytes),
     )))?;
-    let end = Instant::now() + timeout;
+    let started = Instant::now();
+    let end = started + timeout;
+    let mut fell_back_v1 = false;
     while Instant::now() < end {
         if cancel.is_some_and(|c| c.load(Relaxed)) {
             bail!("cancelado");
         }
+        // Only fall back to legacy v1 if an older host did not respond to v2 within 4 seconds.
+        if !fell_back_v1 && started.elapsed() >= Duration::from_secs(4) {
+            fell_back_v1 = true;
+            let _ = c.ws.send(Message::binary(mqtt_publish(
+                &t_v1_h,
+                &seal(&key, &env_bytes),
+            )));
+        }
         if let Some((3, flags, body)) = c.read_packet()?
-            && let Some((_, p)) = mqtt_parse_publish(flags, &body)
-            && let Some(plain) = open(&key, &p)
-            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain)
-            && v.get("res").is_some()
+            && let Some((pub_topic, p)) = mqtt_parse_publish(flags, &body)
         {
-            return Ok(v);
+            let plain = if pub_topic == t_v2_v {
+                open_aad(&key, t_v2_v.as_bytes(), &p)
+            } else if pub_topic == t_v1_v {
+                open(&key, &p)
+            } else {
+                None
+            };
+            if let Some(plain) = plain
+                && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain)
+                && v.get("res").is_some()
+            {
+                return Ok(v);
+            }
         }
     }
     Err(anyhow!("sem resposta do host"))
@@ -614,14 +713,15 @@ mod tests {
         for msg in [b"".as_slice(), b"a", b"voice-10ms-payload-0123456789"] {
             wire.clear();
             wire.extend_from_slice(&[0xAA, 0xBB]); // caller header prefix
-            c.seal_append(msg, &mut wire);
+            c.seal_append(b"hdr", msg, &mut wire);
             assert_eq!(&wire[..2], &[0xAA, 0xBB]);
-            assert!(c.open_into(&wire[2..], &mut plain));
+            assert!(!c.open_into(b"other", &wire[2..], &mut plain), "AAD is bound");
+            assert!(c.open_into(b"hdr", &wire[2..], &mut plain));
             assert_eq!(plain.as_slice(), msg);
         }
         // Tampered tag must fail and clear output buffer
         *wire.last_mut().unwrap() ^= 0x80;
-        assert!(!c.open_into(&wire[2..], &mut plain));
+        assert!(!c.open_into(b"hdr", &wire[2..], &mut plain));
         assert!(plain.is_empty());
     }
     #[test]
@@ -646,5 +746,30 @@ mod tests {
         // Cross-checked with WebCrypto in web/relay.js: SHA-256("instscreen-v1:abc")
         let k = key_for("abc");
         assert_eq!(k.len(), 32);
+    }
+    #[test]
+    fn v2_aad_and_daily_topics() {
+        let k = key_for("tok123");
+        let t1 = topic_host_v2("tok123", 20_000);
+        let t2 = topic_host_v2("tok123", 20_001);
+        assert!(t1.starts_with("instscreen/v2/") && t1.ends_with("/h"));
+        assert_ne!(t1, t2, "topic rotates every UTC day");
+        assert!(!t1.contains("tok123"), "token never appears in clear");
+        let sealed = seal_aad(&k, t1.as_bytes(), b"offer");
+        assert_eq!(open_aad(&k, t1.as_bytes(), &sealed).as_deref(), Some(&b"offer"[..]));
+        assert!(open_aad(&k, t2.as_bytes(), &sealed).is_none(), "wrong topic AAD must fail");
+        assert!(open(&k, &sealed).is_none(), "missing AAD must fail");
+    }
+    #[test]
+    fn default_share_link_uses_custom_domain() {
+        let cfg = RelayConfig::default();
+        let room = Room {
+            id: "sala".into(),
+            token: "segredo".into(),
+        };
+        assert_eq!(
+            cfg.link(&room),
+            "https://instscreen.com.br/#s=sala&t=segredo"
+        );
     }
 }

@@ -378,7 +378,9 @@ fn run(
                     let bytes = std::slice::from_raw_parts(p, len as usize);
                     pcm_in.extend(
                         bytes
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])),
                     );
                 }
@@ -414,7 +416,7 @@ unsafe fn copy_bgrx(p: *const u8, pitch: isize, w: usize, h: usize) -> Vec<u8> {
     let mut out = vec![0u8; row_bytes * h];
     for (y, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
         let src_row = unsafe { std::slice::from_raw_parts(p.offset(y as isize * pitch), row_bytes) };
-        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+        for (dst, src) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.as_chunks::<4>().0) {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
