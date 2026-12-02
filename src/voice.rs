@@ -651,19 +651,18 @@ impl Voice {
         });
     }
 
-    /// Uploads raw in-memory bytes (e.g. from browser web_bridge or clipboard) and posts it.
-    pub fn send_bytes(&self, to: Dest, name: String, data: Vec<u8>, text: String) {
-        let sh = self.sh.clone();
-        let _ = std::thread::Builder::new()
-            .name("instscreen-anexo-bytes".into())
-            .spawn(move || {
-                if data.len() as u64 > crate::files::MAX_FILE {
-                    return;
-                }
-                if let Ok(f) = sh.files.upload(&*sh, &data, &name) {
-                    sh.post(&to, &text, Some(&f));
-                }
-            });
+    /// Encodes/produces bytes off the UI thread (e.g. a pasted clipboard image), uploads them
+    /// (up to 25 MB), and posts them to a channel or a person.
+    pub fn send_bytes(
+        &self,
+        to: Dest,
+        name: String,
+        make: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+        text: String,
+    ) {
+        upload_bytes(&self.sh, name, crate::files::MAX_FILE, make, move |sh, f| {
+            sh.post(&to, &text, Some(&f))
+        });
     }
 
     /// Downloads an attachment's raw decrypted bytes on a background thread (used by `web_bridge`).
@@ -872,6 +871,34 @@ fn upload_file(
     max: u64,
     then: impl FnOnce(&Shared, crate::files::FileRef) + Send + 'static,
 ) {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "arquivo".into());
+    upload_bytes(
+        sh,
+        name,
+        max,
+        move || match std::fs::metadata(&path) {
+            Ok(m) if m.len() > max => {
+                Err(format!("Arquivo maior que {} MB.", max / (1024 * 1024)))
+            }
+            Ok(_) => std::fs::read(&path).map_err(|e| format!("Não deu para ler o arquivo: {e}")),
+            Err(e) => Err(format!("Não deu para ler o arquivo: {e}")),
+        },
+        then,
+    );
+}
+
+/// Runs `make` on a worker thread, uploads the resulting bytes (up to `max`), then hands the
+/// uploaded reference to `then`. Errors land on the upload's progress entry.
+fn upload_bytes(
+    sh: &Arc<Shared>,
+    name: String,
+    max: u64,
+    make: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    then: impl FnOnce(&Shared, crate::files::FileRef) + Send + 'static,
+) {
     let sh = sh.clone();
     let _ = std::thread::Builder::new()
         .name("instscreen-anexo-envio".into())
@@ -884,19 +911,13 @@ fn upload_file(
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "arquivo".into());
-            let data = match std::fs::metadata(&path) {
-                Ok(m) if m.len() > max => {
+            let data = make().and_then(|d| {
+                if d.len() as u64 > max {
                     Err(format!("Arquivo maior que {} MB.", max / (1024 * 1024)))
+                } else {
+                    Ok(d)
                 }
-                Ok(_) => {
-                    std::fs::read(&path).map_err(|e| format!("Não deu para ler o arquivo: {e}"))
-                }
-                Err(e) => Err(format!("Não deu para ler o arquivo: {e}")),
-            };
+            });
             match data {
                 Ok(d) => {
                     if let Ok(f) = sh.files.upload(&*sh, &d, &name) {
@@ -904,8 +925,9 @@ fn upload_file(
                     }
                 }
                 Err(e) => {
+                    let key = format!("local:{}:{}", name, rand::random::<u32>());
                     sh.files.progress.lock().unwrap().insert(
-                        format!("local:{}", path.display()),
+                        key,
                         crate::files::Progress {
                             name,
                             upload: true,

@@ -227,6 +227,21 @@ pub struct App {
     update: Arc<Mutex<Option<crate::update::Release>>>,
     updating: Option<Receiver<Result<(), String>>>,
     update_err: Option<String>,
+    /// Tracks chat Ctrl+V / Shift+Insert paste events across frames.
+    pub(super) paste: PasteTracker,
+}
+
+/// Tracks Ctrl+V / Shift+Insert paste state across frames so we catch both `Event::PasteImage`
+/// (emitted by `egui-winit` on key-down) and `CF_HDROP` / fallback clipboard formats (where
+/// `egui-winit` swallows key-down without emitting any paste event and only key-up arrives).
+#[derive(Default)]
+pub(super) struct PasteTracker {
+    pub v_down: bool,
+    pub ins_down: bool,
+    pub cmd_handled_at: Option<Instant>,
+    pub last_img_at: Option<Instant>,
+    pub ctrl_at: Option<Instant>,
+    pub shift_at: Option<Instant>,
 }
 
 impl App {
@@ -445,6 +460,7 @@ impl App {
             update: Arc::default(),
             updating: None,
             update_err: None,
+            paste: PasteTracker::default(),
         };
         crate::audio::set_devices(&app.cfg.mic_device, &app.cfg.out_device);
         crate::stun::set_servers(app.cfg.stun_servers.clone());

@@ -2,6 +2,8 @@
 //! attachments (respecting `auto_load_images`), link embeds, and inline chat video player.
 
 use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::App;
 use super::theme::*;
@@ -319,7 +321,7 @@ impl App {
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let pick = ghost(ui, "\u{E723}", 40.0)
-                    .on_hover_text("Enviar arquivo ou foto (até 25 MB, ou arraste para a janela)")
+                    .on_hover_text("Enviar foto, GIF, vídeo ou documento (até 25 MB). Também dá para arrastar ou colar com Ctrl+V.")
                     .clicked();
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut draft)
@@ -331,6 +333,19 @@ impl App {
                 (pick, r)
             })
             .inner;
+        let mut paste_menu = false;
+        r.context_menu(|ui| {
+            if ui
+                .add_enabled(
+                    crate::clipboard_img::has_clipboard_media(),
+                    egui::Button::new("Colar imagem / arquivo"),
+                )
+                .clicked()
+            {
+                paste_menu = true;
+                ui.close();
+            }
+        });
         let mut files: Vec<std::path::PathBuf> = ui.input(|i| {
             i.raw
                 .dropped_files
@@ -342,20 +357,167 @@ impl App {
         if pick {
             files.extend(pick_file());
         }
-        if r.has_focus()
-            && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V))
-            && let Some(img_path) = crate::clipboard_img::grab_clipboard_png()
+        // Ctrl+V / Shift+Insert with an image or copied file in the Windows clipboard:
+        // egui-winit intercepts Ctrl+V on key-down and emits Event::PasteImage (for PNG/DIBV5)
+        // instead of Event::Key::V, or emits nothing on key-down for CF_HDROP (Explorer files)
+        // while still emitting Key::V released=false on key-up.
+        let modal_open = self.show_settings
+            || self.go_live
+            || self.devices.is_some()
+            || self.card.is_some();
+        let can_paste = r.has_focus()
+            || (!modal_open && self.editing.is_none() && !ui.ctx().egui_wants_keyboard_input());
+        let mut pasted_images: Vec<Arc<egui::ColorImage>> = Vec::new();
+        let mut pasted_pngs: Vec<Vec<u8>> = Vec::new();
+        let mut fallback_paste = paste_menu;
+        if can_paste {
+            let now = Instant::now();
+            ui.ctx().input(|i| {
+                if i.modifiers.command {
+                    self.paste.ctrl_at = Some(now);
+                }
+                if i.modifiers.shift {
+                    self.paste.shift_at = Some(now);
+                }
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::PasteImage(img) => {
+                            if self
+                                .paste
+                                .last_img_at
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(350))
+                            {
+                                pasted_images.push(img.clone());
+                                self.paste.last_img_at = Some(now);
+                            }
+                            self.paste.cmd_handled_at = Some(now);
+                        }
+                        egui::Event::Paste(_) => {
+                            self.paste.cmd_handled_at = Some(now);
+                        }
+                        egui::Event::WindowFocused(false) => {
+                            self.paste.v_down = false;
+                            self.paste.ins_down = false;
+                            self.paste.last_img_at = None;
+                        }
+                        _ => {}
+                    }
+                }
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        match key {
+                            egui::Key::V => {
+                                if *pressed {
+                                    self.paste.v_down = true;
+                                    if modifiers.command {
+                                        fallback_paste = true;
+                                        self.paste.cmd_handled_at = Some(now);
+                                    }
+                                } else {
+                                    self.paste.last_img_at = None;
+                                    let was_normal = std::mem::take(&mut self.paste.v_down);
+                                    let was_handled = self
+                                        .paste
+                                        .cmd_handled_at
+                                        .take()
+                                        .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                                    let recent_ctrl = modifiers.command
+                                        || self
+                                            .paste
+                                            .ctrl_at
+                                            .is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+                                    if !was_normal && !was_handled && recent_ctrl {
+                                        fallback_paste = true;
+                                    }
+                                }
+                            }
+                            egui::Key::Insert => {
+                                if *pressed {
+                                    self.paste.ins_down = true;
+                                    if modifiers.shift {
+                                        fallback_paste = true;
+                                        self.paste.cmd_handled_at = Some(now);
+                                    }
+                                } else {
+                                    self.paste.last_img_at = None;
+                                    let was_normal = std::mem::take(&mut self.paste.ins_down);
+                                    let was_handled = self
+                                        .paste
+                                        .cmd_handled_at
+                                        .take()
+                                        .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                                    let recent_shift = modifiers.shift
+                                        || self
+                                            .paste
+                                            .shift_at
+                                            .is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+                                    if !was_normal && !was_handled && recent_shift {
+                                        fallback_paste = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+        }
+        if fallback_paste
+            && let Some(payload) = crate::clipboard_img::read_clipboard_media()
         {
-            files.push(img_path);
+            match payload {
+                crate::clipboard_img::ClipboardPayload::Files(paths) => files.extend(paths),
+                crate::clipboard_img::ClipboardPayload::ImagePng(png) => pasted_pngs.push(png),
+            }
         }
         if let Some(v) = &self.voice {
-            for (k, path) in files.into_iter().enumerate() {
-                let text = if k == 0 {
+            let mut sent_caption = false;
+            for path in files {
+                let text = if !sent_caption {
+                    sent_caption = true;
                     std::mem::take(&mut draft)
                 } else {
                     String::new()
                 };
                 v.send_file(dest.clone(), path, text);
+            }
+            for png in pasted_pngs {
+                let text = if !sent_caption {
+                    sent_caption = true;
+                    std::mem::take(&mut draft)
+                } else {
+                    String::new()
+                };
+                v.send_bytes(
+                    dest.clone(),
+                    crate::clipboard_img::paste_image_name(),
+                    move || Ok(png),
+                    text,
+                );
+            }
+            for img in pasted_images {
+                let text = if !sent_caption {
+                    sent_caption = true;
+                    std::mem::take(&mut draft)
+                } else {
+                    String::new()
+                };
+                v.send_bytes(
+                    dest.clone(),
+                    crate::clipboard_img::paste_image_name(),
+                    move || {
+                        crate::clipboard_img::encode_color_image_png(&img).ok_or_else(|| {
+                            "Não deu para converter a imagem da área de transferência.".into()
+                        })
+                    },
+                    text,
+                );
             }
         }
         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -895,7 +1057,15 @@ impl App {
                 open_path(path, false);
             }
             if let Some(path) = p.and_then(|p| p.path.clone()) {
+                let mut copied_img = false;
                 r.context_menu(|ui| {
+                    if ui.button("Copiar imagem").clicked() {
+                        if let Some(img) = crate::clipboard_img::decode_file_to_color_image(&path) {
+                            ui.ctx().copy_image(img);
+                            copied_img = true;
+                        }
+                        ui.close();
+                    }
                     if ui.button("Abrir").clicked() {
                         open_path(&path, false);
                         ui.close();
@@ -905,6 +1075,9 @@ impl App {
                         ui.close();
                     }
                 });
+                if copied_img {
+                    self.toasts.push(("Imagem copiada!".into(), Instant::now()));
+                }
             }
             return;
         }

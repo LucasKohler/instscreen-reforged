@@ -309,7 +309,7 @@ impl Bridge {
                     self.enqueue(json!({ "op": "fup_err", "uid": uid, "error": "Envio incompleto." }));
                     return;
                 }
-                voice.send_bytes(Dest::Ch(up.ch), up.name, up.data, up.text);
+                voice.send_bytes(Dest::Ch(up.ch), up.name, move || Ok(up.data), up.text);
                 self.enqueue(json!({ "op": "fup_ok", "uid": up.uid }));
             }
             _ => {}
