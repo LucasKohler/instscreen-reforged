@@ -355,10 +355,8 @@ pub(super) fn channel_row_badge(
         };
         let g = p.layout_no_wrap(txt, FontId::new(11.0, display()), INK);
         let w = (g.size().x + 10.0).max(18.0);
-        let pill = Rect::from_center_size(
-            pos2(r.right() - w / 2.0 - 6.0, r.center().y),
-            vec2(w, 16.0),
-        );
+        let pill =
+            Rect::from_center_size(pos2(r.right() - w / 2.0 - 6.0, r.center().y), vec2(w, 16.0));
         p.rect_filled(pill, 8, ACC);
         p.galley(pill.center() - g.size() / 2.0, g, INK);
     }
@@ -420,10 +418,7 @@ pub(super) fn voice_member(
             "AO VIVO".to_string()
         };
         let w = if n > 0 { 70.0 } else { 50.0 };
-        let pill = Rect::from_min_max(
-            pos2(x - w, r.center().y - 8.0),
-            pos2(x, r.center().y + 8.0),
-        );
+        let pill = Rect::from_min_max(pos2(x - w, r.center().y - 8.0), pos2(x, r.center().y + 8.0));
         p.rect_filled(pill, 3, LIVE);
         p.text(
             pill.center(),
@@ -702,13 +697,7 @@ pub(super) fn sparkline(ui: &egui::Ui, r: Rect, series: &[f32], color: Color32) 
 }
 
 /// A meter in the live transport bar: divider, label over value, sparkline.
-pub(super) fn meter(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: String,
-    series: &[f32],
-    color: Color32,
-) {
+pub(super) fn meter(ui: &mut egui::Ui, label: &str, value: String, series: &[f32], color: Color32) {
     let (d, _) = ui.allocate_exact_size(vec2(1.0, 40.0), Sense::hover());
     ui.painter()
         .vline(d.center().x, d.y_range(), Stroke::new(1.0, LINE));

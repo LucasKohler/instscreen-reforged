@@ -2,8 +2,8 @@
 //! Grid shows every watched screen at once; Focus is one large screen plus a strip of the rest.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, Vec2,
-    pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, Vec2, pos2,
+    vec2,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};

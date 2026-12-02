@@ -101,10 +101,9 @@ impl App {
                         .clicked()
                         && let Some(path) = pick_file()
                     {
-                        let ok = ["png", "jpg", "jpeg", "gif", "bmp", "webp"].iter().any(|e| {
-                            path.extension()
-                                .is_some_and(|x| x.eq_ignore_ascii_case(e))
-                        });
+                        let ok = ["png", "jpg", "jpeg", "gif", "bmp", "webp"]
+                            .iter()
+                            .any(|e| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e)));
                         if ok {
                             self.cfg.avatar = path.display().to_string();
                             self.cfg.save();
@@ -493,14 +492,26 @@ impl App {
 
         ui.label(sb("Atalhos globais", 14.0));
         let shortcuts = [
-            ("Ctrl + Shift + L", "Iniciar ou parar transmissão", self.hotkey_status[0]),
+            (
+                "Ctrl + Shift + L",
+                "Iniciar ou parar transmissão",
+                self.hotkey_status[0],
+            ),
             (
                 "Ctrl + Shift + G",
                 "Jogo em foco (captura janela ativa + áudio e copia o link)",
                 self.hotkey_status[1],
             ),
-            ("Ctrl + Shift + M", "Mutar ou ligar microfone no Servidor", self.hotkey_status[2]),
-            ("Ctrl + Shift + D", "Ensurdecer no Servidor", self.hotkey_status[3]),
+            (
+                "Ctrl + Shift + M",
+                "Mutar ou ligar microfone no Servidor",
+                self.hotkey_status[2],
+            ),
+            (
+                "Ctrl + Shift + D",
+                "Ensurdecer no Servidor",
+                self.hotkey_status[3],
+            ),
             (
                 "Ctrl + Shift + R",
                 "Salvar Instant Replay em MP4",
@@ -553,7 +564,10 @@ impl App {
             self.net_dirty = true;
         }
 
-        ui.label(muted("Brokers MQTT de sinalização (um por linha, wss://…)", 12.5));
+        ui.label(muted(
+            "Brokers MQTT de sinalização (um por linha, wss://…)",
+            12.5,
+        ));
         if ui
             .add(
                 egui::TextEdit::multiline(&mut self.net_brokers_draft)
@@ -613,10 +627,8 @@ impl App {
                 self.net_dirty = false;
                 crate::stun::set_servers(self.cfg.stun_servers.clone());
                 self.cfg.save();
-                self.toasts.push((
-                    "Configurações de rede salvas.".into(),
-                    Instant::now(),
-                ));
+                self.toasts
+                    .push(("Configurações de rede salvas.".into(), Instant::now()));
             }
             if ghost(ui, "Restaurar padrões", 44.0).clicked() {
                 self.cfg.http_port = 8787;
@@ -631,10 +643,8 @@ impl App {
                 self.net_dirty = false;
                 crate::stun::set_servers(vec![]);
                 self.cfg.save();
-                self.toasts.push((
-                    "Rede restaurada para os padrões.".into(),
-                    Instant::now(),
-                ));
+                self.toasts
+                    .push(("Rede restaurada para os padrões.".into(), Instant::now()));
             }
         });
     }

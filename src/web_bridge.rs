@@ -234,7 +234,17 @@ impl Bridge {
             (Some("voice"), Some(voice)) => {
                 let ch = v["ch"].as_u64().map(|c| c as u32);
                 self.in_vc.store(ch.is_some(), Relaxed);
+                if ch.is_none() {
+                    voice.set_stream(vec![]);
+                }
                 voice.set_voice(ch);
+            }
+            (Some("stream"), Some(voice)) => {
+                if self.in_vc.load(Relaxed) {
+                    voice.set_stream(parse_streams(&v["links"]));
+                } else {
+                    voice.set_stream(vec![]);
+                }
             }
             (Some("mute"), Some(voice)) => voice
                 .muted
@@ -277,7 +287,11 @@ impl Bridge {
                 self.upload = Some(WebUpload {
                     uid,
                     ch,
-                    name: if name.is_empty() { "arquivo".into() } else { name },
+                    name: if name.is_empty() {
+                        "arquivo".into()
+                    } else {
+                        name
+                    },
                     expected_size: size as usize,
                     text,
                     data: Vec::with_capacity((size as usize).min(256 * 1024)),
@@ -306,7 +320,9 @@ impl Bridge {
                     return;
                 };
                 if up.uid != uid || up.data.len() != up.expected_size {
-                    self.enqueue(json!({ "op": "fup_err", "uid": uid, "error": "Envio incompleto." }));
+                    self.enqueue(
+                        json!({ "op": "fup_err", "uid": uid, "error": "Envio incompleto." }),
+                    );
                     return;
                 }
                 voice.send_bytes(Dest::Ch(up.ch), up.name, move || Ok(up.data), up.text);
@@ -357,9 +373,10 @@ impl Bridge {
         let st = self.voice.as_ref()?.state();
         self.in_vc.store(st.voice_ch.is_some(), Relaxed);
         let line = |l: &crate::voice::Line| {
-            let embed = l.embed.as_ref().map(|e| {
-                json!({ "u": e.u, "s": e.s, "ti": e.ti, "d": e.d })
-            });
+            let embed = l
+                .embed
+                .as_ref()
+                .map(|e| json!({ "u": e.u, "s": e.s, "ti": e.ti, "d": e.d }));
             let reacts: Vec<Value> = l
                 .reacts
                 .iter()
@@ -555,15 +572,12 @@ impl Bridge {
             match rx.recv_timeout(wait) {
                 Ok(Ev::Packet { data, source, dest }) => {
                     if let Ok(contents) = data.as_slice().try_into() {
-                        let input = Input::Receive(
-                            Instant::now(),
-                            Receive {
-                                proto: Protocol::Udp,
-                                source,
-                                destination: dest,
-                                contents,
-                            },
-                        );
+                        let input = Input::Receive(Instant::now(), Receive {
+                            proto: Protocol::Udp,
+                            source,
+                            destination: dest,
+                            contents,
+                        });
                         if rtc.accepts(&input) {
                             rtc.handle_input(input)?;
                         }
@@ -583,7 +597,9 @@ impl Bridge {
                     rtp += 960;
                 }
                 Ok(Ev::FileReady { id, res }) => self.queue_file_chunks(id, res),
-                Err(RecvTimeoutError::Timeout) => rtc.handle_input(Input::Timeout(Instant::now()))?,
+                Err(RecvTimeoutError::Timeout) => {
+                    rtc.handle_input(Input::Timeout(Instant::now()))?
+                }
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
             if last_push.elapsed() >= Duration::from_millis(300) {
@@ -605,6 +621,32 @@ impl Bridge {
             }
         }
     }
+}
+
+/// Validates stream links sent by a browser member (`op: "stream"`).
+/// Only genuine instScreen viewer links (capped at 4, ≤ 256 chars) are forwarded to the room.
+fn parse_streams(v: &Value) -> Vec<(String, u32)> {
+    let Some(arr) = v.as_array() else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(4) {
+        let (url, n) = match item {
+            Value::String(s) => (s.as_str(), 0u32),
+            Value::Object(m) => (
+                m.get("url").and_then(|u| u.as_str()).unwrap_or(""),
+                m.get("n").and_then(|x| x.as_u64()).unwrap_or(0).min(99) as u32,
+            ),
+            _ => continue,
+        };
+        if url.len() <= 256
+            && crate::viewer::parse_link(url).is_ok()
+            && !out.iter().any(|(u, _)| u == url)
+        {
+            out.push((url.to_string(), n));
+        }
+    }
+    out
 }
 
 const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -633,10 +675,7 @@ pub(crate) fn b64_encode(input: &[u8]) -> String {
 }
 
 pub(crate) fn b64_decode(input: &str) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if !bytes.len().is_multiple_of(4) {
         return None;
     }
@@ -676,6 +715,34 @@ pub(crate) fn b64_decode(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_streams_validates_and_caps() {
+        let v = json!([
+            { "url": "https://eduardotai.github.io/instscreen/#s=room1&t=tok123", "n": 2 },
+            "https://eduardotai.github.io/instscreen/#s=room2&t=tok456",
+            "javascript:alert(1)",
+            "https://example.com/no-token",
+            { "url": "https://eduardotai.github.io/instscreen/#s=room1&t=tok123", "n": 5 },
+        ]);
+        let res = parse_streams(&v);
+        assert_eq!(res.len(), 2);
+        assert_eq!(
+            res[0],
+            (
+                "https://eduardotai.github.io/instscreen/#s=room1&t=tok123".to_string(),
+                2
+            )
+        );
+        assert_eq!(
+            res[1],
+            (
+                "https://eduardotai.github.io/instscreen/#s=room2&t=tok456".to_string(),
+                0
+            )
+        );
+    }
 
     #[test]
     fn base64_roundtrip_and_invalid() {

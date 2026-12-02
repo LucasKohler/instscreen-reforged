@@ -5,6 +5,7 @@
 //! shortcuts & network). Closing the window hides it to the tray (D10, D11).
 
 mod chat;
+mod companion;
 mod modals;
 mod server;
 mod settings;
@@ -54,6 +55,7 @@ enum Cmd {
     SaveReplay,
     Show,
     Quit,
+    Companion(crate::companion::Request),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,6 +239,11 @@ pub struct App {
     update_err: Option<String>,
     /// Tracks chat Ctrl+V / Shift+Insert paste events across frames.
     pub(super) paste: PasteTracker,
+    /// Local loopback bridge (`127.0.0.1:17879`) for browser pages to use the native GPU encoder.
+    _companion: Option<crate::companion::CompanionServer>,
+    /// Pending browser pairing consent dialog: (origin, reply channel).
+    pub(super) companion_pair:
+        Option<(String, std::sync::mpsc::SyncSender<Result<String, String>>)>,
 }
 
 /// Tracks Ctrl+V / Shift+Insert paste state across frames so we catch both `Event::PasteImage`
@@ -339,6 +346,7 @@ impl App {
             hk_deaf.id(),
             hk_clip.id(),
         );
+        let (t4, c4) = (tx.clone(), ctx.clone());
         let (t3, c3) = (tx, ctx);
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
             if e.state != HotKeyState::Pressed {
@@ -370,6 +378,12 @@ impl App {
         }
         let net_brokers_draft = cfg.brokers.join("\n");
         let net_stun_draft = cfg.stun_servers.join("\n");
+        let companion = crate::companion::CompanionServer::start(&cfg.viewer_url, move |req| {
+            let _ = t4.send(Cmd::Companion(req));
+            c4.request_repaint();
+        })
+        .map_err(|e| eprintln!("[companion] {e:#}"))
+        .ok();
         let mut app = Self {
             gpu: None,
             cfg,
@@ -472,6 +486,8 @@ impl App {
             updating: None,
             update_err: None,
             paste: PasteTracker::default(),
+            _companion: companion,
+            companion_pair: None,
         };
         crate::audio::set_devices(&app.cfg.mic_device, &app.cfg.out_device);
         crate::stun::set_servers(app.cfg.stun_servers.clone());
@@ -953,7 +969,7 @@ impl App {
         }
     }
 
-    fn set_window_visible(&mut self, ctx: &egui::Context, v: bool) {
+    pub(super) fn set_window_visible(&mut self, ctx: &egui::Context, v: bool) {
         self.hidden = !v;
         if !v {
             self.stop_all_watches(ctx);
@@ -1395,11 +1411,15 @@ impl eframe::App for App {
                 Cmd::Show => self.set_window_visible(ctx, true),
                 Cmd::Quit => {
                     self.quitting = true;
+                    if let Some((_, tx)) = self.companion_pair.take() {
+                        let _ = tx.send(Err("O app foi fechado.".into()));
+                    }
                     self.stop_all();
                     self.watches.clear();
                     self.leave_voice();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                Cmd::Companion(req) => self.handle_companion(ctx, req),
             }
         }
         if let Some(msg) = self.replay_msg.lock().unwrap().take() {
@@ -1626,6 +1646,7 @@ impl eframe::App for App {
                 }
             });
         self.add_watch_window(ui.ctx());
+        self.companion_pair_dialog(ui.ctx());
         self.toasts(ui.ctx());
     }
 }

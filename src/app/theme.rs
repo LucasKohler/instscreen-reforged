@@ -121,8 +121,14 @@ pub fn window_icon() -> egui::IconData {
 pub(super) fn fonts(ctx: &egui::Context) {
     let mut f = egui::FontDefinitions::default();
     for (key, bytes) in [
-        ("ui", &include_bytes!("../../assets/fonts/Archivo-Regular.ttf")[..]),
-        ("sb", &include_bytes!("../../assets/fonts/Archivo-SemiBold.ttf")[..]),
+        (
+            "ui",
+            &include_bytes!("../../assets/fonts/Archivo-Regular.ttf")[..],
+        ),
+        (
+            "sb",
+            &include_bytes!("../../assets/fonts/Archivo-SemiBold.ttf")[..],
+        ),
         (
             "disp",
             &include_bytes!("../../assets/fonts/ArchivoSemiExpanded-Bold.ttf")[..],
@@ -189,16 +195,12 @@ pub(super) fn rich(text: &str, size: f32, color: Color32) -> egui::text::LayoutJ
         } else {
             semibold()
         };
-        j.append(
-            &c.to_string(),
-            0.0,
-            egui::TextFormat {
-                font_id: FontId::new(size, family),
-                color,
-                valign: egui::Align::Center,
-                ..Default::default()
-            },
-        );
+        j.append(&c.to_string(), 0.0, egui::TextFormat {
+            font_id: FontId::new(size, family),
+            color,
+            valign: egui::Align::Center,
+            ..Default::default()
+        });
     }
     j
 }

@@ -230,9 +230,8 @@ impl App {
                 self.measuring = Some(rx);
                 let ctx = ui.ctx().clone();
                 std::thread::spawn(move || {
-                    let _ = tx.send(
-                        crate::netcheck::measure_upload_mbps().map_err(|e| e.to_string()),
-                    );
+                    let _ =
+                        tx.send(crate::netcheck::measure_upload_mbps().map_err(|e| e.to_string()));
                     ctx.request_repaint();
                 });
             }
@@ -555,7 +554,9 @@ impl App {
                         self.show_share(i);
                     }
                     if ghost(ui, "\u{E710}  Adicionar tela", 30.0)
-                        .on_hover_text("Transmitir mais um monitor, janela ou câmera ao mesmo tempo")
+                        .on_hover_text(
+                            "Transmitir mais um monitor, janela ou câmera ao mesmo tempo",
+                        )
                         .clicked()
                     {
                         let ctx = ui.ctx().clone();

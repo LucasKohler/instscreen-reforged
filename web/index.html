@@ -400,6 +400,7 @@ atraso ~40 ms</div>
       <ol class="steps" id="errSteps"></ol>
       <div class="row">
         <button class="btn primary" id="retryBtn" type="button">Tentar de novo</button>
+        <a class="btn" id="broadcastBtn" href="transmitir.html">Transmitir tela ou câmera</a>
         <button class="btn" id="copyDiag" type="button">Copiar diagnóstico</button>
       </div>
       <details class="muted"><summary>Detalhes técnicos</summary><pre id="errDetails"></pre></details>
@@ -447,6 +448,7 @@ function cleanup() {
   if (pc) { pc.onconnectionstatechange = null; pc.close(); pc = null; }
 }
 
+if (!window.isSecureContext) $("broadcastBtn").hidden = true;
 if (!TOKEN) {
   fail("Link incompleto", "Este link não tem o código da sala. Peça o link de novo para quem transmite (botão Copiar).", [], "hash sem t=");
 } else {

@@ -1,7 +1,9 @@
 //! Chat pane inside "Servidor": channel/DM headers, virtualized messages, composer,
 //! attachments (respecting `auto_load_images`), link embeds, and inline chat video player.
 
-use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, pos2, vec2,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -361,10 +363,8 @@ impl App {
         // egui-winit intercepts Ctrl+V on key-down and emits Event::PasteImage (for PNG/DIBV5)
         // instead of Event::Key::V, or emits nothing on key-down for CF_HDROP (Explorer files)
         // while still emitting Key::V released=false on key-up.
-        let modal_open = self.show_settings
-            || self.go_live
-            || self.devices.is_some()
-            || self.card.is_some();
+        let modal_open =
+            self.show_settings || self.go_live || self.devices.is_some() || self.card.is_some();
         let can_paste = r.has_focus()
             || (!modal_open && self.editing.is_none() && !ui.ctx().egui_wants_keyboard_input());
         let mut pasted_images: Vec<Arc<egui::ColorImage>> = Vec::new();
@@ -422,16 +422,14 @@ impl App {
                                 } else {
                                     self.paste.last_img_at = None;
                                     let was_normal = std::mem::take(&mut self.paste.v_down);
-                                    let was_handled = self
-                                        .paste
-                                        .cmd_handled_at
-                                        .take()
-                                        .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                                    let was_handled =
+                                        self.paste.cmd_handled_at.take().is_some_and(|t| {
+                                            t.elapsed() < Duration::from_millis(1500)
+                                        });
                                     let recent_ctrl = modifiers.command
-                                        || self
-                                            .paste
-                                            .ctrl_at
-                                            .is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+                                        || self.paste.ctrl_at.is_some_and(|t| {
+                                            t.elapsed() < Duration::from_millis(600)
+                                        });
                                     if !was_normal && !was_handled && recent_ctrl {
                                         fallback_paste = true;
                                     }
@@ -447,16 +445,14 @@ impl App {
                                 } else {
                                     self.paste.last_img_at = None;
                                     let was_normal = std::mem::take(&mut self.paste.ins_down);
-                                    let was_handled = self
-                                        .paste
-                                        .cmd_handled_at
-                                        .take()
-                                        .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                                    let was_handled =
+                                        self.paste.cmd_handled_at.take().is_some_and(|t| {
+                                            t.elapsed() < Duration::from_millis(1500)
+                                        });
                                     let recent_shift = modifiers.shift
-                                        || self
-                                            .paste
-                                            .shift_at
-                                            .is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+                                        || self.paste.shift_at.is_some_and(|t| {
+                                            t.elapsed() < Duration::from_millis(600)
+                                        });
                                     if !was_normal && !was_handled && recent_shift {
                                         fallback_paste = true;
                                     }
@@ -468,9 +464,7 @@ impl App {
                 }
             });
         }
-        if fallback_paste
-            && let Some(payload) = crate::clipboard_img::read_clipboard_media()
-        {
+        if fallback_paste && let Some(payload) = crate::clipboard_img::read_clipboard_media() {
             match payload {
                 crate::clipboard_img::ClipboardPayload::Files(paths) => files.extend(paths),
                 crate::clipboard_img::ClipboardPayload::ImagePng(png) => pasted_pngs.push(png),
@@ -593,8 +587,7 @@ impl App {
                         ui.label(muted("Enter salva · Esc cancela", 11.0));
                     }
                     if save {
-                        if let (Some((seq, dm, text)), Some(v)) =
-                            (self.editing.take(), &self.voice)
+                        if let (Some((seq, dm, text)), Some(v)) = (self.editing.take(), &self.voice)
                             && text.trim() != m.text
                         {
                             v.edit(seq, dm, &text);
@@ -625,11 +618,7 @@ impl App {
                                     egui::Button::new(
                                         RichText::new(format!("{e} {}", who.len())).size(13.0),
                                     )
-                                    .fill(if mine {
-                                        ACC.gamma_multiply(0.25)
-                                    } else {
-                                        S2
-                                    })
+                                    .fill(if mine { ACC.gamma_multiply(0.25) } else { S2 })
                                     .stroke(Stroke::new(1.0, if mine { ACC } else { LINE }))
                                     .corner_radius(10),
                                 )
@@ -664,26 +653,31 @@ impl App {
             }
             return;
         }
-        ui.painter()
-            .rect_filled(rect.expand2(vec2(4.0, 1.0)), 4, Color32::from_white_alpha(4));
-        let button = |ui: &mut egui::Ui,
-                      b: Rect,
-                      k: usize,
-                      text: &str,
-                      font: FontId,
-                      color: Color32| {
-            let r = ui.interact(b, ui.make_persistent_id(("msg-tool", key, k)), Sense::click());
-            if r.hovered() {
-                ui.painter().rect_filled(b.shrink(2.0), 4, S3);
-            }
-            ui.painter()
-                .text(b.center(), Align2::CENTER_CENTER, text, font, color);
-            r.on_hover_cursor(egui::CursorIcon::PointingHand)
-        };
+        ui.painter().rect_filled(
+            rect.expand2(vec2(4.0, 1.0)),
+            4,
+            Color32::from_white_alpha(4),
+        );
+        let button =
+            |ui: &mut egui::Ui, b: Rect, k: usize, text: &str, font: FontId, color: Color32| {
+                let r = ui.interact(
+                    b,
+                    ui.make_persistent_id(("msg-tool", key, k)),
+                    Sense::click(),
+                );
+                if r.hovered() {
+                    ui.painter().rect_filled(b.shrink(2.0), 4, S3);
+                }
+                ui.painter()
+                    .text(b.center(), Align2::CENTER_CENTER, text, font, color);
+                r.on_hover_cursor(egui::CursorIcon::PointingHand)
+            };
         if picking {
             let w = 34.0 * crate::community::REACTIONS.len() as f32;
-            let bar =
-                Rect::from_min_size(pos2(rect.right() - w - 6.0, rect.top() - 4.0), vec2(w, 32.0));
+            let bar = Rect::from_min_size(
+                pos2(rect.right() - w - 6.0, rect.top() - 4.0),
+                vec2(w, 32.0),
+            );
             ui.painter().rect_filled(bar, 6, S2);
             ui.painter()
                 .rect_stroke(bar, 6, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
@@ -712,8 +706,10 @@ impl App {
         .flatten()
         .collect();
         let w = 32.0 * tools.len() as f32;
-        let bar =
-            Rect::from_min_size(pos2(rect.right() - w - 6.0, rect.top() - 4.0), vec2(w, 28.0));
+        let bar = Rect::from_min_size(
+            pos2(rect.right() - w - 6.0, rect.top() - 4.0),
+            vec2(w, 28.0),
+        );
         ui.painter().rect_filled(bar, 6, S2);
         ui.painter()
             .rect_stroke(bar, 6, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
@@ -726,8 +722,8 @@ impl App {
             } else {
                 tip
             };
-            let r = button(ui, b, 100 + i, glyph, FontId::new(14.0, icons()), color)
-                .on_hover_text(tip);
+            let r =
+                button(ui, b, 100 + i, glyph, FontId::new(14.0, icons()), color).on_hover_text(tip);
             if !r.clicked() {
                 continue;
             }
@@ -830,11 +826,8 @@ impl App {
                 match tex {
                     Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                     None => {
-                        *tex = Some(ctx.load_texture(
-                            "video-chat",
-                            img,
-                            egui::TextureOptions::LINEAR,
-                        ))
+                        *tex =
+                            Some(ctx.load_texture("video-chat", img, egui::TextureOptions::LINEAR))
                     }
                 }
             }
