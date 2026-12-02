@@ -30,6 +30,7 @@ function mNext(st) {
 function mqttOpen(url, topics) {
   return new Promise((resolve, reject) => {
     let settled = false, subIdx = 0;
+    const topicList = Array.isArray(topics) ? topics : [topics];
     const ok = v => { if (!settled) { settled = true; clearTimeout(t); resolve(v); } };
     const err = e => { if (!settled) { settled = true; clearTimeout(t); try { ws.close(); } catch {} reject(e); } };
     const ws = new WebSocket(url, "mqtt"); ws.binaryType = "arraybuffer";
@@ -43,10 +44,11 @@ function mqttOpen(url, topics) {
       while ((p = mNext(st))) {
         if (p.type === 2) {
           if (p.body.length < 2 || p.body[1] !== 0) return err(new Error("connack " + (p.body[1] ?? "?")));
-          ws.send(mSub(subIdx + 1, topics[subIdx]));
+          ws.send(mSub(subIdx + 1, topicList[subIdx]));
         } else if (p.type === 9) {
+          if (settled) continue;
           if (p.body.length >= 3 && p.body[2] === 0x80) return err(new Error("suback refused"));
-          if (++subIdx < topics.length) ws.send(mSub(subIdx + 1, topics[subIdx]));
+          if (++subIdx < topicList.length) ws.send(mSub(subIdx + 1, topicList[subIdx]));
           else ok(st);
         } else if (p.type === 3 && st.onpub) {
           if (p.body.length < 2) continue;
@@ -138,7 +140,8 @@ window.relayHost = async (room, token, onOffer, customBrokers) => {
   const extra = (customBrokers || []).filter(u => typeof u === "string" && /^wss:\/\/\S+$/.test(u));
   const list = extra.length ? extra : BROKERS;
   const key = await relayKey(token);
-  const tH = `instscreen/v1/${room}/h`;
+  const tH1 = `instscreen/v1/${room}/h`;
+  const utcDay = () => Math.floor(Date.now() / 1000 / 86400);
   const seen = [];
   const state = { stopped: false, conns: new Map(), timers: [], errs: new Map() };
 
@@ -148,16 +151,28 @@ window.relayHost = async (room, token, onOffer, customBrokers) => {
       while (!state.stopped) {
         let c = null, ping = null;
         try {
-          c = await mqttOpen(url, tH);
+          let subDay = utcDay(), subPid = 4;
+          const tagToday = await topicTagV2(token, subDay);
+          const tagPrev = await topicTagV2(token, Math.max(0, subDay - 1));
+          const topics = [`instscreen/v2/${tagToday}/h`, `instscreen/v2/${tagPrev}/h`, tH1];
+          c = await mqttOpen(url, topics);
           if (state.stopped) { try { c.ws.close(); } catch {} return; }
           const openedAt = Date.now();
           state.conns.set(url, c);
-          ping = setInterval(() => {
+          ping = setInterval(async () => {
+            if (c.ws.readyState !== 1) return;
+            const curDay = utcDay();
+            if (curDay !== subDay) {
+              subDay = curDay;
+              const tag = await topicTagV2(token, subDay);
+              if (c.ws.readyState === 1) try { c.ws.send(mSub(subPid++, `instscreen/v2/${tag}/h`)); } catch {}
+            }
             if (c.ws.readyState === 1) try { c.ws.send(new Uint8Array([0xC0, 0x00])); } catch {}
           }, 20000);
-          c.onpub = async payload => {
+          c.onpub = async (pubTopic, payload) => {
             if (state.stopped) return;
-            const plain = await unseal(key, payload);
+            const isV2 = pubTopic.startsWith("instscreen/v2/");
+            const plain = await unseal(key, payload, isV2 ? pubTopic : null);
             if (!plain) return;
             let env;
             try { env = JSON.parse(td.decode(plain)); } catch { return; }
@@ -176,8 +191,10 @@ window.relayHost = async (room, token, onOffer, customBrokers) => {
             }
             if (state.stopped) return;
             const reply = { ts: Math.floor(Date.now() / 1000), status: res && res.error ? 409 : 200, res };
-            const sealed = await seal(key, te.encode(JSON.stringify(reply)));
-            const tV = `instscreen/v1/${room}/v/${env.v}`;
+            const tV = isV2
+              ? `${pubTopic.replace(/\/h$/, "")}/v/${env.v}`
+              : `instscreen/v1/${room}/v/${env.v}`;
+            const sealed = await seal(key, te.encode(JSON.stringify(reply)), isV2 ? tV : null);
             for (const conn of state.conns.values()) {
               if (conn.ws.readyState === 1) {
                 try { conn.ws.send(mPub(tV, sealed)); } catch {}
