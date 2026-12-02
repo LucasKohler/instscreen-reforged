@@ -128,14 +128,15 @@ Não há `package.json` nem passo de build. A pasta `web/` é HTML/JS estático:
 
 | Arquivo | Função |
 |---|---|
-| `web/index.html` | Player da transmissão (WebRTC no navegador). |
+| `web/index.html` | Landing (sem fragmento) e player da transmissão (`#s=` / `#t=`). |
+| `web/landing.css` | Estilo da landing; só é pedido quando não há fragmento de sala. |
 | `web/servidor.html` | UI do servidor (texto + voz) para quem não instalou o app. |
 | `web/relay.js` | Sinalização MQTT-over-WebSocket, a mesma do `src/relay.rs`. |
 
 **Como roda de verdade**
 
 - **Rede local:** o próprio `instscreen.exe` serve `index.html` e `relay.js` por HTTP (`tiny_http`, porta padrão 8787, `src/signal.rs`). O link LAN aponta para o PC de quem transmite.
-- **Internet:** o host está atrás de CGNAT e não consegue servir HTTP para fora. A página pública é o GitHub Pages em `https://eduardotai.github.io/instscreen/`. O workflow `.github/workflows/pages.yml` publica a pasta `web/` a cada push em `master` que altere `web/**` (em **Settings → Pages**, Source = GitHub Actions). A mídia **não** passa pelo GitHub: só a página estática. SDP/ICE vai cifrado pelos brokers MQTT; vídeo e áudio vão P2P.
+- **Internet:** o host está atrás de CGNAT e não consegue servir HTTP para fora. A página pública é `https://instscreen.com.br/` (GitHub Pages; o endereço antigo `https://eduardotai.github.io/instscreen/` continua abrindo). O workflow `.github/workflows/pages.yml` publica a pasta `web/` a cada push em `master` que altere `web/**` (em **Settings → Pages**, Source = GitHub Actions). A mídia **não** passa pelo GitHub: só a página estática. SDP/ICE vai cifrado pelos brokers MQTT; vídeo e áudio vão P2P.
 
 Para apontar o link de internet para outro host, troque `viewer_url` em `%APPDATA%\instScreen\config.json` (e, se for o caso, o campo equivalente na página).
 
@@ -152,7 +153,7 @@ Seu PC: WGC → textura D3D11 → conversão NV12 na GPU → encoder H.264 de ha
                                                               str0m (WebRTC) → N amigos (P2P, DTLS-SRTP)
 Sinalização (só SDP/ICE, AES-256-GCM): LAN = HTTP do próprio app;
                                        internet = 3 brokers MQTT públicos via WebSocket.
-Página do viewer: web/index.html (app na LAN, GitHub Pages na internet).
+Página do viewer: web/index.html (app na LAN, https://instscreen.com.br/ na internet).
 Página do servidor: web/servidor.html. Sinalização compartilhada: web/relay.js.
 Viewer nativo (aba Assistir): mesma sinalização → str0m → decoder H.264 do Windows
                               (Media Foundation, NV12) → shader na GPU (egui/OpenGL);
@@ -216,7 +217,7 @@ Issues e PRs em [eduardotai/instscreen](https://github.com/eduardotai/instscreen
 
 1. Fork e branch a partir de `master`.
 2. App nativo: Windows + `cargo test --release --locked` (é o que o CI roda). `cargo fmt` / `clippy` ainda não estão no workflow.
-3. Páginas web: edite `web/index.html`, `web/servidor.html` e `web/relay.js`. Não há toolchain JS. O `include_str!` em `src/signal.rs` embute o HTML no `.exe` — mude os dois lados se o protocolo de sinalização mudar.
+3. Páginas web: edite `web/index.html` (landing + viewer), `web/landing.css`, `web/servidor.html` e `web/relay.js`. Não há toolchain JS. O `include_str!` em `src/signal.rs` embute o HTML no `.exe` — mude os dois lados se o protocolo de sinalização mudar. Links de compartilhamento continuam `…/#s=…&t=…` (e LAN `http://ip:porta/#t=`); o fragmento escolhe landing vs viewer no mesmo `index.html`.
 4. Métricas novas: protocolo em METRICS.md; CSVs em `bench/results/`. Não invente números no README.
 5. Backlog conhecido: [IMPROVEMENTS.md](IMPROVEMENTS.md).
 

@@ -74,7 +74,20 @@ main{display:flex;flex-direction:column;min-width:0;min-height:0}
 .embed p{margin:4px 0 0;color:var(--mut);font-size:12.5px}
 .reacts{display:flex;gap:5px;flex-wrap:wrap;margin-top:4px}
 .react{padding:1px 7px;border-radius:10px;background:var(--s2);border:1px solid var(--line);font-size:12px;color:var(--tx)}
-.compose{padding:10px 20px 16px}
+.att-img{display:block;max-width:min(360px,100%);max-height:280px;border-radius:8px;margin-top:6px;cursor:pointer;border:1px solid var(--line)}
+.att-vid{display:block;max-width:min(440px,100%);max-height:300px;border-radius:8px;margin-top:6px;background:#000;border:1px solid var(--line)}
+.att-card{margin-top:6px;padding:10px 12px;border-radius:8px;background:var(--s1);border:1px solid var(--line);max-width:400px;display:flex;align-items:center;gap:10px}
+.att-card .meta{min-width:0;flex:1}
+.att-card .meta b{display:block;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.att-card .meta small{color:var(--mut);font-size:11.5px}
+.att-card .btn{height:30px;padding:0 10px;font-size:12px;flex:none}
+.compose{padding:10px 20px 16px;display:flex;flex-direction:column;gap:6px}
+.compose-row{display:flex;gap:8px;align-items:center}
+.compose-row .btn{height:44px;padding:0 12px;flex:none}
+.up-bar{font-size:12px;color:var(--acc-hi);display:flex;align-items:center;gap:8px}
+main.drop-active{outline:2px dashed var(--acc);outline-offset:-8px}
+.lightbox{position:fixed;inset:0;background:rgba(10,11,13,.88);display:grid;place-items:center;padding:24px;z-index:50;cursor:zoom-out}
+.lightbox img{max-width:94vw;max-height:90vh;border-radius:8px;box-shadow:0 20px 60px rgba(0,0,0,.7)}
 .mem{display:flex;align-items:center;gap:8px;margin:7px 0}
 .mem small{display:block;color:var(--mut);font-size:11.5px;line-height:1.25}
 /* share bar + modal */
@@ -150,7 +163,14 @@ select.field{width:100%;height:40px;padding:0 10px;border-radius:8px;border:1px 
       <span class="st"><i class="dot" id="stDot"></i><span id="stTxt">Conectado</span></span></div>
     <div id="liveBars"></div>
     <div class="msgs" id="msgs" aria-live="polite"></div>
-    <form class="compose" id="compose"><input id="draft" class="field" maxlength="450" autocomplete="off" aria-label="Mensagem"></form>
+    <form class="compose" id="compose">
+      <div id="upBar" class="up-bar" hidden></div>
+      <div class="compose-row">
+        <button class="btn" id="attachBtn" type="button" title="Enviar arquivo ou foto (até 25 MB)">📎</button>
+        <input id="filePick" type="file" hidden>
+        <input id="draft" class="field" maxlength="450" autocomplete="off" aria-label="Mensagem">
+      </div>
+    </form>
   </main>
   <aside class="col right" aria-label="Membros"><div class="label" id="onlineLbl">ONLINE</div><div id="members"></div></aside>
 </div>
@@ -231,6 +251,7 @@ select.field{width:100%;height:40px;padding:0 10px;border-radius:8px;border:1px 
     <p id="shareErr" class="muted" style="margin:0;color:var(--warn)" hidden></p>
   </div>
 </div>
+<div id="lightbox" class="lightbox" hidden><img id="lightImg" alt=""></div>
 <audio id="remote" autoplay></audio>
 <script src="relay.js"></script>
 <script src="broadcast.js"></script>
@@ -247,6 +268,113 @@ let pc = null, dc = null, sender = null, micTrack = null, st = null, sel = 0, li
 let wantVc = null, wantMuted = false, deaf = false, mutedBeforeDeaf = false, vol = 1.0;
 let connTimer = null, retryTimer = null, retries = 0, everLive = false;
 let sideKey = "", memKey = "", drawn = "", unread = {};
+const fileCache = Object.create(null);
+let uploading = false;
+const MAX_WEB_FILE = 25 * 1024 * 1024;
+
+function fmtSize(b) {
+  if (b < 1024) return b + " B";
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
+  return (b / (1024 * 1024)).toFixed(1) + " MB";
+}
+function guessMime(name) {
+  const ext = (name || "").split(".").pop().toLowerCase();
+  return ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime" })[ext] || "application/octet-stream";
+}
+function b64ToBytes(b64) {
+  const bin = atob(b64), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function bytesToB64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+function triggerDownload(url, name) {
+  const a = document.createElement("a");
+  a.href = url; a.download = name || "arquivo";
+  document.body.append(a); a.click(); a.remove();
+}
+function requestFile(f, autoDownload, redraw) {
+  let entry = fileCache[f.id];
+  if (entry && (entry.state === "loading" || entry.state === "done")) {
+    if (entry.state === "done" && autoDownload) triggerDownload(entry.url, f.name);
+    return;
+  }
+  fileCache[f.id] = { state: "loading", parts: [], total: 0, got: 0, url: null, err: null, name: f.name, autoDownload: !!autoDownload };
+  send({ op: "fget", id: f.id, name: f.name, size: f.size });
+  if (redraw) {
+    rev++;
+    drawMsgs(false, false);
+  }
+}
+function onFileData(msg) {
+  const entry = fileCache[msg.id];
+  if (!entry || entry.state !== "loading") return;
+  entry.total = msg.n || 1;
+  if (!entry.parts[msg.i]) {
+    entry.parts[msg.i] = b64ToBytes(msg.b64 || "");
+    entry.got++;
+  }
+  if (entry.got >= entry.total) {
+    const blob = new Blob(entry.parts, { type: guessMime(entry.name) });
+    entry.parts = [];
+    entry.url = URL.createObjectURL(blob);
+    entry.state = "done";
+    if (entry.autoDownload) triggerDownload(entry.url, entry.name);
+  }
+  rev++;
+  drawMsgs(false, false);
+}
+function onFileErr(msg) {
+  const entry = fileCache[msg.id] || (fileCache[msg.id] = {});
+  entry.state = "err";
+  entry.err = msg.error || "Não deu para baixar.";
+  rev++;
+  drawMsgs(false, false);
+}
+function setUpBar(text, isErr) {
+  const bar = $("upBar");
+  if (!text) { bar.hidden = true; bar.textContent = ""; return; }
+  bar.hidden = false;
+  bar.style.color = isErr ? "var(--warn)" : "var(--acc-hi)";
+  bar.textContent = text;
+}
+async function uploadFile(file) {
+  if (!file || !sel || !dc || dc.readyState !== "open" || uploading) return;
+  if (file.size === 0 || file.size > MAX_WEB_FILE) {
+    setUpBar("Arquivo vazio ou maior que 25 MB.", true);
+    setTimeout(() => setUpBar(""), 4000);
+    return;
+  }
+  uploading = true;
+  const uid = Math.random().toString(36).slice(2, 12);
+  const name = (file.name && file.name.trim()) || ("imagem-" + Date.now() + ".png");
+  const text = $("draft").value.trim();
+  $("draft").value = "";
+  try {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    send({ op: "fup_start", uid, ch: sel, name, size: buf.length, text });
+    const CHUNK = 12 * 1024;
+    for (let off = 0; off < buf.length; off += CHUNK) {
+      if (!dc || dc.readyState !== "open") throw new Error("Conexão encerrada.");
+      while (dc.bufferedAmount > 256 * 1024) {
+        await new Promise(r => setTimeout(r, 25));
+      }
+      const slice = buf.subarray(off, Math.min(off + CHUNK, buf.length));
+      send({ op: "fup_chunk", uid, b64: bytesToB64(slice) });
+      const pct = Math.min(99, Math.round(((off + slice.length) / buf.length) * 100));
+      setUpBar(`Enviando ${name} (${pct}%)…`);
+    }
+    send({ op: "fup_end", uid });
+    setUpBar(`Finalizando ${name}…`);
+  } catch (err) {
+    uploading = false;
+    setUpBar("Erro ao enviar: " + (err && err.message || "falha"), true);
+    setTimeout(() => setUpBar(""), 4000);
+  }
+}
 
 function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch { return null; } }
 function auth() {
@@ -337,6 +465,10 @@ async function connect() {
     try {
       const msg = JSON.parse(e.data);
       if (msg.op === "error") { everLive = false; return fail(msg.text || "Não foi possível entrar."); }
+      if (msg.op === "fdata") return onFileData(msg);
+      if (msg.op === "ferr") return onFileErr(msg);
+      if (msg.op === "fup_ok") { uploading = false; setUpBar(""); return; }
+      if (msg.op === "fup_err") { uploading = false; setUpBar(msg.error || "Erro ao enviar anexo.", true); setTimeout(() => setUpBar(""), 4000); return; }
       render(msg);
     } catch {}
   };
@@ -446,6 +578,34 @@ $("compose").onsubmit = e => {
   if (t && sel) send({ op: "post", ch: sel, text: t });
   $("draft").value = "";
 };
+$("attachBtn").onclick = () => $("filePick").click();
+$("filePick").onchange = e => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (f) uploadFile(f);
+};
+$("lightbox").onclick = () => { $("lightbox").hidden = true; $("lightImg").src = ""; };
+window.addEventListener("keydown", e => { if (e.key === "Escape" && !$("lightbox").hidden) { $("lightbox").hidden = true; $("lightImg").src = ""; } });
+window.addEventListener("paste", e => {
+  if ($("app").hidden) return;
+  const items = e.clipboardData && e.clipboardData.items;
+  if (!items) return;
+  for (const it of items) {
+    if (it.kind === "file") {
+      const f = it.getAsFile();
+      if (f) { e.preventDefault(); uploadFile(f); break; }
+    }
+  }
+});
+const mainEl = document.querySelector("main");
+mainEl.addEventListener("dragover", e => { e.preventDefault(); mainEl.classList.add("drop-active"); });
+mainEl.addEventListener("dragleave", () => mainEl.classList.remove("drop-active"));
+mainEl.addEventListener("drop", e => {
+  e.preventDefault();
+  mainEl.classList.remove("drop-active");
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) uploadFile(f);
+});
 
 function updateControls() {
   const smuted = !!(st && st.me && st.me.smute);
@@ -572,7 +732,10 @@ function drawMsgs(forceScroll, gotForSel) {
   if (!mine.length && ch) { box.append(el("h2", "", "Bem-vindo a #" + ch.name), el("p", "muted", "Este é o começo do canal.")); }
   let prev = null;
   for (const l of mine) {
-    let t = l.file ? `📎 ${l.file} (abra no app para ver)` + (l.text ? "\n" + l.text : "") : (l.text || "");
+    let t = l.text || "";
+    if (typeof l.file === "string") {
+      t = `📎 ${l.file} (abra no app para ver)` + (t ? "\n" + t : "");
+    }
     if (l.edited && t) t += " (editado)";
     const grouped = prev && prev.uid === l.uid && l.ts - prev.ts < 300;
     let body;
@@ -588,6 +751,45 @@ function drawMsgs(forceScroll, gotForSel) {
       row.append(avatar(l.name, "big"), body); box.append(row);
     }
     if (t) body.append(txt("txt", t));
+    if (l.file && typeof l.file === "object" && l.file.id) {
+      const f = l.file;
+      const entry = fileCache[f.id];
+      if (f.img && !entry && f.size <= 5 * 1024 * 1024) {
+        requestFile(f, false, false);
+      }
+      const cur = fileCache[f.id];
+      if (cur && cur.state === "done" && f.img) {
+        const img = el("img", "att-img");
+        img.src = cur.url; img.alt = f.name; img.title = `${f.name} · ${fmtSize(f.size)} · clique para ampliar`;
+        img.onclick = () => { $("lightImg").src = cur.url; $("lightbox").hidden = false; };
+        body.append(img);
+      } else if (cur && cur.state === "done" && f.vid) {
+        const vid = el("video", "att-vid");
+        vid.src = cur.url; vid.controls = true; vid.preload = "metadata";
+        body.append(vid);
+      } else {
+        const card = el("div", "att-card");
+        const meta = el("div", "meta");
+        meta.append(el("b", "", (f.img ? "🖼 " : f.vid ? "🎬 " : "📎 ") + f.name));
+        let sub = fmtSize(f.size);
+        if (cur && cur.state === "loading") sub += cur.total ? ` · baixando ${Math.round((cur.got / cur.total) * 100)}%…` : " · baixando…";
+        else if (cur && cur.state === "err") sub = cur.err;
+        meta.append(el("small", "", sub));
+        card.append(meta);
+        if (!cur || cur.state === "err") {
+          const btn = el("button", "btn", f.vid ? "Carregar vídeo" : f.img ? "Carregar foto" : "Baixar");
+          btn.type = "button";
+          btn.onclick = () => requestFile(f, !f.img && !f.vid, true);
+          card.append(btn);
+        } else if (cur.state === "done") {
+          const btn = el("button", "btn", "Salvar");
+          btn.type = "button";
+          btn.onclick = () => triggerDownload(cur.url, f.name);
+          card.append(btn);
+        }
+        body.append(card);
+      }
+    }
     if (l.embed && safeHttp(l.embed.u)) {
       const card = el("div", "embed");
       if (l.embed.s) card.append(el("small", "", l.embed.s));
