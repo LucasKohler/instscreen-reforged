@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod capture;
 mod clip;
+mod clipboard_img;
 mod community;
 mod config;
 mod decoder;
@@ -18,6 +19,7 @@ mod playback;
 mod preview;
 mod prio;
 mod relay;
+mod replay;
 mod rtc;
 mod session;
 mod signal;
@@ -119,8 +121,8 @@ fn bench(a: &Args) -> Result<()> {
     let out = a.get("--out").unwrap_or("teste.h264").to_string();
     let gpu = Arc::new(gpu::Gpu::new()?);
     let mut file = std::io::BufWriter::new(std::fs::File::create(&out)?);
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let pipe = VideoPipeline::start(gpu, &src, p, move |f| {
+    let (tx, rx) = std::sync::mpsc::channel::<Arc<[u8]>>();
+    let pipe = VideoPipeline::start(gpu, &src, p, true, move |f| {
         let _ = tx.send(f.data.clone());
     })?;
     println!(
@@ -219,6 +221,8 @@ fn serve(a: &Args) -> Result<()> {
             })
         },
         stats_csv: a.get("--stats-csv").map(String::from),
+        cursor: app_cfg.cursor,
+        replay_secs: app_cfg.replay_secs,
     };
     println!("áudio: {}", cfg.audio.label());
     let s = session::Session::start(gpu, cfg)?;

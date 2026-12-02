@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::community::{hex, unhex};
-use crate::relay::{open, seal};
+use crate::relay::Cipher;
 
 pub const CHUNK: usize = 1000;
 pub const MAX_FILE: u64 = 25 * 1024 * 1024;
@@ -114,17 +114,27 @@ fn sealed_len(size: u64, idx: u32) -> usize {
     SLOT - CHUNK + chunk_len(size, idx)
 }
 
+pub fn seal_chunk_with(cipher: &Cipher, fid: &FileId, idx: u32, data: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(12 + data.len());
+    p.extend_from_slice(fid);
+    p.extend_from_slice(&idx.to_be_bytes());
+    p.extend_from_slice(data);
+    cipher.seal(&p)
+}
+
+#[cfg(test)]
 pub fn seal_chunk(key: &[u8; 32], fid: &FileId, idx: u32, data: &[u8]) -> Vec<u8> {
-    let mut p = fid.to_vec();
-    p.extend(idx.to_be_bytes());
-    p.extend(data);
-    seal(key, &p)
+    seal_chunk_with(&Cipher::new(key), fid, idx, data)
 }
 
 /// The chunk's bytes, only if it is really chunk `idx` of file `fid` of this room.
-pub fn open_chunk(key: &[u8; 32], fid: &FileId, idx: u32, sealed: &[u8]) -> Option<Vec<u8>> {
-    let p = open(key, sealed)?;
+pub fn open_chunk_with(cipher: &Cipher, fid: &FileId, idx: u32, sealed: &[u8]) -> Option<Vec<u8>> {
+    let p = cipher.open(sealed)?;
     (p.len() >= 12 && p[..8] == fid[..] && p[8..12] == idx.to_be_bytes()).then(|| p[12..].to_vec())
+}
+
+pub fn open_chunk(key: &[u8; 32], fid: &FileId, idx: u32, sealed: &[u8]) -> Option<Vec<u8>> {
+    open_chunk_with(&Cipher::new(key), fid, idx, sealed)
 }
 
 /// [id][index] prefix of FPUT/FGET/FDATA payloads.
@@ -312,7 +322,12 @@ impl Store {
     }
 
     /// Stores one sealed chunk if it really belongs to an upload in progress.
+    #[cfg(test)]
     pub fn put(&mut self, key: &[u8; 32], fid: FileId, idx: u32, sealed: &[u8]) {
+        self.put_with(&Cipher::new(key), fid, idx, sealed);
+    }
+
+    pub fn put_with(&mut self, cipher: &Cipher, fid: FileId, idx: u32, sealed: &[u8]) {
         let Some(up) = self.uploads.get_mut(&fid) else {
             return;
         };
@@ -320,7 +335,7 @@ impl Store {
         if i >= up.have.len()
             || up.have[i]
             || sealed.len() != sealed_len(up.size, idx)
-            || open_chunk(key, &fid, idx, sealed).is_none()
+            || open_chunk_with(cipher, &fid, idx, sealed).is_none()
         {
             return;
         }
@@ -522,10 +537,12 @@ pub struct Transfers {
     pub gate: Mutex<()>,
 }
 
-/// shortcut: fixed ~400 chunks/s (~3 Mbit/s) so a transfer never crowds the voice or a stream on
-/// the host's upload; make it adaptive (loss-based) if people want faster big files.
-const PACE_BATCH: usize = 10;
-const PACE_GAP: Duration = Duration::from_millis(25);
+/// Adaptive AIMD pacing bounds: ramps up to ~32 Mbit/s on clean fiber/LAN, backs down to ~1.4 Mbit/s
+/// on loss so file transfers never crowd voice or screen shares.
+const MIN_BATCH: usize = 6;
+const MAX_BATCH: usize = 32;
+const MIN_GAP_MS: u64 = 8;
+const MAX_GAP_MS: u64 = 35;
 const GET_RUN: u16 = 16;
 
 fn fid_of(v: &Value) -> Option<FileId> {
@@ -630,10 +647,13 @@ impl Transfers {
     ) -> Result<FileRef, String> {
         let (size, id) = (data.len() as u64, hex(&fid));
         let n = chunks(size);
-        let key = c.key();
+        let cipher = Cipher::new(&c.key());
         let mut ask = json!({ "op": "fnew", "id": id, "size": size });
         let mut prev_missing = usize::MAX;
+        let mut sent_last = 0usize;
         let mut stalled = 0u32;
+        let mut batch = 12usize;
+        let mut gap_ms = 15u64;
         loop {
             let missing = self.ask(c, &fid, &ask)?;
             if missing.is_empty() {
@@ -648,6 +668,16 @@ impl Transfers {
                 .iter()
                 .flat_map(|&(a, b)| a..=b.min(n - 1))
                 .collect();
+            if sent_last > 0 {
+                let loss = todo.len() as f32 / sent_last as f32;
+                if loss < 0.02 {
+                    batch = (batch + 4).min(MAX_BATCH);
+                    gap_ms = gap_ms.saturating_sub(2).max(MIN_GAP_MS);
+                } else if loss > 0.08 {
+                    batch = (batch / 2).max(MIN_BATCH);
+                    gap_ms = (gap_ms + 6).min(MAX_GAP_MS);
+                }
+            }
             if todo.len() < prev_missing {
                 prev_missing = todo.len();
                 stalled = 0;
@@ -657,15 +687,18 @@ impl Transfers {
                     return Err("O envio não terminou (rede instável).".into());
                 }
             }
+            sent_last = todo.len();
+            let gap = Duration::from_millis(gap_ms);
             for (k, &i) in todo.iter().enumerate() {
                 let start = i as usize * CHUNK;
                 let part = &data[start..start + chunk_len(size, i)];
-                let mut p = fid.to_vec();
-                p.extend(i.to_be_bytes());
-                p.extend(seal_chunk(&key, &fid, i, part));
+                let mut p = Vec::with_capacity(12 + SLOT);
+                p.extend_from_slice(&fid);
+                p.extend_from_slice(&i.to_be_bytes());
+                p.extend(seal_chunk_with(&cipher, &fid, i, part));
                 c.send(crate::voice_host::FPUT, &p);
-                if (k + 1) % PACE_BATCH == 0 {
-                    std::thread::sleep(PACE_GAP);
+                if (k + 1) % batch == 0 {
+                    std::thread::sleep(gap);
                     if c.stopped() {
                         return Err("Saiu do servidor.".into());
                     }
@@ -704,6 +737,8 @@ impl Transfers {
 
     fn download_loop(&self, c: &dyn Conn, f: &FileRef, fid: FileId, n: u32) -> Result<(), String> {
         let (mut best, mut since) = (0usize, Instant::now());
+        let mut req_gap_ms = 20u64;
+        let mut requested_last = 0usize;
         loop {
             let (missing, gone) = {
                 let downs = self.downs.lock().unwrap();
@@ -724,6 +759,15 @@ impl Transfers {
                 return Err("Saiu do servidor.".into());
             }
             let left: usize = missing.iter().map(|r| (r.1 - r.0 + 1) as usize).sum();
+            if requested_last > 0 {
+                let loss = left as f32 / requested_last as f32;
+                if loss < 0.02 {
+                    req_gap_ms = req_gap_ms.saturating_sub(3).max(8);
+                } else if loss > 0.10 {
+                    req_gap_ms = (req_gap_ms + 8).min(55);
+                }
+            }
+            requested_last = left;
             let got = n as usize - left;
             self.set(&f.id, |p| p.done = got as f32 / n as f32);
             if got > best {
@@ -731,6 +775,7 @@ impl Transfers {
             } else if since.elapsed() > Duration::from_secs(10) {
                 return Err("Sem resposta de quem hospeda.".into());
             }
+            let req_gap = Duration::from_millis(req_gap_ms);
             let mut reqs = 0u32;
             for (a, b) in missing {
                 let mut i = a;
@@ -740,7 +785,7 @@ impl Transfers {
                     p.extend(i.to_be_bytes());
                     p.extend(count.to_be_bytes());
                     c.send(crate::voice_host::FGET, &p);
-                    std::thread::sleep(PACE_GAP * GET_RUN as u32 / PACE_BATCH as u32);
+                    std::thread::sleep(req_gap);
                     i += count as u32;
                     reqs += 1;
                     // Update progress and check cancellation/gone/stall inside long downloads.

@@ -268,6 +268,62 @@ pub fn source_size(src: &Source) -> Result<(u32, u32)> {
 /// Called on the WGC thread for each new frame: texture + capture time in 100 ns units (QPC-based).
 pub type OnFrame = Box<dyn FnMut(&ID3D11Texture2D, i64) + Send>;
 
+/// Detects the active foreground window (ignoring desktop shell and instScreen itself) plus its
+/// executable name, for 1-click Smart Game Share.
+pub fn foreground_window() -> Option<(Source, Option<String>)> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        if n <= 0 {
+            return None;
+        }
+        let title = String::from_utf16_lossy(&buf[..n as usize]);
+        if title.is_empty() || title == "Program Manager" {
+            return None;
+        }
+        let exe = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .ok()
+            .and_then(|h| {
+                let mut path = [0u16; 512];
+                let mut len = path.len() as u32;
+                let ok = QueryFullProcessImageNameW(
+                    h,
+                    PROCESS_NAME_FORMAT(0),
+                    windows::core::PWSTR(path.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok();
+                let _ = CloseHandle(h);
+                if !ok || len == 0 {
+                    return None;
+                }
+                let full = String::from_utf16_lossy(&path[..len as usize]);
+                full.rsplit(['\\', '/']).next().map(String::from)
+            });
+        Some((
+            Source::Window {
+                hwnd: hwnd.0 as isize,
+                title,
+            },
+            exe,
+        ))
+    }
+}
+
 pub struct Capture {
     // Keep `GraphicsCaptureItem` alive so its `Closed` event handler stays registered.
     wgc: Option<(
@@ -276,18 +332,27 @@ pub struct Capture {
         GraphicsCaptureItem,
     )>,
     _cam: Option<crate::webcam::Cam>,
+    interval: Arc<AtomicI64>,
     pub closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Capture {
-    pub fn start(gpu: &Gpu, src: &Source, fps: u32, on_frame: OnFrame) -> Result<Self> {
+    pub fn start(
+        gpu: &Gpu,
+        src: &Source,
+        fps: u32,
+        cursor: bool,
+        on_frame: OnFrame,
+    ) -> Result<Self> {
         let fps = fps.max(1);
+        let interval = Arc::new(AtomicI64::new(10_000_000 / fps as i64));
         if let Source::Webcam { link, .. } = src {
             let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let cam = crate::webcam::Cam::start(gpu, link, fps, on_frame, closed.clone())?;
             return Ok(Self {
                 wgc: None,
                 _cam: Some(cam),
+                interval,
                 closed,
             });
         }
@@ -308,7 +373,7 @@ impl Capture {
 
         // Software frame limiter on top of MinUpdateInterval (older Windows ignores it): never
         // capture at 240 Hz to send 60 (PRD §7 "Regras de desempenho").
-        let interval = 10_000_000 / fps as i64;
+        let interval_cb = interval.clone();
         let last = Arc::new(AtomicI64::new(0));
         let on_frame = Arc::new(Mutex::new(on_frame));
         let size_cell = Arc::new(Mutex::new(size));
@@ -339,7 +404,7 @@ impl Capture {
                         *s = cs;
                     }
                 }
-                if !limiter_accept(&last, t, interval) {
+                if !limiter_accept(&last, t, interval_cb.load(Ordering::Relaxed)) {
                     return Ok(());
                 }
                 let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
@@ -361,15 +426,34 @@ impl Capture {
         // Below the target on purpose: a game presenting on a 5 ms grid with a 16.7 ms minimum
         // would yield frames every 20 ms (50 fps). Our limiter does the exact decimation.
         let _ = session.SetMinUpdateInterval(TimeSpan {
-            Duration: interval * 3 / 4,
+            Duration: interval.load(Ordering::Relaxed) * 3 / 4,
         });
-        session.SetIsCursorCaptureEnabled(true)?;
+        let _ = session.SetIsCursorCaptureEnabled(cursor);
         session.StartCapture()?;
         Ok(Self {
             wgc: Some((session, pool, item)),
             _cam: None,
+            interval,
             closed,
         })
+    }
+
+    /// Dynamically updates the capture target FPS (for adaptive congestion downgrade/recovery).
+    pub fn set_fps(&self, fps: u32) {
+        let iv = 10_000_000 / fps.max(1) as i64;
+        self.interval.store(iv, Ordering::Relaxed);
+        if let Some((session, _, _)) = &self.wgc {
+            let _ = session.SetMinUpdateInterval(TimeSpan {
+                Duration: iv * 3 / 4,
+            });
+        }
+    }
+
+    /// Toggles mouse cursor capture live without restarting the stream.
+    pub fn set_cursor(&self, on: bool) {
+        if let Some((session, _, _)) = &self.wgc {
+            let _ = session.SetIsCursorCaptureEnabled(on);
+        }
     }
 }
 

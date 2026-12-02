@@ -16,8 +16,11 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig}
 
 /// Minimum per-viewer bitrate; below this a new viewer is refused (CP4, M4.7).
 pub const MIN_KBPS: u32 = 1500;
-/// Cap queued video frames per peer so a stalled viewer can never leak RAM.
-const MAX_QUEUED_VIDEO: usize = 6;
+/// Cap queued video frames per peer (2 frames ≈ 33 ms at 60 fps) so latency never piles up.
+const MAX_QUEUED_VIDEO: usize = 2;
+/// Max unsent bytes / age in str0m's SendQueue before dropping inter-frames to stay low-latency.
+const MAX_SEND_QUEUE_BYTES: usize = 180_000;
+const MAX_SEND_QUEUE_AGE: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct PeerInfo {
@@ -38,7 +41,7 @@ enum Msg {
         source: SocketAddr,
         dest: SocketAddr,
     },
-    Video(Arc<[u8]>, i64),
+    Video(Arc<[u8]>, i64, bool),
     Audio(Arc<[u8]>, u64),
     Close,
 }
@@ -223,17 +226,16 @@ impl Hub {
         }
     }
 
-    /// Same encoded access unit to every peer: one encode, N copies (D6).
-    pub fn send_video(&self, data: &[u8], capture_time_100ns: i64) {
-        let data: Arc<[u8]> = Arc::from(data);
+    /// Same encoded access unit to every peer: one encode, zero extra copies (D6).
+    pub fn send_video(&self, data: Arc<[u8]>, capture_time_100ns: i64, keyframe: bool) {
         self.peers.lock().unwrap().retain(|p| {
-            if p.queued_video.load(Relaxed) >= MAX_QUEUED_VIDEO {
+            if !keyframe && p.queued_video.load(Relaxed) >= MAX_QUEUED_VIDEO {
                 p.needs_kf.store(true, Relaxed);
                 return true;
             }
             p.queued_video.fetch_add(1, Relaxed);
             if p.tx
-                .send(Msg::Video(data.clone(), capture_time_100ns))
+                .send(Msg::Video(data.clone(), capture_time_100ns, keyframe))
                 .is_err()
             {
                 p.queued_video.fetch_sub(1, Relaxed);
@@ -275,17 +277,18 @@ impl Hub {
         };
         let offer: SdpOffer = serde_json::from_str(offer_json).context("oferta SDP inválida")?;
         let preset = *self.preset_kbps.lock().unwrap();
+        // Give the pacer 2x headroom so IDR keyframes flush in ~15 ms instead of ~200 ms, while
+        // keeping minimum at ZERO so static desktop scenes don't spam padding.
+        let pacer_kbps = (preset.saturating_mul(2)).max(12_000) as u64;
         let mut rtc = RtcConfig::new()
             .clear_codecs()
             .enable_h264(true)
             .enable_opus(true, false)
-            .enable_bwe(Some(Bitrate::kbps(preset as u64)))
+            .enable_bwe(Some(Bitrate::kbps(pacer_kbps)))
             .set_stats_interval(Some(Duration::from_secs(1)))
             .build(Instant::now());
-        // Tell GoogCC the target capacity so probing can recover bitrate after congestion,
-        // while keeping minimum at ZERO so static desktop scenes don't spam padding.
         rtc.bwe()
-            .set_bitrate(Bitrate::ZERO, Bitrate::kbps(preset as u64));
+            .set_bitrate(Bitrate::ZERO, Bitrate::kbps(pacer_kbps));
 
         let sockets = gather_candidates(&mut rtc)?;
         let answer = rtc
@@ -514,12 +517,26 @@ fn is_private_or_cgnat(ip: IpAddr) -> (bool, bool) {
     }
 }
 
+/// Virtual host-only adapters (WSL, Hyper-V, VirtualBox, VMware, Docker) rarely carry real peer
+/// routes and multiply idle UDP reader threads per peer. Skip them when real interfaces exist.
+fn is_virtual_iface(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("vethernet")
+        || n.contains("wsl")
+        || n.contains("hyper-v")
+        || n.contains("virtualbox")
+        || n.contains("vmware")
+        || n.contains("docker")
+}
+
 /// One UDP socket per usable local address (so str0m knows the exact local candidate).
 fn bind_sockets() -> Result<Vec<UdpSocket>> {
-    let mut out = Vec::new();
+    let mut primary = Vec::new();
+    let mut fallback = Vec::new();
+    let mut seen_ips = Vec::new();
     for iface in if_addrs::get_if_addrs().unwrap_or_default() {
         let ip = iface.ip();
-        if ip.is_loopback() {
+        if ip.is_loopback() || seen_ips.contains(&ip) {
             continue;
         }
         match ip {
@@ -527,6 +544,16 @@ fn bind_sockets() -> Result<Vec<UdpSocket>> {
             IpAddr::V6(v) if (v.segments()[0] & 0xe000) != 0x2000 => continue, // only global IPv6
             _ => {}
         }
+        seen_ips.push(ip);
+        if is_virtual_iface(&iface.name) {
+            fallback.push(ip);
+        } else {
+            primary.push(ip);
+        }
+    }
+    let ips = if primary.is_empty() { fallback } else { primary };
+    let mut out = Vec::new();
+    for ip in ips {
         if let Ok(s) = UdpSocket::bind(SocketAddr::new(ip, 0)) {
             out.push(s);
         }
@@ -618,6 +645,7 @@ fn run_peer(
     let mut video: Option<(Mid, Pt)> = None;
     let mut audio: Option<(Mid, Pt)> = None;
     let mut connected = false;
+    let mut awaiting_kf = false;
     let mut disconnected_at: Option<Instant> = None;
     let mut last_kf = Instant::now() - Duration::from_secs(10);
     let mut sent_bytes = 0u64;
@@ -701,67 +729,105 @@ fn run_peer(
         let wait = timeout
             .saturating_duration_since(now)
             .min(Duration::from_millis(250));
-        let msg = match rx.recv_timeout(wait) {
+        let first = match rx.recv_timeout(wait) {
             Ok(m) => Some(m),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
         let now = Instant::now();
-        match msg {
-            None => rtc.handle_input(Input::Timeout(now))?,
-            Some(Msg::Packet { data, source, dest }) => {
-                if let Ok(contents) = data.as_slice().try_into() {
-                    let input = Input::Receive(
-                        now,
-                        Receive {
-                            proto: Protocol::Udp,
-                            source,
-                            destination: dest,
-                            contents,
-                        },
-                    );
-                    if rtc.accepts(&input) {
-                        rtc.handle_input(input)?;
-                    }
-                }
-            }
-            Some(Msg::Video(data, t)) => {
-                queued_video.fetch_sub(1, Relaxed);
-                if let (true, Some((mid, pt))) = (connected, video)
-                    && let Some(w) = rtc.writer(mid)
-                {
-                    sent_bytes += data.len() as u64;
-                    let rtp = MediaTime::from_90khz((t.max(0) as u64) * 9 / 1000);
-                    w.write(pt, qpc.instant(t), rtp, data)?;
-                }
-            }
-            Some(Msg::Audio(data, rtp_time)) => {
-                if let (true, Some((mid, pt))) = (connected, audio)
-                    && let Some(w) = rtc.writer(mid)
-                {
-                    sent_bytes += data.len() as u64;
-                    w.write(
-                        pt,
-                        now,
-                        MediaTime::new(rtp_time, str0m::media::Frequency::FORTY_EIGHT_KHZ),
-                        data,
-                    )?;
-                }
-            }
-            Some(Msg::Close) => {
-                rtc.disconnect();
-                while let Ok(out) = rtc.poll_output() {
-                    match out {
-                        Output::Transmit(t) => {
-                            if let Some((_, s)) = sock_map.iter().find(|(a, _)| *a == t.source) {
-                                let _ = s.send_to(&t.contents, t.destination);
+        if first.is_none() {
+            rtc.handle_input(Input::Timeout(now))?;
+        } else {
+            let mut next = first;
+            let mut batch = 0usize;
+            while let Some(msg) = next {
+                match msg {
+                    Msg::Packet { data, source, dest } => {
+                        if let Ok(contents) = data.as_slice().try_into() {
+                            let input = Input::Receive(
+                                now,
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source,
+                                    destination: dest,
+                                    contents,
+                                },
+                            );
+                            if rtc.accepts(&input) {
+                                rtc.handle_input(input)?;
                             }
                         }
-                        Output::Timeout(_) => break,
-                        Output::Event(_) => {}
+                    }
+                    Msg::Video(data, t, keyframe) => {
+                        queued_video.fetch_sub(1, Relaxed);
+                        if let (true, Some((mid, pt))) = (connected, video) {
+                            // Guard against SendQueue bufferbloat: str0m's SendQueue is unbounded,
+                            // so if unsent packets exceed 100 ms or 180 KB, shed inter-frames and
+                            // wait for a fresh keyframe once the queue drains.
+                            let congested = rtc
+                                .direct_api()
+                                .stream_tx_by_mid(mid, None)
+                                .and_then(|s| s.queue_info())
+                                .is_some_and(|q| {
+                                    q.byte_size() > MAX_SEND_QUEUE_BYTES
+                                        || q.first_unsent().is_some_and(|t0| {
+                                            now.saturating_duration_since(t0) > MAX_SEND_QUEUE_AGE
+                                        })
+                                });
+                            if congested && !keyframe {
+                                awaiting_kf = true;
+                                needs_kf.store(true, Relaxed);
+                            } else if awaiting_kf && !keyframe {
+                                needs_kf.store(true, Relaxed);
+                            } else if let Some(w) = rtc.writer(mid) {
+                                awaiting_kf = false;
+                                sent_bytes += data.len() as u64;
+                                let rtp = MediaTime::from_90khz((t.max(0) as u64) * 9 / 1000);
+                                w.playout_delay(MediaTime::ZERO, MediaTime::ZERO).write(
+                                    pt,
+                                    qpc.instant(t),
+                                    rtp,
+                                    data,
+                                )?;
+                            }
+                        }
+                    }
+                    Msg::Audio(data, rtp_time) => {
+                        if let (true, Some((mid, pt))) = (connected, audio)
+                            && let Some(w) = rtc.writer(mid)
+                        {
+                            sent_bytes += data.len() as u64;
+                            w.write(
+                                pt,
+                                now,
+                                MediaTime::new(rtp_time, str0m::media::Frequency::FORTY_EIGHT_KHZ),
+                                data,
+                            )?;
+                        }
+                    }
+                    Msg::Close => {
+                        rtc.disconnect();
+                        while let Ok(out) = rtc.poll_output() {
+                            match out {
+                                Output::Transmit(t) => {
+                                    if let Some((_, s)) =
+                                        sock_map.iter().find(|(a, _)| *a == t.source)
+                                    {
+                                        let _ = s.send_to(&t.contents, t.destination);
+                                    }
+                                }
+                                Output::Timeout(_) => break,
+                                Output::Event(_) => {}
+                            }
+                        }
+                        return Ok(());
                     }
                 }
-                return Ok(());
+                batch += 1;
+                if batch >= 32 {
+                    break;
+                }
+                next = rx.try_recv().ok();
             }
         }
         if sent_mark.0.elapsed() >= Duration::from_secs(1) {

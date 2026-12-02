@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use crate::audio::{ComGuard, Event, RATE, wave_format};
 use crate::community::{Channel, Msg};
 use crate::playback::Playback;
-use crate::relay::{open, seal};
+use crate::relay::Cipher;
 use crate::viewer::{Link, Repaint, parse_link};
 use crate::voice_host::*;
 
@@ -376,14 +376,14 @@ struct Target {
     sock: Arc<UdpSocket>,
     addr: SocketAddr,
     room: RoomId,
-    key: [u8; 32],
+    cipher: Cipher,
     ssrc: u32,
 }
 
 impl Target {
     fn send(&self, kind: u8, plain: &[u8]) {
         let mut p = header(kind, &self.room);
-        p.extend(seal(&self.key, plain));
+        p.extend(self.cipher.seal(plain));
         let _ = self.sock.send_to(&p, self.addr);
     }
 }
@@ -392,6 +392,15 @@ struct Shared {
     state: Arc<Mutex<State>>,
     muted: Arc<AtomicBool>,
     echo: Arc<AtomicBool>,
+    /// Noise gate RMS threshold (f32 bits; 0.0 = always open). Cuts idle voice bandwidth by ~80%.
+    vad_threshold: AtomicU32,
+    /// Push-to-talk mode + Win32 virtual key code (e.g. VK_LMENU=0xA4, VK_XBUTTON1=0x05, 'V'=0x56).
+    ptt_mode: AtomicBool,
+    ptt_vk: AtomicU32,
+    /// Microphone input gain (f32 bits, 0.0..=3.0).
+    input_gain: AtomicU32,
+    /// Latest measured mic RMS (f32 bits) for the live UI level meter.
+    mic_level: AtomicU32,
     stop: Arc<AtomicBool>,
     target: Mutex<Option<Arc<Target>>>,
     repaint: Repaint,
@@ -427,7 +436,7 @@ impl Shared {
     fn request(&self, v: &serde_json::Value) {
         if let Some(t) = self.target.lock().unwrap().as_ref() {
             let mut p = header(REQ, &t.room);
-            p.extend(seal(&t.key, v.to_string().as_bytes()));
+            p.extend(t.cipher.seal(v.to_string().as_bytes()));
             let _ = t.sock.send_to(&p, t.addr);
         }
     }
@@ -468,6 +477,11 @@ impl Voice {
             state: state.clone(),
             muted: Arc::default(),
             echo: Arc::default(),
+            vad_threshold: AtomicU32::new(0.0f32.to_bits()),
+            ptt_mode: AtomicBool::new(false),
+            ptt_vk: AtomicU32::new(0x56), // 'V'
+            input_gain: AtomicU32::new(1.0f32.to_bits()),
+            mic_level: AtomicU32::new(0.0f32.to_bits()),
             stop: Arc::default(),
             target: Mutex::new(None),
             repaint,
@@ -532,6 +546,23 @@ impl Voice {
 
     pub fn set_volume(&self, v: f32) {
         self.volume.store(v.clamp(0.0, 1.0).to_bits(), Relaxed);
+    }
+
+    /// Configures voice gate (VAD RMS threshold; 0 = off), Push-to-Talk, and microphone gain.
+    pub fn set_audio_processing(&self, vad_threshold: f32, ptt_mode: bool, ptt_vk: u32, gain: f32) {
+        self.sh
+            .vad_threshold
+            .store(vad_threshold.clamp(0.0, 0.25).to_bits(), Relaxed);
+        self.sh.ptt_mode.store(ptt_mode, Relaxed);
+        self.sh.ptt_vk.store(ptt_vk, Relaxed);
+        self.sh
+            .input_gain
+            .store(gain.clamp(0.0, 3.0).to_bits(), Relaxed);
+    }
+
+    /// Live mic RMS level (0..~0.5) for the Audio settings level bar.
+    pub fn mic_level(&self) -> f32 {
+        f32::from_bits(self.sh.mic_level.load(Relaxed))
     }
 
     /// Enters a voice channel (opens the mic; falls back to listen-only if mic fails) or leaves voice.
@@ -1017,11 +1048,12 @@ fn net_loop(
         let _ = sock.send_to(&j, addr);
     };
     send_join(&cookie);
+    let cipher = Cipher::new(&key);
     let target = Arc::new(Target {
         sock: sock.clone(),
         addr,
         room,
-        key,
+        cipher: cipher.clone(),
         ssrc,
     });
     *sh.target.lock().unwrap() = Some(target.clone());
@@ -1179,7 +1211,8 @@ fn net_loop(
                 }
             }
             RES => {
-                let Some(v) = open(&key, &p[HEADER..])
+                let Some(v) = cipher
+                    .open(&p[HEADER..])
                     .and_then(|p| serde_json::from_slice::<serde_json::Value>(&p).ok())
                 else {
                     continue;
@@ -1192,7 +1225,7 @@ fn net_loop(
             }
             FDATA => sh.files.on_data(&key, &p[HEADER..]),
             kind @ (VOICE | ECHO | HELLO | BYE) => {
-                let Some(plain) = open(&key, &p[HEADER..]) else {
+                let Some(plain) = cipher.open(&p[HEADER..]) else {
                     continue;
                 };
                 if plain.len() < 4 {
@@ -1246,7 +1279,7 @@ fn net_loop(
                             }
                         };
                         let mut speaking = false;
-                        for f in peers[i].receive(seq, &body[4..]) {
+                        for f in peers[i].receive(seq, &body[4..]).chunks_exact(FRAME) {
                             stereo.clear();
                             stereo.extend(f.iter().flat_map(|x| [*x * gain, *x * gain]));
                             speaking |= rms(f) > SPEAKING_RMS;
@@ -1471,13 +1504,15 @@ fn rms(x: &[f32]) -> f32 {
     (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
 }
 
-/// One remote speaker: its decoder and where its sequence numbers are.
+/// One remote speaker: its decoder, sequence tracking, and reusable scratch buffers (zero alloc/pkt).
 struct Peer {
     ssrc: u32,
     dec: rusty_opus::OpusDecoder,
     next: Option<u32>,
-    /// Frames decoded by the last `receive`.
-    frames: Vec<Vec<f32>>,
+    /// Reusable single-frame decode scratch buffer.
+    buf: Vec<f32>,
+    /// Flat PCM output buffer (multiple of `FRAME`) populated by `receive`.
+    out: Vec<f32>,
 }
 
 impl Peer {
@@ -1487,38 +1522,38 @@ impl Peer {
             dec: rusty_opus::OpusDecoder::new(RATE as i32, 1)
                 .map_err(|e| anyhow!("opus: {e:?}"))?,
             next: None,
-            frames: vec![],
+            buf: vec![0f32; FRAME],
+            out: Vec::with_capacity(FRAME * 4),
         })
     }
 
     /// Decodes one packet, concealing up to 3 lost ones before it (PLC, then FEC for the last).
-    /// Returns the frames to play, in order (none for a late or duplicate packet).
-    fn receive(&mut self, seq: u32, packet: &[u8]) -> &[Vec<f32>] {
-        self.frames.clear();
+    /// Returns decoded mono frames concatenated in `out` (empty for a late or duplicate packet).
+    fn receive(&mut self, seq: u32, packet: &[u8]) -> &[f32] {
+        self.out.clear();
         let gap = match self.next {
             // Behind us: late or duplicate, unless it's far behind (the sender restarted).
             Some(n) if seq.wrapping_sub(n) > u32::MAX / 2 && n.wrapping_sub(seq) < 1000 => {
-                return &self.frames;
+                return &self.out;
             }
             Some(n) if seq.wrapping_sub(n) <= u32::MAX / 2 => seq.wrapping_sub(n),
             _ => 0,
         };
         self.next = Some(seq.wrapping_add(1));
-        let mut buf = vec![0f32; FRAME];
         if (1..=3).contains(&gap) {
             for _ in 0..gap - 1 {
-                if let Ok(n) = self.dec.decode(&[], FRAME, &mut buf) {
-                    self.frames.push(buf[..n].to_vec());
+                if let Ok(n) = self.dec.decode(&[], FRAME, &mut self.buf) {
+                    self.out.extend_from_slice(&self.buf[..n]);
                 }
             }
-            if let Ok(n) = self.dec.decode_fec(packet, FRAME, &mut buf) {
-                self.frames.push(buf[..n].to_vec());
+            if let Ok(n) = self.dec.decode_fec(packet, FRAME, &mut self.buf) {
+                self.out.extend_from_slice(&self.buf[..n]);
             }
         }
-        if let Ok(n) = self.dec.decode(packet, FRAME, &mut buf) {
-            self.frames.push(buf[..n].to_vec());
+        if let Ok(n) = self.dec.decode(packet, FRAME, &mut self.buf) {
+            self.out.extend_from_slice(&self.buf[..n]);
         }
-        &self.frames
+        &self.out
     }
 }
 
@@ -1532,10 +1567,26 @@ fn encoder() -> Result<rusty_opus::OpusEncoder> {
     Ok(e)
 }
 
-/// Encodes 10 ms frames from `pcm` and sends them while connected and not muted.
+fn ptt_key_down(vk: u32) -> bool {
+    if vk == 0 {
+        return false;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    unsafe { (GetAsyncKeyState(vk as i32) as u16) & 0x8000 != 0 }
+}
+
+/// Encodes 10 ms frames from `pcm` with gain, noise gate (VAD + 300 ms hangover), and optional
+/// Push-to-Talk. Skips encoding and network sends during silence (cuts host upload ~70–90%).
 struct Sender {
     enc: rusty_opus::OpusEncoder,
     packet: Vec<u8>,
+    plain: Vec<u8>,
+    scaled: Vec<f32>,
+    /// Remaining 10 ms hangover frames after voice drops below the noise gate threshold.
+    hangover: u8,
 }
 
 impl Sender {
@@ -1545,7 +1596,46 @@ impl Sender {
             (s.voice_ch.is_some(), s.smute.contains(&s.uid))
         };
         let muted = sh.muted.load(Relaxed) || smuted;
-        let speaking = in_vc && !muted && rms(frame) > SPEAKING_RMS;
+        let gain = f32::from_bits(sh.input_gain.load(Relaxed));
+        let pcm: &[f32] = if (gain - 1.0).abs() > 0.01 {
+            self.scaled.clear();
+            self.scaled
+                .extend(frame.iter().map(|&x| (x * gain).clamp(-1.0, 1.0)));
+            &self.scaled
+        } else {
+            frame
+        };
+        let level = rms(pcm);
+        sh.mic_level.store(level.to_bits(), Relaxed);
+
+        let ptt_on = sh.ptt_mode.load(Relaxed);
+        let gate_open = if ptt_on {
+            let down = ptt_key_down(sh.ptt_vk.load(Relaxed));
+            if down {
+                self.hangover = 15; // 150 ms release tail after releasing PTT key
+                true
+            } else if self.hangover > 0 {
+                self.hangover -= 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            let thr = f32::from_bits(sh.vad_threshold.load(Relaxed));
+            if thr <= 0.0 {
+                true
+            } else if level >= thr {
+                self.hangover = 30; // 300 ms smooth hangover so word endings never clip
+                true
+            } else if self.hangover > 0 {
+                self.hangover -= 1;
+                true
+            } else {
+                false
+            }
+        };
+
+        let speaking = in_vc && !muted && gate_open && (ptt_on || level > SPEAKING_RMS);
         {
             let mut s = sh.state.lock().unwrap();
             if s.me_speaking != speaking {
@@ -1557,26 +1647,32 @@ impl Sender {
         let Some(t) = sh.target.lock().unwrap().clone() else {
             return Ok(());
         };
-        if muted || !in_vc {
+        if muted || !in_vc || !gate_open {
             return Ok(());
         }
         let len = self
             .enc
-            .encode(frame, FRAME, &mut self.packet)
+            .encode(pcm, FRAME, &mut self.packet)
             .map_err(|e| anyhow!("opus: {e:?}"))?;
-        let mut plain = t.ssrc.to_be_bytes().to_vec();
-        plain.extend_from_slice(&sh.seq.fetch_add(1, Relaxed).to_be_bytes());
-        plain.extend_from_slice(&self.packet[..len]);
-        t.send(if sh.echo.load(Relaxed) { ECHO } else { VOICE }, &plain);
+        self.plain.clear();
+        self.plain.extend_from_slice(&t.ssrc.to_be_bytes());
+        self.plain
+            .extend_from_slice(&sh.seq.fetch_add(1, Relaxed).to_be_bytes());
+        self.plain.extend_from_slice(&self.packet[..len]);
+        t.send(if sh.echo.load(Relaxed) { ECHO } else { VOICE }, &self.plain);
         Ok(())
     }
 }
 
 fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
+    let _timer = crate::prio::HighResTimer::acquire();
     let stopped = || sh.stop.load(Relaxed) || mic_stop.load(Relaxed);
     let mut tx = Sender {
         enc: encoder()?,
         packet: vec![0u8; 1500],
+        plain: Vec::with_capacity(512),
+        scaled: Vec::with_capacity(FRAME),
+        hangover: 0,
     };
     if let Mic::Feed(rx) = &mic {
         let rx = rx.lock().unwrap();
@@ -1807,7 +1903,7 @@ mod tests {
             let n = enc.encode(&frame, FRAME, &mut pkt).unwrap();
             packets.push(pkt[..n].to_vec());
         }
-        let mut count = |seq: u32| peer.receive(seq, &packets[seq as usize]).len();
+        let mut count = |seq: u32| peer.receive(seq, &packets[seq as usize]).len() / FRAME;
         assert_eq!(count(0), 1);
         assert_eq!(count(1), 1);
         // 2 and 3 lost: one PLC frame, one FEC frame, then 4 itself.
@@ -1818,7 +1914,7 @@ mod tests {
             assert_eq!(count(s), 1);
         }
         let last = peer.receive(19, &packets[19]);
-        assert!(last.iter().all(|f| f.len() == FRAME));
-        assert!(rms(&last[0]) > 0.05, "tone survives the codec");
+        assert_eq!(last.len(), FRAME);
+        assert!(rms(last) > 0.05, "tone survives the codec");
     }
 }

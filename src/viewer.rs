@@ -342,6 +342,7 @@ fn session(
     brokers: &[String],
 ) -> std::result::Result<(), (End, bool)> {
     let sig = |e: anyhow::Error| (End::Signal(format!("{e:#}")), false);
+    let _timer = crate::prio::HighResTimer::acquire();
     let mut rtc = RtcConfig::new()
         .clear_codecs()
         .enable_h264(true)
@@ -349,6 +350,8 @@ fn session(
         // A lost audio packet held everything back for 15 packets (~300 ms): Opus PLC covers the gap.
         .set_reordering_size_audio(2)
         .set_reordering_timeout_audio(Some(Duration::from_millis(40)))
+        // Tighter video reordering (default 30 packets can stall low-latency streams on a single drop).
+        .set_reordering_size_video(8)
         .set_stats_interval(Some(Duration::from_secs(1)))
         .build(Instant::now());
     let sockets = crate::rtc::gather_candidates(&mut rtc).map_err(sig)?;
@@ -403,9 +406,9 @@ fn run(
     crate::rtc::spawn_udp_readers(&sockets, move |d, s, t| tx.send((d, s, t)).is_ok())
         .map_err(|e| (End::Signal(format!("{e:#}")), false))?;
 
-    // Decode off the network thread; a full queue drops the frame and asks for a keyframe.
+    // Decode off the network thread; a full queue (2 frames ≈ 33 ms) drops the frame and asks for a keyframe.
     let need_kf = Arc::new(AtomicBool::new(false));
-    let (vtx, vrx) = sync_channel::<Arc<[u8]>>(4);
+    let (vtx, vrx) = sync_channel::<Arc<[u8]>>(2);
     let decoder = {
         let (frame, stats, repaint, need_kf) = (
             ctx.frame.clone(),
@@ -567,21 +570,34 @@ fn run(
             .saturating_duration_since(now)
             .min(Duration::from_millis(100));
         let ok = match rx.recv_timeout(wait) {
-            Ok((data, source, destination)) => match data.as_slice().try_into() {
-                Ok(contents) => {
-                    let input = Input::Receive(
-                        Instant::now(),
-                        Receive {
-                            proto: Protocol::Udp,
-                            source,
-                            destination,
-                            contents,
-                        },
-                    );
-                    !rtc.accepts(&input) || rtc.handle_input(input).is_ok()
+            Ok(first) => {
+                let mut cur = Some(first);
+                let mut batch = 0usize;
+                let mut all_ok = true;
+                while let Some((data, source, destination)) = cur {
+                    if let Ok(contents) = data.as_slice().try_into() {
+                        let input = Input::Receive(
+                            Instant::now(),
+                            Receive {
+                                proto: Protocol::Udp,
+                                source,
+                                destination,
+                                contents,
+                            },
+                        );
+                        if rtc.accepts(&input) && rtc.handle_input(input).is_err() {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    batch += 1;
+                    if batch >= 32 {
+                        break;
+                    }
+                    cur = rx.try_recv().ok();
                 }
-                Err(_) => true,
-            },
+                all_ok
+            }
             Err(RecvTimeoutError::Timeout) => {
                 rtc.handle_input(Input::Timeout(Instant::now())).is_ok()
             }

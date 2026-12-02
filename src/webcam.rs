@@ -385,7 +385,7 @@ mod tests {
         let n = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let n2 = n.clone();
         let preset = crate::pipeline::Preset::ALL[0].1;
-        let p = crate::pipeline::VideoPipeline::start(gpu, &src, preset, move |_| {
+        let p = crate::pipeline::VideoPipeline::start(gpu, &src, preset, false, move |_| {
             n2.fetch_add(1, super::Relaxed);
         })
         .unwrap();

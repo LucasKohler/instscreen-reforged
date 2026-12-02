@@ -82,6 +82,7 @@ impl VideoPipeline {
         gpu: Arc<Gpu>,
         src: &Source,
         preset: Preset,
+        cursor: bool,
         sink: impl FnMut(&EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
         let stats = Arc::new(Stats::default());
@@ -146,7 +147,7 @@ impl VideoPipeline {
                 Err(e) => eprintln!("[pipeline] convert: {e:#}"),
             }
         });
-        let capture = Capture::start(&gpu, src, fps, on_frame)?;
+        let capture = Capture::start(&gpu, src, fps, cursor, on_frame)?;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (stop2, enc3) = (stop.clone(), encoder.clone());
         let heartbeat = std::thread::Builder::new()
@@ -174,6 +175,14 @@ impl VideoPipeline {
             out_w,
             out_h,
         })
+    }
+
+    pub fn set_fps(&self, fps: u32) {
+        self.capture.set_fps(fps);
+    }
+
+    pub fn set_cursor(&self, on: bool) {
+        self.capture.set_cursor(on);
     }
 
     pub fn source_closed(&self) -> bool {
