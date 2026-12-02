@@ -752,8 +752,7 @@ impl App {
 
     /// Restarts the currently focused share with a fresh room token using its original capture source.
     fn restart_current(&mut self) {
-        if self.cur < self.sessions.len() {
-            let src = self.session_sources[self.cur].clone();
+        if let Some(src) = self.session_sources.get(self.cur).cloned() {
             self.stop_share(self.cur);
             self.start_with_source(src);
         }
@@ -913,12 +912,23 @@ impl App {
     }
 
     fn stop_share(&mut self, i: usize) {
+        if i >= self.sessions.len() {
+            return;
+        }
         self.sessions.remove(i);
         if i < self.session_sources.len() {
             self.session_sources.remove(i);
         }
         self.self_view.clear();
-        self.show_share(self.cur.min(self.sessions.len().saturating_sub(1)));
+        if i == self.cur || self.sessions.is_empty() {
+            self.hist.clear();
+        }
+        let next = if i < self.cur {
+            self.cur.saturating_sub(1)
+        } else {
+            self.cur.min(self.sessions.len().saturating_sub(1))
+        };
+        self.show_share(next);
         self.split_upload();
         if self.stage_mine.is_some() {
             self.stage_mine = None;
@@ -3058,6 +3068,12 @@ impl App {
     }
 
     fn live(&mut self, ui: &mut egui::Ui) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        if self.cur >= self.sessions.len() {
+            self.cur = self.sessions.len() - 1;
+        }
         // One tab per screen on the air, and "+" for one more.
         egui::Panel::top("live-screens")
             .resizable(false)
@@ -3093,7 +3109,9 @@ impl App {
                 });
             });
         let (link, lan, peers, snap, relay, upload_kbps, max, started, size, enc) = {
-            let s = &self.sessions[self.cur];
+            let Some(s) = self.sessions.get(self.cur) else {
+                return;
+            };
             (
                 s.internet_link.clone(),
                 s.lan_links.first().cloned(),
@@ -3107,6 +3125,8 @@ impl App {
                 s.encoder_name.clone(),
             )
         };
+        let mut stop_cur = false;
+        let mut restart_cur = false;
         egui::Panel::bottom("live-actions")
             .resizable(false)
             .exact_size(76.0)
@@ -3164,7 +3184,7 @@ impl App {
                             _ => "\u{E71A}  Parar esta tela",
                         };
                         if danger(ui, label, 44.0).clicked() {
-                            self.stop();
+                            stop_cur = true;
                         }
                         if let Some(secs) = self
                             .sessions
@@ -3222,7 +3242,7 @@ impl App {
                                         .on_hover_text("Gera um link novo e derruba quem está com o antigo")
                                         .clicked()
                                     {
-                                        self.restart_current();
+                                        restart_cur = true;
                                     }
                                 });
                             }
@@ -3310,8 +3330,10 @@ impl App {
                                 ui.add_space(6.0);
                                 ui.label(RichText::new("Bitrate ajustado para a pior rede. Continua 1 encode para todos.").size(12.0).color(WARN));
                             }
-                            if let Some(id) = kick {
-                                self.sessions[self.cur].hub.kick(id);
+                            if let Some(id) = kick
+                                && let Some(s) = self.sessions.get(self.cur)
+                            {
+                                s.hub.kick(id);
                             }
                         });
                     });
@@ -3319,7 +3341,9 @@ impl App {
         egui::Frame::new()
             .inner_margin(Margin::symmetric(24, 22))
             .show(ui, |ui| {
-                let s = &self.sessions[self.cur];
+                let Some(s) = self.sessions.get(self.cur) else {
+                    return;
+                };
                 let on = s.preview_on();
                 let r = self.monitor_rect(ui);
                 screen(ui, r, Stroke::new(3.0, LIVE));
@@ -3366,12 +3390,20 @@ impl App {
                         let t = if on { "\u{ED1A}  Ocultar prévia" } else { "\u{E890}  Mostrar prévia" };
                         if ghost(ui, t, 30.0).clicked() {
                             let c = ui.ctx().clone();
-                            app.sessions[app.cur]
-                                .set_preview_repaint(!on, Arc::new(move || c.request_repaint()));
+                            if let Some(s) = app.sessions.get(app.cur) {
+                                s.set_preview_repaint(!on, Arc::new(move || c.request_repaint()));
+                            }
                         }
                     },
                 );
             });
+        if stop_cur {
+            self.stop();
+            ui.ctx().request_repaint();
+        } else if restart_cur {
+            self.restart_current();
+            ui.ctx().request_repaint();
+        }
     }
 
     fn watch_page(&mut self, ui: &mut egui::Ui) {
@@ -3893,6 +3925,7 @@ impl App {
         let watching = s.hub.peers().iter().filter(|p| p.connected).count();
         let (size, started, preview) = (s.out_size, s.started, s.preview.clone());
         let mut close = false;
+        let mut stop_mine = false;
         egui::Panel::top("my-stage-bar")
             .resizable(false)
             .exact_size(52.0)
@@ -3912,8 +3945,7 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if ghost(ui, "\u{E71A}  Parar", 30.0).on_hover_text("Parar esta transmissão").clicked() {
-                            self.stop_share(i);
-                            close = true;
+                            stop_mine = true;
                         }
                         if ghost(ui, "\u{E713}  Gerenciar", 30.0)
                             .on_hover_text("Link, quem pode entrar e quem assiste (aba Transmitir)")
@@ -3928,6 +3960,11 @@ impl App {
                     });
                 });
             });
+        if stop_mine {
+            self.stop_share(i);
+            ui.ctx().request_repaint();
+            return;
+        }
         if close {
             self.stage_mine = None;
             if let Some(s) = self.sessions.get(i) {
