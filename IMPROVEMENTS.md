@@ -12,14 +12,14 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 | 2026-11-28 | Servidor / chat | Links clicáveis (app e navegador), só http(s) | P | feito `66995b6` |
 | 2026-11-28 | Servidor / chat | Anexos até 25 MB, cifrados, com prévia de foto (WIC) | G | feito `7107d12` |
 | 2026-11-28 | Servidor / chat | Prévia de links buscada por quem envia | M | feito `3b3106e` |
-| 2026-11-28 | Servidor / web | Anexos e prévias no navegador (`servidor.html` + web_bridge) | M | aberto |
-| 2026-11-28 | Servidor / import | Import do Discord baixa os anexos (os links da CDN expiram) | M | aberto |
+| 2026-11-28 | Servidor / web | Anexos e prévias no navegador (`servidor.html` + web_bridge) | M | feito (UI overhaul) |
+| 2026-11-28 | Servidor / import | Import do Discord baixa os anexos (os links da CDN expiram) | M | feito (UI overhaul) |
 | 2026-11-28 | Servidor / chat | Colar imagem da área de transferência (Ctrl+V) | P | aberto |
 | 2026-11-28 | Servidor / anexos | Ritmo adaptativo (hoje fixo em ~400 pedaços/s, ~3 Mbit/s) | M | aberto |
 | 2026-11-28 | Segurança | Teto de 8 envios simultâneos + expiração de envios parados (60 s) | P | feito `593b904` |
-| 2026-11-28 | Segurança | Prévia automática de fotos = decodificação WIC de arquivo de terceiros sem clique | M | aberto |
+| 2026-11-28 | Segurança | Prévia automática de fotos = decodificação WIC de arquivo de terceiros sem clique | M | feito: WIC em processo filho (`instscreen thumb`) com timeout + opção `auto_load_images` |
 | 2026-11-28 | Privacidade | Token da sala fora do log de início da transmissão | P | feito `b6fa407` |
-| 2026-11-28 | Privacidade | Tópico MQTT com o id da sala em claro (quem assina `instscreen/#` vê quando salas aleatórias estão ativas) | M | aberto, baixo |
+| 2026-11-28 | Privacidade | Tópico MQTT com o id da sala em claro (quem assina `instscreen/#` vê quando salas aleatórias estão ativas) | M | feito: tópico v2 = hash diário (UTC), v1 aceito como fallback |
 | 2026-11-28 | Visual | Cortes e sobreposições (lobby, painel de voz, player estreito, janelas, textos longos, tamanho mínimo) | M | feito `4f30998` |
 | 2026-11-28 | Confiabilidade | config.json com BOM ou ilegível não apaga mais a identidade (auth) | P | feito `40a002a` |
 | 2026-11-28 | Servidor / moderação | Expulsar e banir membro (host) | M | aberto, prioridade 1 |
@@ -30,8 +30,10 @@ Prioridade = impacto × risco × alinhamento com o PRD. Status: feito / aberto /
 | 2026-11-28 | Servidor / voz | Salvar o histórico fora da thread de encaminhamento de voz | M | feito `12b7b5e` |
 | 2026-11-28 | Segurança | Limite de taxa de `post` por membro (rajada 10, 2/s) | P | feito `593b904` |
 | 2026-11-28 | Servidor / import | Import do Discord que falha no meio deixa canais pela metade | P | feito `61c6e68` |
-| 2026-11-28 | Crypto | Ligar o cabeçalho (versão, tipo, sala) ao AEAD como AAD | M | aberto |
+| 2026-11-28 | Crypto | Ligar o cabeçalho (versão, tipo, sala) ao AEAD como AAD | M | feito: v2 no relay e na voz, v1 aceito como fallback |
 | 2026-11-28 | Servidor / web | Sons, ensurdecer e faixa "Assistir" também em `web/servidor.html` | P | aberto |
+| 2026-12-02 | Visual / UX | Aba Configurações (Perfil & Privacidade, Áudio & Voz, Transmissão & Replay, Atalhos & Rede); modal do servidor em abas; Canais × Social na barra lateral | G | feito (UI overhaul) |
+| 2026-12-02 | Código | `src/app.rs` dividido em `src/app/*`; clippy `-D warnings` no CI | M | feito (UI overhaul) |
 
 ## Feito
 

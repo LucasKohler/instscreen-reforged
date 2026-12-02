@@ -51,7 +51,7 @@ fn read_clipboard_bmp() -> Option<Vec<u8>> {
                 return None;
             }
             let size = GlobalSize(hmem);
-            if size < 40 || size > 48 * 1024 * 1024 {
+            if !(40..=48 * 1024 * 1024).contains(&size) {
                 return None;
             }
             let ptr = GlobalLock(hmem);

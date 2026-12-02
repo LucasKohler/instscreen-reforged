@@ -394,11 +394,10 @@ pub fn gather_candidates(rtc: &mut Rtc) -> Result<Vec<UdpSocket>> {
         if let Ok(c) = Candidate::host(local, "udp") {
             rtc.add_local_candidate(c);
         }
-        if let Some(public) = public {
-            if let Ok(c) = Candidate::server_reflexive(public, local, "udp") {
+        if let Some(public) = public
+            && let Ok(c) = Candidate::server_reflexive(public, local, "udp") {
                 rtc.add_local_candidate(c);
             }
-        }
     }
     Ok(sockets)
 }
@@ -614,11 +613,10 @@ pub(crate) fn pick_pt(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
                 score += 2;
             }
             // Our stream is Baseline: prefer a constrained-baseline / baseline profile.
-            if let Some(pl) = s.format.profile_level_id {
-                if pl >> 16 == 0x42 {
+            if let Some(pl) = s.format.profile_level_id
+                && pl >> 16 == 0x42 {
                     score += 1;
                 }
-            }
         }
         if best.map(|(b, _)| score > b).unwrap_or(true) {
             best = Some((score, p.pt()));

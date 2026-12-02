@@ -18,7 +18,7 @@
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::BuildHasher;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
@@ -30,7 +30,13 @@ use crate::community::{Community, To};
 use crate::relay::{Cipher, Relay, RelayConfig};
 use crate::session::Room;
 
-pub const VERSION: u8 = 1;
+pub const VERSION_V1: u8 = 1;
+/// v2 binds the 18-byte header (`[version][kind][room_id]`) as AEAD AAD on encrypted packets.
+pub const VERSION: u8 = 2;
+
+pub fn version_ok(v: u8) -> bool {
+    v == VERSION || v == VERSION_V1
+}
 pub const VOICE: u8 = 1;
 pub const HELLO: u8 = 2;
 pub const PING: u8 = 3;
@@ -71,6 +77,26 @@ pub fn header(kind: u8, room: &RoomId) -> Vec<u8> {
     p.push(kind);
     p.extend_from_slice(room);
     p
+}
+
+/// Builds a v2 datagram binding the 18-byte header as AEAD AAD.
+pub fn seal_packet(cipher: &Cipher, kind: u8, room: &RoomId, plain: &[u8]) -> Vec<u8> {
+    let mut p = header(kind, room);
+    let sealed = cipher.seal_aad(&p[..HEADER], plain);
+    p.extend(sealed);
+    p
+}
+
+/// Opens a v2 (AAD-bound) or legacy v1 encrypted datagram.
+pub fn open_packet(cipher: &Cipher, pkt: &[u8]) -> Option<Vec<u8>> {
+    if pkt.len() <= HEADER {
+        return None;
+    }
+    match pkt[0] {
+        VERSION => cipher.open_aad(&pkt[..HEADER], &pkt[HEADER..]),
+        VERSION_V1 => cipher.open(&pkt[HEADER..]),
+        _ => None,
+    }
 }
 
 /// The invite: opens the server in a browser, and the app accepts the same link.
@@ -124,14 +150,14 @@ impl Forwarder {
     }
 
     fn cookie(&self, addr: SocketAddr) -> [u8; 8] {
-        let mut h = self.secret.build_hasher();
-        addr.hash(&mut h);
-        h.finish().to_le_bytes()
+        
+        
+        self.secret.hash_one(addr).to_le_bytes()
     }
 
-    fn write_challenge(&self, src: SocketAddr, out: &mut Vec<u8>) {
+    fn write_challenge(&self, ver: u8, src: SocketAddr, out: &mut Vec<u8>) {
         out.clear();
-        out.push(VERSION);
+        out.push(ver);
         out.push(CHALLENGE);
         out.extend_from_slice(&self.room);
         out.extend_from_slice(&self.cookie(src));
@@ -158,11 +184,12 @@ impl Forwarder {
         out_addrs.clear();
         if pkt.len() < HEADER
             || pkt.len() > MAX_PACKET
-            || pkt[0] != VERSION
+            || !version_ok(pkt[0])
             || pkt[2..HEADER] != self.room
         {
             return (RouteAction::None, false);
         }
+        let ver = pkt[0];
         let kind = pkt[1];
         if kind == PING {
             out_addrs.push(src);
@@ -174,7 +201,7 @@ impl Forwarder {
                 return (RouteAction::None, member.is_some());
             }
             if pkt[HEADER..] != self.cookie(src) {
-                self.write_challenge(src, out_reply);
+                self.write_challenge(ver, src, out_reply);
                 return (RouteAction::ReplySrc, member.is_some());
             }
             match member {
@@ -193,7 +220,7 @@ impl Forwarder {
             if kind == BYE || pkt.len() < HEADER + 8 {
                 return (RouteAction::None, false);
             }
-            self.write_challenge(src, out_reply);
+            self.write_challenge(ver, src, out_reply);
             return (RouteAction::ReplySrc, false);
         };
         self.members[i].seen = now;
@@ -385,8 +412,7 @@ impl VoiceHost {
                             }
                         };
                         let reply = |dst: SocketAddr, v: &serde_json::Value| {
-                            let mut p = header(RES, &rid);
-                            p.extend(cipher.seal(v.to_string().as_bytes()));
+                            let p = seal_packet(&cipher, RES, &rid, v.to_string().as_bytes());
                             send(dst, &p);
                         };
                         while !stop.load(Relaxed) {
@@ -629,8 +655,7 @@ impl Host {
 
     fn reply(&self, dst: &[SocketAddr], v: &serde_json::Value) {
         let room = self.fwd.lock().unwrap().room;
-        let mut p = header(RES, &room);
-        p.extend(self.cipher.seal(v.to_string().as_bytes()));
+        let p = seal_packet(&self.cipher, RES, &room, v.to_string().as_bytes());
         for d in dst {
             self.send(*d, &p);
         }
@@ -671,7 +696,7 @@ impl Host {
                 }
                 if is_mem && pkt.len() > HEADER {
                     match pkt[1] {
-                        REQ => self.request(src, &pkt[HEADER..]),
+                        REQ => self.request(src, pkt),
                         FPUT | FGET => self.file(src, pkt[1], &pkt[HEADER..]),
                         _ => {}
                     }
@@ -693,10 +718,8 @@ impl Host {
         }
     }
 
-    fn request(&self, src: SocketAddr, sealed: &[u8]) {
-        let Some(req) = self
-            .cipher
-            .open(sealed)
+    fn request(&self, src: SocketAddr, pkt: &[u8]) {
+        let Some(req) = open_packet(&self.cipher, pkt)
             .and_then(|p| serde_json::from_slice::<serde_json::Value>(&p).ok())
         else {
             return;
@@ -771,9 +794,7 @@ impl Host {
                 Some(u) => self.smute.lock().unwrap().contains(&u),
             };
         }
-        if let Some(j) = self
-            .cipher
-            .open(&pkt[HEADER..])
+        if let Some(j) = open_packet(&self.cipher, pkt)
             .filter(|p| p.len() > 4)
             .and_then(|p| serde_json::from_slice::<serde_json::Value>(&p[4..]).ok())
         {
@@ -947,5 +968,22 @@ mod tests {
             }
             l => panic!("{l:?}"),
         }
+    }
+
+    #[test]
+    fn v2_header_aad_rejects_kind_tampering_and_accepts_v1() {
+        let room = room_id("secret-token");
+        let cipher = Cipher::new(&room_key("secret-token"));
+        let mut p = seal_packet(&cipher, VOICE, &room, b"audio-bytes");
+        assert_eq!(p[0], VERSION);
+        assert_eq!(open_packet(&cipher, &p).as_deref(), Some(&b"audio-bytes"[..]));
+        // Changing packet kind (VOICE -> HELLO) must fail AEAD authentication.
+        p[1] = HELLO;
+        assert!(open_packet(&cipher, &p).is_none());
+        // Legacy v1 packet still opens for backwards compatibility.
+        let mut v1 = vec![VERSION_V1, VOICE];
+        v1.extend_from_slice(&room);
+        v1.extend(cipher.seal(b"legacy"));
+        assert_eq!(open_packet(&cipher, &v1).as_deref(), Some(&b"legacy"[..]));
     }
 }

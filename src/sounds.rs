@@ -199,9 +199,7 @@ impl Watcher {
         let blocked = |u: &str| st.rel.bl.iter().any(|b| b == u);
         // Skip empty-text link-preview follow-up boxes so a link doesn't chime twice.
         if let Some(m) = fresh
-            .clone()
-            .filter(|m| m.uid != st.uid && !blocked(&m.uid) && (!m.text.is_empty() || m.file.is_some()))
-            .next_back()
+            .clone().rfind(|m| m.uid != st.uid && !blocked(&m.uid) && (!m.text.is_empty() || m.file.is_some()))
         {
             let ch = info.channels.iter().find(|c| c.id == m.ch);
             let body = if m.text.is_empty() && m.file.is_some() {
@@ -229,9 +227,7 @@ impl Watcher {
                 .get_or_insert(st.dms.last().map(|m| m.seq).unwrap_or(0));
             let new = st.dms.iter().filter(|m| m.seq > seen);
             if let Some(m) = new
-                .clone()
-                .filter(|m| m.uid != st.uid && !blocked(&m.uid) && (!m.text.is_empty() || m.file.is_some()))
-                .next_back()
+                .clone().rfind(|m| m.uid != st.uid && !blocked(&m.uid) && (!m.text.is_empty() || m.file.is_some()))
             {
                 let body: String = match m.text.as_str() {
                     "" => "enviou um arquivo".into(),

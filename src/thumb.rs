@@ -1,7 +1,13 @@
 //! Image previews for chat attachments, decoded by Windows (WIC: PNG, JPEG, GIF, BMP, WebP):
 //! no image crate to ship. Runs on the download thread, never on the UI or capture path.
+//!
+//! To isolate Windows WIC codecs from untrusted attachments, `decode` spawns a short-lived
+//! `instscreen.exe thumb <path>` child process with a strict timeout and output cap, returning
+//! raw RGBA pixels over stdout.
 
+use std::io::{Read, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -12,6 +18,9 @@ use crate::audio::ComGuard;
 
 /// Longest side of a preview.
 const MAX_SIDE: u32 = 640;
+/// Maximum serialized helper response: `[w: u32 LE][h: u32 LE][RGBA pixels]`.
+const MAX_OUT_BYTES: usize = 8 + (MAX_SIDE as usize * MAX_SIDE as usize * 4);
+const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn exif_transform(frame: &IWICBitmapFrameDecode) -> WICBitmapTransformOptions {
     let Ok(meta) = (unsafe { frame.GetMetadataQueryReader() }) else {
@@ -43,11 +52,8 @@ fn exif_transform(frame: &IWICBitmapFrameDecode) -> WICBitmapTransformOptions {
     }
 }
 
-/// RGBA preview (w, h, pixels) of an image file, scaled to fit MAX_SIDE. None if not an image.
-pub fn decode(path: &Path, is_image: bool) -> Option<(usize, usize, Vec<u8>)> {
-    if !is_image {
-        return None;
-    }
+/// Decodes an image in-process via Windows WIC, scaled to fit `MAX_SIDE`.
+pub fn decode_inproc(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
     let _com = ComGuard::init();
     unsafe {
         let f: IWICImagingFactory =
@@ -100,6 +106,103 @@ pub fn decode(path: &Path, is_image: bool) -> Option<(usize, usize, Vec<u8>)> {
     }
 }
 
+fn encode_helper_output(w: usize, h: usize, px: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + px.len());
+    out.extend_from_slice(&(w as u32).to_le_bytes());
+    out.extend_from_slice(&(h as u32).to_le_bytes());
+    out.extend_from_slice(px);
+    out
+}
+
+fn parse_helper_output(raw: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    if raw.len() < 8 || raw.len() > MAX_OUT_BYTES {
+        return None;
+    }
+    let w = u32::from_le_bytes(raw[0..4].try_into().ok()?) as usize;
+    let h = u32::from_le_bytes(raw[4..8].try_into().ok()?) as usize;
+    if w == 0 || h == 0 || w > MAX_SIDE as usize || h > MAX_SIDE as usize {
+        return None;
+    }
+    let expected = w.checked_mul(h)?.checked_mul(4)?;
+    let px = raw.get(8..)?;
+    (px.len() == expected).then(|| (w, h, px.to_vec()))
+}
+
+/// Child-process entrypoint for `instscreen.exe thumb <path>`.
+pub fn run_helper(path: &Path) -> anyhow::Result<()> {
+    let Some((w, h, px)) = decode_inproc(path) else {
+        anyhow::bail!("não é uma imagem suportada");
+    };
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&encode_helper_output(w, h, &px))?;
+    stdout.flush()?;
+    Ok(())
+}
+
+/// Spawns `exe thumb <path>` with no console window, bounded stdout, and a strict timeout so a
+/// crash or hang inside a Windows WIC codec never affects the main app process.
+#[cfg_attr(test, allow(dead_code))]
+fn decode_isolated(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().ok()?;
+    let mut child = Command::new(exe)
+        .arg("thumb")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take((MAX_OUT_BYTES + 1) as u64).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + HELPER_TIMEOUT;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let raw = reader.join().ok()?;
+    if !ok {
+        return None;
+    }
+    parse_helper_output(&raw)
+}
+
+/// RGBA preview (w, h, pixels) of an image file, scaled to fit MAX_SIDE. None if not an image.
+pub fn decode(path: &Path, is_image: bool) -> Option<(usize, usize, Vec<u8>)> {
+    if !is_image {
+        return None;
+    }
+    // Under `cargo test`, `current_exe()` is the test runner rather than `instscreen.exe`.
+    #[cfg(test)]
+    {
+        decode_inproc(path)
+    }
+    #[cfg(not(test))]
+    {
+        decode_isolated(path)
+    }
+}
+
 trait WideZ {
     fn encode_wide_z(&self) -> Vec<u16>;
 }
@@ -135,6 +238,15 @@ mod tests {
         let (w, h, px) = super::decode(&p, true).unwrap();
         assert_eq!((w, h), (2, 1));
         assert_eq!(&px[..4], &[255, 0, 0, 255]);
+        // Helper framing roundtrip & validation.
+        let wire = super::encode_helper_output(w, h, &px);
+        assert_eq!(super::parse_helper_output(&wire), Some((w, h, px)));
+        assert!(super::parse_helper_output(&wire[..wire.len() - 1]).is_none());
+        assert!(super::parse_helper_output(&[0u8; 8]).is_none());
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&9999u32.to_le_bytes());
+        huge.extend_from_slice(&1u32.to_le_bytes());
+        assert!(super::parse_helper_output(&huge).is_none());
         std::fs::write(&p, b"nada de imagem").unwrap();
         assert!(super::decode(&p, true).is_none());
         assert!(super::decode(&p, false).is_none());

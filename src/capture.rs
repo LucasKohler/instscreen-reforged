@@ -170,7 +170,7 @@ pub fn monitor_thumbnail(device: &str, w: u32, h: u32, tw: u32) -> Option<(Vec<u
         if !ok || lines == 0 {
             return None;
         }
-        for p in px.chunks_exact_mut(4) {
+        for p in px.as_chunks_mut::<4>().0 {
             p.swap(0, 2); // BGRA -> RGBA
             p[3] = 255;
         }
