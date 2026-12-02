@@ -2,6 +2,8 @@
 
 # instScreen
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Compartilhamento de tela, áudio, texto e voz entre amigos — **grátis, de código aberto**, escrito em Rust para o Windows.
 
 O vídeo sai **do seu PC direto para cada amigo (P2P)**, cifrado, sem servidor de mídia e com custo de infra zero. Quem transmite usa o app nativo; quem assiste abre um link no navegador, ou o próprio app.
@@ -222,6 +224,6 @@ Testes unitários vivem nos próprios módulos (`#[cfg(test)]` em `src/*.rs`). O
 
 ## Licença
 
-O repositório **ainda não tem um arquivo `LICENSE`**. O código está público em [github.com/eduardotai/instscreen](https://github.com/eduardotai/instscreen); a licença formal do projeto fica em aberto até o autor publicar uma.
+O instScreen está licenciado sob a [MIT License](LICENSE). Copyright (c) 2026 Eduardo Tai de Salles Rodrigues.
 
 A fonte [Archivo](https://github.com/Omnibus-Type/Archivo) (Omnibus-Type), embutida no app, está sob a SIL Open Font License 1.1 — [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
