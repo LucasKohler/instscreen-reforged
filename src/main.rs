@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod capture;
 mod clip;
+mod clipboard_img;
 mod community;
 mod config;
 mod decoder;
@@ -18,6 +19,7 @@ mod playback;
 mod preview;
 mod prio;
 mod relay;
+mod replay;
 mod rtc;
 mod session;
 mod signal;
@@ -85,11 +87,30 @@ fn pick_source(a: &Args) -> Result<Source> {
 }
 
 fn preset(a: &Args) -> Result<Preset> {
-    Ok(Preset {
-        height: a.num("--height", 1080)?,
-        fps: a.num("--fps", 60)?,
-        kbps: a.num("--kbps", 6000)?,
-    })
+    let height = a.num("--height", 1080)?;
+    let fps = a.num("--fps", 60)?;
+    let kbps = a.num("--kbps", 6000)?;
+    if !(144..=4320).contains(&height) {
+        bail!("--height deve estar entre 144 e 4320");
+    }
+    if !(1..=240).contains(&fps) {
+        bail!("--fps deve estar entre 1 e 240");
+    }
+    if !(200..=50_000).contains(&kbps) {
+        bail!("--kbps deve estar entre 200 e 50000");
+    }
+    Ok(Preset { height, fps, kbps })
+}
+
+fn wait_for_pid(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(h, 5_000);
+            let _ = CloseHandle(h);
+        }
+    }
 }
 
 /// CP0: capture + encode to an .h264 file, with per-second stats.
@@ -100,8 +121,8 @@ fn bench(a: &Args) -> Result<()> {
     let out = a.get("--out").unwrap_or("teste.h264").to_string();
     let gpu = Arc::new(gpu::Gpu::new()?);
     let mut file = std::io::BufWriter::new(std::fs::File::create(&out)?);
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let pipe = VideoPipeline::start(gpu, &src, p, move |f| {
+    let (tx, rx) = std::sync::mpsc::channel::<Arc<[u8]>>();
+    let pipe = VideoPipeline::start(gpu, &src, p, true, move |f| {
         let _ = tx.send(f.data.clone());
     })?;
     println!(
@@ -153,8 +174,14 @@ fn bench(a: &Args) -> Result<()> {
 
 /// Headless share: prints the links and runs until Ctrl+C / the source closes.
 fn serve(a: &Args) -> Result<()> {
+    let app_cfg = config::AppConfig::load();
+    stun::set_servers(app_cfg.stun_servers.clone());
     let src = pick_source(a)?;
     let p = preset(a)?;
+    let http_port = a.num("--port", app_cfg.http_port as u32)?;
+    if !(1024..=65520).contains(&http_port) {
+        bail!("--port deve estar entre 1024 e 65520");
+    }
     let gpu = Arc::new(gpu::Gpu::new()?);
     let cfg = session::SessionConfig {
         source: src.clone(),
@@ -179,24 +206,30 @@ fn serve(a: &Args) -> Result<()> {
         } else {
             audio::AudioMode::default_auto()
         },
-        upload_kbps: a.num("--upload-kbps", 0)?,
-        max_peers: a.num("--max-viewers", 5)? as usize,
-        http_port: a.num("--port", 8787)? as u16,
+        upload_kbps: a.num("--upload-kbps", (app_cfg.upload_mbps * 1000.0) as u32)?,
+        max_peers: a.num("--max-viewers", app_cfg.max_viewers as u32)?.clamp(1, 10) as usize,
+        http_port: http_port as u16,
         relay: if a.flag("--no-internet") {
             None
         } else {
             Some(relay::RelayConfig {
+                brokers: app_cfg.brokers,
                 viewer_url: a
                     .get("--viewer-url")
-                    .unwrap_or(relay::DEFAULT_VIEWER_URL)
+                    .unwrap_or(&app_cfg.viewer_url)
                     .to_string(),
-                ..Default::default()
             })
         },
         stats_csv: a.get("--stats-csv").map(String::from),
+        cursor: app_cfg.cursor,
+        replay_secs: app_cfg.replay_secs,
     };
     println!("áudio: {}", cfg.audio.label());
     let s = session::Session::start(gpu, cfg)?;
+    if a.flag("--private") || app_cfg.private_stream {
+        s.hub.set_private(true);
+        println!("modo privado ativo (use 'accept NOME' ou 'refuse NOME')");
+    }
     println!(
         "AO VIVO: {} -> {}x{} via {}",
         src.label(),
@@ -210,7 +243,7 @@ fn serve(a: &Args) -> Result<()> {
     if let Some(l) = &s.internet_link {
         println!("  internet:   {l}");
     }
-    // stdin commands for headless use: "kick NAME", "stop".
+    // stdin commands for headless use: "kick NAME", "accept NAME", "refuse NAME", "stop".
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
@@ -221,14 +254,26 @@ fn serve(a: &Args) -> Result<()> {
     while !s.is_stopped() && (secs == 0 || s.started.elapsed().as_secs() < secs as u64) {
         std::thread::sleep(Duration::from_secs(1));
         while let Ok(cmd) = cmd_rx.try_recv() {
-            if cmd.trim() == "stop" {
+            let cmd = cmd.trim();
+            if cmd == "stop" {
                 return Ok(());
             }
-            if let Some(name) = cmd.trim().strip_prefix("kick ") {
-                for p in s.hub.peers().iter().filter(|p| p.name == name) {
+            if let Some(name) = cmd.strip_prefix("kick ").map(str::trim) {
+                for p in s
+                    .hub
+                    .peers()
+                    .iter()
+                    .filter(|p| p.name.eq_ignore_ascii_case(name))
+                {
                     s.hub.kick(p.id);
-                    println!("expulso: {name}");
+                    println!("expulso: {}", p.name);
                 }
+            } else if let Some(name) = cmd.strip_prefix("accept ").map(str::trim) {
+                s.hub.answer(name, true);
+                println!("aceito: {name}");
+            } else if let Some(name) = cmd.strip_prefix("refuse ").map(str::trim) {
+                s.hub.answer(name, false);
+                println!("recusado: {name}");
             }
         }
         let st = s.last.lock().unwrap().clone();
@@ -303,6 +348,7 @@ fn watch_test(a: &Args) -> Result<()> {
 /// Prints who is online, who is speaking, the ping and the message count every second.
 fn voice_cli(a: &Args, host: bool) -> Result<()> {
     let cfg = config::AppConfig::load();
+    stun::set_servers(cfg.stun_servers.clone());
     let mic = if a.flag("--tone") {
         voice::Mic::Tone
     } else {
@@ -312,10 +358,15 @@ fn voice_cli(a: &Args, host: bool) -> Result<()> {
         .get("--name")
         .unwrap_or(if host { "host-cli" } else { "voz-cli" });
     let hosted = if host {
+        let mut com = community::Community::load();
+        if com.owner.is_empty() {
+            com.owner = community::uid(&cfg.auth);
+            com.save();
+        }
         let h = voice_host::VoiceHost::start(
             a.num("--port", voice_host::DEFAULT_PORT as u32)? as u16,
             cfg.brokers.clone(),
-            Arc::new(std::sync::Mutex::new(community::Community::load())),
+            Arc::new(std::sync::Mutex::new(com)),
         )?;
         println!(
             "servidor aberto na porta UDP {}. Código:\n{}",
@@ -334,10 +385,15 @@ fn voice_cli(a: &Args, host: bool) -> Result<()> {
                 .clone()
         }
     };
+    let auth = if host {
+        cfg.auth.clone()
+    } else {
+        session::random_id(32)
+    };
     let v = voice::Voice::join(
         &code,
         name,
-        &session::random_id(32), // a fresh identity per CLI run
+        &auth,
         cfg.brokers,
         hosted.as_ref().map(|h| h.local_addr()),
         mic,
@@ -418,7 +474,16 @@ fn list() {
 }
 
 fn main() -> Result<()> {
-    let args = Args(std::env::args().skip(1).collect());
+    let mut raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = raw_args.iter().position(|a| a == "--wait-pid") {
+        if let Some(pid) = raw_args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+            wait_for_pid(pid);
+            raw_args.drain(i..=(i + 1).min(raw_args.len() - 1));
+        } else {
+            raw_args.remove(i);
+        }
+    }
+    let args = Args(raw_args);
     if args.0.first().map(|s| s.as_str()) == Some("loadgen") {
         unsafe {
             use windows::Win32::System::Console::*;
@@ -435,7 +500,7 @@ fn main() -> Result<()> {
         // winit initializes OLE (STA) on this thread itself; capture/encoder threads init their own COM.
         return app::run(None);
     }
-    // `instscreen watch <link>` (or just a link): open the app on the "Assistir" tab.
+    // `instscreen watch <link>` (or just a link): open the app on the matching tab.
     let first = args.0[0].as_str();
     if first == "watch" || first.starts_with("http://") || first.starts_with("https://") {
         let link = if first == "watch" {
@@ -466,6 +531,7 @@ fn main() -> Result<()> {
         }
         Some("relay-test") => {
             // relay-test <internet link>: acts as a viewer through each broker, prints the host reply.
+            let cfg = config::AppConfig::load();
             let link = args.0.get(1).context("uso: relay-test <link>")?;
             let frag = link.split('#').nth(1).context("link sem #")?;
             let kv = |k: &str| {
@@ -474,7 +540,7 @@ fn main() -> Result<()> {
                     .map(String::from)
             };
             let (room, token) = (kv("s").context("sem s=")?, kv("t").context("sem t=")?);
-            for b in relay::DEFAULT_BROKERS {
+            for b in &cfg.brokers {
                 let t = Instant::now();
                 let body = serde_json::json!({"sdp": {"type": "offer", "sdp": "v=0"}, "name": "relay-test", "t": token});
                 match relay::viewer_request(b, &room, &token, body, Duration::from_secs(8)) {
@@ -491,9 +557,14 @@ fn main() -> Result<()> {
             list();
             Ok(())
         }
-        Some("help") | Some("--help") => {
+        Some("help") | Some("--help") | Some("-h") => {
             println!(
-                "instscreen [bench|list] [--monitor N | --window TITULO] [--height 1080] [--fps 60] [--kbps 6000] [--seconds 30] [--out f.h264] [--stats-csv f.csv]"
+                "instscreen [--gui] [<link>]\n\
+                 instscreen serve [--monitor N | --window TITULO] [--height 1080] [--fps 60] [--kbps 6000] [--port 8787] [--private] [--no-audio | --audio-system | --audio-app EXE] [--no-internet] [--seconds N]\n\
+                 instscreen watch <link> | watch-test <link> [--name NOME] [--seconds N]\n\
+                 instscreen voz-host [--port 51820] [--name N] [--tone] | voz <código> [--name N] [--say TEXTO] [--send ARQUIVO]\n\
+                 instscreen bench [--seconds 30] [--out f.h264] [--stats-csv f.csv] | loadgen [--seconds 30]\n\
+                 instscreen list | upload-test | relay-test <link>"
             );
             Ok(())
         }

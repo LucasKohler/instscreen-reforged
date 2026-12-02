@@ -3,11 +3,18 @@
 //! DXVA + D3D11/GL interop if viewers report high CPU.
 
 use anyhow::{Context, Result, anyhow};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::Interface;
 
+use crate::encoder::MfGuard;
+
+/// Recycled NV12 byte buffers (avoids ~185 MB/s heap churn at 1080p60).
+pub type Nv12Pool = Arc<Mutex<Vec<Vec<u8>>>>;
+
 /// One decoded picture. Y plane = `stride * rows` bytes, then the interleaved UV plane.
+/// Dropping returns its backing buffer to `pool` for reuse.
 pub struct Nv12 {
     /// Visible size.
     pub w: u32,
@@ -16,27 +23,52 @@ pub struct Nv12 {
     /// Coded rows of the Y plane (≥ h; 1080p decodes as 1088).
     pub rows: u32,
     pub data: Vec<u8>,
+    pool: Option<Nv12Pool>,
+}
+
+impl Drop for Nv12 {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let buf = std::mem::take(&mut self.data);
+            if buf.capacity() > 0
+                && let Ok(mut p) = pool.lock()
+                && p.len() < 4
+            {
+                p.push(buf);
+            }
+        }
+    }
 }
 
 pub struct Decoder {
+    // Field order = drop order: MFT and buffers release BEFORE `_mf` calls MFShutdown().
     mft: IMFTransform,
+    in_sample: Option<(IMFSample, IMFMediaBuffer, u32)>,
+    out_sample: Option<(IMFSample, IMFMediaBuffer, u32)>,
     out_size: u32,
     w: u32,
     h: u32,
     stride: u32,
     rows: u32,
+    pool: Nv12Pool,
+    _mf: MfGuard,
 }
 
 impl Decoder {
     /// Call on a thread with COM initialized.
     pub fn new() -> Result<Self> {
         unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
+            let mf = MfGuard::init()?;
             let mft: IMFTransform =
                 CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
                     .context("decoder H.264 do Windows indisponível")?;
+            // CRITICAL for glass-to-glass latency: CLSID_MSH264DecoderMFT buffers 4-16 frames
+            // (66-267 ms) unless MF_LOW_LATENCY is set on the MFT's own IMFAttributes BEFORE
+            // SetInputType/SetOutputType (ICodecAPI alone is ignored on several Windows builds).
+            if let Ok(attrs) = mft.GetAttributes() {
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
             if let Ok(c) = mft.cast::<ICodecAPI>() {
-                // Without this the decoder holds frames back for B-frame reordering we never send.
                 crate::encoder::set_codec(
                     &c,
                     &CODECAPI_AVLowLatencyMode,
@@ -50,11 +82,15 @@ impl Decoder {
             mft.SetInputType(0, &t, 0)?;
             let mut d = Self {
                 mft,
+                in_sample: None,
+                out_sample: None,
                 out_size: 0,
                 w: 0,
                 h: 0,
                 stride: 0,
                 rows: 0,
+                pool: Arc::new(Mutex::new(Vec::with_capacity(4))),
+                _mf: mf,
             };
             d.set_output()?;
             d.mft
@@ -99,10 +135,12 @@ impl Decoder {
                 )
                 .is_ok()
                     && area.Area.cx > 0
+                    && area.Area.cy > 0
                 {
                     (self.w, self.h) = (area.Area.cx as u32, area.Area.cy as u32);
                 }
                 self.out_size = self.mft.GetOutputStreamInfo(0)?.cbSize;
+                self.out_sample = None;
                 return Ok(());
             }
             unreachable!()
@@ -112,14 +150,25 @@ impl Decoder {
     /// Feeds one access unit; calls `on_frame` for every picture that comes out.
     pub fn decode(&mut self, au: &[u8], mut on_frame: impl FnMut(Nv12)) -> Result<()> {
         unsafe {
-            let buf = MFCreateMemoryBuffer(au.len() as u32)?;
+            let need = (au.len() as u32).max(1);
+            let (sample, buf) = match &self.in_sample {
+                Some((s, b, cap)) if *cap >= need => (s.clone(), b.clone()),
+                _ => {
+                    let cap = need.next_power_of_two().max(64 * 1024);
+                    let b = MFCreateMemoryBuffer(cap)?;
+                    let s = MFCreateSample()?;
+                    s.AddBuffer(&b)?;
+                    self.in_sample = Some((s.clone(), b.clone(), cap));
+                    (s, b)
+                }
+            };
             let mut ptr = std::ptr::null_mut();
             buf.Lock(&mut ptr, None, None)?;
-            std::ptr::copy_nonoverlapping(au.as_ptr(), ptr, au.len());
+            if !ptr.is_null() && !au.is_empty() {
+                std::ptr::copy_nonoverlapping(au.as_ptr(), ptr, au.len());
+            }
             buf.Unlock()?;
             buf.SetCurrentLength(au.len() as u32)?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buf)?;
             if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
                 if e.code() != MF_E_NOTACCEPTING {
                     return Err(e.into());
@@ -134,9 +183,18 @@ impl Decoder {
     fn drain(&mut self, on_frame: &mut impl FnMut(Nv12)) -> Result<()> {
         loop {
             unsafe {
-                let buf = MFCreateMemoryBuffer(self.out_size.max(1))?;
-                let sample = MFCreateSample()?;
-                sample.AddBuffer(&buf)?;
+                let want = self.out_size.max(1);
+                let (sample, buf) = match &self.out_sample {
+                    Some((s, b, cap)) if *cap >= want => (s.clone(), b.clone()),
+                    _ => {
+                        let b = MFCreateMemoryBuffer(want)?;
+                        let s = MFCreateSample()?;
+                        s.AddBuffer(&b)?;
+                        self.out_sample = Some((s.clone(), b.clone(), want));
+                        (s, b)
+                    }
+                };
+                buf.SetCurrentLength(0)?;
                 let mut out = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
                     pSample: std::mem::ManuallyDrop::new(Some(sample)),
@@ -156,16 +214,30 @@ impl Decoder {
                     }
                     Err(e) => return Err(e.into()),
                 }
+                if self.w == 0 || self.h == 0 || self.stride == 0 || self.rows == 0 {
+                    continue;
+                }
                 let mut p = std::ptr::null_mut();
                 let mut len = 0u32;
                 buf.Lock(&mut p, None, Some(&mut len))?;
-                let need = (self.stride * self.rows * 3 / 2) as usize;
-                let frame = (len as usize >= need).then(|| Nv12 {
-                    w: self.w,
-                    h: self.h,
-                    stride: self.stride,
-                    rows: self.rows,
-                    data: std::slice::from_raw_parts(p, need).to_vec(),
+                let need = (self.stride as usize) * (self.rows as usize) * 3 / 2;
+                let frame = (!p.is_null() && need > 0 && len as usize >= need).then(|| {
+                    let mut data = self
+                        .pool
+                        .lock()
+                        .ok()
+                        .and_then(|mut pool| pool.pop())
+                        .unwrap_or_default();
+                    data.clear();
+                    data.extend_from_slice(std::slice::from_raw_parts(p, need));
+                    Nv12 {
+                        w: self.w,
+                        h: self.h,
+                        stride: self.stride,
+                        rows: self.rows,
+                        data,
+                        pool: Some(self.pool.clone()),
+                    }
                 });
                 buf.Unlock()?;
                 if let Some(f) = frame {
@@ -180,7 +252,7 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            let _ = MFShutdown();
         }
+        // `mft` and `out_sample` drop right after this, before `_mf` runs MFShutdown().
     }
 }

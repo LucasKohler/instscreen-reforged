@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +16,11 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig}
 
 /// Minimum per-viewer bitrate; below this a new viewer is refused (CP4, M4.7).
 pub const MIN_KBPS: u32 = 1500;
+/// Cap queued video frames per peer (2 frames ≈ 33 ms at 60 fps) so latency never piles up.
+const MAX_QUEUED_VIDEO: usize = 2;
+/// Max unsent bytes / age in str0m's SendQueue before dropping inter-frames to stay low-latency.
+const MAX_SEND_QUEUE_BYTES: usize = 180_000;
+const MAX_SEND_QUEUE_AGE: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct PeerInfo {
@@ -36,7 +41,7 @@ enum Msg {
         source: SocketAddr,
         dest: SocketAddr,
     },
-    Video(Arc<[u8]>, i64),
+    Video(Arc<[u8]>, i64, bool),
     Audio(Arc<[u8]>, u64),
     Close,
 }
@@ -44,6 +49,8 @@ enum Msg {
 struct Peer {
     tx: Sender<Msg>,
     info: Arc<Mutex<PeerInfo>>,
+    queued_video: Arc<AtomicUsize>,
+    needs_kf: Arc<AtomicBool>,
 }
 
 /// Callbacks from peers back into the session (keyframe requests).
@@ -51,10 +58,12 @@ pub type KeyframeFn = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Hub {
     peers: Mutex<Vec<Peer>>,
+    /// In-flight `accept_offer` calls (closes admission TOCTOU race during STUN gathering).
+    joining: AtomicUsize,
     /// Names kicked this session: refused on (auto-)reconnect.
     banned: Mutex<Vec<String>>,
     /// Private: only names the streamer accepted get in; the others wait in `pending`.
-    pub private: std::sync::atomic::AtomicBool,
+    pub private: AtomicBool,
     allowed: Mutex<Vec<String>>,
     /// Names knocking (and when they last asked): their viewer asks again every few seconds.
     pending: Mutex<Vec<(String, Instant)>>,
@@ -67,6 +76,19 @@ pub struct Hub {
     qpc: QpcClock,
 }
 
+fn has_name(list: &[String], name: &str) -> bool {
+    list.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+struct JoinGuard<'a>(&'a AtomicUsize, bool);
+impl Drop for JoinGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
 impl Hub {
     pub fn new(
         preset_kbps: u32,
@@ -76,6 +98,7 @@ impl Hub {
     ) -> Arc<Self> {
         Arc::new(Self {
             peers: Mutex::new(Vec::new()),
+            joining: AtomicUsize::new(0),
             banned: Mutex::new(Vec::new()),
             private: Default::default(),
             allowed: Mutex::new(Vec::new()),
@@ -114,30 +137,34 @@ impl Hub {
             *self.preset_kbps.lock().unwrap(),
             &bwes,
             *self.upload_kbps.lock().unwrap(),
-            peers.len(),
-        )
-    }
-
-    /// Refusal reason if one more viewer does not fit (M4.7), else None.
-    pub fn admission(&self) -> Option<String> {
-        admission(
-            self.len(),
-            *self.max_peers.lock().unwrap(),
-            *self.upload_kbps.lock().unwrap(),
+            bwes.len(),
         )
     }
 
     pub fn kick(&self, id: u64) {
-        let mut peers = self.peers.lock().unwrap();
-        peers.retain(|p| {
-            let info = p.info.lock().unwrap();
-            let keep = info.id != id;
-            if !keep {
-                self.banned.lock().unwrap().push(info.name.clone());
-                let _ = p.tx.send(Msg::Close);
+        let mut kicked = Vec::new();
+        {
+            let mut peers = self.peers.lock().unwrap();
+            peers.retain(|p| {
+                let info = p.info.lock().unwrap();
+                let keep = info.id != id;
+                if !keep {
+                    kicked.push(info.name.clone());
+                    let _ = p.tx.send(Msg::Close);
+                }
+                keep
+            });
+        }
+        if !kicked.is_empty() {
+            let mut allowed = self.allowed.lock().unwrap();
+            let mut banned = self.banned.lock().unwrap();
+            for name in kicked {
+                allowed.retain(|n| !n.eq_ignore_ascii_case(&name));
+                if !has_name(&banned, &name) {
+                    banned.push(name);
+                }
             }
-            keep
-        });
+        }
     }
 
     /// Private stream and `name` not accepted yet: keeps them in the waiting list and returns
@@ -146,13 +173,13 @@ impl Hub {
         let name = clean_name(name);
         // Refused or kicked: accept_offer turns them away with the reason.
         if !self.private.load(Relaxed)
-            || self.allowed.lock().unwrap().contains(&name)
-            || self.banned.lock().unwrap().contains(&name)
+            || has_name(&self.allowed.lock().unwrap(), &name)
+            || has_name(&self.banned.lock().unwrap(), &name)
         {
             return None;
         }
         let mut p = self.pending.lock().unwrap();
-        p.retain(|(n, _)| *n != name);
+        p.retain(|(n, t)| !n.eq_ignore_ascii_case(&name) && t.elapsed() < Duration::from_secs(10));
         if p.len() < 20 {
             p.push((name, Instant::now()));
         }
@@ -168,16 +195,27 @@ impl Hub {
 
     /// Accept (they get in on their next ask) or refuse (they are told, and stay out).
     pub fn answer(&self, name: &str, accept: bool) {
-        self.pending.lock().unwrap().retain(|(n, _)| n != name);
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|(n, _)| !n.eq_ignore_ascii_case(name));
         let list = if accept { &self.allowed } else { &self.banned };
-        list.lock().unwrap().push(name.to_string());
+        let mut g = list.lock().unwrap();
+        if !has_name(&g, name) {
+            g.push(name.to_string());
+        }
     }
 
     /// Public or private. Going private keeps whoever is already watching.
     pub fn set_private(&self, on: bool) {
         if on {
             let names = self.peers().into_iter().map(|p| p.name);
-            self.allowed.lock().unwrap().extend(names);
+            let mut g = self.allowed.lock().unwrap();
+            for n in names {
+                if !has_name(&g, &n) {
+                    g.push(n);
+                }
+            }
         }
         self.private.store(on, Relaxed);
     }
@@ -188,12 +226,23 @@ impl Hub {
         }
     }
 
-    /// Same encoded access unit to every peer: one encode, N copies (D6).
-    pub fn send_video(&self, data: &[u8], capture_time_100ns: i64) {
-        let data: Arc<[u8]> = Arc::from(data);
+    /// Same encoded access unit to every peer: one encode, zero extra copies (D6).
+    pub fn send_video(&self, data: Arc<[u8]>, capture_time_100ns: i64, keyframe: bool) {
         self.peers.lock().unwrap().retain(|p| {
-            p.tx.send(Msg::Video(data.clone(), capture_time_100ns))
-                .is_ok()
+            if !keyframe && p.queued_video.load(Relaxed) >= MAX_QUEUED_VIDEO {
+                p.needs_kf.store(true, Relaxed);
+                return true;
+            }
+            p.queued_video.fetch_add(1, Relaxed);
+            if p.tx
+                .send(Msg::Video(data.clone(), capture_time_100ns, keyframe))
+                .is_err()
+            {
+                p.queued_video.fetch_sub(1, Relaxed);
+                false
+            } else {
+                true
+            }
         });
     }
 
@@ -208,12 +257,24 @@ impl Hub {
 
     /// Takes a browser SDP offer (JSON `{type, sdp}`), returns the answer JSON. Spawns the peer.
     pub fn accept_offer(self: &Arc<Self>, offer_json: &str, name: &str) -> Result<String> {
-        if self.banned.lock().unwrap().contains(&clean_name(name)) {
+        let clean = clean_name(name);
+        if has_name(&self.banned.lock().unwrap(), &clean) {
             bail!("Quem transmite removeu ou recusou você nesta transmissão.");
         }
-        if let Some(reason) = self.admission() {
-            bail!(reason);
-        }
+        // Atomically reserve a slot before slow STUN gathering so concurrent offers cannot exceed max_peers.
+        let mut guard = {
+            let peers = self.peers.lock().unwrap();
+            let active = peers.len() + self.joining.load(Relaxed);
+            if let Some(reason) = admission(
+                active,
+                *self.max_peers.lock().unwrap(),
+                *self.upload_kbps.lock().unwrap(),
+            ) {
+                bail!(reason);
+            }
+            self.joining.fetch_add(1, Relaxed);
+            JoinGuard(&self.joining, true)
+        };
         let offer: SdpOffer = serde_json::from_str(offer_json).context("oferta SDP inválida")?;
         // No BWE: its pacer queues up to ~2 s when the encoder overshoots the estimate. We prefer loss to lag.
         let mut rtc = RtcConfig::new()
@@ -234,9 +295,11 @@ impl Hub {
         let id = self.next_id.fetch_add(1, Relaxed);
         let info = Arc::new(Mutex::new(PeerInfo {
             id,
-            name: clean_name(name),
+            name: clean,
             ..Default::default()
         }));
+        let queued_video = Arc::new(AtomicUsize::new(0));
+        let needs_kf = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel::<Msg>();
         let sockets: Vec<Arc<UdpSocket>> = sockets.into_iter().map(Arc::new).collect();
         {
@@ -245,16 +308,37 @@ impl Hub {
                 tx.send(Msg::Packet { data, source, dest }).is_ok()
             })?;
         }
+        // Register the peer before spawning so fast exit cleanup can never miss it.
+        {
+            let mut peers = self.peers.lock().unwrap();
+            peers.push(Peer {
+                tx,
+                info: info.clone(),
+                queued_video: queued_video.clone(),
+                needs_kf: needs_kf.clone(),
+            });
+            guard.1 = false;
+            self.joining.fetch_sub(1, Relaxed);
+        }
         let hub = Arc::downgrade(self);
         let info2 = info.clone();
         let kf = self.on_keyframe.clone();
         let qpc = self.qpc;
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("instscreen-peer".into())
             .spawn(move || {
                 crate::prio::below_normal("Network");
                 let started = Instant::now();
-                if let Err(e) = run_peer(rtc, sockets, rx, info2.clone(), kf, qpc) {
+                if let Err(e) = run_peer(
+                    rtc,
+                    sockets,
+                    rx,
+                    info2.clone(),
+                    kf,
+                    qpc,
+                    queued_video,
+                    needs_kf,
+                ) {
                     eprintln!("[peer {id}] encerrado: {e:#}");
                 }
                 let i = info2.lock().unwrap().clone();
@@ -265,8 +349,14 @@ impl Hub {
                         .unwrap()
                         .retain(|p| p.info.lock().unwrap().id != id);
                 }
-            })?;
-        self.peers.lock().unwrap().push(Peer { tx, info });
+            })
+        {
+            self.peers
+                .lock()
+                .unwrap()
+                .retain(|p| p.info.lock().unwrap().id != id);
+            return Err(e.into());
+        }
         Ok(answer_json)
     }
 }
@@ -346,23 +436,25 @@ pub fn spawn_udp_readers(
     Ok(())
 }
 
-/// min(preset, worst connected peer's BWE, 70% of upload / N), never below MIN_KBPS/2.
+/// min(preset, worst connected peer's BWE, 70% of upload / N), never below min(MIN_KBPS/2, preset).
 pub fn target_kbps(preset: u32, bwes: &[Option<u32>], upload: u32, n: usize) -> u32 {
+    let floor = (MIN_KBPS / 2).min(preset);
     let mut t = preset;
     for b in bwes.iter().flatten() {
-        t = t.min((*b).max(MIN_KBPS / 2));
+        t = t.min((*b).max(floor));
     }
     if upload > 0 && n > 0 {
-        t = t.min(upload * 7 / 10 / n as u32);
+        let cap = (upload as u64 * 7 / 10 / n as u64).min(u32::MAX as u64) as u32;
+        t = t.min(cap);
     }
-    t.max(MIN_KBPS / 2)
+    t.max(floor)
 }
 
 pub fn admission(n: usize, max: usize, upload: u32) -> Option<String> {
     if n >= max {
         return Some(format!("A sala está cheia ({max} viewers)."));
     }
-    if upload > 0 && upload * 7 / 10 / (n as u32 + 1) < MIN_KBPS {
+    if upload > 0 && (upload as u64 * 7 / 10 / (n as u64 + 1)) < MIN_KBPS as u64 {
         return Some("O upload de quem transmite não comporta mais um viewer.".into());
     }
     None
@@ -420,12 +512,26 @@ fn is_private_or_cgnat(ip: IpAddr) -> (bool, bool) {
     }
 }
 
+/// Virtual host-only adapters (WSL, Hyper-V, VirtualBox, VMware, Docker) rarely carry real peer
+/// routes and multiply idle UDP reader threads per peer. Skip them when real interfaces exist.
+fn is_virtual_iface(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("vethernet")
+        || n.contains("wsl")
+        || n.contains("hyper-v")
+        || n.contains("virtualbox")
+        || n.contains("vmware")
+        || n.contains("docker")
+}
+
 /// One UDP socket per usable local address (so str0m knows the exact local candidate).
 fn bind_sockets() -> Result<Vec<UdpSocket>> {
-    let mut out = Vec::new();
+    let mut primary = Vec::new();
+    let mut fallback = Vec::new();
+    let mut seen_ips = Vec::new();
     for iface in if_addrs::get_if_addrs().unwrap_or_default() {
         let ip = iface.ip();
-        if ip.is_loopback() {
+        if ip.is_loopback() || seen_ips.contains(&ip) {
             continue;
         }
         match ip {
@@ -433,6 +539,16 @@ fn bind_sockets() -> Result<Vec<UdpSocket>> {
             IpAddr::V6(v) if (v.segments()[0] & 0xe000) != 0x2000 => continue, // only global IPv6
             _ => {}
         }
+        seen_ips.push(ip);
+        if is_virtual_iface(&iface.name) {
+            fallback.push(ip);
+        } else {
+            primary.push(ip);
+        }
+    }
+    let ips = if primary.is_empty() { fallback } else { primary };
+    let mut out = Vec::new();
+    for ip in ips {
         if let Ok(s) = UdpSocket::bind(SocketAddr::new(ip, 0)) {
             out.push(s);
         }
@@ -506,6 +622,7 @@ pub(crate) fn pick_pt(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
     best.map(|(_, pt)| pt)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_peer(
     mut rtc: Rtc,
     sockets: Vec<Arc<UdpSocket>>,
@@ -513,10 +630,18 @@ fn run_peer(
     info: Arc<Mutex<PeerInfo>>,
     on_keyframe: KeyframeFn,
     qpc: QpcClock,
+    queued_video: Arc<AtomicUsize>,
+    needs_kf: Arc<AtomicBool>,
 ) -> Result<()> {
+    let sock_map: Vec<(SocketAddr, Arc<UdpSocket>)> = sockets
+        .into_iter()
+        .filter_map(|s| s.local_addr().ok().map(|a| (a, s)))
+        .collect();
     let mut video: Option<(Mid, Pt)> = None;
     let mut audio: Option<(Mid, Pt)> = None;
     let mut connected = false;
+    let mut awaiting_kf = false;
+    let mut disconnected_at: Option<Instant> = None;
     let mut last_kf = Instant::now() - Duration::from_secs(10);
     let mut sent_bytes = 0u64;
     let mut sent_mark = (Instant::now(), 0u64);
@@ -526,16 +651,14 @@ fn run_peer(
             match rtc.poll_output()? {
                 Output::Timeout(t) => break t,
                 Output::Transmit(t) => {
-                    if let Some(s) = sockets
-                        .iter()
-                        .find(|s| s.local_addr().map(|a| a == t.source).unwrap_or(false))
-                    {
+                    if let Some((_, s)) = sock_map.iter().find(|(a, _)| *a == t.source) {
                         let _ = s.send_to(&t.contents, t.destination);
                     }
                 }
                 Output::Event(e) => match e {
                     Event::Connected => {
                         connected = true;
+                        disconnected_at = None;
                         info.lock().unwrap().connected = true;
                         on_keyframe();
                     }
@@ -559,19 +682,24 @@ fn run_peer(
                     }
                     Event::PeerStats(s) => {
                         let mut i = info.lock().unwrap();
-                        if let Some(rtt) = s.rtt {
-                            i.rtt_ms = Some(rtt.as_millis() as u32);
-                        }
                         if let Some(pair) = &s.selected_candidate_pair {
                             if let Some(rtt) = pair.current_round_trip_time {
-                                i.rtt_ms.get_or_insert(rtt.as_millis() as u32);
+                                i.rtt_ms = Some(rtt.as_millis() as u32);
                             }
                             i.route = route_label(pair.local.addr, pair.remote.addr);
+                        }
+                        if let Some(rtt) = s.rtt {
+                            i.rtt_ms = Some(rtt.as_millis() as u32);
                         }
                         i.loss_pct = s.egress_loss_fraction.map(|f| f * 100.0);
                     }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                        bail!("conexão perdida");
+                        disconnected_at.get_or_insert_with(Instant::now);
+                    }
+                    Event::IceConnectionStateChange(
+                        IceConnectionState::Connected | IceConnectionState::Completed,
+                    ) => {
+                        disconnected_at = None;
                     }
                     _ => {}
                 },
@@ -580,57 +708,121 @@ fn run_peer(
         if !connected && started.elapsed() > Duration::from_secs(30) {
             bail!("não conectou em 30 s");
         }
+        if disconnected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(4)) {
+            bail!("conexão perdida");
+        }
+        if connected && needs_kf.swap(false, Relaxed) && last_kf.elapsed() > Duration::from_millis(500)
+        {
+            last_kf = Instant::now();
+            on_keyframe();
+        }
         let now = Instant::now();
-        let wait = timeout.saturating_duration_since(now);
-        let msg = match rx.recv_timeout(wait) {
+        if now >= timeout {
+            rtc.handle_input(Input::Timeout(now))?;
+            continue;
+        }
+        let wait = timeout
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(250));
+        let first = match rx.recv_timeout(wait) {
             Ok(m) => Some(m),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
         let now = Instant::now();
-        match msg {
-            None => rtc.handle_input(Input::Timeout(now))?,
-            Some(Msg::Packet { data, source, dest }) => {
-                if let Ok(contents) = data.as_slice().try_into() {
-                    let input = Input::Receive(
-                        now,
-                        Receive {
-                            proto: Protocol::Udp,
-                            source,
-                            destination: dest,
-                            contents,
-                        },
-                    );
-                    if rtc.accepts(&input) {
-                        rtc.handle_input(input)?;
+        if first.is_none() {
+            rtc.handle_input(Input::Timeout(now))?;
+        } else {
+            let mut next = first;
+            let mut batch = 0usize;
+            while let Some(msg) = next {
+                match msg {
+                    Msg::Packet { data, source, dest } => {
+                        if let Ok(contents) = data.as_slice().try_into() {
+                            let input = Input::Receive(
+                                now,
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source,
+                                    destination: dest,
+                                    contents,
+                                },
+                            );
+                            if rtc.accepts(&input) {
+                                rtc.handle_input(input)?;
+                            }
+                        }
+                    }
+                    Msg::Video(data, t, keyframe) => {
+                        queued_video.fetch_sub(1, Relaxed);
+                        if let (true, Some((mid, pt))) = (connected, video) {
+                            // Guard against SendQueue bufferbloat: str0m's SendQueue is unbounded,
+                            // so if unsent packets exceed 100 ms or 180 KB, shed inter-frames and
+                            // wait for a fresh keyframe once the queue drains.
+                            let congested = rtc
+                                .direct_api()
+                                .stream_tx_by_mid(mid, None)
+                                .and_then(|s| s.queue_info())
+                                .is_some_and(|q| {
+                                    q.byte_size() > MAX_SEND_QUEUE_BYTES
+                                        || q.first_unsent().is_some_and(|t0| {
+                                            now.saturating_duration_since(t0) > MAX_SEND_QUEUE_AGE
+                                        })
+                                });
+                            if congested && !keyframe {
+                                awaiting_kf = true;
+                                needs_kf.store(true, Relaxed);
+                            } else if awaiting_kf && !keyframe {
+                                needs_kf.store(true, Relaxed);
+                            } else if let Some(w) = rtc.writer(mid) {
+                                awaiting_kf = false;
+                                sent_bytes += data.len() as u64;
+                                let rtp = MediaTime::from_90khz((t.max(0) as u64) * 9 / 1000);
+                                w.playout_delay(MediaTime::ZERO, MediaTime::ZERO).write(
+                                    pt,
+                                    qpc.instant(t),
+                                    rtp,
+                                    data,
+                                )?;
+                            }
+                        }
+                    }
+                    Msg::Audio(data, rtp_time) => {
+                        if let (true, Some((mid, pt))) = (connected, audio)
+                            && let Some(w) = rtc.writer(mid)
+                        {
+                            sent_bytes += data.len() as u64;
+                            w.write(
+                                pt,
+                                now,
+                                MediaTime::new(rtp_time, str0m::media::Frequency::FORTY_EIGHT_KHZ),
+                                data,
+                            )?;
+                        }
+                    }
+                    Msg::Close => {
+                        rtc.disconnect();
+                        while let Ok(out) = rtc.poll_output() {
+                            match out {
+                                Output::Transmit(t) => {
+                                    if let Some((_, s)) =
+                                        sock_map.iter().find(|(a, _)| *a == t.source)
+                                    {
+                                        let _ = s.send_to(&t.contents, t.destination);
+                                    }
+                                }
+                                Output::Timeout(_) => break,
+                                Output::Event(_) => {}
+                            }
+                        }
+                        return Ok(());
                     }
                 }
-            }
-            Some(Msg::Video(data, t)) => {
-                if let (true, Some((mid, pt))) = (connected, video) {
-                    if let Some(w) = rtc.writer(mid) {
-                        sent_bytes += data.len() as u64;
-                        let rtp = MediaTime::from_90khz((t.max(0) as u64) * 9 / 1000);
-                        w.write(pt, qpc.instant(t), rtp, data)?;
-                    }
+                batch += 1;
+                if batch >= 32 {
+                    break;
                 }
-            }
-            Some(Msg::Audio(data, rtp_time)) => {
-                if let (true, Some((mid, pt))) = (connected, audio) {
-                    if let Some(w) = rtc.writer(mid) {
-                        sent_bytes += data.len() as u64;
-                        w.write(
-                            pt,
-                            now,
-                            MediaTime::new(rtp_time, str0m::media::Frequency::FORTY_EIGHT_KHZ),
-                            data,
-                        )?;
-                    }
-                }
-            }
-            Some(Msg::Close) => {
-                rtc.disconnect();
-                return Ok(());
+                next = rx.try_recv().ok();
             }
         }
         if sent_mark.0.elapsed() >= Duration::from_secs(1) {
@@ -660,6 +852,8 @@ mod tests {
         assert_eq!(target_kbps(6000, &[Some(9000), Some(3000)], 0, 2), 3000); // worst peer wins
         assert_eq!(target_kbps(6000, &[None], 20000, 4), 3500); // 70% of 20 Mbps / 4
         assert_eq!(target_kbps(6000, &[Some(100)], 0, 1), MIN_KBPS / 2); // floor
+        assert_eq!(target_kbps(400, &[Some(100)], 0, 1), 400); // custom preset below MIN_KBPS/2
+        assert_eq!(target_kbps(6000, &[None], 10_000_000, 1), 6000); // no u32 overflow on huge upload
     }
     #[test]
     fn admission_rule() {

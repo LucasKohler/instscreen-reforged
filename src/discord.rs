@@ -2,10 +2,11 @@
 //! hosted server, through the official API with a bot the owner adds to their Discord server.
 //! The bot token is used for this import only and never saved.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -31,11 +32,11 @@ fn exchange(s: &mut (impl Read + Write), token: &str, path: &str) -> Result<Vec<
          Connection: close\r\n\r\n"
     )?;
     let mut raw = vec![];
-    // Servers may close without TLS close_notify: keep what arrived.
-    if let Err(e) = s.read_to_end(&mut raw) {
-        if raw.is_empty() {
-            return Err(e.into());
-        }
+    // Servers may close without TLS close_notify: keep what arrived (bounded to 16 MB).
+    if let Err(e) = s.take(16 * 1024 * 1024).read_to_end(&mut raw)
+        && raw.is_empty()
+    {
+        return Err(e.into());
     }
     Ok(raw)
 }
@@ -46,13 +47,32 @@ fn get(local: Option<SocketAddr>, token: &str, path: &str) -> Result<(u16, Value
     for _ in 0..8 {
         let raw = match local {
             None => {
-                let tcp = TcpStream::connect(("discord.com", 443))
-                    .context("sem conexão com o Discord")?;
+                let addrs: Vec<_> = ("discord.com", 443)
+                    .to_socket_addrs()
+                    .context("sem conexão com o Discord")?
+                    .collect();
+                let mut tcp = None;
+                let mut last_err = None;
+                for addr in addrs {
+                    match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                        Ok(s) => {
+                            tcp = Some(s);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                let tcp = tcp.ok_or_else(|| {
+                    last_err
+                        .map(anyhow::Error::from)
+                        .unwrap_or_else(|| anyhow!("sem conexão com o Discord"))
+                })?;
                 tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
+                tcp.set_write_timeout(Some(Duration::from_secs(15)))?;
                 let mut tls = native_tls::TlsConnector::new()?.connect("discord.com", tcp)?;
                 exchange(&mut tls, token, path)?
             }
-            Some(a) => exchange(&mut TcpStream::connect(a)?, token, path)?,
+            Some(a) => exchange(&mut TcpStream::connect_timeout(&a, Duration::from_secs(5))?, token, path)?,
         };
         let (status, body) = parse_http(&raw)?;
         let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -79,7 +99,13 @@ pub(crate) fn parse_http(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
         .and_then(|s| s.parse().ok())
         .context("resposta HTTP sem status")?;
     let mut body = &raw[split + 4..];
-    if !head.contains("transfer-encoding: chunked") {
+    let is_chunked = head.lines().any(|l| {
+        l.split_once(':').is_some_and(|(k, v)| {
+            k.trim() == "transfer-encoding"
+                && v.split(',').any(|t| t.trim() == "chunked")
+        })
+    });
+    if !is_chunked {
         return Ok((status, body.to_vec()));
     }
     let mut out = vec![];
@@ -94,10 +120,12 @@ pub(crate) fn parse_http(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
         if size == 0 {
             return Ok((status, out));
         }
-        let start = line_end + 2;
-        let chunk = body.get(start..start + size).context("chunk cortado")?;
+        let start = line_end.checked_add(2).context("chunk inválido")?;
+        let end = start.checked_add(size).context("chunk inválido")?;
+        let next = end.checked_add(2).context("chunk inválido")?;
+        let chunk = body.get(start..end).context("chunk cortado")?;
         out.extend_from_slice(chunk);
-        body = body.get(start + size + 2..).unwrap_or(&[]);
+        body = body.get(next..).unwrap_or(&[]);
     }
 }
 
@@ -115,7 +143,8 @@ fn message(m: &Value) -> Option<(String, String, String)> {
     let a = &m["author"];
     let name = a["global_name"]
         .as_str()
-        .or(a["username"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| a["username"].as_str().filter(|s| !s.trim().is_empty()))
         .unwrap_or("Discord")
         .to_string();
     let mut text = m["content"].as_str().unwrap_or("").to_string();
@@ -131,13 +160,14 @@ fn message(m: &Value) -> Option<(String, String, String)> {
     Some((a["id"].as_str().unwrap_or("").to_string(), name, text))
 }
 
-/// Splits text into pieces whose JSON form stays small enough to seal into one packet.
+/// Splits text into pieces whose JSON form stays small enough to seal into one packet
+/// (even with a 24-char multi-byte UTF-8 author name).
 fn chunks(text: &str) -> Vec<String> {
     let mut out = vec![String::new()];
     for c in text.chars() {
         let cur = out.last_mut().unwrap();
         cur.push(c);
-        if serde_json::to_string(cur).map(|j| j.len()).unwrap_or(0) > 400 {
+        if serde_json::to_string(cur).map(|j| j.len()).unwrap_or(0) > 320 {
             cur.pop();
             out.push(c.to_string());
         }
@@ -185,13 +215,23 @@ fn import_from(
         403 | 404 => bail!("O bot não está nesse servidor do Discord (ou o ID está errado)."),
         s => bail!("O Discord respondeu {s}."),
     }
-    let mut channels: Vec<&Value> = list
-        .as_array()
-        .context("lista de canais inválida")?
+    let raw_channels = list.as_array().context("lista de canais inválida")?;
+    let cat_pos: HashMap<&str, i64> = raw_channels
+        .iter()
+        .filter(|c| c["type"].as_u64() == Some(4))
+        .filter_map(|c| Some((c["id"].as_str()?, c["position"].as_i64().unwrap_or(0))))
+        .collect();
+    let mut channels: Vec<&Value> = raw_channels
         .iter()
         .filter(|c| matches!(c["type"].as_u64(), Some(0 | 2 | 5)))
         .collect();
-    channels.sort_by_key(|c| c["position"].as_i64().unwrap_or(0));
+    channels.sort_by_key(|c| {
+        let cp = c["parent_id"]
+            .as_str()
+            .and_then(|id| cat_pos.get(id).copied())
+            .unwrap_or(-1);
+        (cp, c["position"].as_i64().unwrap_or(0))
+    });
 
     let mut done = Imported {
         channels: 0,
@@ -271,6 +311,9 @@ mod tests {
             b"HTTP/1.1 429 Too Many\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3;x=1\r\n:1}\r\n0\r\n\r\n";
         assert_eq!(parse_http(chunked).unwrap(), (429, b"{\"a\":1}".to_vec()));
         assert!(parse_http(b"lixo").is_err());
+        let overflow =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n";
+        assert!(parse_http(overflow).is_err());
     }
 
     #[test]
@@ -284,6 +327,14 @@ mod tests {
         assert_eq!(
             message(&m),
             Some(("9".into(), "Bia".into(), "oi\nhttps://cdn/x.png".into()))
+        );
+        let empty_gn = serde_json::json!({
+            "type": 0, "content": "oi", "author": {"id": "9", "username": "bia", "global_name": ""},
+            "attachments": []
+        });
+        assert_eq!(
+            message(&empty_gn),
+            Some(("9".into(), "bia".into(), "oi".into()))
         );
         assert!(message(&serde_json::json!({"type": 7, "content": "entrou"})).is_none());
         let parts = chunks(&"a\"".repeat(500));

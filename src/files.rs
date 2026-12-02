@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::community::{hex, unhex};
-use crate::relay::{open, seal};
+use crate::relay::Cipher;
 
 pub const CHUNK: usize = 1000;
 pub const MAX_FILE: u64 = 25 * 1024 * 1024;
@@ -56,8 +56,9 @@ impl FileRef {
 
     pub fn ext(&self) -> String {
         self.name
+            .trim()
             .rsplit_once('.')
-            .map(|(_, e)| e.to_ascii_lowercase())
+            .map(|(_, e)| e.trim().to_ascii_lowercase())
             .unwrap_or_default()
     }
 
@@ -68,12 +69,22 @@ impl FileRef {
         )
     }
 
+    /// Plays inside the chat (Media Foundation reads these; a codec it lacks shows an error).
+    pub fn is_video(&self) -> bool {
+        matches!(
+            self.ext().as_str(),
+            "mp4" | "m4v" | "mov" | "wmv" | "avi" | "mkv" | "webm"
+        )
+    }
+
     /// Safe to hand to the default app: media and documents only, never anything that runs.
     pub fn openable(&self) -> bool {
         self.is_image()
             || matches!(
                 self.ext().as_str(),
                 "mp4"
+                    | "m4v"
+                    | "wmv"
                     | "mov"
                     | "mkv"
                     | "webm"
@@ -103,17 +114,27 @@ fn sealed_len(size: u64, idx: u32) -> usize {
     SLOT - CHUNK + chunk_len(size, idx)
 }
 
+pub fn seal_chunk_with(cipher: &Cipher, fid: &FileId, idx: u32, data: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(12 + data.len());
+    p.extend_from_slice(fid);
+    p.extend_from_slice(&idx.to_be_bytes());
+    p.extend_from_slice(data);
+    cipher.seal(&p)
+}
+
+#[cfg(test)]
 pub fn seal_chunk(key: &[u8; 32], fid: &FileId, idx: u32, data: &[u8]) -> Vec<u8> {
-    let mut p = fid.to_vec();
-    p.extend(idx.to_be_bytes());
-    p.extend(data);
-    seal(key, &p)
+    seal_chunk_with(&Cipher::new(key), fid, idx, data)
 }
 
 /// The chunk's bytes, only if it is really chunk `idx` of file `fid` of this room.
-pub fn open_chunk(key: &[u8; 32], fid: &FileId, idx: u32, sealed: &[u8]) -> Option<Vec<u8>> {
-    let p = open(key, sealed)?;
+pub fn open_chunk_with(cipher: &Cipher, fid: &FileId, idx: u32, sealed: &[u8]) -> Option<Vec<u8>> {
+    let p = cipher.open(sealed)?;
     (p.len() >= 12 && p[..8] == fid[..] && p[8..12] == idx.to_be_bytes()).then(|| p[12..].to_vec())
+}
+
+pub fn open_chunk(key: &[u8; 32], fid: &FileId, idx: u32, sealed: &[u8]) -> Option<Vec<u8>> {
+    open_chunk_with(&Cipher::new(key), fid, idx, sealed)
 }
 
 /// [id][index] prefix of FPUT/FGET/FDATA payloads.
@@ -153,6 +174,8 @@ struct Upload {
 pub struct Store {
     dir: PathBuf,
     uploads: HashMap<FileId, Upload>,
+    /// In-memory index of complete `.bin` files so `FGET` never scans the directory on disk.
+    index: HashMap<FileId, (PathBuf, u64)>,
 }
 
 impl Store {
@@ -165,15 +188,27 @@ impl Store {
 
     pub fn at(dir: PathBuf) -> Option<Self> {
         std::fs::create_dir_all(&dir).ok()?;
-        // Uploads cut short in an earlier run never finish: drop them.
+        let mut index = HashMap::new();
+        // Uploads cut short in an earlier run never finish: drop them; index completed files.
         for e in std::fs::read_dir(&dir).ok()?.flatten() {
-            if e.path().extension().is_some_and(|x| x == "part") {
-                let _ = std::fs::remove_file(e.path());
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "part") {
+                let _ = std::fs::remove_file(p);
+                continue;
+            }
+            if let Ok(name) = e.file_name().into_string()
+                && let Some(stem) = name.strip_suffix(".bin")
+                && let Some((id_hex, size_s)) = stem.split_once('_')
+                && let Some(fid) = unhex(id_hex).and_then(|v| v.try_into().ok())
+                && let Ok(size) = size_s.parse::<u64>()
+            {
+                index.insert(fid, (p, size));
             }
         }
         Some(Self {
             dir,
             uploads: HashMap::new(),
+            index,
         })
     }
 
@@ -187,39 +222,57 @@ impl Store {
 
     /// (path, size) of a complete file.
     fn find(&self, fid: &FileId) -> Option<(PathBuf, u64)> {
-        let prefix = format!("{}_", hex(fid));
-        std::fs::read_dir(&self.dir).ok()?.flatten().find_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            let size = name
-                .strip_prefix(&prefix)?
-                .strip_suffix(".bin")?
-                .parse()
-                .ok()?;
-            Some((e.path(), size))
-        })
+        self.index.get(fid).cloned()
     }
 
     /// Deletes the oldest complete files until `need` more bytes fit in the quota.
-    fn make_room(&self, need: u64) {
-        let mut all: Vec<(std::time::SystemTime, u64, PathBuf)> = std::fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let m = e.metadata().ok()?;
-                Some((m.modified().ok()?, m.len(), e.path()))
-            })
-            .collect();
-        all.sort();
-        let mut used: u64 = all.iter().map(|a| a.1).sum();
-        for (_, len, p) in all {
-            if used + need <= QUOTA {
+    fn make_room(&mut self, need: u64) {
+        let mut all: Vec<(std::time::SystemTime, u64, PathBuf, Option<FileId>)> =
+            std::fs::read_dir(&self.dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let m = e.metadata().ok()?;
+                    let p = e.path();
+                    let fid = e
+                        .file_name()
+                        .into_string()
+                        .ok()
+                        .and_then(|n| n.strip_suffix(".bin")?.split_once('_').map(|(h, _)| h.to_string()))
+                        .and_then(|h| unhex(&h))
+                        .and_then(|v| v.try_into().ok());
+                    Some((m.modified().ok()?, m.len(), p, fid))
+                })
+                .collect();
+        all.sort_by_key(|a| a.0);
+        let reserved: u64 = self
+            .uploads
+            .values()
+            .map(|u| chunks(u.size) as u64 * SLOT as u64)
+            .sum();
+        let mut used: u64 = all
+            .iter()
+            .filter(|a| a.2.extension().is_some_and(|x| x == "bin"))
+            .map(|a| a.1)
+            .sum::<u64>()
+            .saturating_add(reserved);
+        for (_, len, p, fid) in all {
+            if used.saturating_add(need) <= QUOTA {
                 break;
             }
             if p.extension().is_some_and(|x| x == "bin") && std::fs::remove_file(&p).is_ok() {
-                used -= len;
+                used = used.saturating_sub(len);
+                if let Some(id) = fid {
+                    self.index.remove(&id);
+                }
             }
         }
+    }
+
+    /// Public periodic purge for idle `.part` uploads.
+    pub fn purge_now(&mut self) {
+        self.purge(Instant::now());
     }
 
     fn create(&mut self, fid: FileId, size: u64) -> Result<(), String> {
@@ -269,7 +322,12 @@ impl Store {
     }
 
     /// Stores one sealed chunk if it really belongs to an upload in progress.
+    #[cfg(test)]
     pub fn put(&mut self, key: &[u8; 32], fid: FileId, idx: u32, sealed: &[u8]) {
+        self.put_with(&Cipher::new(key), fid, idx, sealed);
+    }
+
+    pub fn put_with(&mut self, cipher: &Cipher, fid: FileId, idx: u32, sealed: &[u8]) {
         let Some(up) = self.uploads.get_mut(&fid) else {
             return;
         };
@@ -277,7 +335,7 @@ impl Store {
         if i >= up.have.len()
             || up.have[i]
             || sealed.len() != sealed_len(up.size, idx)
-            || open_chunk(key, &fid, idx, sealed).is_none()
+            || open_chunk_with(cipher, &fid, idx, sealed).is_none()
         {
             return;
         }
@@ -295,7 +353,10 @@ impl Store {
         if up.left == 0 {
             let size = up.size;
             self.uploads.remove(&fid); // closes the file before the rename
-            let _ = std::fs::rename(self.path(&fid, size, false), self.path(&fid, size, true));
+            let final_path = self.path(&fid, size, true);
+            if std::fs::rename(self.path(&fid, size, false), &final_path).is_ok() {
+                self.index.insert(fid, (final_path, size));
+            }
         }
     }
 
@@ -347,11 +408,48 @@ impl Store {
 
 // ---------- member side ----------
 
+fn is_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn is_windows_reserved(stem: &str) -> bool {
+    let up = stem.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Where a downloaded attachment lives: %LOCALAPPDATA%\instScreen\anexos\<id>\<name>.
 fn cache_path(f: &FileRef) -> Option<PathBuf> {
     let name: String = f
         .name
         .chars()
+        .filter(|c| !is_bidi(*c))
         .map(|c| {
             if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
                 '_'
@@ -361,7 +459,16 @@ fn cache_path(f: &FileRef) -> Option<PathBuf> {
         })
         .collect();
     let name = name.trim_matches(['.', ' ']);
-    let name = if name.is_empty() { "arquivo" } else { name };
+    let name = if name.is_empty() {
+        "arquivo".to_string()
+    } else {
+        let stem = name.split('.').next().unwrap_or(name);
+        if is_windows_reserved(stem) {
+            format!("_{name}")
+        } else {
+            name.to_string()
+        }
+    };
     Some(
         PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
             .join("instScreen")
@@ -430,10 +537,12 @@ pub struct Transfers {
     pub gate: Mutex<()>,
 }
 
-/// shortcut: fixed ~400 chunks/s (~3 Mbit/s) so a transfer never crowds the voice or a stream on
-/// the host's upload; make it adaptive (loss-based) if people want faster big files.
-const PACE_BATCH: usize = 10;
-const PACE_GAP: Duration = Duration::from_millis(25);
+/// Adaptive AIMD pacing bounds: ramps up to ~32 Mbit/s on clean fiber/LAN, backs down to ~1.4 Mbit/s
+/// on loss so file transfers never crowd voice or screen shares.
+const MIN_BATCH: usize = 6;
+const MAX_BATCH: usize = 32;
+const MIN_GAP_MS: u64 = 8;
+const MAX_GAP_MS: u64 = 35;
 const GET_RUN: u16 = 16;
 
 fn fid_of(v: &Value) -> Option<FileId> {
@@ -448,7 +557,8 @@ impl Transfers {
             Some("fhave") => {
                 let ans = match v["error"].as_str() {
                     Some(e) => Err(e.to_string()),
-                    None => Ok(serde_json::from_value(v["missing"].clone()).unwrap_or_default()),
+                    None => serde_json::from_value(v["missing"].clone())
+                        .map_err(|_| "Resposta de arquivo inválida.".to_string()),
                 };
                 self.ups.lock().unwrap().insert(fid, ans);
             }
@@ -537,9 +647,14 @@ impl Transfers {
     ) -> Result<FileRef, String> {
         let (size, id) = (data.len() as u64, hex(&fid));
         let n = chunks(size);
-        let key = c.key();
+        let cipher = Cipher::new(&c.key());
         let mut ask = json!({ "op": "fnew", "id": id, "size": size });
-        for _round in 0..60 {
+        let mut prev_missing = usize::MAX;
+        let mut sent_last = 0usize;
+        let mut stalled = 0u32;
+        let mut batch = 12usize;
+        let mut gap_ms = 15u64;
+        loop {
             let missing = self.ask(c, &fid, &ask)?;
             if missing.is_empty() {
                 self.set(&id, |p| p.done = 1.0);
@@ -553,15 +668,37 @@ impl Transfers {
                 .iter()
                 .flat_map(|&(a, b)| a..=b.min(n - 1))
                 .collect();
+            if sent_last > 0 {
+                let loss = todo.len() as f32 / sent_last as f32;
+                if loss < 0.02 {
+                    batch = (batch + 4).min(MAX_BATCH);
+                    gap_ms = gap_ms.saturating_sub(2).max(MIN_GAP_MS);
+                } else if loss > 0.08 {
+                    batch = (batch / 2).max(MIN_BATCH);
+                    gap_ms = (gap_ms + 6).min(MAX_GAP_MS);
+                }
+            }
+            if todo.len() < prev_missing {
+                prev_missing = todo.len();
+                stalled = 0;
+            } else {
+                stalled += 1;
+                if stalled >= 12 {
+                    return Err("O envio não terminou (rede instável).".into());
+                }
+            }
+            sent_last = todo.len();
+            let gap = Duration::from_millis(gap_ms);
             for (k, &i) in todo.iter().enumerate() {
                 let start = i as usize * CHUNK;
                 let part = &data[start..start + chunk_len(size, i)];
-                let mut p = fid.to_vec();
-                p.extend(i.to_be_bytes());
-                p.extend(seal_chunk(&key, &fid, i, part));
+                let mut p = Vec::with_capacity(12 + SLOT);
+                p.extend_from_slice(&fid);
+                p.extend_from_slice(&i.to_be_bytes());
+                p.extend(seal_chunk_with(&cipher, &fid, i, part));
                 c.send(crate::voice_host::FPUT, &p);
-                if (k + 1) % PACE_BATCH == 0 {
-                    std::thread::sleep(PACE_GAP);
+                if (k + 1) % batch == 0 {
+                    std::thread::sleep(gap);
                     if c.stopped() {
                         return Err("Saiu do servidor.".into());
                     }
@@ -571,21 +708,26 @@ impl Transfers {
             }
             ask = json!({ "op": "fhave", "id": id });
         }
-        Err("O envio não terminou (rede instável).".into())
     }
 
     /// Downloads and decrypts an attachment.
     pub fn download(&self, c: &dyn Conn, f: &FileRef) -> Result<Vec<u8>, String> {
         let fid = f.fid().ok_or("Anexo inválido.")?;
         let n = chunks(f.size);
-        self.downs.lock().unwrap().insert(
-            fid,
-            Down {
-                size: f.size,
-                parts: vec![None; n as usize],
-                gone: false,
-            },
-        );
+        {
+            let mut downs = self.downs.lock().unwrap();
+            if downs.contains_key(&fid) {
+                return Err("Download já em andamento.".into());
+            }
+            downs.insert(
+                fid,
+                Down {
+                    size: f.size,
+                    parts: vec![None; n as usize],
+                    gone: false,
+                },
+            );
+        }
         let r = self.download_loop(c, f, fid, n);
         let d = self.downs.lock().unwrap().remove(&fid);
         r?;
@@ -595,10 +737,14 @@ impl Transfers {
 
     fn download_loop(&self, c: &dyn Conn, f: &FileRef, fid: FileId, n: u32) -> Result<(), String> {
         let (mut best, mut since) = (0usize, Instant::now());
+        let mut req_gap_ms = 20u64;
+        let mut requested_last = 0usize;
         loop {
             let (missing, gone) = {
                 let downs = self.downs.lock().unwrap();
-                let d = &downs[&fid];
+                let Some(d) = downs.get(&fid) else {
+                    return Err("Download cancelado.".into());
+                };
                 let have: Vec<bool> = d.parts.iter().map(Option::is_some).collect();
                 (ranges(&have), d.gone)
             };
@@ -613,6 +759,15 @@ impl Transfers {
                 return Err("Saiu do servidor.".into());
             }
             let left: usize = missing.iter().map(|r| (r.1 - r.0 + 1) as usize).sum();
+            if requested_last > 0 {
+                let loss = left as f32 / requested_last as f32;
+                if loss < 0.02 {
+                    req_gap_ms = req_gap_ms.saturating_sub(3).max(8);
+                } else if loss > 0.10 {
+                    req_gap_ms = (req_gap_ms + 8).min(55);
+                }
+            }
+            requested_last = left;
             let got = n as usize - left;
             self.set(&f.id, |p| p.done = got as f32 / n as f32);
             if got > best {
@@ -620,6 +775,8 @@ impl Transfers {
             } else if since.elapsed() > Duration::from_secs(10) {
                 return Err("Sem resposta de quem hospeda.".into());
             }
+            let req_gap = Duration::from_millis(req_gap_ms);
+            let mut reqs = 0u32;
             for (a, b) in missing {
                 let mut i = a;
                 while i <= b {
@@ -628,8 +785,31 @@ impl Transfers {
                     p.extend(i.to_be_bytes());
                     p.extend(count.to_be_bytes());
                     c.send(crate::voice_host::FGET, &p);
-                    std::thread::sleep(PACE_GAP * GET_RUN as u32 / PACE_BATCH as u32);
+                    std::thread::sleep(req_gap);
                     i += count as u32;
+                    reqs += 1;
+                    // Update progress and check cancellation/gone/stall inside long downloads.
+                    if reqs.is_multiple_of(4) {
+                        if c.stopped() {
+                            return Err("Saiu do servidor.".into());
+                        }
+                        let (got_now, gone_now) = {
+                            let downs = self.downs.lock().unwrap();
+                            let Some(d) = downs.get(&fid) else {
+                                return Err("Download cancelado.".into());
+                            };
+                            (d.parts.iter().filter(|x| x.is_some()).count(), d.gone)
+                        };
+                        if gone_now {
+                            return Err("O arquivo não está mais no servidor.".into());
+                        }
+                        self.set(&f.id, |p| p.done = got_now as f32 / n as f32);
+                        if got_now > best {
+                            (best, since) = (got_now, Instant::now());
+                        } else if since.elapsed() > Duration::from_secs(10) {
+                            return Err("Sem resposta de quem hospeda.".into());
+                        }
+                    }
                 }
             }
             // Stragglers of the last run.
@@ -788,6 +968,35 @@ mod tests {
             size: 1,
         };
         assert!(f("a.PNG").is_image() && f("v.mp4").openable());
+        assert!(f("v.MOV").is_video() && !f("a.png").is_video());
         assert!(!f("virus.exe").openable() && !f("x.bat").openable() && !f("semext").openable());
+        assert!(f("a.png ").is_image());
+    }
+
+    #[test]
+    fn cache_path_sanitizes_reserved_and_bidi_and_malformed_fhave() {
+        let f1 = FileRef {
+            id: "0102030405060708".into(),
+            name: "CON.txt".into(),
+            size: 1,
+        };
+        let p1 = cache_path(&f1).unwrap();
+        let n1 = p1.file_name().unwrap().to_string_lossy();
+        assert!(!n1.eq_ignore_ascii_case("CON.txt") && n1.contains("CON"));
+        let f2 = FileRef {
+            id: "0102030405060708".into(),
+            name: "foto\u{202E}gpj.exe".into(),
+            size: 1,
+        };
+        let p2 = cache_path(&f2).unwrap();
+        let n2 = p2.file_name().unwrap().to_string_lossy();
+        assert!(!n2.contains('\u{202E}'));
+
+        // Malformed fhave JSON must resolve to Err, not Ok(vec![]).
+        let t = Transfers::default();
+        let fid: FileId = [0x11; 8];
+        t.on_res(&json!({"op": "fhave", "id": hex(&fid), "missing": "not-an-array"}));
+        let res = t.ups.lock().unwrap().remove(&fid).unwrap();
+        assert!(res.is_err());
     }
 }

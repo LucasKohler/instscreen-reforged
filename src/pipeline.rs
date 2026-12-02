@@ -82,16 +82,21 @@ impl VideoPipeline {
         gpu: Arc<Gpu>,
         src: &Source,
         preset: Preset,
+        cursor: bool,
         sink: impl FnMut(&EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
         let stats = Arc::new(Stats::default());
         let (src_w, src_h) = crate::capture::source_size(src)?;
-        let (out_w, out_h) = fit_size(src_w, src_h, preset.height);
+        if src_w < 2 || src_h < 2 {
+            anyhow::bail!("A janela está minimizada ou sem tamanho válido.");
+        }
+        let fps = preset.fps.max(1);
+        let (out_w, out_h) = fit_size(src_w, src_h, preset.height.max(2));
         let cfg = EncoderConfig {
             width: out_w,
             height: out_h,
-            fps: preset.fps,
-            bitrate: preset.kbps * 1000,
+            fps,
+            bitrate: preset.kbps.saturating_mul(1000),
         };
         let st = stats.clone();
         let mut sink = sink;
@@ -100,13 +105,12 @@ impl VideoPipeline {
             sink(&f);
         })?);
 
-        let conv = Mutex::new(Converter::new(
-            &gpu, src_w, src_h, out_w, out_h, preset.fps,
-        )?);
+        let conv = Mutex::new(Converter::new(&gpu, src_w, src_h, out_w, out_h, fps)?);
         let enc2 = encoder.clone();
         let st2 = stats.clone();
         // Last converted frame: re-sent when the screen is static so new viewers still get a keyframe.
-        let last: Arc<Mutex<Option<(SendCom<ID3D11Texture2D>, i64)>>> = Arc::new(Mutex::new(None));
+        let last: Arc<Mutex<Option<(Arc<SendCom<ID3D11Texture2D>>, i64)>>> =
+            Arc::new(Mutex::new(None));
         let last2 = last.clone();
         let g = gpu.clone();
         let mut prio_set = false;
@@ -118,9 +122,12 @@ impl VideoPipeline {
             st2.captured.fetch_add(1, Relaxed);
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { tex.GetDesc(&mut desc) };
+            if desc.Width < 2 || desc.Height < 2 {
+                return;
+            }
             let mut c = conv.lock().unwrap();
             if desc.Width != c.in_w || desc.Height != c.in_h {
-                match Converter::new(&g, desc.Width, desc.Height, out_w, out_h, preset.fps) {
+                match Converter::new(&g, desc.Width, desc.Height, out_w, out_h, fps) {
                     Ok(n) => *c = n,
                     Err(e) => {
                         eprintln!("[pipeline] resize falhou: {e:#}");
@@ -129,14 +136,18 @@ impl VideoPipeline {
                 }
             }
             match c.convert(tex) {
-                Ok(nv12) => {
-                    *last2.lock().unwrap() = Some((SendCom(nv12.clone()), t));
-                    enc2.push(nv12, t)
+                Ok(Some(nv12)) => {
+                    *last2.lock().unwrap() = Some((nv12.clone(), t));
+                    enc2.push(nv12, t);
+                }
+                Ok(None) => {
+                    // Every ring texture is still in use by the encoder: drop without overwriting.
+                    enc2.dropped.fetch_add(1, Relaxed);
                 }
                 Err(e) => eprintln!("[pipeline] convert: {e:#}"),
             }
         });
-        let capture = Capture::start(&gpu, src, preset.fps, on_frame)?;
+        let capture = Capture::start(&gpu, src, fps, cursor, on_frame)?;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (stop2, enc3) = (stop.clone(), encoder.clone());
         let heartbeat = std::thread::Builder::new()
@@ -150,7 +161,7 @@ impl VideoPipeline {
                     if let Some((tex, t)) = g.as_mut() {
                         if now - *t > HEARTBEAT_100NS {
                             *t = now;
-                            enc3.push(tex.0.clone(), now);
+                            enc3.push(tex.clone(), now);
                         }
                     }
                 }
@@ -164,6 +175,14 @@ impl VideoPipeline {
             out_w,
             out_h,
         })
+    }
+
+    pub fn set_fps(&self, fps: u32) {
+        self.capture.set_fps(fps);
+    }
+
+    pub fn set_cursor(&self, on: bool) {
+        self.capture.set_cursor(on);
     }
 
     pub fn source_closed(&self) -> bool {

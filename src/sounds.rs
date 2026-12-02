@@ -1,7 +1,8 @@
 //! Short UI sounds for the server (message, join/leave, mute/deafen), synthesized once as WAV
 //! and played asynchronously by Windows. Never touches the capture/encode path.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sound {
@@ -15,6 +16,7 @@ pub enum Sound {
 }
 
 const RATE: u32 = 44_100;
+const WASAPI_RATE: u32 = 48_000;
 
 /// (frequency Hz, duration ms) notes played back to back.
 fn notes(s: Sound) -> &'static [(f32, u32)] {
@@ -28,6 +30,23 @@ fn notes(s: Sound) -> &'static [(f32, u32)] {
         Sound::Deafen => &[(294.0, 110), (0.0, 45), (196.0, 160)],
         Sound::Undeafen => &[(196.0, 110), (0.0, 45), (294.0, 160)],
     }
+}
+
+/// 48 kHz stereo float PCM for the WASAPI notification mixer (follows `audio::OUT_DEVICE` and overlaps cleanly).
+fn pcm_48k_stereo(s: Sound) -> Vec<f32> {
+    let mut out = Vec::new();
+    for &(f, ms) in notes(s) {
+        let n = WASAPI_RATE * ms / 1000;
+        let fade = (WASAPI_RATE / 200) as f32;
+        for i in 0..n {
+            let t = i as f32 / WASAPI_RATE as f32;
+            let env = (i as f32 / fade).min((n - i) as f32 / fade).min(1.0);
+            let x = (t * f * std::f32::consts::TAU).sin() * env * 0.22;
+            out.push(x);
+            out.push(x);
+        }
+    }
+    out
 }
 
 /// 16-bit mono PCM WAV of soft sine notes (5 ms fades, so no clicks).
@@ -63,9 +82,39 @@ fn wav(s: Sound) -> Vec<u8> {
     w
 }
 
+static NEXT_SRC: AtomicU32 = AtomicU32::new(1);
+
+fn wasapi_player() -> Option<&'static Mutex<Option<crate::playback::Playback>>> {
+    static PLAYER: OnceLock<Mutex<Option<crate::playback::Playback>>> = OnceLock::new();
+    let m = PLAYER.get_or_init(|| {
+        let vol = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let tuning = crate::playback::Tuning {
+            target_ms: 10,
+            max_ms: 800,
+            device_ms: 20,
+        };
+        Mutex::new(crate::playback::Playback::start(vol, tuning).ok())
+    });
+    Some(m)
+}
+
+/// Reopens the UI sound player when the user changes the output device.
+pub fn reset_output() {
+    if let Some(m) = wasapi_player()
+        && let Ok(mut g) = m.lock()
+    {
+        *g = None;
+        let vol = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let tuning = crate::playback::Tuning {
+            target_ms: 10,
+            max_ms: 800,
+            device_ms: 20,
+        };
+        *g = crate::playback::Playback::start(vol, tuning).ok();
+    }
+}
+
 pub fn play(s: Sound) {
-    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-    use windows::core::PCWSTR;
     const ALL: [Sound; 7] = [
         Sound::Message,
         Sound::Join,
@@ -75,12 +124,26 @@ pub fn play(s: Sound) {
         Sound::Deafen,
         Sound::Undeafen,
     ];
-    // SND_ASYNC reads the buffer after we return: it must live for the whole run.
-    static CACHE: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| ALL.iter().map(|&s| wav(s)).collect());
     let Some(i) = ALL.iter().position(|&x| x == s) else {
         return;
     };
+    static PCM: OnceLock<Vec<Vec<f32>>> = OnceLock::new();
+    let pcm = PCM.get_or_init(|| ALL.iter().map(|&x| pcm_48k_stereo(x)).collect());
+    if let Some(m) = wasapi_player()
+        && let Ok(g) = m.lock()
+        && let Some(p) = g.as_ref()
+    {
+        let id = NEXT_SRC.fetch_add(1, Relaxed);
+        // Clean up older slot id so the mixer table stays bounded.
+        p.remove(id.wrapping_sub(8));
+        p.push_from(id, &pcm[i]);
+        return;
+    }
+    // Fallback to Windows PlaySoundW if WASAPI is unavailable.
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    use windows::core::PCWSTR;
+    static CACHE: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| ALL.iter().map(|&x| wav(x)).collect());
     unsafe {
         let _ = PlaySoundW(
             PCWSTR(cache[i].as_ptr() as *const u16),
@@ -117,6 +180,7 @@ pub struct Watcher {
     seen_seq: Option<u64>,
     /// Last DM seq seen (set once the DMs already there have arrived), friend requests seen.
     seen_dm: Option<u64>,
+    requests_init: bool,
     requests: Vec<String>,
     vc: Option<u32>,
     /// (ssrc, name) of who is in our voice channel.
@@ -133,7 +197,12 @@ impl Watcher {
         let seen = *self.seen_seq.get_or_insert(info.latest);
         let fresh = st.msgs.iter().filter(|m| m.seq > seen);
         let blocked = |u: &str| st.rel.bl.iter().any(|b| b == u);
-        if let Some(m) = fresh.clone().filter(|m| m.uid != st.uid && !blocked(&m.uid)).last() {
+        // Skip empty-text link-preview follow-up boxes so a link doesn't chime twice.
+        if let Some(m) = fresh
+            .clone()
+            .filter(|m| m.uid != st.uid && !blocked(&m.uid) && (!m.text.is_empty() || m.file.is_some()))
+            .next_back()
+        {
             let ch = info.channels.iter().find(|c| c.id == m.ch);
             let body = if m.text.is_empty() && m.file.is_some() {
                 "enviou um arquivo".to_string()
@@ -159,7 +228,11 @@ impl Watcher {
                 .seen_dm
                 .get_or_insert(st.dms.last().map(|m| m.seq).unwrap_or(0));
             let new = st.dms.iter().filter(|m| m.seq > seen);
-            if let Some(m) = new.clone().filter(|m| m.uid != st.uid && !blocked(&m.uid)).last() {
+            if let Some(m) = new
+                .clone()
+                .filter(|m| m.uid != st.uid && !blocked(&m.uid) && (!m.text.is_empty() || m.file.is_some()))
+                .next_back()
+            {
                 let body: String = match m.text.as_str() {
                     "" => "enviou um arquivo".into(),
                     t => t.chars().take(80).collect(),
@@ -175,10 +248,18 @@ impl Watcher {
                 self.seen_dm = Some(last);
             }
         }
-        for u in st.rel.inc.iter().filter(|u| !self.requests.contains(u)) {
-            out.push(ev(Sound::Message, format!("{} quer ser seu amigo", st.name_of(u))));
+        if !self.requests_init {
+            self.requests_init = true;
+            self.requests = st.rel.inc.clone();
+        } else {
+            for u in st.rel.inc.iter().filter(|u| !self.requests.contains(u)) {
+                out.push(ev(
+                    Sound::Message,
+                    format!("{} quer ser seu amigo", st.name_of(u)),
+                ));
+            }
+            self.requests = st.rel.inc.clone();
         }
-        self.requests = st.rel.inc.clone();
         let peers: Vec<(u32, String)> = st
             .members
             .iter()

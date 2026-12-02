@@ -6,22 +6,19 @@
 
 use anyhow::{Context, Result, anyhow};
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{RecvTimeoutError, Sender as MpscSender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-use crate::audio::{RATE, wave_format};
+use crate::audio::{ComGuard, Event, RATE, wave_format};
 use crate::community::{Channel, Msg};
 use crate::playback::Playback;
-use crate::relay::{open, seal};
+use crate::relay::Cipher;
 use crate::viewer::{Link, Repaint, parse_link};
 use crate::voice_host::*;
 
@@ -144,9 +141,10 @@ pub struct State {
     pub mic_error: Option<String>,
     /// Our friends, requests and blocks (kept by the host).
     pub rel: crate::community::Rel,
-    /// The host's id, and who it server-muted.
+    /// The host's id, who it server-muted, and who is banned.
     pub owner: String,
     pub smute: Vec<String>,
+    pub banned: Vec<String>,
     /// Names by id: from members, messages and the host's directory.
     pub names: Arc<std::collections::HashMap<String, String>>,
     /// Bumped by every edit, delete or reaction (a line's `rev` says when it changed).
@@ -178,6 +176,7 @@ impl Default for State {
             rel: Default::default(),
             owner: String::new(),
             smute: vec![],
+            banned: vec![],
             names: Default::default(),
             edits: 0,
             deleted: Default::default(),
@@ -297,11 +296,16 @@ fn apply(
 }
 
 impl State {
-    /// Opens and keeps only the next entries in order; anything after a gap is pulled again by sync.
-    fn add(&mut self, key: &[u8; 32], items: Vec<Msg>) -> usize {
+    /// Opens and keeps entries in order. When `upto > 0` (a `sync` page), advances across
+    /// gaps left by deleted channels; for live broadcasts (`upto == 0`), requires `have + 1`.
+    fn add(&mut self, key: &[u8; 32], items: Vec<Msg>, upto: u64) -> usize {
         let mut added = 0;
         for m in items {
-            if m.seq != self.have + 1 {
+            if upto > 0 {
+                if m.seq <= self.have {
+                    continue;
+                }
+            } else if m.seq != self.have + 1 {
                 continue;
             }
             self.have = m.seq;
@@ -316,6 +320,9 @@ impl State {
                 Arc::make_mut(&mut self.deleted).push(gone);
             }
             added += 1;
+        }
+        if upto > 0 {
+            self.have = self.have.max(upto);
         }
         added
     }
@@ -369,14 +376,14 @@ struct Target {
     sock: Arc<UdpSocket>,
     addr: SocketAddr,
     room: RoomId,
-    key: [u8; 32],
+    cipher: Cipher,
     ssrc: u32,
 }
 
 impl Target {
     fn send(&self, kind: u8, plain: &[u8]) {
         let mut p = header(kind, &self.room);
-        p.extend(seal(&self.key, plain));
+        p.extend(self.cipher.seal(plain));
         let _ = self.sock.send_to(&p, self.addr);
     }
 }
@@ -385,6 +392,15 @@ struct Shared {
     state: Arc<Mutex<State>>,
     muted: Arc<AtomicBool>,
     echo: Arc<AtomicBool>,
+    /// Noise gate RMS threshold (f32 bits; 0.0 = always open). Cuts idle voice bandwidth by ~80%.
+    vad_threshold: AtomicU32,
+    /// Push-to-talk mode + Win32 virtual key code (e.g. VK_LMENU=0xA4, VK_XBUTTON1=0x05, 'V'=0x56).
+    ptt_mode: AtomicBool,
+    ptt_vk: AtomicU32,
+    /// Microphone input gain (f32 bits, 0.0..=3.0).
+    input_gain: AtomicU32,
+    /// Latest measured mic RMS (f32 bits) for the live UI level meter.
+    mic_level: AtomicU32,
     stop: Arc<AtomicBool>,
     target: Mutex<Option<Arc<Target>>>,
     repaint: Repaint,
@@ -403,10 +419,15 @@ struct Shared {
     gains: Mutex<std::collections::HashMap<String, f32>>,
     /// Our voice packet counter: survives leaving and rejoining voice, so friends never see it go back.
     seq: std::sync::atomic::AtomicU32,
-    /// Stop flag of the running mic thread.
+    /// Stop flag of the running mic thread, plus generation counter to prevent reopen races.
     mic_stop: Mutex<Option<Arc<AtomicBool>>>,
+    mic_gen: AtomicU64,
+    /// Signals `net_loop` to flush queued speaker buffers after leaving/switching voice channel.
+    flush_playback: AtomicBool,
     /// Attachments going up or coming down.
     files: crate::files::Transfers,
+    /// Bounded single-worker queue for attachment downloads and thumbnail decoding.
+    fetch_tx: Mutex<Option<MpscSender<crate::files::FileRef>>>,
     /// Fetch link previews for our own messages.
     previews: AtomicBool,
 }
@@ -415,12 +436,13 @@ impl Shared {
     fn request(&self, v: &serde_json::Value) {
         if let Some(t) = self.target.lock().unwrap().as_ref() {
             let mut p = header(REQ, &t.room);
-            p.extend(seal(&t.key, v.to_string().as_bytes()));
+            p.extend(t.cipher.seal(v.to_string().as_bytes()));
             let _ = t.sock.send_to(&p, t.addr);
         }
     }
 
     fn stop_mic(&self) {
+        self.mic_gen.fetch_add(1, Relaxed);
         if let Some(s) = self.mic_stop.lock().unwrap().take() {
             s.store(true, Relaxed);
         }
@@ -455,6 +477,11 @@ impl Voice {
             state: state.clone(),
             muted: Arc::default(),
             echo: Arc::default(),
+            vad_threshold: AtomicU32::new(0.0f32.to_bits()),
+            ptt_mode: AtomicBool::new(false),
+            ptt_vk: AtomicU32::new(0x56), // 'V'
+            input_gain: AtomicU32::new(1.0f32.to_bits()),
+            mic_level: AtomicU32::new(0.0f32.to_bits()),
             stop: Arc::default(),
             target: Mutex::new(None),
             repaint,
@@ -470,8 +497,11 @@ impl Voice {
             stream: Mutex::default(),
             gains: Mutex::default(),
             mic_stop: Mutex::default(),
+            mic_gen: AtomicU64::new(0),
+            flush_playback: AtomicBool::new(false),
             seq: Default::default(),
             files: Default::default(),
+            fetch_tx: Mutex::default(),
             previews: AtomicBool::new(false),
         });
         let mut v = Self {
@@ -485,15 +515,17 @@ impl Voice {
             mic,
         };
         let playback = match speaker {
-            Some(out) => Playback::start_virtual(crate::playback::VOICE, out)?,
-            None => Playback::start(v.volume.clone(), crate::playback::VOICE)?,
+            Some(out) => Some(Playback::start_virtual(crate::playback::VOICE, out)?),
+            None => Playback::start(v.volume.clone(), crate::playback::VOICE)
+                .map_err(|e| eprintln!("[voz] sem alto-falante (modo texto): {e:#}"))
+                .ok(),
         };
         let s2 = sh.clone();
         v.threads.push(
             std::thread::Builder::new()
                 .name("instscreen-voz-net".into())
                 .spawn(move || {
-                    let end = match net_loop(&s2, &link, &brokers, local, &playback) {
+                    let end = match net_loop(&s2, &link, &brokers, local, playback.as_ref()) {
                         Ok(()) => None,
                         Err(e) => Some(format!("{e:#}")),
                     };
@@ -516,34 +548,61 @@ impl Voice {
         self.volume.store(v.clamp(0.0, 1.0).to_bits(), Relaxed);
     }
 
-    /// Enters a voice channel (opens the mic) or leaves voice (None: closes the mic).
+    /// Configures voice gate (VAD RMS threshold; 0 = off), Push-to-Talk, and microphone gain.
+    pub fn set_audio_processing(&self, vad_threshold: f32, ptt_mode: bool, ptt_vk: u32, gain: f32) {
+        self.sh
+            .vad_threshold
+            .store(vad_threshold.clamp(0.0, 0.25).to_bits(), Relaxed);
+        self.sh.ptt_mode.store(ptt_mode, Relaxed);
+        self.sh.ptt_vk.store(ptt_vk, Relaxed);
+        self.sh
+            .input_gain
+            .store(gain.clamp(0.0, 3.0).to_bits(), Relaxed);
+    }
+
+    /// Live mic RMS level (0..~0.5) for the Audio settings level bar.
+    pub fn mic_level(&self) -> f32 {
+        f32::from_bits(self.sh.mic_level.load(Relaxed))
+    }
+
+    /// Enters a voice channel (opens the mic; falls back to listen-only if mic fails) or leaves voice.
     pub fn set_voice(&self, ch: Option<u32>) {
-        {
+        let changed = {
             let mut s = self.state.lock().unwrap();
-            if s.voice_ch != ch {
+            let diff = s.voice_ch != ch;
+            if diff {
                 s.voice_since = ch.map(|_| Instant::now());
+                s.voice_ch = ch;
             }
-            s.voice_ch = ch;
+            diff
+        };
+        if changed {
+            self.sh.flush_playback.store(true, Relaxed);
         }
         if ch.is_none() {
             self.sh.stop_mic();
+            self.state.lock().unwrap().me_speaking = false;
         } else if self.sh.mic_stop.lock().unwrap().is_none() {
+            let my_gen = self.sh.mic_gen.fetch_add(1, Relaxed) + 1;
             let stop = Arc::new(AtomicBool::new(false));
             let (sh, mic, s) = (self.sh.clone(), self.mic.clone(), stop.clone());
             let spawned = std::thread::Builder::new()
                 .name("instscreen-voz-mic".into())
                 .spawn(move || {
                     let r = mic_loop(&sh, mic, &s);
-                    let mut st = sh.state.lock().unwrap();
-                    st.me_speaking = false;
-                    if let Err(e) = r {
-                        eprintln!("[voz] microfone: {e:#}");
-                        st.mic_error = Some(format!("Microfone indisponível: {e:#}"));
-                        st.voice_ch = None;
-                        drop(st);
-                        sh.stop_mic();
+                    // Only touch shared state if no newer mic thread replaced us.
+                    if sh.mic_gen.load(Relaxed) == my_gen {
+                        let mut st = sh.state.lock().unwrap();
+                        st.me_speaking = false;
+                        if let Err(e) = r {
+                            eprintln!("[voz] microfone: {e:#}");
+                            // Stay in voice channel in listen-only mode instead of kicking out!
+                            st.mic_error = Some(format!("Microfone indisponível (só ouvindo): {e:#}"));
+                            drop(st);
+                            *sh.mic_stop.lock().unwrap() = None;
+                        }
+                        (sh.repaint)();
                     }
-                    (sh.repaint)();
                 });
             if spawned.is_ok() {
                 self.state.lock().unwrap().mic_error = None;
@@ -665,64 +724,91 @@ impl Voice {
 
     /// "add" | "accept" | "decline" | "remove" | "block" | "unblock" someone.
     pub fn friend(&self, action: &str, uid: &str) {
-        let req =
-            serde_json::json!({ "op": "friend", "a": action, "uid": uid, "auth": self.sh.auth });
-        self.sh.request(&req);
+        self.sh
+            .write(serde_json::json!({ "op": "friend", "a": action, "uid": uid }));
     }
 
     /// Host only: silences someone's voice for everyone (or gives it back).
     pub fn server_mute(&self, uid: &str, on: bool) {
-        let req = serde_json::json!({ "op": "smute", "uid": uid, "on": on, "auth": self.sh.auth });
-        self.sh.request(&req);
+        self.sh
+            .write(serde_json::json!({ "op": "smute", "uid": uid, "on": on }));
     }
 
-    /// Downloads an attachment into the local cache (once); `transfers()` shows where it is.
+    /// Host only: kicks someone out of the server.
+    pub fn kick(&self, uid: &str) {
+        self.sh
+            .write(serde_json::json!({ "op": "kick", "uid": uid }));
+    }
+
+    /// Host only: bans (or unbans) someone from the server.
+    pub fn ban(&self, uid: &str, on: bool) {
+        self.sh
+            .write(serde_json::json!({ "op": "ban", "uid": uid, "on": on }));
+    }
+
+    /// Downloads an attachment into the local cache (once) via a single bounded worker thread.
     pub fn fetch(&self, f: &crate::files::FileRef) {
         // Our own finished upload shares the id: it still gets downloaded (and previewed).
-        if self
-            .sh
-            .files
-            .progress
-            .lock()
-            .unwrap()
-            .get(&f.id)
-            .is_some_and(|p| !p.upload)
         {
-            return;
+            let mut prog = self.sh.files.progress.lock().unwrap();
+            if prog.get(&f.id).is_some_and(|p| !p.upload) {
+                return;
+            }
+            prog.insert(
+                f.id.clone(),
+                crate::files::Progress {
+                    name: f.name.clone(),
+                    ..Default::default()
+                },
+            );
         }
-        self.sh.files.progress.lock().unwrap().insert(
-            f.id.clone(),
-            crate::files::Progress {
-                name: f.name.clone(),
-                ..Default::default()
-            },
-        );
-        let (sh, f) = (self.sh.clone(), f.clone());
-        let _ = std::thread::Builder::new()
-            .name("instscreen-anexo-baixa".into())
-            .spawn(move || {
-                let r = crate::files::cached(&f)
-                    .map(Ok)
-                    .unwrap_or_else(|| {
-                        let _one = sh.files.gate.lock().unwrap();
-                        sh.files
-                            .download(&*sh, &f)
-                            .and_then(|d| crate::files::save_cache(&f, &d))
+        let tx = {
+            let mut slot = self.sh.fetch_tx.lock().unwrap();
+            if slot.is_none() {
+                let (tx, rx) = channel::<crate::files::FileRef>();
+                let sh = self.sh.clone();
+                if std::thread::Builder::new()
+                    .name("instscreen-anexo-baixa".into())
+                    .spawn(move || {
+                        while !sh.stop.load(Relaxed) {
+                            let f = match rx.recv_timeout(Duration::from_millis(250)) {
+                                Ok(f) => f,
+                                Err(RecvTimeoutError::Timeout) => continue,
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            };
+                            let r = crate::files::cached(&f)
+                                .map(Ok)
+                                .unwrap_or_else(|| {
+                                    let _one = sh.files.gate.lock().unwrap();
+                                    sh.files
+                                        .download(&*sh, &f)
+                                        .and_then(|d| crate::files::save_cache(&f, &d))
+                                })
+                                .map(|path| (crate::thumb::decode(&path, f.is_image()), path));
+                            let mut all = sh.files.progress.lock().unwrap();
+                            let p = all.entry(f.id.clone()).or_default();
+                            match r {
+                                Ok((thumb, path)) => {
+                                    p.done = 1.0;
+                                    p.thumb = thumb.map(Arc::new);
+                                    p.path = Some(path);
+                                }
+                                Err(e) => p.error = Some(e),
+                            }
+                            drop(all);
+                            (sh.repaint)();
+                        }
                     })
-                    .map(|path| (crate::thumb::decode(&path, f.is_image()), path));
-                let mut all = sh.files.progress.lock().unwrap();
-                let p = all.entry(f.id.clone()).or_default();
-                match r {
-                    Ok((thumb, path)) => {
-                        p.done = 1.0;
-                        p.thumb = thumb.map(Arc::new);
-                        p.path = Some(path);
-                    }
-                    Err(e) => p.error = Some(e),
+                    .is_ok()
+                {
+                    *slot = Some(tx);
                 }
-                drop(all);
-                (sh.repaint)();
-            });
+            }
+            slot.clone()
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(f.clone());
+        }
     }
 
     /// Uploads and downloads by file id (uploads that failed early: by "local:<path>").
@@ -800,6 +886,7 @@ impl Drop for Voice {
     fn drop(&mut self) {
         // Don't join: signaling can block for seconds and this runs on the UI thread.
         self.stop.store(true, Relaxed);
+        self.sh.fetch_tx.lock().unwrap().take();
         self.threads.clear();
         self.sh.stop_mic();
     }
@@ -877,7 +964,7 @@ fn net_loop(
     link: &Link,
     brokers: &[String],
     local: Option<SocketAddr>,
-    playback: &Playback,
+    playback: Option<&Playback>,
 ) -> Result<()> {
     let Link::Internet { token, .. } = link else {
         unreachable!()
@@ -961,11 +1048,12 @@ fn net_loop(
         let _ = sock.send_to(&j, addr);
     };
     send_join(&cookie);
+    let cipher = Cipher::new(&key);
     let target = Arc::new(Target {
         sock: sock.clone(),
         addr,
         room,
-        key,
+        cipher: cipher.clone(),
         ssrc,
     });
     *sh.target.lock().unwrap() = Some(target.clone());
@@ -985,7 +1073,25 @@ fn net_loop(
     let mut last_heard = Instant::now();
     let mut stereo: Vec<f32> = Vec::with_capacity(FRAME * 2);
     let mut tick = 0u32;
+    let mut was_echo = false;
     while !sh.stop.load(Relaxed) {
+        if sh.flush_playback.swap(false, Relaxed) {
+            if let Some(pb) = playback {
+                for p in &peers {
+                    pb.remove(p.ssrc);
+                }
+                pb.remove(ssrc);
+            }
+            peers.clear();
+        }
+        let now_echo = sh.echo.load(Relaxed);
+        if was_echo && !now_echo {
+            peers.retain(|p| p.ssrc != ssrc);
+            if let Some(pb) = playback {
+                pb.remove(ssrc);
+            }
+        }
+        was_echo = now_echo;
         if last_tick.elapsed() >= Duration::from_secs(1) {
             last_tick = Instant::now();
             tick += 1;
@@ -1035,8 +1141,14 @@ fn net_loop(
             target.send(HELLO, &plain);
             {
                 let mut out = sh.outbox.lock().unwrap();
-                // A change the host never takes (its message was deleted meanwhile) stops after a while.
-                out.retain(|(t, r)| r["op"] == "post" || t.elapsed() < Duration::from_secs(30));
+                // Bounded retry windows so rejected/dropped ops never spin forever.
+                out.retain(|(t, r)| match r["op"].as_str() {
+                    Some("post") => t.elapsed() < Duration::from_secs(120),
+                    Some("friend" | "smute" | "kick" | "ban") => {
+                        t.elapsed() < Duration::from_secs(8)
+                    }
+                    _ => t.elapsed() < Duration::from_secs(30),
+                });
                 for (_, req) in out.iter() {
                     sh.request(req);
                 }
@@ -1062,8 +1174,10 @@ fn net_loop(
                 .collect();
             s.members.retain(|m| !gone.contains(&m.ssrc));
             peers.retain(|p| !gone.contains(&p.ssrc));
-            for g in gone {
-                playback.remove(g);
+            if let Some(pb) = playback {
+                for g in gone {
+                    pb.remove(g);
+                }
             }
             let lost = last_heard.elapsed() > Duration::from_secs(4);
             if lost && s.phase == Phase::Live {
@@ -1097,7 +1211,8 @@ fn net_loop(
                 }
             }
             RES => {
-                let Some(v) = open(&key, &p[HEADER..])
+                let Some(v) = cipher
+                    .open(&p[HEADER..])
                     .and_then(|p| serde_json::from_slice::<serde_json::Value>(&p).ok())
                 else {
                     continue;
@@ -1110,7 +1225,7 @@ fn net_loop(
             }
             FDATA => sh.files.on_data(&key, &p[HEADER..]),
             kind @ (VOICE | ECHO | HELLO | BYE) => {
-                let Some(plain) = open(&key, &p[HEADER..]) else {
+                let Some(plain) = cipher.open(&p[HEADER..]) else {
                     continue;
                 };
                 if plain.len() < 4 {
@@ -1124,11 +1239,15 @@ fn net_loop(
                             continue;
                         };
                         on_hello(sh, from, &j);
+                        (sh.repaint)();
                     }
                     BYE => {
                         sh.state.lock().unwrap().members.retain(|m| m.ssrc != from);
                         peers.retain(|p| p.ssrc != from);
-                        playback.remove(from);
+                        if let Some(pb) = playback {
+                            pb.remove(from);
+                        }
+                        (sh.repaint)();
                     }
                     _ => {
                         if body.len() < 4 {
@@ -1136,14 +1255,14 @@ fn net_loop(
                         }
                         let seq = u32::from_be_bytes(body[..4].try_into().unwrap());
                         // Only voices from our own voice channel (and our own echo test), at
-                        // the volume we chose for that person.
+                        // the volume we chose for that person (never play server-muted peers).
                         let gain = {
                             let s = sh.state.lock().unwrap();
                             let m = s.members.iter().find(|m| m.ssrc == from);
                             match (s.voice_ch, m) {
                                 (None, _) => None,
                                 _ if from == ssrc => Some(1.0),
-                                (vc, Some(m)) if m.vc == vc => Some(
+                                (vc, Some(m)) if m.vc == vc && !s.smute.contains(&m.uid) => Some(
                                     sh.gains.lock().unwrap().get(&m.uid).copied().unwrap_or(1.0),
                                 ),
                                 _ => None,
@@ -1160,23 +1279,34 @@ fn net_loop(
                             }
                         };
                         let mut speaking = false;
-                        for f in peers[i].receive(seq, &body[4..]) {
+                        for f in peers[i].receive(seq, &body[4..]).chunks_exact(FRAME) {
                             stereo.clear();
                             stereo.extend(f.iter().flat_map(|x| [*x * gain, *x * gain]));
                             speaking |= rms(f) > SPEAKING_RMS;
-                            playback.push_from(from, &stereo);
+                            if let Some(pb) = playback {
+                                pb.push_from(from, &stereo);
+                            }
                         }
                         if speaking {
-                            let mut s = sh.state.lock().unwrap();
-                            if let Some(m) = s.members.iter_mut().find(|m| m.ssrc == from) {
-                                m.last_voice = Some(Instant::now());
-                            } else if from == ssrc {
-                                s.me_speaking = true; // echo test
+                            let mut rep = false;
+                            {
+                                let mut s = sh.state.lock().unwrap();
+                                if let Some(m) = s.members.iter_mut().find(|m| m.ssrc == from) {
+                                    if !m.speaking() {
+                                        rep = true;
+                                    }
+                                    m.last_voice = Some(Instant::now());
+                                } else if from == ssrc && !s.me_speaking {
+                                    s.me_speaking = true; // echo test
+                                    rep = true;
+                                }
+                            }
+                            if rep {
+                                (sh.repaint)();
                             }
                         }
                     }
                 }
-                (sh.repaint)();
             }
             _ => {}
         }
@@ -1296,9 +1426,10 @@ fn on_reply(sh: &Shared, key: &[u8; 32], v: serde_json::Value) {
                     dsync(&s);
                 }
             } else {
-                let fresh = s.add(key, items);
+                let prev_have = s.have;
+                let fresh = s.add(key, items, v["upto"].as_u64().unwrap_or(0));
                 let latest = s.server.as_ref().map(|i| i.latest).unwrap_or(0);
-                if fresh > 0 && s.have < latest {
+                if (fresh > 0 || s.have > prev_have) && s.have < latest {
                     sh.request(&serde_json::json!({ "op": "sync", "from": s.have }));
                 }
             }
@@ -1312,11 +1443,31 @@ fn on_reply(sh: &Shared, key: &[u8; 32], v: serde_json::Value) {
         Some("me") => {
             if let Ok(r) = serde_json::from_value(v) {
                 s.rel = r;
+                sh.outbox
+                    .lock()
+                    .unwrap()
+                    .retain(|(_, req)| req["op"] != "friend");
             }
         }
         Some("mod") => {
             s.owner = v["owner"].as_str().unwrap_or("").to_string();
             s.smute = serde_json::from_value(v["smute"].clone()).unwrap_or_default();
+            s.banned = serde_json::from_value(v["banned"].clone()).unwrap_or_default();
+            sh.outbox
+                .lock()
+                .unwrap()
+                .retain(|(_, req)| !matches!(req["op"].as_str(), Some("smute" | "ban" | "kick")));
+        }
+        Some("kicked" | "banned") => {
+            let why = crate::community::clean(
+                v["why"].as_str().unwrap_or("Você foi removido deste servidor."),
+                120,
+            );
+            s.phase = Phase::Ended(why);
+            s.voice_ch = None;
+            s.voice_since = None;
+            sh.stop_mic();
+            sh.stop.store(true, Relaxed);
         }
         Some("names") => {
             if let Some(items) = v["items"].as_object() {
@@ -1353,13 +1504,15 @@ fn rms(x: &[f32]) -> f32 {
     (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
 }
 
-/// One remote speaker: its decoder and where its sequence numbers are.
+/// One remote speaker: its decoder, sequence tracking, and reusable scratch buffers (zero alloc/pkt).
 struct Peer {
     ssrc: u32,
     dec: rusty_opus::OpusDecoder,
     next: Option<u32>,
-    /// Frames decoded by the last `receive`.
-    frames: Vec<Vec<f32>>,
+    /// Reusable single-frame decode scratch buffer.
+    buf: Vec<f32>,
+    /// Flat PCM output buffer (multiple of `FRAME`) populated by `receive`.
+    out: Vec<f32>,
 }
 
 impl Peer {
@@ -1369,38 +1522,38 @@ impl Peer {
             dec: rusty_opus::OpusDecoder::new(RATE as i32, 1)
                 .map_err(|e| anyhow!("opus: {e:?}"))?,
             next: None,
-            frames: vec![],
+            buf: vec![0f32; FRAME],
+            out: Vec::with_capacity(FRAME * 4),
         })
     }
 
     /// Decodes one packet, concealing up to 3 lost ones before it (PLC, then FEC for the last).
-    /// Returns the frames to play, in order (none for a late or duplicate packet).
-    fn receive(&mut self, seq: u32, packet: &[u8]) -> &[Vec<f32>] {
-        self.frames.clear();
+    /// Returns decoded mono frames concatenated in `out` (empty for a late or duplicate packet).
+    fn receive(&mut self, seq: u32, packet: &[u8]) -> &[f32] {
+        self.out.clear();
         let gap = match self.next {
             // Behind us: late or duplicate, unless it's far behind (the sender restarted).
             Some(n) if seq.wrapping_sub(n) > u32::MAX / 2 && n.wrapping_sub(seq) < 1000 => {
-                return &self.frames;
+                return &self.out;
             }
             Some(n) if seq.wrapping_sub(n) <= u32::MAX / 2 => seq.wrapping_sub(n),
             _ => 0,
         };
         self.next = Some(seq.wrapping_add(1));
-        let mut buf = vec![0f32; FRAME];
         if (1..=3).contains(&gap) {
             for _ in 0..gap - 1 {
-                if let Ok(n) = self.dec.decode(&[], FRAME, &mut buf) {
-                    self.frames.push(buf[..n].to_vec());
+                if let Ok(n) = self.dec.decode(&[], FRAME, &mut self.buf) {
+                    self.out.extend_from_slice(&self.buf[..n]);
                 }
             }
-            if let Ok(n) = self.dec.decode_fec(packet, FRAME, &mut buf) {
-                self.frames.push(buf[..n].to_vec());
+            if let Ok(n) = self.dec.decode_fec(packet, FRAME, &mut self.buf) {
+                self.out.extend_from_slice(&self.buf[..n]);
             }
         }
-        if let Ok(n) = self.dec.decode(packet, FRAME, &mut buf) {
-            self.frames.push(buf[..n].to_vec());
+        if let Ok(n) = self.dec.decode(packet, FRAME, &mut self.buf) {
+            self.out.extend_from_slice(&self.buf[..n]);
         }
-        &self.frames
+        &self.out
     }
 }
 
@@ -1414,15 +1567,75 @@ fn encoder() -> Result<rusty_opus::OpusEncoder> {
     Ok(e)
 }
 
-/// Encodes 10 ms frames from `pcm` and sends them while connected and not muted.
+fn ptt_key_down(vk: u32) -> bool {
+    if vk == 0 {
+        return false;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    unsafe { (GetAsyncKeyState(vk as i32) as u16) & 0x8000 != 0 }
+}
+
+/// Encodes 10 ms frames from `pcm` with gain, noise gate (VAD + 300 ms hangover), and optional
+/// Push-to-Talk. Skips encoding and network sends during silence (cuts host upload ~70–90%).
 struct Sender {
     enc: rusty_opus::OpusEncoder,
     packet: Vec<u8>,
+    plain: Vec<u8>,
+    scaled: Vec<f32>,
+    /// Remaining 10 ms hangover frames after voice drops below the noise gate threshold.
+    hangover: u8,
 }
 
 impl Sender {
     fn frame(&mut self, sh: &Shared, frame: &[f32]) -> Result<()> {
-        let speaking = rms(frame) > SPEAKING_RMS && !sh.muted.load(Relaxed);
+        let (in_vc, smuted) = {
+            let s = sh.state.lock().unwrap();
+            (s.voice_ch.is_some(), s.smute.contains(&s.uid))
+        };
+        let muted = sh.muted.load(Relaxed) || smuted;
+        let gain = f32::from_bits(sh.input_gain.load(Relaxed));
+        let pcm: &[f32] = if (gain - 1.0).abs() > 0.01 {
+            self.scaled.clear();
+            self.scaled
+                .extend(frame.iter().map(|&x| (x * gain).clamp(-1.0, 1.0)));
+            &self.scaled
+        } else {
+            frame
+        };
+        let level = rms(pcm);
+        sh.mic_level.store(level.to_bits(), Relaxed);
+
+        let ptt_on = sh.ptt_mode.load(Relaxed);
+        let gate_open = if ptt_on {
+            let down = ptt_key_down(sh.ptt_vk.load(Relaxed));
+            if down {
+                self.hangover = 15; // 150 ms release tail after releasing PTT key
+                true
+            } else if self.hangover > 0 {
+                self.hangover -= 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            let thr = f32::from_bits(sh.vad_threshold.load(Relaxed));
+            if thr <= 0.0 {
+                true
+            } else if level >= thr {
+                self.hangover = 30; // 300 ms smooth hangover so word endings never clip
+                true
+            } else if self.hangover > 0 {
+                self.hangover -= 1;
+                true
+            } else {
+                false
+            }
+        };
+
+        let speaking = in_vc && !muted && gate_open && (ptt_on || level > SPEAKING_RMS);
         {
             let mut s = sh.state.lock().unwrap();
             if s.me_speaking != speaking {
@@ -1434,26 +1647,32 @@ impl Sender {
         let Some(t) = sh.target.lock().unwrap().clone() else {
             return Ok(());
         };
-        if sh.muted.load(Relaxed) || sh.state.lock().unwrap().voice_ch.is_none() {
+        if muted || !in_vc || !gate_open {
             return Ok(());
         }
         let len = self
             .enc
-            .encode(frame, FRAME, &mut self.packet)
+            .encode(pcm, FRAME, &mut self.packet)
             .map_err(|e| anyhow!("opus: {e:?}"))?;
-        let mut plain = t.ssrc.to_be_bytes().to_vec();
-        plain.extend_from_slice(&sh.seq.fetch_add(1, Relaxed).to_be_bytes());
-        plain.extend_from_slice(&self.packet[..len]);
-        t.send(if sh.echo.load(Relaxed) { ECHO } else { VOICE }, &plain);
+        self.plain.clear();
+        self.plain.extend_from_slice(&t.ssrc.to_be_bytes());
+        self.plain
+            .extend_from_slice(&sh.seq.fetch_add(1, Relaxed).to_be_bytes());
+        self.plain.extend_from_slice(&self.packet[..len]);
+        t.send(if sh.echo.load(Relaxed) { ECHO } else { VOICE }, &self.plain);
         Ok(())
     }
 }
 
 fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
+    let _timer = crate::prio::HighResTimer::acquire();
     let stopped = || sh.stop.load(Relaxed) || mic_stop.load(Relaxed);
     let mut tx = Sender {
         enc: encoder()?,
         packet: vec![0u8; 1500],
+        plain: Vec::with_capacity(512),
+        scaled: Vec::with_capacity(FRAME),
+        hangover: 0,
     };
     if let Mic::Feed(rx) = &mic {
         let rx = rx.lock().unwrap();
@@ -1484,8 +1703,8 @@ fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
         }
         return Ok(());
     }
+    let _com = ComGuard::init();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         // The chosen mic, else the one people pick for calls in Windows sound settings, else the default.
         let dev =
@@ -1493,7 +1712,7 @@ fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
                 .or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eConsole))
                 .context("nenhum microfone encontrado")?;
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
-        let event: HANDLE = CreateEventW(None, false, false, None)?;
+        let event = Event(CreateEventW(None, false, false, None)?);
         client
             .Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -1506,12 +1725,12 @@ fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
                 None,
             )
             .context("IAudioClient::Initialize (microfone)")?;
-        client.SetEventHandle(event)?;
+        client.SetEventHandle(event.0)?;
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let mut mono: Vec<f32> = Vec::with_capacity(FRAME * 8);
         while !stopped() {
-            let _ = WaitForSingleObject(event, 20);
+            let _ = WaitForSingleObject(event.0, 20);
             loop {
                 if capture.GetNextPacketSize()? == 0 {
                     break;
@@ -1538,7 +1757,6 @@ fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
             }
         }
         let _ = client.Stop();
-        let _ = CloseHandle(event);
     }
     Ok(())
 }
@@ -1685,7 +1903,7 @@ mod tests {
             let n = enc.encode(&frame, FRAME, &mut pkt).unwrap();
             packets.push(pkt[..n].to_vec());
         }
-        let mut count = |seq: u32| peer.receive(seq, &packets[seq as usize]).len();
+        let mut count = |seq: u32| peer.receive(seq, &packets[seq as usize]).len() / FRAME;
         assert_eq!(count(0), 1);
         assert_eq!(count(1), 1);
         // 2 and 3 lost: one PLC frame, one FEC frame, then 4 itself.
@@ -1696,7 +1914,7 @@ mod tests {
             assert_eq!(count(s), 1);
         }
         let last = peer.receive(19, &packets[19]);
-        assert!(last.iter().all(|f| f.len() == FRAME));
-        assert!(rms(&last[0]) > 0.05, "tone survives the codec");
+        assert_eq!(last.len(), FRAME);
+        assert!(rms(last) > 0.05, "tone survives the codec");
     }
 }

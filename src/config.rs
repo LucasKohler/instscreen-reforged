@@ -32,10 +32,13 @@ pub struct AppConfig {
     pub max_viewers: usize,
     pub viewer_url: String,
     pub brokers: Vec<String>,
+    /// Optional custom STUN servers (`host:port`); empty uses `stun::SERVERS`.
+    pub stun_servers: Vec<String>,
     pub http_port: u16,
-    /// Native viewer: name shown to the host, and playback volume (0..1).
+    /// Native viewer: name shown to the host, voice volume (0..1), and stream watch volume (0..1).
     pub viewer_name: String,
     pub volume: f32,
+    pub stream_volume: f32,
     /// Last voice room code joined.
     pub voice_code: String,
     /// This person's secret: their public id on servers derives from it. Only the host of a
@@ -64,6 +67,19 @@ pub struct AppConfig {
     pub dm_requests: bool,
     /// People whose DM request we accepted.
     pub dm_ok: Vec<String>,
+    /// Capture mouse cursor on screen shares.
+    pub cursor: bool,
+    /// Zero-cost Instant Replay buffer in seconds (0 = disabled).
+    pub replay_secs: u32,
+    /// Voice noise gate RMS threshold (0.0 = always open; ~0.008 = clean default).
+    pub vad_threshold: f32,
+    /// Push-to-Talk mode + Win32 virtual key code (default 'V' = 0x56).
+    pub ptt_mode: bool,
+    pub ptt_vk: u32,
+    /// Microphone input gain (0.0..=3.0).
+    pub mic_gain: f32,
+    /// Bookmarked Squad Rooms: (display name, invite code).
+    pub saved_servers: Vec<(String, String)>,
 }
 
 impl Default for AppConfig {
@@ -79,9 +95,11 @@ impl Default for AppConfig {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            stun_servers: vec![],
             http_port: 8787,
             viewer_name: String::new(),
             volume: 1.0,
+            stream_volume: 1.0,
             voice_code: String::new(),
             auth: crate::session::random_id(32),
             sounds: true,
@@ -97,6 +115,13 @@ impl Default for AppConfig {
             muted_for_me: vec![],
             dm_requests: false,
             dm_ok: vec![],
+            cursor: true,
+            replay_secs: 30,
+            vad_threshold: 0.008,
+            ptt_mode: false,
+            ptt_vk: 0x56, // 'V'
+            mic_gain: 1.0,
+            saved_servers: vec![],
         }
     }
 }
@@ -110,17 +135,24 @@ impl AppConfig {
         let Some(p) = path() else {
             return Self::default();
         };
-        match std::fs::read_to_string(&p).ok().map(|s| Self::parse(&s)) {
-            Some(Some(c)) => c,
-            Some(None) => {
-                // Unreadable: keep it aside. The next save would otherwise replace it and its
-                // `auth` (this person's identity on servers) with a fresh one.
-                let aside =
-                    p.with_extension(format!("ilegivel-{}.json", crate::community::now_secs()));
-                let _ = std::fs::rename(&p, aside);
+        match std::fs::read_to_string(&p) {
+            Ok(s) => match Self::parse(&s) {
+                Some(c) => c,
+                None => {
+                    // Unreadable JSON: keep it aside so a subsequent save never silently
+                    // replaces the user's `auth` (identity on servers) without a backup.
+                    let aside =
+                        p.with_extension(format!("ilegivel-{}.json", crate::community::now_secs()));
+                    let _ = std::fs::rename(&p, aside);
+                    Self::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                // Transient I/O lock (e.g. antivirus or parallel instance): never rename/delete.
+                eprintln!("[config] erro lendo {}: {e}", p.display());
                 Self::default()
             }
-            None => Self::default(),
         }
     }
 
@@ -129,9 +161,55 @@ impl AppConfig {
         let mut c: AppConfig = serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()?;
         c.preset = c.preset.min(crate::pipeline::Preset::ALL.len() - 1);
         c.max_viewers = c.max_viewers.clamp(1, 10);
-        c.volume = c.volume.clamp(0.0, 1.0);
+        c.volume = if c.volume.is_finite() {
+            c.volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        c.stream_volume = if c.stream_volume.is_finite() {
+            c.stream_volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        c.upload_mbps = if c.upload_mbps.is_finite() {
+            c.upload_mbps.clamp(0.0, 10_000.0)
+        } else {
+            0.0
+        };
+        c.http_port = if c.http_port < 1024 {
+            8787
+        } else {
+            c.http_port.min(65520)
+        };
         c.custom_kbps = c.custom_kbps.min(50_000);
-        c.gains.values_mut().for_each(|g| *g = g.clamp(0.0, 2.0));
+        c.replay_secs = c.replay_secs.min(120);
+        c.vad_threshold = if c.vad_threshold.is_finite() {
+            c.vad_threshold.clamp(0.0, 0.25)
+        } else {
+            0.008
+        };
+        c.mic_gain = if c.mic_gain.is_finite() {
+            c.mic_gain.clamp(0.0, 3.0)
+        } else {
+            1.0
+        };
+        if c.ptt_vk == 0 {
+            c.ptt_vk = 0x56;
+        }
+        c.saved_servers.truncate(16);
+        c.gains.values_mut().for_each(|g| {
+            *g = if g.is_finite() { g.clamp(0.0, 2.0) } else { 1.0 };
+        });
+        if !matches!(c.status.as_str(), "on" | "idle" | "dnd" | "inv") {
+            c.status = "on".into();
+        }
+        c.brokers.retain(|b| !b.trim().is_empty());
+        if c.brokers.is_empty() {
+            c.brokers = crate::relay::DEFAULT_BROKERS
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        }
         if let AudioChoice::App(a) = &c.audio {
             c.audio = AudioChoice::Apps(vec![a.clone()]);
         }
@@ -139,16 +217,17 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
-        if let Some(p) = path() {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            // Write-then-rename so a crash mid-write never leaves a truncated config.
-            let tmp = p.with_extension("json.tmp");
-            if std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap_or_default()).is_ok()
-            {
-                let _ = std::fs::rename(&tmp, &p);
-            }
+        let Some(p) = path() else { return };
+        let Ok(json) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // Write-then-rename with PID-scoped temp file so a crash or parallel instance never truncates.
+        let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
         }
     }
 }
@@ -184,5 +263,14 @@ mod tests {
             AppConfig::parse("{quebrado").is_none(),
             "load() moves it aside"
         );
+        let clamped = AppConfig::parse(
+            r#"{"upload_mbps":999999,"http_port":80,"status":"bogus","brokers":[],"stream_volume":5.0}"#,
+        )
+        .unwrap();
+        assert_eq!(clamped.upload_mbps, 10_000.0);
+        assert_eq!(clamped.http_port, 8787);
+        assert_eq!(clamped.status, "on");
+        assert!(!clamped.brokers.is_empty());
+        assert_eq!(clamped.stream_volume, 1.0);
     }
 }

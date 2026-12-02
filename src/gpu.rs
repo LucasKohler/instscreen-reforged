@@ -1,7 +1,8 @@
 //! D3D11 device + GPU-side BGRA -> NV12 conversion/scaling (zero-copy, regra 1 do PRD).
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
+use std::sync::Arc;
 use windows::Win32::Foundation::{HMODULE, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -9,8 +10,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 /// COM pointers are moved between our threads; the device is multithread-protected.
-pub struct SendCom<T>(pub T);
+pub(crate) struct SendCom<T>(pub(crate) T);
 unsafe impl<T> Send for SendCom<T> {}
+unsafe impl<T> Sync for SendCom<T> {}
 
 pub struct Gpu {
     pub device: ID3D11Device,
@@ -57,18 +59,22 @@ pub struct Converter {
     enumr: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
     in_views: HashMap<usize, ID3D11VideoProcessorInputView>,
-    ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    ring: Vec<(Arc<SendCom<ID3D11Texture2D>>, ID3D11VideoProcessorOutputView)>,
     next: usize,
     pub in_w: u32,
     pub in_h: u32,
 }
 
-// shortcut: fixed ring of NV12 textures; reuse is safe because the encoder queue holds at most 1 frame
-// (2 slots) and the low-latency encoder keeps few in flight. Upgrade to sample-release tracking if artifacts appear.
-const RING: usize = 8;
+/// Pool of NV12 textures; slots are only reused once `Arc::strong_count == 1` (neither the
+/// encoder queue, the in-flight MFT, nor the heartbeat still references it).
+const RING: usize = 12;
 
 impl Converter {
     pub fn new(gpu: &Gpu, in_w: u32, in_h: u32, out_w: u32, out_h: u32, fps: u32) -> Result<Self> {
+        if in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0 {
+            bail!("dimensões inválidas ({in_w}×{in_h} -> {out_w}×{out_h})");
+        }
+        let fps = fps.max(1);
         let vdev: ID3D11VideoDevice = gpu.device.cast().context("ID3D11VideoDevice")?;
         let vctx: ID3D11VideoContext = gpu.context.cast().context("ID3D11VideoContext")?;
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
@@ -100,10 +106,11 @@ impl Converter {
             vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &input_cs);
             vctx.VideoProcessorSetOutputColorSpace(&vp, &output_cs);
 
-            // Letterbox: keep the source aspect ratio inside the output frame.
+            // Letterbox: keep the source aspect ratio inside the output frame (even-aligned for NV12).
             let scale = f64::min(out_w as f64 / in_w as f64, out_h as f64 / in_h as f64);
-            let (dw, dh) = ((in_w as f64 * scale) as i32, (in_h as f64 * scale) as i32);
-            let (dx, dy) = ((out_w as i32 - dw) / 2, (out_h as i32 - dh) / 2);
+            let dw = (((in_w as f64 * scale) as i32) & !1).max(2).min(out_w as i32);
+            let dh = (((in_h as f64 * scale) as i32) & !1).max(2).min(out_h as i32);
+            let (dx, dy) = (((out_w as i32 - dw) / 2) & !1, ((out_h as i32 - dh) / 2) & !1);
             let src = RECT {
                 left: 0,
                 top: 0,
@@ -130,7 +137,7 @@ impl Converter {
                 };
                 let mut ov = None;
                 vdev.CreateVideoProcessorOutputView(&tex, &enumr, &ov_desc, Some(&mut ov))?;
-                ring.push((tex, ov.unwrap()));
+                ring.push((Arc::new(SendCom(tex)), ov.unwrap()));
             }
             Ok(Self {
                 vdev,
@@ -146,8 +153,18 @@ impl Converter {
         }
     }
 
-    /// GPU blit + convert. Returns the NV12 texture holding the result (owned by the ring).
-    pub fn convert(&mut self, src: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+    /// GPU blit + convert into an idle ring slot. Returns `Ok(None)` if every slot is still in use
+    /// by the encoder/heartbeat (never overwrites an in-flight texture).
+    pub(crate) fn convert(
+        &mut self,
+        src: &ID3D11Texture2D,
+    ) -> Result<Option<Arc<SendCom<ID3D11Texture2D>>>> {
+        let Some(slot) = (0..self.ring.len())
+            .map(|k| (self.next + k) % self.ring.len())
+            .find(|&idx| Arc::strong_count(&self.ring[idx].0) == 1)
+        else {
+            return Ok(None);
+        };
         let key = src.as_raw() as usize;
         if !self.in_views.contains_key(&key) {
             // WGC recycles 2-3 textures; anything more means the pool was recreated.
@@ -176,8 +193,8 @@ impl Converter {
             self.in_views.insert(key, iv.unwrap());
         }
         let iv = self.in_views[&key].clone();
-        let (tex, ov) = &self.ring[self.next];
-        self.next = (self.next + 1) % RING;
+        let (tex, ov) = &self.ring[slot];
+        self.next = (slot + 1) % self.ring.len();
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: TRUE,
             pInputSurface: std::mem::ManuallyDrop::new(Some(iv)),
@@ -188,7 +205,7 @@ impl Converter {
         let [s] = streams;
         drop(std::mem::ManuallyDrop::into_inner(s.pInputSurface));
         r?;
-        Ok(tex.clone())
+        Ok(Some(tex.clone()))
     }
 }
 
@@ -219,11 +236,14 @@ fn create_nv12(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D>
     Ok(tex.unwrap())
 }
 
-/// Output size for a target height, keeping the source aspect, rounded to even numbers.
+/// Output size for a target height, keeping the source aspect, rounded to even numbers (>= 2).
 pub fn fit_size(src_w: u32, src_h: u32, target_h: u32) -> (u32, u32) {
-    let h = target_h.min(src_h);
-    let w = (src_w as u64 * h as u64 / src_h as u64) as u32;
-    (w & !1, h & !1)
+    if src_w == 0 || src_h == 0 || target_h == 0 {
+        return (2, 2);
+    }
+    let h = target_h.min(src_h).max(2);
+    let w = ((src_w as u64 * h as u64) / src_h as u64) as u32;
+    ((w & !1).max(2), (h & !1).max(2))
 }
 
 #[cfg(test)]

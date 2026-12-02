@@ -78,6 +78,10 @@ pub const TITLE: &str = "instScreen";
 
 enum Cmd {
     Toggle,
+    SmartShare,
+    ToggleMute,
+    ToggleDeaf,
+    SaveReplay,
     Show,
     Quit,
 }
@@ -103,6 +107,8 @@ pub struct App {
     cfg: AppConfig,
     /// Our live shares (several screens at once); `cur` is the one the Transmitir tab shows.
     sessions: Vec<Session>,
+    /// Exact capture source of each live session (parallel to `sessions`, for "Novo link").
+    session_sources: Vec<Source>,
     cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     adding_share: bool,
@@ -140,8 +146,11 @@ pub struct App {
     adding: bool,
     watch_link: String,
     fullscreen: bool,
+    pip: bool,
     show_stats: bool,
     last_move: Instant,
+    /// Background Instant Replay save notification.
+    replay_msg: Arc<Mutex<Option<String>>>,
     // voice rooms
     voice: Option<Voice>,
     voice_host: Option<VoiceHost>,
@@ -158,7 +167,11 @@ pub struct App {
     confirm_del: Option<u64>,
     /// The edit box takes the keyboard once, when editing starts.
     edit_focus: bool,
-    draft: String,
+    /// Per-channel / per-DM unsent drafts (keyed by `"ch:<id>"` or `"dm:<uid>"`).
+    drafts: std::collections::HashMap<String, String>,
+    /// Unread message counts per text channel and per DM peer.
+    unread_ch: std::collections::HashMap<u32, usize>,
+    unread_dm: std::collections::HashMap<String, usize>,
     show_settings: bool,
     edit_name: String,
     new_channel: String,
@@ -173,6 +186,7 @@ pub struct App {
     toasts: Vec<(String, Instant)>,
     /// Deafened: the room is silent for us and our mic is off.
     deaf: bool,
+    muted_before_deaf: bool,
     /// "Transmitir na chamada" picker open.
     go_live: bool,
     /// Microphones and outputs, listed when the audio picker opens.
@@ -185,6 +199,8 @@ pub struct App {
         Option<crate::clip::Clip>,
         Option<egui::TextureHandle>,
     )>,
+    /// Chat video volume (0..1), kept from one clip to the next.
+    video_volume: f32,
     /// A friend's screen shown in the middle of the server (instead of the chat).
     stage: bool,
     /// The stage shows our own share `i` (its preview) instead of a friend's screen.
@@ -340,26 +356,65 @@ impl App {
             }
         }));
 
-        // Global hotkey Ctrl+Shift+L (D10).
-        let hk = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
+        // Global hotkeys (D10 + Squad Room voice + Smart Game Share + Instant Replay).
+        let hk_live = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
+        let hk_game = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyG);
+        let hk_mute = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
+        let hk_deaf = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
+        let hk_clip = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
         let manager = GlobalHotKeyManager::new().ok();
         let hotkey_ok = manager
             .as_ref()
-            .map(|m| m.register(hk).is_ok())
+            .map(|m| {
+                let ok = m.register(hk_live).is_ok();
+                let _ = m.register(hk_game);
+                let _ = m.register(hk_mute);
+                let _ = m.register(hk_deaf);
+                let _ = m.register(hk_clip);
+                ok
+            })
             .unwrap_or(false);
-        let hk_id = hk.id();
+        let ids_hk = (
+            hk_live.id(),
+            hk_game.id(),
+            hk_mute.id(),
+            hk_deaf.id(),
+            hk_clip.id(),
+        );
         let (t3, c3) = (tx, ctx);
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-            if e.id == hk_id && e.state == HotKeyState::Pressed {
-                let _ = t3.send(Cmd::Toggle);
-                c3.request_repaint();
+            if e.state != HotKeyState::Pressed {
+                return;
             }
+            let cmd = if e.id == ids_hk.0 {
+                Cmd::Toggle
+            } else if e.id == ids_hk.1 {
+                Cmd::SmartShare
+            } else if e.id == ids_hk.2 {
+                Cmd::ToggleMute
+            } else if e.id == ids_hk.3 {
+                Cmd::ToggleDeaf
+            } else if e.id == ids_hk.4 {
+                Cmd::SaveReplay
+            } else {
+                return;
+            };
+            let _ = t3.send(cmd);
+            c3.request_repaint();
         }));
 
+        let is_server_link = watch_link
+            .as_deref()
+            .is_some_and(|l| l.to_ascii_lowercase().contains("servidor.html#"));
+        let mut cfg = AppConfig::load();
+        if is_server_link && let Some(l) = &watch_link {
+            cfg.voice_code = l.clone();
+        }
         let mut app = Self {
             gpu: None, // created on first start: keeps the idle tray app light (M5.4)
-            cfg: AppConfig::load(),
+            cfg,
             sessions: vec![],
+            session_sources: vec![],
             cur: 0,
             adding_share: false,
             error: None,
@@ -380,7 +435,9 @@ impl App {
             copied: None,
             hidden: false,
             idle_hidden: Arc::default(),
-            tab: if watch_link.is_some() {
+            tab: if is_server_link {
+                Tab::Voice
+            } else if watch_link.is_some() {
                 Tab::Watch
             } else {
                 Tab::Share
@@ -392,10 +449,16 @@ impl App {
             spare_views: Vec::new(),
             self_view: VideoView::default(),
             adding: false,
-            watch_link: watch_link.clone().unwrap_or_default(),
+            watch_link: if is_server_link {
+                String::new()
+            } else {
+                watch_link.clone().unwrap_or_default()
+            },
             fullscreen: false,
+            pip: false,
             show_stats: false,
             last_move: Instant::now(),
+            replay_msg: Arc::default(),
             voice: None,
             voice_host: None,
             community: None,
@@ -406,7 +469,9 @@ impl App {
             react_pick: None,
             confirm_del: None,
             edit_focus: false,
-            draft: String::new(),
+            drafts: Default::default(),
+            unread_ch: Default::default(),
+            unread_dm: Default::default(),
             show_settings: false,
             edit_name: String::new(),
             new_channel: String::new(),
@@ -419,10 +484,12 @@ impl App {
             sound_watch: Default::default(),
             toasts: vec![],
             deaf: false,
+            muted_before_deaf: false,
             go_live: false,
             devices: None,
             thumb_tex: Default::default(),
             playing: None,
+            video_volume: 1.0,
             stage: false,
             stage_mine: None,
             dm: None,
@@ -437,6 +504,7 @@ impl App {
             update_err: None,
         };
         crate::audio::set_devices(&app.cfg.mic_device, &app.cfg.out_device);
+        crate::stun::set_servers(app.cfg.stun_servers.clone());
         crate::update::cleanup();
         {
             let (slot, ctx) = (app.update.clone(), cc.egui_ctx.clone());
@@ -485,9 +553,15 @@ impl App {
                 _ => {}
             }
         }
-        // Opened with a link (`instscreen watch <link>`) and a saved name: join right away.
-        if watch_link.is_some() && !app.cfg.viewer_name.trim().is_empty() {
-            app.start_watch(&cc.egui_ctx);
+        // Opened with a link (`instscreen <link>`) and a saved name: join right away.
+        if let Some(link) = watch_link
+            && !app.cfg.viewer_name.trim().is_empty()
+        {
+            if is_server_link {
+                app.join_voice(&cc.egui_ctx, &link, None);
+            } else {
+                app.start_watch(&cc.egui_ctx);
+            }
         }
         app
     }
@@ -497,7 +571,6 @@ impl App {
         self.thumbs = self
             .monitors
             .iter()
-            .take(2)
             .enumerate()
             .map(|(i, m)| {
                 let Source::Monitor { name, w, h, .. } = m else {
@@ -609,6 +682,14 @@ impl App {
 
     /// Starts one more share (the others keep going).
     fn start(&mut self) {
+        let source = match self.resolve_source() {
+            Ok(s) => s,
+            Err(e) => return self.error = Some(e),
+        };
+        self.start_with_source(source);
+    }
+
+    fn start_with_source(&mut self, source: Source) {
         self.error = None;
         if self.gpu.is_none() {
             match Gpu::new() {
@@ -617,10 +698,6 @@ impl App {
             }
         }
         let gpu = self.gpu.clone().unwrap();
-        let source = match self.resolve_source() {
-            Ok(s) => s,
-            Err(e) => return self.error = Some(e),
-        };
         let audio = match self.resolve_audio() {
             Ok(a) => a,
             Err(e) => return self.error = Some(e),
@@ -637,7 +714,7 @@ impl App {
             a => a,
         };
         let cfg = SessionConfig {
-            source,
+            source: source.clone(),
             preset: self.preset(),
             audio,
             upload_kbps: (self.cfg.upload_mbps * 1000.0) as u32 / (self.sessions.len() as u32 + 1),
@@ -648,6 +725,8 @@ impl App {
                 viewer_url: self.cfg.viewer_url.clone(),
             }),
             stats_csv: std::env::var("INSTSCREEN_STATS_CSV").ok(),
+            cursor: self.cfg.cursor,
+            replay_secs: self.cfg.replay_secs,
         };
         self.cfg.save();
         match Session::start(gpu, cfg) {
@@ -661,12 +740,168 @@ impl App {
                 s.hub.set_private(self.cfg.private_stream);
                 self.hist.clear();
                 self.sessions.push(s);
+                self.session_sources.push(source);
                 self.show_share(self.sessions.len() - 1);
                 self.split_upload();
                 self.adding_share = false;
                 self.tab = Tab::Share;
             }
             Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Restarts the currently focused share with a fresh room token using its original capture source.
+    fn restart_current(&mut self) {
+        if self.cur < self.sessions.len() {
+            let src = self.session_sources[self.cur].clone();
+            self.stop_share(self.cur);
+            self.start_with_source(src);
+        }
+    }
+
+    /// 1-click Smart Game Share: grabs the active foreground window (and binds its process audio
+    /// automatically), starts streaming, and copies the share link to the clipboard.
+    fn start_smart_game(&mut self, ctx: &egui::Context) {
+        let Some((src, exe)) = capture::foreground_window() else {
+            // No external foreground window (e.g. instScreen itself is focused): fall back to configured source.
+            self.start();
+            if let Some(link) = self
+                .sessions
+                .get(self.cur)
+                .and_then(|s| s.internet_link.clone())
+            {
+                ctx.copy_text(link.clone());
+                self.copied = Some((link, Instant::now()));
+                self.toasts
+                    .push(("Transmissão iniciada e link copiado!".into(), Instant::now()));
+            }
+            return;
+        };
+        let label = src.label();
+        let prev_audio = self.cfg.audio.clone();
+        if let Some(exe_name) = exe {
+            self.cfg.audio = AudioChoice::Apps(vec![exe_name]);
+        }
+        self.start_with_source(src);
+        self.cfg.audio = prev_audio;
+        if let Some(link) = self
+            .sessions
+            .get(self.cur)
+            .and_then(|s| s.internet_link.clone())
+        {
+            ctx.copy_text(link.clone());
+            self.copied = Some((link, Instant::now()));
+            self.toasts.push((
+                format!("Transmitindo \"{label}\" · link copiado!"),
+                Instant::now(),
+            ));
+        }
+    }
+
+    /// Saves the last N seconds of the active stream to an `.mp4` file (zero extra encode cost).
+    fn save_replay(&mut self, ctx: &egui::Context) {
+        let Some(rb) = self.sessions.get(self.cur).and_then(|s| s.replay.clone()) else {
+            self.toasts.push((
+                "Ative o Replay (30s ou 60s) em Qualidade para salvar clipes.".into(),
+                Instant::now(),
+            ));
+            return;
+        };
+        let slot = self.replay_msg.clone();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("instscreen-replay-save".into())
+            .spawn(move || {
+                let path = crate::replay::clip_output_path();
+                let msg = match rb.save_mp4(&path) {
+                    Ok((p, secs)) => format!(
+                        "Clipe de {:.0}s salvo em {}",
+                        secs,
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string())
+                    ),
+                    Err(e) => format!("Não deu para salvar o clipe: {e}"),
+                };
+                *slot.lock().unwrap() = Some(msg);
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn toggle_mute(&mut self) {
+        let Some(v) = &self.voice else { return };
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let mic_off = v.muted.load(relaxed);
+        let next_muted = !mic_off;
+        v.muted.store(next_muted, relaxed);
+        if !next_muted && self.deaf {
+            self.deaf = false;
+            v.set_volume(self.cfg.volume);
+        }
+        self.sound(if mic_off { Sound::Unmute } else { Sound::Mute });
+    }
+
+    fn toggle_deaf(&mut self) {
+        let Some(v) = &self.voice else { return };
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let mic_off = v.muted.load(relaxed);
+        let was_deaf = self.deaf;
+        self.deaf = !was_deaf;
+        if self.deaf {
+            self.muted_before_deaf = mic_off;
+            v.set_volume(0.0);
+            v.muted.store(true, relaxed);
+        } else {
+            v.set_volume(self.cfg.volume);
+            v.muted.store(self.muted_before_deaf, relaxed);
+        }
+        self.sound(if was_deaf {
+            Sound::Undeafen
+        } else {
+            Sound::Deafen
+        });
+    }
+
+    fn bookmark_server(&mut self, name: &str, code: &str) {
+        let code = code.trim();
+        let name = name.trim();
+        if code.is_empty() || name.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.cfg.saved_servers.iter_mut().find(|(_, c)| c == code) {
+            if entry.0 != name {
+                entry.0 = name.to_string();
+                self.cfg.save();
+            }
+            return;
+        }
+        self.cfg
+            .saved_servers
+            .insert(0, (name.to_string(), code.to_string()));
+        self.cfg.saved_servers.truncate(16);
+        self.cfg.save();
+    }
+
+    fn set_pip(&mut self, ctx: &egui::Context, on: bool) {
+        if self.pip == on {
+            return;
+        }
+        self.pip = on;
+        if on {
+            if self.fullscreen {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(540.0, 320.0)));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1040.0, 680.0)));
         }
     }
 
@@ -679,6 +914,10 @@ impl App {
 
     fn stop_share(&mut self, i: usize) {
         self.sessions.remove(i);
+        if i < self.session_sources.len() {
+            self.session_sources.remove(i);
+        }
+        self.self_view.clear();
         self.show_share(self.cur.min(self.sessions.len().saturating_sub(1)));
         self.split_upload();
         if self.stage_mine.is_some() {
@@ -689,6 +928,8 @@ impl App {
 
     fn stop_all(&mut self) {
         self.sessions.clear();
+        self.session_sources.clear();
+        self.self_view.clear();
         self.stage_mine = None;
         self.adding_share = false;
     }
@@ -697,6 +938,7 @@ impl App {
     fn show_share(&mut self, i: usize) {
         if i != self.cur {
             self.hist.clear();
+            self.self_view.clear();
             for s in &self.sessions {
                 s.set_preview(false);
             }
@@ -704,12 +946,29 @@ impl App {
         self.cur = i;
     }
 
-    /// Several shares split the upload we measured.
+    /// Several shares split the measured upload weighted by active connected viewers.
     fn split_upload(&self) {
         let total = (self.cfg.upload_mbps * 1000.0) as u32;
         let n = self.sessions.len().max(1) as u32;
-        for s in &self.sessions {
-            *s.hub.upload_kbps.lock().unwrap() = total / n;
+        if total == 0 || n <= 1 {
+            for s in &self.sessions {
+                *s.hub.upload_kbps.lock().unwrap() = total;
+            }
+            return;
+        }
+        let counts: Vec<u32> = self
+            .sessions
+            .iter()
+            .map(|s| s.hub.peers().iter().filter(|p| p.connected).count() as u32)
+            .collect();
+        let active_total: u32 = counts.iter().sum();
+        for (s, &cnt) in self.sessions.iter().zip(&counts) {
+            let share = if active_total == 0 || cnt == 0 {
+                total / n
+            } else {
+                ((total as u64 * cnt as u64) / active_total as u64) as u32
+            };
+            *s.hub.upload_kbps.lock().unwrap() = share;
         }
     }
 
@@ -725,7 +984,7 @@ impl App {
             &link,
             &name,
             self.cfg.brokers.clone(),
-            self.cfg.volume,
+            self.cfg.stream_volume,
             Arc::new(move || c.request_repaint()),
         ) {
             Ok(watch) => {
@@ -734,6 +993,7 @@ impl App {
                     self.close_stream(i);
                 }
                 let view = self.spare_views.pop().unwrap_or_default();
+                view.clear();
                 self.watches.push(Stream { link, watch, view });
                 self.set_focus(self.watches.len() - 1);
                 self.adding = false;
@@ -748,7 +1008,7 @@ impl App {
         self.focus = i;
         for (j, s) in self.watches.iter().enumerate() {
             s.watch
-                .set_volume(if j == i { self.cfg.volume } else { 0.0 });
+                .set_volume(if j == i { self.cfg.stream_volume } else { 0.0 });
         }
     }
 
@@ -758,6 +1018,7 @@ impl App {
 
     fn close_stream(&mut self, i: usize) {
         let s = self.watches.remove(i);
+        s.view.clear();
         self.spare_views.push(s.view);
         let f = if self.focus > i {
             self.focus - 1
@@ -772,7 +1033,24 @@ impl App {
         if self.focus < self.watches.len() {
             self.close_stream(self.focus);
         }
-        if self.fullscreen && self.watches.is_empty() {
+        if self.watches.is_empty() {
+            if self.fullscreen {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            if self.pip {
+                self.set_pip(ctx, false);
+            }
+        }
+    }
+
+    /// Leaves EVERY watched stream (used when hiding to tray or quitting/updating).
+    fn stop_all_watches(&mut self, ctx: &egui::Context) {
+        while !self.watches.is_empty() {
+            self.close_stream(0);
+        }
+        self.stage = false;
+        if self.fullscreen {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -791,7 +1069,13 @@ impl App {
     fn set_window_visible(&mut self, ctx: &egui::Context, v: bool) {
         self.hidden = !v;
         if !v {
-            self.stop_watch(ctx); // nobody watches a hidden window
+            // Nobody watches a hidden window: stop all streams, self-previews, and chat video.
+            self.stop_all_watches(ctx);
+            for s in &self.sessions {
+                s.set_preview(false);
+            }
+            self.self_view.clear();
+            self.playing = None;
         }
         self.idle_hidden.store(
             !v && self.sessions.is_empty(),
@@ -834,12 +1118,13 @@ impl App {
     fn host_voice(&mut self, ctx: &egui::Context) {
         self.leave_voice();
         let com = Arc::new(Mutex::new(Community::load()));
-        // We host: only we can server-mute (and delete anyone's channel messages).
+        // We host: only we can server-mute, kick, ban (and delete anyone's channel messages).
         com.lock().unwrap().owner = crate::community::uid(&self.cfg.auth);
         self.edit_name = com.lock().unwrap().name.clone();
-        match VoiceHost::start(
+        match VoiceHost::start_with_url(
             crate::voice_host::DEFAULT_PORT,
             self.cfg.brokers.clone(),
+            self.cfg.viewer_url.clone(),
             com.clone(),
         ) {
             Ok(h) => {
@@ -849,6 +1134,36 @@ impl App {
                 self.join_voice(ctx, &code, Some(local));
             }
             Err(e) => self.error = Some(format!("Não deu para abrir o servidor: {e:#}")),
+        }
+    }
+
+    /// Rotates the hosted server's invite token, invalidating old invite links immediately.
+    fn rotate_server_invite(&mut self, ctx: &egui::Context) {
+        let Some(com) = self.community.clone() else {
+            return;
+        };
+        com.lock().unwrap().rotate_token();
+        self.voice = None;
+        self.voice_host = None;
+        self.chat_heights.clear();
+        self.thumb_tex.clear();
+        self.playing = None;
+        self.sound_watch = Default::default();
+        match VoiceHost::start_with_url(
+            crate::voice_host::DEFAULT_PORT,
+            self.cfg.brokers.clone(),
+            self.cfg.viewer_url.clone(),
+            com.clone(),
+        ) {
+            Ok(h) => {
+                let (code, local) = (h.code(), h.local_addr());
+                self.voice_host = Some(h);
+                self.community = Some(com);
+                self.join_voice(ctx, &code, Some(local));
+                self.toasts
+                    .push(("Novo convite gerado (o anterior foi invalidado).".into(), Instant::now()));
+            }
+            Err(e) => self.error = Some(format!("Não deu para reabrir o servidor: {e:#}")),
         }
     }
 
@@ -876,6 +1191,12 @@ impl App {
                 if std::path::Path::new(&self.cfg.avatar).is_file() {
                     v.set_avatar(self.cfg.avatar.clone().into());
                 }
+                v.set_audio_processing(
+                    self.cfg.vad_threshold,
+                    self.cfg.ptt_mode,
+                    self.cfg.ptt_vk,
+                    self.cfg.mic_gain,
+                );
                 self.voice = Some(v);
                 self.server_code = code.to_string();
                 self.error = None;
@@ -891,11 +1212,17 @@ impl App {
     fn leave_voice(&mut self) {
         self.voice = None;
         self.chat_heights.clear();
+        self.thumb_tex.clear();
+        self.playing = None;
+        self.unread_ch.clear();
+        self.unread_dm.clear();
+        self.drafts.clear();
         self.voice_host = None;
         self.community = None;
         self.show_settings = false;
         self.sound_watch = Default::default();
         self.deaf = false;
+        self.muted_before_deaf = false;
         self.stage = false;
         self.stage_mine = None;
         self.dm = None;
@@ -1375,8 +1702,14 @@ fn avatar(ui: &mut egui::Ui, name: &str, size: f32) -> Rect {
     r
 }
 
-/// A channel in the channel list. Selected = raised + amber bar on the left.
-fn channel_row(ui: &mut egui::Ui, selected: bool, glyph: &str, name: &str) -> egui::Response {
+/// A channel in the channel list. Selected = raised + amber bar on the left, optional unread badge.
+fn channel_row_badge(
+    ui: &mut egui::Ui,
+    selected: bool,
+    glyph: &str,
+    name: &str,
+    unread: usize,
+) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
     let p = ui.painter();
     if selected || resp.hovered() {
@@ -1411,10 +1744,22 @@ fn channel_row(ui: &mut egui::Ui, selected: bool, glyph: &str, name: &str) -> eg
         Align2::LEFT_CENTER,
         name,
         FontId::new(14.0, semibold()),
-        if selected { TX } else { MUT },
+        if selected || unread > 0 { TX } else { MUT },
     );
+    if unread > 0 && !selected {
+        let txt = if unread > 99 { "99+".into() } else { unread.to_string() };
+        let g = p.layout_no_wrap(txt, FontId::new(11.0, display()), INK);
+        let w = (g.size().x + 10.0).max(18.0);
+        let pill = Rect::from_center_size(pos2(r.right() - w / 2.0 - 6.0, r.center().y), vec2(w, 16.0));
+        p.rect_filled(pill, 8, ACC);
+        p.galley(pill.center() - g.size() / 2.0, g, INK);
+    }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn channel_row(ui: &mut egui::Ui, selected: bool, glyph: &str, name: &str) -> egui::Response {
+    channel_row_badge(ui, selected, glyph, name, 0)
 }
 
 /// Someone inside a voice channel: small avatar (green ring while speaking), mic state, "AO VIVO".
@@ -1663,7 +2008,9 @@ fn msg_text(ui: &mut egui::Ui, text: &str) {
 fn local_time(unix: u64) -> String {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let ticks = (unix + 11_644_473_600) * 10_000_000; // 1601 epoch, 100 ns
+    let ticks = unix
+        .saturating_add(11_644_473_600)
+        .saturating_mul(10_000_000); // 1601 epoch, 100 ns
     let ft = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
@@ -1850,11 +2197,28 @@ impl eframe::App for App {
                         self.stop_all();
                     } else {
                         self.start();
+                        if let Some(link) = self
+                            .sessions
+                            .get(self.cur)
+                            .and_then(|s| s.internet_link.clone())
+                        {
+                            ctx.copy_text(link.clone());
+                            self.copied = Some((link, Instant::now()));
+                        }
                         if self.error.is_some() {
                             self.set_window_visible(ctx, true); // show what went wrong
                         }
                     }
                 }
+                Cmd::SmartShare => {
+                    self.start_smart_game(ctx);
+                    if self.error.is_some() {
+                        self.set_window_visible(ctx, true);
+                    }
+                }
+                Cmd::ToggleMute => self.toggle_mute(),
+                Cmd::ToggleDeaf => self.toggle_deaf(),
+                Cmd::SaveReplay => self.save_replay(ctx),
                 Cmd::Show => self.set_window_visible(ctx, true),
                 Cmd::Quit => {
                     self.quitting = true;
@@ -1864,6 +2228,9 @@ impl eframe::App for App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+        }
+        if let Some(msg) = self.replay_msg.lock().unwrap().take() {
+            self.toasts.push((msg, Instant::now()));
         }
         // A share that ended by itself (its window closed...): say why, keep the others.
         if let Some(i) = self.sessions.iter().position(|s| s.is_stopped()) {
@@ -1889,7 +2256,22 @@ impl eframe::App for App {
                 if self.hist.len() > 60 {
                     self.hist.pop_front();
                 }
+                if self.sessions.len() > 1 {
+                    self.split_upload();
+                }
             }
+        }
+        // Keep self-preview decoder off whenever we are neither on Transmitir nor viewing my_stage.
+        if self.tab != Tab::Share && self.stage_mine.is_none() {
+            for s in &self.sessions {
+                if s.preview_on() {
+                    s.set_preview(false);
+                }
+            }
+        }
+        // Stop chat video playback if user navigated away from the Server tab.
+        if self.tab != Tab::Voice && self.playing.is_some() {
+            self.playing = None;
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             // Close button = hide to tray; "Sair" in the tray menu really quits.
@@ -1927,16 +2309,23 @@ impl eframe::App for App {
                 // "Não perturbe": no sounds, banners or taskbar flashing.
                 let dnd = self.cfg.status == "dnd";
                 for e in self.sound_watch.events(&st) {
-                    if dnd {
-                        continue;
-                    }
-                    self.sound(e.sound);
-                    // A message in the channel (or DM) we are reading needs no banner.
+                    // Track unread badges regardless of DND when not currently reading that channel/DM.
                     let here = match &e.dm {
                         Some(u) => self.dm.as_ref() == Some(u),
                         None => self.dm.is_none() && e.ch == Some(self.sel_ch),
                     };
-                    let reading = focused && self.tab == Tab::Voice && here && !self.friends;
+                    let reading = focused && self.tab == Tab::Voice && here && !self.friends && !self.stage;
+                    if !reading {
+                        if let Some(u) = &e.dm {
+                            *self.unread_dm.entry(u.clone()).or_insert(0) += 1;
+                        } else if let Some(ch) = e.ch {
+                            *self.unread_ch.entry(ch).or_insert(0) += 1;
+                        }
+                    }
+                    if dnd {
+                        continue;
+                    }
+                    self.sound(e.sound);
                     if !reading {
                         self.toasts.push((e.text, Instant::now()));
                     }
@@ -1944,6 +2333,13 @@ impl eframe::App for App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                             egui::UserAttentionType::Informational,
                         ));
+                    }
+                }
+                if focused && self.tab == Tab::Voice && !self.friends && !self.stage {
+                    if let Some(u) = &self.dm {
+                        self.unread_dm.remove(u);
+                    } else {
+                        self.unread_ch.remove(&self.sel_ch);
                     }
                 }
                 for why in v.take_refused() {
@@ -2133,9 +2529,10 @@ impl App {
         if let Some(rx) = &self.updating {
             match rx.try_recv() {
                 Ok(Ok(())) => {
-                    // The new version is already starting: close the server and stream cleanly.
+                    // The new version is already starting: close server, streams, and watches cleanly.
                     self.leave_voice();
-                    self.stop();
+                    self.stop_all();
+                    self.stop_all_watches(ui.ctx());
                     std::process::exit(0);
                 }
                 Ok(Err(e)) => {
@@ -2313,7 +2710,7 @@ impl App {
     /// Monitors, a window, the webcam: one row each, plus the window/camera lists.
     fn source_list(&mut self, ui: &mut egui::Ui, id: &str) {
         ui.spacing_mut().item_spacing.y = 2.0;
-        for (i, m) in self.monitors.clone().iter().enumerate().take(2) {
+        for (i, m) in self.monitors.clone().iter().enumerate() {
             let Source::Monitor { w: mw, h: mh, .. } = m else {
                 continue;
             };
@@ -2427,6 +2824,32 @@ impl App {
                 12.5,
             ));
         }
+        ui.add_space(6.0);
+        if ui
+            .checkbox(&mut self.cfg.cursor, "Mostrar cursor do mouse")
+            .on_hover_text("Desative se quiser ocultar a seta do mouse ao transmitir")
+            .changed()
+        {
+            self.cfg.save();
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Replay (MP4)").size(13.0));
+            let mut rsel = match self.cfg.replay_secs {
+                0 => 0,
+                1..=45 => 1,
+                _ => 2,
+            };
+            let prev_r = rsel;
+            segmented(ui, &["Desligado", "30 s", "60 s"], &mut rsel);
+            if rsel != prev_r {
+                self.cfg.replay_secs = [0, 30, 60][rsel];
+                self.cfg.save();
+            }
+        })
+        .response
+        .on_hover_text(
+            "Guarda os últimos segundos já codificados na RAM (0% de custo extra na GPU). Salve com Ctrl+Shift+R.",
+        );
     }
 
     /// Public (anyone with the link) or private (we accept each one), and who is knocking.
@@ -2510,10 +2933,20 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = if more { "\u{E93E}  Transmitir esta também" } else { "\u{E93E}  Iniciar transmissão" };
                         if primary(ui, label)
-                            .on_hover_text("Ctrl + Shift + L também inicia e para")
+                            .on_hover_text("Ctrl + Shift + L também inicia, copia o link e para")
                             .clicked()
                         {
                             self.start();
+                        }
+                        if !more
+                            && ghost(ui, "\u{E7FC}  Jogo em foco", 44.0)
+                                .on_hover_text(
+                                    "Ctrl + Shift + G: detecta a janela/jogo em foco + áudio do processo e copia o link na hora",
+                                )
+                                .clicked()
+                        {
+                            let ctx = ui.ctx().clone();
+                            self.start_smart_game(&ctx);
                         }
                         if more && ghost(ui, "Voltar", 44.0).clicked() {
                             self.adding_share = false;
@@ -2733,6 +3166,22 @@ impl App {
                         if danger(ui, label, 44.0).clicked() {
                             self.stop();
                         }
+                        if let Some(secs) = self
+                            .sessions
+                            .get(self.cur)
+                            .and_then(|s| s.replay.as_ref().map(|r| r.buffered_secs()))
+                        {
+                            let clip_lbl = format!("\u{E786}  Clipe ({:.0}s)", secs);
+                            if ghost(ui, &clip_lbl, 44.0)
+                                .on_hover_text(
+                                    "Salvar os últimos segundos em MP4 (Ctrl+Shift+R · zero peso no jogo)",
+                                )
+                                .clicked()
+                            {
+                                let ctx = ui.ctx().clone();
+                                self.save_replay(&ctx);
+                            }
+                        }
                     });
                 });
             });
@@ -2773,8 +3222,7 @@ impl App {
                                         .on_hover_text("Gera um link novo e derruba quem está com o antigo")
                                         .clicked()
                                     {
-                                        self.stop();
-                                        self.start();
+                                        self.restart_current();
                                     }
                                 });
                             }
@@ -2881,8 +3329,6 @@ impl App {
                         crate::video::fit(r.shrink(3.0), size.0, size.1),
                         s.preview.clone(),
                     );
-                    // The decoder has no egui handle: poll for its frames while shown.
-                    ui.ctx().request_repaint_after(Duration::from_millis(16));
                 } else {
                     ui.painter().text(
                         r.center() - vec2(0.0, 12.0),
@@ -2906,9 +3352,22 @@ impl App {
                     "Sua transmissão",
                     &format!("{}×{} · {}", size.0, size.1, enc),
                     |app, ui| {
+                        let cur_on = app.cfg.cursor;
+                        if toggle(ui, cur_on, "Cursor", 30.0)
+                            .on_hover_text("Mostrar ou ocultar o cursor do mouse ao vivo")
+                            .clicked()
+                        {
+                            app.cfg.cursor = !cur_on;
+                            app.cfg.save();
+                            if let Some(s) = app.sessions.get(app.cur) {
+                                s.set_cursor(app.cfg.cursor);
+                            }
+                        }
                         let t = if on { "\u{ED1A}  Ocultar prévia" } else { "\u{E890}  Mostrar prévia" };
                         if ghost(ui, t, 30.0).clicked() {
-                            app.sessions[app.cur].set_preview(!on);
+                            let c = ui.ctx().clone();
+                            app.sessions[app.cur]
+                                .set_preview_repaint(!on, Arc::new(move || c.request_repaint()));
                         }
                     },
                 );
@@ -3058,6 +3517,10 @@ impl App {
             });
             return;
         };
+        if !self.server_code.is_empty() {
+            let code = self.server_code.clone();
+            self.bookmark_server(&info.name, &code);
+        }
         if !info
             .channels
             .iter()
@@ -3194,20 +3657,32 @@ impl App {
                 }
                 for u in threads {
                     let name = st.name_of(&u);
-                    let r = channel_row(ui, self.dm.as_ref() == Some(&u) && !self.friends, "@", &name);
+                    let u_cnt = self.unread_dm.get(&u).copied().unwrap_or(0);
+                    let r = channel_row_badge(
+                        ui,
+                        self.dm.as_ref() == Some(&u) && !self.friends,
+                        "@",
+                        &name,
+                        u_cnt,
+                    );
                     if r.clicked() {
                         self.open_dm(&u);
                     }
                     let m = st.members.iter().find(|m| m.uid == u).cloned();
-                    r.context_menu(|ui| self.person_menu(ui, st, &u, m.as_ref()));
+                    r.context_menu(|ui| self.person_menu(ui, st, &u, m.as_ref(), false));
                 }
                 ui.add_space(12.0);
                 ui.label(muted("Canais de texto", 12.0).color(DIM));
                 for c in info.channels.iter().filter(|c| !c.voice) {
                     let here = self.sel_ch == c.id && self.dm.is_none() && !self.friends;
-                    let r = channel_row(ui, here, "#", &c.name);
+                    let u_cnt = self.unread_ch.get(&c.id).copied().unwrap_or(0);
+                    let r = channel_row_badge(ui, here, "#", &c.name, u_cnt);
                     if r.clicked() {
+                        if self.sel_ch != c.id || self.dm.is_some() || self.friends || self.stage {
+                            self.playing = None;
+                        }
                         self.sel_ch = c.id;
+                        self.unread_ch.remove(&c.id);
                         (self.dm, self.friends, self.stage) = (None, false, false);
                     }
                     r.context_menu(|ui| self.channel_menu(ui, c, false));
@@ -3281,7 +3756,9 @@ impl App {
                             }
                         }
                         let m = m.clone();
-                        r.context_menu(|ui| self.person_menu(ui, st, &m.uid.clone(), Some(&m)));
+                        r.context_menu(|ui| {
+                            self.person_menu(ui, st, &m.uid.clone(), Some(&m), false)
+                        });
                     }
                 }
             });
@@ -3290,6 +3767,7 @@ impl App {
     /// Our own share `i` in the middle of the server (its preview), without leaving the server.
     fn show_mine(&mut self, i: usize) {
         if i < self.sessions.len() {
+            self.playing = None;
             self.show_share(i);
             self.sessions[i].set_preview(true);
             self.stage_mine = Some(i);
@@ -3324,6 +3802,10 @@ impl App {
     }
 
     fn open_dm(&mut self, uid: &str) {
+        if self.dm.as_deref() != Some(uid) {
+            self.playing = None;
+        }
+        self.unread_dm.remove(uid);
         self.card = None;
         self.dm = Some(uid.to_string());
         (self.friends, self.stage, self.editing) = (false, false, None);
@@ -3556,7 +4038,8 @@ impl App {
             });
     }
 
-    /// A preview's video: its poster with a play button; plays right here when clicked.
+    /// A video (a preview's or an attachment): poster with a play button; plays right here with
+    /// player controls (pause, seek, volume, open outside).
     fn embed_video(
         &mut self,
         ui: &mut egui::Ui,
@@ -3572,7 +4055,7 @@ impl App {
             if *id == vid.id {
                 if clip.is_none() {
                     if let Some(path) = p.and_then(|p| p.path.clone()) {
-                        *clip = Some(crate::clip::Clip::play(path, ctx.clone()));
+                        *clip = Some(crate::clip::Clip::play(path, ctx.clone(), self.video_volume));
                     }
                 }
                 if let Some((w, h, px)) = clip.as_ref().and_then(|c| c.take()) {
@@ -3591,12 +4074,11 @@ impl App {
                 ended = clip.as_ref().is_some_and(|c| c.finished());
             }
         }
-        if ended {
-            self.playing = None; // back to the poster
-        }
+        // An ended clip keeps its last picture under a replay button.
         let mine = self.playing.as_ref().filter(|c| c.0 == vid.id);
         let frame = mine.and_then(|c| c.2.clone());
         let started = mine.is_some();
+        let paused = mine.and_then(|c| c.1.as_ref()).is_some_and(|c| c.paused());
         let shown = frame.clone().or(poster);
         let size = shown
             .as_ref()
@@ -3610,7 +4092,7 @@ impl App {
                 ui.painter().rect_filled(rect, 8, Color32::BLACK);
             }
         }
-        if frame.is_none() {
+        if frame.is_none() || paused || ended {
             let c = rect.center();
             ui.painter()
                 .circle_filled(c, 26.0, Color32::from_black_alpha(170));
@@ -3623,23 +4105,37 @@ impl App {
                     TX,
                 ),
                 None => ui.painter().text(
-                    c + vec2(2.0, 0.0),
+                    c + vec2(if ended { 0.0 } else { 2.0 }, 0.0),
                     egui::Align2::CENTER_CENTER,
-                    "\u{E768}",
+                    if ended { "\u{E72C}" } else { "\u{E768}" },
                     egui::FontId::new(22.0, icons()),
                     TX,
                 ),
             };
         }
-        if let Some(err) = p.and_then(|p| p.error.clone()) {
+        if let Some(err) = p
+            .and_then(|p| p.error.clone())
+            .or_else(|| mine.and_then(|c| c.1.as_ref()).and_then(|c| c.error()))
+        {
             ui.label(RichText::new(err).size(12.0).color(WARN));
         }
         let r = r
-            .on_hover_text(if started { "Parar" } else { "Assistir aqui" })
+            .on_hover_text(match (started, ended, paused) {
+                (false, ..) => "Assistir aqui",
+                (_, true, _) => "Ver de novo",
+                (_, _, true) => "Continuar",
+                _ => "Pausar",
+            })
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if r.clicked() {
-            if started {
-                self.playing = None;
+        let path = p.and_then(|p| p.path.clone());
+        let toggle = started && self.video_controls(ui, rect.width(), ended, path.as_deref());
+        if r.clicked() || toggle {
+            if let Some((_, clip, _)) = self.playing.as_mut().filter(|_| started) {
+                match clip {
+                    Some(_) if ended => *clip = None, // replays from the start next frame
+                    Some(c) => c.set_paused(!c.paused()),
+                    None => self.playing = None, // still downloading: cancel
+                }
             } else if let Some(v) = &self.voice {
                 if p.is_some_and(|p| p.error.is_some()) {
                     v.forget(&vid.id);
@@ -3651,7 +4147,7 @@ impl App {
                 self.playing = Some((vid.id.clone(), None, None));
             }
         }
-        if let Some(path) = p.and_then(|p| p.path.clone()) {
+        if let Some(path) = path {
             r.context_menu(|ui| {
                 if ui.button("Abrir no player").clicked() {
                     open_path(&path, false);
@@ -3659,6 +4155,75 @@ impl App {
                 }
             });
         }
+    }
+
+    /// The bar under the playing chat video: play/pause, position, time, volume, open outside.
+    /// True when play/pause was clicked (the caller handles it like a click on the picture).
+    fn video_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: f32,
+        ended: bool,
+        path: Option<&std::path::Path>,
+    ) -> bool {
+        let vol = &mut self.video_volume;
+        let Some(c) = self.playing.as_ref().and_then(|p| p.1.as_ref()) else {
+            return false;
+        };
+        let (pos, dur) = c.times();
+        let mut toggle = false;
+        ui.horizontal(|ui| {
+            ui.set_width(w);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let btn = |ui: &mut egui::Ui, g: &str, tip: &str| {
+                ui.add(
+                    egui::Button::new(icon(g, 14.0, TX))
+                        .frame(false)
+                        .min_size(vec2(26.0, 26.0)),
+                )
+                .on_hover_text(tip)
+            };
+            let on = !c.paused() && !ended;
+            toggle = btn(
+                ui,
+                if on { "\u{E769}" } else { "\u{E768}" },
+                if on { "Pausar" } else { "Reproduzir" },
+            )
+            .clicked();
+            let clock = |s: f32| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
+            // Room left for the timeline: total minus buttons, clock and volume.
+            let fixed = 26.0 * 2.0 + 70.0 + 60.0 + if path.is_some() { 30.0 } else { 0.0 } + 4.0 * 6.0;
+            ui.spacing_mut().slider_width = (ui.available_width() - fixed).max(40.0);
+            let mut at = pos.min(dur);
+            let seek = ui.add_enabled(
+                dur > 0.0 && !ended,
+                egui::Slider::new(&mut at, 0.0..=dur.max(0.1)).show_value(false),
+            );
+            if seek.changed() {
+                c.seek(at);
+            }
+            ui.label(muted(format!("{} / {}", clock(pos), clock(dur)), 11.5));
+            let silent = *vol == 0.0;
+            if btn(
+                ui,
+                if silent { "\u{E74F}" } else { "\u{E767}" },
+                if silent { "Ativar som" } else { "Sem som" },
+            )
+            .clicked()
+            {
+                *vol = if silent { 1.0 } else { 0.0 };
+            }
+            ui.spacing_mut().slider_width = 60.0;
+            ui.add(egui::Slider::new(vol, 0.0..=1.0).show_value(false))
+                .on_hover_text("Volume");
+            c.volume.store(vol.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            if let Some(path) = path {
+                if btn(ui, "\u{E8A7}", "Abrir no player do Windows").clicked() {
+                    open_path(path, false);
+                }
+            }
+        });
+        toggle
     }
 
     /// Starts loading a picture (up to 10 MB) and returns it once it is here.
@@ -3698,7 +4263,7 @@ impl App {
         transfers: &std::collections::HashMap<String, crate::files::Progress>,
     ) {
         // A video plays right in the chat, like a link preview's (right click: open in the player).
-        if f.ext() == "mp4" {
+        if f.is_video() {
             return self.embed_video(ui, None, f, transfers);
         }
         // Pictures load by themselves; other files on click.
@@ -3847,6 +4412,9 @@ impl App {
         if mic || out {
             crate::audio::set_devices(&self.cfg.mic_device, &self.cfg.out_device);
             self.cfg.save();
+            if out {
+                crate::sounds::reset_output();
+            }
             if let (true, Some(v)) = (mic, &self.voice) {
                 v.reopen_mic();
             }
@@ -4088,20 +4656,25 @@ impl App {
         }
     }
 
-    /// Someone's menu (right click on them anywhere): profile, their screens, DM, friendship,
-    /// volume, mute for us, server mute (host), block.
+    /// Someone's menu (right click on them anywhere, or inside `card_window` when `in_card`):
+    /// profile, their screens, DM, friendship, volume, mute for us, host moderation, block.
     fn person_menu(
         &mut self,
         ui: &mut egui::Ui,
         st: &voice::State,
         uid: &str,
         m: Option<&voice::Member>,
+        in_card: bool,
     ) {
         ui.set_min_width(220.0);
         let name = m.map(|m| m.name.clone()).unwrap_or_else(|| st.name_of(uid));
-        ui.label(sb(&name, 14.0));
+        if !in_card {
+            ui.label(sb(&name, 14.0));
+        }
         if let Some(m) = m {
-            ui.label(muted(status_label(&m.st), 11.5).color(status_color(&m.st)));
+            if !in_card {
+                ui.label(muted(status_label(&m.st), 11.5).color(status_color(&m.st)));
+            }
             if !m.bio.is_empty() {
                 ui.add(egui::Label::new(muted(&m.bio, 12.0)).wrap());
             }
@@ -4109,7 +4682,11 @@ impl App {
                 let t = format!("{I_BROADCAST}  Assistir a tela {} · {n} assistindo", k + 1);
                 if ui.add(egui::Button::new(rich(&t, 13.0, TX))).clicked() {
                     self.watch_stream(ui.ctx(), link.clone());
-                    ui.close();
+                    if in_card {
+                        self.card = None;
+                    } else {
+                        ui.close();
+                    }
                 }
             }
         }
@@ -4120,14 +4697,16 @@ impl App {
             return;
         }
         ui.separator();
-        if ui.button("\u{E8BD}  Ver perfil").clicked() {
+        if !in_card && ui.button("\u{E8BD}  Ver perfil").clicked() {
             self.card = Some(uid.to_string());
             ui.close();
         }
         let blocked = st.rel.bl.iter().any(|b| b == uid);
         if !blocked && ui.button("Mensagem direta").clicked() {
             self.open_dm(uid);
-            ui.close();
+            if !in_card {
+                ui.close();
+            }
         }
         let (fr, inc, out) = (
             st.rel.fr.iter().any(|x| x == uid),
@@ -4143,7 +4722,11 @@ impl App {
             };
             if ui.button(label).clicked() {
                 self.voice.as_ref().unwrap().friend(a, uid);
-                ui.close();
+                if in_card {
+                    self.card = None;
+                } else {
+                    ui.close();
+                }
             }
         }
         if m.is_some_and(|m| m.vc.is_some()) || self.cfg.gains.contains_key(uid) {
@@ -4182,6 +4765,31 @@ impl App {
             {
                 self.voice.as_ref().unwrap().server_mute(uid, on);
             }
+            if ui
+                .button(RichText::new("Expulsar do servidor").color(WARN))
+                .on_hover_text("Desconecta essa pessoa agora (ela pode entrar de novo com o convite)")
+                .clicked()
+            {
+                self.voice.as_ref().unwrap().kick(uid);
+                if in_card {
+                    self.card = None;
+                } else {
+                    ui.close();
+                }
+            }
+            let is_banned = st.banned.iter().any(|x| x == uid);
+            if ui
+                .button(RichText::new(if is_banned { "Desbanir do servidor" } else { "Banir do servidor" }).color(LIVE))
+                .on_hover_text("Expulsa e impede de entrar novamente até você desbanir")
+                .clicked()
+            {
+                self.voice.as_ref().unwrap().ban(uid, !is_banned);
+                if in_card {
+                    self.card = None;
+                } else {
+                    ui.close();
+                }
+            }
         }
         ui.separator();
         let label = if blocked { "Desbloquear" } else { "Bloquear" };
@@ -4194,11 +4802,17 @@ impl App {
             if !blocked && self.dm.as_deref() == Some(uid) {
                 self.dm = None;
             }
-            ui.close();
+            if in_card {
+                self.card = None;
+            } else {
+                ui.close();
+            }
         }
         if ui.button("Copiar ID").clicked() {
             ui.ctx().copy_text(uid.to_string());
-            ui.close();
+            if !in_card {
+                ui.close();
+            }
         }
     }
 
@@ -4282,24 +4896,20 @@ impl App {
                 });
             });
             let label = |l: &'static str| wide.then_some(l);
-            let v = self.voice.as_ref().unwrap();
             if call_button(ui, if mic_off { I_MUTED } else { I_MIC }, label(if mic_off { "Ligar mic" } else { "Mutar" }), mic_off)
-                .on_hover_text(if mic_off { "Ligar microfone" } else { "Mutar microfone" })
+                .on_hover_text(if mic_off { "Ligar microfone (Ctrl+Shift+M)" } else { "Mutar microfone (Ctrl+Shift+M)" })
                 .clicked()
             {
-                v.muted.store(!mic_off, relaxed);
-                self.sound(if mic_off { Sound::Unmute } else { Sound::Mute });
+                self.toggle_mute();
             }
             let deaf = self.deaf;
             if call_button(ui, if deaf { "\u{E74F}" } else { "\u{E7F6}" }, label(if deaf { "Voltar a ouvir" } else { "Ensurdecer" }), deaf)
-                .on_hover_text(if deaf { "Voltar a ouvir" } else { "Ensurdecer: não ouvir ninguém (e mutar)" })
+                .on_hover_text(if deaf { "Voltar a ouvir (Ctrl+Shift+D)" } else { "Ensurdecer: não ouvir ninguém e mutar (Ctrl+Shift+D)" })
                 .clicked()
             {
-                self.deaf = !deaf;
-                v.set_volume(if deaf { self.cfg.volume } else { 0.0 });
-                v.muted.store(!deaf, relaxed);
-                self.sound(if deaf { Sound::Undeafen } else { Sound::Deafen });
+                self.toggle_deaf();
             }
+            let v = self.voice.as_ref().unwrap();
             if vc_name.is_some() {
                 if call_button(ui, "\u{E8D6}", label("Testar voz"), echo)
                     .on_hover_text("Testar minha voz: você se ouve pelo PC de quem hospeda, com o atraso real")
@@ -4359,23 +4969,125 @@ impl App {
         });
     }
 
-    /// Microphone, output and notification sounds (the "Áudio" button in the call bar).
+    /// Microphone, output, voice gate / PTT / gain, and notification sounds ("Áudio" button).
     fn audio_window(&mut self, ctx: &egui::Context) {
         if self.devices.is_none() {
             return;
         }
         let mut open = true;
-        dialog(ctx, "Áudio", &mut open, 420.0).show(ctx, |ui| {
+        dialog(ctx, "Áudio e voz", &mut open, 440.0).show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             self.device_picker(ui);
-            ui.add_space(4.0);
+            ui.separator();
+
+            let mut proc_changed = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Ganho do microfone").size(13.0));
+                let mut pct = self.cfg.mic_gain * 100.0;
+                let r = ui.add(egui::Slider::new(&mut pct, 0.0..=250.0).suffix("%"));
+                if r.changed() {
+                    self.cfg.mic_gain = pct / 100.0;
+                    proc_changed = true;
+                }
+                if r.drag_stopped() {
+                    self.cfg.save();
+                }
+            });
+
+            if ui
+                .checkbox(&mut self.cfg.ptt_mode, "Apertar para falar (Push-to-Talk)")
+                .on_hover_text("Funciona mesmo dentro de jogos em tela cheia")
+                .changed()
+            {
+                proc_changed = true;
+                self.cfg.save();
+            }
+            if self.cfg.ptt_mode {
+                const PTT_KEYS: [(u32, &str); 6] = [
+                    (0x56, "V"),
+                    (0xA4, "Alt Esquerdo"),
+                    (0x14, "Caps Lock"),
+                    (0x05, "Mouse 4 (lateral)"),
+                    (0x06, "Mouse 5 (lateral)"),
+                    (0xC0, "' / ~"),
+                ];
+                let cur_lbl = PTT_KEYS
+                    .iter()
+                    .find(|(vk, _)| *vk == self.cfg.ptt_vk)
+                    .map(|(_, l)| *l)
+                    .unwrap_or("V");
+                ui.horizontal(|ui| {
+                    ui.label(muted("Tecla PTT", 12.5));
+                    egui::ComboBox::from_id_salt("ptt-key")
+                        .selected_text(cur_lbl)
+                        .show_ui(ui, |ui| {
+                            for (vk, lbl) in PTT_KEYS {
+                                if ui.selectable_value(&mut self.cfg.ptt_vk, vk, lbl).changed() {
+                                    proc_changed = true;
+                                    self.cfg.save();
+                                }
+                            }
+                        });
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Corte de ruído (gate)").size(13.0));
+                    let mut gate = self.cfg.vad_threshold * 1000.0;
+                    let r = ui
+                        .add(egui::Slider::new(&mut gate, 0.0..=60.0).fixed_decimals(0))
+                        .on_hover_text(
+                            "0 = microfone sempre aberto. Valores entre 6 e 18 cortam ruído de fundo e economizam banda.",
+                        );
+                    if r.changed() {
+                        self.cfg.vad_threshold = gate / 1000.0;
+                        proc_changed = true;
+                    }
+                    if r.drag_stopped() {
+                        self.cfg.save();
+                    }
+                });
+                // Live mic RMS level meter with threshold marker.
+                if let Some(v) = &self.voice {
+                    let level = (v.mic_level() * 1000.0 / 60.0).clamp(0.0, 1.0);
+                    let thr = (self.cfg.vad_threshold * 1000.0 / 60.0).clamp(0.0, 1.0);
+                    let (bar, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), 10.0),
+                        Sense::hover(),
+                    );
+                    ui.painter().rect_filled(bar, 3, INPUT);
+                    let fill_col = if level >= thr { OK } else { DIM };
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar.min, vec2(bar.width() * level, bar.height())),
+                        3,
+                        fill_col,
+                    );
+                    if thr > 0.0 {
+                        let x = bar.left() + bar.width() * thr;
+                        ui.painter().vline(x, bar.y_range(), Stroke::new(2.0, ACC));
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+            }
+            if proc_changed && let Some(v) = &self.voice {
+                v.set_audio_processing(
+                    self.cfg.vad_threshold,
+                    self.cfg.ptt_mode,
+                    self.cfg.ptt_vk,
+                    self.cfg.mic_gain,
+                );
+            }
+
+            ui.separator();
             if ui
                 .checkbox(&mut self.cfg.sounds, "Sons de notificação (mensagens, entradas e saídas)")
                 .changed()
             {
                 self.cfg.save();
             }
-            ui.label(muted("A troca vale na hora, inclusive no meio da chamada.", 12.5));
+            ui.label(muted(
+                "Atalhos globais: Ctrl+Shift+M mutar · Ctrl+Shift+D ensurdecer · Ctrl+Shift+G jogo em foco · Ctrl+Shift+R clipe MP4.",
+                11.5,
+            ));
         });
         if !open {
             self.devices = None;
@@ -4485,14 +5197,18 @@ impl App {
                     if r.clicked() && !m.uid.is_empty() {
                         self.card = Some(m.uid.clone());
                     }
-                    r.context_menu(|ui| self.person_menu(ui, st, &m.uid, Some(m)));
+                    r.context_menu(|ui| self.person_menu(ui, st, &m.uid, Some(m), false));
                 }
-                // Friends who aren't here now.
+                // Friends who aren't visible in the online list right now.
                 let away: Vec<&String> = st
                     .rel
                     .fr
                     .iter()
-                    .filter(|u| !st.members.iter().any(|m| m.uid == **u && m.st != "inv"))
+                    .filter(|u| {
+                        !st.members
+                            .iter()
+                            .any(|m| m.uid == **u && (m.st != "inv" || m.vc.is_some()))
+                    })
                     .collect();
                 if !away.is_empty() {
                     ui.add_space(6.0);
@@ -4504,7 +5220,7 @@ impl App {
                     if r.clicked() {
                         self.open_dm(u);
                     }
-                    r.context_menu(|ui| self.person_menu(ui, st, u, None));
+                    r.context_menu(|ui| self.person_menu(ui, st, u, None, false));
                 }
             });
     }
@@ -4684,7 +5400,7 @@ impl App {
             ui.label(muted(status_label(s), 12.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let more = ui.add(egui::Button::new(icon("\u{E712}", 15.0, MUT)).frame(false)).on_hover_text("Mais");
-                egui::Popup::menu(&more).show(|ui| self.person_menu(ui, st, uid, m.as_ref()));
+                egui::Popup::menu(&more).show(|ui| self.person_menu(ui, st, uid, m.as_ref(), false));
             });
         });
         ui.separator();
@@ -4717,9 +5433,14 @@ impl App {
         }
     }
 
-    /// Attach button, text field, uploads; Enter sends.
+    /// Attach button, text field, uploads; Enter sends. Drafts are kept per channel / DM.
     fn composer(&mut self, ui: &mut egui::Ui, dest: &voice::Dest, hint: &str) {
         self.upload_status(ui);
+        let dkey = match dest {
+            voice::Dest::Ch(id) => format!("ch:{id}"),
+            voice::Dest::Dm(u) => format!("dm:{u}"),
+        };
+        let mut draft = self.drafts.remove(&dkey).unwrap_or_default();
         let mut pick = false;
         let r = ui
             .horizontal(|ui| {
@@ -4734,7 +5455,7 @@ impl App {
                     .on_hover_text("Enviar foto, GIF, vídeo ou documento (até 25 MB). Também dá para arrastar para cá.")
                     .clicked();
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.draft)
+                    egui::TextEdit::singleline(&mut draft)
                         .hint_text(hint)
                         .char_limit(crate::community::MAX_TEXT)
                         .desired_width(f32::INFINITY)
@@ -4753,19 +5474,30 @@ impl App {
         if pick {
             files.extend(pick_file());
         }
+        // Ctrl+V with an image in the Windows clipboard (Win+Shift+S, PrintScreen, Copy Image)
+        // encodes it to PNG via WIC and uploads directly into the chat.
+        if r.has_focus()
+            && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V))
+            && let Some(img_path) = crate::clipboard_img::grab_clipboard_png()
+        {
+            files.push(img_path);
+        }
         if let Some(v) = &self.voice {
             for (k, path) in files.into_iter().enumerate() {
                 // The typed text goes with the first file.
-                let text = if k == 0 { std::mem::take(&mut self.draft) } else { String::new() };
+                let text = if k == 0 { std::mem::take(&mut draft) } else { String::new() };
                 v.send_file(dest.clone(), path, text);
             }
         }
         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             if let Some(v) = &self.voice {
-                v.post(dest, &self.draft);
+                v.post(dest, &draft);
             }
-            self.draft.clear();
+            draft.clear();
             r.request_focus();
+        }
+        if !draft.is_empty() {
+            self.drafts.insert(dkey, draft);
         }
     }
 
@@ -4787,7 +5519,11 @@ impl App {
             if grouped {
                 ui.add_space(46.0);
             } else {
-                let av = st.members.iter().find(|x| x.uid == m.uid).and_then(|x| x.av.clone());
+                let av = if m.uid == st.uid {
+                    self.voice.as_ref().and_then(|v| v.profile().av)
+                } else {
+                    st.members.iter().find(|x| x.uid == m.uid).and_then(|x| x.av.clone())
+                };
                 self.face(ui, &m.name, av.as_ref(), 36.0);
                 ui.add_space(4.0);
             }
@@ -5196,7 +5932,7 @@ impl App {
                 });
             });
             ui.separator();
-            self.person_menu(ui, st, &uid, m.as_ref());
+            self.person_menu(ui, st, &uid, m.as_ref(), true);
         });
         if !open {
             self.card = None;
@@ -5210,6 +5946,8 @@ impl App {
             return;
         };
         let mut open = self.show_settings;
+        let mut rotate = false;
+        let mut unban: Option<String> = None;
         dialog(ctx, "Configurações do servidor", &mut open, 460.0)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
@@ -5225,6 +5963,31 @@ impl App {
                         }
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.label(muted("Convite vazou? Gere um novo (invalida o anterior).", 12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ghost(ui, "Gerar novo convite", 28.0).clicked() {
+                            rotate = true;
+                        }
+                    });
+                });
+                let banned = com.lock().unwrap().banned.clone();
+                if !banned.is_empty() {
+                    ui.separator();
+                    ui.label(sb(format!("Banidos ({})", banned.len()), 13.5));
+                    let names = com.lock().unwrap().names.clone();
+                    for u in banned {
+                        ui.horizontal(|ui| {
+                            let n = names.get(&u).cloned().unwrap_or_else(|| format!("#{u}"));
+                            ui.label(format!("{n} ({u})"));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ghost(ui, "Desbanir", 26.0).clicked() {
+                                    unban = Some(u.clone());
+                                }
+                            });
+                        });
+                    }
+                }
                 ui.separator();
                 ui.label(sb("Canais", 13.5));
                 let channels = com.lock().unwrap().channels.clone();
@@ -5312,6 +6075,18 @@ impl App {
                 }
             });
         self.show_settings = open;
+        if let Some(u) = unban {
+            if let Some(v) = &self.voice {
+                v.ban(&u, false);
+            } else {
+                let mut c = com.lock().unwrap();
+                c.banned.retain(|x| x != &u);
+                c.save();
+            }
+        }
+        if rotate {
+            self.rotate_server_invite(ctx);
+        }
     }
 
     fn watch_stream(&mut self, ctx: &egui::Context, link: String) {
@@ -5418,6 +6193,50 @@ impl App {
                             r.y_range().shrink(1.0),
                             Stroke::new(1.0, LINE),
                         );
+                        if !self.cfg.saved_servers.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(sb("SALAS SALVAS", 11.5).color(MUT));
+                            let mut join_code: Option<String> = None;
+                            let mut remove_idx: Option<usize> = None;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                                for (idx, (name, code)) in self.cfg.saved_servers.iter().enumerate() {
+                                    egui::Frame::new()
+                                        .fill(S1)
+                                        .stroke(Stroke::new(1.0, LINE))
+                                        .corner_radius(6)
+                                        .inner_margin(Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.label(sb(name, 13.5));
+                                                if ghost(ui, "Entrar", 28.0).clicked() {
+                                                    join_code = Some(code.clone());
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(muted("×", 14.0))
+                                                            .frame(false)
+                                                            .min_size(vec2(22.0, 24.0)),
+                                                    )
+                                                    .on_hover_text("Remover dos salvos")
+                                                    .clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                            if let Some(i) = remove_idx {
+                                self.cfg.saved_servers.remove(i);
+                                self.cfg.save();
+                            }
+                            if let Some(code) = join_code {
+                                self.cfg.voice_code = code.clone();
+                                self.join_voice(ui.ctx(), &code, None);
+                            }
+                        }
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             facts_row(
@@ -5539,7 +6358,7 @@ impl App {
             );
             b.spacing_mut().item_spacing.x = 10.0;
             b.label(icon(
-                if self.cfg.volume == 0.0 { "\u{E74F}" } else { "\u{E767}" },
+                if self.cfg.stream_volume == 0.0 { "\u{E74F}" } else { "\u{E767}" },
                 16.0,
                 TX,
             ));
@@ -5547,13 +6366,16 @@ impl App {
             // Narrow player (inside the server): icon-only buttons and a shorter volume bar.
             let narrow = bar.width() < 760.0;
             b.spacing_mut().slider_width = if narrow { 80.0 } else { 140.0 };
-            let mut vol = self.cfg.volume * 100.0;
-            if b.add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false))
-                .on_hover_text("Volume")
-                .changed()
-            {
-                self.cfg.volume = vol / 100.0;
-                w.set_volume(self.cfg.volume);
+            let mut vol = self.cfg.stream_volume * 100.0;
+            let vr = b
+                .add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false))
+                .on_hover_text("Volume da transmissão");
+            if vr.changed() {
+                self.cfg.stream_volume = vol / 100.0;
+                w.set_volume(self.cfg.stream_volume);
+            }
+            if vr.drag_stopped() {
+                self.cfg.save();
             }
             if !narrow {
                 if let Some(n) = self.stream_name(&s.link) {
@@ -5578,9 +6400,24 @@ impl App {
                     .on_hover_text("Tela cheia (F11 ou dois cliques)")
                     .clicked()
                 {
+                    if self.pip {
+                        self.set_pip(ui.ctx(), false);
+                    }
                     self.fullscreen = !self.fullscreen;
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                }
+                if toggle(
+                    ui,
+                    self.pip,
+                    if narrow { "\u{E8A7}" } else { "\u{E8A7}  Mini janela" },
+                    38.0,
+                )
+                .on_hover_text("Mini player flutuante sempre no topo (PiP)")
+                .clicked()
+                {
+                    let next = !self.pip;
+                    self.set_pip(ui.ctx(), next);
                 }
                 if self.tab == Tab::Watch
                     && ghost(ui, if narrow { "\u{E710}" } else { "\u{E710}  Mais uma tela" }, 38.0)
