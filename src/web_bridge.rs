@@ -34,7 +34,7 @@ impl Drop for BridgeGuard {
 
 enum Ev {
     Packet {
-        data: Vec<u8>,
+        data: crate::rtc::PacketBuf,
         source: SocketAddr,
         dest: SocketAddr,
     },
@@ -398,7 +398,7 @@ impl Bridge {
                 .min(Duration::from_millis(50));
             match rx.recv_timeout(wait) {
                 Ok(Ev::Packet { data, source, dest }) => {
-                    if let Ok(contents) = data.as_slice().try_into() {
+                    if let Ok(contents) = (&*data).try_into() {
                         let input = Input::Receive(
                             Instant::now(),
                             Receive {

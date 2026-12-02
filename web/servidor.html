@@ -219,7 +219,10 @@ async function connect() {
     $("remote").srcObject = new MediaStream([e.track]);
     $("remote").volume = deaf ? 0 : vol;
     // Smallest jitter buffer the browser allows: voice favors latency over smoothness.
-    try { if ("jitterBufferTarget" in e.receiver) e.receiver.jitterBufferTarget = 0; } catch {}
+    try {
+      if ("jitterBufferTarget" in e.receiver) e.receiver.jitterBufferTarget = 0;
+      if ("playoutDelayHint" in e.receiver) e.receiver.playoutDelayHint = 0;
+    } catch {}
   };
   dc.onopen = () => {
     send({ op: "hello", name: me, auth: auth() });
