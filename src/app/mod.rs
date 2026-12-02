@@ -854,13 +854,17 @@ impl App {
         if i < self.session_sources.len() {
             self.session_sources.remove(i);
         }
-        self.hist.clear();
         self.self_view.clear();
-        let next = self.cur.min(self.sessions.len().saturating_sub(1));
-        self.cur = next;
-        for s in &self.sessions {
-            s.set_preview(false);
+        // Keep the current share's sparkline unless we stopped it (or nothing is left).
+        if i == self.cur || self.sessions.is_empty() {
+            self.hist.clear();
         }
+        let next = if i < self.cur {
+            self.cur.saturating_sub(1)
+        } else {
+            self.cur.min(self.sessions.len().saturating_sub(1))
+        };
+        self.show_share(next);
         self.split_upload();
         if let Some(m) = self.stage_mine {
             if m == i {

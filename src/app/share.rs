@@ -517,6 +517,12 @@ impl App {
     pub(super) fn live(&mut self, ui: &mut egui::Ui) {
         // Defer session mutations (stop / restart) to the end of the frame so we never
         // index an emptied `self.sessions` mid-frame.
+        if self.sessions.is_empty() {
+            return;
+        }
+        if self.cur >= self.sessions.len() {
+            self.cur = self.sessions.len() - 1;
+        }
         let mut do_stop = false;
         let mut do_restart = false;
 
