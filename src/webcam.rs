@@ -7,18 +7,19 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{GUID, PWSTR};
 
+use crate::audio::ComGuard;
 use crate::capture::{OnFrame, Source};
+use crate::encoder::MfGuard;
 use crate::gpu::{Gpu, SendCom};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
-fn devices() -> Result<Vec<IMFActivate>> {
+/// Caller must hold `ComGuard` and `MfGuard`.
+fn devices_in_mf() -> Result<Vec<IMFActivate>> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 1)?;
         let attrs = attrs.context("atributos")?;
@@ -51,7 +52,11 @@ fn string(a: &IMFActivate, key: &GUID) -> Option<String> {
 }
 
 pub fn list() -> Vec<Source> {
-    devices()
+    let _com = ComGuard::init();
+    let Ok(_mf) = MfGuard::init() else {
+        return vec![];
+    };
+    devices_in_mf()
         .unwrap_or_default()
         .iter()
         .filter_map(|a| {
@@ -65,7 +70,7 @@ pub fn list() -> Vec<Source> {
 
 /// Some cameras drop off the device list for 1-3 s after being closed, so stop -> start
 /// (or the size probe right before streaming) retries instead of failing.
-fn open(link: &str) -> Result<(IMFSourceReader, u32, u32)> {
+fn open(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match open_once(link) {
@@ -78,8 +83,8 @@ fn open(link: &str) -> Result<(IMFSourceReader, u32, u32)> {
 }
 
 /// Opens the camera at its largest mode up to 1080p (then highest fps), delivering RGB32.
-fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32)> {
-    let act = devices()?
+fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
+    let act = devices_in_mf()?
         .into_iter()
         .find(|a| {
             string(a, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK).as_deref()
@@ -88,13 +93,23 @@ fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32)> {
         .ok_or_else(|| anyhow!("webcam desconectada"))?;
     unsafe {
         let src: IMFMediaSource = act.ActivateObject().context("webcam em uso ou bloqueada")?;
-        let mut attrs = None;
-        MFCreateAttributes(&mut attrs, 1)?;
-        let attrs = attrs.context("atributos")?;
-        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-        let r = MFCreateSourceReaderFromMediaSource(&src, &attrs)?;
+        let reader_res = (|| -> Result<IMFSourceReader> {
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 1)?;
+            let attrs = attrs.context("atributos")?;
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+            Ok(MFCreateSourceReaderFromMediaSource(&src, &attrs)?)
+        })();
+        let r = match reader_res {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = src.Shutdown();
+                return Err(e);
+            }
+        };
 
-        let mut best: Option<((u64, u32), IMFMediaType)> = None;
+        let mut best_hd: Option<((u64, u32), IMFMediaType)> = None;
+        let mut smallest: Option<((u64, u32), IMFMediaType)> = None;
         for i in 0.. {
             let Ok(t) = r.GetNativeMediaType(VIDEO, i) else {
                 break;
@@ -105,13 +120,17 @@ fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32)> {
             ) else {
                 continue;
             };
-            let area = ((size >> 32) * (size & 0xffff_ffff)).min(1920 * 1080);
+            let area = (size >> 32) * (size & 0xffff_ffff);
             let fps = ((rate >> 32) / (rate & 0xffff_ffff).max(1)) as u32;
-            if best.as_ref().is_none_or(|(k, _)| (area, fps) > *k) {
-                best = Some(((area, fps), t));
+            if area <= 1920 * 1080 {
+                if best_hd.as_ref().is_none_or(|(k, _)| (area, fps) > *k) {
+                    best_hd = Some(((area, fps), t));
+                }
+            } else if smallest.as_ref().is_none_or(|(k, _)| area < k.0) {
+                smallest = Some(((area, fps), t));
             }
         }
-        if let Some((_, native)) = best {
+        if let Some((_, native)) = best_hd.or(smallest) {
             r.SetCurrentMediaType(VIDEO, None, &native)?;
         }
         let t = MFCreateMediaType()?;
@@ -119,13 +138,28 @@ fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32)> {
         t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
         r.SetCurrentMediaType(VIDEO, None, &t)
             .context("formato da webcam não suportado")?;
-        let size = r.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
-        Ok((r, (size >> 32) as u32, (size & 0xffff_ffff) as u32))
+        let (w, h, stride) = current_format(&r)?;
+        Ok((r, w, h, stride))
+    }
+}
+
+unsafe fn current_format(r: &IMFSourceReader) -> Result<(u32, u32, isize)> {
+    unsafe {
+        let cur = r.GetCurrentMediaType(VIDEO)?;
+        let size = cur.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let (w, h) = ((size >> 32) as u32, (size & 0xffff_ffff) as u32);
+        let stride = cur
+            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+            .map(|s| s as i32 as isize)
+            .unwrap_or((w * 4) as isize);
+        Ok((w, h, stride))
     }
 }
 
 pub fn size(link: &str) -> Result<(u32, u32)> {
-    open(link).map(|(_, w, h)| (w, h))
+    let _com = ComGuard::init();
+    let _mf = MfGuard::init()?;
+    open(link).map(|(_, w, h, _)| (w, h))
 }
 
 /// Reader thread; stops (and releases the camera) on drop.
@@ -138,7 +172,20 @@ impl Drop for Cam {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join(); // ReadSample returns within one frame
+            // Bounded wait: a hung USB webcam inside ReadSample must not freeze the UI forever.
+            let done = std::sync::Arc::new(AtomicBool::new(false));
+            let d2 = done.clone();
+            let waiter = std::thread::spawn(move || {
+                let _ = t.join();
+                d2.store(true, Relaxed);
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !done.load(Relaxed) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if done.load(Relaxed) {
+                let _ = waiter.join();
+            }
         }
     }
 }
@@ -159,15 +206,24 @@ impl Cam {
         let thread = std::thread::Builder::new()
             .name("instscreen-webcam".into())
             .spawn(move || {
+                crate::prio::below_normal("Capture");
+                let _com = ComGuard::init();
+                let _mf = match MfGuard::init() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.into()));
+                        return;
+                    }
+                };
                 let (dev, ctx) = (&dev, &ctx);
-                let (r, w, h) = match open(&link) {
+                let (r, mut w, mut h, mut stride) = match open(&link) {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
                 };
-                let tex = match texture(&dev.0, w, h) {
+                let mut tex = match texture(&dev.0, w, h) {
                     Ok(t) => t,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -177,22 +233,39 @@ impl Cam {
                 let _ = ready_tx.send(Ok(()));
                 let interval = 10_000_000 / fps.max(1) as i64;
                 let due = AtomicI64::new(0);
-                let mut px = vec![0u8; (w * h * 4) as usize];
+                let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
                 while !stop2.load(Relaxed) {
                     let (mut flags, mut s) = (0u32, None);
                     let ok = unsafe {
                         r.ReadSample(VIDEO, 0, None, Some(&mut flags), None, Some(&mut s))
                     };
-                    if ok.is_err() || flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                    if ok.is_err()
+                        || flags
+                            & (MF_SOURCE_READERF_ERROR.0 as u32
+                                | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)
+                            != 0
+                    {
                         closed.store(true, Relaxed); // unplugged or taken by another app
                         return;
+                    }
+                    if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0
+                        && let Ok((nw, nh, ns)) = unsafe { current_format(&r) }
+                    {
+                        if nw >= 2 && nh >= 2 && (nw != w || nh != h) {
+                            if let Ok(nt) = texture(&dev.0, nw, nh) {
+                                (w, h, stride, tex) = (nw, nh, ns, nt);
+                                px.resize((w as usize) * (h as usize) * 4, 0);
+                            }
+                        } else {
+                            stride = ns;
+                        }
                     }
                     let Some(s) = s else { continue };
                     let t = crate::rtc::qpc_now_100ns();
                     if !crate::capture::limiter_accept(&due, t, interval) {
                         continue;
                     }
-                    if unsafe { copy(&s, &mut px, w, h) }.is_err() {
+                    if unsafe { copy(&s, &mut px, w, h, stride) }.is_err() {
                         continue;
                     }
                     unsafe {
@@ -233,7 +306,13 @@ fn texture(dev: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
 }
 
 /// Sample -> tightly packed top-down BGRX rows (the 2D buffer may be bottom-up: negative pitch).
-unsafe fn copy(s: &IMFSample, out: &mut [u8], w: u32, h: u32) -> Result<()> {
+unsafe fn copy(
+    s: &IMFSample,
+    out: &mut [u8],
+    w: u32,
+    h: u32,
+    default_stride: isize,
+) -> Result<()> {
     let row = (w * 4) as usize;
     unsafe {
         let buf = s.ConvertToContiguousBuffer()?;
@@ -241,16 +320,26 @@ unsafe fn copy(s: &IMFSample, out: &mut [u8], w: u32, h: u32) -> Result<()> {
             Ok(b2) => {
                 let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
                 b2.Lock2D(&mut p, &mut pitch)?;
+                if p.is_null() || pitch.unsigned_abs() < w * 4 {
+                    let _ = b2.Unlock2D();
+                    return Err(anyhow!("frame inválido"));
+                }
                 (p, pitch as isize, Some(b2))
             }
             Err(_) => {
                 let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
                 buf.Lock(&mut p, None, Some(&mut len))?;
-                if (len as usize) < row * h as usize {
+                let abs_stride = default_stride.unsigned_abs().max(row);
+                if p.is_null() || (len as usize) < abs_stride * h as usize {
                     buf.Unlock()?;
                     return Err(anyhow!("frame curto"));
                 }
-                (p, row as isize, None)
+                let start = if default_stride < 0 {
+                    p.add(abs_stride * (h as usize - 1))
+                } else {
+                    p
+                };
+                (start, if default_stride < 0 { -(abs_stride as isize) } else { abs_stride as isize }, None)
             }
         };
         for y in 0..h as usize {

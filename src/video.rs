@@ -13,8 +13,15 @@ struct Gl {
     vao: glow::VertexArray,
     ty: glow::Texture,
     tuv: glow::Texture,
+    u_crop: Option<glow::UniformLocation>,
+    u_max_y: Option<glow::UniformLocation>,
+    u_max_uv: Option<glow::UniformLocation>,
+    u_ty: Option<glow::UniformLocation>,
+    u_tuv: Option<glow::UniformLocation>,
     size: (u32, u32),
     crop: (f32, f32),
+    max_y: (f32, f32),
+    max_uv: (f32, f32),
     has_frame: bool,
 }
 
@@ -26,7 +33,7 @@ pub struct VideoView {
 
 /// Largest rect with the video's aspect ratio inside `outer`, centered.
 pub fn fit(outer: egui::Rect, w: u32, h: u32) -> egui::Rect {
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || outer.width() <= 0.0 || outer.height() <= 0.0 {
         return outer;
     }
     let ar = w as f32 / h as f32;
@@ -39,6 +46,13 @@ pub fn fit(outer: egui::Rect, w: u32, h: u32) -> egui::Rect {
 }
 
 impl VideoView {
+    /// Drops the previous stream's last frame before reusing this view for a new stream.
+    pub fn clear(&self) {
+        if let Some(Ok(g)) = self.gl.lock().unwrap().as_mut() {
+            g.has_frame = false;
+        }
+    }
+
     /// Paints the newest frame from `slot` (or the previous one) into `rect`.
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect, slot: Arc<Mutex<Option<Nv12>>>) {
         let gl = self.gl.clone();
@@ -85,25 +99,31 @@ impl Gl {
         let vs = format!(
             "{decl}uniform vec2 crop;\nout vec2 uv;\nvoid main() {{\n  vec2 p = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n  uv = vec2(p.x, 1.0 - p.y) * crop;\n  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n}}\n"
         );
-        // BT.709 limited range (the host encoder signals 709 / 16-235).
+        // BT.709 limited range (the host encoder signals 709 / 16-235). Clamp UV to half a texel
+        // inside the visible region so GL_LINEAR never bleeds into 16px-aligned padding rows (e.g. 1088).
         let fs = format!(
-            "{decl}{prec}in vec2 uv;\nuniform sampler2D ty;\nuniform sampler2D tuv;\nout vec4 color;\nvoid main() {{\n  float y = (texture(ty, uv).r - 0.0627451) * 1.1643836;\n  vec2 c = (texture(tuv, uv).rg - 0.5) * 1.1383929;\n  vec3 rgb = vec3(y + 1.5748 * c.y, y - 0.1873243 * c.x - 0.4681243 * c.y, y + 1.8556 * c.x);\n  color = vec4(clamp(rgb, 0.0, 1.0), 1.0);\n}}\n"
+            "{decl}{prec}in vec2 uv;\nuniform sampler2D ty;\nuniform sampler2D tuv;\nuniform vec2 max_y;\nuniform vec2 max_uv;\nout vec4 color;\nvoid main() {{\n  float y = (texture(ty, min(uv, max_y)).r - 0.0627451) * 1.1643836;\n  vec2 c = (texture(tuv, min(uv, max_uv)).rg - 0.5019608) * 1.1383929;\n  vec3 rgb = vec3(y + 1.5748 * c.y, y - 0.1873243 * c.x - 0.4681243 * c.y, y + 1.8556 * c.x);\n  color = vec4(clamp(rgb, 0.0, 1.0), 1.0);\n}}\n"
         );
         unsafe {
             let prog = gl.create_program()?;
             for (ty, src) in [(glow::VERTEX_SHADER, vs), (glow::FRAGMENT_SHADER, fs)] {
-                let s = gl.create_shader(ty)?;
+                let s = gl.create_shader(ty).inspect_err(|_| gl.delete_program(prog))?;
                 gl.shader_source(s, &src);
                 gl.compile_shader(s);
                 if !gl.get_shader_compile_status(s) {
-                    return Err(format!("shader: {}", gl.get_shader_info_log(s)));
+                    let log = gl.get_shader_info_log(s);
+                    gl.delete_shader(s);
+                    gl.delete_program(prog);
+                    return Err(format!("shader: {log}"));
                 }
                 gl.attach_shader(prog, s);
                 gl.delete_shader(s);
             }
             gl.link_program(prog);
             if !gl.get_program_link_status(prog) {
-                return Err(format!("shader: {}", gl.get_program_info_log(prog)));
+                let log = gl.get_program_info_log(prog);
+                gl.delete_program(prog);
+                return Err(format!("shader: {log}"));
             }
             let tex = || -> Result<glow::Texture, String> {
                 let t = gl.create_texture()?;
@@ -118,13 +138,35 @@ impl Gl {
                 }
                 Ok(t)
             };
+            let vao = gl.create_vertex_array().inspect_err(|_| gl.delete_program(prog))?;
+            let ty = tex().inspect_err(|_| {
+                gl.delete_vertex_array(vao);
+                gl.delete_program(prog);
+            })?;
+            let tuv = tex().inspect_err(|_| {
+                gl.delete_texture(ty);
+                gl.delete_vertex_array(vao);
+                gl.delete_program(prog);
+            })?;
+            let u_crop = gl.get_uniform_location(prog, "crop");
+            let u_max_y = gl.get_uniform_location(prog, "max_y");
+            let u_max_uv = gl.get_uniform_location(prog, "max_uv");
+            let u_ty = gl.get_uniform_location(prog, "ty");
+            let u_tuv = gl.get_uniform_location(prog, "tuv");
             Ok(Self {
                 prog,
-                vao: gl.create_vertex_array()?,
-                ty: tex()?,
-                tuv: tex()?,
+                vao,
+                ty,
+                tuv,
+                u_crop,
+                u_max_y,
+                u_max_uv,
+                u_ty,
+                u_tuv,
                 size: (0, 0),
                 crop: (1.0, 1.0),
+                max_y: (1.0, 1.0),
+                max_uv: (1.0, 1.0),
                 has_frame: false,
             })
         }
@@ -132,7 +174,14 @@ impl Gl {
 
     unsafe fn upload(&mut self, gl: &glow::Context, f: &Nv12) {
         let (s, r) = (f.stride, f.rows);
-        let y_len = (s * r) as usize;
+        if s < 2 || r < 2 || f.w == 0 || f.h == 0 || !s.is_multiple_of(2) || !r.is_multiple_of(2) {
+            return;
+        }
+        let y_len = (s as usize) * (r as usize);
+        let uv_len = y_len / 2;
+        if f.data.len() < y_len + uv_len {
+            return;
+        }
         unsafe {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             let planes = [
@@ -143,7 +192,7 @@ impl Gl {
                     glow::RG,
                     s / 2,
                     r / 2,
-                    &f.data[y_len..],
+                    &f.data[y_len..y_len + uv_len],
                 ),
             ];
             for (t, ifmt, fmt, w, h, px) in planes {
@@ -178,19 +227,25 @@ impl Gl {
         }
         self.size = (s, r);
         self.crop = (f.w as f32 / s as f32, f.h as f32 / r as f32);
+        self.max_y = (
+            (f.w as f32 - 0.5).max(0.0) / s as f32,
+            (f.h as f32 - 0.5).max(0.0) / r as f32,
+        );
+        self.max_uv = (
+            (f.w as f32 - 1.0).max(0.0) / s as f32,
+            (f.h as f32 - 1.0).max(0.0) / r as f32,
+        );
         self.has_frame = true;
     }
 
     unsafe fn draw(&self, gl: &glow::Context) {
         unsafe {
             gl.use_program(Some(self.prog));
-            gl.uniform_2_f32(
-                gl.get_uniform_location(self.prog, "crop").as_ref(),
-                self.crop.0,
-                self.crop.1,
-            );
-            gl.uniform_1_i32(gl.get_uniform_location(self.prog, "ty").as_ref(), 0);
-            gl.uniform_1_i32(gl.get_uniform_location(self.prog, "tuv").as_ref(), 1);
+            gl.uniform_2_f32(self.u_crop.as_ref(), self.crop.0, self.crop.1);
+            gl.uniform_2_f32(self.u_max_y.as_ref(), self.max_y.0, self.max_y.1);
+            gl.uniform_2_f32(self.u_max_uv.as_ref(), self.max_uv.0, self.max_uv.1);
+            gl.uniform_1_i32(self.u_ty.as_ref(), 0);
+            gl.uniform_1_i32(self.u_tuv.as_ref(), 1);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.ty));
             gl.active_texture(glow::TEXTURE1);

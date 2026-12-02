@@ -28,6 +28,9 @@ pub enum Link {
 
 pub fn parse_link(s: &str) -> Result<Link> {
     let s = s.trim();
+    if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("Link inválido.");
+    }
     let (base, frag) = s
         .split_once('#')
         .context("Esse link não parece do instScreen (falta o código da sala).")?;
@@ -40,6 +43,9 @@ pub fn parse_link(s: &str) -> Result<Link> {
         .filter(|t| !t.is_empty())
         .context("Link incompleto: falta o código da sala.")?;
     if let Some(room) = kv("s") {
+        if room.is_empty() || (!base.starts_with("https://") && !base.starts_with("http://")) {
+            anyhow::bail!("Link inválido.");
+        }
         return Ok(Link::Internet { room, token });
     }
     let addr = base
@@ -47,6 +53,9 @@ pub fn parse_link(s: &str) -> Result<Link> {
         .context("Link de rede local inválido.")?
         .trim_end_matches('/')
         .to_string();
+    if addr.is_empty() {
+        anyhow::bail!("Link de rede local inválido.");
+    }
     Ok(Link::Lan { addr, token })
 }
 
@@ -155,7 +164,7 @@ enum End {
     /// A private stream: waiting for the streamer to let us in (we ask again).
     Wait(String),
     Signal(String),
-    Ice,
+    Ice { has_v6: bool },
     Dropped,
     Stopped,
 }
@@ -174,9 +183,10 @@ fn pause(ctx: &Ctx, d: Duration) -> bool {
 
 fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
     // Network blip: reconnect by ourselves a few times before showing the end screen (CP6).
-    let mut retries = 0;
+    let mut retries = 0u64;
+    let mut ever_live = false;
     loop {
-        let was_live = match session(ctx, link, name, brokers) {
+        let end = match session(ctx, link, name, brokers) {
             Ok(()) => return,
             Err((End::Stopped, _)) => return,
             Err((End::Wait(msg), _)) => {
@@ -186,11 +196,17 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
                 }
                 continue;
             }
-            Err((End::Dropped, live)) => live,
-            Err((e, _)) => return ctx.set(end_phase(e, link)),
+            Err((End::Refused(msg), _)) => return ctx.set(end_phase(End::Refused(msg), link)),
+            Err((e, was_live)) => {
+                if was_live {
+                    ever_live = true;
+                    retries = 0;
+                }
+                e
+            }
         };
-        if !was_live || retries >= 3 {
-            return ctx.set(end_phase(End::Dropped, link));
+        if !ever_live || retries >= 3 {
+            return ctx.set(end_phase(end, link));
         }
         retries += 1;
         ctx.set(Phase::Connecting(format!(
@@ -214,10 +230,14 @@ fn end_phase(e: End, link: &Link) -> Phase {
                 Link::Lan { .. } => format!("O PC de quem transmite não respondeu nesta rede. ({detail})"),
             },
         ),
-        End::Ice => (
+        End::Ice { has_v6 } => (
             "Não foi possível conectar".into(),
-            "A conexão direta entre as duas redes foi bloqueada (CGNAT, firewall ou NAT restritivo). Ativar o IPv6 no roteador, de um dos dois lados, resolve a maioria dos casos."
-                .into(),
+            if has_v6 {
+                "A conexão direta entre as duas redes foi bloqueada (firewall ou NAT restritivo mesmo com IPv6 presente). Confira o firewall do Windows nos dois PCs."
+            } else {
+                "A conexão direta entre as duas redes foi bloqueada (CGNAT, firewall ou NAT restritivo — nenhum dos dois lados tem IPv6). Ativar o IPv6 no roteador resolve a maioria dos casos."
+            }
+            .into(),
         ),
         End::Dropped | End::Stopped => (
             "A transmissão terminou".into(),
@@ -236,23 +256,31 @@ pub(crate) fn signal(
     match link {
         Link::Lan { addr, .. } => http_post(addr, "/offer", &body.to_string()),
         Link::Internet { room, token } => {
-            // Same as the web viewer: ask through every broker at once, first answer wins.
+            // Same as the web viewer: ask through every broker at once with ONE shared (vid, ts)
+            // so the host deduplicates and never spawns duplicate peers; first reply wins.
+            let (vid, ts) = crate::relay::new_viewer_id();
+            let cancel = Arc::new(AtomicBool::new(false));
             let (tx, rx) = channel();
             for b in brokers {
-                let (tx, b, room, token, body) = (
+                let (tx, b, room, token, body, vid, cancel) = (
                     tx.clone(),
                     b.clone(),
                     room.clone(),
                     token.clone(),
                     body.clone(),
+                    vid.clone(),
+                    cancel.clone(),
                 );
                 std::thread::spawn(move || {
-                    let _ = tx.send(crate::relay::viewer_request(
+                    let _ = tx.send(crate::relay::viewer_request_with_vid(
                         &b,
                         &room,
                         &token,
+                        &vid,
+                        ts,
                         body,
                         Duration::from_secs(20),
+                        Some(&cancel),
                     ));
                 });
             }
@@ -260,7 +288,10 @@ pub(crate) fn signal(
             let mut last = anyhow!("nenhum servidor de sinalização configurado");
             for r in rx {
                 match r {
-                    Ok(v) => return Ok(v["res"].clone()),
+                    Ok(v) => {
+                        cancel.store(true, Relaxed);
+                        return Ok(v["res"].clone());
+                    }
                     Err(e) => last = e,
                 }
             }
@@ -270,19 +301,32 @@ pub(crate) fn signal(
 }
 
 fn http_post(addr: &str, path: &str, body: &str) -> Result<serde_json::Value> {
-    let sa: SocketAddr = addr
-        .to_socket_addrs()?
-        .next()
-        .context("endereço inválido")?;
-    let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(5))?;
+    let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+    let mut tcp = None;
+    let mut last_err = None;
+    for sa in addrs {
+        match TcpStream::connect_timeout(&sa, Duration::from_secs(5)) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut s = tcp.ok_or_else(|| {
+        last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow!("endereço inválido"))
+    })?;
     s.set_read_timeout(Some(Duration::from_secs(15)))?;
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
     write!(
         s,
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
     let mut resp = String::new();
-    s.read_to_string(&mut resp)?;
+    s.take(256 * 1024).read_to_string(&mut resp)?;
     let json = resp
         .split_once("\r\n\r\n")
         .map(|x| x.1)
@@ -308,6 +352,9 @@ fn session(
         .set_stats_interval(Some(Duration::from_secs(1)))
         .build(Instant::now());
     let sockets = crate::rtc::gather_candidates(&mut rtc).map_err(sig)?;
+    let local_v6 = sockets
+        .iter()
+        .any(|s| s.local_addr().is_ok_and(|a| a.is_ipv6()));
     let mut api = rtc.sdp_api();
     let vmid = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
     let amid = api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
@@ -324,6 +371,9 @@ fn session(
     if let Some(e) = res["error"].as_str() {
         return Err((End::Refused(e.to_string()), false));
     }
+    let remote_v6 = res["answer"]["sdp"]
+        .as_str()
+        .is_some_and(|sdp| sdp.lines().any(|l| l.starts_with("a=candidate:") && l.contains(':')));
     let answer: SdpAnswer =
         serde_json::from_value(res["answer"].clone()).map_err(|e| sig(e.into()))?;
     rtc.sdp_api()
@@ -333,7 +383,7 @@ fn session(
         return Err((End::Stopped, false));
     }
     ctx.set(Phase::Connecting("Abrindo conexão direta…".into()));
-    run(ctx, rtc, sockets, vmid, amid)
+    run(ctx, rtc, sockets, vmid, amid, local_v6 || remote_v6)
 }
 
 fn run(
@@ -342,8 +392,13 @@ fn run(
     sockets: Vec<UdpSocket>,
     vmid: Mid,
     amid: Mid,
+    has_v6: bool,
 ) -> std::result::Result<(), (End, bool)> {
     let sockets: Vec<Arc<UdpSocket>> = sockets.into_iter().map(Arc::new).collect();
+    let sock_map: Vec<(SocketAddr, Arc<UdpSocket>)> = sockets
+        .iter()
+        .filter_map(|s| s.local_addr().ok().map(|a| (a, s.clone())))
+        .collect();
     let (tx, rx) = channel::<(Vec<u8>, SocketAddr, SocketAddr)>();
     crate::rtc::spawn_udp_readers(&sockets, move |d, s, t| tx.send((d, s, t)).is_ok())
         .map_err(|e| (End::Signal(format!("{e:#}")), false))?;
@@ -371,12 +426,25 @@ fn run(
 
     let started = Instant::now();
     let mut connected = false;
+    let mut disconnected_at: Option<Instant> = None;
+    let mut decoder_dead = false;
     let mut last_kf = Instant::now() - Duration::from_secs(10);
     let mut bytes = 0u64;
     let mut mark = Instant::now();
     let result = loop {
         if ctx.stop.load(Relaxed) {
             rtc.disconnect();
+            while let Ok(out) = rtc.poll_output() {
+                match out {
+                    Output::Transmit(t) => {
+                        if let Some((_, s)) = sock_map.iter().find(|(a, _)| *a == t.source) {
+                            let _ = s.send_to(&t.contents, t.destination);
+                        }
+                    }
+                    Output::Timeout(_) => break,
+                    Output::Event(_) => {}
+                }
+            }
             break Err((End::Stopped, connected));
         }
         let timeout = loop {
@@ -387,30 +455,40 @@ fn run(
             match out {
                 Output::Timeout(t) => break Some(t),
                 Output::Transmit(t) => {
-                    if let Some(s) = sockets
-                        .iter()
-                        .find(|s| s.local_addr().map(|a| a == t.source).unwrap_or(false))
-                    {
+                    if let Some((_, s)) = sock_map.iter().find(|(a, _)| *a == t.source) {
                         let _ = s.send_to(&t.contents, t.destination);
                     }
                 }
                 Output::Event(e) => match e {
                     Event::Connected => {
                         connected = true;
+                        disconnected_at = None;
                         ctx.set(Phase::Live);
                     }
                     Event::MediaData(d) if d.mid == vmid => {
                         bytes += d.data.len() as u64;
-                        if !d.contiguous {
+                        if !d.contiguous && !decoder_dead {
                             need_kf.store(true, Relaxed);
                         }
-                        if let Err(TrySendError::Full(_)) = vtx.try_send(d.data.clone()) {
-                            need_kf.store(true, Relaxed);
+                        if !decoder_dead {
+                            match vtx.try_send(d.data.clone()) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(_)) => need_kf.store(true, Relaxed),
+                                Err(TrySendError::Disconnected(_)) => {
+                                    decoder_dead = true;
+                                    need_kf.store(false, Relaxed);
+                                }
+                            }
                         }
                     }
                     Event::MediaData(d) if d.mid == amid => {
                         bytes += d.data.len() as u64;
                         if let (Some(dec), Some(out)) = (opus.as_mut(), audio.as_ref()) {
+                            if !d.contiguous
+                                && let Ok(n) = dec.decode(&[], 960, &mut pcm)
+                            {
+                                out.push(&pcm[..n * 2]);
+                            }
                             if let Ok(n) = dec.decode(&d.data, 5760, &mut pcm) {
                                 out.push(&pcm[..n * 2]);
                             }
@@ -419,10 +497,9 @@ fn run(
                     Event::PeerStats(s) => {
                         let mut st = ctx.stats.lock().unwrap();
                         if let Some(pair) = &s.selected_candidate_pair {
-                            st.rtt_ms = pair
-                                .current_round_trip_time
-                                .map(|r| r.as_millis() as u32)
-                                .or(st.rtt_ms);
+                            if let Some(r) = pair.current_round_trip_time {
+                                st.rtt_ms = Some(r.as_millis() as u32);
+                            }
                             st.route = crate::rtc::route_label(pair.local.addr, pair.remote.addr);
                         }
                         if let Some(r) = s.rtt {
@@ -430,33 +507,64 @@ fn run(
                         }
                     }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                        break None;
+                        disconnected_at.get_or_insert_with(Instant::now);
+                    }
+                    Event::IceConnectionStateChange(
+                        IceConnectionState::Connected | IceConnectionState::Completed,
+                    ) => {
+                        disconnected_at = None;
                     }
                     _ => {}
                 },
             }
         };
         let Some(timeout) = timeout else {
-            break Err((if connected { End::Dropped } else { End::Ice }, connected));
+            break Err((
+                if connected {
+                    End::Dropped
+                } else {
+                    End::Ice { has_v6 }
+                },
+                connected,
+            ));
         };
-        if !connected && started.elapsed() > Duration::from_secs(20) {
-            break Err((End::Ice, false));
+        if disconnected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(4)) {
+            break Err((
+                if connected {
+                    End::Dropped
+                } else {
+                    End::Ice { has_v6 }
+                },
+                connected,
+            ));
         }
-        if connected && need_kf.load(Relaxed) && last_kf.elapsed() > Duration::from_millis(500) {
-            if let Some(mut w) = rtc.writer(vmid) {
-                if w.request_keyframe(None, KeyframeRequestKind::Pli).is_ok() {
-                    need_kf.store(false, Relaxed);
-                    last_kf = Instant::now();
-                }
-            }
+        if !connected && started.elapsed() > Duration::from_secs(20) {
+            break Err((End::Ice { has_v6 }, false));
+        }
+        if connected
+            && !decoder_dead
+            && need_kf.load(Relaxed)
+            && last_kf.elapsed() > Duration::from_millis(500)
+            && let Some(mut w) = rtc.writer(vmid)
+            && w.request_keyframe(None, KeyframeRequestKind::Pli).is_ok()
+        {
+            need_kf.store(false, Relaxed);
+            last_kf = Instant::now();
         }
         if mark.elapsed() >= Duration::from_secs(1) {
             let mut st = ctx.stats.lock().unwrap();
             st.kbps = (bytes as f64 * 8.0 / 1000.0 / mark.elapsed().as_secs_f64()) as u32;
             (bytes, mark) = (0, Instant::now());
         }
+        let now = Instant::now();
+        if now >= timeout {
+            if rtc.handle_input(Input::Timeout(now)).is_err() {
+                break Err((End::Dropped, connected));
+            }
+            continue;
+        }
         let wait = timeout
-            .saturating_duration_since(Instant::now())
+            .saturating_duration_since(now)
             .min(Duration::from_millis(100));
         let ok = match rx.recv_timeout(wait) {
             Ok((data, source, destination)) => match data.as_slice().try_into() {
@@ -495,26 +603,23 @@ pub fn decode_loop(
     repaint: Repaint,
     need_kf: Arc<AtomicBool>,
 ) {
-    unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_MULTITHREADED,
-        );
-    }
+    let _com = crate::audio::ComGuard::init();
     let mut dec = match Decoder::new() {
         Ok(d) => d,
         Err(e) => return eprintln!("[watch] decoder: {e:#}"),
     };
     let (mut n, mut mark, mut last_frame) = (0u32, Instant::now(), Instant::now());
+    let mut seen_any = false;
     for au in rx {
         let r = dec.decode(&au, |f| {
             let mut st = stats.lock().unwrap();
             (st.w, st.h) = (f.w, f.h);
             // A gap well above the frame interval is what a viewer perceives as a freeze.
-            if n > 0 && last_frame.elapsed() > Duration::from_millis(250) {
+            if seen_any && last_frame.elapsed() > Duration::from_millis(250) {
                 st.freezes += 1;
             }
             drop(st);
+            seen_any = true;
             last_frame = Instant::now();
             n += 1;
             *frame.lock().unwrap() = Some(f);
@@ -551,5 +656,8 @@ mod tests {
         );
         assert!(parse_link("https://example.com").is_err());
         assert!(parse_link("https://x/#s=r&t=").is_err());
+        assert!(parse_link("javascript:alert(1)#s=r&t=k").is_err());
+        assert!(parse_link("https://x/#s=&t=k").is_err());
+        assert!(parse_link("http://192.168.0.5:8787\r\n/#t=abc").is_err());
     }
 }

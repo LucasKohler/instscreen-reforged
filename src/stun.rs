@@ -1,10 +1,30 @@
 //! Minimal STUN binding client (RFC 5389) to learn our public IPv4:port (srflx candidate).
 
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAGIC: u32 = 0x2112_A442;
 pub const SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
+
+static CUSTOM_SERVERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Overrides the STUN server list (empty restores `SERVERS`).
+pub fn set_servers(servers: Vec<String>) {
+    if let Ok(mut g) = CUSTOM_SERVERS.lock() {
+        *g = servers;
+    }
+}
+
+fn active_servers() -> Vec<String> {
+    if let Ok(g) = CUSTOM_SERVERS.lock()
+        && !g.is_empty()
+    {
+        return g.clone();
+    }
+    SERVERS.iter().map(|s| (*s).to_string()).collect()
+}
 
 pub fn request(txid: [u8; 12]) -> [u8; 20] {
     let mut m = [0u8; 20];
@@ -77,20 +97,36 @@ pub fn public_addr(sock: &UdpSocket, timeout: Duration) -> Option<SocketAddr> {
     let v4 = sock.local_addr().ok()?.is_ipv4();
     let txid: [u8; 12] = rand::random();
     let req = request(txid);
-    for s in SERVERS {
+    let mut targets = Vec::new();
+    for s in active_servers() {
         if let Ok(addrs) = s.to_socket_addrs() {
             for a in addrs.filter(|a| a.is_ipv4() == v4).take(1) {
                 let _ = sock.send_to(&req, a);
+                targets.push(a);
             }
         }
     }
-    let end = Instant::now() + timeout;
+    if targets.is_empty() {
+        return None;
+    }
+    let start = Instant::now();
+    let end = start + timeout;
+    let retry_at = start + timeout / 2;
+    let mut retried = false;
     let mut buf = [0u8; 512];
     let old = sock.read_timeout().ok().flatten();
     let mut result = None;
     while Instant::now() < end {
+        if !retried && Instant::now() >= retry_at {
+            retried = true;
+            for &a in &targets {
+                let _ = sock.send_to(&req, a);
+            }
+        }
+        let next_wake = if retried { end } else { retry_at.min(end) };
         let _ = sock.set_read_timeout(Some(
-            end.saturating_duration_since(Instant::now())
+            next_wake
+                .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1)),
         ));
         match sock.recv_from(&mut buf) {
@@ -99,6 +135,15 @@ pub fn public_addr(sock: &UdpSocket, timeout: Duration) -> Option<SocketAddr> {
                     result = Some(a);
                     break;
                 }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
+                ) =>
+            {
+                // Keep waiting until deadline (Windows raises WSAECONNRESET on ICMP unreachable).
+                continue;
             }
             Err(_) => break,
         }

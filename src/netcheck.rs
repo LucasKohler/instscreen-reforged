@@ -3,14 +3,25 @@
 
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 const HOST: &str = "speed.cloudflare.com";
 const BYTES: usize = 8 * 1024 * 1024;
 
 pub fn measure_upload_mbps() -> Result<f32> {
-    let tcp = TcpStream::connect((HOST, 443)).context("sem internet")?;
+    let addrs: Vec<_> = (HOST, 443)
+        .to_socket_addrs()
+        .context("sem internet")?
+        .collect();
+    let mut tcp = None;
+    for a in addrs {
+        if let Ok(s) = TcpStream::connect_timeout(&a, Duration::from_secs(5)) {
+            tcp = Some(s);
+            break;
+        }
+    }
+    let tcp = tcp.context("sem internet")?;
     tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut tls = native_tls::TlsConnector::new()?.connect(HOST, tcp)?;
@@ -31,7 +42,7 @@ pub fn measure_upload_mbps() -> Result<f32> {
     let mut first = [0u8; 12];
     tls.read_exact(&mut first)?;
     let secs = start.elapsed().as_secs_f32();
-    if !first.starts_with(b"HTTP/1.1 2") {
+    if !first.starts_with(b"HTTP/1.1 2") && !first.starts_with(b"HTTP/1.0 2") {
         bail!("resposta inesperada do teste de velocidade");
     }
     Ok(BYTES as f32 * 8.0 / 1e6 / secs.max(0.01))

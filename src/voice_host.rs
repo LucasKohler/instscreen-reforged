@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -73,14 +74,19 @@ pub fn header(kind: u8, room: &RoomId) -> Vec<u8> {
 }
 
 /// The invite: opens the server in a browser, and the app accepts the same link.
-/// shortcut: always the default page address; follow `viewer_url` if someone hosts the page elsewhere.
+#[cfg(test)]
 pub fn code(room: &Room) -> String {
-    format!(
-        "{}servidor.html#s={}&t={}",
-        crate::relay::DEFAULT_VIEWER_URL,
-        room.id,
-        room.token
-    )
+    code_with_url(room, crate::relay::DEFAULT_VIEWER_URL)
+}
+
+pub fn code_with_url(room: &Room, viewer_url: &str) -> String {
+    let base = if viewer_url.trim().is_empty() {
+        crate::relay::DEFAULT_VIEWER_URL
+    } else {
+        viewer_url.trim()
+    };
+    let sep = if base.ends_with('/') { "" } else { "/" };
+    format!("{base}{sep}servidor.html#s={}&t={}", room.id, room.token)
 }
 
 struct Member {
@@ -186,6 +192,10 @@ impl Forwarder {
         self.members.iter().map(|m| m.addr).collect()
     }
 
+    pub fn remove(&mut self, addr: SocketAddr) {
+        self.members.retain(|m| m.addr != addr);
+    }
+
     pub fn expire(&mut self, now: Instant) {
         self.members.retain(|m| now.duration_since(m.seen) < EXPIRE);
     }
@@ -196,10 +206,29 @@ impl Forwarder {
     }
 }
 
+enum FileJob {
+    Put {
+        fid: crate::files::FileId,
+        idx: u32,
+        sealed: Vec<u8>,
+    },
+    Get {
+        src: SocketAddr,
+        fid: crate::files::FileId,
+        idx: u32,
+        count: u16,
+    },
+    Req {
+        src: SocketAddr,
+        req: serde_json::Value,
+    },
+}
+
 /// A hosted server. Drop it to close it.
 pub struct VoiceHost {
     pub room: Room,
     pub port: u16,
+    viewer_url: String,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     _relay: Relay,
@@ -211,28 +240,119 @@ impl VoiceHost {
         brokers: Vec<String>,
         community: Arc<Mutex<Community>>,
     ) -> Result<Self> {
+        Self::start_with_url(
+            port,
+            brokers,
+            crate::relay::DEFAULT_VIEWER_URL.to_string(),
+            community,
+        )
+    }
+
+    pub fn start_with_url(
+        port: u16,
+        brokers: Vec<String>,
+        viewer_url: String,
+        community: Arc<Mutex<Community>>,
+    ) -> Result<Self> {
         let room = community.lock().unwrap().room();
         // IPv4 on a fixed port (so it can be forwarded on the router by hand), IPv6 on the same one.
-        let (v4, port) = (port..port + 10)
+        let last_port = port.saturating_add(9);
+        let (v4, port) = (port..=last_port)
             .find_map(|p| UdpSocket::bind(("0.0.0.0", p)).ok().map(|s| (s, p)))
-            .with_context(|| format!("nenhuma porta UDP livre entre {port} e {}", port + 9))?;
+            .with_context(|| format!("nenhuma porta UDP livre entre {port} e {last_port}"))?;
         let mut sockets = vec![Arc::new(v4)];
         if let Ok(s) = UdpSocket::bind(("::", port)) {
             sockets.push(Arc::new(s));
         }
         let public = crate::stun::public_addr(&sockets[0], Duration::from_millis(700));
-        let candidates = candidates(port, public);
-        if candidates.is_empty() {
+        let initial_cands = candidates(port, public);
+        if initial_cands.is_empty() {
             bail!("nenhuma rede disponível");
         }
+        let cands = Arc::new(Mutex::new(initial_cands));
 
-        let fwd = Arc::new(Mutex::new(Forwarder::new(room_id(&room.token))));
+        let rid = room_id(&room.token);
+        let fwd = Arc::new(Mutex::new(Forwarder::new(rid)));
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = vec![];
         let key = room_key(&room.token);
-        let store = Arc::new(Mutex::new(crate::files::Store::open()));
         let uids = Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let smute = Arc::new(Mutex::new(community.lock().unwrap().smute.clone()));
+        let (smute, banned) = {
+            let c = community.lock().unwrap();
+            (
+                Arc::new(Mutex::new(c.smute.clone())),
+                Arc::new(Mutex::new(c.banned.clone())),
+            )
+        };
+
+        // Dedicated file worker so disk I/O (FPUT/FGET/fnew/fhave) never stalls 10 ms voice forwarding.
+        let (file_tx, file_rx) = sync_channel::<FileJob>(512);
+        {
+            let (all, stop) = (sockets.clone(), stop.clone());
+            threads.push(
+                std::thread::Builder::new()
+                    .name("instscreen-anexos-host".into())
+                    .spawn(move || {
+                        crate::prio::below_normal("Network");
+                        let mut store = crate::files::Store::open();
+                        let mut last_purge = Instant::now();
+                        let send = |dst: SocketAddr, bytes: &[u8]| {
+                            if let Some(s) = all.iter().find(|s| family(s) == dst.is_ipv4()) {
+                                let _ = s.send_to(bytes, dst);
+                            }
+                        };
+                        let reply = |dst: SocketAddr, v: &serde_json::Value| {
+                            let mut p = header(RES, &rid);
+                            p.extend(seal(&key, v.to_string().as_bytes()));
+                            send(dst, &p);
+                        };
+                        while !stop.load(Relaxed) {
+                            match file_rx.recv_timeout(Duration::from_millis(250)) {
+                                Ok(FileJob::Put { fid, idx, sealed }) => {
+                                    if let Some(st) = store.as_mut() {
+                                        st.put(&key, fid, idx, &sealed);
+                                    }
+                                }
+                                Ok(FileJob::Get {
+                                    src,
+                                    fid,
+                                    idx,
+                                    count,
+                                }) => {
+                                    let Some(st) = store.as_ref() else { continue };
+                                    let got = st.get(&fid, idx, count);
+                                    if got.is_empty() && !st.exists(&fid) {
+                                        let id = crate::community::hex(&fid);
+                                        reply(src, &serde_json::json!({ "op": "fgone", "id": id }));
+                                        continue;
+                                    }
+                                    for (i, sealed) in got {
+                                        let mut out = header(FDATA, &rid);
+                                        out.extend_from_slice(&fid);
+                                        out.extend(i.to_be_bytes());
+                                        out.extend(sealed);
+                                        send(src, &out);
+                                    }
+                                }
+                                Ok(FileJob::Req { src, req }) => {
+                                    if let Some(r) = store.as_mut().and_then(|st| st.handle(&req)) {
+                                        reply(src, &r);
+                                    }
+                                }
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                            if last_purge.elapsed() >= Duration::from_secs(30) {
+                                last_purge = Instant::now();
+                                if let Some(st) = store.as_mut() {
+                                    st.purge_now();
+                                }
+                            }
+                        }
+                    })?,
+            );
+        }
+
         for (i, s) in sockets.iter().enumerate() {
             let (s, all, fwd, stop, com) = (
                 s.clone(),
@@ -245,9 +365,10 @@ impl VoiceHost {
                 all,
                 fwd,
                 com,
-                store: store.clone(),
+                file_tx: file_tx.clone(),
                 uids: uids.clone(),
                 smute: smute.clone(),
+                banned: banned.clone(),
                 key,
                 // One thread announces the server state, so members don't get it twice.
                 announce: i == 0,
@@ -255,17 +376,27 @@ impl VoiceHost {
             threads.push(
                 std::thread::Builder::new()
                     .name("instscreen-voz-host".into())
-                    .spawn(move || host.run(&s, &stop))?,
+                    .spawn(move || {
+                        crate::prio::below_normal("Network");
+                        host.run(&s, &stop);
+                    })?,
             );
         }
 
-        // Saves the history off the voice threads: at most once a second, and once more on close.
+        // Saves the history off the voice threads (at most once a second + on close),
+        // and periodically refreshes STUN public IPv4 every 60 s so NAT rebinding stays healthy.
         {
-            let (com, stop) = (community.clone(), stop.clone());
+            let (com, stop, cands, v4_sock) = (
+                community.clone(),
+                stop.clone(),
+                cands.clone(),
+                sockets[0].clone(),
+            );
             threads.push(
                 std::thread::Builder::new()
                     .name("instscreen-servidor-salva".into())
                     .spawn(move || {
+                        let mut last_stun = Instant::now();
                         loop {
                             let last = stop.load(Relaxed);
                             let snap = {
@@ -278,6 +409,17 @@ impl VoiceHost {
                             if last {
                                 break;
                             }
+                            if last_stun.elapsed() >= Duration::from_secs(60) {
+                                last_stun = Instant::now();
+                                if let Some(pub_v4) =
+                                    crate::stun::public_addr(&v4_sock, Duration::from_millis(500))
+                                {
+                                    let updated = candidates(port, Some(pub_v4));
+                                    if !updated.is_empty() {
+                                        *cands.lock().unwrap() = updated;
+                                    }
+                                }
+                            }
                             for _ in 0..10 {
                                 if stop.load(Relaxed) {
                                     break;
@@ -289,12 +431,17 @@ impl VoiceHost {
             );
         }
 
+        let web_active = Arc::new(AtomicUsize::new(0));
+        let invite = code_with_url(&room, &viewer_url);
         let handler: crate::relay::Handler = {
-            let (token, sockets, room, invite) = (
+            let (token, sockets, room, invite, cands, stop, web_active) = (
                 room.token.clone(),
                 sockets.clone(),
-                room_id(&room.token),
-                code(&room),
+                rid,
+                invite,
+                cands.clone(),
+                stop.clone(),
+                web_active,
             );
             let local = SocketAddr::from(([127, 0, 0, 1], port));
             Arc::new(move |body: &str| {
@@ -306,7 +453,13 @@ impl VoiceHost {
                 }
                 // A browser: WebRTC offer, served by a bridge client inside this app.
                 if req["sdp"].is_object() {
-                    return match crate::web_bridge::accept(&req["sdp"], invite.clone(), local) {
+                    return match crate::web_bridge::accept(
+                        &req["sdp"],
+                        invite.clone(),
+                        local,
+                        stop.clone(),
+                        web_active.clone(),
+                    ) {
                         Ok(answer) => (200, format!(r#"{{"answer":{answer}}}"#)),
                         Err(e) => (
                             409,
@@ -324,13 +477,14 @@ impl VoiceHost {
                         }
                     }
                 }
-                (200, serde_json::json!({ "addrs": candidates }).to_string())
+                let list = cands.lock().unwrap().clone();
+                (200, serde_json::json!({ "addrs": list }).to_string())
             })
         };
         let relay = Relay::start(
             RelayConfig {
                 brokers,
-                ..Default::default()
+                viewer_url: viewer_url.clone(),
             },
             &room,
             handler,
@@ -338,6 +492,7 @@ impl VoiceHost {
         Ok(Self {
             room,
             port,
+            viewer_url,
             stop,
             threads,
             _relay: relay,
@@ -345,7 +500,7 @@ impl VoiceHost {
     }
 
     pub fn code(&self) -> String {
-        code(&self.room)
+        code_with_url(&self.room, &self.viewer_url)
     }
 
     /// Where the host's own app joins its room.
@@ -371,12 +526,13 @@ struct Host {
     all: Vec<Arc<UdpSocket>>,
     fwd: Arc<Mutex<Forwarder>>,
     com: Arc<Mutex<Community>>,
-    /// Attachments; None if the folder can't be created.
-    store: Arc<Mutex<Option<crate::files::Store>>>,
+    /// Dedicated disk worker queue for attachments.
+    file_tx: SyncSender<FileJob>,
     /// The id each member's address signed in with (from the `auth` in its requests).
     uids: Arc<Mutex<std::collections::HashMap<SocketAddr, String>>>,
-    /// Server-muted ids (copy of the community's, so voice never waits on the history lock).
+    /// Server-muted & banned ids (copies of community's, so voice never waits on history lock).
     smute: Arc<Mutex<Vec<String>>>,
+    banned: Arc<Mutex<Vec<String>>>,
     key: [u8; 32],
     announce: bool,
 }
@@ -405,7 +561,10 @@ impl Host {
             // Errors include Windows' ICMP "port unreachable" (WSAECONNRESET) after a peer leaves: keep going.
             if let Ok((n, src)) = sock.recv_from(&mut buf) {
                 let pkt = &buf[..n];
-                if self.dropped(src, pkt) {
+                let is_mem = self.fwd.lock().unwrap().is_member(src);
+                // Only filter joined members: unregistered addresses still reach Forwarder::route
+                // so expired seats receive CHALLENGE and self-heal.
+                if is_mem && self.dropped(src, pkt) {
                     continue;
                 }
                 let out = self.fwd.lock().unwrap().route(Instant::now(), src, pkt);
@@ -437,32 +596,35 @@ impl Host {
     }
 
     fn request(&self, src: SocketAddr, sealed: &[u8]) {
-        let Some(req) = open(&self.key, sealed).and_then(|p| serde_json::from_slice(&p).ok())
+        let Some(req) = open(&self.key, sealed).and_then(|p| serde_json::from_slice::<serde_json::Value>(&p).ok())
         else {
             return;
         };
-        if let Some(r) = self
-            .store
-            .lock()
-            .unwrap()
-            .as_mut()
-            .and_then(|s| s.handle(&req))
-        {
-            return self.reply(&[src], &r);
+        if matches!(req["op"].as_str(), Some("fnew" | "fhave")) {
+            let _ = self.file_tx.try_send(FileJob::Req { src, req });
+            return;
         }
         if let Some(a) = req["auth"].as_str().filter(|a| a.len() >= 16) {
-            self.uids
-                .lock()
-                .unwrap()
-                .insert(src, crate::community::uid(a));
+            let u = crate::community::uid(a);
+            let mut map = self.uids.lock().unwrap();
+            // Bind uid once per socket address; reject spoofing another uid from the same address.
+            match map.get(&src) {
+                Some(existing) if existing != &u => return,
+                None => {
+                    map.insert(src, u);
+                }
+                Some(_) => {}
+            }
         }
         let replies = {
             let mut c = self.com.lock().unwrap();
             let r = c.handle(&req);
             *self.smute.lock().unwrap() = c.smute.clone();
+            *self.banned.lock().unwrap() = c.banned.clone();
             r
         };
         for (to, v) in replies {
+            let evict = matches!(v["op"].as_str(), Some("kicked" | "banned"));
             let dst = match to {
                 To::All => self.fwd.lock().unwrap().members(),
                 To::Me => vec![src],
@@ -478,18 +640,34 @@ impl Host {
                 }
             };
             self.reply(&dst, &v);
+            if evict {
+                let mut f = self.fwd.lock().unwrap();
+                let mut ids = self.uids.lock().unwrap();
+                for a in dst {
+                    f.remove(a);
+                    ids.remove(&a);
+                }
+            }
         }
     }
 
-    /// Presence must carry the id its sender signed in with (none: an older app, shown without
-    /// one); a server-muted member's voice goes nowhere.
+    /// Presence must carry the id its sender signed in with; unauthenticated, server-muted,
+    /// or banned members' voice goes nowhere.
     fn dropped(&self, src: SocketAddr, pkt: &[u8]) -> bool {
         if pkt.len() < HEADER || !matches!(pkt[1], HELLO | VOICE) {
             return false;
         }
         let id = self.uids.lock().unwrap().get(&src).cloned();
+        if let Some(u) = &id
+            && self.banned.lock().unwrap().contains(u)
+        {
+            return true;
+        }
         if pkt[1] == VOICE {
-            return id.is_some_and(|u| self.smute.lock().unwrap().contains(&u));
+            return match id {
+                None => true, // must sign in via `hi` before sending voice
+                Some(u) => self.smute.lock().unwrap().contains(&u),
+            };
         }
         let claimed = open(&self.key, &pkt[HEADER..])
             .filter(|p| p.len() > 4)
@@ -500,33 +678,29 @@ impl Host {
 }
 
 impl Host {
-    /// An attachment chunk stored (FPUT) or chunks served (FGET), for a joined member only.
+    /// Queues an attachment chunk store (FPUT) or read (FGET) on the dedicated disk worker.
     fn file(&self, src: SocketAddr, kind: u8, p: &[u8]) {
         let Some((fid, idx)) = crate::files::parse_id(p) else {
             return;
         };
-        let mut store = self.store.lock().unwrap();
-        let Some(store) = store.as_mut() else { return };
         if kind == FPUT {
-            return store.put(&self.key, fid, idx, &p[12..]);
+            let _ = self.file_tx.try_send(FileJob::Put {
+                fid,
+                idx,
+                sealed: p[12..].to_vec(),
+            });
+            return;
         }
         let count = p
             .get(12..14)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .unwrap_or(1);
-        let got = store.get(&fid, idx, count);
-        if got.is_empty() && !store.exists(&fid) {
-            let id = crate::community::hex(&fid);
-            return self.reply(&[src], &serde_json::json!({ "op": "fgone", "id": id }));
-        }
-        let room = self.fwd.lock().unwrap().room;
-        for (i, sealed) in got {
-            let mut out = header(FDATA, &room);
-            out.extend_from_slice(&fid);
-            out.extend(i.to_be_bytes());
-            out.extend(sealed);
-            self.send(src, &out);
-        }
+        let _ = self.file_tx.try_send(FileJob::Get {
+            src,
+            fid,
+            idx,
+            count,
+        });
     }
 }
 

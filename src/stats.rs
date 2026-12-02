@@ -35,6 +35,8 @@ pub struct Snapshot {
     pub target_kbps: u32,
 }
 
+const MAX_ENCODE_SAMPLES: usize = 4096;
+
 impl Stats {
     pub fn on_encoded(&self, bytes: usize, encode_ms: f32, key: bool) {
         self.encoded.fetch_add(1, Relaxed);
@@ -42,7 +44,11 @@ impl Stats {
         if key {
             self.keyframes.fetch_add(1, Relaxed);
         }
-        self.encode_ms.lock().unwrap().push(encode_ms);
+        if let Ok(mut v) = self.encode_ms.lock()
+            && v.len() < MAX_ENCODE_SAMPLES
+        {
+            v.push(encode_ms);
+        }
     }
 }
 
@@ -50,9 +56,10 @@ pub fn percentile(v: &mut [f32], p: f32) -> f32 {
     if v.is_empty() {
         return 0.0;
     }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_by(f32::total_cmp);
+    let p = p.clamp(0.0, 1.0);
     let i = ((v.len() - 1) as f32 * p).round() as usize;
-    v[i]
+    v[i.min(v.len() - 1)]
 }
 
 fn filetime(f: FILETIME) -> u64 {
@@ -88,6 +95,7 @@ pub struct Sampler {
     last_bytes: u64,
     csv: Option<File>,
     cores: f64,
+    scratch: Vec<f32>,
 }
 
 impl Sampler {
@@ -115,6 +123,7 @@ impl Sampler {
             cores: std::thread::available_parallelism()
                 .map(|n| n.get() as f64)
                 .unwrap_or(1.0),
+            scratch: Vec::with_capacity(128),
         })
     }
 
@@ -127,16 +136,19 @@ impl Sampler {
             s.encoded.load(Relaxed),
             s.bytes.load(Relaxed),
         );
-        let mut ms = std::mem::take(&mut *s.encode_ms.lock().unwrap());
+        self.scratch.clear();
+        if let Ok(mut guard) = s.encode_ms.lock() {
+            std::mem::swap(&mut self.scratch, &mut *guard);
+        }
         let snap = Snapshot {
             t: now.duration_since(self.start).as_secs_f64(),
-            fps_captured: (cap - self.last_cap) as f64 / dt,
-            fps_encoded: (enc - self.last_enc) as f64 / dt,
+            fps_captured: cap.saturating_sub(self.last_cap) as f64 / dt,
+            fps_encoded: enc.saturating_sub(self.last_enc) as f64 / dt,
             dropped,
-            encode_p50: percentile(&mut ms, 0.5),
-            encode_p99: percentile(&mut ms, 0.99),
-            kbps: (bytes - self.last_bytes) as f64 * 8.0 / 1000.0 / dt,
-            cpu_pct: (cpu - self.last_cpu) as f64 / 1e7 / dt / self.cores * 100.0,
+            encode_p50: percentile(&mut self.scratch, 0.5),
+            encode_p99: percentile(&mut self.scratch, 0.99),
+            kbps: bytes.saturating_sub(self.last_bytes) as f64 * 8.0 / 1000.0 / dt,
+            cpu_pct: cpu.saturating_sub(self.last_cpu) as f64 / 1e7 / dt / self.cores * 100.0,
             ram_mb: ram_mb(),
             peers,
             target_kbps,

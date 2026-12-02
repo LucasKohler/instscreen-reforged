@@ -16,26 +16,39 @@ const mPub = (t, p) => mPkt(0x30, cat(mStr(t), p));
 function mNext(st) {
   const b = st.buf; if (b.length < 2) return null;
   let len = 0, mul = 1, i = 1, c;
-  do { if (i >= b.length) return null; c = b[i++]; len += (c & 127) * mul; mul *= 128; } while (c & 128);
+  do {
+    if (i > 4) { st.buf = new Uint8Array(0); return null; }
+    if (i >= b.length) return null;
+    c = b[i++]; len += (c & 127) * mul; mul *= 128;
+  } while (c & 128);
   if (b.length < i + len) return null;
   const p = { type: b[0] >> 4, flags: b[0] & 15, body: b.slice(i, i + len) };
   st.buf = b.slice(i + len); return p;
 }
 function mqttOpen(url, topic) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const ok = v => { if (!settled) { settled = true; clearTimeout(t); resolve(v); } };
+    const err = e => { if (!settled) { settled = true; clearTimeout(t); try { ws.close(); } catch {} reject(e); } };
     const ws = new WebSocket(url, "mqtt"); ws.binaryType = "arraybuffer";
     const st = { buf: new Uint8Array(0), ws, onpub: null };
-    const t = setTimeout(() => { ws.close(); reject(new Error("timeout " + url)); }, 7000);
+    const t = setTimeout(() => err(new Error("timeout " + url)), 7000);
     ws.onopen = () => ws.send(mConnect("isv-" + Math.random().toString(36).slice(2, 12)));
-    ws.onerror = () => { clearTimeout(t); reject(new Error("ws " + url)); };
+    ws.onerror = () => err(new Error("ws " + url));
+    ws.onclose = () => err(new Error("closed " + url));
     ws.onmessage = e => {
       st.buf = cat(st.buf, new Uint8Array(e.data)); let p;
       while ((p = mNext(st))) {
-        if (p.type === 2) ws.send(mSub(topic));
-        else if (p.type === 9) { clearTimeout(t); resolve(st); }
-        else if (p.type === 3 && st.onpub) {
+        if (p.type === 2) {
+          if (p.body.length < 2 || p.body[1] !== 0) return err(new Error("connack " + (p.body[1] ?? "?")));
+          ws.send(mSub(topic));
+        } else if (p.type === 9) {
+          if (p.body.length >= 3 && p.body[2] === 0x80) return err(new Error("suback refused"));
+          ok(st);
+        } else if (p.type === 3 && st.onpub) {
+          if (p.body.length < 2) continue;
           const tl = (p.body[0] << 8) | p.body[1]; let o = 2 + tl; if ((p.flags >> 1) & 3) o += 2;
-          st.onpub(p.body.slice(o));
+          if (o <= p.body.length) st.onpub(p.body.slice(o));
         }
       }
     };
@@ -50,11 +63,14 @@ async function seal(key, plain) {
   return cat(iv, new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain)));
 }
 async function unseal(key, data) {
+  if (!data || data.length < 28) return null;
   try { return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: data.slice(0, 12) }, key, data.slice(12))); }
   catch { return null; }
 }
-window.relaySignal = async (room, token, body) => {
+window.relaySignal = async (room, token, body, customBrokers) => {
   if (!crypto.subtle) throw new Error("navegador sem WebCrypto (abra o link em https)");
+  const extra = (customBrokers || []).filter(u => typeof u === "string" && /^wss:\/\/\S+$/.test(u));
+  const list = extra.length ? extra : BROKERS;
   const key = await relayKey(token);
   const vid = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, "0")).join("");
   const env = { v: vid, ts: Math.floor(Date.now() / 1000), body };
@@ -68,13 +84,21 @@ window.relaySignal = async (room, token, body) => {
       err ? reject(err) : resolve(v);
     };
     const timer = setTimeout(() => finish(null, new Error("sem resposta de quem transmite")), 20000);
-    for (const url of BROKERS) {
+    for (const url of list) {
       mqttOpen(url, tV).then(c => {
         conns.push(c);
         if (done) { c.ws.close(); return; }
-        c.onpub = async p => { const plain = await unseal(key, p); if (plain) finish(JSON.parse(td.decode(plain)).res); };
+        c.onpub = async p => {
+          const plain = await unseal(key, p);
+          if (!plain) return;
+          try {
+            const parsed = JSON.parse(td.decode(plain));
+            // Ignore reflected request envelopes (host responses always carry `res`).
+            if (parsed && parsed.res !== undefined) finish(parsed.res);
+          } catch {}
+        };
         c.ws.send(mPub(tH, sealed));
-      }).catch(() => { if (++fails === BROKERS.length) finish(null, new Error("nenhum servidor de sinalização respondeu")); });
+      }).catch(() => { if (++fails === list.length) finish(null, new Error("nenhum servidor de sinalização respondeu")); });
     }
   });
 };

@@ -103,6 +103,8 @@ pub struct App {
     cfg: AppConfig,
     /// Our live shares (several screens at once); `cur` is the one the Transmitir tab shows.
     sessions: Vec<Session>,
+    /// Exact capture source of each live session (parallel to `sessions`, for "Novo link").
+    session_sources: Vec<Source>,
     cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     adding_share: bool,
@@ -158,7 +160,11 @@ pub struct App {
     confirm_del: Option<u64>,
     /// The edit box takes the keyboard once, when editing starts.
     edit_focus: bool,
-    draft: String,
+    /// Per-channel / per-DM unsent drafts (keyed by `"ch:<id>"` or `"dm:<uid>"`).
+    drafts: std::collections::HashMap<String, String>,
+    /// Unread message counts per text channel and per DM peer.
+    unread_ch: std::collections::HashMap<u32, usize>,
+    unread_dm: std::collections::HashMap<String, usize>,
     show_settings: bool,
     edit_name: String,
     new_channel: String,
@@ -173,6 +179,7 @@ pub struct App {
     toasts: Vec<(String, Instant)>,
     /// Deafened: the room is silent for us and our mic is off.
     deaf: bool,
+    muted_before_deaf: bool,
     /// "Transmitir na chamada" picker open.
     go_live: bool,
     /// Microphones and outputs, listed when the audio picker opens.
@@ -358,10 +365,18 @@ impl App {
             }
         }));
 
+        let is_server_link = watch_link
+            .as_deref()
+            .is_some_and(|l| l.to_ascii_lowercase().contains("servidor.html#"));
+        let mut cfg = AppConfig::load();
+        if is_server_link && let Some(l) = &watch_link {
+            cfg.voice_code = l.clone();
+        }
         let mut app = Self {
             gpu: None, // created on first start: keeps the idle tray app light (M5.4)
-            cfg: AppConfig::load(),
+            cfg,
             sessions: vec![],
+            session_sources: vec![],
             cur: 0,
             adding_share: false,
             error: None,
@@ -382,7 +397,9 @@ impl App {
             copied: None,
             hidden: false,
             idle_hidden: Arc::default(),
-            tab: if watch_link.is_some() {
+            tab: if is_server_link {
+                Tab::Voice
+            } else if watch_link.is_some() {
                 Tab::Watch
             } else {
                 Tab::Share
@@ -394,7 +411,11 @@ impl App {
             spare_views: Vec::new(),
             self_view: VideoView::default(),
             adding: false,
-            watch_link: watch_link.clone().unwrap_or_default(),
+            watch_link: if is_server_link {
+                String::new()
+            } else {
+                watch_link.clone().unwrap_or_default()
+            },
             fullscreen: false,
             show_stats: false,
             last_move: Instant::now(),
@@ -408,7 +429,9 @@ impl App {
             react_pick: None,
             confirm_del: None,
             edit_focus: false,
-            draft: String::new(),
+            drafts: Default::default(),
+            unread_ch: Default::default(),
+            unread_dm: Default::default(),
             show_settings: false,
             edit_name: String::new(),
             new_channel: String::new(),
@@ -421,6 +444,7 @@ impl App {
             sound_watch: Default::default(),
             toasts: vec![],
             deaf: false,
+            muted_before_deaf: false,
             go_live: false,
             devices: None,
             thumb_tex: Default::default(),
@@ -440,6 +464,7 @@ impl App {
             update_err: None,
         };
         crate::audio::set_devices(&app.cfg.mic_device, &app.cfg.out_device);
+        crate::stun::set_servers(app.cfg.stun_servers.clone());
         crate::update::cleanup();
         {
             let (slot, ctx) = (app.update.clone(), cc.egui_ctx.clone());
@@ -488,9 +513,15 @@ impl App {
                 _ => {}
             }
         }
-        // Opened with a link (`instscreen watch <link>`) and a saved name: join right away.
-        if watch_link.is_some() && !app.cfg.viewer_name.trim().is_empty() {
-            app.start_watch(&cc.egui_ctx);
+        // Opened with a link (`instscreen <link>`) and a saved name: join right away.
+        if let Some(link) = watch_link
+            && !app.cfg.viewer_name.trim().is_empty()
+        {
+            if is_server_link {
+                app.join_voice(&cc.egui_ctx, &link, None);
+            } else {
+                app.start_watch(&cc.egui_ctx);
+            }
         }
         app
     }
@@ -500,7 +531,6 @@ impl App {
         self.thumbs = self
             .monitors
             .iter()
-            .take(2)
             .enumerate()
             .map(|(i, m)| {
                 let Source::Monitor { name, w, h, .. } = m else {
@@ -612,6 +642,14 @@ impl App {
 
     /// Starts one more share (the others keep going).
     fn start(&mut self) {
+        let source = match self.resolve_source() {
+            Ok(s) => s,
+            Err(e) => return self.error = Some(e),
+        };
+        self.start_with_source(source);
+    }
+
+    fn start_with_source(&mut self, source: Source) {
         self.error = None;
         if self.gpu.is_none() {
             match Gpu::new() {
@@ -620,10 +658,6 @@ impl App {
             }
         }
         let gpu = self.gpu.clone().unwrap();
-        let source = match self.resolve_source() {
-            Ok(s) => s,
-            Err(e) => return self.error = Some(e),
-        };
         let audio = match self.resolve_audio() {
             Ok(a) => a,
             Err(e) => return self.error = Some(e),
@@ -640,7 +674,7 @@ impl App {
             a => a,
         };
         let cfg = SessionConfig {
-            source,
+            source: source.clone(),
             preset: self.preset(),
             audio,
             upload_kbps: (self.cfg.upload_mbps * 1000.0) as u32 / (self.sessions.len() as u32 + 1),
@@ -664,12 +698,22 @@ impl App {
                 s.hub.set_private(self.cfg.private_stream);
                 self.hist.clear();
                 self.sessions.push(s);
+                self.session_sources.push(source);
                 self.show_share(self.sessions.len() - 1);
                 self.split_upload();
                 self.adding_share = false;
                 self.tab = Tab::Share;
             }
             Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Restarts the currently focused share with a fresh room token using its original capture source.
+    fn restart_current(&mut self) {
+        if self.cur < self.sessions.len() {
+            let src = self.session_sources[self.cur].clone();
+            self.stop_share(self.cur);
+            self.start_with_source(src);
         }
     }
 
@@ -682,6 +726,10 @@ impl App {
 
     fn stop_share(&mut self, i: usize) {
         self.sessions.remove(i);
+        if i < self.session_sources.len() {
+            self.session_sources.remove(i);
+        }
+        self.self_view.clear();
         self.show_share(self.cur.min(self.sessions.len().saturating_sub(1)));
         self.split_upload();
         if self.stage_mine.is_some() {
@@ -692,6 +740,8 @@ impl App {
 
     fn stop_all(&mut self) {
         self.sessions.clear();
+        self.session_sources.clear();
+        self.self_view.clear();
         self.stage_mine = None;
         self.adding_share = false;
     }
@@ -700,6 +750,7 @@ impl App {
     fn show_share(&mut self, i: usize) {
         if i != self.cur {
             self.hist.clear();
+            self.self_view.clear();
             for s in &self.sessions {
                 s.set_preview(false);
             }
@@ -707,12 +758,29 @@ impl App {
         self.cur = i;
     }
 
-    /// Several shares split the upload we measured.
+    /// Several shares split the measured upload weighted by active connected viewers.
     fn split_upload(&self) {
         let total = (self.cfg.upload_mbps * 1000.0) as u32;
         let n = self.sessions.len().max(1) as u32;
-        for s in &self.sessions {
-            *s.hub.upload_kbps.lock().unwrap() = total / n;
+        if total == 0 || n <= 1 {
+            for s in &self.sessions {
+                *s.hub.upload_kbps.lock().unwrap() = total;
+            }
+            return;
+        }
+        let counts: Vec<u32> = self
+            .sessions
+            .iter()
+            .map(|s| s.hub.peers().iter().filter(|p| p.connected).count() as u32)
+            .collect();
+        let active_total: u32 = counts.iter().sum();
+        for (s, &cnt) in self.sessions.iter().zip(&counts) {
+            let share = if active_total == 0 || cnt == 0 {
+                total / n
+            } else {
+                ((total as u64 * cnt as u64) / active_total as u64) as u32
+            };
+            *s.hub.upload_kbps.lock().unwrap() = share;
         }
     }
 
@@ -728,7 +796,7 @@ impl App {
             &link,
             &name,
             self.cfg.brokers.clone(),
-            self.cfg.volume,
+            self.cfg.stream_volume,
             Arc::new(move || c.request_repaint()),
         ) {
             Ok(watch) => {
@@ -737,6 +805,7 @@ impl App {
                     self.close_stream(i);
                 }
                 let view = self.spare_views.pop().unwrap_or_default();
+                view.clear();
                 self.watches.push(Stream { link, watch, view });
                 self.set_focus(self.watches.len() - 1);
                 self.adding = false;
@@ -751,7 +820,7 @@ impl App {
         self.focus = i;
         for (j, s) in self.watches.iter().enumerate() {
             s.watch
-                .set_volume(if j == i { self.cfg.volume } else { 0.0 });
+                .set_volume(if j == i { self.cfg.stream_volume } else { 0.0 });
         }
     }
 
@@ -761,6 +830,7 @@ impl App {
 
     fn close_stream(&mut self, i: usize) {
         let s = self.watches.remove(i);
+        s.view.clear();
         self.spare_views.push(s.view);
         let f = if self.focus > i {
             self.focus - 1
@@ -781,6 +851,18 @@ impl App {
         }
     }
 
+    /// Leaves EVERY watched stream (used when hiding to tray or quitting/updating).
+    fn stop_all_watches(&mut self, ctx: &egui::Context) {
+        while !self.watches.is_empty() {
+            self.close_stream(0);
+        }
+        self.stage = false;
+        if self.fullscreen {
+            self.fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
     /// Name of who shares `link` in the server, if we know.
     fn stream_name(&self, link: &str) -> Option<String> {
         let v = self.voice.as_ref()?;
@@ -794,7 +876,13 @@ impl App {
     fn set_window_visible(&mut self, ctx: &egui::Context, v: bool) {
         self.hidden = !v;
         if !v {
-            self.stop_watch(ctx); // nobody watches a hidden window
+            // Nobody watches a hidden window: stop all streams, self-previews, and chat video.
+            self.stop_all_watches(ctx);
+            for s in &self.sessions {
+                s.set_preview(false);
+            }
+            self.self_view.clear();
+            self.playing = None;
         }
         self.idle_hidden.store(
             !v && self.sessions.is_empty(),
@@ -837,12 +925,13 @@ impl App {
     fn host_voice(&mut self, ctx: &egui::Context) {
         self.leave_voice();
         let com = Arc::new(Mutex::new(Community::load()));
-        // We host: only we can server-mute (and delete anyone's channel messages).
+        // We host: only we can server-mute, kick, ban (and delete anyone's channel messages).
         com.lock().unwrap().owner = crate::community::uid(&self.cfg.auth);
         self.edit_name = com.lock().unwrap().name.clone();
-        match VoiceHost::start(
+        match VoiceHost::start_with_url(
             crate::voice_host::DEFAULT_PORT,
             self.cfg.brokers.clone(),
+            self.cfg.viewer_url.clone(),
             com.clone(),
         ) {
             Ok(h) => {
@@ -852,6 +941,36 @@ impl App {
                 self.join_voice(ctx, &code, Some(local));
             }
             Err(e) => self.error = Some(format!("Não deu para abrir o servidor: {e:#}")),
+        }
+    }
+
+    /// Rotates the hosted server's invite token, invalidating old invite links immediately.
+    fn rotate_server_invite(&mut self, ctx: &egui::Context) {
+        let Some(com) = self.community.clone() else {
+            return;
+        };
+        com.lock().unwrap().rotate_token();
+        self.voice = None;
+        self.voice_host = None;
+        self.chat_heights.clear();
+        self.thumb_tex.clear();
+        self.playing = None;
+        self.sound_watch = Default::default();
+        match VoiceHost::start_with_url(
+            crate::voice_host::DEFAULT_PORT,
+            self.cfg.brokers.clone(),
+            self.cfg.viewer_url.clone(),
+            com.clone(),
+        ) {
+            Ok(h) => {
+                let (code, local) = (h.code(), h.local_addr());
+                self.voice_host = Some(h);
+                self.community = Some(com);
+                self.join_voice(ctx, &code, Some(local));
+                self.toasts
+                    .push(("Novo convite gerado (o anterior foi invalidado).".into(), Instant::now()));
+            }
+            Err(e) => self.error = Some(format!("Não deu para reabrir o servidor: {e:#}")),
         }
     }
 
@@ -894,11 +1013,17 @@ impl App {
     fn leave_voice(&mut self) {
         self.voice = None;
         self.chat_heights.clear();
+        self.thumb_tex.clear();
+        self.playing = None;
+        self.unread_ch.clear();
+        self.unread_dm.clear();
+        self.drafts.clear();
         self.voice_host = None;
         self.community = None;
         self.show_settings = false;
         self.sound_watch = Default::default();
         self.deaf = false;
+        self.muted_before_deaf = false;
         self.stage = false;
         self.stage_mine = None;
         self.dm = None;
@@ -1378,8 +1503,14 @@ fn avatar(ui: &mut egui::Ui, name: &str, size: f32) -> Rect {
     r
 }
 
-/// A channel in the channel list. Selected = raised + amber bar on the left.
-fn channel_row(ui: &mut egui::Ui, selected: bool, glyph: &str, name: &str) -> egui::Response {
+/// A channel in the channel list. Selected = raised + amber bar on the left, optional unread badge.
+fn channel_row_badge(
+    ui: &mut egui::Ui,
+    selected: bool,
+    glyph: &str,
+    name: &str,
+    unread: usize,
+) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
     let p = ui.painter();
     if selected || resp.hovered() {
@@ -1414,10 +1545,22 @@ fn channel_row(ui: &mut egui::Ui, selected: bool, glyph: &str, name: &str) -> eg
         Align2::LEFT_CENTER,
         name,
         FontId::new(14.0, semibold()),
-        if selected { TX } else { MUT },
+        if selected || unread > 0 { TX } else { MUT },
     );
+    if unread > 0 && !selected {
+        let txt = if unread > 99 { "99+".into() } else { unread.to_string() };
+        let g = p.layout_no_wrap(txt, FontId::new(11.0, display()), INK);
+        let w = (g.size().x + 10.0).max(18.0);
+        let pill = Rect::from_center_size(pos2(r.right() - w / 2.0 - 6.0, r.center().y), vec2(w, 16.0));
+        p.rect_filled(pill, 8, ACC);
+        p.galley(pill.center() - g.size() / 2.0, g, INK);
+    }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn channel_row(ui: &mut egui::Ui, selected: bool, glyph: &str, name: &str) -> egui::Response {
+    channel_row_badge(ui, selected, glyph, name, 0)
 }
 
 /// Someone inside a voice channel: small avatar (green ring while speaking), mic state, "AO VIVO".
@@ -1666,7 +1809,9 @@ fn msg_text(ui: &mut egui::Ui, text: &str) {
 fn local_time(unix: u64) -> String {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let ticks = (unix + 11_644_473_600) * 10_000_000; // 1601 epoch, 100 ns
+    let ticks = unix
+        .saturating_add(11_644_473_600)
+        .saturating_mul(10_000_000); // 1601 epoch, 100 ns
     let ft = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
@@ -1892,7 +2037,22 @@ impl eframe::App for App {
                 if self.hist.len() > 60 {
                     self.hist.pop_front();
                 }
+                if self.sessions.len() > 1 {
+                    self.split_upload();
+                }
             }
+        }
+        // Keep self-preview decoder off whenever we are neither on Transmitir nor viewing my_stage.
+        if self.tab != Tab::Share && self.stage_mine.is_none() {
+            for s in &self.sessions {
+                if s.preview_on() {
+                    s.set_preview(false);
+                }
+            }
+        }
+        // Stop chat video playback if user navigated away from the Server tab.
+        if self.tab != Tab::Voice && self.playing.is_some() {
+            self.playing = None;
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             // Close button = hide to tray; "Sair" in the tray menu really quits.
@@ -1930,16 +2090,23 @@ impl eframe::App for App {
                 // "Não perturbe": no sounds, banners or taskbar flashing.
                 let dnd = self.cfg.status == "dnd";
                 for e in self.sound_watch.events(&st) {
-                    if dnd {
-                        continue;
-                    }
-                    self.sound(e.sound);
-                    // A message in the channel (or DM) we are reading needs no banner.
+                    // Track unread badges regardless of DND when not currently reading that channel/DM.
                     let here = match &e.dm {
                         Some(u) => self.dm.as_ref() == Some(u),
                         None => self.dm.is_none() && e.ch == Some(self.sel_ch),
                     };
-                    let reading = focused && self.tab == Tab::Voice && here && !self.friends;
+                    let reading = focused && self.tab == Tab::Voice && here && !self.friends && !self.stage;
+                    if !reading {
+                        if let Some(u) = &e.dm {
+                            *self.unread_dm.entry(u.clone()).or_insert(0) += 1;
+                        } else if let Some(ch) = e.ch {
+                            *self.unread_ch.entry(ch).or_insert(0) += 1;
+                        }
+                    }
+                    if dnd {
+                        continue;
+                    }
+                    self.sound(e.sound);
                     if !reading {
                         self.toasts.push((e.text, Instant::now()));
                     }
@@ -1947,6 +2114,13 @@ impl eframe::App for App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                             egui::UserAttentionType::Informational,
                         ));
+                    }
+                }
+                if focused && self.tab == Tab::Voice && !self.friends && !self.stage {
+                    if let Some(u) = &self.dm {
+                        self.unread_dm.remove(u);
+                    } else {
+                        self.unread_ch.remove(&self.sel_ch);
                     }
                 }
                 for why in v.take_refused() {
@@ -2136,9 +2310,10 @@ impl App {
         if let Some(rx) = &self.updating {
             match rx.try_recv() {
                 Ok(Ok(())) => {
-                    // The new version is already starting: close the server and stream cleanly.
+                    // The new version is already starting: close server, streams, and watches cleanly.
                     self.leave_voice();
-                    self.stop();
+                    self.stop_all();
+                    self.stop_all_watches(ui.ctx());
                     std::process::exit(0);
                 }
                 Ok(Err(e)) => {
@@ -2316,7 +2491,7 @@ impl App {
     /// Monitors, a window, the webcam: one row each, plus the window/camera lists.
     fn source_list(&mut self, ui: &mut egui::Ui, id: &str) {
         ui.spacing_mut().item_spacing.y = 2.0;
-        for (i, m) in self.monitors.clone().iter().enumerate().take(2) {
+        for (i, m) in self.monitors.clone().iter().enumerate() {
             let Source::Monitor { w: mw, h: mh, .. } = m else {
                 continue;
             };
@@ -2776,8 +2951,7 @@ impl App {
                                         .on_hover_text("Gera um link novo e derruba quem está com o antigo")
                                         .clicked()
                                     {
-                                        self.stop();
-                                        self.start();
+                                        self.restart_current();
                                     }
                                 });
                             }
@@ -3197,20 +3371,32 @@ impl App {
                 }
                 for u in threads {
                     let name = st.name_of(&u);
-                    let r = channel_row(ui, self.dm.as_ref() == Some(&u) && !self.friends, "@", &name);
+                    let u_cnt = self.unread_dm.get(&u).copied().unwrap_or(0);
+                    let r = channel_row_badge(
+                        ui,
+                        self.dm.as_ref() == Some(&u) && !self.friends,
+                        "@",
+                        &name,
+                        u_cnt,
+                    );
                     if r.clicked() {
                         self.open_dm(&u);
                     }
                     let m = st.members.iter().find(|m| m.uid == u).cloned();
-                    r.context_menu(|ui| self.person_menu(ui, st, &u, m.as_ref()));
+                    r.context_menu(|ui| self.person_menu(ui, st, &u, m.as_ref(), false));
                 }
                 ui.add_space(12.0);
                 ui.label(muted("Canais de texto", 12.0).color(DIM));
                 for c in info.channels.iter().filter(|c| !c.voice) {
                     let here = self.sel_ch == c.id && self.dm.is_none() && !self.friends;
-                    let r = channel_row(ui, here, "#", &c.name);
+                    let u_cnt = self.unread_ch.get(&c.id).copied().unwrap_or(0);
+                    let r = channel_row_badge(ui, here, "#", &c.name, u_cnt);
                     if r.clicked() {
+                        if self.sel_ch != c.id || self.dm.is_some() || self.friends || self.stage {
+                            self.playing = None;
+                        }
                         self.sel_ch = c.id;
+                        self.unread_ch.remove(&c.id);
                         (self.dm, self.friends, self.stage) = (None, false, false);
                     }
                     r.context_menu(|ui| self.channel_menu(ui, c, false));
@@ -3284,7 +3470,9 @@ impl App {
                             }
                         }
                         let m = m.clone();
-                        r.context_menu(|ui| self.person_menu(ui, st, &m.uid.clone(), Some(&m)));
+                        r.context_menu(|ui| {
+                            self.person_menu(ui, st, &m.uid.clone(), Some(&m), false)
+                        });
                     }
                 }
             });
@@ -3293,6 +3481,7 @@ impl App {
     /// Our own share `i` in the middle of the server (its preview), without leaving the server.
     fn show_mine(&mut self, i: usize) {
         if i < self.sessions.len() {
+            self.playing = None;
             self.show_share(i);
             self.sessions[i].set_preview(true);
             self.stage_mine = Some(i);
@@ -3327,6 +3516,10 @@ impl App {
     }
 
     fn open_dm(&mut self, uid: &str) {
+        if self.dm.as_deref() != Some(uid) {
+            self.playing = None;
+        }
+        self.unread_dm.remove(uid);
         self.card = None;
         self.dm = Some(uid.to_string());
         (self.friends, self.stage, self.editing) = (false, false, None);
@@ -3634,7 +3827,10 @@ impl App {
                 ),
             };
         }
-        if let Some(err) = p.and_then(|p| p.error.clone()) {
+        if let Some(err) = p
+            .and_then(|p| p.error.clone())
+            .or_else(|| mine.and_then(|c| c.1.as_ref()).and_then(|c| c.error()))
+        {
             ui.label(RichText::new(err).size(12.0).color(WARN));
         }
         let r = r
@@ -3930,6 +4126,9 @@ impl App {
         if mic || out {
             crate::audio::set_devices(&self.cfg.mic_device, &self.cfg.out_device);
             self.cfg.save();
+            if out {
+                crate::sounds::reset_output();
+            }
             if let (true, Some(v)) = (mic, &self.voice) {
                 v.reopen_mic();
             }
@@ -4171,20 +4370,25 @@ impl App {
         }
     }
 
-    /// Someone's menu (right click on them anywhere): profile, their screens, DM, friendship,
-    /// volume, mute for us, server mute (host), block.
+    /// Someone's menu (right click on them anywhere, or inside `card_window` when `in_card`):
+    /// profile, their screens, DM, friendship, volume, mute for us, host moderation, block.
     fn person_menu(
         &mut self,
         ui: &mut egui::Ui,
         st: &voice::State,
         uid: &str,
         m: Option<&voice::Member>,
+        in_card: bool,
     ) {
         ui.set_min_width(220.0);
         let name = m.map(|m| m.name.clone()).unwrap_or_else(|| st.name_of(uid));
-        ui.label(sb(&name, 14.0));
+        if !in_card {
+            ui.label(sb(&name, 14.0));
+        }
         if let Some(m) = m {
-            ui.label(muted(status_label(&m.st), 11.5).color(status_color(&m.st)));
+            if !in_card {
+                ui.label(muted(status_label(&m.st), 11.5).color(status_color(&m.st)));
+            }
             if !m.bio.is_empty() {
                 ui.add(egui::Label::new(muted(&m.bio, 12.0)).wrap());
             }
@@ -4192,7 +4396,11 @@ impl App {
                 let t = format!("{I_BROADCAST}  Assistir a tela {} · {n} assistindo", k + 1);
                 if ui.add(egui::Button::new(rich(&t, 13.0, TX))).clicked() {
                     self.watch_stream(ui.ctx(), link.clone());
-                    ui.close();
+                    if in_card {
+                        self.card = None;
+                    } else {
+                        ui.close();
+                    }
                 }
             }
         }
@@ -4203,14 +4411,16 @@ impl App {
             return;
         }
         ui.separator();
-        if ui.button("\u{E8BD}  Ver perfil").clicked() {
+        if !in_card && ui.button("\u{E8BD}  Ver perfil").clicked() {
             self.card = Some(uid.to_string());
             ui.close();
         }
         let blocked = st.rel.bl.iter().any(|b| b == uid);
         if !blocked && ui.button("Mensagem direta").clicked() {
             self.open_dm(uid);
-            ui.close();
+            if !in_card {
+                ui.close();
+            }
         }
         let (fr, inc, out) = (
             st.rel.fr.iter().any(|x| x == uid),
@@ -4226,7 +4436,11 @@ impl App {
             };
             if ui.button(label).clicked() {
                 self.voice.as_ref().unwrap().friend(a, uid);
-                ui.close();
+                if in_card {
+                    self.card = None;
+                } else {
+                    ui.close();
+                }
             }
         }
         if m.is_some_and(|m| m.vc.is_some()) || self.cfg.gains.contains_key(uid) {
@@ -4265,6 +4479,31 @@ impl App {
             {
                 self.voice.as_ref().unwrap().server_mute(uid, on);
             }
+            if ui
+                .button(RichText::new("Expulsar do servidor").color(WARN))
+                .on_hover_text("Desconecta essa pessoa agora (ela pode entrar de novo com o convite)")
+                .clicked()
+            {
+                self.voice.as_ref().unwrap().kick(uid);
+                if in_card {
+                    self.card = None;
+                } else {
+                    ui.close();
+                }
+            }
+            let is_banned = st.banned.iter().any(|x| x == uid);
+            if ui
+                .button(RichText::new(if is_banned { "Desbanir do servidor" } else { "Banir do servidor" }).color(LIVE))
+                .on_hover_text("Expulsa e impede de entrar novamente até você desbanir")
+                .clicked()
+            {
+                self.voice.as_ref().unwrap().ban(uid, !is_banned);
+                if in_card {
+                    self.card = None;
+                } else {
+                    ui.close();
+                }
+            }
         }
         ui.separator();
         let label = if blocked { "Desbloquear" } else { "Bloquear" };
@@ -4277,11 +4516,17 @@ impl App {
             if !blocked && self.dm.as_deref() == Some(uid) {
                 self.dm = None;
             }
-            ui.close();
+            if in_card {
+                self.card = None;
+            } else {
+                ui.close();
+            }
         }
         if ui.button("Copiar ID").clicked() {
             ui.ctx().copy_text(uid.to_string());
-            ui.close();
+            if !in_card {
+                ui.close();
+            }
         }
     }
 
@@ -4370,7 +4615,13 @@ impl App {
                 .on_hover_text(if mic_off { "Ligar microfone" } else { "Mutar microfone" })
                 .clicked()
             {
-                v.muted.store(!mic_off, relaxed);
+                let next_muted = !mic_off;
+                v.muted.store(next_muted, relaxed);
+                // Unmuting while deafened also undeafens so you don't talk without hearing.
+                if !next_muted && self.deaf {
+                    self.deaf = false;
+                    v.set_volume(self.cfg.volume);
+                }
                 self.sound(if mic_off { Sound::Unmute } else { Sound::Mute });
             }
             let deaf = self.deaf;
@@ -4379,8 +4630,14 @@ impl App {
                 .clicked()
             {
                 self.deaf = !deaf;
-                v.set_volume(if deaf { self.cfg.volume } else { 0.0 });
-                v.muted.store(!deaf, relaxed);
+                if self.deaf {
+                    self.muted_before_deaf = mic_off;
+                    v.set_volume(0.0);
+                    v.muted.store(true, relaxed);
+                } else {
+                    v.set_volume(self.cfg.volume);
+                    v.muted.store(self.muted_before_deaf, relaxed);
+                }
                 self.sound(if deaf { Sound::Undeafen } else { Sound::Deafen });
             }
             if vc_name.is_some() {
@@ -4568,14 +4825,18 @@ impl App {
                     if r.clicked() && !m.uid.is_empty() {
                         self.card = Some(m.uid.clone());
                     }
-                    r.context_menu(|ui| self.person_menu(ui, st, &m.uid, Some(m)));
+                    r.context_menu(|ui| self.person_menu(ui, st, &m.uid, Some(m), false));
                 }
-                // Friends who aren't here now.
+                // Friends who aren't visible in the online list right now.
                 let away: Vec<&String> = st
                     .rel
                     .fr
                     .iter()
-                    .filter(|u| !st.members.iter().any(|m| m.uid == **u && m.st != "inv"))
+                    .filter(|u| {
+                        !st.members
+                            .iter()
+                            .any(|m| m.uid == **u && (m.st != "inv" || m.vc.is_some()))
+                    })
                     .collect();
                 if !away.is_empty() {
                     ui.add_space(6.0);
@@ -4587,7 +4848,7 @@ impl App {
                     if r.clicked() {
                         self.open_dm(u);
                     }
-                    r.context_menu(|ui| self.person_menu(ui, st, u, None));
+                    r.context_menu(|ui| self.person_menu(ui, st, u, None, false));
                 }
             });
     }
@@ -4767,7 +5028,7 @@ impl App {
             ui.label(muted(status_label(s), 12.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let more = ui.add(egui::Button::new(icon("\u{E712}", 15.0, MUT)).frame(false)).on_hover_text("Mais");
-                egui::Popup::menu(&more).show(|ui| self.person_menu(ui, st, uid, m.as_ref()));
+                egui::Popup::menu(&more).show(|ui| self.person_menu(ui, st, uid, m.as_ref(), false));
             });
         });
         ui.separator();
@@ -4800,9 +5061,14 @@ impl App {
         }
     }
 
-    /// Attach button, text field, uploads; Enter sends.
+    /// Attach button, text field, uploads; Enter sends. Drafts are kept per channel / DM.
     fn composer(&mut self, ui: &mut egui::Ui, dest: &voice::Dest, hint: &str) {
         self.upload_status(ui);
+        let dkey = match dest {
+            voice::Dest::Ch(id) => format!("ch:{id}"),
+            voice::Dest::Dm(u) => format!("dm:{u}"),
+        };
+        let mut draft = self.drafts.remove(&dkey).unwrap_or_default();
         let mut pick = false;
         let r = ui
             .horizontal(|ui| {
@@ -4817,7 +5083,7 @@ impl App {
                     .on_hover_text("Enviar foto, GIF, vídeo ou documento (até 25 MB). Também dá para arrastar para cá.")
                     .clicked();
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.draft)
+                    egui::TextEdit::singleline(&mut draft)
                         .hint_text(hint)
                         .char_limit(crate::community::MAX_TEXT)
                         .desired_width(f32::INFINITY)
@@ -4839,16 +5105,19 @@ impl App {
         if let Some(v) = &self.voice {
             for (k, path) in files.into_iter().enumerate() {
                 // The typed text goes with the first file.
-                let text = if k == 0 { std::mem::take(&mut self.draft) } else { String::new() };
+                let text = if k == 0 { std::mem::take(&mut draft) } else { String::new() };
                 v.send_file(dest.clone(), path, text);
             }
         }
         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             if let Some(v) = &self.voice {
-                v.post(dest, &self.draft);
+                v.post(dest, &draft);
             }
-            self.draft.clear();
+            draft.clear();
             r.request_focus();
+        }
+        if !draft.is_empty() {
+            self.drafts.insert(dkey, draft);
         }
     }
 
@@ -4870,7 +5139,11 @@ impl App {
             if grouped {
                 ui.add_space(46.0);
             } else {
-                let av = st.members.iter().find(|x| x.uid == m.uid).and_then(|x| x.av.clone());
+                let av = if m.uid == st.uid {
+                    self.voice.as_ref().and_then(|v| v.profile().av)
+                } else {
+                    st.members.iter().find(|x| x.uid == m.uid).and_then(|x| x.av.clone())
+                };
                 self.face(ui, &m.name, av.as_ref(), 36.0);
                 ui.add_space(4.0);
             }
@@ -5279,7 +5552,7 @@ impl App {
                 });
             });
             ui.separator();
-            self.person_menu(ui, st, &uid, m.as_ref());
+            self.person_menu(ui, st, &uid, m.as_ref(), true);
         });
         if !open {
             self.card = None;
@@ -5293,6 +5566,8 @@ impl App {
             return;
         };
         let mut open = self.show_settings;
+        let mut rotate = false;
+        let mut unban: Option<String> = None;
         dialog(ctx, "Configurações do servidor", &mut open, 460.0)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
@@ -5308,6 +5583,31 @@ impl App {
                         }
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.label(muted("Convite vazou? Gere um novo (invalida o anterior).", 12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ghost(ui, "Gerar novo convite", 28.0).clicked() {
+                            rotate = true;
+                        }
+                    });
+                });
+                let banned = com.lock().unwrap().banned.clone();
+                if !banned.is_empty() {
+                    ui.separator();
+                    ui.label(sb(format!("Banidos ({})", banned.len()), 13.5));
+                    let names = com.lock().unwrap().names.clone();
+                    for u in banned {
+                        ui.horizontal(|ui| {
+                            let n = names.get(&u).cloned().unwrap_or_else(|| format!("#{u}"));
+                            ui.label(format!("{n} ({u})"));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ghost(ui, "Desbanir", 26.0).clicked() {
+                                    unban = Some(u.clone());
+                                }
+                            });
+                        });
+                    }
+                }
                 ui.separator();
                 ui.label(sb("Canais", 13.5));
                 let channels = com.lock().unwrap().channels.clone();
@@ -5395,6 +5695,18 @@ impl App {
                 }
             });
         self.show_settings = open;
+        if let Some(u) = unban {
+            if let Some(v) = &self.voice {
+                v.ban(&u, false);
+            } else {
+                let mut c = com.lock().unwrap();
+                c.banned.retain(|x| x != &u);
+                c.save();
+            }
+        }
+        if rotate {
+            self.rotate_server_invite(ctx);
+        }
     }
 
     fn watch_stream(&mut self, ctx: &egui::Context, link: String) {
@@ -5622,7 +5934,7 @@ impl App {
             );
             b.spacing_mut().item_spacing.x = 10.0;
             b.label(icon(
-                if self.cfg.volume == 0.0 { "\u{E74F}" } else { "\u{E767}" },
+                if self.cfg.stream_volume == 0.0 { "\u{E74F}" } else { "\u{E767}" },
                 16.0,
                 TX,
             ));
@@ -5630,13 +5942,16 @@ impl App {
             // Narrow player (inside the server): icon-only buttons and a shorter volume bar.
             let narrow = bar.width() < 760.0;
             b.spacing_mut().slider_width = if narrow { 80.0 } else { 140.0 };
-            let mut vol = self.cfg.volume * 100.0;
-            if b.add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false))
-                .on_hover_text("Volume")
-                .changed()
-            {
-                self.cfg.volume = vol / 100.0;
-                w.set_volume(self.cfg.volume);
+            let mut vol = self.cfg.stream_volume * 100.0;
+            let vr = b
+                .add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false))
+                .on_hover_text("Volume da transmissão");
+            if vr.changed() {
+                self.cfg.stream_volume = vol / 100.0;
+                w.set_volume(self.cfg.stream_volume);
+            }
+            if vr.drag_stopped() {
+                self.cfg.save();
             }
             if !narrow {
                 if let Some(n) = self.stream_name(&s.link) {
