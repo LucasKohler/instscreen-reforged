@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use str0m::bwe::{Bitrate, BweKind};
+use str0m::bwe::BweKind;
 use str0m::change::SdpOffer;
 use str0m::format::Codec;
 use str0m::media::{MediaKind, MediaTime, Mid, Pt};
@@ -276,19 +276,14 @@ impl Hub {
             JoinGuard(&self.joining, true)
         };
         let offer: SdpOffer = serde_json::from_str(offer_json).context("oferta SDP inválida")?;
-        let preset = *self.preset_kbps.lock().unwrap();
-        // Give the pacer 2x headroom so IDR keyframes flush in ~15 ms instead of ~200 ms, while
-        // keeping minimum at ZERO so static desktop scenes don't spam padding.
-        let pacer_kbps = (preset.saturating_mul(2)).max(12_000) as u64;
+        // No BWE: its pacer queues up to ~2 s when the encoder overshoots the estimate. We prefer loss to lag.
         let mut rtc = RtcConfig::new()
             .clear_codecs()
             .enable_h264(true)
             .enable_opus(true, false)
-            .enable_bwe(Some(Bitrate::kbps(pacer_kbps)))
+            .enable_bwe(None)
             .set_stats_interval(Some(Duration::from_secs(1)))
             .build(Instant::now());
-        rtc.bwe()
-            .set_bitrate(Bitrate::ZERO, Bitrate::kbps(pacer_kbps));
 
         let sockets = gather_candidates(&mut rtc)?;
         let answer = rtc
