@@ -27,7 +27,7 @@ pub const DEFAULT_BROKERS: [&str; 3] = [
     "wss://broker.hivemq.com:8884/mqtt",
     "wss://test.mosquitto.org:8081/mqtt",
 ];
-pub const DEFAULT_VIEWER_URL: &str = "https://eduardotai.github.io/instscreen/";
+pub const DEFAULT_VIEWER_URL: &str = "https://instscreen.com.br/";
 
 #[derive(Clone, Debug)]
 pub struct RelayConfig {
@@ -691,7 +691,6 @@ mod tests {
         let k = key_for("abc");
         assert_eq!(k.len(), 32);
     }
-
     #[test]
     fn v2_aad_and_daily_topics() {
         let k = key_for("tok123");
@@ -704,5 +703,17 @@ mod tests {
         assert_eq!(open_aad(&k, t1.as_bytes(), &sealed).as_deref(), Some(&b"offer"[..]));
         assert!(open_aad(&k, t2.as_bytes(), &sealed).is_none(), "wrong topic AAD must fail");
         assert!(open(&k, &sealed).is_none(), "missing AAD must fail");
+    }
+    #[test]
+    fn default_share_link_uses_custom_domain() {
+        let cfg = RelayConfig::default();
+        let room = Room {
+            id: "sala".into(),
+            token: "segredo".into(),
+        };
+        assert_eq!(
+            cfg.link(&room),
+            "https://instscreen.com.br/#s=sala&t=segredo"
+        );
     }
 }
