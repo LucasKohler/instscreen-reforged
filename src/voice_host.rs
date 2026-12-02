@@ -941,7 +941,16 @@ mod tests {
             id: "abc".into(),
             token: "xyz".into(),
         };
-        match crate::viewer::parse_link(&code(&room)).unwrap() {
+        let invite = code(&room);
+        assert_eq!(
+            invite,
+            "https://instscreen.com.br/servidor.html#s=abc&t=xyz"
+        );
+        assert_eq!(
+            code_with_url(&room, ""),
+            "https://instscreen.com.br/servidor.html#s=abc&t=xyz"
+        );
+        match crate::viewer::parse_link(&invite).unwrap() {
             crate::viewer::Link::Internet { room, token } => {
                 assert_eq!((room, token), ("abc".into(), "xyz".into()))
             }
