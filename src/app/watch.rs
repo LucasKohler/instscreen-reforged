@@ -15,7 +15,7 @@ use crate::viewer::{Phase, Watch};
 use crate::voice;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum WatchLayout {
+pub(crate) enum WatchLayout {
     /// Responsive grid showing every watched screen simultaneously (no switching needed).
     Grid,
     /// One focused screen large + scrollable strip of the remaining screens.
