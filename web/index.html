@@ -2,10 +2,41 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
+<script>
+(function () {
+  var p = new URLSearchParams(location.hash.slice(1));
+  var landing = !(p.get("t") || p.get("s"));
+  document.documentElement.dataset.mode = landing ? "landing" : "viewer";
+  if (landing) {
+    document.title = "instScreen — manda a tela, o jogo continua";
+    document.write('<link rel="preload" href="fonts/archivo-semiexpanded-bold.woff2" as="font" type="font/woff2" crossorigin>');
+  }
+})();
+</script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>instScreen</title>
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#1B1E22">
+<meta name="description" content="Compartilhe a tela com os amigos em um link. App grátis de código aberto para Windows: quem transmite usa o PC, quem assiste abre o navegador. Sem conta.">
+<link rel="canonical" href="https://instscreen.com.br/">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta property="og:site_name" content="instScreen">
+<meta property="og:title" content="instScreen — manda a tela, o jogo continua">
+<meta property="og:description" content="Compartilhe a tela com os amigos em um link. App grátis de código aberto para Windows. Sem conta, sem servidor de vídeo.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://instscreen.com.br/">
+<meta property="og:locale" content="pt_BR">
+<meta property="og:image" content="https://eduardotai.github.io/instscreen/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="instScreen: manda a tela. O jogo continua.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="instScreen — manda a tela, o jogo continua">
+<meta name="twitter:description" content="Compartilhe a tela com os amigos em um link. App grátis de código aberto para Windows.">
+<meta name="twitter:image" content="https://eduardotai.github.io/instscreen/og.png">
 <style>
 /* tokens: keep in sync with src/app.rs ("Sala de Controle") */
 :root{--bg:#141619;--side:#1B1E22;--s1:#1B1E22;--s2:#24282E;--s3:#30353C;--sel:#382E1B;--line:#2E3238;--tx:#EEEBE4;--mut:#A3A09A;--dim:#6E6C68;--acc:#F5B23D;--acc-hi:#FFD27A;--ink:#1C1406;--live:#FF4B3E;--ok:#4FD69C;--warn:#FFB547}
@@ -68,9 +99,230 @@ input[type=range]{accent-color:var(--acc)}
 .err h1{color:#FF8F86}
 [hidden]{display:none!important}
 @media (max-width:600px){.card h1{font-size:25px}.screen{min-height:0;padding:22px 14px}.bar .btn:not(.icon){padding:0 11px}}
+
+html[data-mode="viewer"] #landing{display:none!important}
+html[data-mode="landing"] #viewer{display:none!important}
+html:not([data-mode]) #landing{display:none!important}
 </style>
+<script>
+if (document.documentElement.dataset.mode === "landing") {
+  document.write('<link rel="stylesheet" href="landing.css">');
+}
+</script>
 </head>
 <body>
+<div id="landing">
+  <a class="lp-skip" href="#lp-main">Pular para o conteúdo</a>
+  <div class="lp-aurora" aria-hidden="true"><span class="a"></span><span class="b"></span><span class="c"></span></div>
+  <div class="lp-noise" aria-hidden="true"></div>
+
+  <svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true">
+    <symbol id="lp-mark" viewBox="0 0 32 32">
+      <rect width="32" height="32" rx="8" fill="#F5B23D"/>
+      <rect x="7.5" y="7.5" width="17" height="11.5" rx="2" fill="none" stroke="#1C1406" stroke-width="2.4"/>
+      <path d="M12.2 23.8h7.6" stroke="#1C1406" stroke-width="2.4" stroke-linecap="round"/>
+    </symbol>
+  </svg>
+
+  <header class="lp-nav">
+    <a class="lp-brand" href="#">
+      <img src="logo.png" alt="instScreen" width="152" height="45">
+    </a>
+    <nav class="lp-links" aria-label="Seções">
+      <a class="lp-hide-sm" href="#por-que">Por que</a>
+      <a class="lp-hide-sm" href="#numeros">Números</a>
+      <a href="https://github.com/eduardotai/instscreen" rel="noopener">GitHub</a>
+      <a class="lp-btn lp-btn-primary lp-btn-sm" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Baixar</a>
+    </nav>
+  </header>
+
+  <main id="lp-main">
+    <div class="lp-wrap">
+      <section class="lp-hero">
+        <div>
+          <p class="lp-kicker"><i></i> Grátis · Windows · código aberto</p>
+          <h1>Manda a tela.<br><em>O jogo continua.</em></h1>
+          <p class="lp-lead">App no Windows. Link no navegador. Sem conta.</p>
+          <div class="lp-cta-row">
+            <a class="lp-btn lp-btn-primary lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 4v12M7 11l5 5 5-5"/><path d="M5 20h14"/></svg>
+              Baixar para Windows
+            </a>
+            <a class="lp-btn lp-btn-lg lp-btn-ghost" href="https://github.com/eduardotai/instscreen" rel="noopener">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.1-1.47-1.1-1.47-.9-.62.07-.6.07-.6 1 .07 1.52 1.03 1.52 1.03.9 1.52 2.34 1.08 2.91.83.09-.66.35-1.08.63-1.33-2.22-.25-4.56-1.11-4.56-4.95 0-1.1.39-1.99 1.03-2.69-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02A9.56 9.56 0 0 1 12 6.8c.85 0 1.7.11 2.5.32 1.9-1.29 2.74-1.02 2.74-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.6 1.03 2.69 0 3.85-2.34 4.7-4.57 4.95.36.31.68.92.68 1.86v2.76c0 .26.18.58.69.48A10 10 0 0 0 12 2z"/></svg>
+              Ver no GitHub
+            </a>
+          </div>
+          <p class="lp-cta-note"><strong>.exe</strong> · Windows 10+ · <strong data-release>v0.8.0</strong> · MIT</p>
+          <ol class="lp-steps-inline">
+            <li class="lp-step"><b>1</b><p>Baixa</p></li>
+            <li class="lp-step"><b>2</b><p>Compartilha</p></li>
+            <li class="lp-step"><b>3</b><p>Manda o link</p></li>
+          </ol>
+        </div>
+
+        <div class="lp-scene" aria-hidden="true">
+          <div class="lp-float two"><span class="lp-av" style="background:#7fb4ff">R</span> Rafa abriu o link</div>
+          <div class="lp-win lp-app">
+            <div class="lp-app-bar">
+              <svg width="18" height="18" viewBox="0 0 32 32"><use href="#lp-mark"/></svg>
+              <span style="font-size:12px;font-weight:600">instScreen</span>
+              <div class="lp-tabs">
+                <span class="lp-tab on">Transmitir <i class="lp-dot"></i></span>
+                <span class="lp-tab">Assistir</span>
+                <span class="lp-tab">Servidor</span>
+              </div>
+              <span class="lp-tally"><i></i> AO VIVO 00:12:04</span>
+            </div>
+            <div class="lp-app-body">
+              <div class="lp-preview">
+                <img class="lp-game" src="game.svg" alt="">
+                <span class="lp-tag">PRÉVIA</span>
+              </div>
+              <div class="lp-rack">
+                <div>
+                  <strong>Fonte</strong>
+                  <div class="lp-src on"><i class="lp-thumb"></i> Monitor 1</div>
+                  <div class="lp-src"><i class="lp-thumb"></i> Uma janela</div>
+                </div>
+                <div>
+                  <strong>Áudio</strong>
+                  <div>Só o jogo</div>
+                </div>
+                <div>
+                  <strong>Qualidade</strong>
+                  <div>1080p60 · 6 Mbps</div>
+                </div>
+              </div>
+            </div>
+            <div class="lp-app-foot">
+              <span class="lp-timer">00:12:04</span>
+              <span class="lp-meter" title="Upload"><span></span></span>
+              <span class="lp-stop">Parar transmissão</span>
+            </div>
+          </div>
+
+          <div class="lp-win lp-browser">
+            <div class="lp-chrome">
+              <span class="lp-dots"><i></i><i></i><i></i></span>
+              <span class="lp-url">
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+                <span>instscreen.com.br/#s=···</span>
+              </span>
+            </div>
+            <div class="lp-view-head">
+              <svg width="16" height="16" viewBox="0 0 32 32"><use href="#lp-mark"/></svg>
+              instScreen
+              <span class="lp-pill"><i></i>AO VIVO</span>
+              <span style="margin-left:auto;color:var(--ok);font-size:10px">Conexão direta</span>
+            </div>
+            <div class="lp-stage">
+              <img class="lp-game" src="game.svg" alt="">
+              <div class="lp-stats">1920×1080 · 60 fps
+6.0 Mbps · H.264
+atraso ~40 ms</div>
+            </div>
+            <div class="lp-view-bar">
+              som
+              <span class="lp-meter" style="max-width:80px"><span style="width:80%"></span></span>
+              <span class="lp-friends">
+                <span class="lp-av" style="background:#f5b23d">A</span>
+                <span class="lp-av" style="background:#4fd69c">B</span>
+                <span class="lp-av" style="background:#7fb4ff">R</span>
+              </span>
+            </div>
+          </div>
+
+          <div class="lp-win lp-phone">
+            <div class="lp-notch"></div>
+            <div class="lp-view-head">
+              <svg width="14" height="14" viewBox="0 0 32 32"><use href="#lp-mark"/></svg>
+              <span class="lp-pill"><i></i>AO VIVO</span>
+            </div>
+            <div class="lp-stage">
+              <img class="lp-game" src="game.svg" alt="">
+            </div>
+          </div>
+          <div class="lp-float one"><span class="lp-av" style="background:#4fd69c">B</span> Bia está assistindo no celular</div>
+        </div>
+      </section>
+    </div>
+
+    <section class="lp-section" id="por-que">
+      <div class="lp-wrap lp-why">
+        <div>
+          <h2>O Discord cortou o Go Live.</h2>
+          <p class="lp-sub">Transmissões in-game bloqueadas no Brasil. A tela vai direto do PC — sem servidor de vídeo.</p>
+        </div>
+        <blockquote class="lp-quote">
+          “Abre aí, vou mostrar o jogo.”
+          <footer>Um link. Ninguém cria conta.</footer>
+        </blockquote>
+      </div>
+    </section>
+
+    <section class="lp-section">
+      <div class="lp-wrap">
+        <h2>O jogo fica na frente.</h2>
+        <div class="lp-grid">
+          <article class="lp-card">
+            <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="7" height="7" rx="1"/><rect x="14" y="4" width="7" height="7" rx="1"/><rect x="3" y="15" width="7" height="7" rx="1"/><rect x="14" y="15" width="7" height="7" rx="1"/></svg></div>
+            <h3>Frame na GPU</h3>
+            <p>Captura e H.264 na VRAM. Zero cópia GPU→CPU.</p>
+          </article>
+          <article class="lp-card">
+            <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div>
+            <h3>Direto, cifrado</h3>
+            <p>P2P. A chave da sala fica no <code>#</code> do link.</p>
+          </article>
+          <article class="lp-card">
+            <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg></div>
+            <h3>Sem hook</h3>
+            <p>Captura oficial do Windows. Não toca no jogo.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="lp-section" id="numeros">
+      <div class="lp-wrap">
+        <h2>Números</h2>
+        <p class="lp-sub">Um PC de dev, 1080p60. Não é qualquer jogo.</p>
+        <div class="lp-metrics">
+          <div class="lp-metric"><b>0</b><span>cópias GPU→CPU</span></div>
+          <div class="lp-metric"><b>0,4–0,9%</b><span>CPU do instScreen</span></div>
+          <div class="lp-metric"><b>0,03%</b><span>ΔFPS no proxy</span></div>
+          <div class="lp-metric"><b>13 MB</b><span>tamanho do .exe</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="lp-final">
+      <div class="lp-wrap">
+        <h2>Baixa. Manda o link.</h2>
+        <p class="lp-sub">Os amigos abrem no navegador.</p>
+        <div class="lp-cta-row">
+          <a class="lp-btn lp-btn-primary lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Baixar <span data-release>v0.8.0</span></a>
+          <a class="lp-btn lp-btn-lg lp-btn-ghost" href="https://github.com/eduardotai/instscreen" rel="noopener">Ver no GitHub</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="lp-foot lp-wrap">
+    <div>
+      <strong>instScreen</strong> · MIT License · © 2026 Eduardo Tai de Salles Rodrigues · Orbits
+    </div>
+    <nav>
+      <a href="https://github.com/eduardotai/instscreen">GitHub</a>
+      <a href="https://github.com/eduardotai/instscreen/releases/latest">Releases</a>
+      <a href="https://github.com/eduardotai/instscreen/blob/master/LICENSE">Licença</a>
+      <a href="servidor.html">Servidor no navegador</a>
+    </nav>
+  </footer>
+</div>
+
+<div id="viewer">
 <div class="wrap">
   <header>
     <div class="brand">
@@ -155,9 +407,11 @@ input[type=range]{accent-color:var(--acc)}
   </section>
 </div>
 
+</div><!-- /viewer -->
 <script src="relay.js"></script>
 <script>
 "use strict";
+if (document.documentElement.dataset.mode === "viewer") {
 const $ = id => document.getElementById(id);
 const P = new URLSearchParams(location.hash.slice(1));
 const TOKEN = P.get("t"), ROOM = P.get("s"), CUSTOM_BROKER = P.get("b");
@@ -402,6 +656,20 @@ $("vol").oninput = e => {
 $("fsBtn").onclick = () => document.fullscreenElement ? document.exitFullscreen() : $("stage").requestFullscreen();
 $("video").ondblclick = () => $("fsBtn").click();
 let idle; $("stage").onmousemove = () => { $("stage").classList.remove("idle"); clearTimeout(idle); idle = setTimeout(() => $("stage").classList.add("idle"), 2500); };
+}
+</script>
+<script>
+if (document.documentElement.dataset.mode === "landing") {
+  fetch("https://api.github.com/repos/eduardotai/instscreen/releases/latest")
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (d) {
+      if (!d || !d.tag_name) return;
+      document.querySelectorAll("[data-release]").forEach(function (el) {
+        el.textContent = d.tag_name;
+      });
+    })
+    .catch(function () {});
+}
 </script>
 </body>
 </html>

@@ -128,7 +128,8 @@ Não há `package.json` nem passo de build. A pasta `web/` é HTML/JS estático:
 
 | Arquivo | Função |
 |---|---|
-| `web/index.html` | Player da transmissão (WebRTC no navegador). |
+| `web/index.html` | Landing (sem fragmento) e player da transmissão (`#s=` / `#t=`). |
+| `web/landing.css` | Estilo da landing; só é pedido quando não há fragmento de sala. |
 | `web/servidor.html` | UI do servidor (texto + voz) para quem não instalou o app. |
 | `web/relay.js` | Sinalização MQTT-over-WebSocket, a mesma do `src/relay.rs`. |
 
@@ -216,7 +217,7 @@ Issues e PRs em [eduardotai/instscreen](https://github.com/eduardotai/instscreen
 
 1. Fork e branch a partir de `master`.
 2. App nativo: Windows + `cargo test --release --locked` (é o que o CI roda). `cargo fmt` / `clippy` ainda não estão no workflow.
-3. Páginas web: edite `web/index.html`, `web/servidor.html` e `web/relay.js`. Não há toolchain JS. O `include_str!` em `src/signal.rs` embute o HTML no `.exe` — mude os dois lados se o protocolo de sinalização mudar.
+3. Páginas web: edite `web/index.html` (landing + viewer), `web/landing.css`, `web/servidor.html` e `web/relay.js`. Não há toolchain JS. O `include_str!` em `src/signal.rs` embute o HTML no `.exe` — mude os dois lados se o protocolo de sinalização mudar. Links de compartilhamento continuam `…/#s=…&t=…` (e LAN `http://ip:porta/#t=`); o fragmento escolhe landing vs viewer no mesmo `index.html`.
 4. Métricas novas: protocolo em METRICS.md; CSVs em `bench/results/`. Não invente números no README.
 5. Backlog conhecido: [IMPROVEMENTS.md](IMPROVEMENTS.md).
 
