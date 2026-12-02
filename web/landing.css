@@ -34,6 +34,7 @@ html[data-mode="landing"] {
   --acc: #f5b23d;
   --acc-hi: #ffd27a;
   --ink: #1c1406;
+  --on-acc: #1b1e22;
   --live: #ff4b3e;
   --ok: #4fd69c;
   --warn: #ffb547;
@@ -83,14 +84,14 @@ html[data-mode="landing"] a:hover {
   top: -40px;
   z-index: 20;
   background: var(--acc);
-  color: var(--ink);
+  color: var(--on-acc);
   font-weight: 600;
   padding: 8px 12px;
   border-radius: 8px;
 }
 .lp-skip:focus {
   top: 12px;
-  color: var(--ink);
+  color: var(--on-acc);
 }
 
 .lp-aurora,
@@ -244,14 +245,31 @@ html[data-mode="landing"] a:hover {
 }
 .lp-btn-primary {
   background: var(--acc);
-  color: var(--ink);
+  color: var(--on-acc);
   border: 0;
   box-shadow: 0 10px 30px -12px rgba(245, 178, 61, 0.7);
 }
 .lp-btn-primary:hover {
   background: var(--acc-hi);
-  color: var(--ink);
+  color: var(--on-acc);
   box-shadow: 0 14px 36px -10px rgba(245, 178, 61, 0.85);
+}
+/* Beat `html[data-mode=landing] a` / `a:hover` (light text) on amber fills. */
+html[data-mode="landing"] #landing a.lp-btn-primary,
+html[data-mode="landing"] #landing a.lp-btn-primary:visited,
+html[data-mode="landing"] #landing a.lp-btn-primary:hover,
+html[data-mode="landing"] #landing a.lp-btn-primary:focus,
+html[data-mode="landing"] #landing a.lp-btn-primary:focus-visible,
+html[data-mode="landing"] #landing a.lp-btn-primary:active,
+html[data-mode="landing"] #landing .lp-links a.lp-btn-primary,
+html[data-mode="landing"] #landing .lp-links a.lp-btn-primary:hover,
+html[data-mode="landing"] #landing a.lp-skip,
+html[data-mode="landing"] #landing a.lp-skip:hover,
+html[data-mode="landing"] #landing a.lp-skip:focus {
+  color: var(--on-acc);
+}
+html[data-mode="landing"] #landing a.lp-btn-primary svg {
+  color: var(--on-acc);
 }
 .lp-btn-lg {
   height: 56px;
@@ -710,7 +728,7 @@ html[data-mode="landing"] a:hover {
   place-items: center;
   font-size: 8px;
   font-weight: 700;
-  color: var(--ink);
+  color: var(--on-acc);
   border: 1.5px solid #15181c;
   margin-left: -5px;
 }
