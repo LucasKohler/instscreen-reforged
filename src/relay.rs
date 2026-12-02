@@ -3,7 +3,7 @@
 //! only sees opaque bytes; only SDP/ICE ever travels here, never media (N7).
 //! The broker list is configurable: a future fixed-price VPS can run its own mosquitto (PRD §7.1).
 
-use aes_gcm::aead::Aead;
+use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
@@ -60,26 +60,69 @@ pub fn topic_viewer(room: &str, vid: &str) -> String {
 
 // ---------- crypto (must match web/relay.js) ----------
 
+/// Pre-expanded AES-256-GCM cipher: avoids recomputing the AES key schedule on every 10 ms voice
+/// packet or 1 KB attachment chunk.
+#[derive(Clone)]
+pub struct Cipher(Aes256Gcm);
+
+impl Cipher {
+    pub fn new(key: &[u8; 32]) -> Self {
+        Self(Aes256Gcm::new_from_slice(key).expect("32-byte key"))
+    }
+
+    pub fn seal(&self, plain: &[u8]) -> Vec<u8> {
+        let nonce_bytes: [u8; 12] = rand::random();
+        let nonce = aes_gcm::Nonce::try_from(&nonce_bytes[..]).expect("12-byte nonce");
+        let mut out = Vec::with_capacity(12 + plain.len() + 16);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend(self.0.encrypt(&nonce, plain).expect("encrypt"));
+        out
+    }
+
+    pub fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        if sealed.len() < 12 + 16 {
+            return None;
+        }
+        let nonce = aes_gcm::Nonce::try_from(&sealed[..12]).ok()?;
+        self.0.decrypt(&nonce, &sealed[12..]).ok()
+    }
+
+    #[allow(dead_code)]
+    pub fn seal_aad(&self, aad: &[u8], plain: &[u8]) -> Vec<u8> {
+        let nonce_bytes: [u8; 12] = rand::random();
+        let nonce = aes_gcm::Nonce::try_from(&nonce_bytes[..]).expect("12-byte nonce");
+        let mut out = Vec::with_capacity(12 + plain.len() + 16);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend(
+            self.0
+                .encrypt(&nonce, Payload { msg: plain, aad })
+                .expect("encrypt"),
+        );
+        out
+    }
+
+    #[allow(dead_code)]
+    pub fn open_aad(&self, aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+        if sealed.len() < 12 + 16 {
+            return None;
+        }
+        let nonce = aes_gcm::Nonce::try_from(&sealed[..12]).ok()?;
+        self.0
+            .decrypt(&nonce, Payload { msg: &sealed[12..], aad })
+            .ok()
+    }
+}
+
 pub fn key_for(token: &str) -> [u8; 32] {
     Sha256::digest(format!("instscreen-v1:{token}").as_bytes()).into()
 }
 
 pub fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
-    let cipher = Aes256Gcm::new_from_slice(key).expect("32-byte key");
-    let nonce_bytes: [u8; 12] = rand::random();
-    let nonce = aes_gcm::Nonce::try_from(&nonce_bytes[..]).expect("12-byte nonce");
-    let mut out = nonce_bytes.to_vec();
-    out.extend(cipher.encrypt(&nonce, plain).expect("encrypt"));
-    out
+    Cipher::new(key).seal(plain)
 }
 
 pub fn open(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
-    if sealed.len() < 12 + 16 {
-        return None;
-    }
-    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
-    let nonce = aes_gcm::Nonce::try_from(&sealed[..12]).ok()?;
-    cipher.decrypt(&nonce, &sealed[12..]).ok()
+    Cipher::new(key).open(sealed)
 }
 
 fn now_secs() -> u64 {

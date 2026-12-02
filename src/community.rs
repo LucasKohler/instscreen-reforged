@@ -366,13 +366,20 @@ impl Community {
         if cfg!(test) {
             return; // tests never touch the real server file
         }
+        self.clone().save_owned();
+    }
+
+    /// Saves an already-owned snapshot without cloning the entire history a second time.
+    pub fn save_owned(mut self) {
+        if cfg!(test) {
+            return; // tests never touch the real server file
+        }
         let Some(p) = path() else { return };
         let Some(protected) = dpapi(self.token.as_bytes(), true) else {
             return; // never write the token in clear
         };
-        let mut disk = self.clone();
-        disk.token_dpapi = hex(&protected);
-        let Ok(bytes) = serde_json::to_vec(&disk) else {
+        self.token_dpapi = hex(&protected);
+        let Ok(bytes) = serde_json::to_vec(&self) else {
             return;
         };
         if let Some(dir) = p.parent() {

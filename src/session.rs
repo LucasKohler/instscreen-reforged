@@ -24,6 +24,9 @@ pub struct SessionConfig {
     pub http_port: u16,
     pub relay: Option<crate::signal::RelayConfig>,
     pub stats_csv: Option<String>,
+    pub cursor: bool,
+    /// Instant Replay ring buffer length in seconds (0 = disabled).
+    pub replay_secs: u32,
 }
 
 pub struct Room {
@@ -63,10 +66,14 @@ pub struct Session {
     /// The preview decoder needs a keyframe (just turned on, or it lost a frame).
     preview_kf: Arc<AtomicBool>,
     preview_tx: PreviewTx,
+    /// Zero-cost Instant Replay ring buffer of already-encoded H.264 frames.
+    pub replay: Option<crate::replay::ReplayBuffer>,
+    _timer: crate::prio::HighResTimer,
 }
 
 impl Session {
     pub fn start(gpu: Arc<Gpu>, cfg: SessionConfig) -> Result<Self> {
+        let timer = crate::prio::HighResTimer::acquire();
         let encoder: Arc<OnceLock<Arc<Encoder>>> = Arc::new(OnceLock::new());
         let e2 = encoder.clone();
         let hub = Hub::new(
@@ -87,13 +94,18 @@ impl Session {
         );
         let preview_tx: PreviewTx = Arc::new(Mutex::new(None));
         let (on, kf, ptx_slot) = (preview_on.clone(), preview_kf.clone(), preview_tx.clone());
-        let pipeline = VideoPipeline::start(gpu, &cfg.source, cfg.preset, move |f| {
-            h2.send_video(&f.data, f.capture_time);
+        let replay_slot: Arc<OnceLock<crate::replay::ReplayBuffer>> = Arc::new(OnceLock::new());
+        let replay_cb = replay_slot.clone();
+        let pipeline = VideoPipeline::start(gpu, &cfg.source, cfg.preset, cfg.cursor, move |f| {
+            h2.send_video(f.data.clone(), f.capture_time, f.keyframe);
+            if let Some(rb) = replay_cb.get() {
+                rb.push(f.data.clone(), f.capture_time, f.keyframe);
+            }
             if on.load(Relaxed)
                 && let Ok(mut guard) = ptx_slot.lock()
                 && let Some(ptx) = guard.as_ref()
             {
-                match ptx.try_send(f.data.as_slice().into()) {
+                match ptx.try_send(f.data.clone()) {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => kf.store(true, Relaxed),
                     Err(TrySendError::Disconnected(_)) => {
@@ -107,6 +119,16 @@ impl Session {
         let _ = encoder.set(pipeline.encoder.clone());
         let encoder_name = pipeline.encoder.name.clone();
         let out_size = (pipeline.out_w, pipeline.out_h);
+        let replay = (cfg.replay_secs > 0).then(|| {
+            let rb = crate::replay::ReplayBuffer::new(
+                cfg.replay_secs,
+                pipeline.out_w,
+                pipeline.out_h,
+                cfg.preset.fps,
+            );
+            let _ = replay_slot.set(rb.clone());
+            rb
+        });
 
         let audio = match crate::audio::AudioCapture::start(cfg.audio.clone(), hub.clone()) {
             Ok(a) => a,
@@ -148,6 +170,7 @@ impl Session {
             "A janela transmitida foi fechada."
         };
         let initial_kbps = cfg.preset.kbps;
+        let base_fps = cfg.preset.fps.max(1);
         let control = {
             let (hub, pipeline, stopped, stop_signal, end_reason, last, preview_kf) = (
                 hub.clone(),
@@ -171,6 +194,9 @@ impl Session {
                         }
                     };
                     let mut current = initial_kbps;
+                    let mut cur_fps = base_fps;
+                    let mut low_bw_streak = 0u32;
+                    let mut high_bw_streak = 0u32;
                     while !stopped.load(Relaxed) {
                         let (lock, cv) = &*stop_signal;
                         let g = lock.lock().unwrap();
@@ -190,6 +216,28 @@ impl Session {
                         if (target as i64 - current as i64).unsigned_abs() * 10 > current as u64 {
                             p.encoder.set_bitrate(target.saturating_mul(1000));
                             current = target;
+                        }
+                        // Adaptive FPS fallback: under sustained heavy congestion (<2 Mbps), drop
+                        // 60 -> 30 fps so each frame keeps 2x bits/pixel instead of turning blocky.
+                        if base_fps > 30 {
+                            if target < 2000 {
+                                low_bw_streak += 1;
+                                high_bw_streak = 0;
+                                if low_bw_streak >= 3 && cur_fps > 30 {
+                                    cur_fps = 30;
+                                    p.set_fps(30);
+                                }
+                            } else if target >= 2800 {
+                                high_bw_streak += 1;
+                                low_bw_streak = 0;
+                                if high_bw_streak >= 4 && cur_fps != base_fps {
+                                    cur_fps = base_fps;
+                                    p.set_fps(base_fps);
+                                }
+                            } else {
+                                low_bw_streak = 0;
+                                high_bw_streak = 0;
+                            }
                         }
                         let snap = sampler.sample(&p.stats, p.dropped(), hub.len(), current);
                         *last.lock().unwrap() = snap;
@@ -221,7 +269,15 @@ impl Session {
             preview_on,
             preview_kf,
             preview_tx,
+            replay,
+            _timer: timer,
         })
+    }
+
+    pub fn set_cursor(&self, on: bool) {
+        if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
+            p.set_cursor(on);
+        }
     }
 
     pub fn preview_on(&self) -> bool {
@@ -230,10 +286,14 @@ impl Session {
 
     /// Watch our own stream (decodes it locally; lazy-started on demand to spare GPU/RAM).
     pub fn set_preview(&self, on: bool) {
+        self.set_preview_repaint(on, Arc::new(|| {}));
+    }
+
+    pub fn set_preview_repaint(&self, on: bool, repaint: crate::viewer::Repaint) {
         if on {
             let mut slot = self.preview_tx.lock().unwrap();
             if slot.is_none() {
-                let (ptx, prx) = std::sync::mpsc::sync_channel::<Arc<[u8]>>(4);
+                let (ptx, prx) = std::sync::mpsc::sync_channel::<Arc<[u8]>>(2);
                 let (frame, kf) = (self.preview.clone(), self.preview_kf.clone());
                 if std::thread::Builder::new()
                     .name("instscreen-preview".into())
@@ -242,7 +302,7 @@ impl Session {
                             prx,
                             frame,
                             Default::default(),
-                            Arc::new(|| {}),
+                            repaint,
                             kf,
                         )
                     })

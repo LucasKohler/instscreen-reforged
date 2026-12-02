@@ -67,6 +67,19 @@ pub struct AppConfig {
     pub dm_requests: bool,
     /// People whose DM request we accepted.
     pub dm_ok: Vec<String>,
+    /// Capture mouse cursor on screen shares.
+    pub cursor: bool,
+    /// Zero-cost Instant Replay buffer in seconds (0 = disabled).
+    pub replay_secs: u32,
+    /// Voice noise gate RMS threshold (0.0 = always open; ~0.008 = clean default).
+    pub vad_threshold: f32,
+    /// Push-to-Talk mode + Win32 virtual key code (default 'V' = 0x56).
+    pub ptt_mode: bool,
+    pub ptt_vk: u32,
+    /// Microphone input gain (0.0..=3.0).
+    pub mic_gain: f32,
+    /// Bookmarked Squad Rooms: (display name, invite code).
+    pub saved_servers: Vec<(String, String)>,
 }
 
 impl Default for AppConfig {
@@ -102,6 +115,13 @@ impl Default for AppConfig {
             muted_for_me: vec![],
             dm_requests: false,
             dm_ok: vec![],
+            cursor: true,
+            replay_secs: 30,
+            vad_threshold: 0.008,
+            ptt_mode: false,
+            ptt_vk: 0x56, // 'V'
+            mic_gain: 1.0,
+            saved_servers: vec![],
         }
     }
 }
@@ -162,6 +182,21 @@ impl AppConfig {
             c.http_port.min(65520)
         };
         c.custom_kbps = c.custom_kbps.min(50_000);
+        c.replay_secs = c.replay_secs.min(120);
+        c.vad_threshold = if c.vad_threshold.is_finite() {
+            c.vad_threshold.clamp(0.0, 0.25)
+        } else {
+            0.008
+        };
+        c.mic_gain = if c.mic_gain.is_finite() {
+            c.mic_gain.clamp(0.0, 3.0)
+        } else {
+            1.0
+        };
+        if c.ptt_vk == 0 {
+            c.ptt_vk = 0x56;
+        }
+        c.saved_servers.truncate(16);
         c.gains.values_mut().for_each(|g| {
             *g = if g.is_finite() { g.clamp(0.0, 2.0) } else { 1.0 };
         });

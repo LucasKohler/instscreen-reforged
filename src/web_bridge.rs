@@ -98,6 +98,7 @@ struct Bridge {
     feed_tx: SyncSender<Vec<f32>>,
     feed_rx: Option<Receiver<Vec<f32>>>,
     dec: rusty_opus::OpusDecoder,
+    mic_buf: Vec<f32>,
     pcm: Vec<f32>,
     /// Highest seq sent to the browser, the edit counter it has seen, deletions sent.
     sent: u64,
@@ -118,6 +119,7 @@ impl Bridge {
             feed_tx,
             feed_rx: Some(feed_rx),
             dec: rusty_opus::OpusDecoder::new(48_000, 1).expect("opus 48k mono"),
+            mic_buf: vec![0f32; 5760],
             pcm: vec![],
             sent: 0,
             edits: 0,
@@ -213,9 +215,8 @@ impl Bridge {
             self.pcm.clear();
             return;
         }
-        let mut buf = vec![0f32; 5760];
-        if let Ok(n) = self.dec.decode(opus, 5760, &mut buf) {
-            self.pcm.extend_from_slice(&buf[..n]);
+        if let Ok(n) = self.dec.decode(opus, 5760, &mut self.mic_buf) {
+            self.pcm.extend_from_slice(&self.mic_buf[..n]);
         }
         while self.pcm.len() >= 480 {
             let frame: Vec<f32> = self.pcm.drain(..480).collect();
