@@ -657,6 +657,21 @@ mod tests {
     #[test]
     fn links() {
         assert_eq!(
+            parse_link("https://instscreen.com.br/#s=room1&t=tok&n=Ana").unwrap(),
+            Link::Internet {
+                room: "room1".into(),
+                token: "tok".into()
+            }
+        );
+        // Old GitHub Pages links still open in the app.
+        assert_eq!(
+            parse_link("https://eduardotai.github.io/instscreen/#s=room1&t=tok").unwrap(),
+            Link::Internet {
+                room: "room1".into(),
+                token: "tok".into()
+            }
+        );
+        assert_eq!(
             parse_link("https://x.github.io/instscreen/#s=room1&t=tok&n=Ana").unwrap(),
             Link::Internet {
                 room: "room1".into(),
