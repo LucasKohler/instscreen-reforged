@@ -492,7 +492,7 @@ fn birth(pid: u32) -> Option<u64> {
         let [mut c, mut e, mut k, mut u] = [FILETIME::default(); 4];
         let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok();
         let _ = CloseHandle(h);
-        ok.then(|| (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
+        ok.then_some((c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
     }
 }
 
@@ -640,6 +640,7 @@ mod isolation_tests {
             name: "ps".into(),
         });
         let _ = (player.kill(), idle.kill());
+        let _ = (player.wait(), idle.wait());
         let mut a = ps(
             "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',\"(New-Object Media.SoundPlayer 'C:/Windows/Media/Alarm02.wav').PlayLooping(); Start-Sleep 8\"",
         );
@@ -684,6 +685,7 @@ mod isolation_tests {
             "a real child isn't adopted"
         );
         let _ = child.kill();
+        let _ = child.wait();
         // 9 reused the pid of 1's dead parent: 1 and its child 2 are fake, 10 is real.
         let ps = [
             (1, 9, "explorer.exe"),

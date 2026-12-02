@@ -1,0 +1,915 @@
+//! "Transmitir" tab: ready view (source, audio, quality, capture/replay) and live control room.
+
+use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, vec2};
+use std::sync::Arc;
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+use super::theme::*;
+use super::widgets::*;
+use super::{App, Sample};
+use crate::capture::Source;
+use crate::config::{AudioChoice, SourceChoice};
+use crate::pipeline::Preset;
+
+impl App {
+    /// What the selected source is called, for the preview caption.
+    pub(super) fn source_caption(&self) -> (String, String) {
+        match &self.cfg.source {
+            SourceChoice::Monitor(i) => {
+                let sub = match self.monitors.get(*i) {
+                    Some(Source::Monitor { w, h, .. }) => {
+                        format!("{w}×{h}{}", if *i == 0 { " · principal" } else { "" })
+                    }
+                    _ => "Não encontrado: escolha outro".into(),
+                };
+                (format!("Monitor {}", i + 1), sub)
+            }
+            SourceChoice::Window(t) if t.is_empty() => {
+                ("Uma janela".into(), "Escolha a janela na lista".into())
+            }
+            SourceChoice::Window(t) => ("Uma janela".into(), t.clone()),
+            SourceChoice::Webcam(n) if n.is_empty() => {
+                ("Webcam".into(), "Nenhuma encontrada".into())
+            }
+            SourceChoice::Webcam(n) => ("Webcam".into(), n.clone()),
+        }
+    }
+
+    pub(super) fn webcam_choice(&mut self, ui: &mut egui::Ui) {
+        let sel = matches!(self.cfg.source, SourceChoice::Webcam(_));
+        let sub = if self.webcams.is_empty() {
+            "Nenhuma encontrada"
+        } else {
+            "Sua câmera"
+        };
+        if source_row(ui, sel, "Webcam", sub, Thumb::Placeholder(I_WEBCAM)).clicked() && !sel {
+            self.cfg.source =
+                SourceChoice::Webcam(self.webcams.first().map(|c| c.label()).unwrap_or_default());
+        }
+    }
+
+    /// Only shown with more than one camera to pick from.
+    pub(super) fn webcam_combo(&mut self, ui: &mut egui::Ui, id: &str) {
+        let SourceChoice::Webcam(name) = &mut self.cfg.source else {
+            return;
+        };
+        if self.webcams.len() < 2 {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(muted("Webcam", 13.0));
+            egui::ComboBox::from_id_salt(id)
+                .width(ui.available_width())
+                .selected_text(name.as_str())
+                .show_ui(ui, |ui| {
+                    for c in &self.webcams {
+                        ui.selectable_value(name, c.label(), c.label());
+                    }
+                });
+        });
+    }
+
+    /// Monitors, a window, the webcam: one row each, plus the window/camera lists.
+    pub(super) fn source_list(&mut self, ui: &mut egui::Ui, id: &str) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (i, m) in self.monitors.clone().iter().enumerate() {
+            let Source::Monitor { w: mw, h: mh, .. } = m else {
+                continue;
+            };
+            let sel = self.cfg.source == SourceChoice::Monitor(i);
+            let sub = format!("{mw}×{mh}{}", if i == 0 { " · principal" } else { "" });
+            let thumb = match self.thumbs.get(i).and_then(|t| t.as_ref()) {
+                Some(t) => Thumb::Tex(t),
+                None => Thumb::Placeholder(I_MONITOR),
+            };
+            if source_row(ui, sel, &format!("Monitor {}", i + 1), &sub, thumb).clicked() {
+                self.cfg.source = SourceChoice::Monitor(i);
+            }
+        }
+        let is_win = matches!(self.cfg.source, SourceChoice::Window(_));
+        if source_row(
+            ui,
+            is_win,
+            "Uma janela",
+            "Só o jogo ou um app",
+            Thumb::Placeholder(I_WINDOW),
+        )
+        .clicked()
+            && !is_win
+        {
+            self.cfg.source =
+                SourceChoice::Window(self.windows.first().map(|w| w.label()).unwrap_or_default());
+        }
+        if let SourceChoice::Window(title) = &mut self.cfg.source {
+            ui.add_space(4.0);
+            egui::ComboBox::from_id_salt((id, "win"))
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(title.as_str())
+                .show_ui(ui, |ui| {
+                    for wnd in &self.windows {
+                        ui.selectable_value(title, wnd.label(), wnd.label());
+                    }
+                });
+            ui.add_space(4.0);
+        }
+        self.webcam_choice(ui);
+        self.webcam_combo(ui, id);
+    }
+
+    /// Audio: whole system / specific apps / none, what that means, and the app list.
+    pub(super) fn audio_picker(&mut self, ui: &mut egui::Ui) {
+        let mut sel = match self.cfg.audio {
+            AudioChoice::App(_) | AudioChoice::Apps(_) => 1,
+            AudioChoice::Off => 2,
+            _ => 0,
+        };
+        let before = sel;
+        segmented(ui, &["Sistema", "Só alguns apps", "Sem áudio"], &mut sel);
+        if sel != before {
+            self.cfg.audio = match sel {
+                0 => AudioChoice::Auto,
+                1 => AudioChoice::Apps(self.apps.first().cloned().into_iter().collect()),
+                _ => AudioChoice::Off,
+            };
+        }
+        let hint = match sel {
+            0 if self.discord => "Sistema sem o Discord: sua voz do Discord não vaza.",
+            0 => "Tudo o que você ouve no PC.",
+            1 => "Só o som dos apps marcados, ex.: o jogo e a música.",
+            _ => "Só vídeo, sem som.",
+        };
+        ui.label(muted(hint, 12.5));
+        if let AudioChoice::App(a) = &self.cfg.audio {
+            self.cfg.audio = AudioChoice::Apps(vec![a.clone()]);
+        }
+        if let AudioChoice::Apps(list) = &mut self.cfg.audio {
+            let shown = match list.len() {
+                0 => "Escolha os apps".to_string(),
+                _ => list.join(", "),
+            };
+            egui::ComboBox::from_id_salt(ui.make_persistent_id("apps"))
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(shown)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show_ui(ui, |ui| {
+                    for a in &self.apps {
+                        let mut on = list.contains(a);
+                        if ui.checkbox(&mut on, a.as_str()).changed() {
+                            list.retain(|x| x != a);
+                            if on {
+                                list.push(a.clone());
+                            }
+                        }
+                    }
+                });
+        }
+    }
+
+    /// Preset (resolution + bitrate) or custom bitrate, upload speed + Medir, and friend capacity.
+    pub(super) fn quality(&mut self, ui: &mut egui::Ui) {
+        let labels: Vec<&str> = Preset::ALL.iter().map(|(n, _)| *n).collect();
+        let prev_preset = self.cfg.preset;
+        segmented(ui, &labels, &mut self.cfg.preset);
+        if self.cfg.preset != prev_preset {
+            self.cfg.save();
+        }
+        let preset_kbps = Preset::ALL[self.cfg.preset].1.kbps;
+        ui.horizontal(|ui| {
+            let mut custom = self.cfg.custom_kbps > 0;
+            if ui
+                .checkbox(&mut custom, "Bitrate próprio")
+                .on_hover_text(
+                    "Mantém a resolução e os fps do preset e usa o bitrate que você escolher.",
+                )
+                .changed()
+            {
+                self.cfg.custom_kbps = if custom { preset_kbps } else { 0 };
+                self.cfg.save();
+            }
+            if custom {
+                let r = ui.add(
+                    egui::DragValue::new(&mut self.cfg.custom_kbps)
+                        .range(500..=50_000)
+                        .speed(50.0)
+                        .suffix(" kbps"),
+                );
+                if r.drag_stopped() || r.lost_focus() {
+                    self.cfg.save();
+                }
+            } else {
+                ui.label(muted(
+                    format!("{:.1} Mbps do preset", preset_kbps as f32 / 1000.0),
+                    12.5,
+                ));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Seu upload").size(13.0));
+            let r = ui.add(
+                egui::DragValue::new(&mut self.cfg.upload_mbps)
+                    .range(0.0..=2000.0)
+                    .speed(1.0)
+                    .suffix(" Mbps"),
+            );
+            if r.drag_stopped() || r.lost_focus() {
+                self.cfg.save();
+            }
+            if self.measuring.is_some() {
+                ui.spinner();
+                ui.label(muted("medindo…", 13.0));
+            } else if ghost(ui, "Medir", 30.0)
+                .on_hover_text(
+                    "Mede o upload agora. O app usa para dividir a banda entre os amigos.",
+                )
+                .clicked()
+            {
+                let (tx, rx) = channel();
+                self.measuring = Some(rx);
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(
+                        crate::netcheck::measure_upload_mbps().map_err(|e| e.to_string()),
+                    );
+                    ctx.request_repaint();
+                });
+            }
+        });
+        let per = self.preset().kbps as f32 / 1000.0;
+        if self.cfg.upload_mbps > 0.0 {
+            let max = self.cfg.max_viewers;
+            let fits = (((self.cfg.upload_mbps * 0.7) / per).floor() as usize).min(max);
+            ui.horizontal(|ui| {
+                slots(ui, fits, max);
+                ui.label(muted(
+                    format!("Cabe {fits} de {max} amigos a {per:.1} Mbps"),
+                    12.5,
+                ));
+            });
+        } else {
+            ui.label(muted(
+                "Upload desconhecido: o app ajusta pela rede. Clique em Medir.",
+                12.5,
+            ));
+        }
+    }
+
+    /// Capture & Instant Replay options (separated from video bitrate/quality).
+    pub(super) fn capture_and_replay(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .checkbox(&mut self.cfg.cursor, "Mostrar cursor do mouse")
+            .on_hover_text("Desative se quiser ocultar a seta do mouse ao transmitir")
+            .changed()
+        {
+            self.cfg.save();
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Replay (MP4)").size(13.0));
+            let mut rsel = match self.cfg.replay_secs {
+                0 => 0,
+                1..=45 => 1,
+                46..=90 => 2,
+                _ => 3,
+            };
+            let prev_r = rsel;
+            segmented(ui, &["Desligado", "30 s", "60 s", "120 s"], &mut rsel);
+            if rsel != prev_r {
+                self.cfg.replay_secs = [0, 30, 60, 120][rsel];
+                self.cfg.save();
+            }
+        })
+        .response
+        .on_hover_text(
+            "Guarda os últimos segundos já codificados na RAM (0% de custo extra na GPU). Salve com Ctrl+Shift+R.",
+        );
+    }
+
+    /// Public (anyone with the link) or private (we accept each one), and who is knocking.
+    fn access(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.sessions.get(self.cur) else {
+            return;
+        };
+        let private = s.hub.private.load(std::sync::atomic::Ordering::Relaxed);
+        let mut sel = private as usize;
+        segmented(
+            ui,
+            &["Qualquer um com o link", "Só quem eu aceitar"],
+            &mut sel,
+        );
+        if (sel == 1) != private {
+            s.hub.set_private(sel == 1);
+            self.cfg.private_stream = sel == 1;
+            self.cfg.save();
+        }
+        let waiting = s.hub.pending();
+        if sel == 0 {
+            ui.label(muted("Quem tiver o link entra direto.", 12.5));
+            return;
+        }
+        if waiting.is_empty() {
+            ui.label(muted(
+                "Quem abrir o link aparece aqui para você aceitar ou recusar.",
+                12.5,
+            ));
+        }
+        for name in waiting {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                avatar(ui, &name, 26.0);
+                ui.add(egui::Label::new(sb(&name, 13.0)).truncate());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost(ui, "Recusar", 28.0).clicked() {
+                        s.hub.answer(&name, false);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(rich("Aceitar", 13.0, INK))
+                                .fill(ACC)
+                                .min_size(vec2(0.0, 28.0))
+                                .corner_radius(4),
+                        )
+                        .clicked()
+                    {
+                        s.hub.answer(&name, true);
+                    }
+                });
+            });
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+
+    pub(super) fn ready(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("share-actions")
+            .resizable(false)
+            .exact_size(76.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(S1)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .inner_margin(Margin::symmetric(20, 0)),
+            )
+            .show(ui, |ui| {
+                let more = !self.sessions.is_empty();
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    ui.label(dt("00:00:00", 26.0).color(DIM));
+                    let room = (ui.available_width() - if more { 390.0 } else { 250.0 }).max(0.0);
+                    ui.allocate_ui(vec2(room, 40.0), |ui| {
+                        ui.add(
+                            egui::Label::new(muted(
+                                if more {
+                                    "Mais uma tela, com o próprio link: as outras continuam no ar."
+                                } else {
+                                    "O vídeo vai direto do seu PC para cada amigo, criptografado."
+                                },
+                                13.0,
+                            ))
+                            .wrap(),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if more {
+                            "\u{E93E}  Transmitir esta também"
+                        } else {
+                            "\u{E93E}  Iniciar transmissão"
+                        };
+                        if primary(ui, label)
+                            .on_hover_text("Ctrl + Shift + L também inicia, copia o link e para")
+                            .clicked()
+                        {
+                            self.start();
+                        }
+                        if !more
+                            && ghost(ui, "\u{E7FC}  Jogo em foco", 44.0)
+                                .on_hover_text(
+                                    "Ctrl + Shift + G: detecta a janela/jogo em foco + áudio do processo e copia o link na hora",
+                                )
+                                .clicked()
+                        {
+                            let ctx = ui.ctx().clone();
+                            self.start_smart_game(&ctx);
+                        }
+                        if more && ghost(ui, "Voltar", 44.0).clicked() {
+                            self.adding_share = false;
+                        }
+                    });
+                });
+            });
+        egui::Panel::right("share-rack")
+            .resizable(false)
+            .exact_size(if ui.available_width() > 900.0 {
+                380.0
+            } else {
+                330.0
+            })
+            .frame(egui::Frame::new().fill(S1).stroke(Stroke::new(1.0, LINE)))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("rack")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        section(ui, "Fonte", "", |ui| self.source_list(ui, "rack"));
+                        section(ui, "Áudio", "", |ui| self.audio_picker(ui));
+                        section(
+                            ui,
+                            "Qualidade",
+                            "cai sozinha se a rede de alguém não aguentar",
+                            |ui| self.quality(ui),
+                        );
+                        section(ui, "Captura e Replay", "sem peso extra no jogo", |ui| {
+                            self.capture_and_replay(ui)
+                        });
+                    });
+            });
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(24, 22))
+            .show(ui, |ui| {
+                let (title, sub) = self.source_caption();
+                let r = self.monitor_rect(ui);
+                screen(ui, r, Stroke::new(1.0, LINE));
+                let tex = match self.cfg.source {
+                    SourceChoice::Monitor(i) => self.thumbs.get(i).and_then(|t| t.clone()),
+                    _ => None,
+                };
+                match tex {
+                    Some(t) => {
+                        let s = t.size_vec2();
+                        let fit = crate::video::fit(r.shrink(1.0), s.x as u32, s.y as u32);
+                        egui::Image::new(&t).corner_radius(5).paint_at(ui, fit);
+                    }
+                    None => {
+                        let glyph = match self.cfg.source {
+                            SourceChoice::Window(_) => I_WINDOW,
+                            SourceChoice::Webcam(_) => I_WEBCAM,
+                            _ => I_MONITOR,
+                        };
+                        ui.painter().text(
+                            r.center() - vec2(0.0, 12.0),
+                            Align2::CENTER_CENTER,
+                            glyph,
+                            FontId::new(34.0, icons()),
+                            DIM,
+                        );
+                        ui.painter().text(
+                            r.center() + vec2(0.0, 22.0),
+                            Align2::CENTER_CENTER,
+                            "A imagem aparece quando a transmissão começar",
+                            FontId::proportional(13.0),
+                            DIM,
+                        );
+                    }
+                }
+                screen_tag(
+                    ui,
+                    r,
+                    "PRÉVIA",
+                    Color32::from_rgba_unmultiplied(10, 10, 12, 210),
+                );
+                ui.add_space(14.0);
+                self.caption(ui, &title, &sub, |app, ui| {
+                    if ghost(ui, "\u{E72C}  Atualizar fontes", 30.0)
+                        .on_hover_text("Procura de novo monitores, janelas e câmeras")
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        app.refresh_sources(&ctx);
+                    }
+                });
+            });
+    }
+
+    /// The biggest 16:9 rect that fits the area, leaving room for the caption under it.
+    fn monitor_rect(&self, ui: &mut egui::Ui) -> Rect {
+        let w = ui.available_width();
+        let h = (w * 9.0 / 16.0)
+            .min(ui.available_height() - 64.0)
+            .max(120.0);
+        let (r, _) = ui.allocate_exact_size(vec2(h * 16.0 / 9.0, h), Sense::hover());
+        r
+    }
+
+    /// Title + detail under the monitor, an action on the right.
+    fn caption(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        sub: &str,
+        action: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        ui.horizontal(|ui| {
+            let room = (ui.available_width() - 190.0).max(60.0);
+            ui.allocate_ui(vec2(room, 44.0), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add(egui::Label::new(dt(title, 20.0)).truncate());
+                    ui.add(egui::Label::new(muted(sub, 13.0)).truncate());
+                });
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                action(self, ui)
+            });
+        });
+    }
+
+    pub(super) fn live(&mut self, ui: &mut egui::Ui) {
+        // Defer session mutations (stop / restart) to the end of the frame so we never
+        // index an emptied `self.sessions` mid-frame.
+        if self.sessions.is_empty() {
+            return;
+        }
+        if self.cur >= self.sessions.len() {
+            self.cur = self.sessions.len() - 1;
+        }
+        let mut do_stop = false;
+        let mut do_restart = false;
+
+        egui::Panel::top("live-screens")
+            .resizable(false)
+            .exact_size(44.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(S1)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .inner_margin(Margin::symmetric(16, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let mut pick = None;
+                    for (i, s) in self.sessions.iter().enumerate() {
+                        let n = s.hub.peers().iter().filter(|p| p.connected).count();
+                        let label = format!(
+                            "Tela {} · {}×{} · {n} assistindo",
+                            i + 1,
+                            s.out_size.0,
+                            s.out_size.1
+                        );
+                        if toggle(ui, i == self.cur, &label, 30.0).clicked() {
+                            pick = Some(i);
+                        }
+                    }
+                    if let Some(i) = pick {
+                        self.show_share(i);
+                    }
+                    if ghost(ui, "\u{E710}  Adicionar tela", 30.0)
+                        .on_hover_text("Transmitir mais um monitor, janela ou câmera ao mesmo tempo")
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.refresh_sources(&ctx);
+                        self.adding_share = true;
+                    }
+                });
+            });
+        let Some(s) = self.sessions.get(self.cur) else {
+            return;
+        };
+        let (link, lan, peers, snap, relay, upload_kbps, max, started, size, enc) = (
+            s.internet_link.clone(),
+            s.lan_links.first().cloned(),
+            s.hub.peers(),
+            s.last.lock().unwrap().clone(),
+            s.relay_status(),
+            *s.hub.upload_kbps.lock().unwrap(),
+            *s.hub.max_peers.lock().unwrap(),
+            s.started,
+            s.out_size,
+            s.encoder_name.clone(),
+        );
+        egui::Panel::bottom("live-actions")
+            .resizable(false)
+            .exact_size(76.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(S1)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .inner_margin(Margin::symmetric(20, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.label(dt(hms(started.elapsed()), 26.0).color(LIVE));
+                    ui.add_space(4.0);
+                    let series =
+                        |f: fn(&Sample) -> f32| self.hist.iter().map(f).collect::<Vec<f32>>();
+                    let sent: u32 = peers.iter().map(|p| p.sent_kbps).sum();
+                    let up = if upload_kbps > 0 {
+                        format!(
+                            "{:.1} / {:.0} Mbps",
+                            sent as f32 / 1000.0,
+                            upload_kbps as f32 / 1000.0
+                        )
+                    } else {
+                        format!("{:.1} Mbps", sent as f32 / 1000.0)
+                    };
+                    let meters = [
+                        ("Upload usado", up, series(|s| s.sent_mbps), ACC),
+                        (
+                            "Stream",
+                            format!("{:.0} fps", snap.fps_encoded),
+                            series(|s| s.fps),
+                            OK,
+                        ),
+                        (
+                            "Encode p99",
+                            format!("{:.1} ms", snap.encode_p99),
+                            series(|s| s.p99),
+                            Color32::from_rgb(0x7F, 0xB4, 0xFF),
+                        ),
+                        (
+                            "Bitrate",
+                            format!("{:.1} Mbps", snap.target_kbps as f32 / 1000.0),
+                            series(|s| s.target_mbps),
+                            Color32::from_rgb(0xC9, 0xA3, 0xFF),
+                        ),
+                    ];
+                    let n = ((ui.available_width() - 230.0) / 190.0).clamp(0.0, 4.0) as usize;
+                    for (label, value, s, c) in meters.into_iter().take(n) {
+                        meter(ui, label, value, &s, c);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = match self.sessions.len() {
+                            1 => "\u{E71A}  Parar transmissão",
+                            _ => "\u{E71A}  Parar esta tela",
+                        };
+                        if danger(ui, label, 44.0).clicked() {
+                            do_stop = true;
+                        }
+                        if let Some(secs) = self
+                            .sessions
+                            .get(self.cur)
+                            .and_then(|s| s.replay.as_ref().map(|r| r.buffered_secs()))
+                        {
+                            let clip_lbl = format!("\u{E786}  Clipe ({:.0}s)", secs);
+                            if ghost(ui, &clip_lbl, 44.0)
+                                .on_hover_text(
+                                    "Salvar os últimos segundos em MP4 (Ctrl+Shift+R · zero peso no jogo)",
+                                )
+                                .clicked()
+                            {
+                                let ctx = ui.ctx().clone();
+                                self.save_replay(&ctx);
+                            }
+                        }
+                    });
+                });
+            });
+        egui::Panel::right("live-rack")
+            .resizable(false)
+            .exact_size(if ui.available_width() > 900.0 {
+                380.0
+            } else {
+                330.0
+            })
+            .frame(egui::Frame::new().fill(S1).stroke(Stroke::new(1.0, LINE)))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("live-rack")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        section(ui, "Link para os amigos", "", |ui| {
+                            if let Some(link) = &link {
+                                let mut shown = link.as_str();
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut shown)
+                                        .desired_width(f32::INFINITY)
+                                        .font(egui::TextStyle::Monospace)
+                                        .margin(vec2(12.0, 11.0)),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let label = if self.was_copied(link) {
+                                        "\u{E73E}  Copiado"
+                                    } else {
+                                        "\u{E8C8}  Copiar link"
+                                    };
+                                    let w = ui.available_width() - 110.0;
+                                    if ui
+                                        .add_sized(vec2(w, 40.0), |ui: &mut egui::Ui| {
+                                            primary(ui, label)
+                                        })
+                                        .clicked()
+                                    {
+                                        self.copy(ui, link);
+                                    }
+                                    if ghost(ui, "Novo link", 40.0)
+                                        .on_hover_text(
+                                            "Gera um link novo e derruba quem está com o antigo",
+                                        )
+                                        .clicked()
+                                    {
+                                        do_restart = true;
+                                    }
+                                });
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (txt, c) = match relay {
+                                    Some((c, n)) if c > 0 => {
+                                        (format!("Sinalização pela internet: ok ({c}/{n})"), OK)
+                                    }
+                                    Some((_, n)) => {
+                                        (format!("Sinalização: conectando (0/{n})"), WARN)
+                                    }
+                                    None => {
+                                        ("Sinalização pela internet desativada".to_string(), WARN)
+                                    }
+                                };
+                                let (r, _) =
+                                    ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                                ui.painter().circle_filled(r.center(), 3.5, c);
+                                ui.label(muted(txt, 12.5));
+                                if let Some(lan) = &lan {
+                                    let t = if self.was_copied(lan) {
+                                        "copiado!"
+                                    } else {
+                                        "copiar link da rede local"
+                                    };
+                                    if ui.link(RichText::new(t).size(12.5)).clicked() {
+                                        self.copy(ui, lan);
+                                    }
+                                }
+                            });
+                            ui.label(muted("Abre no navegador ou no app, aba Assistir.", 12.5));
+                        });
+                        section(ui, "Quem pode entrar", "", |ui| self.access(ui));
+                        section(
+                            ui,
+                            "Assistindo",
+                            &format!("{} de {}", peers.len(), max),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                if peers.is_empty() {
+                                    ui.label(muted(
+                                        "Ninguém ainda. Mande o link para os amigos.",
+                                        13.0,
+                                    ));
+                                }
+                                let limited = peers.iter().any(|p| {
+                                    p.bwe_kbps
+                                        .is_some_and(|b| b < snap.target_kbps.max(1) + 200)
+                                });
+                                let mut kick = None;
+                                for (k, p) in peers.iter().enumerate() {
+                                    if k > 0 {
+                                        let x = ui.max_rect().x_range();
+                                        let y = ui.cursor().top();
+                                        ui.painter().hline(x, y, Stroke::new(1.0, LINE));
+                                    }
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        avatar(ui, &p.name, 30.0);
+                                        let lvl = signal_level(p.connected, p.rtt_ms, p.loss_pct);
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            ui.add(egui::Label::new(sb(&p.name, 13.5)).truncate());
+                                            if lvl == 1 {
+                                                ui.label(
+                                                    RichText::new("rede instável")
+                                                        .size(12.0)
+                                                        .color(WARN),
+                                                );
+                                            } else {
+                                                ui.label(muted(
+                                                    if p.connected {
+                                                        p.route.clone()
+                                                    } else {
+                                                        "conectando…".into()
+                                                    },
+                                                    12.0,
+                                                ));
+                                            }
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(icon(
+                                                            "\u{E711}", 12.0, MUT,
+                                                        ))
+                                                        .frame(false)
+                                                        .min_size(vec2(28.0, 28.0)),
+                                                    )
+                                                    .on_hover_text(format!("Expulsar {}", p.name))
+                                                    .clicked()
+                                                {
+                                                    kick = Some(p.id);
+                                                }
+                                                ui.label(muted(
+                                                    format!("{:.1} Mbps", p.sent_kbps as f32 / 1000.0),
+                                                    12.5,
+                                                ));
+                                                signal_bars(ui, lvl).on_hover_text(format!(
+                                                    "RTT {} · perda {}",
+                                                    p.rtt_ms
+                                                        .map(|r| format!("{r} ms"))
+                                                        .unwrap_or("–".into()),
+                                                    p.loss_pct
+                                                        .map(|l| format!("{l:.1}%"))
+                                                        .unwrap_or("–".into())
+                                                ));
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+                                }
+                                if limited {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Bitrate ajustado para a pior rede. Continua 1 encode para todos.",
+                                        )
+                                        .size(12.0)
+                                        .color(WARN),
+                                    );
+                                }
+                                if let Some(id) = kick
+                                    && let Some(cur) = self.sessions.get(self.cur)
+                                {
+                                    cur.hub.kick(id);
+                                }
+                            },
+                        );
+                    });
+            });
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(24, 22))
+            .show(ui, |ui| {
+                let Some(s) = self.sessions.get(self.cur) else {
+                    return;
+                };
+                let on = s.preview_on();
+                let preview = s.preview.clone();
+                let r = self.monitor_rect(ui);
+                screen(ui, r, Stroke::new(3.0, LIVE));
+                if on {
+                    self.self_view.paint(
+                        ui,
+                        crate::video::fit(r.shrink(3.0), size.0, size.1),
+                        preview,
+                    );
+                } else {
+                    ui.painter().text(
+                        r.center() - vec2(0.0, 12.0),
+                        Align2::CENTER_CENTER,
+                        "\u{E890}",
+                        FontId::new(30.0, icons()),
+                        DIM,
+                    );
+                    ui.painter().text(
+                        r.center() + vec2(0.0, 22.0),
+                        Align2::CENTER_CENTER,
+                        "Prévia desligada: \"Mostrar prévia\" exibe o que os amigos veem",
+                        FontId::proportional(13.0),
+                        DIM,
+                    );
+                }
+                screen_tag(ui, r, "AO VIVO", LIVE);
+                ui.add_space(14.0);
+                self.caption(
+                    ui,
+                    "Sua transmissão",
+                    &format!("{}×{} · {}", size.0, size.1, enc),
+                    |app, ui| {
+                        let cur_on = app.cfg.cursor;
+                        if toggle(ui, cur_on, "Cursor", 30.0)
+                            .on_hover_text("Mostrar ou ocultar o cursor do mouse ao vivo")
+                            .clicked()
+                        {
+                            app.cfg.cursor = !cur_on;
+                            app.cfg.save();
+                            if let Some(s) = app.sessions.get(app.cur) {
+                                s.set_cursor(app.cfg.cursor);
+                            }
+                        }
+                        let t = if on {
+                            "\u{ED1A}  Ocultar prévia"
+                        } else {
+                            "\u{E890}  Mostrar prévia"
+                        };
+                        if ghost(ui, t, 30.0).clicked()
+                            && let Some(s) = app.sessions.get(app.cur)
+                        {
+                            let c = ui.ctx().clone();
+                            s.set_preview_repaint(!on, Arc::new(move || c.request_repaint()));
+                        }
+                    },
+                );
+            });
+
+        if do_stop {
+            self.stop();
+            ui.ctx().request_repaint();
+        } else if do_restart {
+            self.restart_current();
+            ui.ctx().request_repaint();
+        }
+    }
+}

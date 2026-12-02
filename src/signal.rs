@@ -13,6 +13,8 @@ use crate::rtc::Hub;
 
 pub use crate::relay::{Relay, RelayConfig};
 
+/// Dual-mode page: landing when the URL has no `#s=`/`#t=`, viewer when it does.
+/// LAN links (`http://ip:port/#t=`) still hit `/` — the fragment never reaches HTTP.
 pub const VIEWER_HTML: &str = include_str!("../web/index.html");
 pub const RELAY_JS: &str = include_str!("../web/relay.js");
 
@@ -218,5 +220,93 @@ mod tests {
         );
         hub.set_private(false);
         assert!(ask("Rui")["wait"].is_null(), "public again: anyone");
+    }
+
+    #[test]
+    fn pages_index_is_dual_mode_landing_and_viewer() {
+        let html = super::VIEWER_HTML;
+        assert!(
+            html.contains(r#"dataset.mode = landing ? "landing" : "viewer""#),
+            "root page must pick landing vs viewer from the hash"
+        );
+        assert!(
+            html.contains(r#"p.get("t") || p.get("s")"#),
+            "share links (#s= and/or #t=) must open the viewer"
+        );
+        assert!(html.contains(r#"id="landing""#), "marketing landing");
+        assert!(html.contains(r#"id="joinForm""#), "viewer join form");
+        assert!(
+            html.contains(r#"src="relay.js""#) || html.contains("relay.js"),
+            "relative relay.js (github.io/instscreen/ and domain root)"
+        );
+        assert!(
+            !html.contains("href=\"/instscreen/") && !html.contains("src=\"/instscreen/"),
+            "no root-relative /instscreen/ paths — they break the custom domain root"
+        );
+    }
+
+    #[test]
+    fn lan_http_still_serves_index_and_relay_at_root() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        let hub = crate::rtc::Hub::new(4000, 0, 5, std::sync::Arc::new(|| {}));
+        let srv = super::HttpServer::start(18787, hub, "tok".into()).expect("bind LAN test port");
+        let get = |path: &str| -> (u16, String, String) {
+            let mut s = None;
+            for i in 0..30 {
+                match TcpStream::connect(("127.0.0.1", srv.port)) {
+                    Ok(c) => {
+                        s = Some(c);
+                        break;
+                    }
+                    Err(_) if i + 1 < 30 => {
+                        std::thread::sleep(std::time::Duration::from_millis(20))
+                    }
+                    Err(e) => panic!("connect LAN test server: {e}"),
+                }
+            }
+            let mut s = s.expect("connect");
+            write!(s, "GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            let raw = String::from_utf8_lossy(&buf);
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            let status = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let ctype = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
+                .unwrap_or("")
+                .to_string();
+            (status, ctype, body.to_string())
+        };
+        let (st, ctype, body) = get("/");
+        assert_eq!(st, 200);
+        assert!(ctype.to_ascii_lowercase().contains("text/html"));
+        assert!(
+            body.contains(r#"id="joinForm""#),
+            "viewer still in the exe page"
+        );
+        assert!(
+            body.contains(r#"dataset.mode = landing ? "landing" : "viewer""#),
+            "LAN /#t= still selects viewer in the browser"
+        );
+        let (st, _, body) = get("/index.html");
+        assert_eq!(st, 200);
+        assert!(body.contains(r#"id="joinForm""#));
+        let (st, ctype, body) = get("/relay.js");
+        assert_eq!(st, 200);
+        assert!(ctype.to_ascii_lowercase().contains("javascript"));
+        assert!(body.contains("BROKERS"));
+        let (st, _, _) = get("/landing.css");
+        assert_eq!(
+            st,
+            404,
+            "exe does not serve landing assets; LAN links have #t= so the viewer never asks for them"
+        );
+        let _ = srv;
     }
 }

@@ -51,6 +51,8 @@ pub struct AppConfig {
     pub out_device: String,
     /// Link previews for our own messages (the site sees our IP, never our friends').
     pub link_previews: bool,
+    /// Auto-download and decode image previews in chat (off = click to load).
+    pub auto_load_images: bool,
     /// Our own bitrate for the chosen resolution (kbps); 0 = the preset's.
     pub custom_kbps: u32,
     /// Private stream: we accept each viewer (else anyone with the link gets in).
@@ -106,6 +108,7 @@ impl Default for AppConfig {
             mic_device: String::new(),
             out_device: String::new(),
             link_previews: true,
+            auto_load_images: true,
             custom_kbps: 0,
             private_stream: false,
             bio: String::new(),
@@ -136,8 +139,13 @@ impl AppConfig {
             return Self::default();
         };
         match std::fs::read_to_string(&p) {
-            Ok(s) => match Self::parse(&s) {
-                Some(c) => c,
+            Ok(s) => match Self::parse_with_migration(&s) {
+                Some((c, migrated)) => {
+                    if migrated {
+                        c.save();
+                    }
+                    c
+                }
                 None => {
                     // Unreadable JSON: keep it aside so a subsequent save never silently
                     // replaces the user's `auth` (identity on servers) without a backup.
@@ -156,8 +164,33 @@ impl AppConfig {
         }
     }
 
+    /// Old GitHub Pages address, any trailing slash, case, or surrounding whitespace.
+    fn is_legacy_github_pages_viewer_url(url: &str) -> bool {
+        let normalized = url.trim().trim_end_matches('/').to_ascii_lowercase();
+        normalized
+            .strip_prefix("https://")
+            .or_else(|| normalized.strip_prefix("http://"))
+            .is_some_and(|rest| rest == "eduardotai.github.io/instscreen")
+    }
+
+    /// Rewrites a stored GitHub Pages viewer URL to `DEFAULT_VIEWER_URL`. Custom and empty
+    /// values stay as they are. Returns whether the field changed (caller should persist).
+    fn migrate_legacy_viewer_url(url: &mut String) -> bool {
+        if Self::is_legacy_github_pages_viewer_url(url) {
+            *url = crate::relay::DEFAULT_VIEWER_URL.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Settings from JSON (a UTF-8 BOM, as old Notepad writes, is fine), values kept in range.
+    #[cfg(test)]
     fn parse(s: &str) -> Option<Self> {
+        Self::parse_with_migration(s).map(|(c, _)| c)
+    }
+
+    fn parse_with_migration(s: &str) -> Option<(Self, bool)> {
         let mut c: AppConfig = serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()?;
         c.preset = c.preset.min(crate::pipeline::Preset::ALL.len() - 1);
         c.max_viewers = c.max_viewers.clamp(1, 10);
@@ -213,7 +246,8 @@ impl AppConfig {
         if let AudioChoice::App(a) = &c.audio {
             c.audio = AudioChoice::Apps(vec![a.clone()]);
         }
-        Some(c)
+        let migrated = Self::migrate_legacy_viewer_url(&mut c.viewer_url);
+        Some((c, migrated))
     }
 
     pub fn save(&self) {
@@ -272,5 +306,48 @@ mod tests {
         assert_eq!(clamped.status, "on");
         assert!(!clamped.brokers.is_empty());
         assert_eq!(clamped.stream_volume, 1.0);
+    }
+
+    #[test]
+    fn migrates_old_github_pages_viewer_url() {
+        let cases = [
+            "https://eduardotai.github.io/instscreen/",
+            "https://eduardotai.github.io/instscreen",
+            " HTTPS://EduardoTai.GitHub.io/instScreen/ ",
+            "http://eduardotai.github.io/instscreen/",
+        ];
+        for raw in cases {
+            let json = format!(
+                r#"{{"viewer_url":{}}}"#,
+                serde_json::to_string(raw).unwrap()
+            );
+            let (c, migrated) = AppConfig::parse_with_migration(&json).unwrap();
+            assert!(migrated, "raw={raw:?}");
+            assert_eq!(
+                c.viewer_url,
+                crate::relay::DEFAULT_VIEWER_URL,
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_custom_viewer_url() {
+        let (c, migrated) =
+            AppConfig::parse_with_migration(r#"{"viewer_url":"https://cdn.example/viewer/"}"#)
+                .unwrap();
+        assert!(!migrated);
+        assert_eq!(c.viewer_url, "https://cdn.example/viewer/");
+    }
+
+    #[test]
+    fn empty_viewer_url_stays_empty() {
+        let (c, migrated) = AppConfig::parse_with_migration(r#"{"viewer_url":""}"#).unwrap();
+        assert!(!migrated);
+        assert_eq!(c.viewer_url, "");
+        // Missing field still fills today's default (the public viewer).
+        let (c, migrated) = AppConfig::parse_with_migration("{}").unwrap();
+        assert!(!migrated);
+        assert_eq!(c.viewer_url, crate::relay::DEFAULT_VIEWER_URL);
     }
 }
