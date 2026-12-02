@@ -51,6 +51,8 @@ pub struct AppConfig {
     pub out_device: String,
     /// Link previews for our own messages (the site sees our IP, never our friends').
     pub link_previews: bool,
+    /// Auto-download and decode image previews in chat (off = click to load).
+    pub auto_load_images: bool,
     /// Our own bitrate for the chosen resolution (kbps); 0 = the preset's.
     pub custom_kbps: u32,
     /// Private stream: we accept each viewer (else anyone with the link gets in).
@@ -106,6 +108,7 @@ impl Default for AppConfig {
             mic_device: String::new(),
             out_device: String::new(),
             link_previews: true,
+            auto_load_images: true,
             custom_kbps: 0,
             private_stream: false,
             bio: String::new(),

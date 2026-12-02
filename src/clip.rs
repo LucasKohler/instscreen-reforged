@@ -373,7 +373,7 @@ fn run(
                 let pcm: Vec<f32> = if !p.is_null() {
                     let bytes = std::slice::from_raw_parts(p, len as usize);
                     bytes
-                        .chunks_exact(4)
+                        .as_chunks::<4>().0.iter()
                         .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
                         .collect()
                 } else {
@@ -409,7 +409,7 @@ unsafe fn copy_bgrx(p: *const u8, pitch: isize, w: usize, h: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(w * h * 4);
     for y in 0..h {
         let row = unsafe { std::slice::from_raw_parts(p.offset(y as isize * pitch), w * 4) };
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             out.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
     }
