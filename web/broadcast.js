@@ -52,7 +52,9 @@
 
     async ping() {
       try {
-        const r = await apiFetch("/api/ping", { method: "GET" }, 1200);
+        // Long timeout: Chrome's Local Network Access prompt holds this request until the user answers;
+        // a closed app still fails instantly (connection refused).
+        const r = await apiFetch("/api/ping", { method: "GET" }, 30000);
         if (r.ok && r.data && r.data.ok) {
           if (!r.data.paired && getToken()) setToken("");
           return { available: true, version: r.data.version || "", paired: !!r.data.paired };
@@ -332,9 +334,10 @@
 
       const relay = await window.relayHost(room, token, handleOffer, customBrokers);
       if (relay.connectedCount() === 0) {
+        const why = relay.errors();
         relay.stop();
         stream.getTracks().forEach(t => t.stop());
-        throw new Error("Não foi possível conectar aos servidores de sinalização.");
+        throw new Error("Não foi possível conectar aos servidores de sinalização." + (why ? ` (${why})` : ""));
       }
 
       const statTimer = setInterval(async () => {

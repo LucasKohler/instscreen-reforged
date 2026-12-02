@@ -140,7 +140,7 @@ window.relayHost = async (room, token, onOffer, customBrokers) => {
   const key = await relayKey(token);
   const tH = `instscreen/v1/${room}/h`;
   const seen = [];
-  const state = { stopped: false, conns: new Map(), timers: [] };
+  const state = { stopped: false, conns: new Map(), timers: [], errs: new Map() };
 
   const startBroker = url => {
     let backoff = 1000;
@@ -189,7 +189,7 @@ window.relayHost = async (room, token, onOffer, customBrokers) => {
             c.ws.addEventListener("error", resolve, { once: true });
           });
           if (Date.now() - openedAt > 15000) backoff = 1000;
-        } catch {}
+        } catch (e) { state.errs.set(url, (e && e.message) || "erro"); }
         if (ping) clearInterval(ping);
         state.conns.delete(url);
         if (c) try { c.ws.close(); } catch {}
@@ -205,11 +205,11 @@ window.relayHost = async (room, token, onOffer, customBrokers) => {
   };
 
   list.forEach(startBroker);
-  // Wait briefly for at least one broker to subscribe before returning the share link.
+  // Wait for one broker to subscribe, or for every broker to fail once (mqttOpen times out at 7s).
   await new Promise(resolve => {
     const start = Date.now();
     const poll = setInterval(() => {
-      if (state.stopped || state.conns.size > 0 || Date.now() - start > 5000) {
+      if (state.stopped || state.conns.size > 0 || state.errs.size >= list.length || Date.now() - start > 9000) {
         clearInterval(poll);
         resolve();
       }
@@ -217,6 +217,7 @@ window.relayHost = async (room, token, onOffer, customBrokers) => {
   });
   return {
     connectedCount: () => state.conns.size,
+    errors: () => [...state.errs.values()].join("; "),
     stop: () => {
       state.stopped = true;
       state.timers.forEach(clearTimeout);
