@@ -1,7 +1,6 @@
 //! "Servidor" tab: lobby, channel/social sidebar, call bar, live stage, and member list.
 
 use eframe::egui::{self, Color32, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
-use std::time::Duration;
 
 use super::theme::*;
 use super::widgets::*;
@@ -360,7 +359,6 @@ impl App {
         if i < self.sessions.len() {
             self.playing = None;
             self.show_share(i);
-            self.sessions[i].set_preview(true);
             self.stage_mine = Some(i);
             self.stage = true;
             self.friends = false;
@@ -559,7 +557,11 @@ impl App {
             self.stage_mine = None;
             return;
         };
-        let watching = s.hub.peers().iter().filter(|p| p.connected).count();
+        if !s.preview_on() {
+            let c = ui.ctx().clone();
+            s.set_preview_repaint(true, std::sync::Arc::new(move || c.request_repaint()));
+        }
+        let watching = s.hub.connected_count();
         let (size, started, preview) = (s.out_size, s.started, s.preview.clone());
         let mut close = false;
         let mut stop_this = false;
@@ -617,7 +619,6 @@ impl App {
             self.self_view
                 .paint(ui, crate::video::fit(rect, size.0, size.1), preview);
             ui.allocate_rect(rect, Sense::hover());
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
         });
     }
 

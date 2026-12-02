@@ -1529,22 +1529,32 @@ impl eframe::App for App {
                 for why in v.take_refused() {
                     self.toasts.push((why, Instant::now()));
                 }
-                v.set_stream(
-                    self.sessions
-                        .iter()
-                        .filter_map(|s| {
-                            let n = s.hub.peers().iter().filter(|p| p.connected).count() as u32;
-                            Some((s.internet_link.clone()?, n))
-                        })
-                        .collect(),
-                );
-                v.set_previews(self.cfg.link_previews);
-                let mut gains = self.cfg.gains.clone();
-                for u in self.cfg.muted_for_me.iter().chain(&st.rel.bl) {
-                    gains.insert(u.clone(), 0.0);
+                if self.sessions.is_empty() {
+                    v.set_stream(Vec::new());
+                } else {
+                    v.set_stream(
+                        self.sessions
+                            .iter()
+                            .filter_map(|s| {
+                                let n = s.hub.connected_count() as u32;
+                                Some((s.internet_link.clone()?, n))
+                            })
+                            .collect(),
+                    );
                 }
-                v.set_gains(gains);
-                ctx.request_repaint_after(Duration::from_millis(120));
+                v.set_previews(self.cfg.link_previews);
+                // Per-person volume; muted for us or blocked: silent (zero-alloc when unchanged).
+                v.sync_gains(&self.cfg.gains, &self.cfg.muted_for_me, &st.rel.bl);
+                // Only poll for speaking-ring decay or call timer when the window is visible.
+                if !self.hidden {
+                    let anyone_speaking =
+                        st.me_speaking || st.members.iter().any(|m| m.speaking());
+                    if anyone_speaking {
+                        ctx.request_repaint_after(Duration::from_millis(120));
+                    } else if st.voice_since.is_some() {
+                        ctx.request_repaint_after(Duration::from_secs(1));
+                    }
+                }
             }
         }
         if let Some(rx) = &self.import_rx
