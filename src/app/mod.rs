@@ -41,6 +41,7 @@ use crate::voice_host::VoiceHost;
 
 pub use theme::window_icon;
 use theme::*;
+use watch::WatchLayout;
 use widgets::*;
 
 pub const TITLE: &str = "instScreen";
@@ -100,6 +101,10 @@ pub(super) struct Stream {
     pub link: String,
     pub watch: Watch,
     pub view: VideoView,
+    /// Individual stream volume (0.0..=1.0), multiplied by `cfg.stream_volume`.
+    pub volume: f32,
+    /// Individual stream mute toggle.
+    pub muted: bool,
 }
 
 pub struct App {
@@ -140,15 +145,18 @@ pub struct App {
     pub(super) hist: VecDeque<Sample>,
     hist_at: Instant,
     // native viewer
-    /// Every screen being watched; `focus` is the one shown big (the others are tiles).
+    /// Every screen being watched; shown simultaneously in Grid mode, or `focus` big in Focus mode.
     pub(super) watches: Vec<Stream>,
     pub(super) focus: usize,
+    pub(super) watch_layout: WatchLayout,
     /// GL textures of closed streams, reused by the next one (they can't be freed off the GL thread).
-    spare_views: Vec<VideoView>,
+    pub(super) spare_views: Vec<VideoView>,
     /// Our own stream, on the live page.
     pub(super) self_view: VideoView,
-    /// Watch tab: show the link form over a live player, to add one more screen.
+    /// Modal dialog over the live player/stage to add another screen by link.
     pub(super) adding: bool,
+    pub(super) adding_focus: bool,
+    pub(super) add_error: Option<String>,
     pub(super) watch_link: String,
     pub(super) fullscreen: bool,
     pub(super) pip: bool,
@@ -402,9 +410,12 @@ impl App {
             hist_at: Instant::now(),
             watches: vec![],
             focus: 0,
+            watch_layout: WatchLayout::Grid,
             spare_views: vec![],
             self_view: VideoView::default(),
             adding: false,
+            adding_focus: false,
+            add_error: None,
             watch_link: if is_server_link {
                 String::new()
             } else {
@@ -722,8 +733,10 @@ impl App {
             {
                 ctx.copy_text(link.clone());
                 self.copied = Some((link, Instant::now()));
-                self.toasts
-                    .push(("Transmissão iniciada e link copiado!".into(), Instant::now()));
+                self.toasts.push((
+                    "Transmissão iniciada e link copiado!".into(),
+                    Instant::now(),
+                ));
             }
             return;
         };
@@ -938,112 +951,6 @@ impl App {
             };
             *s.hub.upload_kbps.lock().unwrap() = share;
         }
-    }
-
-    pub(super) fn start_watch(&mut self, ctx: &egui::Context) {
-        let name = match self.cfg.viewer_name.trim() {
-            "" => "Amigo".to_string(),
-            n => n.to_string(),
-        };
-        self.cfg.save();
-        let c = ctx.clone();
-        let link = self.watch_link.trim().to_string();
-        match Watch::start(
-            &link,
-            &name,
-            self.cfg.brokers.clone(),
-            self.cfg.stream_volume,
-            Arc::new(move || c.request_repaint()),
-        ) {
-            Ok(watch) => {
-                if let Some(i) = self.watches.iter().position(|s| s.link == link) {
-                    self.close_stream(i);
-                }
-                let view = self.spare_views.pop().unwrap_or_default();
-                view.clear();
-                self.watches.push(Stream { link, watch, view });
-                self.set_focus(self.watches.len() - 1);
-                self.adding = false;
-                self.error = None;
-            }
-            Err(e) => self.error = Some(format!("{e:#}")),
-        }
-    }
-
-    /// Shows stream `i` big. Only the focused screen is heard, so several at once don't mix.
-    pub(super) fn set_focus(&mut self, i: usize) {
-        self.focus = i;
-        for (j, s) in self.watches.iter().enumerate() {
-            s.watch
-                .set_volume(if j == i { self.cfg.stream_volume } else { 0.0 });
-        }
-    }
-
-    pub(super) fn focused(&self) -> Option<&Stream> {
-        self.watches.get(self.focus)
-    }
-
-    pub(super) fn close_stream(&mut self, i: usize) {
-        let s = self.watches.remove(i);
-        s.view.clear();
-        self.spare_views.push(s.view);
-        let f = if self.focus > i {
-            self.focus - 1
-        } else {
-            self.focus
-        };
-        self.set_focus(f.min(self.watches.len().saturating_sub(1)));
-    }
-
-    /// Leaves the focused stream; the next one takes its place.
-    pub(super) fn stop_watch(&mut self, ctx: &egui::Context) {
-        if self.focus < self.watches.len() {
-            self.close_stream(self.focus);
-        }
-        if self.watches.is_empty() {
-            if self.fullscreen {
-                self.fullscreen = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            }
-            if self.pip {
-                self.set_pip(ctx, false);
-            }
-        }
-    }
-
-    /// Leaves EVERY watched stream (used when hiding to tray or quitting/updating).
-    pub(super) fn stop_all_watches(&mut self, ctx: &egui::Context) {
-        while !self.watches.is_empty() {
-            self.close_stream(0);
-        }
-        self.stage = false;
-        if self.fullscreen {
-            self.fullscreen = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        }
-    }
-
-    /// Name of who shares `link` in the server, if we know.
-    pub(super) fn stream_name(&self, link: &str) -> Option<String> {
-        let v = self.voice.as_ref()?;
-        v.state()
-            .members
-            .into_iter()
-            .find(|m| m.streams.iter().any(|s| s.0 == link))
-            .map(|m| m.name)
-    }
-
-    pub(super) fn watch_stream(&mut self, ctx: &egui::Context, link: String) {
-        if let Some(i) = self.watches.iter().position(|s| s.link == link) {
-            self.set_focus(i);
-            self.stage = true;
-            self.stage_mine = None;
-            return;
-        }
-        self.watch_link = link;
-        self.start_watch(ctx);
-        self.stage = true;
-        self.stage_mine = None;
     }
 
     fn set_window_visible(&mut self, ctx: &egui::Context, v: bool) {
@@ -1552,11 +1459,8 @@ impl eframe::App for App {
             }
             self.measuring = None;
         }
-        if self.fullscreen
-            && !self
-                .focused()
-                .is_some_and(|s| s.watch.phase() == Phase::Live)
-        {
+        let any_live_watch = self.watches.iter().any(|s| s.watch.phase() == Phase::Live);
+        if self.fullscreen && !any_live_watch {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -1643,10 +1547,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let watching_live = self
-            .focused()
-            .is_some_and(|s| s.watch.phase() == Phase::Live);
-        if !(watching_live && self.fullscreen) {
+        let any_live = self.watches.iter().any(|s| s.watch.phase() == Phase::Live);
+        if !(any_live && self.fullscreen) {
             egui::Panel::top("top")
                 .resizable(false)
                 .exact_size(54.0)
@@ -1663,9 +1565,10 @@ impl eframe::App for App {
                 )
                 .show(ui, |ui| self.top_bar(ui));
         }
-        let in_player = ((self.tab == Tab::Watch && !self.adding)
-            || (self.tab == Tab::Voice && self.stage && self.fullscreen))
-            && watching_live;
+        // In Assistir: keep the player open whenever 2+ screens are open (even if one is
+        // connecting/ended) or 1 screen is live. In Servidor: full screen shows only the player.
+        let in_player = (self.tab == Tab::Watch && (self.watches.len() >= 2 || any_live))
+            || (self.tab == Tab::Voice && self.stage && self.fullscreen && any_live);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1722,6 +1625,7 @@ impl eframe::App for App {
                     Tab::Settings => self.settings_page(ui),
                 }
             });
+        self.add_watch_window(ui.ctx());
         self.toasts(ui.ctx());
     }
 }
@@ -1758,36 +1662,37 @@ mod tests {
     fn logs_never_carry_the_token() {
         let l = redact("https://x.github.io/instscreen/#s=abc&t=SEGREDO123&n=2");
         assert_eq!(l, "https://x.github.io/instscreen/#s=abc&t=…");
-        assert_eq!(redact("http://192.168.0.2:8787/"), "http://192.168.0.2:8787/");
+        assert_eq!(
+            redact("http://192.168.0.2:8787/"),
+            "http://192.168.0.2:8787/"
+        );
     }
 
     #[test]
     fn links_in_messages() {
         assert_eq!(split_links("oi"), vec![(false, "oi")]);
-        assert_eq!(
-            split_links("olha https://a.com/x?y=1, legal"),
-            vec![
-                (false, "olha "),
-                (true, "https://a.com/x?y=1"),
-                (false, ", legal")
-            ]
-        );
-        assert_eq!(
-            split_links("(http://b.io)"),
-            vec![(false, "("), (true, "http://b.io"), (false, ")")]
-        );
-        assert_eq!(
-            split_links("https:// nada"),
-            vec![(false, "https://"), (false, " nada")]
-        );
-        assert_eq!(
-            split_links("file:///C:/x ms-settings:privacy"),
-            vec![(false, "file:///C:/x ms-settings:privacy")]
-        );
-        assert_eq!(
-            split_links("a\nhttps://c.d"),
-            vec![(false, "a\n"), (true, "https://c.d")]
-        );
+        assert_eq!(split_links("olha https://a.com/x?y=1, legal"), vec![
+            (false, "olha "),
+            (true, "https://a.com/x?y=1"),
+            (false, ", legal")
+        ]);
+        assert_eq!(split_links("(http://b.io)"), vec![
+            (false, "("),
+            (true, "http://b.io"),
+            (false, ")")
+        ]);
+        assert_eq!(split_links("https:// nada"), vec![
+            (false, "https://"),
+            (false, " nada")
+        ]);
+        assert_eq!(split_links("file:///C:/x ms-settings:privacy"), vec![(
+            false,
+            "file:///C:/x ms-settings:privacy"
+        )]);
+        assert_eq!(split_links("a\nhttps://c.d"), vec![
+            (false, "a\n"),
+            (true, "https://c.d")
+        ]);
     }
 
     #[test]

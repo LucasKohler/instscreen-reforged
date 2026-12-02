@@ -100,7 +100,7 @@ impl App {
                 .show(ui, |ui| self.member_list(ui, &st));
         }
         if self.stage && (!self.watches.is_empty() || self.stage_mine.is_some()) {
-            self.stage_view(ui);
+            self.stage_view(ui, &st);
         } else {
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(20, 12))
@@ -219,13 +219,12 @@ impl App {
                         ui.label(muted("Canais de voz", 12.0).color(DIM));
                         for c in info.channels.iter().filter(|c| c.voice) {
                             let here = st.voice_ch == Some(c.id);
-                            let r = channel_row(ui, here, "\u{E767}", &c.name).on_hover_text(
-                                if here {
+                            let r =
+                                channel_row(ui, here, "\u{E767}", &c.name).on_hover_text(if here {
                                     "Você está aqui"
                                 } else {
                                     "Entrar na voz"
-                                },
-                            );
+                                });
                             if r.clicked()
                                 && !here
                                 && let Some(v) = &self.voice
@@ -237,15 +236,16 @@ impl App {
                                 let muted_me = self.voice.as_ref().is_some_and(|v| {
                                     v.muted.load(std::sync::atomic::Ordering::Relaxed)
                                 }) || st.smute.contains(&st.uid);
-                                let watching: Option<u32> = (!self.sessions.is_empty()).then(|| {
-                                    self.sessions
-                                        .iter()
-                                        .map(|s| {
-                                            s.hub.peers().iter().filter(|p| p.connected).count()
-                                                as u32
-                                        })
-                                        .sum()
-                                });
+                                let watching: Option<u32> =
+                                    (!self.sessions.is_empty()).then(|| {
+                                        self.sessions
+                                            .iter()
+                                            .map(|s| {
+                                                s.hub.peers().iter().filter(|p| p.connected).count()
+                                                    as u32
+                                            })
+                                            .sum()
+                                    });
                                 let r = voice_member(
                                     ui,
                                     &format!("{} (você)", self.voice_name()),
@@ -275,8 +275,7 @@ impl App {
                                 let silenced = self.cfg.muted_for_me.contains(&m.uid)
                                     || st.rel.bl.contains(&m.uid)
                                     || self.cfg.gains.get(&m.uid) == Some(&0.0);
-                                let live =
-                                    m.stream().map(|_| m.streams.iter().map(|s| s.1).sum());
+                                let live = m.stream().map(|_| m.streams.iter().map(|s| s.1).sum());
                                 let r = voice_member(
                                     ui,
                                     &m.name,
@@ -368,11 +367,21 @@ impl App {
         }
     }
 
-    /// A friend's screen (or one of ours) in the middle of the server.
-    fn stage_view(&mut self, ui: &mut egui::Ui) {
+    /// Friends' screens (one or many simultaneously in Grid/Focus, or one of ours) in the middle
+    /// of the server: a slim bar on top with a "+ Telas" picker, and the player below.
+    fn stage_view(&mut self, ui: &mut egui::Ui, st: &voice::State) {
         if let Some(i) = self.stage_mine {
             return self.my_stage(ui, i);
         }
+        let server_streams = self.server_live_streams(st);
+        let unwatched_count = server_streams
+            .iter()
+            .filter(|(_, link, _)| !self.watches.iter().any(|w| w.link == *link))
+            .count();
+        let mut add_links: Vec<String> = Vec::new();
+        let mut close_idx: Option<usize> = None;
+        let mut open_link_modal = false;
+
         egui::Panel::top("stage-bar")
             .resizable(false)
             .exact_size(52.0)
@@ -383,48 +392,157 @@ impl App {
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let phase = self.focused().map(|s| s.watch.phase());
-                    let who = self.focused().and_then(|s| self.stream_name(&s.link));
-                    let txt = match &phase {
-                        Some(Phase::Live) => {
-                            live_pill(ui, "AO VIVO");
-                            match who {
-                                Some(n) => format!("Tela de {n}"),
-                                None => "Assistindo a tela".to_string(),
+                    let count = self.watches.len();
+                    let any_live = self.watches.iter().any(|s| s.watch.phase() == Phase::Live);
+                    let any_conn = self
+                        .watches
+                        .iter()
+                        .any(|s| matches!(s.watch.phase(), Phase::Connecting(_)));
+                    let txt = if count <= 1 {
+                        let phase = self.focused().map(|s| s.watch.phase());
+                        let who = self.focused().and_then(|s| self.stream_name(&s.link));
+                        match &phase {
+                            Some(Phase::Live) => {
+                                live_pill(ui, "AO VIVO");
+                                match who {
+                                    Some(n) => format!("Tela de {n}"),
+                                    None => "Assistindo a tela".to_string(),
+                                }
+                            }
+                            Some(Phase::Ended { title, .. }) => title.clone(),
+                            Some(Phase::Connecting(m)) => {
+                                ui.spinner();
+                                m.clone()
+                            }
+                            _ => {
+                                ui.spinner();
+                                "Conectando à tela…".to_string()
                             }
                         }
-                        Some(Phase::Ended { title, .. }) => title.clone(),
-                        Some(Phase::Connecting(m)) => {
+                    } else {
+                        if any_live {
+                            live_pill(ui, "AO VIVO");
+                        } else if any_conn {
                             ui.spinner();
-                            m.clone()
                         }
-                        _ => {
-                            ui.spinner();
-                            "Conectando à tela…".to_string()
-                        }
+                        let names: Vec<String> = self
+                            .watches
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| self.stream_label(&s.link, i))
+                            .collect();
+                        format!("{count} telas · {}", names.join(", "))
                     };
-                    let room = (ui.available_width() - 200.0).max(40.0);
+                    // Room for the right-side action buttons; the title truncates cleanly if needed.
+                    let room = (ui.available_width() - 310.0).max(40.0);
                     ui.allocate_ui(vec2(room, 30.0), |ui| {
                         ui.add(egui::Label::new(dt(txt, 15.0)).truncate());
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if ghost(ui, "\u{E711}  Parar", 30.0)
-                            .on_hover_text("Parar de assistir")
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if count <= 1 {
+                            if ghost(ui, "\u{E711}  Parar", 30.0)
+                                .on_hover_text("Parar de assistir")
+                                .clicked()
+                            {
+                                self.stop_watch(ui.ctx());
+                                self.stage = !self.watches.is_empty();
+                            }
+                        } else if danger(ui, "\u{E711}  Parar todas", 30.0)
+                            .on_hover_text("Parar de assistir todas as telas")
                             .clicked()
                         {
-                            self.stop_watch(ui.ctx());
-                            self.stage = !self.watches.is_empty();
+                            self.stop_all_watches(ui.ctx());
                         }
                         if ghost(ui, "\u{E8BD}  Chat", 30.0)
-                            .on_hover_text("Voltar ao chat. A tela continua aberta na barra inferior.")
+                            .on_hover_text(
+                                "Voltar ao chat. As telas continuam abertas: volte pelo banner no topo do chat",
+                            )
                             .clicked()
                         {
                             self.stage = false;
                         }
+                        let add_lbl = if unwatched_count > 0 {
+                            format!("\u{E710}  Telas (+{unwatched_count})")
+                        } else {
+                            "\u{E710}  Telas".to_string()
+                        };
+                        let add_btn = ghost(ui, &add_lbl, 30.0)
+                            .on_hover_text("Adicionar ou remover telas nesta aba");
+                        egui::Popup::menu(&add_btn).show(|ui| {
+                            ui.set_min_width(230.0);
+                            if !server_streams.is_empty() {
+                                ui.label(sb("TELAS NO SERVIDOR", 11.0).color(MUT));
+                                for (label, link, viewers) in &server_streams {
+                                    if let Some(idx) =
+                                        self.watches.iter().position(|w| w.link == *link)
+                                    {
+                                        if ui
+                                            .button(rich(
+                                                &format!("\u{E73E}  {label} (fechar)"),
+                                                13.0,
+                                                OK,
+                                            ))
+                                            .clicked()
+                                        {
+                                            close_idx = Some(idx);
+                                            ui.close();
+                                        }
+                                    } else if ui
+                                        .button(rich(
+                                            &format!("\u{E710}  {label} · {viewers} assistindo"),
+                                            13.0,
+                                            TX,
+                                        ))
+                                        .clicked()
+                                    {
+                                        add_links.push(link.clone());
+                                        ui.close();
+                                    }
+                                }
+                                if unwatched_count >= 2 {
+                                    ui.separator();
+                                    if ui
+                                        .button(rich(
+                                            &format!(
+                                                "\u{E80A}  Assistir todas ao vivo (+{unwatched_count})"
+                                            ),
+                                            13.0,
+                                            ACC_HI,
+                                        ))
+                                        .clicked()
+                                    {
+                                        for (_, link, _) in &server_streams {
+                                            if !self.watches.iter().any(|w| w.link == *link) {
+                                                add_links.push(link.clone());
+                                            }
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                            }
+                            if ui
+                                .button(rich("\u{E71B}  Adicionar por link…", 13.0, TX))
+                                .clicked()
+                            {
+                                open_link_modal = true;
+                                ui.close();
+                            }
+                        });
                     });
                 });
             });
+
+        if let Some(i) = close_idx {
+            self.close_stream(ui.ctx(), i);
+        }
+        for link in add_links {
+            self.watch_stream(ui.ctx(), link);
+        }
+        if open_link_modal {
+            self.open_add_watch();
+        }
         if self.watches.is_empty() {
             return;
         }
@@ -676,11 +794,15 @@ impl App {
             }
             // Persistent minimized-stream return pill when a watch is active while viewing chat/DMs/Friends.
             if !self.stage && !self.watches.is_empty() {
-                let who = self
-                    .focused()
-                    .and_then(|s| self.stream_name(&s.link))
-                    .unwrap_or_else(|| "tela".into());
-                let txt = format!("\u{E768}  Voltar: {who}");
+                let txt = if self.watches.len() == 1 {
+                    let who = self
+                        .focused()
+                        .and_then(|s| self.stream_name(&s.link))
+                        .unwrap_or_else(|| "tela".into());
+                    format!("\u{E768}  Voltar: {who}")
+                } else {
+                    format!("\u{E768}  Voltar: {} telas", self.watches.len())
+                };
                 if ui
                     .add(
                         egui::Button::new(rich(&txt, 12.5, INK))
@@ -834,11 +956,7 @@ impl App {
             .auto_shrink(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                let me = self
-                    .voice
-                    .as_ref()
-                    .map(|v| v.profile())
-                    .unwrap_or_default();
+                let me = self.voice.as_ref().map(|v| v.profile()).unwrap_or_default();
                 let sub = match (&me.bio, st.voice_ch) {
                     (b, _) if !b.is_empty() => b.clone(),
                     (_, Some(_)) => "na voz".into(),
@@ -852,7 +970,9 @@ impl App {
                     &sub,
                     None,
                 );
-                if r.on_hover_text("Editar seu perfil em Configurações").clicked() {
+                if r.on_hover_text("Editar seu perfil em Configurações")
+                    .clicked()
+                {
                     self.open_settings(SettingsTab::Profile);
                 }
                 for m in online {

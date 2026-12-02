@@ -1,22 +1,411 @@
-//! "Assistir" tab: link entry form, full-bleed player, and multi-screen tile strip.
+//! "Assistir" tab: link entry form, full-bleed player, and simultaneous multi-screen grid.
+//! Grid shows every watched screen at once; Focus is one large screen plus a strip of the rest.
 
-use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, Vec2,
+    pos2, vec2,
+};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::theme::*;
 use super::widgets::*;
-use super::{App, SettingsTab, Tab};
-use crate::viewer::Phase;
+use super::{App, Stream, Tab};
+use crate::viewer::{Phase, Watch};
+use crate::voice;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WatchLayout {
+    /// Responsive grid showing every watched screen simultaneously (no switching needed).
+    Grid,
+    /// One focused screen large + scrollable strip of the remaining screens.
+    Focus,
+}
+
+#[derive(Clone, Copy)]
+struct GridPlan {
+    cols: usize,
+    rows: usize,
+    cell_w: f32,
+    cell_h: f32,
+    scrollable: bool,
+}
+
+/// Computes an optimal responsive grid for `n` 16:9 streams inside `(avail_w, avail_h)`.
+/// Maximizes rendered video area; prefers side-by-side for 2 streams on wide viewports,
+/// and switches to a vertical scrollable grid if cells would shrink below readable size.
+fn compute_grid(n: usize, avail_w: f32, avail_h: f32, gap: f32) -> GridPlan {
+    let avail_w = avail_w.max(1.0);
+    let avail_h = avail_h.max(1.0);
+    if n <= 1 {
+        return GridPlan {
+            cols: 1,
+            rows: 1,
+            cell_w: avail_w,
+            cell_h: avail_h,
+            scrollable: false,
+        };
+    }
+    const AR: f32 = 16.0 / 9.0;
+    const MIN_W: f32 = 220.0;
+    const MIN_H: f32 = 135.0;
+
+    let mut best_cols = 1usize;
+    let mut best_score = -1.0f32;
+    let mut best_cw = avail_w;
+    let mut best_ch = avail_h;
+
+    for cols in 1..=n {
+        let rows = n.div_ceil(cols);
+        let cw = (avail_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32;
+        let ch = (avail_h - gap * (rows.saturating_sub(1)) as f32) / rows as f32;
+        if cw <= 1.0 || ch <= 1.0 {
+            continue;
+        }
+        let vw = cw.min(ch * AR);
+        let vh = vw / AR;
+        let mut score = vw * vh;
+        // On widescreen viewports, 2 screens side-by-side feels much more natural than stacked.
+        if n == 2 && cols == 2 && avail_w / avail_h >= 1.45 {
+            score *= 1.18;
+        }
+        if score > best_score {
+            best_score = score;
+            best_cols = cols;
+            best_cw = cw;
+            best_ch = ch;
+        }
+    }
+
+    let best_rows = n.div_ceil(best_cols);
+    let is_pip_tiny = avail_w < 560.0 && avail_h < 340.0 && n <= 4;
+    if !is_pip_tiny && (best_cw < MIN_W || best_ch < MIN_H) {
+        let cols = (((avail_w + gap) / (MIN_W + gap)).floor() as usize).clamp(1, n);
+        let rows = n.div_ceil(cols);
+        let cw = ((avail_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(120.0);
+        let ch = (cw / AR).clamp(MIN_H, 320.0);
+        return GridPlan {
+            cols,
+            rows,
+            cell_w: cw,
+            cell_h: ch,
+            scrollable: true,
+        };
+    }
+
+    GridPlan {
+        cols: best_cols,
+        rows: best_rows,
+        cell_w: best_cw.max(1.0),
+        cell_h: best_ch.max(1.0),
+        scrollable: false,
+    }
+}
+
+/// Computes the cell rect for item `idx` out of `n` in `plan`, centering any partial last row.
+fn grid_cell_rect(area: Rect, plan: GridPlan, n: usize, idx: usize, gap: f32) -> Rect {
+    let row = idx / plan.cols;
+    let col = idx % plan.cols;
+    let row_items = if row + 1 == plan.rows {
+        let rem = n % plan.cols;
+        if rem == 0 { plan.cols } else { rem }
+    } else {
+        plan.cols
+    };
+    let row_w = row_items as f32 * plan.cell_w + (row_items.saturating_sub(1)) as f32 * gap;
+    let total_h = plan.rows as f32 * plan.cell_h + (plan.rows.saturating_sub(1)) as f32 * gap;
+    let x0 = area.left() + ((area.width() - row_w) * 0.5).max(0.0);
+    let y0 = if plan.scrollable {
+        area.top()
+    } else {
+        area.top() + ((area.height() - total_h) * 0.5).max(0.0)
+    };
+    let x = x0 + col as f32 * (plan.cell_w + gap);
+    let y = y0 + row as f32 * (plan.cell_h + gap);
+    Rect::from_min_size(pos2(x, y), vec2(plan.cell_w, plan.cell_h))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellMode {
+    Single,
+    Grid,
+    FocusMain,
+    Strip,
+}
+
+enum StreamAction {
+    Focus(usize),
+    ToggleFocusLayout(usize),
+    SetGrid,
+    ToggleMute(usize),
+    SetVolume(usize, f32),
+    Solo(usize),
+    UnmuteAll,
+    Reconnect(usize),
+    Close(usize),
+}
 
 impl App {
+    fn effective_stream_vol(&self, volume: f32, muted: bool) -> f32 {
+        if muted {
+            0.0
+        } else {
+            (volume * self.cfg.stream_volume).clamp(0.0, 1.0)
+        }
+    }
+
+    pub(super) fn sync_watch_volumes(&self) {
+        let master = self.cfg.stream_volume.clamp(0.0, 1.0);
+        for s in &self.watches {
+            let v = if s.muted {
+                0.0
+            } else {
+                (s.volume * master).clamp(0.0, 1.0)
+            };
+            s.watch.set_volume(v);
+        }
+    }
+
+    pub(super) fn open_add_watch(&mut self) {
+        if self
+            .watches
+            .iter()
+            .any(|s| s.link == self.watch_link.trim())
+        {
+            self.watch_link.clear();
+        }
+        self.add_error = None;
+        self.adding = true;
+        self.adding_focus = true;
+    }
+
+    fn viewer_display_name(&self) -> String {
+        match self.cfg.viewer_name.trim() {
+            "" => "Amigo".to_string(),
+            n => n.to_string(),
+        }
+    }
+
+    pub(super) fn start_watch(&mut self, ctx: &egui::Context) -> bool {
+        let link = self.watch_link.trim().to_string();
+        if let Some(i) = self.watches.iter().position(|s| s.link == link) {
+            if matches!(self.watches[i].watch.phase(), Phase::Ended { .. }) {
+                self.reconnect_stream(ctx, i);
+            } else {
+                self.set_focus(i);
+            }
+            self.adding = false;
+            self.add_error = None;
+            self.error = None;
+            return true;
+        }
+        let name = self.viewer_display_name();
+        self.cfg.save();
+        let c = ctx.clone();
+        let initial_vol = self.effective_stream_vol(1.0, false);
+        match Watch::start(
+            &link,
+            &name,
+            self.cfg.brokers.clone(),
+            initial_vol,
+            Arc::new(move || c.request_repaint()),
+        ) {
+            Ok(watch) => {
+                let view = self.spare_views.pop().unwrap_or_default();
+                view.clear();
+                self.watches.push(Stream {
+                    link,
+                    watch,
+                    view,
+                    volume: 1.0,
+                    muted: false,
+                });
+                self.set_focus(self.watches.len() - 1);
+                self.adding = false;
+                self.add_error = None;
+                self.error = None;
+                true
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if self.adding {
+                    self.add_error = Some(msg);
+                } else {
+                    self.error = Some(msg);
+                }
+                false
+            }
+        }
+    }
+
+    /// Reconnects stream `i` in place, keeping its grid position and per-stream audio settings.
+    fn reconnect_stream(&mut self, ctx: &egui::Context, i: usize) {
+        let Some((link, vol, muted)) = self
+            .watches
+            .get(i)
+            .map(|s| (s.link.clone(), s.volume, s.muted))
+        else {
+            return;
+        };
+        let name = self.viewer_display_name();
+        let c = ctx.clone();
+        let effective = self.effective_stream_vol(vol, muted);
+        match Watch::start(
+            &link,
+            &name,
+            self.cfg.brokers.clone(),
+            effective,
+            Arc::new(move || c.request_repaint()),
+        ) {
+            Ok(watch) => {
+                if let Some(s) = self.watches.get_mut(i) {
+                    s.watch = watch;
+                    s.view.clear();
+                }
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Marks stream `i` as the focused stream without muting the other open screens.
+    pub(super) fn set_focus(&mut self, i: usize) {
+        self.focus = i.min(self.watches.len().saturating_sub(1));
+    }
+
+    fn solo_stream(&mut self, i: usize) {
+        for (j, s) in self.watches.iter_mut().enumerate() {
+            s.muted = j != i;
+        }
+        self.sync_watch_volumes();
+    }
+
+    fn unmute_all_streams(&mut self) {
+        for s in &mut self.watches {
+            s.muted = false;
+        }
+        self.sync_watch_volumes();
+    }
+
+    pub(super) fn focused(&self) -> Option<&Stream> {
+        self.watches.get(self.focus)
+    }
+
+    pub(super) fn close_stream(&mut self, ctx: &egui::Context, i: usize) {
+        if i >= self.watches.len() {
+            return;
+        }
+        let s = self.watches.remove(i);
+        s.view.clear();
+        self.spare_views.push(s.view);
+        let f = if self.focus > i {
+            self.focus - 1
+        } else {
+            self.focus
+        };
+        self.set_focus(f);
+        if self.watches.len() <= 1 {
+            self.watch_layout = WatchLayout::Grid;
+        }
+        if self.watches.is_empty() {
+            self.adding = false;
+            self.add_error = None;
+            self.stage = false;
+            if self.fullscreen {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            if self.pip {
+                self.set_pip(ctx, false);
+            }
+        }
+    }
+
+    /// Leaves the focused stream; the next one takes its place.
+    pub(super) fn stop_watch(&mut self, ctx: &egui::Context) {
+        if self.focus < self.watches.len() {
+            self.close_stream(ctx, self.focus);
+        }
+    }
+
+    /// Leaves EVERY watched stream (used when hiding to tray, quitting, or "Parar todas").
+    pub(super) fn stop_all_watches(&mut self, ctx: &egui::Context) {
+        while !self.watches.is_empty() {
+            let s = self.watches.remove(0);
+            s.view.clear();
+            self.spare_views.push(s.view);
+        }
+        self.focus = 0;
+        self.watch_layout = WatchLayout::Grid;
+        self.adding = false;
+        self.add_error = None;
+        self.stage = false;
+        if self.fullscreen {
+            self.fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        if self.pip {
+            self.set_pip(ctx, false);
+        }
+    }
+
+    /// Name of who shares `link` in the server, if we know.
+    pub(super) fn stream_name(&self, link: &str) -> Option<String> {
+        let v = self.voice.as_ref()?;
+        let st = v.state();
+        for m in &st.members {
+            if let Some(pos) = m.streams.iter().position(|s| s.0 == link) {
+                return Some(if m.streams.len() > 1 {
+                    format!("{} · Tela {}", m.name, pos + 1)
+                } else {
+                    m.name.clone()
+                });
+            }
+        }
+        None
+    }
+
+    /// Always-available display label for watched stream `idx`.
+    pub(super) fn stream_label(&self, link: &str, idx: usize) -> String {
+        if let Some(n) = self.stream_name(link) {
+            return n;
+        }
+        for (k, s) in self.sessions.iter().enumerate() {
+            if s.internet_link.as_deref() == Some(link) || s.lan_links.iter().any(|l| l == link) {
+                return format!("Sua tela {}", k + 1);
+            }
+        }
+        format!("Tela {}", idx + 1)
+    }
+
+    /// All currently live streams from non-blocked members in the server: `(label, link, viewers)`.
+    pub(super) fn server_live_streams(&self, st: &voice::State) -> Vec<(String, String, u32)> {
+        let mut out = Vec::new();
+        for m in &st.members {
+            if st.rel.bl.contains(&m.uid) {
+                continue;
+            }
+            for (k, (link, viewers)) in m.streams.iter().enumerate() {
+                let label = if m.streams.len() > 1 {
+                    format!("{} · Tela {}", m.name, k + 1)
+                } else {
+                    m.name.clone()
+                };
+                out.push((label, link.clone(), *viewers));
+            }
+        }
+        out
+    }
+
     pub(super) fn watch_page(&mut self, ui: &mut egui::Ui) {
-        let phase = self
-            .focused()
-            .map(|s| s.watch.phase())
-            .filter(|_| !self.adding);
+        if self.watches.len() >= 2 {
+            return; // multi-screen player takes the whole area (see ui())
+        }
+        let phase = self.focused().map(|s| s.watch.phase());
         if let Some(Phase::Live) = phase {
             return; // the player takes the whole area (see ui())
         }
+        // An empty "monitor" in the middle; the form (or the spinner) sits inside it.
         let area = ui.available_rect_before_wrap().shrink(24.0);
         let w = area.width().min(820.0);
         let h = (w * 9.0 / 16.0).min(area.height() - 56.0).max(320.0);
@@ -25,7 +414,7 @@ impl App {
         screen(ui, mon, Stroke::new(1.0, LINE));
         let form_w = (w - 64.0).min(560.0);
         let connecting = matches!(phase, Some(Phase::Connecting(_)));
-        let est = if connecting { 170.0 } else { 260.0 };
+        let est = if connecting { 170.0 } else { 250.0 };
         let inner = Rect::from_min_size(
             pos2(
                 mon.center().x - form_w / 2.0,
@@ -104,22 +493,7 @@ impl App {
                             .desired_width(180.0),
                     );
                     ui.label(muted("aparece para quem transmite", 12.5).color(DIM));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .link(RichText::new("Saída de áudio…").size(12.5))
-                            .on_hover_text("Escolher fone ou caixa de som em Configurações")
-                            .clicked()
-                        {
-                            self.open_settings(SettingsTab::Audio);
-                        }
-                    });
                 });
-                if self.adding {
-                    ui.add_space(4.0);
-                    if ghost(ui, "Voltar à tela", 34.0).clicked() {
-                        self.adding = false;
-                    }
-                }
             },
         );
         let facts = Rect::from_min_size(pos2(mon.left(), mon.bottom() + 16.0), vec2(w, 24.0));
@@ -128,172 +502,356 @@ impl App {
                 .max_rect(facts)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                facts_row(
-                    ui,
-                    &[
-                        (I_LOCK, "Direto e criptografado", "nada passa por servidor"),
-                        (I_BOLT, "Menos atraso", "buffer mínimo"),
-                        (I_FULL, "Tela cheia", "F11 ou duplo clique"),
-                    ],
-                );
+                facts_row(ui, &[
+                    (I_LOCK, "Direto e criptografado", "nada passa por servidor"),
+                    (
+                        "\u{E80A}",
+                        "Várias telas juntas",
+                        "grade lado a lado na mesma aba",
+                    ),
+                    (I_FULL, "Tela cheia", "F11 ou duplo clique"),
+                ]);
             },
         );
     }
 
-    /// Full-bleed video with auto-hiding controls.
-    pub(super) fn player(&mut self, ui: &mut egui::Ui) {
-        let Some(s) = self.watches.get(self.focus) else {
+    pub(super) fn watch_stream(&mut self, ctx: &egui::Context, link: String) {
+        // Already watching this screen: reconnect if ended, otherwise just bring the stage up.
+        if let Some(i) = self.watches.iter().position(|s| s.link == link) {
+            if matches!(self.watches[i].watch.phase(), Phase::Ended { .. }) {
+                self.reconnect_stream(ctx, i);
+            }
+            self.set_focus(i);
+            self.stage = true;
+            self.stage_mine = None;
             return;
-        };
-        let (w, view) = (&s.watch, s.view.clone());
-        let full = ui.max_rect();
-        let st = w.stats.lock().unwrap().clone();
-        let rect = crate::video::fit(full, st.w, st.h);
-        let resp = ui.interact(full, ui.scope_id().with("video"), Sense::click());
-        view.paint(ui, rect, w.frame.clone());
+        }
+        self.watch_link = link;
+        if self.start_watch(ctx) {
+            self.stage = true; // shown inside the server, alongside any other open screens
+            self.stage_mine = None;
+        }
+    }
 
-        let (moved, f11, esc) = ui.input(|i| {
+    /// Full-bleed video (single screen) or simultaneous multi-screen view (Grid / Focus),
+    /// with per-screen audio/close controls and an auto-hiding transport bar.
+    pub(super) fn player(&mut self, ui: &mut egui::Ui) {
+        let count = self.watches.len();
+        if count == 0 {
+            return;
+        }
+        if self.focus >= count {
+            self.focus = count - 1;
+        }
+        let full = ui.max_rect();
+        let bar_rect = Rect::from_min_max(pos2(full.left(), full.bottom() - 60.0), full.max);
+
+        let (moved, f11, esc, over_bar) = ui.input(|i| {
+            let over = i
+                .pointer
+                .interact_pos()
+                .is_some_and(|p| bar_rect.contains(p));
             (
-                i.pointer.delta() != Vec2::ZERO || i.pointer.any_pressed(),
+                i.pointer.delta() != Vec2::ZERO
+                    || i.pointer.any_pressed()
+                    || i.smooth_scroll_delta != Vec2::ZERO,
                 i.key_pressed(egui::Key::F11),
                 i.key_pressed(egui::Key::Escape),
+                over,
             )
         });
-        if moved {
+        if moved || over_bar || self.adding {
             self.last_move = Instant::now();
         }
-        let toggle_fs = resp.double_clicked() || f11 || (esc && self.fullscreen);
-        let show_ui = self.last_move.elapsed() < Duration::from_millis(2500);
+        let show_ui = self.last_move.elapsed() < Duration::from_millis(2500) || self.adding;
         if show_ui {
             ui.ctx().request_repaint_after(Duration::from_millis(2600));
         }
-        if !show_ui && self.fullscreen {
+        if !show_ui && self.fullscreen && !self.adding {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         }
-        if let Some(e) = view.error() {
-            ui.painter().text(
-                full.center(),
-                Align2::CENTER_CENTER,
-                e,
-                FontId::proportional(15.0),
-                WARN,
-            );
-        } else if st.w == 0 {
-            ui.painter().text(
-                full.center(),
-                Align2::CENTER_CENTER,
-                "Esperando o primeiro quadro…",
-                FontId::proportional(15.0),
-                MUT,
-            );
-        }
 
-        // top: live badge + stats
-        let mut top = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(full.shrink(16.0))
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        if show_ui || self.show_stats {
-            top.horizontal(|ui| {
-                live_pill(ui, "AO VIVO");
-                if !st.route.is_empty() {
-                    egui::Frame::new()
-                        .fill(Color32::from_black_alpha(150))
-                        .corner_radius(3)
-                        .inner_margin(Margin::symmetric(8, 3))
+        let mut actions: Vec<StreamAction> = Vec::new();
+        let mut dbl_fs = false;
+
+        if count == 1 {
+            self.stream_cell(
+                ui,
+                0,
+                full,
+                show_ui,
+                CellMode::Single,
+                &mut actions,
+                &mut dbl_fs,
+            );
+        } else if self.watch_layout == WatchLayout::Grid {
+            const PAD: f32 = 8.0;
+            const GAP: f32 = 8.0;
+            let grid_area = full.shrink(PAD);
+            let plan = compute_grid(count, grid_area.width(), grid_area.height(), GAP);
+            if plan.scrollable {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(grid_area), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("watch-grid-scroll")
+                        .auto_shrink(false)
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("Conexão direta · {}", st.route))
-                                    .size(12.5)
-                                    .color(TX),
-                            );
+                            let inner_w = ui.available_width().max(120.0);
+                            let inner_plan = compute_grid(count, inner_w, grid_area.height(), GAP);
+                            let total_h = inner_plan.rows as f32 * inner_plan.cell_h
+                                + (inner_plan.rows.saturating_sub(1)) as f32 * GAP
+                                + 64.0;
+                            let (content, _) =
+                                ui.allocate_exact_size(vec2(inner_w, total_h), Sense::hover());
+                            for i in 0..count {
+                                let cell = grid_cell_rect(content, inner_plan, count, i, GAP);
+                                if cell.bottom() < ui.clip_rect().top()
+                                    || cell.top() > ui.clip_rect().bottom()
+                                {
+                                    continue;
+                                }
+                                self.stream_cell(
+                                    ui,
+                                    i,
+                                    cell,
+                                    show_ui,
+                                    CellMode::Grid,
+                                    &mut actions,
+                                    &mut dbl_fs,
+                                );
+                            }
                         });
-                }
-            });
-        }
-        if self.show_stats {
-            egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(0x14, 0x16, 0x19, 225))
-                .stroke(Stroke::new(1.0, LINE))
-                .corner_radius(6)
-                .inner_margin(10)
-                .show(&mut top, |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}×{} · {:.0} fps\n{:.1} Mbps · H.264\nrtt {} · travadas {}",
-                            st.w,
-                            st.h,
-                            st.fps,
-                            st.kbps as f32 / 1000.0,
-                            st.rtt_ms.map(|r| format!("{r} ms")).unwrap_or("?".into()),
-                            st.freezes
-                        ))
-                        .monospace()
-                        .size(12.0),
-                    );
                 });
+            } else {
+                for i in 0..count {
+                    let cell = grid_cell_rect(grid_area, plan, count, i, GAP);
+                    self.stream_cell(
+                        ui,
+                        i,
+                        cell,
+                        show_ui,
+                        CellMode::Grid,
+                        &mut actions,
+                        &mut dbl_fs,
+                    );
+                }
+            }
+        } else {
+            // Focus mode: main focused stream + clean non-overlapping scrollable strip of all other screens.
+            if full.width() >= 760.0 {
+                let strip_w = (full.width() * 0.22).clamp(184.0, 248.0);
+                let main_rect =
+                    Rect::from_min_max(full.min, pos2(full.right() - strip_w - 1.0, full.bottom()));
+                let strip_rect =
+                    Rect::from_min_max(pos2(full.right() - strip_w, full.top()), full.max);
+                self.stream_cell(
+                    ui,
+                    self.focus,
+                    main_rect,
+                    show_ui,
+                    CellMode::FocusMain,
+                    &mut actions,
+                    &mut dbl_fs,
+                );
+                ui.painter().rect_filled(strip_rect, 0, BG);
+                ui.painter().vline(
+                    strip_rect.left() - 0.5,
+                    full.y_range(),
+                    Stroke::new(1.0, LINE),
+                );
+                let inner = strip_rect.shrink2(vec2(8.0, 8.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("watch-strip-v")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            let tw = ui.available_width().max(120.0);
+                            let th = (tw * 9.0 / 16.0).max(76.0);
+                            for i in 0..count {
+                                if i == self.focus {
+                                    continue;
+                                }
+                                let (tile_rect, _) =
+                                    ui.allocate_exact_size(vec2(tw, th), Sense::hover());
+                                self.stream_cell(
+                                    ui,
+                                    i,
+                                    tile_rect,
+                                    show_ui,
+                                    CellMode::Strip,
+                                    &mut actions,
+                                    &mut dbl_fs,
+                                );
+                            }
+                            ui.add_space(60.0);
+                        });
+                });
+            } else {
+                let strip_h = 104.0;
+                let strip_rect =
+                    Rect::from_min_max(full.min, pos2(full.right(), full.top() + strip_h));
+                let main_rect =
+                    Rect::from_min_max(pos2(full.left(), full.top() + strip_h + 1.0), full.max);
+                ui.painter().rect_filled(strip_rect, 0, BG);
+                ui.painter().hline(
+                    full.x_range(),
+                    strip_rect.bottom() + 0.5,
+                    Stroke::new(1.0, LINE),
+                );
+                let inner = strip_rect.shrink2(vec2(8.0, 6.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("watch-strip-h")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let th = inner.height().max(64.0);
+                                let tw = (th * 16.0 / 9.0).clamp(116.0, 180.0);
+                                for i in 0..count {
+                                    if i == self.focus {
+                                        continue;
+                                    }
+                                    let (tile_rect, _) =
+                                        ui.allocate_exact_size(vec2(tw, th), Sense::hover());
+                                    self.stream_cell(
+                                        ui,
+                                        i,
+                                        tile_rect,
+                                        show_ui,
+                                        CellMode::Strip,
+                                        &mut actions,
+                                        &mut dbl_fs,
+                                    );
+                                }
+                            });
+                        });
+                });
+                self.stream_cell(
+                    ui,
+                    self.focus,
+                    main_rect,
+                    show_ui,
+                    CellMode::FocusMain,
+                    &mut actions,
+                    &mut dbl_fs,
+                );
+            }
         }
 
-        // bottom: the transport bar
-        let mut leave = false;
+        // Bottom: global transport bar (master volume, layout toggle, add screen, stats, PiP, fullscreen, leave).
+        let mut leave_all = false;
+        let mut leave_one = false;
         if show_ui {
-            let bar = Rect::from_min_max(pos2(full.left(), full.bottom() - 64.0), full.max);
             ui.painter().rect_filled(
-                bar,
+                bar_rect,
                 0,
                 Color32::from_rgba_unmultiplied(0x1B, 0x1E, 0x22, 240),
             );
             ui.painter()
-                .hline(bar.x_range(), bar.top(), Stroke::new(1.0, LINE));
+                .hline(bar_rect.x_range(), bar_rect.top(), Stroke::new(1.0, LINE));
             let mut b = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(bar.shrink2(vec2(18.0, 12.0)))
+                    .max_rect(bar_rect.shrink2(vec2(16.0, 10.0)))
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            b.spacing_mut().item_spacing.x = 10.0;
-            b.label(icon(
-                if self.cfg.stream_volume == 0.0 {
-                    "\u{E74F}"
+            b.spacing_mut().item_spacing.x = 8.0;
+            let all_muted = self.cfg.stream_volume == 0.0 || self.watches.iter().all(|s| s.muted);
+            let spk = b
+                .add(
+                    egui::Button::new(icon(
+                        if all_muted { "\u{E74F}" } else { "\u{E767}" },
+                        16.0,
+                        if all_muted { LIVE_TX } else { TX },
+                    ))
+                    .frame(false)
+                    .min_size(vec2(26.0, 26.0)),
+                )
+                .on_hover_text(if count > 1 {
+                    if all_muted {
+                        "Ativar som de todas as telas"
+                    } else {
+                        "Mutar todas as telas"
+                    }
+                } else if all_muted {
+                    "Ativar som"
                 } else {
-                    "\u{E767}"
-                },
-                16.0,
-                TX,
-            ));
+                    "Mutar"
+                })
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if spk.clicked() {
+                if all_muted {
+                    if self.cfg.stream_volume == 0.0 {
+                        self.cfg.stream_volume = 0.8;
+                        self.cfg.save();
+                    }
+                    self.unmute_all_streams();
+                } else {
+                    for s in &mut self.watches {
+                        s.muted = true;
+                    }
+                    self.sync_watch_volumes();
+                }
+            }
             b.spacing_mut().interact_size.y = 18.0;
-            let narrow = bar.width() < 760.0;
-            b.spacing_mut().slider_width = if narrow { 80.0 } else { 140.0 };
+            let narrow = bar_rect.width() < 780.0;
+            b.spacing_mut().slider_width = if narrow { 72.0 } else { 124.0 };
             let mut vol = self.cfg.stream_volume * 100.0;
             let vr = b
                 .add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false))
-                .on_hover_text("Volume da transmissão");
+                .on_hover_text(if count > 1 {
+                    "Volume geral das telas (passe o mouse em cada tela para volume individual)"
+                } else {
+                    "Volume da transmissão"
+                });
             if vr.changed() {
                 self.cfg.stream_volume = vol / 100.0;
-                w.set_volume(self.cfg.stream_volume);
+                self.sync_watch_volumes();
             }
             if vr.drag_stopped() {
                 self.cfg.save();
             }
-            if !narrow && let Some(n) = self.stream_name(&s.link) {
-                b.add_space(6.0);
-                b.label(dt(format!("Tela de {n}"), 14.5));
+            if !narrow {
+                if count == 1 {
+                    if let Some(n) = self.stream_name(&self.watches[0].link) {
+                        b.add_space(6.0);
+                        b.label(dt(format!("Tela de {n}"), 14.0));
+                    }
+                } else {
+                    b.add_space(6.0);
+                    let info = match self.watch_layout {
+                        WatchLayout::Grid => format!("{count} telas simultâneas"),
+                        WatchLayout::Focus => format!(
+                            "{} (+{})",
+                            self.stream_label(&self.watches[self.focus].link, self.focus),
+                            count - 1
+                        ),
+                    };
+                    b.add(egui::Label::new(dt(info, 13.5)).truncate());
+                }
             }
             b.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if ghost(ui, if narrow { "\u{E711}" } else { "Sair" }, 38.0)
-                    .on_hover_text("Parar de assistir")
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if count == 1 {
+                    if ghost(ui, if narrow { "\u{E711}" } else { "Sair" }, 36.0)
+                        .on_hover_text("Parar de assistir")
+                        .clicked()
+                    {
+                        leave_one = true;
+                    }
+                } else if danger(ui, if narrow { "\u{E711}" } else { "Sair de todas" }, 36.0)
+                    .on_hover_text("Parar de assistir todas as telas")
                     .clicked()
                 {
-                    leave = true;
+                    leave_all = true;
                 }
                 let (fs_icon, fs_text) = if self.fullscreen {
                     ("\u{E73F}", "\u{E73F}  Sair da tela cheia")
                 } else {
                     ("\u{E740}", "\u{E740}  Tela cheia")
                 };
-                if ghost(ui, if narrow { fs_icon } else { fs_text }, 38.0)
-                    .on_hover_text("Tela cheia (F11 ou dois cliques)")
+                if ghost(ui, if narrow { fs_icon } else { fs_text }, 36.0)
+                    .on_hover_text("Tela cheia (F11)")
                     .clicked()
                 {
                     if self.pip {
@@ -311,7 +869,7 @@ impl App {
                     } else {
                         "\u{E8A7}  Mini janela"
                     },
-                    38.0,
+                    36.0,
                 )
                 .on_hover_text("Mini player flutuante sempre no topo (PiP)")
                 .clicked()
@@ -319,7 +877,29 @@ impl App {
                     let next = !self.pip;
                     self.set_pip(ui.ctx(), next);
                 }
-                if self.tab == Tab::Watch
+                if count >= 2 {
+                    let is_grid = self.watch_layout == WatchLayout::Grid;
+                    let (ly_icon, ly_text) = if is_grid {
+                        ("\u{E737}", "\u{E737}  Foco")
+                    } else {
+                        ("\u{E80A}", "\u{E80A}  Grade")
+                    };
+                    if toggle(ui, !is_grid, if narrow { ly_icon } else { ly_text }, 36.0)
+                        .on_hover_text(if is_grid {
+                            "Alternar para modo Foco (uma tela grande + faixa lateral)"
+                        } else {
+                            "Alternar para Grade (todas as telas lado a lado)"
+                        })
+                        .clicked()
+                    {
+                        self.watch_layout = if is_grid {
+                            WatchLayout::Focus
+                        } else {
+                            WatchLayout::Grid
+                        };
+                    }
+                }
+                if (self.tab == Tab::Watch || self.fullscreen)
                     && ghost(
                         ui,
                         if narrow {
@@ -327,12 +907,12 @@ impl App {
                         } else {
                             "\u{E710}  Mais uma tela"
                         },
-                        38.0,
+                        36.0,
                     )
-                    .on_hover_text("Assistir mais uma tela")
+                    .on_hover_text("Adicionar outra tela para assistir simultaneamente")
                     .clicked()
                 {
-                    self.adding = true;
+                    self.open_add_watch();
                 }
                 if toggle(
                     ui,
@@ -342,7 +922,7 @@ impl App {
                     } else {
                         "\u{E9D9}  Estatísticas"
                     },
-                    38.0,
+                    36.0,
                 )
                 .on_hover_text("Estatísticas da conexão")
                 .clicked()
@@ -351,92 +931,823 @@ impl App {
                 }
             });
         }
-        self.tiles(ui, full);
-        if toggle_fs {
+
+        self.apply_stream_actions(ui.ctx(), actions);
+
+        if esc && self.adding {
+            self.adding = false;
+            self.add_error = None;
+        } else if dbl_fs || f11 || (esc && self.fullscreen) {
+            if self.pip {
+                self.set_pip(ui.ctx(), false);
+            }
             self.fullscreen = if esc { false } else { !self.fullscreen };
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
         }
-        if leave {
+        if leave_all {
+            self.cfg.save();
+            self.stop_all_watches(ui.ctx());
+        } else if leave_one {
             self.cfg.save();
             self.stop_watch(ui.ctx());
         }
     }
 
-    /// The other screens being watched, small on the right of the player. Click one to focus; × leaves.
-    fn tiles(&mut self, ui: &mut egui::Ui, full: Rect) {
-        if self.watches.len() < 2 {
-            return;
+    fn apply_stream_actions(&mut self, ctx: &egui::Context, actions: Vec<StreamAction>) {
+        // Apply close/reconnect at most once per frame to keep indices valid.
+        let mut close_idx: Option<usize> = None;
+        let mut reconnect_idx: Option<usize> = None;
+        for a in actions {
+            match a {
+                StreamAction::Focus(i) => self.set_focus(i),
+                StreamAction::ToggleFocusLayout(i) => {
+                    self.set_focus(i);
+                    self.watch_layout = if self.watch_layout == WatchLayout::Grid {
+                        WatchLayout::Focus
+                    } else {
+                        WatchLayout::Grid
+                    };
+                }
+                StreamAction::SetGrid => self.watch_layout = WatchLayout::Grid,
+                StreamAction::ToggleMute(i) => {
+                    if let Some(s) = self.watches.get_mut(i) {
+                        s.muted = !s.muted;
+                    }
+                    self.sync_watch_volumes();
+                }
+                StreamAction::SetVolume(i, v) => {
+                    if let Some(s) = self.watches.get_mut(i) {
+                        s.volume = v.clamp(0.0, 1.0);
+                        if s.volume > 0.0 && s.muted {
+                            s.muted = false;
+                        }
+                    }
+                    self.sync_watch_volumes();
+                }
+                StreamAction::Solo(i) => self.solo_stream(i),
+                StreamAction::UnmuteAll => self.unmute_all_streams(),
+                StreamAction::Reconnect(i) => reconnect_idx = Some(i),
+                StreamAction::Close(i) => close_idx = Some(i),
+            }
         }
-        let tw = (full.width() * 0.22).clamp(120.0, 240.0);
-        let size = vec2(tw, tw * 9.0 / 16.0);
-        let mut pos = pos2(full.right() - 12.0 - size.x, full.top() + 12.0);
-        let (mut focus, mut close) = (None, None);
-        for (i, s) in self.watches.iter().enumerate() {
-            if i == self.focus {
-                continue;
+        if let Some(i) = close_idx {
+            self.close_stream(ctx, i);
+        } else if let Some(i) = reconnect_idx {
+            self.reconnect_stream(ctx, i);
+        }
+    }
+
+    /// Renders a single watched stream inside `rect` (used by Single, Grid, FocusMain, and Strip).
+    #[allow(clippy::too_many_arguments)]
+    fn stream_cell(
+        &self,
+        ui: &mut egui::Ui,
+        i: usize,
+        rect: Rect,
+        show_ui: bool,
+        mode: CellMode,
+        actions: &mut Vec<StreamAction>,
+        dbl_fs: &mut bool,
+    ) {
+        let Some(s) = self.watches.get(i) else {
+            return;
+        };
+        let count = self.watches.len();
+        let phase = s.watch.phase();
+        let st = s.watch.stats.lock().unwrap().clone();
+        let label = self.stream_label(&s.link, i);
+        let is_muted = s.muted;
+        let vol = s.volume;
+        let view = s.view.clone();
+        let frame_slot = s.watch.frame.clone();
+        let any_muted = self.watches.iter().any(|w| w.muted);
+
+        let framed = matches!(mode, CellMode::Grid | CellMode::Strip);
+        let rounding = if framed { 6 } else { 0 };
+        ui.painter()
+            .rect_filled(rect, rounding, if framed { SCREEN } else { Color32::BLACK });
+
+        // Base click/double-click & context menu sensor FIRST so overlay controls on top take priority.
+        let resp = ui.interact(
+            rect,
+            ui.scope_id().with(("stream-cell", &s.link, mode as u8)),
+            Sense::click(),
+        );
+        let hovered = ui.rect_contains_pointer(rect);
+
+        if phase == Phase::Live {
+            let inner = if framed { rect.shrink(1.0) } else { rect };
+            view.paint(ui, crate::video::fit(inner, st.w, st.h), frame_slot);
+        }
+
+        // State overlays (connecting, ended, waiting for first frame, GL error).
+        match &phase {
+            Phase::Connecting(msg) => {
+                let compact = mode == CellMode::Strip || rect.height() < 160.0;
+                let inner = rect.shrink(if compact { 8.0 } else { 18.0 });
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    ui.vertical_centered(|ui| {
+                        let pad =
+                            ((inner.height() - if compact { 44.0 } else { 80.0 }) * 0.5).max(4.0);
+                        ui.add_space(pad);
+                        ui.add(
+                            egui::Spinner::new()
+                                .size(if compact { 18.0 } else { 28.0 })
+                                .color(ACC),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(msg)
+                                    .size(if compact { 11.5 } else { 13.5 })
+                                    .color(TX),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
             }
-            if pos.y + size.y > full.bottom() - 80.0 {
-                break;
+            Phase::Ended { title, text } => {
+                let compact = mode == CellMode::Strip || rect.height() < 165.0;
+                let inner = rect.shrink(if compact { 8.0 } else { 18.0 });
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    ui.vertical_centered(|ui| {
+                        let est = if compact { 54.0 } else { 116.0 };
+                        ui.add_space(((inner.height() - est) * 0.5).max(4.0));
+                        ui.add(
+                            egui::Label::new(
+                                sb(title, if compact { 12.0 } else { 14.5 }).color(LIVE_TX),
+                            )
+                            .truncate(),
+                        );
+                        if !compact && rect.width() >= 240.0 {
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(RichText::new(text).size(12.0).color(MUT)).wrap(),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let bw = if compact { 116.0 } else { 210.0 };
+                            ui.add_space(((ui.available_width() - bw) * 0.5).max(0.0));
+                            if ghost(
+                                ui,
+                                if compact {
+                                    "\u{E72C}"
+                                } else {
+                                    "\u{E72C}  Tentar de novo"
+                                },
+                                28.0,
+                            )
+                            .on_hover_text("Reconectar a esta tela")
+                            .clicked()
+                            {
+                                actions.push(StreamAction::Reconnect(i));
+                            }
+                            if danger(ui, if compact { "\u{E711}" } else { "Fechar" }, 28.0)
+                                .on_hover_text("Fechar esta tela")
+                                .clicked()
+                            {
+                                actions.push(StreamAction::Close(i));
+                            }
+                        });
+                    });
+                });
             }
-            let r = Rect::from_min_size(pos, size);
-            pos.y += size.y + 8.0;
-            let p = ui.painter();
-            p.rect_filled(r, 8, Color32::BLACK);
-            let st = s.watch.stats.lock().unwrap().clone();
-            s.view
-                .paint(ui, crate::video::fit(r, st.w, st.h), s.watch.frame.clone());
-            let resp = ui.interact(r, ui.scope_id().with(("tile", &s.link)), Sense::click());
-            let p = ui.painter();
-            p.rect_stroke(
-                r,
-                8,
-                Stroke::new(1.0, if resp.hovered() { ACC } else { LINE }),
-                egui::StrokeKind::Inside,
-            );
-            let name = self
-                .stream_name(&s.link)
-                .unwrap_or_else(|| format!("Tela {}", i + 1));
-            let label = match s.watch.phase() {
-                Phase::Live if st.w > 0 => name,
-                Phase::Ended { title, .. } => format!("{name} · {title}"),
-                _ => format!("{name} · conectando…"),
-            };
-            let bar = Rect::from_min_max(pos2(r.left(), r.bottom() - 22.0), r.max);
-            p.rect_filled(bar, 0, Color32::from_rgba_unmultiplied(5, 6, 8, 170));
-            p.text(
-                pos2(bar.left() + 8.0, bar.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(12.0),
-                TX,
-            );
-            let x = Rect::from_min_size(pos2(r.right() - 26.0, r.top() + 4.0), vec2(22.0, 22.0));
-            let xr = ui.interact(x, ui.scope_id().with(("tile-x", &s.link)), Sense::click());
-            if resp.hovered() || xr.hovered() {
-                ui.painter().circle_filled(
-                    x.center(),
-                    11.0,
-                    Color32::from_rgba_unmultiplied(5, 6, 8, 200),
+            Phase::Live => {
+                if let Some(e) = view.error() {
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        e,
+                        FontId::proportional(13.5),
+                        WARN,
+                    );
+                } else if st.w == 0 {
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Esperando o primeiro quadro…",
+                        FontId::proportional(if mode == CellMode::Strip { 11.5 } else { 14.0 }),
+                        MUT,
+                    );
+                }
+            }
+        }
+
+        // Per-mode chrome overlays.
+        match mode {
+            CellMode::Single | CellMode::FocusMain => {
+                let mut top = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect.shrink(14.0))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
-                ui.painter().text(
-                    x.center(),
-                    Align2::CENTER_CENTER,
-                    "\u{E711}",
-                    FontId::new(10.0, icons()),
+                if show_ui || self.show_stats || is_muted {
+                    top.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if phase == Phase::Live {
+                            live_pill(ui, "AO VIVO");
+                        }
+                        if mode == CellMode::FocusMain {
+                            egui::Frame::new()
+                                .fill(Color32::from_black_alpha(170))
+                                .corner_radius(3)
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(sb(&label, 12.5).color(TX));
+                                });
+                        }
+                        if is_muted {
+                            egui::Frame::new()
+                                .fill(LIVE_BG)
+                                .stroke(Stroke::new(1.0, LIVE_LINE))
+                                .corner_radius(3)
+                                .inner_margin(Margin::symmetric(7, 3))
+                                .show(ui, |ui| {
+                                    ui.label(rich("\u{E74F}  Mudo", 11.5, LIVE_TX));
+                                });
+                        }
+                        if !st.route.is_empty() && (show_ui || self.show_stats) {
+                            egui::Frame::new()
+                                .fill(Color32::from_black_alpha(150))
+                                .corner_radius(3)
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("Conexão direta · {}", st.route))
+                                            .size(12.5)
+                                            .color(TX),
+                                    );
+                                });
+                        }
+                        if mode == CellMode::FocusMain && show_ui {
+                            if ghost(ui, "\u{E80A}  Grade", 26.0)
+                                .on_hover_text("Ver todas as telas lado a lado")
+                                .clicked()
+                            {
+                                actions.push(StreamAction::SetGrid);
+                            }
+                            if ghost(ui, if is_muted { "\u{E74F}" } else { "\u{E767}" }, 26.0)
+                                .on_hover_text(if is_muted {
+                                    "Ativar som desta tela"
+                                } else {
+                                    "Mutar esta tela"
+                                })
+                                .clicked()
+                            {
+                                actions.push(StreamAction::ToggleMute(i));
+                            }
+                            if danger(ui, "\u{E711}", 26.0)
+                                .on_hover_text("Fechar apenas esta tela")
+                                .clicked()
+                            {
+                                actions.push(StreamAction::Close(i));
+                            }
+                        }
+                    });
+                }
+                if self.show_stats && phase == Phase::Live {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(0x14, 0x16, 0x19, 225))
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(6)
+                        .inner_margin(10)
+                        .show(&mut top, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}×{} · {:.0} fps\n{:.1} Mbps · H.264\nrtt {} · travadas {}",
+                                    st.w,
+                                    st.h,
+                                    st.fps,
+                                    st.kbps as f32 / 1000.0,
+                                    st.rtt_ms.map(|r| format!("{r} ms")).unwrap_or("?".into()),
+                                    st.freezes
+                                ))
+                                .monospace()
+                                .size(12.0),
+                            );
+                        });
+                }
+            }
+            CellMode::Grid => {
+                // Top overlay bar inside each grid cell (never collides with the global bottom bar).
+                let show_header = hovered || show_ui || is_muted || phase != Phase::Live;
+                if show_header {
+                    let head_rect = Rect::from_min_size(
+                        rect.min + vec2(8.0, 8.0),
+                        vec2((rect.width() - 16.0).max(40.0), 28.0),
+                    );
+                    let mut h = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(head_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    h.spacing_mut().item_spacing.x = 6.0;
+                    // Left pill: status dot + stream name (+ muted glyph when muted).
+                    let controls_reserve = if hovered {
+                        if rect.width() >= 330.0 { 164.0 } else { 96.0 }
+                    } else {
+                        0.0
+                    };
+                    let pill_max_w = (head_rect.width() - controls_reserve - 6.0).max(60.0);
+                    let dot_col = match phase {
+                        Phase::Live => LIVE,
+                        Phase::Connecting(_) => WARN,
+                        Phase::Ended { .. } => DIM,
+                    };
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(14, 16, 18, 205))
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(4)
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(&mut h, |ui| {
+                            ui.set_max_width(pill_max_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (dr, _) =
+                                    ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 3.5, dot_col);
+                                ui.add(
+                                    egui::Label::new(sb(&label, 12.0).color(TX))
+                                        .truncate()
+                                        .selectable(false),
+                                );
+                                if is_muted {
+                                    ui.label(icon("\u{E74F}", 11.5, LIVE_TX));
+                                } else if (vol - 1.0).abs() > 0.02 {
+                                    ui.label(muted(
+                                        format!("{}%", (vol * 100.0).round() as u32),
+                                        10.5,
+                                    ));
+                                }
+                            });
+                        });
+                    // Right hover controls: per-stream volume slider + mute + focus + close.
+                    if hovered {
+                        h.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let cell_btn = |ui: &mut egui::Ui,
+                                            glyph: &str,
+                                            fill: Color32,
+                                            fg: Color32,
+                                            tip: &str| {
+                                ui.add(
+                                    egui::Button::new(icon(glyph, 12.5, fg))
+                                        .fill(fill)
+                                        .stroke(Stroke::new(1.0, LINE))
+                                        .min_size(vec2(26.0, 26.0))
+                                        .corner_radius(4),
+                                )
+                                .on_hover_text(tip)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            };
+                            let dark_btn = Color32::from_rgba_unmultiplied(20, 22, 25, 220);
+                            if cell_btn(ui, "\u{E711}", LIVE_BG, LIVE_TX, "Fechar esta tela")
+                                .clicked()
+                            {
+                                actions.push(StreamAction::Close(i));
+                            }
+                            if cell_btn(
+                                ui,
+                                "\u{E740}",
+                                dark_btn,
+                                TX,
+                                "Focar esta tela (ou dois cliques)",
+                            )
+                            .clicked()
+                            {
+                                actions.push(StreamAction::ToggleFocusLayout(i));
+                            }
+                            if cell_btn(
+                                ui,
+                                if is_muted { "\u{E74F}" } else { "\u{E767}" },
+                                if is_muted { LIVE_BG } else { dark_btn },
+                                if is_muted { LIVE_TX } else { TX },
+                                if is_muted {
+                                    "Ativar som desta tela"
+                                } else {
+                                    "Mutar esta tela"
+                                },
+                            )
+                            .clicked()
+                            {
+                                actions.push(StreamAction::ToggleMute(i));
+                            }
+                            if rect.width() >= 330.0 {
+                                egui::Frame::new()
+                                    .fill(dark_btn)
+                                    .stroke(Stroke::new(1.0, LINE))
+                                    .corner_radius(4)
+                                    .inner_margin(Margin::symmetric(6, 3))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().slider_width = 58.0;
+                                        ui.spacing_mut().interact_size.y = 16.0;
+                                        let mut v = if is_muted { 0.0 } else { vol * 100.0 };
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut v, 0.0..=100.0)
+                                                    .show_value(false),
+                                            )
+                                            .on_hover_text("Volume desta tela")
+                                            .changed()
+                                        {
+                                            actions.push(StreamAction::SetVolume(i, v / 100.0));
+                                        }
+                                    });
+                            }
+                        });
+                    }
+                }
+                if self.show_stats && phase == Phase::Live {
+                    let stats_rect = Rect::from_min_size(
+                        rect.min + vec2(8.0, 40.0),
+                        vec2((rect.width() - 16.0).max(40.0), 42.0),
+                    );
+                    let mut st_ui = ui.new_child(egui::UiBuilder::new().max_rect(stats_rect));
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(0x14, 0x16, 0x19, 215))
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(4)
+                        .inner_margin(Margin::symmetric(7, 4))
+                        .show(&mut st_ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}×{} · {:.0} fps · {:.1} Mbps · rtt {}",
+                                    st.w,
+                                    st.h,
+                                    st.fps,
+                                    st.kbps as f32 / 1000.0,
+                                    st.rtt_ms.map(|r| format!("{r} ms")).unwrap_or("?".into()),
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(TX),
+                            );
+                        });
+                }
+            }
+            CellMode::Strip => {
+                // Compact name bar at bottom + hover mute/close buttons at top-right.
+                let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 22.0), rect.max);
+                ui.painter().rect_filled(
+                    bar,
+                    CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 6,
+                        se: 6,
+                    },
+                    Color32::from_rgba_unmultiplied(8, 10, 12, 185),
+                );
+                let text = match &phase {
+                    Phase::Live => {
+                        if is_muted {
+                            format!("{label} · mudo")
+                        } else {
+                            label.clone()
+                        }
+                    }
+                    Phase::Ended { .. } => format!("{label} · encerrada"),
+                    Phase::Connecting(_) => format!("{label} · conectando…"),
+                };
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    text,
+                    FontId::proportional(11.5),
+                    if is_muted { MUT } else { TX },
+                );
+                job.wrap =
+                    egui::text::TextWrapping::truncate_at_width((bar.width() - 14.0).max(20.0));
+                let g = ui.painter().layout_job(job);
+                ui.painter().galley(
+                    pos2(bar.left() + 7.0, bar.center().y - g.size().y * 0.5),
+                    g,
                     TX,
                 );
-            }
-            if xr.on_hover_text("Parar de assistir esta tela").clicked() {
-                close = Some(i);
-            } else if resp.on_hover_text("Focar esta tela").clicked() {
-                focus = Some(i);
+                if hovered || is_muted {
+                    let top_r = Rect::from_min_size(
+                        pos2(rect.right() - 56.0, rect.top() + 4.0),
+                        vec2(52.0, 22.0),
+                    );
+                    let mut tr = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(top_r)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    );
+                    tr.spacing_mut().item_spacing.x = 4.0;
+                    if hovered
+                        && tr
+                            .add(
+                                egui::Button::new(icon("\u{E711}", 10.0, LIVE_TX))
+                                    .fill(Color32::from_rgba_unmultiplied(14, 16, 18, 210))
+                                    .min_size(vec2(22.0, 22.0))
+                                    .corner_radius(4),
+                            )
+                            .on_hover_text("Fechar esta tela")
+                            .clicked()
+                    {
+                        actions.push(StreamAction::Close(i));
+                    }
+                    if tr
+                        .add(
+                            egui::Button::new(icon(
+                                if is_muted { "\u{E74F}" } else { "\u{E767}" },
+                                10.0,
+                                if is_muted { LIVE_TX } else { TX },
+                            ))
+                            .fill(Color32::from_rgba_unmultiplied(14, 16, 18, 210))
+                            .min_size(vec2(22.0, 22.0))
+                            .corner_radius(4),
+                        )
+                        .on_hover_text(if is_muted { "Ativar som" } else { "Mutar" })
+                        .clicked()
+                    {
+                        actions.push(StreamAction::ToggleMute(i));
+                    }
+                }
             }
         }
-        if let Some(i) = close {
-            self.close_stream(i);
-        } else if let Some(i) = focus {
-            self.set_focus(i);
+
+        // Crisp cell border painted on top.
+        if framed {
+            let stroke = if hovered {
+                Stroke::new(1.5, ACC)
+            } else if mode == CellMode::Grid && i == self.focus && show_ui {
+                Stroke::new(1.0, ACC.gamma_multiply(0.55))
+            } else {
+                Stroke::new(1.0, LINE)
+            };
+            ui.painter()
+                .rect_stroke(rect, 6, stroke, egui::StrokeKind::Inside);
         }
+
+        // Context menu on every screen cell.
+        resp.context_menu(|ui| {
+            ui.set_min_width(210.0);
+            ui.label(sb(&label, 13.5));
+            ui.separator();
+            if count >= 2 {
+                match mode {
+                    CellMode::Grid => {
+                        if ui.button("\u{E740}  Focar esta tela").clicked() {
+                            actions.push(StreamAction::ToggleFocusLayout(i));
+                            ui.close();
+                        }
+                    }
+                    CellMode::FocusMain => {
+                        if ui.button("\u{E80A}  Voltar para grade").clicked() {
+                            actions.push(StreamAction::SetGrid);
+                            ui.close();
+                        }
+                    }
+                    CellMode::Strip => {
+                        if ui.button("\u{E740}  Focar esta tela").clicked() {
+                            actions.push(StreamAction::Focus(i));
+                            ui.close();
+                        }
+                        if ui.button("\u{E80A}  Voltar para grade").clicked() {
+                            actions.push(StreamAction::SetGrid);
+                            ui.close();
+                        }
+                    }
+                    CellMode::Single => {}
+                }
+            }
+            if ui
+                .button(if is_muted {
+                    "\u{E767}  Ativar som desta tela"
+                } else {
+                    "\u{E74F}  Mutar esta tela"
+                })
+                .clicked()
+            {
+                actions.push(StreamAction::ToggleMute(i));
+                ui.close();
+            }
+            ui.horizontal(|ui| {
+                ui.label(muted("Volume", 12.0));
+                let mut v = if is_muted { 0.0 } else { vol * 100.0 };
+                ui.spacing_mut().slider_width = 110.0;
+                if ui
+                    .add(egui::Slider::new(&mut v, 0.0..=100.0).show_value(false))
+                    .changed()
+                {
+                    actions.push(StreamAction::SetVolume(i, v / 100.0));
+                }
+                ui.label(muted(format!("{}%", v.round() as u32), 11.5));
+            });
+            if count >= 2 {
+                if ui.button("\u{E767}  Ouvir só esta tela").clicked() {
+                    actions.push(StreamAction::Solo(i));
+                    ui.close();
+                }
+                if any_muted && ui.button("Ativar som de todas").clicked() {
+                    actions.push(StreamAction::UnmuteAll);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if matches!(phase, Phase::Ended { .. })
+                && ui.button("\u{E72C}  Tentar de novo").clicked()
+            {
+                actions.push(StreamAction::Reconnect(i));
+                ui.close();
+            }
+            if ui
+                .button(rich("\u{E711}  Fechar esta tela", 13.0, LIVE_TX))
+                .clicked()
+            {
+                actions.push(StreamAction::Close(i));
+                ui.close();
+            }
+        });
+
+        // Click / double-click actions on the video surface.
+        match mode {
+            CellMode::Single | CellMode::FocusMain => {
+                if resp.double_clicked() {
+                    *dbl_fs = true;
+                }
+            }
+            CellMode::Grid => {
+                if resp.double_clicked() {
+                    actions.push(StreamAction::ToggleFocusLayout(i));
+                } else if resp.clicked() {
+                    actions.push(StreamAction::Focus(i));
+                }
+            }
+            CellMode::Strip => {
+                if resp.clicked() {
+                    actions.push(StreamAction::Focus(i));
+                }
+            }
+        }
+    }
+
+    /// Floating modal to add another screen by link (or pick one live in the server)
+    /// without hiding the screens already playing.
+    pub(super) fn add_watch_window(&mut self, ctx: &egui::Context) {
+        if !self.adding || self.watches.is_empty() {
+            return;
+        }
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut submit_link = false;
+        let mut pick_server_link: Option<String> = None;
+        let server_streams: Vec<(String, String, u32)> = self
+            .voice
+            .as_ref()
+            .map(|v| {
+                let st = v.state();
+                self.server_live_streams(&st)
+            })
+            .unwrap_or_default();
+
+        dialog(ctx, "Adicionar tela", &mut open, 500.0).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.label(muted(
+                "Cole o link de outra transmissão para assistir junto na mesma aba.",
+                13.0,
+            ));
+            if let Some(err) = &self.add_error {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x2E, 0x26, 0x18))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x6B, 0x52, 0x26)))
+                    .corner_radius(4)
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(err).size(12.5).color(WARN)).wrap());
+                    });
+            }
+            let ready = !self.watch_link.trim().is_empty();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.watch_link)
+                        .hint_text("https://…/#s=…&t=…")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width((ui.available_width() - 126.0).max(140.0))
+                        .margin(vec2(10.0, 10.0)),
+                );
+                if std::mem::take(&mut self.adding_focus) {
+                    r.request_focus();
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let go = ui
+                    .add_enabled_ui(ready, |ui| {
+                        ui.add(
+                            egui::Button::new(rich("\u{E768}  Assistir", 13.5, INK))
+                                .fill(ACC)
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(114.0, 38.0))
+                                .corner_radius(4),
+                        )
+                    })
+                    .inner
+                    .clicked();
+                if ready && (go || enter) {
+                    submit_link = true;
+                }
+            });
+            if !server_streams.is_empty() {
+                ui.separator();
+                ui.label(sb("TELAS AO VIVO NO SERVIDOR", 11.5).color(MUT));
+                for (label, link, viewers) in &server_streams {
+                    let already = self.watches.iter().any(|w| w.link == *link);
+                    ui.horizontal(|ui| {
+                        ui.label(icon(I_BROADCAST, 14.0, LIVE));
+                        ui.label(sb(label, 13.0));
+                        ui.label(muted(format!("· {viewers} assistindo"), 12.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if already {
+                                ui.label(rich("\u{E73E}  Aberta", 12.5, OK));
+                            } else if ghost(ui, "\u{E710}  Assistir", 28.0).clicked() {
+                                pick_server_link = Some(link.clone());
+                            }
+                        });
+                    });
+                }
+            }
+            ui.add_space(4.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ghost(ui, "Fechar", 32.0).clicked() {
+                    close_clicked = true;
+                }
+            });
+        });
+
+        if !open || close_clicked {
+            self.adding = false;
+            self.add_error = None;
+        }
+        if let Some(link) = pick_server_link {
+            self.watch_link = link;
+            self.start_watch(ctx);
+        } else if submit_link {
+            self.start_watch(ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_grid, grid_cell_rect};
+    use eframe::egui::{Rect, pos2, vec2};
+
+    #[test]
+    fn multi_screen_grid_layout() {
+        // Single screen fills the whole viewport.
+        let p1 = compute_grid(1, 1280.0, 720.0, 8.0);
+        assert_eq!((p1.cols, p1.rows, p1.scrollable), (1, 1, false));
+
+        // 2 screens on widescreen: side-by-side (2x1).
+        let p2_wide = compute_grid(2, 1280.0, 620.0, 8.0);
+        assert_eq!(
+            (p2_wide.cols, p2_wide.rows, p2_wide.scrollable),
+            (2, 1, false)
+        );
+
+        // 2 screens on narrow server stage: stacked (1x2) to maximize video area.
+        let p2_narrow = compute_grid(2, 560.0, 520.0, 8.0);
+        assert_eq!(
+            (p2_narrow.cols, p2_narrow.rows, p2_narrow.scrollable),
+            (1, 2, false)
+        );
+
+        // 3 screens: 2x2 grid with the 3rd cell centered horizontally on the second row.
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 620.0));
+        let p3 = compute_grid(3, area.width(), area.height(), 8.0);
+        assert_eq!((p3.cols, p3.rows, p3.scrollable), (2, 2, false));
+        let r0 = grid_cell_rect(area, p3, 3, 0, 8.0);
+        let r1 = grid_cell_rect(area, p3, 3, 1, 8.0);
+        let r2 = grid_cell_rect(area, p3, 3, 2, 8.0);
+        assert!(!r0.intersects(r1));
+        assert!(!r0.intersects(r2));
+        assert!(!r1.intersects(r2));
+        assert!((r2.center().x - area.center().x).abs() < 0.5);
+
+        // 4 screens: 2x2, 6 screens: 3x2, 9 screens: 3x3.
+        let p4 = compute_grid(4, 1280.0, 620.0, 8.0);
+        assert_eq!((p4.cols, p4.rows, p4.scrollable), (2, 2, false));
+        let p6 = compute_grid(6, 1280.0, 620.0, 8.0);
+        assert_eq!((p6.cols, p6.rows, p6.scrollable), (3, 2, false));
+        let p9 = compute_grid(9, 1280.0, 620.0, 8.0);
+        assert_eq!((p9.cols, p9.rows, p9.scrollable), (3, 3, false));
+
+        // Many screens (25): falls back to scrollable grid with readable cells and zero overlap.
+        let p25 = compute_grid(25, 1280.0, 620.0, 8.0);
+        assert!(p25.scrollable);
+        assert!(p25.cell_w >= 220.0 && p25.cell_h >= 135.0);
+        let c0 = grid_cell_rect(area, p25, 25, 0, 8.0);
+        let c1 = grid_cell_rect(area, p25, 25, 1, 8.0);
+        let c_next_row = grid_cell_rect(area, p25, 25, p25.cols, 8.0);
+        assert!(!c0.intersects(c1));
+        assert!(!c0.intersects(c_next_row));
+
+        // Tiny PiP window with 2-4 screens stays non-scrollable.
+        let pip2 = compute_grid(2, 520.0, 300.0, 8.0);
+        assert!(!pip2.scrollable);
     }
 }
