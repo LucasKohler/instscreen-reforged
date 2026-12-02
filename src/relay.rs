@@ -27,7 +27,7 @@ pub const DEFAULT_BROKERS: [&str; 3] = [
     "wss://broker.hivemq.com:8884/mqtt",
     "wss://test.mosquitto.org:8081/mqtt",
 ];
-pub const DEFAULT_VIEWER_URL: &str = "https://eduardotai.github.io/instscreen/";
+pub const DEFAULT_VIEWER_URL: &str = "https://instscreen.com.br/";
 
 #[derive(Clone, Debug)]
 pub struct RelayConfig {
@@ -591,5 +591,17 @@ mod tests {
         // Cross-checked with WebCrypto in web/relay.js: SHA-256("instscreen-v1:abc")
         let k = key_for("abc");
         assert_eq!(k.len(), 32);
+    }
+    #[test]
+    fn default_share_link_uses_custom_domain() {
+        let cfg = RelayConfig::default();
+        let room = Room {
+            id: "sala".into(),
+            token: "segredo".into(),
+        };
+        assert_eq!(
+            cfg.link(&room),
+            "https://instscreen.com.br/#s=sala&t=segredo"
+        );
     }
 }

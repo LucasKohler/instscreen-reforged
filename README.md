@@ -135,7 +135,7 @@ Não há `package.json` nem passo de build. A pasta `web/` é HTML/JS estático:
 **Como roda de verdade**
 
 - **Rede local:** o próprio `instscreen.exe` serve `index.html` e `relay.js` por HTTP (`tiny_http`, porta padrão 8787, `src/signal.rs`). O link LAN aponta para o PC de quem transmite.
-- **Internet:** o host está atrás de CGNAT e não consegue servir HTTP para fora. A página pública é o GitHub Pages em `https://eduardotai.github.io/instscreen/`. O workflow `.github/workflows/pages.yml` publica a pasta `web/` a cada push em `master` que altere `web/**` (em **Settings → Pages**, Source = GitHub Actions). A mídia **não** passa pelo GitHub: só a página estática. SDP/ICE vai cifrado pelos brokers MQTT; vídeo e áudio vão P2P.
+- **Internet:** o host está atrás de CGNAT e não consegue servir HTTP para fora. A página pública é `https://instscreen.com.br/` (GitHub Pages; o endereço antigo `https://eduardotai.github.io/instscreen/` continua abrindo). O workflow `.github/workflows/pages.yml` publica a pasta `web/` a cada push em `master` que altere `web/**` (em **Settings → Pages**, Source = GitHub Actions). A mídia **não** passa pelo GitHub: só a página estática. SDP/ICE vai cifrado pelos brokers MQTT; vídeo e áudio vão P2P.
 
 Para apontar o link de internet para outro host, troque `viewer_url` em `%APPDATA%\instScreen\config.json` (e, se for o caso, o campo equivalente na página).
 
@@ -152,7 +152,7 @@ Seu PC: WGC → textura D3D11 → conversão NV12 na GPU → encoder H.264 de ha
                                                               str0m (WebRTC) → N amigos (P2P, DTLS-SRTP)
 Sinalização (só SDP/ICE, AES-256-GCM): LAN = HTTP do próprio app;
                                        internet = 3 brokers MQTT públicos via WebSocket.
-Página do viewer: web/index.html (app na LAN, GitHub Pages na internet).
+Página do viewer: web/index.html (app na LAN, https://instscreen.com.br/ na internet).
 Página do servidor: web/servidor.html. Sinalização compartilhada: web/relay.js.
 Viewer nativo (aba Assistir): mesma sinalização → str0m → decoder H.264 do Windows
                               (Media Foundation, NV12) → shader na GPU (egui/OpenGL);
