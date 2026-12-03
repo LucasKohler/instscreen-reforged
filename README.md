@@ -2,11 +2,15 @@
 
 # instScreen
 
+**Mande sua tela para os amigos com um link.** Direto de um aparelho para o outro (P2P), cifrado e sem conta.
+
+**[Compartilhar no navegador](https://instscreen.com.br/transmitir.html)** · **[Baixar para Windows](https://github.com/eduardotai/instscreen/releases/latest)** · **[instscreen.com.br](https://instscreen.com.br/)**
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Compartilhamento de tela, áudio, texto e voz entre amigos — **grátis, de código aberto**, escrito em Rust para o Windows.
 
-O vídeo sai **do seu PC direto para cada amigo (P2P)**, cifrado, sem servidor de mídia e com custo de infra zero. Quem transmite usa o app nativo; quem assiste abre um link no navegador, ou o próprio app.
+O vídeo sai **do seu PC direto para cada amigo (P2P)**, cifrado, sem servidor de mídia e com custo de infra zero. Quem transmite usa o app nativo (recomendado para jogos) ou o próprio navegador; quem assiste abre um link no navegador, ou o app.
 
 ## Por que existe
 
@@ -28,6 +32,12 @@ Documentação interna do projeto: [PRD.md](PRD.md) (requisitos e decisões) e [
 - Um único `.exe`, sem instalador. Atualização opcional pelo GitHub Releases (SHA-256 conferido no download).
 
 ## Usar
+
+### Pelo navegador (sem instalar)
+
+Abra [instscreen.com.br/transmitir.html](https://instscreen.com.br/transmitir.html), escolha tela, janela ou câmera, clique em **Compartilhar tela e gerar link** e mande o link. Funciona em Windows, macOS e Linux; navegadores de celular não capturam a tela, só a câmera. Para jogos pesados, use o app: o navegador pode codificar o vídeo na CPU.
+
+### Pelo app para Windows
 
 1. Baixe o `instscreen.exe` em [Releases](https://github.com/eduardotai/instscreen/releases/latest) (arquivo único, Windows 10 2004 ou superior) ou compile (abaixo).
 2. Escolha **o que transmitir** (monitor, janela ou webcam), o **áudio** (sistema, só os apps marcados, ou nenhum) e a **qualidade** (preset de resolução/bitrate, ou a resolução do preset com **Bitrate próprio**).
@@ -129,6 +139,8 @@ Não há `package.json` nem passo de build. A pasta `web/` é HTML/JS estático:
 | Arquivo | Função |
 |---|---|
 | `web/index.html` | Landing (sem fragmento) e player da transmissão (`#s=` / `#t=`). |
+| `web/transmitir.html` | Compartilhar pelo navegador, ou controlar o app nativo pela página. |
+| `web/broadcast.js` | Captura e envio pelo navegador, e a ponte com o app nativo. |
 | `web/landing.css` | Estilo da landing; só é pedido quando não há fragmento de sala. |
 | `web/servidor.html` | UI do servidor (texto + voz) para quem não instalou o app. |
 | `web/relay.js` | Sinalização MQTT-over-WebSocket, a mesma do `src/relay.rs`. |
@@ -140,7 +152,7 @@ Não há `package.json` nem passo de build. A pasta `web/` é HTML/JS estático:
 
 Para apontar o link de internet para outro host, troque `viewer_url` em `%APPDATA%\instScreen\config.json` (e, se for o caso, o campo equivalente na página).
 
-Não dá para “rodar o web app” sozinho e transmitir: a captura e o encode estão no binário Windows. O navegador só assiste (ou entra no servidor hospedado por alguém com o app aberto).
+O navegador assiste, transmite tela ou câmera (`web/transmitir.html`) e entra no servidor hospedado por alguém com o app aberto. A captura sem hook com encode na GPU continua exclusiva do app para Windows.
 
 Sinalização na internet precisa de contexto seguro (`https`): `crypto.subtle` é obrigatório em `web/relay.js`. Abrir o HTML como `file://` na internet não cifra o SDP.
 
