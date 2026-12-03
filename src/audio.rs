@@ -289,7 +289,7 @@ fn open_client(mode: &AudioMode) -> Result<(IAudioClient, Event)> {
 
 /// One 20 ms stereo frame summed from every app's queue (a queue short of a frame gives what it
 /// has: a silent app delivers nothing at all), clamped so loud apps never clip Opus.
-fn mix_frame(qs: &mut [Vec<f32>], out: &mut [f32]) {
+pub(crate) fn mix_frame(qs: &mut [Vec<f32>], out: &mut [f32]) {
     out.fill(0.0);
     for q in qs {
         let take = q.len().min(out.len());
@@ -302,6 +302,14 @@ fn mix_frame(qs: &mut [Vec<f32>], out: &mut [f32]) {
     }
     for o in out.iter_mut() {
         *o = o.clamp(-1.0, 1.0);
+    }
+}
+
+/// Drift guard: never let more than 5 frames (100 ms) pile up, draining whole frames to preserve L/R alignment.
+pub(crate) fn trim_capture_queue(pcm: &mut Vec<f32>, need: usize) {
+    if need > 0 && pcm.len() > need * 5 {
+        let excess = pcm.len() - need * 2;
+        pcm.drain(..excess - excess % need);
     }
 }
 
@@ -375,9 +383,8 @@ fn run(
             }
         }
         // Drift guard: never let more than 100 ms pile up (latency over completeness).
-        for pcm in qs.iter_mut().filter(|q| q.len() > need * 5) {
-            let excess = pcm.len() - need * 2;
-            pcm.drain(..excess - excess % need);
+        for pcm in qs.iter_mut() {
+            trim_capture_queue(pcm, need);
         }
         let mut emitted = false;
         let has_peers = hub.len() > 0;
@@ -466,7 +473,7 @@ pub fn adopted(pid: u32) -> Vec<String> {
     adopted_in(&processes(), birth, pid)
 }
 
-fn adopted_in(
+pub(crate) fn adopted_in(
     ps: &[(u32, u32, String)],
     birth: impl Fn(u32) -> Option<u64>,
     pid: u32,

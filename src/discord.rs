@@ -29,18 +29,18 @@ pub struct Imported {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct DiscordAttachment {
-    url: String,
-    name: String,
-    size: Option<u64>,
+pub(crate) struct DiscordAttachment {
+    pub(crate) url: String,
+    pub(crate) name: String,
+    pub(crate) size: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct ParsedMessage {
-    author: String,
-    name: String,
-    text: String,
-    attachments: Vec<DiscordAttachment>,
+pub(crate) struct ParsedMessage {
+    pub(crate) author: String,
+    pub(crate) name: String,
+    pub(crate) text: String,
+    pub(crate) attachments: Vec<DiscordAttachment>,
 }
 
 /// One request/response on an open connection.
@@ -241,7 +241,7 @@ fn filename_from_url(url: &str) -> String {
 }
 
 /// Parses a regular message or reply; None for joins, pins, or empty entries.
-fn message(m: &Value) -> Option<ParsedMessage> {
+pub(crate) fn message(m: &Value) -> Option<ParsedMessage> {
     if !matches!(m["type"].as_u64(), Some(0 | 19)) {
         return None;
     }
@@ -281,7 +281,7 @@ fn message(m: &Value) -> Option<ParsedMessage> {
 
 /// Splits text into pieces whose JSON form stays small enough to seal into one packet
 /// (even with a 24-char multi-byte UTF-8 author name).
-fn chunks(text: &str) -> Vec<String> {
+pub(crate) fn chunks(text: &str) -> Vec<String> {
     let mut out = vec![String::new()];
     for c in text.chars() {
         let cur = out.last_mut().unwrap();
@@ -307,7 +307,7 @@ pub fn import(
     import_from(None, None, token, guild, com, key, progress)
 }
 
-fn import_from(
+pub(crate) fn import_from(
     local: Option<SocketAddr>,
     store_dir: Option<PathBuf>,
     token: &str,

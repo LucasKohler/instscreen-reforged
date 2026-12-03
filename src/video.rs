@@ -34,6 +34,53 @@ pub struct VideoView {
     gl: Arc<Mutex<Option<Result<Gl, String>>>>,
 }
 
+/// Validated NV12 plane byte counts and UV clamp bounds (prevents OOB slices and GL_LINEAR padding bleed).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Nv12Layout {
+    pub y_len: usize,
+    pub uv_len: usize,
+    pub crop: (f32, f32),
+    pub max_y: (f32, f32),
+    pub max_uv: (f32, f32),
+}
+
+pub(crate) fn nv12_upload_layout(
+    w: u32,
+    h: u32,
+    stride: u32,
+    rows: u32,
+    data_len: usize,
+) -> Option<Nv12Layout> {
+    if stride < 2
+        || rows < 2
+        || w == 0
+        || h == 0
+        || !stride.is_multiple_of(2)
+        || !rows.is_multiple_of(2)
+    {
+        return None;
+    }
+    let y_len = (stride as usize).checked_mul(rows as usize)?;
+    let uv_len = y_len / 2;
+    let total = y_len.checked_add(uv_len)?;
+    if data_len < total {
+        return None;
+    }
+    Some(Nv12Layout {
+        y_len,
+        uv_len,
+        crop: (w as f32 / stride as f32, h as f32 / rows as f32),
+        max_y: (
+            (w as f32 - 0.5).max(0.0) / stride as f32,
+            (h as f32 - 0.5).max(0.0) / rows as f32,
+        ),
+        max_uv: (
+            (w as f32 - 1.0).max(0.0) / stride as f32,
+            (h as f32 - 1.0).max(0.0) / rows as f32,
+        ),
+    })
+}
+
 /// Largest rect with the video's aspect ratio inside `outer`, centered.
 pub fn fit(outer: egui::Rect, w: u32, h: u32) -> egui::Rect {
     if w == 0 || h == 0 || outer.width() <= 0.0 || outer.height() <= 0.0 {
@@ -185,14 +232,10 @@ impl Gl {
 
     unsafe fn upload(&mut self, gl: &glow::Context, f: &Nv12) {
         let (s, r) = (f.stride, f.rows);
-        if s < 2 || r < 2 || f.w == 0 || f.h == 0 || !s.is_multiple_of(2) || !r.is_multiple_of(2) {
+        let Some(layout) = nv12_upload_layout(f.w, f.h, s, r, f.data.len()) else {
             return;
-        }
-        let y_len = (s as usize) * (r as usize);
-        let uv_len = y_len / 2;
-        if f.data.len() < y_len + uv_len {
-            return;
-        }
+        };
+        let (y_len, uv_len) = (layout.y_len, layout.uv_len);
         let back = 1 - self.front;
         unsafe {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
@@ -239,15 +282,9 @@ impl Gl {
         }
         self.sizes[back] = (s, r);
         self.front = back;
-        self.crop = (f.w as f32 / s as f32, f.h as f32 / r as f32);
-        self.max_y = (
-            (f.w as f32 - 0.5).max(0.0) / s as f32,
-            (f.h as f32 - 0.5).max(0.0) / r as f32,
-        );
-        self.max_uv = (
-            (f.w as f32 - 1.0).max(0.0) / s as f32,
-            (f.h as f32 - 1.0).max(0.0) / r as f32,
-        );
+        self.crop = layout.crop;
+        self.max_y = layout.max_y;
+        self.max_uv = layout.max_uv;
         self.has_frame = true;
     }
 

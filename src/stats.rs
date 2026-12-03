@@ -35,9 +35,14 @@ pub struct Snapshot {
     pub target_kbps: u32,
 }
 
-const MAX_ENCODE_SAMPLES: usize = 4096;
+pub(crate) const MAX_ENCODE_SAMPLES: usize = 4096;
 
 impl Stats {
+    #[cfg(test)]
+    pub(crate) fn encode_ms_len(&self) -> usize {
+        self.encode_ms.lock().map(|v| v.len()).unwrap_or(0)
+    }
+
     pub fn on_encoded(&self, bytes: usize, encode_ms: f32, key: bool) {
         self.encoded.fetch_add(1, Relaxed);
         self.bytes.fetch_add(bytes as u64, Relaxed);

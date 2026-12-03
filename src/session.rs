@@ -43,6 +43,16 @@ pub fn random_id(n: usize) -> String {
 
 type PreviewTx = Arc<Mutex<Option<SyncSender<Arc<[u8]>>>>>;
 
+/// Returns `Some(bps)` when `target` differs from `current` by >10% (avoids unnecessary encoder
+/// rate-control resets and `u32` overflow on `target * 1000`).
+pub(crate) fn next_encoder_bitrate(current: u32, target: u32) -> Option<u32> {
+    if (target as i64 - current as i64).unsigned_abs() * 10 > current as u64 {
+        Some(target.saturating_mul(1000))
+    } else {
+        None
+    }
+}
+
 pub struct Session {
     pub hub: Arc<Hub>,
     pub lan_links: Vec<String>,
@@ -213,8 +223,8 @@ impl Session {
                         }
                         let target = hub.target_kbps();
                         // Only touch the encoder on >10% changes: rate-control resets cost quality.
-                        if (target as i64 - current as i64).unsigned_abs() * 10 > current as u64 {
-                            p.encoder.set_bitrate(target.saturating_mul(1000));
+                        if let Some(bps) = next_encoder_bitrate(current, target) {
+                            p.encoder.set_bitrate(bps);
                             current = target;
                         }
                         // Adaptive FPS fallback: under sustained heavy congestion (<2 Mbps), drop

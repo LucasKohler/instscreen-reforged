@@ -82,6 +82,22 @@ fn open(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
     }
 }
 
+/// Picks the largest webcam mode up to 1080p (then highest fps), or the smallest mode if all exceed 1080p.
+pub(crate) fn pick_best_mode(modes: &[(u64, u32)]) -> Option<usize> {
+    let mut best_hd: Option<((u64, u32), usize)> = None;
+    let mut smallest: Option<((u64, u32), usize)> = None;
+    for (idx, &(area, fps)) in modes.iter().enumerate() {
+        if area <= 1920 * 1080 {
+            if best_hd.as_ref().is_none_or(|(k, _)| (area, fps) > *k) {
+                best_hd = Some(((area, fps), idx));
+            }
+        } else if smallest.as_ref().is_none_or(|(k, _)| area < k.0) {
+            smallest = Some(((area, fps), idx));
+        }
+    }
+    best_hd.or(smallest).map(|(_, idx)| idx)
+}
+
 /// Opens the camera at its largest mode up to 1080p (then highest fps), delivering RGB32.
 fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
     let act = devices_in_mf()?
@@ -108,8 +124,7 @@ fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
             }
         };
 
-        let mut best_hd: Option<((u64, u32), IMFMediaType)> = None;
-        let mut smallest: Option<((u64, u32), IMFMediaType)> = None;
+        let mut candidates: Vec<((u64, u32), IMFMediaType)> = Vec::new();
         for i in 0.. {
             let Ok(t) = r.GetNativeMediaType(VIDEO, i) else {
                 break;
@@ -122,16 +137,11 @@ fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
             };
             let area = (size >> 32) * (size & 0xffff_ffff);
             let fps = ((rate >> 32) / (rate & 0xffff_ffff).max(1)) as u32;
-            if area <= 1920 * 1080 {
-                if best_hd.as_ref().is_none_or(|(k, _)| (area, fps) > *k) {
-                    best_hd = Some(((area, fps), t));
-                }
-            } else if smallest.as_ref().is_none_or(|(k, _)| area < k.0) {
-                smallest = Some(((area, fps), t));
-            }
+            candidates.push(((area, fps), t));
         }
-        if let Some((_, native)) = best_hd.or(smallest) {
-            r.SetCurrentMediaType(VIDEO, None, &native)?;
+        let keys: Vec<(u64, u32)> = candidates.iter().map(|(k, _)| *k).collect();
+        if let Some(idx) = pick_best_mode(&keys) {
+            r.SetCurrentMediaType(VIDEO, None, &candidates[idx].1)?;
         }
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;

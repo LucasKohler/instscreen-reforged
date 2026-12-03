@@ -11,7 +11,7 @@ use std::time::Duration;
 
 const LATEST: &str = "https://api.github.com/repos/eduardotai/instscreen/releases/latest";
 const ASSET: &str = "instscreen.exe";
-const MAX_EXE: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_EXE: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -22,12 +22,12 @@ pub struct Release {
     sha256: String,
 }
 
-fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+pub(crate) fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
     let mut it = v.trim_start_matches('v').split('.').map(|p| p.parse().ok());
     Some((it.next()??, it.next()??, it.next()??))
 }
 
-fn allowed_github_host(host: &str) -> bool {
+pub(crate) fn allowed_github_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     matches!(
         h.as_str(),
@@ -116,7 +116,7 @@ fn download_https(url: &str, max: usize) -> Result<Vec<u8>> {
 }
 
 /// The latest release if it is newer than `current` and carries a valid SHA-256 digest.
-fn newer(json: &Value, current: &str) -> Option<Release> {
+pub(crate) fn newer(json: &Value, current: &str) -> Option<Release> {
     let tag = json["tag_name"].as_str()?;
     if parse_version(tag)? <= parse_version(current)? {
         return None;

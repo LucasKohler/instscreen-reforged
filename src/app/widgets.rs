@@ -486,6 +486,13 @@ pub(super) fn status_dot(ui: &egui::Ui, face: Rect, st: &str) {
     ui.painter().circle_filled(c, r, status_color(st));
 }
 
+/// Clamps a modal dialog's width and max height so it never overflows the app window (`f54ed3c`).
+pub(crate) fn dialog_bounds(width: f32, screen_w: f32, screen_h: f32) -> (f32, f32) {
+    let w = width.min((screen_w - 80.0).max(160.0));
+    let h = (screen_h - 140.0).max(160.0);
+    (w, h)
+}
+
 /// A centered dialog: normal-size title, padding inside.
 pub(super) fn dialog<'a>(
     ctx: &egui::Context,
@@ -494,11 +501,11 @@ pub(super) fn dialog<'a>(
     width: f32,
 ) -> egui::Window<'a> {
     let screen = ctx.content_rect();
-    let w = width.min(screen.width() - 80.0);
+    let (w, h) = dialog_bounds(width, screen.width(), screen.height());
     egui::Window::new(dt(title, 17.0))
         .min_width(w)
         .max_width(w)
-        .max_height(screen.height() - 140.0)
+        .max_height(h)
         .vscroll(true)
         .open(open)
         .collapsible(false)
@@ -520,7 +527,7 @@ pub(super) fn dialog<'a>(
 }
 
 /// A room link without its secret (`t=` and everything after it).
-pub(super) fn redact(link: &str) -> String {
+pub(crate) fn redact(link: &str) -> String {
     match link.find("t=") {
         Some(i) => format!("{}t=…", &link[..i]),
         None => link.to_string(),
@@ -565,7 +572,7 @@ pub(super) fn pick_file() -> Option<std::path::PathBuf> {
 
 /// Splits a message into (is_link, piece). Only http(s) links: a message from someone else must
 /// never launch file:, ms-settings: or other protocol handlers.
-pub(super) fn split_links(text: &str) -> Vec<(bool, &str)> {
+pub(crate) fn split_links(text: &str) -> Vec<(bool, &str)> {
     let mut out = vec![];
     let mut rest = text;
     while let Some(start) = ["https://", "http://"]
@@ -618,7 +625,7 @@ pub(super) fn msg_text(ui: &mut egui::Ui, text: &str) {
     });
 }
 
-pub(super) fn local_time(unix: u64) -> String {
+pub(crate) fn local_time(unix: u64) -> String {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     let ticks = unix

@@ -99,15 +99,20 @@ pub fn monitors() -> Vec<(HMONITOR, Source)> {
         .collect()
 }
 
+/// Computes thumbnail height from `(w, h, tw)` using 64-bit arithmetic (never overflows `u32` or divides by 0).
+pub(crate) fn thumb_height(w: u32, h: u32, tw: u32) -> Option<u32> {
+    if w == 0 || h == 0 || tw == 0 {
+        return None;
+    }
+    Some(((tw as u64 * h as u64) / w as u64).max(1) as u32)
+}
+
 /// Small RGBA snapshot of a monitor for the source picker (GDI StretchBlt; UI only, never streamed).
 /// May come out black for exclusive-fullscreen games; the card still works without it.
 pub fn monitor_thumbnail(device: &str, w: u32, h: u32, tw: u32) -> Option<(Vec<u8>, u32, u32)> {
     use windows::Win32::Graphics::Gdi::*;
     use windows::core::{HSTRING, PCWSTR, w};
-    if w == 0 || h == 0 || tw == 0 {
-        return None;
-    }
-    let th = ((tw as u64 * h as u64) / w as u64).max(1) as u32;
+    let th = thumb_height(w, h, tw)?;
     unsafe {
         let dev = HSTRING::from(device);
         let src = CreateDCW(w!("DISPLAY"), PCWSTR(dev.as_ptr()), PCWSTR::null(), None);
@@ -219,19 +224,37 @@ pub fn windows_list() -> Vec<Source> {
     v
 }
 
+/// Selects a monitor index from a list of device names, matching by non-empty name first
+/// (survives display hot-plug reordering) and falling back to `fallback_index`.
+pub(crate) fn select_monitor_index(
+    names: &[&str],
+    wanted_name: &str,
+    fallback_index: usize,
+) -> Option<usize> {
+    if !wanted_name.is_empty()
+        && let Some(idx) = names.iter().position(|&n| n == wanted_name)
+    {
+        return Some(idx);
+    }
+    (fallback_index < names.len()).then_some(fallback_index)
+}
+
 fn item_for(src: &Source) -> Result<GraphicsCaptureItem> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     unsafe {
         match src {
             Source::Monitor { index, name, .. } => {
                 let list = monitors();
-                // Prefer matching by device name (survives display hot-plug reordering), else by index.
-                let (m, _) = list
+                let names: Vec<&str> = list
                     .iter()
-                    .find(|(_, s)| matches!(s, Source::Monitor { name: n, .. } if !name.is_empty() && n == name))
-                    .or_else(|| list.get(*index))
+                    .map(|(_, s)| match s {
+                        Source::Monitor { name: n, .. } => n.as_str(),
+                        _ => "",
+                    })
+                    .collect();
+                let picked = select_monitor_index(&names, name, *index)
                     .ok_or_else(|| anyhow!("monitor {index} não existe"))?;
-                Ok(interop.CreateForMonitor(*m)?)
+                Ok(interop.CreateForMonitor(list[picked].0)?)
             }
             Source::Window { hwnd, .. } => Ok(interop.CreateForWindow(HWND(*hwnd as _))?),
             Source::Webcam { .. } => Err(anyhow!("webcam não usa WGC")),

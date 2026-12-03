@@ -26,7 +26,7 @@ use crate::files::{FileRef, MAX_FILE};
 use crate::voice::{Dest, Mic, Phase, Voice};
 
 const MAX_WEB_BRIDGES: usize = 16;
-const MAX_SNAPSHOT_BYTES: usize = 28 * 1024;
+pub(crate) const MAX_SNAPSHOT_BYTES: usize = 28 * 1024;
 /// Raw bytes per DataChannel attachment chunk (12 KB raw -> 16 KB base64, well below SCTP cap).
 const WEB_FILE_CHUNK: usize = 12 * 1024;
 /// Maximum concurrent downloads triggered by one browser tab.
@@ -132,6 +132,112 @@ struct Bridge {
     fetching: Arc<AtomicUsize>,
     /// In-progress file upload from the browser (max 1 at a time).
     upload: Option<WebUpload>,
+}
+
+/// Pure snapshot projection from `voice::State` + bridge cursors (`eea432d`, `73fa3d2`).
+/// Returns `(json, next_sent, next_edits, next_gone, ended)` without mutating cursors until send succeeds.
+pub(crate) fn build_snapshot_from_state(
+    st: &crate::voice::State,
+    sent: u64,
+    edits: u64,
+    gone_cursor: usize,
+    muted: bool,
+) -> (Value, u64, u64, usize, bool) {
+    let line = |l: &crate::voice::Line| {
+        let embed = l
+            .embed
+            .as_ref()
+            .map(|e| json!({ "u": e.u, "s": e.s, "ti": e.ti, "d": e.d }));
+        let reacts: Vec<Value> = l
+            .reacts
+            .iter()
+            .map(|(e, who)| json!({ "e": e, "n": who.len() }))
+            .collect();
+        let file = l.file.as_ref().map(|f| {
+            json!({
+                "id": f.id,
+                "name": f.name,
+                "size": f.size,
+                "img": f.is_image(),
+                "vid": f.is_video(),
+            })
+        });
+        json!({
+            "seq": l.seq,
+            "ch": l.ch,
+            "uid": l.uid,
+            "ts": l.ts,
+            "name": l.name,
+            "text": l.text,
+            "file": file,
+            "edited": l.edited,
+            "reacts": reacts,
+            "embed": embed,
+        })
+    };
+    let start = st.msgs.partition_point(|l| l.seq <= sent);
+    let mut lines = Vec::new();
+    let mut approx = 0usize;
+    let mut next_sent = sent;
+    for l in st.msgs[start..].iter().take(120) {
+        let v = line(l);
+        let sz = v.to_string().len();
+        if !lines.is_empty() && approx + sz > MAX_SNAPSHOT_BYTES {
+            break;
+        }
+        approx += sz;
+        next_sent = l.seq;
+        lines.push(v);
+    }
+    // Edited lines we already sent; a line edited before it was sent goes as is.
+    let patch: Vec<Value> = if st.edits > edits {
+        st.msgs[..start]
+            .iter()
+            .filter(|l| l.rev > edits)
+            .map(line)
+            .collect()
+    } else {
+        vec![]
+    };
+    let next_edits = st.edits;
+    let gone = st.deleted[gone_cursor.min(st.deleted.len())..].to_vec();
+    let next_gone = st.deleted.len();
+    let members: Vec<Value> = st
+        .members
+        .iter()
+        .filter(|m| m.st != "inv" || m.vc.is_some())
+        .map(|m| {
+            let smute = st.smute.contains(&m.uid);
+            let streams: Vec<&str> = m.streams.iter().map(|s| s.0.as_str()).collect();
+            json!({
+                "name": m.name,
+                "vc": m.vc,
+                "muted": m.muted,
+                "smute": smute,
+                "speaking": m.speaking(),
+                "st": m.st,
+                "bio": m.bio,
+                "stream": m.stream(),
+                "streams": streams,
+            })
+        })
+        .collect();
+    let me_smute = st.smute.contains(&st.uid);
+    let ended = matches!(st.phase, Phase::Ended(_));
+    let snap = json!({
+        "op": "state",
+        "live": st.phase == Phase::Live,
+        "ended": ended,
+        "phase": match &st.phase { Phase::Connecting(m) | Phase::Ended(m) => m.clone(), Phase::Live => String::new() },
+        "server": st.server.as_ref().map(|s| json!({ "name": s.name, "channels": s.channels })),
+        "members": members,
+        "me": { "uid": st.uid, "voice_ch": st.voice_ch, "speaking": st.me_speaking, "muted": muted, "smute": me_smute },
+        "ping": st.ping_ms,
+        "lines": lines,
+        "patch": patch,
+        "gone": gone,
+    });
+    (snap, next_sent, next_edits, next_gone, ended)
 }
 
 impl Bridge {
@@ -370,104 +476,17 @@ impl Bridge {
     /// Builds a snapshot and returns `(json, next_sent, next_edits, next_gone, ended)`.
     /// Cursor state is committed by the caller ONLY after `c.write(...)` succeeds.
     fn build_snapshot(&self) -> Option<(Value, u64, u64, usize, bool)> {
-        let st = self.voice.as_ref()?.state();
+        let v = self.voice.as_ref()?;
+        let st = v.state();
         self.in_vc.store(st.voice_ch.is_some(), Relaxed);
-        let line = |l: &crate::voice::Line| {
-            let embed = l
-                .embed
-                .as_ref()
-                .map(|e| json!({ "u": e.u, "s": e.s, "ti": e.ti, "d": e.d }));
-            let reacts: Vec<Value> = l
-                .reacts
-                .iter()
-                .map(|(e, who)| json!({ "e": e, "n": who.len() }))
-                .collect();
-            let file = l.file.as_ref().map(|f| {
-                json!({
-                    "id": f.id,
-                    "name": f.name,
-                    "size": f.size,
-                    "img": f.is_image(),
-                    "vid": f.is_video(),
-                })
-            });
-            json!({
-                "seq": l.seq,
-                "ch": l.ch,
-                "uid": l.uid,
-                "ts": l.ts,
-                "name": l.name,
-                "text": l.text,
-                "file": file,
-                "edited": l.edited,
-                "reacts": reacts,
-                "embed": embed,
-            })
-        };
-        let start = st.msgs.partition_point(|l| l.seq <= self.sent);
-        let mut lines = Vec::new();
-        let mut approx = 0usize;
-        let mut next_sent = self.sent;
-        for l in st.msgs[start..].iter().take(120) {
-            let v = line(l);
-            let sz = v.to_string().len();
-            if !lines.is_empty() && approx + sz > MAX_SNAPSHOT_BYTES {
-                break;
-            }
-            approx += sz;
-            next_sent = l.seq;
-            lines.push(v);
-        }
-        // Edited lines we already sent; a line edited before it was sent goes as is.
-        let patch: Vec<Value> = if st.edits > self.edits {
-            st.msgs[..start]
-                .iter()
-                .filter(|l| l.rev > self.edits)
-                .map(line)
-                .collect()
-        } else {
-            vec![]
-        };
-        let next_edits = st.edits;
-        let gone = st.deleted[self.gone.min(st.deleted.len())..].to_vec();
-        let next_gone = st.deleted.len();
-        let members: Vec<Value> = st
-            .members
-            .iter()
-            .filter(|m| m.st != "inv" || m.vc.is_some())
-            .map(|m| {
-                let smute = st.smute.contains(&m.uid);
-                let streams: Vec<&str> = m.streams.iter().map(|s| s.0.as_str()).collect();
-                json!({
-                    "name": m.name,
-                    "vc": m.vc,
-                    "muted": m.muted,
-                    "smute": smute,
-                    "speaking": m.speaking(),
-                    "st": m.st,
-                    "bio": m.bio,
-                    "stream": m.stream(),
-                    "streams": streams,
-                })
-            })
-            .collect();
-        let muted = self.voice.as_ref()?.muted.load(Relaxed);
-        let me_smute = st.smute.contains(&st.uid);
-        let ended = matches!(st.phase, Phase::Ended(_));
-        let snap = json!({
-            "op": "state",
-            "live": st.phase == Phase::Live,
-            "ended": ended,
-            "phase": match &st.phase { Phase::Connecting(m) | Phase::Ended(m) => m.clone(), Phase::Live => String::new() },
-            "server": st.server.as_ref().map(|s| json!({ "name": s.name, "channels": s.channels })),
-            "members": members,
-            "me": { "uid": st.uid, "voice_ch": st.voice_ch, "speaking": st.me_speaking, "muted": muted, "smute": me_smute },
-            "ping": st.ping_ms,
-            "lines": lines,
-            "patch": patch,
-            "gone": gone,
-        });
-        Some((snap, next_sent, next_edits, next_gone, ended))
+        let muted = v.muted.load(Relaxed);
+        Some(build_snapshot_from_state(
+            &st,
+            self.sent,
+            self.edits,
+            self.gone,
+            muted,
+        ))
     }
 
     fn run(
@@ -630,7 +649,7 @@ impl Bridge {
 
 /// Validates stream links sent by a browser member (`op: "stream"`).
 /// Only genuine instScreen viewer links (capped at 4, ≤ 256 chars) are forwarded to the room.
-fn parse_streams(v: &Value) -> Vec<(String, u32)> {
+pub(crate) fn parse_streams(v: &Value) -> Vec<(String, u32)> {
     let Some(arr) = v.as_array() else {
         return vec![];
     };

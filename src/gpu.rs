@@ -107,10 +107,7 @@ impl Converter {
             vctx.VideoProcessorSetOutputColorSpace(&vp, &output_cs);
 
             // Letterbox: keep the source aspect ratio inside the output frame (even-aligned for NV12).
-            let scale = f64::min(out_w as f64 / in_w as f64, out_h as f64 / in_h as f64);
-            let dw = (((in_w as f64 * scale) as i32) & !1).max(2).min(out_w as i32);
-            let dh = (((in_h as f64 * scale) as i32) & !1).max(2).min(out_h as i32);
-            let (dx, dy) = (((out_w as i32 - dw) / 2) & !1, ((out_h as i32 - dh) / 2) & !1);
+            let (dx, dy, dw, dh) = letterbox_rect(in_w, in_h, out_w, out_h);
             let src = RECT {
                 left: 0,
                 top: 0,
@@ -237,6 +234,15 @@ fn create_nv12(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D>
         }
     }
     Ok(tex.unwrap())
+}
+
+/// Letterbox destination rect `(dx, dy, dw, dh)` inside `out_w × out_h`, even-aligned for NV12.
+pub(crate) fn letterbox_rect(in_w: u32, in_h: u32, out_w: u32, out_h: u32) -> (i32, i32, i32, i32) {
+    let scale = f64::min(out_w as f64 / in_w as f64, out_h as f64 / in_h as f64);
+    let dw = (((in_w as f64 * scale) as i32) & !1).max(2).min(out_w as i32);
+    let dh = (((in_h as f64 * scale) as i32) & !1).max(2).min(out_h as i32);
+    let (dx, dy) = (((out_w as i32 - dw) / 2) & !1, ((out_h as i32 - dh) / 2) & !1);
+    (dx, dy, dw, dh)
 }
 
 /// Output size for a target height, keeping the source aspect, rounded to even numbers (>= 2).

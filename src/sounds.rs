@@ -33,7 +33,7 @@ fn notes(s: Sound) -> &'static [(f32, u32)] {
 }
 
 /// 48 kHz stereo float PCM for the WASAPI notification mixer (follows `audio::OUT_DEVICE` and overlaps cleanly).
-fn pcm_48k_stereo(s: Sound) -> Vec<f32> {
+pub(crate) fn pcm_48k_stereo(s: Sound) -> Vec<f32> {
     let mut out = Vec::new();
     for &(f, ms) in notes(s) {
         let n = WASAPI_RATE * ms / 1000;
@@ -50,7 +50,7 @@ fn pcm_48k_stereo(s: Sound) -> Vec<f32> {
 }
 
 /// 16-bit mono PCM WAV of soft sine notes (5 ms fades, so no clicks).
-fn wav(s: Sound) -> Vec<u8> {
+pub(crate) fn wav(s: Sound) -> Vec<u8> {
     let mut pcm: Vec<i16> = vec![];
     for &(f, ms) in notes(s) {
         let n = RATE * ms / 1000;
