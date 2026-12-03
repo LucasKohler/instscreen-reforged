@@ -480,20 +480,19 @@ impl Hub {
 /// Shared by the host (answerer) and the native viewer (offerer).
 pub fn gather_candidates(rtc: &mut Rtc) -> Result<Vec<UdpSocket>> {
     let sockets = bind_sockets()?;
-    // STUN all IPv4-behind-NAT sockets in parallel (each waits up to 700 ms).
+    // STUN all usable sockets in parallel (returns on first reply; max 1500 ms).
+    // IPv4 learns the NAT/CGNAT mapping; IPv6 discovers NAT66/NPTv6 mappings if present.
     let srflx: Vec<Option<SocketAddr>> = std::thread::scope(|sc| {
         let hs: Vec<_> = sockets
             .iter()
             .map(|s| {
                 sc.spawn(move || {
                     let local = s.local_addr().ok()?;
-                    // IPv4 behind NAT/CGNAT: learn the public mapping (IPv6 global addresses need none).
-                    if local.is_ipv4() && is_private_or_cgnat(local.ip()).0 {
-                        crate::stun::public_addr(s, Duration::from_millis(700))
-                            .filter(|p| *p != local)
-                    } else {
-                        None
+                    if local.is_ipv4() && !is_private_or_cgnat(local.ip()).0 {
+                        return None;
                     }
+                    crate::stun::public_addr(s, Duration::from_millis(1500))
+                        .filter(|p| *p != local)
                 })
             })
             .collect();
@@ -505,9 +504,10 @@ pub fn gather_candidates(rtc: &mut Rtc) -> Result<Vec<UdpSocket>> {
             rtc.add_local_candidate(c);
         }
         if let Some(public) = public
-            && let Ok(c) = Candidate::server_reflexive(public, local, "udp") {
-                rtc.add_local_candidate(c);
-            }
+            && let Ok(c) = Candidate::server_reflexive(public, local, "udp")
+        {
+            rtc.add_local_candidate(c);
+        }
     }
     Ok(sockets)
 }
@@ -611,7 +611,8 @@ fn log_connection(connected: bool, route: &str, dur: Duration) {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let _ = writeln!(f, "{ts},{},{},{}", connected as u8, route, dur.as_secs());
+        let line = format!("{ts},{},{},{}\n", connected as u8, route, dur.as_secs());
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -781,6 +782,9 @@ fn run_peer(
     let mut sent_bytes = 0u64;
     let mut sent_mark = (Instant::now(), 0u64);
     let started = Instant::now();
+    // Kick str0m's ICE agent immediately (poll_timeout stays None until the first Timeout input,
+    // which otherwise stalls ICE connectivity checks for the full 1 s stats interval).
+    rtc.handle_input(Input::Timeout(started))?;
     loop {
         let timeout = loop {
             match rtc.poll_output()? {
@@ -958,6 +962,10 @@ fn run_peer(
                     break;
                 }
                 next = rx.try_recv().ok();
+            }
+            let after = Instant::now();
+            if after >= timeout {
+                rtc.handle_input(Input::Timeout(after))?;
             }
         }
         if sent_mark.0.elapsed() >= Duration::from_secs(1) {

@@ -154,7 +154,7 @@ if (document.documentElement.dataset.mode === "landing") {
               Compartilhar no navegador
             </a>
           </div>
-          <p class="lp-cta-note"><strong>.exe</strong> · Windows 10+ · <strong data-release>v0.9.0</strong> · ou sem instalar no navegador · <a href="https://github.com/eduardotai/instscreen" rel="noopener">GitHub</a></p>
+          <p class="lp-cta-note"><strong>.exe</strong> · Windows 10+ · <strong data-release>v0.9.1</strong> · ou sem instalar no navegador · <a href="https://github.com/eduardotai/instscreen" rel="noopener">GitHub</a></p>
           <ol class="lp-steps-inline">
             <li class="lp-step"><b>1</b><p>Escolhe a tela</p></li>
             <li class="lp-step"><b>2</b><p>Gera o link</p></li>
@@ -304,7 +304,7 @@ atraso ~40 ms</div>
         <p class="lp-sub">Direto no navegador, sem instalar nada — ou pelo app Windows para jogos pesados.</p>
         <div class="lp-cta-row">
           <a class="lp-btn lp-btn-primary lp-btn-lg" href="transmitir.html">Compartilhar tela agora</a>
-          <a class="lp-btn lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Baixar <span data-release>v0.9.0</span></a>
+          <a class="lp-btn lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Baixar <span data-release>v0.9.1</span></a>
           <a class="lp-btn lp-btn-lg lp-btn-ghost" href="https://github.com/eduardotai/instscreen" rel="noopener">Ver no GitHub</a>
         </div>
       </div>
@@ -419,7 +419,7 @@ if (document.documentElement.dataset.mode === "viewer") {
 const $ = id => document.getElementById(id);
 const P = new URLSearchParams(location.hash.slice(1));
 const TOKEN = P.get("t"), ROOM = P.get("s"), CUSTOM_BROKER = P.get("b");
-const ICE = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }];
+const ICE = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }];
 let pc = null, statTimer = null, giveUpTimer = null, discTimer = null, waitTimer = null, retryTimer = null;
 let prev = null, last = {}, hist = [], diag = {}, retries = 0, myName = "", everConnected = false;
 
@@ -571,13 +571,41 @@ async function connect(name) {
 
 function iceFailed() {
   const l = diag.local || {}, r = diag.remote || {};
-  const noV6 = !l.srflx_v6 && !l.host_v6_visible && !r.srflx_v6 && !r.host_v6_visible;
-  fail("Não foi possível conectar",
-    noV6 ? "Sem IPv6 dos dois lados, e a operadora (CGNAT) bloqueou a conexão direta. O instScreen não usa servidor intermediário, então essa combinação de redes não fecha."
-         : "A conexão direta entre as duas redes foi bloqueada (firewall ou NAT restritivo).",
-    ["Ative o IPv6 no seu roteador. Resolve a maioria dos casos.",
-     "Teste outra rede (ex.: roteador do celular) para confirmar que é a rede.",
-     "Peça para quem transmite ativar o IPv6. Basta um dos dois lados ter."]);
+  diag.iceState = pc ? pc.iceConnectionState : null;
+  diag.connState = pc ? pc.connectionState : null;
+  const localV6 = !!(l.srflx_v6 || l.host_v6_visible);
+  const remoteV6 = !!(r.srflx_v6 || r.host_v6_visible);
+  let msg, steps;
+  if (localV6 && remoteV6) {
+    msg = "Os dois PCs têm IPv6, mas a conexão direta foi bloqueada (firewall do Windows, antivírus ou firewall IPv6 do roteador).";
+    steps = [
+      "Confira o firewall do Windows nos dois PCs (permita o instScreen em redes Privadas e Públicas).",
+      "Desative temporariamente VPN, Cloudflare WARP ou ExitLag/NoPing para testar.",
+      "Teste outra rede (ex.: roteador do celular) para confirmar se é o roteador."
+    ];
+  } else if (!localV6 && remoteV6) {
+    msg = "Seu PC/roteador está sem IPv6 (quem transmite tem), e o CGNAT/NAT da operadora bloqueou a conexão direta por IPv4.";
+    steps = [
+      "Ative o IPv6 no seu roteador (os dois lados precisam de IPv6 para fechar rota IPv6 direta).",
+      "Desative VPN/WARP que possa estar desligando seu IPv6.",
+      "Teste outra rede (ex.: roteador do celular) para confirmar que é a rede."
+    ];
+  } else if (localV6 && !remoteV6) {
+    msg = "Quem transmite está sem IPv6 (seu PC tem), e o CGNAT/NAT da operadora bloqueou a conexão direta por IPv4.";
+    steps = [
+      "Peça para quem transmite ativar o IPv6 no roteador (os dois lados precisam de IPv6 para fechar rota IPv6 direta).",
+      "Verifique se há VPN/WARP desligando o IPv6 no PC de quem transmite.",
+      "Teste outra rede (ex.: roteador do celular) para confirmar que é a rede."
+    ];
+  } else {
+    msg = "Sem IPv6 nos dois lados, e a operadora (CGNAT) bloqueou a conexão direta por IPv4. O instScreen não usa servidor intermediário, então essa combinação de redes não fecha.";
+    steps = [
+      "Ative o IPv6 no roteador nos dois lados (para rota IPv6 direta, ambos precisam de IPv6).",
+      "Desative VPN/WARP que possa estar bloqueando o IPv6 ou colocando o tráfego em NAT simétrico.",
+      "Teste outra rede (ex.: roteador do celular) para confirmar que é a rede."
+    ];
+  }
+  fail("Não foi possível conectar", msg, steps);
 }
 
 function ended() {

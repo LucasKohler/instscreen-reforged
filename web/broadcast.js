@@ -9,7 +9,7 @@
 (() => {
   const COMPANION_BASE = "http://127.0.0.1:17879";
   const TOKEN_KEY = "instscreen-companion-token";
-  const ICE = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }];
+  const ICE = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }];
 
   const BROWSER_PRESETS = [
     { index: 0, label: "720p · 30", height: 720, fps: 30, kbps: 2500 },
