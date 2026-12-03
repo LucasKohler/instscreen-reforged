@@ -6,7 +6,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAGIC: u32 = 0x2112_A442;
-pub const SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
+pub const SERVERS: [&str; 3] = [
+    "stun.l.google.com:19302",
+    "stun1.l.google.com:19302",
+    "stun.cloudflare.com:3478",
+];
 
 static CUSTOM_SERVERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -111,19 +115,20 @@ pub fn public_addr(sock: &UdpSocket, timeout: Duration) -> Option<SocketAddr> {
     }
     let start = Instant::now();
     let end = start + timeout;
-    let retry_at = start + timeout / 2;
-    let mut retried = false;
+    let retries = [start + timeout / 3, start + (timeout * 2) / 3];
+    let mut next_retry = 0usize;
     let mut buf = [0u8; 512];
     let old = sock.read_timeout().ok().flatten();
     let mut result = None;
     while Instant::now() < end {
-        if !retried && Instant::now() >= retry_at {
-            retried = true;
+        let now = Instant::now();
+        while next_retry < retries.len() && now >= retries[next_retry] {
+            next_retry += 1;
             for &a in &targets {
                 let _ = sock.send_to(&req, a);
             }
         }
-        let next_wake = if retried { end } else { retry_at.min(end) };
+        let next_wake = retries.get(next_retry).copied().unwrap_or(end).min(end);
         let _ = sock.set_read_timeout(Some(
             next_wake
                 .saturating_duration_since(Instant::now())
@@ -175,5 +180,29 @@ mod tests {
             Some("203.0.113.9:54321".parse().unwrap())
         );
         assert_eq!(parse_response(&msg, &[0u8; 12]), None);
+    }
+
+    #[test]
+    fn xor_mapped_v6() {
+        let txid = [9u8; 12];
+        let ip: Ipv6Addr = "2804:14d:5c40:4bc4::11a8".parse().unwrap();
+        let port: u16 = 60123;
+        let mut key = [0u8; 16];
+        key[..4].copy_from_slice(&MAGIC.to_be_bytes());
+        key[4..].copy_from_slice(&txid);
+        let mut attr = vec![0x00, 0x20, 0x00, 0x14, 0x00, 0x02];
+        attr.extend_from_slice(&(port ^ 0x2112).to_be_bytes());
+        for (b, k) in ip.octets().iter().zip(key) {
+            attr.push(b ^ k);
+        }
+        let mut msg = vec![0x01, 0x01];
+        msg.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&MAGIC.to_be_bytes());
+        msg.extend_from_slice(&txid);
+        msg.extend_from_slice(&attr);
+        assert_eq!(
+            parse_response(&msg, &txid),
+            Some(SocketAddr::new(IpAddr::V6(ip), port))
+        );
     }
 }

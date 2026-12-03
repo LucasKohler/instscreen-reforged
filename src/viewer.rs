@@ -164,9 +164,18 @@ enum End {
     /// A private stream: waiting for the streamer to let us in (we ask again).
     Wait(String),
     Signal(String),
-    Ice { has_v6: bool },
+    Ice { local_v6: bool, remote_v6: bool },
     Dropped,
     Stopped,
+}
+
+/// True if the SDP contains at least one IPv6 `a=candidate:` (checks field 4, the IP address,
+/// not the whole line — `"a=candidate:"` itself contains `:`).
+fn sdp_has_ipv6(sdp: &str) -> bool {
+    sdp.lines().any(|l| {
+        l.starts_with("a=candidate:")
+            && l.split_whitespace().nth(4).is_some_and(|ip| ip.contains(':'))
+    })
 }
 
 /// Sleeps `d` unless the viewer is closed meanwhile (then false).
@@ -230,12 +239,16 @@ fn end_phase(e: End, link: &Link) -> Phase {
                 Link::Lan { .. } => format!("O PC de quem transmite não respondeu nesta rede. ({detail})"),
             },
         ),
-        End::Ice { has_v6 } => (
+        End::Ice {
+            local_v6,
+            remote_v6,
+        } => (
             "Não foi possível conectar".into(),
-            if has_v6 {
-                "A conexão direta entre as duas redes foi bloqueada (firewall ou NAT restritivo mesmo com IPv6 presente). Confira o firewall do Windows nos dois PCs."
-            } else {
-                "A conexão direta entre as duas redes foi bloqueada (CGNAT, firewall ou NAT restritivo — nenhum dos dois lados tem IPv6). Ativar o IPv6 no roteador resolve a maioria dos casos."
+            match (local_v6, remote_v6) {
+                (true, true) => "A conexão direta entre as duas redes foi bloqueada (firewall do Windows, antivírus ou firewall IPv6 do roteador, mesmo com IPv6 nos dois lados). Confira o firewall nos dois PCs.",
+                (false, true) => "Seu PC/roteador está sem IPv6 (quem transmite tem), e o CGNAT/NAT da operadora bloqueou a conexão direta por IPv4. Ative o IPv6 no seu roteador.",
+                (true, false) => "Quem transmite está sem IPv6 (seu PC tem), e o CGNAT/NAT da operadora bloqueou a conexão direta por IPv4. Quem transmite precisa ativar o IPv6 no roteador.",
+                (false, false) => "Nenhum dos dois lados tem IPv6, e a conexão direta por IPv4 foi bloqueada (CGNAT, firewall ou NAT restritivo). Os dois lados precisam ativar o IPv6 no roteador.",
             }
             .into(),
         ),
@@ -376,7 +389,7 @@ fn session(
     }
     let remote_v6 = res["answer"]["sdp"]
         .as_str()
-        .is_some_and(|sdp| sdp.lines().any(|l| l.starts_with("a=candidate:") && l.contains(':')));
+        .is_some_and(sdp_has_ipv6);
     let answer: SdpAnswer =
         serde_json::from_value(res["answer"].clone()).map_err(|e| sig(e.into()))?;
     rtc.sdp_api()
@@ -386,7 +399,7 @@ fn session(
         return Err((End::Stopped, false));
     }
     ctx.set(Phase::Connecting("Abrindo conexão direta…".into()));
-    run(ctx, rtc, sockets, vmid, amid, local_v6 || remote_v6)
+    run(ctx, rtc, sockets, vmid, amid, local_v6, remote_v6)
 }
 
 fn run(
@@ -395,7 +408,8 @@ fn run(
     sockets: Vec<UdpSocket>,
     vmid: Mid,
     amid: Mid,
-    has_v6: bool,
+    local_v6: bool,
+    remote_v6: bool,
 ) -> std::result::Result<(), (End, bool)> {
     let sockets: Vec<Arc<UdpSocket>> = sockets.into_iter().map(Arc::new).collect();
     let sock_map: Vec<(SocketAddr, Arc<UdpSocket>)> = sockets
@@ -428,6 +442,13 @@ fn run(
     let mut pcm = vec![0f32; 5760 * 2];
 
     let started = Instant::now();
+    // Kick str0m's ICE agent immediately so connectivity checks don't stall waiting for the first
+    // rx timeout / stats tick.
+    if rtc.handle_input(Input::Timeout(started)).is_err() {
+        drop(vtx);
+        let _ = decoder.join();
+        return Err((End::Ice { local_v6, remote_v6 }, false));
+    }
     let mut connected = false;
     let mut disconnected_at: Option<Instant> = None;
     let mut decoder_dead = false;
@@ -526,7 +547,7 @@ fn run(
                 if connected {
                     End::Dropped
                 } else {
-                    End::Ice { has_v6 }
+                    End::Ice { local_v6, remote_v6 }
                 },
                 connected,
             ));
@@ -536,13 +557,13 @@ fn run(
                 if connected {
                     End::Dropped
                 } else {
-                    End::Ice { has_v6 }
+                    End::Ice { local_v6, remote_v6 }
                 },
                 connected,
             ));
         }
         if !connected && started.elapsed() > Duration::from_secs(20) {
-            break Err((End::Ice { has_v6 }, false));
+            break Err((End::Ice { local_v6, remote_v6 }, false));
         }
         if connected
             && !decoder_dead
@@ -562,7 +583,14 @@ fn run(
         let now = Instant::now();
         if now >= timeout {
             if rtc.handle_input(Input::Timeout(now)).is_err() {
-                break Err((End::Dropped, connected));
+                break Err((
+                    if connected {
+                        End::Dropped
+                    } else {
+                        End::Ice { local_v6, remote_v6 }
+                    },
+                    connected,
+                ));
             }
             continue;
         }
@@ -597,6 +625,12 @@ fn run(
                     }
                     cur = rx.try_recv().ok();
                 }
+                if all_ok {
+                    let after = Instant::now();
+                    if after >= timeout && rtc.handle_input(Input::Timeout(after)).is_err() {
+                        all_ok = false;
+                    }
+                }
                 all_ok
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -605,7 +639,14 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => false,
         };
         if !ok {
-            break Err((End::Dropped, connected));
+            break Err((
+                if connected {
+                    End::Dropped
+                } else {
+                    End::Ice { local_v6, remote_v6 }
+                },
+                connected,
+            ));
         }
     };
     drop(vtx);
@@ -699,5 +740,35 @@ mod tests {
         assert!(parse_link("javascript:alert(1)#s=r&t=k").is_err());
         assert!(parse_link("https://x/#s=&t=k").is_err());
         assert!(parse_link("http://192.168.0.5:8787\r\n/#t=abc").is_err());
+    }
+
+    #[test]
+    fn detects_ipv6_candidates_accurately() {
+        let ipv4_only = "v=0\r\n\
+            a=candidate:1 1 udp 2122260223 192.168.0.28 50000 typ host\r\n\
+            a=candidate:2 1 udp 1686052607 177.192.7.129 4500 typ srflx raddr 0.0.0.0 rport 0\r\n";
+        assert!(!sdp_has_ipv6(ipv4_only));
+
+        let with_v6 = "v=0\r\n\
+            a=candidate:1 1 udp 2122260223 192.168.0.28 50000 typ host\r\n\
+            a=candidate:2 1 udp 2130706431 2804:14d:5c40:4bc4::11a8 50001 typ host\r\n";
+        assert!(sdp_has_ipv6(with_v6));
+        assert!(!sdp_has_ipv6(""));
+    }
+
+    #[test]
+    fn ice_error_distinguishes_ipv6_sides() {
+        let link = Link::Internet {
+            room: "r".into(),
+            token: "t".into(),
+        };
+        let msg = |local_v6, remote_v6| match end_phase(End::Ice { local_v6, remote_v6 }, &link) {
+            Phase::Ended { text, .. } => text,
+            other => panic!("unexpected phase: {other:?}"),
+        };
+        assert!(msg(true, true).contains("IPv6 nos dois lados"));
+        assert!(msg(false, true).contains("Seu PC/roteador está sem IPv6"));
+        assert!(msg(true, false).contains("Quem transmite está sem IPv6"));
+        assert!(msg(false, false).contains("Nenhum dos dois lados tem IPv6"));
     }
 }

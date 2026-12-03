@@ -489,6 +489,8 @@ impl Bridge {
         let mut rtp = 0u64;
         let mut last_push = Instant::now();
         let mut last_dc_flush = Instant::now();
+        // Kick str0m's ICE agent immediately so connectivity checks don't wait on rx timeout.
+        rtc.handle_input(Input::Timeout(started))?;
         loop {
             if self.host_stop.load(Relaxed) {
                 rtc.disconnect();
