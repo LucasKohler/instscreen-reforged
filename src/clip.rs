@@ -296,7 +296,7 @@ fn run(
         while !stop.load(Relaxed) {
             let jump = sh.seek.lock().ok().and_then(|mut s| s.take());
             if let Some(ms) = jump {
-                let ts = (ms as i64).saturating_mul(10_000);
+                let ts = seek_target_100ns(ms);
                 if r.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from(ts))
                     .is_ok()
                 {
@@ -359,13 +359,11 @@ fn run(
             } else {
                 ts
             };
-            let delta_100ns = target_100ns.saturating_sub(anchor_ts);
-            if delta_100ns > 0 {
-                let due = anchor_wall + Duration::from_nanos((delta_100ns as u64).saturating_mul(100));
-                if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                    std::thread::sleep(wait.min(Duration::from_millis(50)));
-                    continue; // re-checks stop, pause, seek
-                }
+            if let Some(due) = schedule_due(anchor_wall, anchor_ts, target_100ns)
+                && let Some(wait) = due.checked_duration_since(Instant::now())
+            {
+                std::thread::sleep(wait.min(Duration::from_millis(50)));
+                continue; // re-checks stop, pause, seek
             }
             if audio_first {
                 let (_, s) = au.take().unwrap();
@@ -426,9 +424,28 @@ unsafe fn copy_bgrx(p: *const u8, pitch: isize, w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+/// Converts a seek position in milliseconds to 100-ns Media Foundation ticks without overflow.
+pub(crate) fn seek_target_100ns(ms: u64) -> i64 {
+    (ms as i64).saturating_mul(10_000)
+}
+
+/// Computes wall-clock deadline offset from `(anchor_wall, anchor_ts)` without Instant underflow.
+pub(crate) fn schedule_due(
+    anchor_wall: Instant,
+    anchor_ts: i64,
+    target_100ns: i64,
+) -> Option<Instant> {
+    let delta_100ns = target_100ns.saturating_sub(anchor_ts);
+    if delta_100ns > 0 {
+        Some(anchor_wall + Duration::from_nanos((delta_100ns as u64).saturating_mul(100)))
+    } else {
+        None
+    }
+}
+
 /// Downmix one interleaved frame of `ch` channels into stereo (L, R).
 #[inline]
-fn downmix_frame(pcm: &[f32], f: usize, ch: usize) -> (f32, f32) {
+pub(crate) fn downmix_frame(pcm: &[f32], f: usize, ch: usize) -> (f32, f32) {
     let base = f * ch;
     match ch {
         0 => (0.0, 0.0),
@@ -457,18 +474,18 @@ fn downmix_frame(pcm: &[f32], f: usize, ch: usize) -> (f32, f32) {
 
 /// Stateful linear resampler to 48 kHz stereo using exact rational phase (zero drift).
 #[derive(Default)]
-struct Resampler {
+pub(crate) struct Resampler {
     /// Next output sample position in units of `1 / 48_000` input frames.
     phase_num: u64,
     last_rate: u32,
 }
 
 impl Resampler {
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.phase_num = 0;
     }
 
-    fn resample_48k_stereo_into(&mut self, pcm: &[f32], ch: usize, rate: u32, out: &mut Vec<f32>) {
+    pub(crate) fn resample_48k_stereo_into(&mut self, pcm: &[f32], ch: usize, rate: u32, out: &mut Vec<f32>) {
         out.clear();
         let ch = ch.max(1);
         let frames = pcm.len() / ch;

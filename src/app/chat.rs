@@ -5,12 +5,24 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, pos2, vec2,
 };
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::App;
 use super::theme::*;
 use super::widgets::*;
 use crate::voice;
+
+/// Whether an image attachment should be auto-fetched to decode its preview thumbnail.
+/// Note: a completed upload (`upload && done >= 1.0 && error.is_none()`) stays fetchable so the
+/// sender's own uploaded link-preview / image still downloads and decodes its thumbnail (`80655f4`).
+pub(crate) fn should_auto_fetch_image(
+    p: Option<&crate::files::Progress>,
+    f: &crate::files::FileRef,
+    auto_fetch: bool,
+) -> bool {
+    let fetchable = p.is_none_or(|p| p.upload && p.done >= 1.0 && p.error.is_none());
+    auto_fetch && fetchable && f.is_image() && f.size <= 10 * 1024 * 1024
+}
 
 impl App {
     pub(super) fn chat(&mut self, ui: &mut egui::Ui, st: &voice::State, info: &voice::ServerInfo) {
@@ -373,94 +385,10 @@ impl App {
         if can_paste {
             let now = Instant::now();
             ui.ctx().input(|i| {
-                if i.modifiers.command {
-                    self.paste.ctrl_at = Some(now);
-                }
-                if i.modifiers.shift {
-                    self.paste.shift_at = Some(now);
-                }
-                for ev in &i.events {
-                    match ev {
-                        egui::Event::PasteImage(img) => {
-                            if self
-                                .paste
-                                .last_img_at
-                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(350))
-                            {
-                                pasted_images.push(img.clone());
-                                self.paste.last_img_at = Some(now);
-                            }
-                            self.paste.cmd_handled_at = Some(now);
-                        }
-                        egui::Event::Paste(_) => {
-                            self.paste.cmd_handled_at = Some(now);
-                        }
-                        egui::Event::WindowFocused(false) => {
-                            self.paste.v_down = false;
-                            self.paste.ins_down = false;
-                            self.paste.last_img_at = None;
-                        }
-                        _ => {}
-                    }
-                }
-                for ev in &i.events {
-                    if let egui::Event::Key {
-                        key,
-                        pressed,
-                        modifiers,
-                        ..
-                    } = ev
-                    {
-                        match key {
-                            egui::Key::V => {
-                                if *pressed {
-                                    self.paste.v_down = true;
-                                    if modifiers.command {
-                                        fallback_paste = true;
-                                        self.paste.cmd_handled_at = Some(now);
-                                    }
-                                } else {
-                                    self.paste.last_img_at = None;
-                                    let was_normal = std::mem::take(&mut self.paste.v_down);
-                                    let was_handled =
-                                        self.paste.cmd_handled_at.take().is_some_and(|t| {
-                                            t.elapsed() < Duration::from_millis(1500)
-                                        });
-                                    let recent_ctrl = modifiers.command
-                                        || self.paste.ctrl_at.is_some_and(|t| {
-                                            t.elapsed() < Duration::from_millis(600)
-                                        });
-                                    if !was_normal && !was_handled && recent_ctrl {
-                                        fallback_paste = true;
-                                    }
-                                }
-                            }
-                            egui::Key::Insert => {
-                                if *pressed {
-                                    self.paste.ins_down = true;
-                                    if modifiers.shift {
-                                        fallback_paste = true;
-                                        self.paste.cmd_handled_at = Some(now);
-                                    }
-                                } else {
-                                    self.paste.last_img_at = None;
-                                    let was_normal = std::mem::take(&mut self.paste.ins_down);
-                                    let was_handled =
-                                        self.paste.cmd_handled_at.take().is_some_and(|t| {
-                                            t.elapsed() < Duration::from_millis(1500)
-                                        });
-                                    let recent_shift = modifiers.shift
-                                        || self.paste.shift_at.is_some_and(|t| {
-                                            t.elapsed() < Duration::from_millis(600)
-                                        });
-                                    if !was_normal && !was_handled && recent_shift {
-                                        fallback_paste = true;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                let (imgs, fb) = self.paste.process_events(now, i.modifiers, &i.events);
+                pasted_images.extend(imgs);
+                if fb {
+                    fallback_paste = true;
                 }
             });
         }
@@ -993,8 +921,7 @@ impl App {
     ) -> Option<egui::TextureHandle> {
         let v = self.voice.as_ref()?;
         let p = transfers.get(&f.id);
-        let fetchable = p.is_none_or(|p| p.upload && p.done >= 1.0 && p.error.is_none());
-        if auto_fetch && fetchable && f.is_image() && f.size <= 10 * 1024 * 1024 {
+        if should_auto_fetch_image(p, f, auto_fetch) {
             v.fetch(f);
         }
         let thumb = p?.thumb.clone()?;

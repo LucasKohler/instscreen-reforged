@@ -159,7 +159,8 @@ impl Ctx {
 }
 
 /// User-facing end states (same wording as the web viewer).
-enum End {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum End {
     Refused(String),
     /// A private stream: waiting for the streamer to let us in (we ask again).
     Wait(String),
@@ -171,7 +172,7 @@ enum End {
 
 /// True if the SDP contains at least one IPv6 `a=candidate:` (checks field 4, the IP address,
 /// not the whole line — `"a=candidate:"` itself contains `:`).
-fn sdp_has_ipv6(sdp: &str) -> bool {
+pub(crate) fn sdp_has_ipv6(sdp: &str) -> bool {
     sdp.lines().any(|l| {
         l.starts_with("a=candidate:")
             && l.split_whitespace().nth(4).is_some_and(|ip| ip.contains(':'))
@@ -190,44 +191,65 @@ fn pause(ctx: &Ctx, d: Duration) -> bool {
     true
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RetryStep {
+    Stop,
+    Wait(String),
+    End(End),
+    Retry(u64),
+}
+
+pub(crate) fn step_watch_retry(
+    res: std::result::Result<(), (End, bool)>,
+    ever_live: &mut bool,
+    retries: &mut u64,
+) -> RetryStep {
+    let end = match res {
+        Ok(()) | Err((End::Stopped, _)) => return RetryStep::Stop,
+        Err((End::Wait(msg), _)) => return RetryStep::Wait(msg),
+        Err((End::Refused(msg), _)) => return RetryStep::End(End::Refused(msg)),
+        Err((e, was_live)) => {
+            if was_live {
+                *ever_live = true;
+                *retries = 0;
+            }
+            e
+        }
+    };
+    if !*ever_live || *retries >= 3 {
+        return RetryStep::End(end);
+    }
+    *retries += 1;
+    RetryStep::Retry(*retries)
+}
+
 fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
     // Network blip: reconnect by ourselves a few times before showing the end screen (CP6).
     let mut retries = 0u64;
     let mut ever_live = false;
     loop {
-        let end = match session(ctx, link, name, brokers) {
-            Ok(()) => return,
-            Err((End::Stopped, _)) => return,
-            Err((End::Wait(msg), _)) => {
+        match step_watch_retry(session(ctx, link, name, brokers), &mut ever_live, &mut retries) {
+            RetryStep::Stop => return,
+            RetryStep::Wait(msg) => {
                 ctx.set(Phase::Connecting(msg));
                 if !pause(ctx, Duration::from_secs(3)) {
                     return;
                 }
-                continue;
             }
-            Err((End::Refused(msg), _)) => return ctx.set(end_phase(End::Refused(msg), link)),
-            Err((e, was_live)) => {
-                if was_live {
-                    ever_live = true;
-                    retries = 0;
+            RetryStep::End(end) => return ctx.set(end_phase(end, link)),
+            RetryStep::Retry(n) => {
+                ctx.set(Phase::Connecting(format!(
+                    "Conexão caiu. Reconectando ({n}/3)…"
+                )));
+                if !pause(ctx, Duration::from_secs(2 * n)) {
+                    return;
                 }
-                e
             }
-        };
-        if !ever_live || retries >= 3 {
-            return ctx.set(end_phase(end, link));
-        }
-        retries += 1;
-        ctx.set(Phase::Connecting(format!(
-            "Conexão caiu. Reconectando ({retries}/3)…"
-        )));
-        if !pause(ctx, Duration::from_secs(2 * retries)) {
-            return;
         }
     }
 }
 
-fn end_phase(e: End, link: &Link) -> Phase {
+pub(crate) fn end_phase(e: End, link: &Link) -> Phase {
     let (title, text) = match e {
         End::Refused(t) | End::Wait(t) => ("Não deu para entrar".into(), t),
         End::Signal(detail) => (

@@ -298,7 +298,7 @@ fn apply(
 impl State {
     /// Opens and keeps entries in order. When `upto > 0` (a `sync` page), advances across
     /// gaps left by deleted channels; for live broadcasts (`upto == 0`), requires `have + 1`.
-    fn add(&mut self, key: &[u8; 32], items: Vec<Msg>, upto: u64) -> usize {
+    pub(crate) fn add(&mut self, key: &[u8; 32], items: Vec<Msg>, upto: u64) -> usize {
         let mut added = 0;
         for m in items {
             if upto > 0 {

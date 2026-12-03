@@ -265,7 +265,7 @@ unsafe fn read_dib_as_bmp_locked(format: u32) -> Option<Vec<u8>> {
     dib_to_bmp(&dib)
 }
 
-fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     if dib.len() < 40 {
         return None;
     }

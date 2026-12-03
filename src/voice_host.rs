@@ -207,7 +207,7 @@ impl Forwarder {
         self.members.iter_mut().find(|m| m.addr == addr)
     }
 
-    fn set_uid(&mut self, addr: SocketAddr, uid: String, banned: bool, smuted: bool) {
+    pub(crate) fn set_uid(&mut self, addr: SocketAddr, uid: String, banned: bool, smuted: bool) {
         if let Some(m) = self.member_mut(addr) {
             m.uid = Some(uid);
             m.banned = banned;
@@ -215,13 +215,21 @@ impl Forwarder {
         }
     }
 
-    fn sync_moderation(&mut self, banned: &[String], smute: &[String]) {
+    pub(crate) fn sync_moderation(&mut self, banned: &[String], smute: &[String]) {
         for m in &mut self.members {
             if let Some(u) = &m.uid {
                 m.banned = banned.contains(u);
                 m.smuted = smute.contains(u);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn member_flags(&self, addr: SocketAddr) -> Option<(Option<&str>, bool, bool)> {
+        self.members
+            .iter()
+            .find(|m| m.addr == addr)
+            .map(|m| (m.uid.as_deref(), m.banned, m.smuted))
     }
 
     /// Allocation-free routing into caller-owned scratch buffers. Also reports whether `src` is a

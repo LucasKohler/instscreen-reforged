@@ -164,7 +164,7 @@ pub struct Hub {
     qpc: QpcClock,
 }
 
-fn has_name(list: &[String], name: &str) -> bool {
+pub(crate) fn has_name(list: &[String], name: &str) -> bool {
     list.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
@@ -241,6 +241,16 @@ impl Hub {
             *self.upload_kbps.lock().unwrap(),
             bwes.len(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_allowed(&self, name: &str) -> bool {
+        has_name(&self.allowed.lock().unwrap(), name)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_banned(&self, name: &str) -> bool {
+        has_name(&self.banned.lock().unwrap(), name)
     }
 
     pub fn kick(&self, id: u64) {
@@ -562,6 +572,23 @@ pub fn spawn_udp_readers(
             })?;
     }
     Ok(())
+}
+
+/// Guard against `str0m` SendQueue bufferbloat: returns `(should_send, request_kf)` and updates `awaiting_kf`.
+pub(crate) fn shed_video_frame(
+    congested: bool,
+    keyframe: bool,
+    awaiting_kf: &mut bool,
+) -> (bool, bool) {
+    if congested && !keyframe {
+        *awaiting_kf = true;
+        (false, true)
+    } else if *awaiting_kf && !keyframe {
+        (false, true)
+    } else {
+        *awaiting_kf = false;
+        (true, false)
+    }
 }
 
 /// min(preset, worst connected peer's BWE, 70% of upload / N), never below min(MIN_KBPS/2, preset).
@@ -908,13 +935,12 @@ fn run_peer(
                                             now.saturating_duration_since(t0) > MAX_SEND_QUEUE_AGE
                                         })
                                 });
-                            if congested && !keyframe {
-                                awaiting_kf = true;
+                            let (send_now, req_kf) =
+                                shed_video_frame(congested, keyframe, &mut awaiting_kf);
+                            if req_kf {
                                 needs_kf.store(true, Relaxed);
-                            } else if awaiting_kf && !keyframe {
-                                needs_kf.store(true, Relaxed);
-                            } else if let Some(w) = rtc.writer(mid) {
-                                awaiting_kf = false;
+                            }
+                            if send_now && let Some(w) = rtc.writer(mid) {
                                 sent_bytes += data.len() as u64;
                                 let rtp = MediaTime::from_90khz((t.max(0) as u64) * 9 / 1000);
                                 w.playout_delay(MediaTime::ZERO, MediaTime::ZERO).write(

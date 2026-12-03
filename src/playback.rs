@@ -14,7 +14,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use crate::audio::{ComGuard, Event, RATE, wave_format};
 
 /// Interleaved stereo samples per millisecond.
-const PER_MS: usize = RATE as usize * 2 / 1000;
+pub(crate) const PER_MS: usize = RATE as usize * 2 / 1000;
 
 #[derive(Clone, Copy)]
 pub struct Tuning {
@@ -38,10 +38,10 @@ pub const VOICE: Tuning = Tuning {
 };
 
 #[derive(Default)]
-struct Src {
-    id: u32,
-    q: VecDeque<f32>,
-    primed: bool,
+pub(crate) struct Src {
+    pub(crate) id: u32,
+    pub(crate) q: VecDeque<f32>,
+    pub(crate) primed: bool,
 }
 
 type Mix = Arc<Mutex<Vec<Src>>>;
@@ -97,9 +97,7 @@ impl Playback {
                 while !s.load(Relaxed) {
                     let now = std::time::Instant::now();
                     // Cap catch-up burst after sleep/stall to at most 3 frames (60 ms).
-                    if now.saturating_duration_since(next) > std::time::Duration::from_millis(60) {
-                        next = now - std::time::Duration::from_millis(40);
-                    }
+                    next = cap_virtual_catchup(now, next);
                     while now >= next {
                         mix(
                             &mut b.lock().unwrap(),
@@ -147,8 +145,20 @@ impl Playback {
     }
 }
 
+/// Caps virtual mixer catch-up after system sleep/stall to at most 3 frames (60 ms) per wake.
+pub(crate) fn cap_virtual_catchup(
+    now: std::time::Instant,
+    next: std::time::Instant,
+) -> std::time::Instant {
+    if now.saturating_duration_since(next) > std::time::Duration::from_millis(60) {
+        now - std::time::Duration::from_millis(40)
+    } else {
+        next
+    }
+}
+
 /// Keeps latency bounded: if more than max is queued (clock drift, a burst after a stall), drop to target.
-fn trim(b: &mut VecDeque<f32>, t: Tuning) {
+pub(crate) fn trim(b: &mut VecDeque<f32>, t: Tuning) {
     if b.len() > t.max_ms * PER_MS {
         let cut = (b.len() - t.target_ms * PER_MS) & !1; // keep L/R aligned
         b.drain(..cut);
@@ -158,7 +168,7 @@ fn trim(b: &mut VecDeque<f32>, t: Tuning) {
 /// Sums every primed source into `out` using contiguous `VecDeque` slices (SIMD-friendly).
 /// Returns `true` if any active audio was written, or `false` if pure silence (in which case
 /// `out` is untouched so WASAPI can pass `AUDCLNT_BUFFERFLAGS_SILENT` with zero memory writes).
-fn mix_active(srcs: &mut [Src], out: &mut [f32], target: usize, vol: f32) -> bool {
+pub(crate) fn mix_active(srcs: &mut [Src], out: &mut [f32], target: usize, vol: f32) -> bool {
     let silent = vol <= 0.0;
     let mut wrote = false;
     for s in srcs.iter_mut() {
@@ -200,7 +210,7 @@ fn mix_active(srcs: &mut [Src], out: &mut [f32], target: usize, vol: f32) -> boo
 }
 
 /// Sums every primed source into `out` (zero-filled on silence).
-fn mix(srcs: &mut [Src], out: &mut [f32], target: usize, vol: f32) {
+pub(crate) fn mix(srcs: &mut [Src], out: &mut [f32], target: usize, vol: f32) {
     if !mix_active(srcs, out, target, vol) {
         out.fill(0.0);
     }

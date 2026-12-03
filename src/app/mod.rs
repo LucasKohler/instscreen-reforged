@@ -4,7 +4,7 @@
 //! "Servidor" (text, voice, social, stage), and "Configurações" (profile, audio/voice, stream,
 //! shortcuts & network). Closing the window hides it to the tray (D10, D11).
 
-mod chat;
+pub(crate) mod chat;
 mod companion;
 mod modals;
 mod server;
@@ -13,7 +13,7 @@ mod share;
 mod social;
 mod theme;
 mod watch;
-mod widgets;
+pub(crate) mod widgets;
 
 use crate::sounds::Sound;
 use anyhow::Result;
@@ -250,13 +250,183 @@ pub struct App {
 /// (emitted by `egui-winit` on key-down) and `CF_HDROP` / fallback clipboard formats (where
 /// `egui-winit` swallows key-down without emitting any paste event and only key-up arrives).
 #[derive(Default)]
-pub(super) struct PasteTracker {
+pub(crate) struct PasteTracker {
     pub v_down: bool,
     pub ins_down: bool,
     pub cmd_handled_at: Option<Instant>,
     pub last_img_at: Option<Instant>,
     pub ctrl_at: Option<Instant>,
     pub shift_at: Option<Instant>,
+}
+
+impl PasteTracker {
+    /// Processes one frame of egui input events and returns `(pasted_images, should_fallback_paste)`.
+    pub(crate) fn process_events(
+        &mut self,
+        now: Instant,
+        modifiers: egui::Modifiers,
+        events: &[egui::Event],
+    ) -> (Vec<Arc<egui::ColorImage>>, bool) {
+        let mut pasted_images = Vec::new();
+        let mut fallback_paste = false;
+        if modifiers.command {
+            self.ctrl_at = Some(now);
+        }
+        if modifiers.shift {
+            self.shift_at = Some(now);
+        }
+        for ev in events {
+            match ev {
+                egui::Event::PasteImage(img) => {
+                    if self
+                        .last_img_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(350))
+                    {
+                        pasted_images.push(img.clone());
+                        self.last_img_at = Some(now);
+                    }
+                    self.cmd_handled_at = Some(now);
+                }
+                egui::Event::Paste(_) => {
+                    self.cmd_handled_at = Some(now);
+                }
+                egui::Event::WindowFocused(false) => {
+                    self.v_down = false;
+                    self.ins_down = false;
+                    self.last_img_at = None;
+                }
+                _ => {}
+            }
+        }
+        for ev in events {
+            if let egui::Event::Key {
+                key,
+                pressed,
+                modifiers,
+                ..
+            } = ev
+            {
+                match key {
+                    egui::Key::V => {
+                        if *pressed {
+                            self.v_down = true;
+                            if modifiers.command {
+                                fallback_paste = true;
+                                self.cmd_handled_at = Some(now);
+                            }
+                        } else {
+                            self.last_img_at = None;
+                            let was_normal = std::mem::take(&mut self.v_down);
+                            let was_handled = self.cmd_handled_at.take().is_some_and(|t| {
+                                now.saturating_duration_since(t) < Duration::from_millis(1500)
+                            });
+                            let recent_ctrl = modifiers.command
+                                || self.ctrl_at.is_some_and(|t| {
+                                    now.saturating_duration_since(t) < Duration::from_millis(600)
+                                });
+                            if !was_normal && !was_handled && recent_ctrl {
+                                fallback_paste = true;
+                            }
+                        }
+                    }
+                    egui::Key::Insert => {
+                        if *pressed {
+                            self.ins_down = true;
+                            if modifiers.shift {
+                                fallback_paste = true;
+                                self.cmd_handled_at = Some(now);
+                            }
+                        } else {
+                            self.last_img_at = None;
+                            let was_normal = std::mem::take(&mut self.ins_down);
+                            let was_handled = self.cmd_handled_at.take().is_some_and(|t| {
+                                now.saturating_duration_since(t) < Duration::from_millis(1500)
+                            });
+                            let recent_shift = modifiers.shift
+                                || self.shift_at.is_some_and(|t| {
+                                    now.saturating_duration_since(t) < Duration::from_millis(600)
+                                });
+                            if !was_normal && !was_handled && recent_shift {
+                                fallback_paste = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (pasted_images, fallback_paste)
+    }
+}
+
+/// Pure mute toggle transition: unmuting while deafened automatically undeafens.
+pub(crate) fn mute_toggle_step(muted: bool, deaf: bool) -> (bool, bool) {
+    let next_muted = !muted;
+    let next_deaf = if !next_muted && deaf { false } else { deaf };
+    (next_muted, next_deaf)
+}
+
+/// Pure deafen toggle transition: deafening saves prior `muted` and forces mute; undeafening restores it.
+pub(crate) fn deaf_toggle_step(
+    muted: bool,
+    deaf: bool,
+    muted_before_deaf: bool,
+) -> (bool, bool, bool) {
+    let next_deaf = !deaf;
+    if next_deaf {
+        (true, true, muted)
+    } else {
+        (muted_before_deaf, false, muted_before_deaf)
+    }
+}
+
+/// Pure index/selection update when stopping share `i` out of `len` shares.
+/// Returns `Some((new_cur, new_stage_mine, clear_hist))` when `i < len`, or `None` if OOB.
+pub(crate) fn stop_share_transition(
+    len: usize,
+    cur: usize,
+    stage_mine: Option<usize>,
+    i: usize,
+) -> Option<(usize, Option<usize>, bool)> {
+    if i >= len {
+        return None;
+    }
+    let new_len = len - 1;
+    let clear_hist = i == cur || new_len == 0;
+    let next_cur = if i < cur {
+        cur.saturating_sub(1)
+    } else {
+        cur.min(new_len.saturating_sub(1))
+    };
+    let next_stage_mine = match stage_mine {
+        Some(m) if m == i => None,
+        Some(m) if m > i => Some(m - 1),
+        other => other,
+    };
+    Some((next_cur, next_stage_mine, clear_hist))
+}
+
+/// Weighted upload allocation across active shares (proportional to connected viewers).
+pub(crate) fn split_upload_shares(total: u32, counts: &[u32]) -> Vec<u32> {
+    let n = counts.len().max(1) as u32;
+    if total == 0 || counts.len() <= 1 {
+        return vec![total; counts.len()];
+    }
+    let active_total: u64 = counts.iter().map(|&c| c as u64).sum();
+    counts
+        .iter()
+        .map(|&cnt| {
+            if active_total == 0 || cnt == 0 {
+                total / n
+            } else {
+                ((total as u64 * cnt as u64) / active_total) as u32
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn is_server_link(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("servidor.html#")
 }
 
 impl App {
@@ -369,9 +539,7 @@ impl App {
             c3.request_repaint();
         }));
 
-        let is_server_link = watch_link
-            .as_deref()
-            .is_some_and(|l| l.to_ascii_lowercase().contains("servidor.html#"));
+        let is_server_link = watch_link.as_deref().is_some_and(is_server_link);
         let mut cfg = AppConfig::load();
         if is_server_link && let Some(l) = &watch_link {
             cfg.voice_code = l.clone();
@@ -812,10 +980,11 @@ impl App {
         let Some(v) = &self.voice else { return };
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         let mic_off = v.muted.load(relaxed);
-        let next_muted = !mic_off;
+        let was_deaf = self.deaf;
+        let (next_muted, next_deaf) = mute_toggle_step(mic_off, was_deaf);
         v.muted.store(next_muted, relaxed);
-        if !next_muted && self.deaf {
-            self.deaf = false;
+        self.deaf = next_deaf;
+        if was_deaf && !next_deaf {
             v.set_volume(self.cfg.volume);
         }
         self.sound(if mic_off { Sound::Unmute } else { Sound::Mute });
@@ -826,15 +995,12 @@ impl App {
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         let mic_off = v.muted.load(relaxed);
         let was_deaf = self.deaf;
-        self.deaf = !was_deaf;
-        if self.deaf {
-            self.muted_before_deaf = mic_off;
-            v.set_volume(0.0);
-            v.muted.store(true, relaxed);
-        } else {
-            v.set_volume(self.cfg.volume);
-            v.muted.store(self.muted_before_deaf, relaxed);
-        }
+        let (next_muted, next_deaf, next_saved) =
+            deaf_toggle_step(mic_off, was_deaf, self.muted_before_deaf);
+        self.deaf = next_deaf;
+        self.muted_before_deaf = next_saved;
+        v.set_volume(if next_deaf { 0.0 } else { self.cfg.volume });
+        v.muted.store(next_muted, relaxed);
         self.sound(if was_deaf {
             Sound::Undeafen
         } else {
@@ -892,32 +1058,26 @@ impl App {
     }
 
     pub(super) fn stop_share(&mut self, i: usize) {
-        if i >= self.sessions.len() {
+        let Some((next, next_stage_mine, clear_hist)) =
+            stop_share_transition(self.sessions.len(), self.cur, self.stage_mine, i)
+        else {
             return;
-        }
+        };
+        let stopped_staged = self.stage_mine == Some(i);
         self.sessions.remove(i);
         if i < self.session_sources.len() {
             self.session_sources.remove(i);
         }
         self.self_view.clear();
         // Keep the current share's sparkline unless we stopped it (or nothing is left).
-        if i == self.cur || self.sessions.is_empty() {
+        if clear_hist {
             self.hist.clear();
         }
-        let next = if i < self.cur {
-            self.cur.saturating_sub(1)
-        } else {
-            self.cur.min(self.sessions.len().saturating_sub(1))
-        };
         self.show_share(next);
         self.split_upload();
-        if let Some(m) = self.stage_mine {
-            if m == i {
-                self.stage_mine = None;
-                self.stage = !self.watches.is_empty();
-            } else if m > i {
-                self.stage_mine = Some(m - 1);
-            }
+        self.stage_mine = next_stage_mine;
+        if stopped_staged {
+            self.stage = !self.watches.is_empty();
         }
     }
 
@@ -946,25 +1106,12 @@ impl App {
     /// Several shares split the measured upload weighted by active connected viewers.
     pub(super) fn split_upload(&self) {
         let total = (self.cfg.upload_mbps * 1000.0) as u32;
-        let n = self.sessions.len().max(1) as u32;
-        if total == 0 || n <= 1 {
-            for s in &self.sessions {
-                *s.hub.upload_kbps.lock().unwrap() = total;
-            }
-            return;
-        }
         let counts: Vec<u32> = self
             .sessions
             .iter()
             .map(|s| s.hub.peers().iter().filter(|p| p.connected).count() as u32)
             .collect();
-        let active_total: u32 = counts.iter().sum();
-        for (s, &cnt) in self.sessions.iter().zip(&counts) {
-            let share = if active_total == 0 || cnt == 0 {
-                total / n
-            } else {
-                ((total as u64 * cnt as u64) / active_total as u64) as u32
-            };
+        for (s, share) in self.sessions.iter().zip(split_upload_shares(total, &counts)) {
             *s.hub.upload_kbps.lock().unwrap() = share;
         }
     }

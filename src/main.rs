@@ -36,6 +36,9 @@ mod voice_host;
 mod web_bridge;
 mod webcam;
 
+#[cfg(test)]
+mod prop_tests;
+
 use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::sync::Arc;
@@ -87,10 +90,7 @@ fn pick_source(a: &Args) -> Result<Source> {
         .with_context(|| format!("monitor {idx} não existe"))
 }
 
-fn preset(a: &Args) -> Result<Preset> {
-    let height = a.num("--height", 1080)?;
-    let fps = a.num("--fps", 60)?;
-    let kbps = a.num("--kbps", 6000)?;
+pub(crate) fn validate_preset(height: u32, fps: u32, kbps: u32) -> Result<Preset> {
     if !(144..=4320).contains(&height) {
         bail!("--height deve estar entre 144 e 4320");
     }
@@ -101,6 +101,13 @@ fn preset(a: &Args) -> Result<Preset> {
         bail!("--kbps deve estar entre 200 e 50000");
     }
     Ok(Preset { height, fps, kbps })
+}
+
+fn preset(a: &Args) -> Result<Preset> {
+    let height = a.num("--height", 1080)?;
+    let fps = a.num("--fps", 60)?;
+    let kbps = a.num("--kbps", 6000)?;
+    validate_preset(height, fps, kbps)
 }
 
 fn wait_for_pid(pid: u32) {

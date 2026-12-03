@@ -289,7 +289,7 @@ pub(crate) fn get(url: &str, max: usize) -> Result<(String, Vec<u8>, String)> {
     bail!("redirecionamentos demais")
 }
 
-fn entities(s: &str) -> String {
+pub(crate) fn entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find('&') {
@@ -331,7 +331,7 @@ fn entities(s: &str) -> String {
 }
 
 /// Finds the closing `>` of an HTML tag, ignoring `>` inside quoted attribute values.
-fn find_tag_end(s: &str) -> usize {
+pub(crate) fn find_tag_end(s: &str) -> usize {
     let mut quote: Option<u8> = None;
     for (i, b) in s.bytes().enumerate() {
         match quote {
@@ -370,7 +370,7 @@ fn attr(tag: &str, name: &str) -> Option<String> {
 }
 
 /// (site, title, description, image url) from a page's <meta> tags and <title>.
-fn parse_meta(html: &str) -> (String, String, String, Option<String>) {
+pub(crate) fn parse_meta(html: &str) -> (String, String, String, Option<String>) {
     let low = html.to_ascii_lowercase();
     let (mut site, mut title, mut desc, mut image) =
         (String::new(), String::new(), String::new(), None);

@@ -17,25 +17,12 @@ use windows::core::{Interface, w};
 use crate::audio::ComGuard;
 
 /// Longest side of a preview.
-const MAX_SIDE: u32 = 640;
+pub(crate) const MAX_SIDE: u32 = 640;
 /// Maximum serialized helper response: `[w: u32 LE][h: u32 LE][RGBA pixels]`.
-const MAX_OUT_BYTES: usize = 8 + (MAX_SIDE as usize * MAX_SIDE as usize * 4);
+pub(crate) const MAX_OUT_BYTES: usize = 8 + (MAX_SIDE as usize * MAX_SIDE as usize * 4);
 const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn exif_transform(frame: &IWICBitmapFrameDecode) -> WICBitmapTransformOptions {
-    let Ok(meta) = (unsafe { frame.GetMetadataQueryReader() }) else {
-        return WICBitmapTransformRotate0;
-    };
-    let mut pv = PROPVARIANT::default();
-    let ok = unsafe {
-        meta.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut pv)
-            .or_else(|_| meta.GetMetadataByName(w!("/ifd/{ushort=274}"), &mut pv))
-            .is_ok()
-    };
-    if !ok {
-        return WICBitmapTransformRotate0;
-    }
-    let orient = u16::try_from(&pv).unwrap_or(1);
+pub(crate) fn exif_orientation_to_transform(orient: u16) -> WICBitmapTransformOptions {
     match orient {
         2 => WICBitmapTransformFlipHorizontal,
         3 => WICBitmapTransformRotate180,
@@ -50,6 +37,22 @@ fn exif_transform(frame: &IWICBitmapFrameDecode) -> WICBitmapTransformOptions {
         8 => WICBitmapTransformRotate270,
         _ => WICBitmapTransformRotate0,
     }
+}
+
+fn exif_transform(frame: &IWICBitmapFrameDecode) -> WICBitmapTransformOptions {
+    let Ok(meta) = (unsafe { frame.GetMetadataQueryReader() }) else {
+        return WICBitmapTransformRotate0;
+    };
+    let mut pv = PROPVARIANT::default();
+    let ok = unsafe {
+        meta.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut pv)
+            .or_else(|_| meta.GetMetadataByName(w!("/ifd/{ushort=274}"), &mut pv))
+            .is_ok()
+    };
+    if !ok {
+        return WICBitmapTransformRotate0;
+    }
+    exif_orientation_to_transform(u16::try_from(&pv).unwrap_or(1))
 }
 
 /// Decodes an image in-process via Windows WIC, scaled to fit `MAX_SIDE`.
@@ -106,7 +109,7 @@ pub fn decode_inproc(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
     }
 }
 
-fn encode_helper_output(w: usize, h: usize, px: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_helper_output(w: usize, h: usize, px: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + px.len());
     out.extend_from_slice(&(w as u32).to_le_bytes());
     out.extend_from_slice(&(h as u32).to_le_bytes());
@@ -114,7 +117,7 @@ fn encode_helper_output(w: usize, h: usize, px: &[u8]) -> Vec<u8> {
     out
 }
 
-fn parse_helper_output(raw: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+pub(crate) fn parse_helper_output(raw: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     if raw.len() < 8 || raw.len() > MAX_OUT_BYTES {
         return None;
     }

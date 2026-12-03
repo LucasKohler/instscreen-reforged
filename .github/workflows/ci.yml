@@ -5,22 +5,26 @@ on:
     branches: [master]
     paths:
       - 'src/**'
+      - 'tests/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
       - 'assets/fonts/**'
       - 'web/index.html'
       - 'web/relay.js'
+      - 'web/servidor.html'
       - '.github/workflows/ci.yml'
   pull_request:
     paths:
       - 'src/**'
+      - 'tests/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
       - 'assets/fonts/**'
       - 'web/index.html'
       - 'web/relay.js'
+      - 'web/servidor.html'
       - '.github/workflows/ci.yml'
 
 concurrency:
@@ -63,3 +67,6 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+      - name: Web property tests
+        run: node --test tests/web_prop.test.mjs

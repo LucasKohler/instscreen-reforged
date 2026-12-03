@@ -36,8 +36,8 @@ pub const MAX_GET: u16 = 32;
 const MAX_RANGES: usize = 40;
 /// Uploads in progress at once, and how long one may sit idle: a member who starts uploads and
 /// never finishes them can't pile up open files and .part data on the host.
-const MAX_UPLOADS: usize = 8;
-const STALE: Duration = Duration::from_secs(60);
+pub(crate) const MAX_UPLOADS: usize = 8;
+pub(crate) const STALE: Duration = Duration::from_secs(60);
 
 pub type FileId = [u8; 8];
 
@@ -180,6 +180,16 @@ pub struct Store {
 }
 
 impl Store {
+    #[cfg(test)]
+    pub(crate) fn active_uploads(&self) -> usize {
+        self.uploads.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_index_for_test(&mut self) {
+        self.index.clear();
+    }
+
     pub fn open() -> Option<Self> {
         let dir = PathBuf::from(std::env::var_os("APPDATA")?)
             .join("instScreen")
@@ -361,7 +371,7 @@ impl Store {
     }
 
     /// Drops uploads idle for STALE (and their .part files).
-    fn purge(&mut self, now: Instant) {
+    pub(crate) fn purge(&mut self, now: Instant) {
         let stale: Vec<(FileId, u64)> = self
             .uploads
             .iter()
@@ -472,14 +482,14 @@ impl Store {
 
 // ---------- member side ----------
 
-fn is_bidi(c: char) -> bool {
+pub(crate) fn is_bidi(c: char) -> bool {
     matches!(
         c,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
 }
 
-fn is_windows_reserved(stem: &str) -> bool {
+pub(crate) fn is_windows_reserved(stem: &str) -> bool {
     let up = stem.to_ascii_uppercase();
     matches!(
         up.as_str(),
@@ -509,7 +519,7 @@ fn is_windows_reserved(stem: &str) -> bool {
 }
 
 /// Where a downloaded attachment lives: %LOCALAPPDATA%\instScreen\anexos\<id>\<name>.
-fn cache_path(f: &FileRef) -> Option<PathBuf> {
+pub(crate) fn cache_path(f: &FileRef) -> Option<PathBuf> {
     let name: String = f
         .name
         .chars()
@@ -616,6 +626,11 @@ fn fid_of(v: &Value) -> Option<FileId> {
 }
 
 impl Transfers {
+    #[cfg(test)]
+    pub(crate) fn take_upload_res(&self, fid: &FileId) -> Option<Result<Vec<(u32, u32)>, String>> {
+        self.ups.lock().unwrap().remove(fid)
+    }
+
     /// Host replies about files. True if `v` was one.
     pub fn on_res(&self, v: &Value) -> bool {
         let Some(fid) = fid_of(v) else { return false };

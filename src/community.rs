@@ -17,9 +17,9 @@ use crate::session::{Room, random_id};
 /// Characters a person can type in one message.
 pub const MAX_TEXT: usize = 450;
 /// Hex chars of one sealed message: one message always fits in one UDP packet.
-const MAX_SEALED: usize = 1100;
+pub(crate) const MAX_SEALED: usize = 1100;
 const MAX_CHANNELS: usize = 20;
-const MAX_NAME: usize = 24;
+pub(crate) const MAX_NAME: usize = 24;
 /// JSON bytes of messages per sync reply (one packet).
 const SYNC_BUDGET: usize = 900;
 
@@ -357,7 +357,7 @@ impl Community {
         c
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         let mut c = serde_json::from_str::<Community>(s).ok()?;
         c.token = String::from_utf8(dpapi(&unhex(&c.token_dpapi)?, false)?).ok()?;
         c.next_seq = c

@@ -186,11 +186,11 @@ impl AppConfig {
 
     /// Settings from JSON (a UTF-8 BOM, as old Notepad writes, is fine), values kept in range.
     #[cfg(test)]
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         Self::parse_with_migration(s).map(|(c, _)| c)
     }
 
-    fn parse_with_migration(s: &str) -> Option<(Self, bool)> {
+    pub(crate) fn parse_with_migration(s: &str) -> Option<(Self, bool)> {
         let mut c: AppConfig = serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()?;
         c.preset = c.preset.min(crate::pipeline::Preset::ALL.len() - 1);
         c.max_viewers = c.max_viewers.clamp(1, 10);
