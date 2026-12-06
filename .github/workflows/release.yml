@@ -95,6 +95,6 @@ jobs:
 
       - name: Create GitHub Release
         working-directory: dist
-        run: gh release create "$GITHUB_REF_NAME" instscreen.exe instscreen-linux-x86_64.tar.gz SHA256SUMS.txt --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" instscreen.exe instscreen-linux-x86_64.tar.gz SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
