@@ -76,7 +76,7 @@ select.field,input.field{width:100%;height:42px;padding:0 12px;border-radius:8px
 
   <section class="card" id="setupCard">
     <h1>Compartilhar tela ou câmera</h1>
-    <p class="muted" style="margin:0">Gere um link de transmissão direto pelo navegador sem instalar nada, ou conecte ao app nativo no Windows para jogos pesados (GPU zero-copy).</p>
+    <p class="muted" style="margin:0">Gere um link de transmissão direto pelo navegador sem instalar nada, ou conecte ao app nativo (Windows ou Linux) para jogos pesados (GPU zero-copy).</p>
 
     <div class="tabs">
       <button class="tab on" id="tabBrowser" type="button">
@@ -85,7 +85,7 @@ select.field,input.field{width:100%;height:42px;padding:0 12px;border-radius:8px
       </button>
       <button class="tab" id="tabNative" type="button">
         <b>App nativo (GPU zero-copy)</b>
-        <small id="nativeTabSub">Clique para conectar ao app no Windows</small>
+        <small id="nativeTabSub">Clique para conectar ao app (Windows / Linux)</small>
       </button>
     </div>
 
@@ -113,16 +113,16 @@ select.field,input.field{width:100%;height:42px;padding:0 12px;border-radius:8px
     <div id="paneNative" style="display:flex;flex-direction:column;gap:12px" hidden>
       <div id="nativeOffline" class="note">
         <b>App instScreen não detectado neste PC.</b><br>
-        Para jogar sem perder FPS e sem usar o codec do navegador, abra o <b>instScreen</b> no Windows (pode ficar na bandeja) e clique em <b>Verificar de novo</b>.<br>
+        Para jogar sem perder FPS e sem usar o codec do navegador, abra o <b>instScreen</b> no Windows ou Linux (pode ficar na bandeja) e clique em <b>Verificar de novo</b>.<br>
         <small>Já está aberto? O navegador pode estar bloqueando: clique no ícone à esquerda do endereço, permita <b>Acesso à rede local</b> (ou <b>Apps e serviços neste dispositivo</b>) e recarregue.</small>
         <div class="seg" style="margin-top:10px">
-          <a class="btn" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" target="_blank" rel="noopener">Baixar instScreen</a>
+          <a class="btn" href="https://github.com/eduardotai/instscreen/releases/latest" target="_blank" rel="noopener">Baixar instScreen</a>
           <button class="btn" id="recheckNative" type="button">Verificar de novo</button>
         </div>
       </div>
       <div id="nativePairBox" class="note ok" hidden>
         <b id="nativeVerTxt">instScreen detectado!</b><br>
-        Clique abaixo e confirme em <b>Permitir</b> no app para usar a captura WGC + encoder de hardware (NVENC/AMF/QSV) sem sair do navegador.
+        Clique abaixo e confirme em <b>Permitir</b> no app para usar a captura nativa (WGC / PipeWire) + encoder de hardware (NVENC/AMF/QSV/VA-API) sem sair do navegador.
         <div class="seg" style="margin-top:10px">
           <button class="btn primary" id="pairNativeBtn" type="button" style="height:40px;padding:0 18px;font-size:14px">Conectar ao app nativo</button>
         </div>
@@ -173,7 +173,7 @@ select.field,input.field{width:100%;height:42px;padding:0 12px;border-radius:8px
       Transmitindo pelo <b>instScreen nativo</b> (zero-copy na GPU). Você pode ver a prévia, estatísticas e Instant Replay direto na janela do app.
     </div>
     <div id="swWarn" class="note warn" hidden>
-      <b>Aviso:</b> o navegador caiu para codificação por software na CPU (<span id="swImpl"></span>). Isso pode reduzir o FPS em jogos — para desempenho nativo, abra o app instScreen no Windows.
+      <b>Aviso:</b> o navegador caiu para codificação por software na CPU (<span id="swImpl"></span>). Isso pode reduzir o FPS em jogos — para desempenho nativo, abra o app instScreen (Windows ou Linux).
     </div>
     <div class="seg" style="justify-content:space-between">
       <span class="muted" id="liveStats">0 assistindo</span>
