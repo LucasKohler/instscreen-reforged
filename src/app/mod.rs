@@ -6,7 +6,11 @@
 
 pub(crate) mod chat;
 mod companion;
+#[cfg(target_os = "linux")]
+mod linux_ipc;
 mod modals;
+#[cfg(target_os = "linux")]
+mod omarchy;
 mod server;
 mod settings;
 mod share;
@@ -18,7 +22,9 @@ pub(crate) mod widgets;
 use crate::sounds::Sound;
 use anyhow::Result;
 use eframe::egui::{self, Color32, Margin, RichText, Sense, Stroke, vec2};
+#[cfg(windows)]
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+#[cfg(windows)]
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -55,7 +61,27 @@ enum Cmd {
     SaveReplay,
     Show,
     Quit,
+    /// `instscreen ctl watch <link>` / a second launch with a link (Linux single instance).
+    #[cfg(target_os = "linux")]
+    Watch(String),
     Companion(crate::companion::Request),
+}
+
+/// Why a file is being picked; decides the dialog title and who consumes the answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PickPurpose {
+    ChatAttach,
+    Avatar,
+}
+
+impl PickPurpose {
+    #[cfg(target_os = "linux")]
+    fn title(self) -> &'static str {
+        match self {
+            Self::ChatAttach => "Enviar arquivo (até 25 MB)",
+            Self::Avatar => "Escolher foto de perfil",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,6 +136,21 @@ pub(super) struct Stream {
 }
 
 pub struct App {
+    #[cfg(target_os = "linux")]
+    omarchy: omarchy::Follower,
+    /// Control socket + portal worker; attached right after construction.
+    #[cfg(target_os = "linux")]
+    linux: Option<linux_ipc::LinuxIpc>,
+    /// A share waiting for the portal screen picker (Linux).
+    #[cfg(target_os = "linux")]
+    pending_share: Option<linux_ipc::PendingShare>,
+    /// Always available (unlike `linux`, attached after `new` returns): wakes the UI when the
+    /// portal screen picker answers.
+    #[cfg(target_os = "linux")]
+    repaint_ctx: egui::Context,
+    /// Finished portal file pick waiting for its consumer (Linux).
+    #[cfg(target_os = "linux")]
+    picked_file: Option<(PickPurpose, Option<std::path::PathBuf>)>,
     pub(super) gpu: Option<Arc<Gpu>>,
     pub(super) cfg: AppConfig,
     /// Our live shares (several screens at once); `cur` is the one the Transmitir tab shows.
@@ -130,6 +171,7 @@ pub struct App {
     tray: Option<TrayIcon>,
     tray_live: bool,
     toggle_item: MenuItem,
+    #[cfg(windows)]
     _hotkeys: Option<GlobalHotKeyManager>,
     pub(super) hotkey_ok: bool,
     /// Per-hotkey registration status: [L (live), G (game), M (mute), D (deafen), R (replay)].
@@ -278,10 +320,9 @@ impl PasteTracker {
         for ev in events {
             match ev {
                 egui::Event::PasteImage(img) => {
-                    if self
-                        .last_img_at
-                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(350))
-                    {
+                    if self.last_img_at.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= Duration::from_millis(350)
+                    }) {
                         pasted_images.push(img.clone());
                         self.last_img_at = Some(now);
                     }
@@ -432,6 +473,12 @@ pub(crate) fn is_server_link(url: &str) -> bool {
 impl App {
     pub fn new(cc: &eframe::CreationContext, watch_link: Option<String>) -> Self {
         fonts(&cc.egui_ctx);
+        #[cfg(target_os = "linux")]
+        let omarchy = {
+            let mut f = omarchy::Follower::new();
+            f.preload(AppConfig::load().follow_omarchy_theme);
+            f
+        };
         style(&cc.egui_ctx);
         let (tx, cmd_rx) = channel::<Cmd>();
         let ctx = cc.egui_ctx.clone();
@@ -490,54 +537,61 @@ impl App {
         }));
 
         // Global hotkeys (D10 + Squad Room voice + Smart Game Share + Instant Replay).
-        let hk_live = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
-        let hk_game = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyG);
-        let hk_mute = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
-        let hk_deaf = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
-        let hk_clip = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
-        let manager = GlobalHotKeyManager::new().ok();
-        let hotkey_status = manager
-            .as_ref()
-            .map(|m| {
-                [
-                    m.register(hk_live).is_ok(),
-                    m.register(hk_game).is_ok(),
-                    m.register(hk_mute).is_ok(),
-                    m.register(hk_deaf).is_ok(),
-                    m.register(hk_clip).is_ok(),
-                ]
-            })
-            .unwrap_or([false; 5]);
-        let hotkey_ok = hotkey_status[0];
-        let ids_hk = (
-            hk_live.id(),
-            hk_game.id(),
-            hk_mute.id(),
-            hk_deaf.id(),
-            hk_clip.id(),
-        );
+        // Windows only for now: `global-hotkey` is X11-only on Linux (Wave 1: GlobalShortcuts portal).
         let (t4, c4) = (tx.clone(), ctx.clone());
-        let (t3, c3) = (tx, ctx);
-        GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-            if e.state != HotKeyState::Pressed {
-                return;
-            }
-            let cmd = if e.id == ids_hk.0 {
-                Cmd::Toggle
-            } else if e.id == ids_hk.1 {
-                Cmd::SmartShare
-            } else if e.id == ids_hk.2 {
-                Cmd::ToggleMute
-            } else if e.id == ids_hk.3 {
-                Cmd::ToggleDeaf
-            } else if e.id == ids_hk.4 {
-                Cmd::SaveReplay
-            } else {
-                return;
-            };
-            let _ = t3.send(cmd);
-            c3.request_repaint();
-        }));
+        #[cfg(windows)]
+        let (manager, hotkey_status) = {
+            let (t3, c3) = (tx, ctx);
+            let hk_live = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
+            let hk_game = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyG);
+            let hk_mute = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
+            let hk_deaf = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
+            let hk_clip = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
+            let manager = GlobalHotKeyManager::new().ok();
+            let hotkey_status = manager
+                .as_ref()
+                .map(|m| {
+                    [
+                        m.register(hk_live).is_ok(),
+                        m.register(hk_game).is_ok(),
+                        m.register(hk_mute).is_ok(),
+                        m.register(hk_deaf).is_ok(),
+                        m.register(hk_clip).is_ok(),
+                    ]
+                })
+                .unwrap_or([false; 5]);
+            let ids_hk = (
+                hk_live.id(),
+                hk_game.id(),
+                hk_mute.id(),
+                hk_deaf.id(),
+                hk_clip.id(),
+            );
+            GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+                if e.state != HotKeyState::Pressed {
+                    return;
+                }
+                let cmd = if e.id == ids_hk.0 {
+                    Cmd::Toggle
+                } else if e.id == ids_hk.1 {
+                    Cmd::SmartShare
+                } else if e.id == ids_hk.2 {
+                    Cmd::ToggleMute
+                } else if e.id == ids_hk.3 {
+                    Cmd::ToggleDeaf
+                } else if e.id == ids_hk.4 {
+                    Cmd::SaveReplay
+                } else {
+                    return;
+                };
+                let _ = t3.send(cmd);
+                c3.request_repaint();
+            }));
+            (manager, hotkey_status)
+        };
+        #[cfg(not(windows))]
+        let hotkey_status = [false; 5];
+        let hotkey_ok = hotkey_status[0];
 
         let is_server_link = watch_link.as_deref().is_some_and(is_server_link);
         let mut cfg = AppConfig::load();
@@ -553,6 +607,16 @@ impl App {
         .map_err(|e| eprintln!("[companion] {e:#}"))
         .ok();
         let mut app = Self {
+            #[cfg(target_os = "linux")]
+            omarchy,
+            #[cfg(target_os = "linux")]
+            linux: None,
+            #[cfg(target_os = "linux")]
+            pending_share: None,
+            #[cfg(target_os = "linux")]
+            repaint_ctx: cc.egui_ctx.clone(),
+            #[cfg(target_os = "linux")]
+            picked_file: None,
             gpu: None,
             cfg,
             sessions: vec![],
@@ -570,6 +634,7 @@ impl App {
             tray,
             tray_live: false,
             toggle_item,
+            #[cfg(windows)]
             _hotkeys: manager,
             hotkey_ok,
             hotkey_status,
@@ -742,7 +807,7 @@ impl App {
     }
 
     pub(super) fn refresh_sources(&mut self, ctx: &egui::Context) {
-        self.monitors = capture::monitors().into_iter().map(|(_, s)| s).collect();
+        self.monitors = capture::monitors();
         self.thumbs = self
             .monitors
             .iter()
@@ -764,14 +829,22 @@ impl App {
             .filter(|w| w.label() != TITLE)
             .collect();
         self.webcams = crate::webcam::list();
-        let mut apps: Vec<String> = audio::processes()
-            .into_iter()
-            .map(|(_, _, n)| n)
-            .filter(|n| n.to_lowercase().ends_with(".exe") && !is_system_process(n))
-            .collect();
-        apps.sort_by_key(|a| a.to_lowercase());
-        apps.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        self.apps = apps;
+        #[cfg(windows)]
+        {
+            let mut apps: Vec<String> = audio::processes()
+                .into_iter()
+                .map(|(_, _, n)| n)
+                .filter(|n| is_app_process(n))
+                .collect();
+            apps.sort_by_key(|a| a.to_lowercase());
+            apps.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            self.apps = apps;
+        }
+        // Linux: apps that currently play audio (PipeWire streams), already sorted and distinct.
+        #[cfg(target_os = "linux")]
+        {
+            self.apps = audio::audio_apps();
+        }
         self.discord = audio::discord_pid().is_some();
     }
 
@@ -783,6 +856,9 @@ impl App {
                 .or(self.monitors.first())
                 .cloned()
                 .ok_or("Nenhum monitor encontrado.".into()),
+            #[cfg(target_os = "linux")]
+            SourceChoice::Window(_) => Ok(capture::portal_window_source()),
+            #[cfg(windows)]
             SourceChoice::Window(title) => capture::windows_list()
                 .into_iter()
                 .find(|w| matches!(w, Source::Window { title: t, .. } if t == title))
@@ -835,7 +911,17 @@ impl App {
         self.start_with_source(source);
     }
 
+    /// Windows: starts right away. Linux: asks the portal first (without blocking the UI) and
+    /// finishes in `poll_pending_share` once the user picked a screen.
     pub(super) fn start_with_source(&mut self, source: Source) {
+        #[cfg(target_os = "linux")]
+        if self.begin_portal_share(&source) {
+            return;
+        }
+        self.start_source_now(source);
+    }
+
+    pub(super) fn start_source_now(&mut self, source: Source) {
         self.error = None;
         if self.gpu.is_none() {
             match Gpu::new() {
@@ -910,6 +996,15 @@ impl App {
     pub(super) fn start_smart_game(&mut self, ctx: &egui::Context) {
         let Some((src, exe)) = capture::foreground_window() else {
             self.start();
+            #[cfg(target_os = "linux")]
+            if self
+                .defer_post(linux_ipc::PostStart::CopyLink {
+                    toast: Some("Transmissão iniciada e link copiado!".into()),
+                })
+                .is_none()
+            {
+                return;
+            }
             if let Some(link) = self
                 .sessions
                 .get(self.cur)
@@ -931,6 +1026,15 @@ impl App {
         }
         self.start_with_source(src);
         self.cfg.audio = prev_audio;
+        #[cfg(target_os = "linux")]
+        if self
+            .defer_post(linux_ipc::PostStart::CopyLink {
+                toast: Some(format!("Transmitindo \"{label}\" · link copiado!")),
+            })
+            .is_none()
+        {
+            return;
+        }
         if let Some(link) = self
             .sessions
             .get(self.cur)
@@ -1111,7 +1215,11 @@ impl App {
             .iter()
             .map(|s| s.hub.peers().iter().filter(|p| p.connected).count() as u32)
             .collect();
-        for (s, share) in self.sessions.iter().zip(split_upload_shares(total, &counts)) {
+        for (s, share) in self
+            .sessions
+            .iter()
+            .zip(split_upload_shares(total, &counts))
+        {
             *s.hub.upload_kbps.lock().unwrap() = share;
         }
     }
@@ -1319,8 +1427,8 @@ impl App {
             .show(ctx, |ui| {
                 for (text, _) in &self.toasts {
                     let r = egui::Frame::new()
-                        .fill(S2)
-                        .stroke(Stroke::new(1.0, LINE))
+                        .fill(s2())
+                        .stroke(Stroke::new(1.0, line()))
                         .corner_radius(4)
                         .inner_margin(Margin {
                             left: 15,
@@ -1336,7 +1444,7 @@ impl App {
                         })
                         .show(ui, |ui| {
                             ui.set_max_width(300.0);
-                            ui.label(RichText::new(text).color(TX));
+                            ui.label(RichText::new(text).color(tx()));
                         })
                         .response
                         .rect;
@@ -1348,7 +1456,7 @@ impl App {
                             ne: 0,
                             se: 0,
                         },
-                        ACC,
+                        acc(),
                     );
                     ui.add_space(6.0);
                 }
@@ -1388,9 +1496,9 @@ impl App {
             tip = format!("A última tentativa falhou: {e}\n\n{tip}");
         }
         let (text, c) = if self.update_err.is_some() {
-            (format!("{I_WARN}  Tentar atualizar de novo"), WARN)
+            (format!("{I_WARN}  Tentar atualizar de novo"), warn())
         } else {
-            (format!("\u{E896}  Atualizar para v{}", r.version), ACC)
+            (format!("\u{E896}  Atualizar para v{}", r.version), acc())
         };
         if ui
             .add(egui::Button::new(rich(&text, 13.0, c)).frame(false))
@@ -1416,19 +1524,19 @@ impl App {
             logo(ui);
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.x = 0.0;
-            let live = (!self.sessions.is_empty()).then_some(LIVE);
+            let live = (!self.sessions.is_empty()).then_some(live());
             if tab(ui, self.tab == Tab::Share, "Transmitir", live).clicked() {
                 self.tab = Tab::Share;
             }
-            let watching = (!self.watches.is_empty()).then_some(OK);
+            let watching = (!self.watches.is_empty()).then_some(ok());
             if tab(ui, self.tab == Tab::Watch, "Assistir", watching).clicked() {
                 self.tab = Tab::Watch;
             }
             let unread_any = !self.unread_ch.is_empty() || !self.unread_dm.is_empty();
             let srv_dot = if unread_any && self.tab != Tab::Voice {
-                Some(ACC)
+                Some(acc())
             } else {
-                self.voice.is_some().then_some(OK)
+                self.voice.is_some().then_some(ok())
             };
             if tab(ui, self.tab == Tab::Voice, "Servidor", srv_dot).clicked() {
                 self.tab = Tab::Voice;
@@ -1445,7 +1553,7 @@ impl App {
                     ui.label(
                         RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                             .size(11.5)
-                            .color(DIM),
+                            .color(dim()),
                     );
                 }
                 self.update_button(ui);
@@ -1468,8 +1576,8 @@ impl App {
                     k => format!("{k} telas · "),
                 };
                 (
-                    LIVE,
-                    LIVE,
+                    live(),
+                    live(),
                     Color32::WHITE,
                     format!("AO VIVO  {}", hms(s.started.elapsed())),
                     match n {
@@ -1480,21 +1588,23 @@ impl App {
                 )
             }
             None if !self.watches.is_empty() => (
-                INPUT,
-                LINE,
-                OK,
+                input(),
+                line(),
+                ok(),
                 "ASSISTINDO".to_string(),
                 self.focused()
                     .and_then(|s| self.stream_name(&s.link))
                     .unwrap_or_default(),
             ),
             None => (
-                INPUT,
-                LINE,
-                DIM,
+                input(),
+                line(),
+                dim(),
                 "PRONTO".to_string(),
                 if self.hotkey_ok {
                     "Ctrl + Shift + L inicia e para".to_string()
+                } else if cfg!(target_os = "linux") {
+                    "Atalhos: veja Configurações".to_string()
                 } else {
                     "Atalho em uso por outro app".to_string()
                 },
@@ -1513,10 +1623,10 @@ impl App {
                         ui.label(RichText::new(tail).size(12.5).color(if live {
                             Color32::from_rgb(0xFF, 0xE1, 0xDE)
                         } else {
-                            MUT
+                            mut_()
                         }));
                     }
-                    ui.label(dt(head, 12.5).color(if live { Color32::WHITE } else { TX }));
+                    ui.label(dt(head, 12.5).color(if live { Color32::WHITE } else { tx() }));
                     let (r, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 4.5, dot);
                 });
@@ -1524,51 +1634,98 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(cmd) = self.cmd_rx.try_recv() {
-            match cmd {
-                Cmd::Toggle => {
-                    if !self.sessions.is_empty() {
-                        self.stop_all();
-                    } else {
-                        self.start();
-                        if let Some(link) = self
-                            .sessions
-                            .get(self.cur)
-                            .and_then(|s| s.internet_link.clone())
-                        {
-                            ctx.copy_text(link.clone());
-                            self.copied = Some((link, Instant::now()));
-                        }
-                        if self.error.is_some() {
-                            self.set_window_visible(ctx, true);
-                        }
+impl App {
+    fn handle_cmd(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        match cmd {
+            Cmd::Toggle => {
+                if !self.sessions.is_empty() {
+                    self.stop_all();
+                } else {
+                    self.start();
+                    #[cfg(target_os = "linux")]
+                    if self
+                        .defer_post(linux_ipc::PostStart::CopyLink { toast: None })
+                        .is_none()
+                    {
+                        return;
                     }
-                }
-                Cmd::SmartShare => {
-                    self.start_smart_game(ctx);
+                    if let Some(link) = self
+                        .sessions
+                        .get(self.cur)
+                        .and_then(|s| s.internet_link.clone())
+                    {
+                        ctx.copy_text(link.clone());
+                        self.copied = Some((link, Instant::now()));
+                    }
                     if self.error.is_some() {
                         self.set_window_visible(ctx, true);
                     }
                 }
-                Cmd::ToggleMute => self.toggle_mute(),
-                Cmd::ToggleDeaf => self.toggle_deaf(),
-                Cmd::SaveReplay => self.save_replay(ctx),
-                Cmd::Show => self.set_window_visible(ctx, true),
-                Cmd::Quit => {
-                    self.quitting = true;
-                    if let Some((_, tx)) = self.companion_pair.take() {
-                        let _ = tx.send(Err("O app foi fechado.".into()));
-                    }
-                    self.stop_all();
-                    self.watches.clear();
-                    self.leave_voice();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Cmd::SmartShare => {
+                self.start_smart_game(ctx);
+                if self.error.is_some() {
+                    self.set_window_visible(ctx, true);
                 }
-                Cmd::Companion(req) => self.handle_companion(ctx, req),
+            }
+            Cmd::ToggleMute => self.toggle_mute(),
+            Cmd::ToggleDeaf => self.toggle_deaf(),
+            Cmd::SaveReplay => self.save_replay(ctx),
+            Cmd::Show => self.set_window_visible(ctx, true),
+            Cmd::Quit => {
+                self.quitting = true;
+                if let Some((_, tx)) = self.companion_pair.take() {
+                    let _ = tx.send(Err("O app foi fechado.".into()));
+                }
+                self.stop_all();
+                self.watches.clear();
+                self.leave_voice();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            #[cfg(target_os = "linux")]
+            Cmd::Watch(link) => self.open_link_from_ctl(ctx, link),
+            Cmd::Companion(req) => self.handle_companion(ctx, req),
+        }
+    }
+
+    /// File picker without freezing the UI: Windows opens its modal dialog right away, Linux asks
+    /// the portal thread and returns the answer on a later frame. Call every frame; `trigger` is
+    /// true on the frame the user asked for a file.
+    pub(super) fn pick_file_nb(
+        &mut self,
+        purpose: PickPurpose,
+        trigger: bool,
+    ) -> Option<std::path::PathBuf> {
+        #[cfg(windows)]
+        {
+            let _ = purpose;
+            trigger.then(pick_file).flatten()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if trigger {
+                self.request_pick(purpose);
+            }
+            match self.picked_file.take() {
+                Some((p, path)) if p == purpose => path,
+                other => {
+                    self.picked_file = other;
+                    None
+                }
             }
         }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        self.omarchy.sync(ctx, self.cfg.follow_omarchy_theme);
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            self.handle_cmd(ctx, cmd);
+        }
+        #[cfg(target_os = "linux")]
+        self.poll_linux(ctx);
         if let Some(msg) = self.replay_msg.lock().unwrap().take() {
             self.toasts.push((msg, Instant::now()));
         }
@@ -1694,8 +1851,7 @@ impl eframe::App for App {
                 v.sync_gains(&self.cfg.gains, &self.cfg.muted_for_me, &st.rel.bl);
                 // Only poll for speaking-ring decay or call timer when the window is visible.
                 if !self.hidden {
-                    let anyone_speaking =
-                        st.me_speaking || st.members.iter().any(|m| m.speaking());
+                    let anyone_speaking = st.me_speaking || st.members.iter().any(|m| m.speaking());
                     if anyone_speaking {
                         ctx.request_repaint_after(Duration::from_millis(120));
                     } else if st.voice_since.is_some() {
@@ -1731,14 +1887,14 @@ impl eframe::App for App {
                 .exact_size(54.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(S1)
+                        .fill(s1())
                         .inner_margin(Margin {
                             left: 18,
                             right: 14,
                             top: 0,
                             bottom: 0,
                         })
-                        .stroke(Stroke::new(1.0, LINE)),
+                        .stroke(Stroke::new(1.0, line())),
                 )
                 .show(ui, |ui| self.top_bar(ui));
         }
@@ -1749,7 +1905,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(if in_player { Color32::BLACK } else { BG })
+                    .fill(if in_player { Color32::BLACK } else { bg() })
                     .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
@@ -1774,11 +1930,11 @@ impl eframe::App for App {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        ui.label(icon(I_WARN, 15.0, WARN));
+                                        ui.label(icon(I_WARN, 15.0, warn()));
                                         let room = (ui.available_width() - 80.0).max(40.0);
                                         ui.allocate_ui(vec2(room, 20.0), |ui| {
                                             ui.add(
-                                                egui::Label::new(RichText::new(e).color(WARN))
+                                                egui::Label::new(RichText::new(e).color(warn()))
                                                     .wrap(),
                                             );
                                         });
@@ -1812,6 +1968,7 @@ pub fn run(watch_link: Option<String>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
+            .with_app_id("instscreen")
             .with_inner_size([1040.0, 720.0])
             .with_min_inner_size([780.0, 560.0])
             .with_icon(window_icon())
@@ -1821,10 +1978,19 @@ pub fn run(watch_link: Option<String>) -> Result<()> {
             ),
         ..Default::default()
     };
+    // Bind the control socket before the window exists so a second launch finds this instance.
+    #[cfg(target_os = "linux")]
+    let early_ctl = linux_ipc::EarlyCtl::bind();
     eframe::run_native(
         TITLE,
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc, watch_link)))),
+        Box::new(move |cc| {
+            #[allow(unused_mut)]
+            let mut app = App::new(cc, watch_link);
+            #[cfg(target_os = "linux")]
+            app.attach_linux(&cc.egui_ctx, early_ctl);
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -1849,28 +2015,30 @@ mod tests {
     #[test]
     fn links_in_messages() {
         assert_eq!(split_links("oi"), vec![(false, "oi")]);
-        assert_eq!(split_links("olha https://a.com/x?y=1, legal"), vec![
-            (false, "olha "),
-            (true, "https://a.com/x?y=1"),
-            (false, ", legal")
-        ]);
-        assert_eq!(split_links("(http://b.io)"), vec![
-            (false, "("),
-            (true, "http://b.io"),
-            (false, ")")
-        ]);
-        assert_eq!(split_links("https:// nada"), vec![
-            (false, "https://"),
-            (false, " nada")
-        ]);
-        assert_eq!(split_links("file:///C:/x ms-settings:privacy"), vec![(
-            false,
-            "file:///C:/x ms-settings:privacy"
-        )]);
-        assert_eq!(split_links("a\nhttps://c.d"), vec![
-            (false, "a\n"),
-            (true, "https://c.d")
-        ]);
+        assert_eq!(
+            split_links("olha https://a.com/x?y=1, legal"),
+            vec![
+                (false, "olha "),
+                (true, "https://a.com/x?y=1"),
+                (false, ", legal")
+            ]
+        );
+        assert_eq!(
+            split_links("(http://b.io)"),
+            vec![(false, "("), (true, "http://b.io"), (false, ")")]
+        );
+        assert_eq!(
+            split_links("https:// nada"),
+            vec![(false, "https://"), (false, " nada")]
+        );
+        assert_eq!(
+            split_links("file:///C:/x ms-settings:privacy"),
+            vec![(false, "file:///C:/x ms-settings:privacy")]
+        );
+        assert_eq!(
+            split_links("a\nhttps://c.d"),
+            vec![(false, "a\n"), (true, "https://c.d")]
+        );
     }
 
     #[test]

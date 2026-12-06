@@ -29,10 +29,36 @@ impl App {
             lan_links: s.lan_links.clone(),
             viewers: s.hub.len(),
             out_size: s.out_size,
-            encoder: s.encoder_name.clone(),
+            encoder: s.encoder_label(),
             fps: snap.fps_encoded as f32,
             kbps: snap.target_kbps,
         })
+    }
+
+    /// Answers a companion start request once the share started (or failed).
+    pub(super) fn companion_start_reply(
+        &mut self,
+        before: usize,
+        reply: std::sync::mpsc::SyncSender<Result<crate::companion::SessionInfo, String>>,
+    ) {
+        if self.sessions.len() > before {
+            let idx = self.sessions.len() - 1;
+            if let Some(info) = self.companion_session_info(idx) {
+                self.toasts.push((
+                    format!("Navegador iniciou: {} (GPU nativa)", info.label),
+                    Instant::now(),
+                ));
+                let _ = reply.send(Ok(info));
+            } else {
+                let _ = reply.send(Err("Sessão não disponível.".into()));
+            }
+        } else {
+            let err = self
+                .error
+                .clone()
+                .unwrap_or_else(|| "Não foi possível iniciar a transmissão.".into());
+            let _ = reply.send(Err(err));
+        }
     }
 
     pub(super) fn handle_companion(&mut self, ctx: &egui::Context, req: crate::companion::Request) {
@@ -65,8 +91,8 @@ impl App {
                     .windows
                     .iter()
                     .filter_map(|s| match s {
-                        Source::Window { hwnd, title } => Some(serde_json::json!({
-                            "hwnd": hwnd,
+                        Source::Window { id, title } => Some(serde_json::json!({
+                            "hwnd": id,
                             "title": title,
                         })),
                         _ => None,
@@ -119,14 +145,12 @@ impl App {
                         capture::monitors()
                             .into_iter()
                             .nth(idx)
-                            .map(|(_, s)| s)
                             .ok_or_else(|| format!("Monitor {} não encontrado.", idx + 1))
                     }
                     "window" => {
-                        let hwnd = req.hwnd.unwrap_or(0);
                         capture::windows_list()
                             .into_iter()
-                            .find(|s| matches!(s, Source::Window { hwnd: h, .. } if *h == hwnd))
+                            .find(|s| matches!(s, Source::Window { id, .. } if Some(id) == req.hwnd.as_ref()))
                             .ok_or_else(|| "Janela não encontrada ou minimizada.".to_string())
                     }
                     "webcam" => {
@@ -178,24 +202,14 @@ impl App {
                 self.cfg.preset = prev_preset;
                 self.cfg.audio = prev_audio;
                 self.cfg.cursor = prev_cursor;
-                if self.sessions.len() > before {
-                    let idx = self.sessions.len() - 1;
-                    if let Some(info) = self.companion_session_info(idx) {
-                        self.toasts.push((
-                            format!("Navegador iniciou: {} (GPU nativa)", info.label),
-                            Instant::now(),
-                        ));
-                        let _ = reply.send(Ok(info));
-                    } else {
-                        let _ = reply.send(Err("Sessão não disponível.".into()));
-                    }
-                } else {
-                    let err = self
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "Não foi possível iniciar a transmissão.".into());
-                    let _ = reply.send(Err(err));
-                }
+                #[cfg(target_os = "linux")]
+                let reply = match self
+                    .defer_post(super::linux_ipc::PostStart::Companion { before, reply })
+                {
+                    Some(super::linux_ipc::PostStart::Companion { reply, .. }) => reply,
+                    _ => return,
+                };
+                self.companion_start_reply(before, reply);
             }
             Request::Stop { req, reply } => {
                 if req.all {
@@ -233,7 +247,7 @@ impl App {
                     "A página em {origin} pediu permissão para iniciar transmissões de tela e câmera usando o encoder de hardware nativo (zero-copy na GPU) do instScreen."
                 ))
                 .size(13.5)
-                .color(TX),
+                .color(tx()),
             );
             ui.label(muted(
                 "A permissão vale só até você fechar o instScreen. Nenhuma transmissão começa sem você clicar no navegador.",

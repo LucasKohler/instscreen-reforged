@@ -305,31 +305,21 @@ pub fn now_secs() -> u64 {
 }
 
 fn path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("instScreen").join("servidor.json"))
+    Some(crate::platform::paths::config_dir().join("servidor.json"))
 }
 
-/// Windows DPAPI: encrypt/decrypt with a key only the current Windows user can use.
-fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData,
-    };
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: data.len() as u32,
-        pbData: data.as_ptr() as *mut u8,
-    };
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        let r = if protect {
-            CryptProtectData(&input, None, None, None, None, 0, &mut out)
-        } else {
-            CryptUnprotectData(&input, None, None, None, None, 0, &mut out)
-        };
-        r.ok()?;
-        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
-        Some(v)
+/// Writes the server file readable by the owner only on Unix (it holds the room token; see
+/// `platform::secret`). Windows relies on the per-user profile ACLs plus DPAPI.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    opts.open(path)?.write_all(bytes)
 }
 
 impl Community {
@@ -359,10 +349,9 @@ impl Community {
 
     pub(crate) fn parse(s: &str) -> Option<Self> {
         let mut c = serde_json::from_str::<Community>(s).ok()?;
-        c.token = String::from_utf8(dpapi(&unhex(&c.token_dpapi)?, false)?).ok()?;
-        c.next_seq = c
-            .next_seq
-            .max(c.msgs.last().map(|m| m.seq).unwrap_or(0));
+        c.token =
+            String::from_utf8(crate::platform::secret::unprotect(&unhex(&c.token_dpapi)?)?).ok()?;
+        c.next_seq = c.next_seq.max(c.msgs.last().map(|m| m.seq).unwrap_or(0));
         c.next_ch = c
             .next_ch
             .max(c.channels.iter().map(|ch| ch.id).max().unwrap_or(0));
@@ -391,7 +380,7 @@ impl Community {
             return; // tests never touch the real server file
         }
         let Some(p) = path() else { return };
-        let Some(protected) = dpapi(self.token.as_bytes(), true) else {
+        let Some(protected) = crate::platform::secret::protect(self.token.as_bytes()) else {
             return; // never write the token in clear
         };
         self.token_dpapi = hex(&protected);
@@ -407,7 +396,7 @@ impl Community {
             std::process::id(),
             rand::random::<u32>()
         ));
-        if std::fs::write(&tmp, bytes).is_ok() {
+        if write_private(&tmp, &bytes).is_ok() {
             let _ = std::fs::rename(&tmp, &p);
         }
     }
@@ -533,7 +522,10 @@ impl Community {
     /// Both people of a DM: there is something new in the DM log.
     fn dm_note(&self, m: &Msg) -> Vec<(To, Value)> {
         let v = json!({ "op": "dl", "latest": self.dlatest() });
-        vec![(To::Uid(m.uid.clone()), v.clone()), (To::Uid(m.to.clone()), v)]
+        vec![
+            (To::Uid(m.uid.clone()), v.clone()),
+            (To::Uid(m.to.clone()), v),
+        ]
     }
 
     /// No friendship, request or pending request between `a` and `b` any more.
@@ -582,7 +574,10 @@ impl Community {
             _ => return vec![],
         }
         self.dirty = true;
-        vec![(To::Uid(me.into()), self.me(me)), (To::Uid(o), self.me(other))]
+        vec![
+            (To::Uid(me.into()), self.me(me)),
+            (To::Uid(o), self.me(other)),
+        ]
     }
 
     /// An edit, delete or reaction by `me` to a message (channel or DM). The change is a new
@@ -633,7 +628,11 @@ impl Community {
                     return None;
                 }
                 if dm {
-                    m.to = if t.uid == me { t.to.clone() } else { t.uid.clone() };
+                    m.to = if t.uid == me {
+                        t.to.clone()
+                    } else {
+                        t.uid.clone()
+                    };
                 }
                 m.e = e.to_string();
             }
@@ -681,7 +680,10 @@ impl Community {
         let from = req["from"].as_u64().unwrap_or(0);
         if op == "sync" {
             let (items, upto) = self.since(from);
-            return vec![(To::Me, json!({ "op": "msgs", "items": items, "upto": upto }))];
+            return vec![(
+                To::Me,
+                json!({ "op": "msgs", "items": items, "upto": upto }),
+            )];
         }
         let auth = req["auth"].as_str().unwrap_or("");
         if auth.len() < 16 {
@@ -764,7 +766,10 @@ impl Community {
                 false => vec![(To::All, json!({ "op": "msgs", "items": [m] }))],
             }),
             "friend" => {
-                let (a, o) = (req["a"].as_str().unwrap_or(""), req["uid"].as_str().unwrap_or(""));
+                let (a, o) = (
+                    req["a"].as_str().unwrap_or(""),
+                    req["uid"].as_str().unwrap_or(""),
+                );
                 return self.friend(&me, a, o);
             }
             "smute" => {
@@ -819,7 +824,9 @@ impl Community {
 }
 
 fn well_formed(sealed: &str) -> bool {
-    !sealed.is_empty() && sealed.len() <= MAX_SEALED && sealed.bytes().all(|b| b.is_ascii_hexdigit())
+    !sealed.is_empty()
+        && sealed.len() <= MAX_SEALED
+        && sealed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Numbers `m` at the end of `log` using monotonic `next_seq`; None if it is a resend.
@@ -842,7 +849,13 @@ fn push_seq(log: &mut Vec<Msg>, next_seq: &mut u64, mut m: Msg) -> Option<Msg> {
 
 /// Numbers `m` at the end of `log`; None if it is a resend of one already there.
 fn push(log: &mut Vec<Msg>, mut m: Msg) -> Option<Msg> {
-    if m.cid != 0 && log.iter().rev().take(500).any(|x| x.cid == m.cid && x.uid == m.uid) {
+    if m.cid != 0
+        && log
+            .iter()
+            .rev()
+            .take(500)
+            .any(|x| x.cid == m.cid && x.uid == m.uid)
+    {
         return None;
     }
     m.seq = log.last().map(|x| x.seq).unwrap_or(0) + 1;
@@ -956,7 +969,10 @@ mod tests {
             "a big preview is shortened, not dropped"
         );
         let back = open_msg(&KEY, &s).unwrap().embed.unwrap();
-        assert_eq!((back.u, back.img.is_some(), back.vid.is_some()), (e.u, true, true));
+        assert_eq!(
+            (back.u, back.img.is_some(), back.vid.is_some()),
+            (e.u, true, true)
+        );
     }
 
     #[test]
@@ -968,34 +984,74 @@ mod tests {
             v["auth"] = auth.into();
             v
         };
-        c.handle(&req(bia, json!({"op":"post","ch":1,"cid":1,"sealed":seal_text(&KEY,"Bia","oi")})));
+        c.handle(&req(
+            bia,
+            json!({"op":"post","ch":1,"cid":1,"sealed":seal_text(&KEY,"Bia","oi")}),
+        ));
         let edit = json!({"op":"edit","seq":1,"cid":2,"sealed":seal_text(&KEY,"Bia","olá")});
-        assert!(c.handle(&req(ana, edit.clone())).is_empty(), "only the author edits");
+        assert!(
+            c.handle(&req(ana, edit.clone())).is_empty(),
+            "only the author edits"
+        );
         let r = c.handle(&req(bia, edit.clone()));
         assert_eq!(r[0].0, To::All);
-        assert!(c.handle(&req(bia, edit)).is_empty(), "a resend changes nothing twice");
+        assert!(
+            c.handle(&req(bia, edit)).is_empty(),
+            "a resend changes nothing twice"
+        );
         assert_eq!(open_text(&KEY, &c.msgs[0].sealed).unwrap().1, "olá");
         assert_eq!((c.msgs[1].k.as_str(), c.msgs[1].re), ("edit", 1));
         let react = |e: &str, cid: u64| json!({"op":"react","seq":1,"cid":cid,"e":e});
-        assert!(c.handle(&req(ana, react("💩", 3))).is_empty(), "only the listed emoji");
+        assert!(
+            c.handle(&req(ana, react("💩", 3))).is_empty(),
+            "only the listed emoji"
+        );
         assert_eq!(c.handle(&req(ana, react("🔥", 3)))[0].0, To::All);
-        assert!(c.handle(&req(ana, json!({"op":"react","seq":3,"cid":4,"e":"👍"}))).is_empty(), "no reacting to a reaction");
-        assert!(c.handle(&req(ana, json!({"op":"del","seq":1,"cid":5}))).is_empty(), "not hers");
+        assert!(
+            c.handle(&req(ana, json!({"op":"react","seq":3,"cid":4,"e":"👍"})))
+                .is_empty(),
+            "no reacting to a reaction"
+        );
+        assert!(
+            c.handle(&req(ana, json!({"op":"del","seq":1,"cid":5})))
+                .is_empty(),
+            "not hers"
+        );
         c.handle(&req(bia, json!({"op":"del","seq":1,"cid":6})));
-        assert!(c.msgs[0].sealed.is_empty() && c.msgs[1].sealed.is_empty(), "text and edits leave the disk");
+        assert!(
+            c.msgs[0].sealed.is_empty() && c.msgs[1].sealed.is_empty(),
+            "text and edits leave the disk"
+        );
         assert_eq!(c.msgs.last().unwrap().k, "del");
-        assert!(c.handle(&req(bia, json!({"op":"edit","seq":1,"cid":7,"sealed":"ab"}))).is_empty(), "deleted stays deleted");
+        assert!(
+            c.handle(&req(
+                bia,
+                json!({"op":"edit","seq":1,"cid":7,"sealed":"ab"})
+            ))
+            .is_empty(),
+            "deleted stays deleted"
+        );
         // The host can delete anyone's channel message.
         c.owner = uid(ana);
-        c.handle(&req(bia, json!({"op":"post","ch":1,"cid":8,"sealed":"abcd"})));
+        c.handle(&req(
+            bia,
+            json!({"op":"post","ch":1,"cid":8,"sealed":"abcd"}),
+        ));
         let seq = c.latest();
-        assert!(!c.handle(&req(ana, json!({"op":"del","seq":seq,"cid":9}))).is_empty());
+        assert!(
+            !c.handle(&req(ana, json!({"op":"del","seq":seq,"cid":9})))
+                .is_empty()
+        );
     }
 
     #[test]
     fn dms_friends_blocks() {
         let mut c = Community::default();
-        let (bia, ana, rui) = ("bia-secret-long-enough", "ana-secret-long-enough", "rui-secret-long-enough");
+        let (bia, ana, rui) = (
+            "bia-secret-long-enough",
+            "ana-secret-long-enough",
+            "rui-secret-long-enough",
+        );
         let (b, a) = (uid(bia), uid(ana));
         let req = |auth: &str, v: Value| {
             let mut v = v;
@@ -1004,30 +1060,57 @@ mod tests {
         };
         let dm = |to: &str, cid: u64| json!({"op":"post","to":to,"cid":cid,"sealed":"abcd"});
         let r = c.handle(&req(bia, dm(&a, 1)));
-        assert_eq!(r.iter().map(|x| x.0.clone()).collect::<Vec<_>>(), vec![To::Uid(b.clone()), To::Uid(a.clone())], "only the two people hear of it");
+        assert_eq!(
+            r.iter().map(|x| x.0.clone()).collect::<Vec<_>>(),
+            vec![To::Uid(b.clone()), To::Uid(a.clone())],
+            "only the two people hear of it"
+        );
         assert!(c.msgs.is_empty(), "DMs are not in the channel log");
-        assert_eq!((c.dms[0].uid.as_str(), c.dms[0].to.as_str()), (b.as_str(), a.as_str()));
+        assert_eq!(
+            (c.dms[0].uid.as_str(), c.dms[0].to.as_str()),
+            (b.as_str(), a.as_str())
+        );
         c.handle(&req(rui, dm(&b, 1)));
         let dsync = |c: &mut Community, auth: &str, from: u64| {
             let r = c.handle(&req(auth, json!({"op":"dsync","from":from})));
             let items: Vec<Msg> = serde_json::from_value(r[0].1["items"].clone()).unwrap();
             (items.len(), r[0].1["upto"].as_u64().unwrap())
         };
-        assert_eq!(dsync(&mut c, ana, 0), (1, 2), "Ana sees only hers, and the scan reached 2");
+        assert_eq!(
+            dsync(&mut c, ana, 0),
+            (1, 2),
+            "Ana sees only hers, and the scan reached 2"
+        );
         assert_eq!(dsync(&mut c, bia, 0), (2, 2));
         assert_eq!(dsync(&mut c, rui, 1), (1, 2));
         // A DM reaction goes to the other person; strangers can't touch it.
-        assert!(c.handle(&req(rui, json!({"op":"react","dm":true,"seq":1,"cid":5,"e":"👍"}))).is_empty());
-        c.handle(&req(ana, json!({"op":"react","dm":true,"seq":1,"cid":5,"e":"👍"})));
+        assert!(
+            c.handle(&req(
+                rui,
+                json!({"op":"react","dm":true,"seq":1,"cid":5,"e":"👍"})
+            ))
+            .is_empty()
+        );
+        c.handle(&req(
+            ana,
+            json!({"op":"react","dm":true,"seq":1,"cid":5,"e":"👍"}),
+        ));
         assert_eq!(c.dms.last().unwrap().to, b);
         // Friends: request, accept, remove.
-        let me = |c: &mut Community, auth: &str| c.handle(&req(auth, json!({"op":"hi","name":"X"})))[0].1.clone();
+        let me = |c: &mut Community, auth: &str| {
+            c.handle(&req(auth, json!({"op":"hi","name":"X"})))[0]
+                .1
+                .clone()
+        };
         let f = |a2: &str, o: &str| json!({"op":"friend","a":a2,"uid":o});
         c.handle(&req(bia, f("add", &a)));
         assert_eq!(me(&mut c, ana)["in"], json!([b]));
         assert_eq!(me(&mut c, bia)["out"], json!([a]));
         c.handle(&req(ana, f("accept", &b)));
-        assert_eq!((me(&mut c, ana)["fr"].clone(), me(&mut c, bia)["fr"].clone()), (json!([b]), json!([a])));
+        assert_eq!(
+            (me(&mut c, ana)["fr"].clone(), me(&mut c, bia)["fr"].clone()),
+            (json!([b]), json!([a]))
+        );
         assert_eq!(me(&mut c, bia)["out"], json!([]));
         c.handle(&req(bia, f("remove", &a)));
         assert_eq!(me(&mut c, ana)["fr"], json!([]));
@@ -1037,17 +1120,33 @@ mod tests {
         assert_eq!(me(&mut c, ana)["fr"], json!([b]));
         // Blocking ends the friendship, stops DMs and requests.
         c.handle(&req(ana, f("block", &b)));
-        assert_eq!((me(&mut c, ana)["bl"].clone(), me(&mut c, bia)["fr"].clone()), (json!([b]), json!([])));
+        assert_eq!(
+            (me(&mut c, ana)["bl"].clone(), me(&mut c, bia)["fr"].clone()),
+            (json!([b]), json!([]))
+        );
         let r = c.handle(&req(bia, dm(&a, 9)));
-        assert_eq!((r[0].0.clone(), r[0].1["op"].as_str()), (To::Me, Some("refused")));
+        assert_eq!(
+            (r[0].0.clone(), r[0].1["op"].as_str()),
+            (To::Me, Some("refused"))
+        );
         c.handle(&req(bia, f("add", &a)));
-        assert_eq!(me(&mut c, ana)["in"], json!([]), "no requests from someone blocked");
+        assert_eq!(
+            me(&mut c, ana)["in"],
+            json!([]),
+            "no requests from someone blocked"
+        );
         c.handle(&req(ana, f("unblock", &b)));
         assert_eq!(me(&mut c, ana)["bl"], json!([]));
-        assert_eq!(c.handle(&req(rui, json!({"op":"names","uids":[a]})))[0].1["items"][&a], "X");
+        assert_eq!(
+            c.handle(&req(rui, json!({"op":"names","uids":[a]})))[0].1["items"][&a],
+            "X"
+        );
         // Server mute: only the host.
         c.owner = a.clone();
-        assert!(c.handle(&req(bia, json!({"op":"smute","uid":uid(rui),"on":true}))).is_empty());
+        assert!(
+            c.handle(&req(bia, json!({"op":"smute","uid":uid(rui),"on":true})))
+                .is_empty()
+        );
         c.handle(&req(ana, json!({"op":"smute","uid":uid(rui),"on":true})));
         assert_eq!(c.smute, vec![uid(rui)]);
         c.handle(&req(ana, json!({"op":"smute","uid":uid(rui),"on":false})));
@@ -1067,9 +1166,10 @@ mod tests {
 
     #[test]
     fn token_is_protected_on_disk() {
-        let p = dpapi(b"segredo", true).unwrap();
+        let p = crate::platform::secret::protect(b"segredo").unwrap();
+        #[cfg(windows)]
         assert!(!p.windows(7).any(|w| w == b"segredo"));
-        assert_eq!(dpapi(&p, false).unwrap(), b"segredo");
+        assert_eq!(crate::platform::secret::unprotect(&p).unwrap(), b"segredo");
         let c = Community {
             token_dpapi: hex(&p),
             ..Default::default()
@@ -1126,10 +1226,7 @@ mod tests {
             bia,
             json!({"op":"post","to":uid(ana),"cid":10,"sealed":"abcd"}),
         ));
-        c.handle(&req(
-            ana,
-            json!({"op":"friend","a":"block","uid":uid(bia)}),
-        ));
+        c.handle(&req(ana, json!({"op":"friend","a":"block","uid":uid(bia)})));
         assert!(
             c.handle(&req(
                 bia,
@@ -1156,7 +1253,10 @@ mod tests {
         assert_eq!(k[0].0, To::Uid(uid(bia)));
         assert_eq!(k[0].1["op"], "kicked");
         let b = c.handle(&req(owner, json!({"op":"ban","uid":uid(bia),"on":true})));
-        assert!(b.iter().any(|(to, v)| *to == To::Uid(uid(bia)) && v["op"] == "banned"));
+        assert!(
+            b.iter()
+                .any(|(to, v)| *to == To::Uid(uid(bia)) && v["op"] == "banned")
+        );
         let rej = c.handle(&req(bia, json!({"op":"hi","name":"Bia"})));
         assert_eq!(rej[0].1["op"], "banned");
         c.handle(&req(owner, json!({"op":"ban","uid":uid(bia),"on":false})));

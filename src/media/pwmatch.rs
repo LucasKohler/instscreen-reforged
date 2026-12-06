@@ -1,0 +1,564 @@
+//! Pure PipeWire node logic (no PipeWire types): device classification, "which app stream is
+//! this?" matching for per-app capture, port/channel pairing for links, and app-list helpers.
+//! Everything here is hermetic and unit-tested; the PipeWire glue lives in `platform/linux/pw.rs`.
+
+use super::audio::AudioMode;
+
+/// Whether a PipeWire audio device node is something to play to or something to record from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceKind {
+    Sink,
+    Source,
+}
+
+/// Maps a node's `media.class` to a device kind; stream nodes and everything else give `None`.
+pub(crate) fn classify_device(media_class: &str) -> Option<DeviceKind> {
+    match media_class {
+        "Audio/Sink" => Some(DeviceKind::Sink),
+        "Audio/Source" | "Audio/Source/Virtual" => Some(DeviceKind::Source),
+        _ => None,
+    }
+}
+
+/// Picks the label shown to the person: description, else nick, else the node name.
+pub(crate) fn device_label(name: &str, description: &str, nick: &str) -> String {
+    [description, nick, name]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Sorts `(node.name, label)` pairs by label (case-insensitive), then by name; drops duplicates
+/// and entries without a node name (they could not be targeted anyway).
+pub(crate) fn sort_devices(mut list: Vec<(String, String)>) -> Vec<(String, String)> {
+    list.retain(|(name, _)| !name.is_empty());
+    list.sort_by_cached_key(|(name, label)| (label.to_lowercase(), name.clone()));
+    list.dedup_by(|a, b| a.0 == b.0);
+    list
+}
+
+/// The identifying properties of a `Stream/Output/Audio` node (empty string = absent).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NodeProps {
+    /// `application.process.binary`
+    pub binary: String,
+    /// `application.name`
+    pub app_name: String,
+    /// `pipewire.access.portal.app_id` (Flatpak / portal application id)
+    pub portal_app_id: String,
+    /// `application.process.id`
+    pub pid: Option<u32>,
+}
+
+/// Substrings that identify Discord and its third-party clients (all lowercase).
+const DISCORD_TOKENS: [&str; 7] = [
+    "discord", "vesktop", "equibop", "armcord", "legcord", "dorion", "webcord",
+];
+
+/// Does this lowercase text name Discord or one of its clients?
+fn mentions_discord(lower: &str) -> bool {
+    DISCORD_TOKENS.iter().any(|t| lower.contains(t))
+}
+
+/// Is this node Discord (or a client such as Vesktop)? Case-insensitive over the binary, the
+/// application name and the portal id (`com.discordapp.Discord`, `dev.vencord.Vesktop`). A bare
+/// `electron` binary only counts when the application name mentions Discord, which the field
+/// check below already guarantees. Chromium's `WEBRTC VoiceEngine` stream is Discord's voice.
+pub(crate) fn is_discord(p: &NodeProps) -> bool {
+    [&p.binary, &p.app_name, &p.portal_app_id]
+        .into_iter()
+        .any(|f| mentions_discord(&f.to_lowercase()))
+        || p.app_name.trim().eq_ignore_ascii_case("WEBRTC VoiceEngine")
+}
+
+/// Which node streams to capture: only these apps, or everything except these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Selector {
+    Include {
+        names: Vec<String>,
+        pids: Vec<u32>,
+    },
+    Exclude {
+        names: Vec<String>,
+        pids: Vec<u32>,
+        discord: bool,
+    },
+}
+
+impl Selector {
+    /// The per-stream selector of a capture mode; `System` (and `Off`) need none.
+    pub(crate) fn from_mode(mode: &AudioMode) -> Option<Self> {
+        let pids = |v: &[u32]| v.iter().copied().filter(|p| *p != 0).collect::<Vec<_>>();
+        match mode {
+            AudioMode::Off | AudioMode::System => None,
+            AudioMode::App { pid, name } => Some(Self::Include {
+                names: vec![name.clone()],
+                pids: pids(&[*pid]),
+            }),
+            AudioMode::Apps(list) => Some(Self::Include {
+                names: list.iter().map(|(_, n)| n.clone()).collect(),
+                pids: pids(&list.iter().map(|(p, _)| *p).collect::<Vec<_>>()),
+            }),
+            AudioMode::SystemExcept { pid, name } => Some(Self::Exclude {
+                names: vec![name.clone()],
+                pids: pids(&[*pid]),
+                discord: name.eq_ignore_ascii_case("discord")
+                    || mentions_discord(&name.to_lowercase()),
+            }),
+        }
+    }
+}
+
+/// Lowercases a configured app name and strips directories and a trailing `.exe`, so names
+/// migrated from a Windows config (`Discord.exe`, `C:\\Games\\Game.exe`) still match.
+fn normalize_name(n: &str) -> String {
+    let base = n.rsplit(['/', '\\']).next().unwrap_or(n).trim();
+    let lower = base.to_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+fn name_matches(p: &NodeProps, wanted: &str) -> bool {
+    let w = normalize_name(wanted);
+    !w.is_empty()
+        && [&p.binary, &p.app_name, &p.portal_app_id]
+            .into_iter()
+            .any(|f| !f.is_empty() && normalize_name(f) == w)
+}
+
+/// Should this app stream be linked into the capture? Our own process never is, in any mode
+/// (that would feed our own voice and watch playback back to the viewers).
+pub(crate) fn node_matches(p: &NodeProps, sel: &Selector, own_pid: u32) -> bool {
+    if p.pid == Some(own_pid) {
+        return false;
+    }
+    let by_pid = |pids: &[u32]| p.pid.is_some_and(|x| x != 0 && pids.contains(&x));
+    match sel {
+        Selector::Include { names, pids } => {
+            by_pid(pids) || names.iter().any(|n| name_matches(p, n))
+        }
+        Selector::Exclude {
+            names,
+            pids,
+            discord,
+        } => {
+            !(by_pid(pids)
+                || names.iter().any(|n| name_matches(p, n))
+                || (*discord && is_discord(p)))
+        }
+    }
+}
+
+/// The name shown in the app picker: the binary's file name, else the application name, else the
+/// portal application id.
+pub(crate) fn display_name(p: &NodeProps) -> Option<String> {
+    let bin = p.binary.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    [bin, p.app_name.trim(), p.portal_app_id.trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Distinct picker names of the given app streams (own process excluded), sorted
+/// case-insensitively.
+pub(crate) fn app_list<'a>(
+    nodes: impl IntoIterator<Item = &'a NodeProps>,
+    own_pid: u32,
+) -> Vec<String> {
+    let mut names: Vec<String> = nodes
+        .into_iter()
+        .filter(|p| p.pid != Some(own_pid))
+        .filter_map(display_name)
+        .collect();
+    names.sort_by_cached_key(|n| n.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
+/// Audio channel of a port (`audio.channel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chan {
+    Left,
+    Right,
+    Mono,
+    Other,
+}
+
+pub(crate) fn parse_channel(s: &str) -> Chan {
+    match s {
+        "FL" => Chan::Left,
+        "FR" => Chan::Right,
+        "MONO" => Chan::Mono,
+        _ => Chan::Other,
+    }
+}
+
+/// Decides which output port feeds which of our two input ports. `outs`/`ins` are
+/// `(port id, channel)`. FL goes to FL and FR to FR; a MONO (or lone) output feeds both; extra
+/// surround channels are ignored. Our input ports without a channel name are taken as L then R by
+/// id. Result: `(out port, in port)` pairs, each pair once.
+pub(crate) fn pair_ports(outs: &[(u32, Chan)], ins: &[(u32, Chan)]) -> Vec<(u32, u32)> {
+    let mut ins: Vec<(u32, Chan)> = ins.to_vec();
+    ins.sort_by_key(|p| p.0);
+    if !ins.iter().any(|p| matches!(p.1, Chan::Left | Chan::Right)) {
+        for (slot, chan) in ins.iter_mut().zip([Chan::Left, Chan::Right]) {
+            slot.1 = chan;
+        }
+    }
+    let mut outs: Vec<(u32, Chan)> = outs.to_vec();
+    outs.sort_by_key(|p| p.0);
+    if outs.len() == 1 {
+        outs[0].1 = Chan::Mono;
+    }
+    let find = |c: Chan| outs.iter().find(|p| p.1 == c).map(|p| p.0);
+    let mut pairs = Vec::new();
+    for (in_port, chan) in ins {
+        let src = match chan {
+            Chan::Left => find(Chan::Left).or(find(Chan::Mono)),
+            Chan::Right => find(Chan::Right).or(find(Chan::Mono)),
+            _ => None,
+        };
+        if let Some(o) = src {
+            pairs.push((o, in_port));
+        }
+    }
+    pairs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn props(binary: &str, app: &str, portal: &str, pid: Option<u32>) -> NodeProps {
+        NodeProps {
+            binary: binary.into(),
+            app_name: app.into(),
+            portal_app_id: portal.into(),
+            pid,
+        }
+    }
+
+    fn include(names: &[&str], pids: &[u32]) -> Selector {
+        Selector::Include {
+            names: names.iter().map(|s| s.to_string()).collect(),
+            pids: pids.to_vec(),
+        }
+    }
+
+    fn exclude(names: &[&str], pids: &[u32], discord: bool) -> Selector {
+        Selector::Exclude {
+            names: names.iter().map(|s| s.to_string()).collect(),
+            pids: pids.to_vec(),
+            discord,
+        }
+    }
+
+    #[test]
+    fn classifies_devices() {
+        assert_eq!(classify_device("Audio/Sink"), Some(DeviceKind::Sink));
+        assert_eq!(classify_device("Audio/Source"), Some(DeviceKind::Source));
+        assert_eq!(
+            classify_device("Audio/Source/Virtual"),
+            Some(DeviceKind::Source)
+        );
+        for other in [
+            "Stream/Output/Audio",
+            "Stream/Input/Audio",
+            "Video/Source",
+            "Audio/Duplex",
+            "",
+            "audio/sink",
+        ] {
+            assert_eq!(classify_device(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn device_labels_and_sorting() {
+        assert_eq!(device_label("n", "Desc", "Nick"), "Desc");
+        assert_eq!(device_label("n", "", "Nick"), "Nick");
+        assert_eq!(device_label("n", "", ""), "n");
+        let out = sort_devices(vec![
+            ("b".into(), "zeta".into()),
+            ("a".into(), "Alpha".into()),
+            ("a".into(), "Alpha".into()),
+            ("".into(), "ghost".into()),
+            ("c".into(), "beta".into()),
+        ]);
+        let names: Vec<&str> = out.iter().map(|d| d.0.as_str()).collect();
+        assert_eq!(names, ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn discord_variants() {
+        for p in [
+            props("Discord", "Discord", "", Some(1)),
+            props("discord", "", "", None),
+            props("DiscordPTB", "", "", None),
+            props("", "", "com.discordapp.Discord", None),
+            props("", "", "dev.vencord.Vesktop", None),
+            props("vesktop", "", "", None),
+            props("electron", "Discord", "", None),
+            props("equibop", "", "", None),
+            props("ArmCord", "", "", None),
+            props("legcord", "", "", None),
+            props("dorion", "", "", None),
+            props("webcord", "", "", None),
+            props("", "WEBRTC VoiceEngine", "", None),
+            props("", "webrtc voiceengine", "", None),
+        ] {
+            assert!(is_discord(&p), "{p:?}");
+        }
+        for p in [
+            props("firefox", "Firefox", "org.mozilla.firefox", Some(2)),
+            props("electron", "Slack", "", None),
+            props("", "", "", None),
+            props("mpv", "mpv Media Player", "", None),
+        ] {
+            assert!(!is_discord(&p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn include_matches_by_pid_or_name() {
+        let sel = include(&["Game.exe", "/usr/bin/Spotify"], &[42]);
+        assert!(node_matches(&props("x", "y", "", Some(42)), &sel, 7));
+        assert!(node_matches(&props("game", "", "", Some(9)), &sel, 7));
+        assert!(node_matches(&props("", "SPOTIFY", "", None), &sel, 7));
+        assert!(node_matches(&props("", "", "spotify", None), &sel, 7));
+        assert!(!node_matches(
+            &props("firefox", "Firefox", "", Some(9)),
+            &sel,
+            7
+        ));
+        // empty props never match an include; an empty wanted name never matches empty fields
+        assert!(!node_matches(&NodeProps::default(), &sel, 7));
+        assert!(!node_matches(
+            &NodeProps::default(),
+            &include(&[""], &[0]),
+            7
+        ));
+    }
+
+    #[test]
+    fn windows_style_names_are_normalized() {
+        let sel = include(&["C:\\Games\\Cool Game.EXE"], &[]);
+        assert!(node_matches(&props("cool game", "", "", None), &sel, 1));
+        assert!(node_matches(&props("Cool Game.exe", "", "", None), &sel, 1));
+    }
+
+    #[test]
+    fn exclude_matches_everything_else() {
+        let sel = exclude(&["Discord"], &[100], true);
+        assert!(node_matches(&NodeProps::default(), &sel, 7));
+        assert!(node_matches(
+            &props("firefox", "Firefox", "", Some(3)),
+            &sel,
+            7
+        ));
+        assert!(!node_matches(&props("x", "", "", Some(100)), &sel, 7));
+        assert!(!node_matches(&props("discord", "", "", Some(5)), &sel, 7));
+        assert!(!node_matches(
+            &props("", "", "dev.vencord.Vesktop", None),
+            &sel,
+            7
+        ));
+        assert!(!node_matches(
+            &props("", "WEBRTC VoiceEngine", "", None),
+            &sel,
+            7
+        ));
+        // discord flag off: only the listed names/pids are removed
+        let plain = exclude(&["Game"], &[], false);
+        assert!(node_matches(&props("vesktop", "", "", None), &plain, 7));
+        assert!(!node_matches(&props("game", "", "", None), &plain, 7));
+    }
+
+    #[test]
+    fn own_pid_is_never_matched() {
+        let me = props("instscreen", "instScreen", "", Some(7));
+        for sel in [
+            include(&["instscreen"], &[7]),
+            exclude(&[], &[], false),
+            exclude(&["nothing"], &[1], true),
+        ] {
+            assert!(!node_matches(&me, &sel, 7));
+        }
+    }
+
+    #[test]
+    fn multi_app_include_and_exclude() {
+        let sel = include(&["a", "b"], &[]);
+        assert!(node_matches(&props("a", "", "", None), &sel, 1));
+        assert!(node_matches(&props("B", "", "", None), &sel, 1));
+        assert!(!node_matches(&props("c", "", "", None), &sel, 1));
+        let ex = exclude(&["a", "b"], &[], false);
+        assert!(!node_matches(&props("a", "", "", None), &ex, 1));
+        assert!(!node_matches(&props("b", "", "", None), &ex, 1));
+        assert!(node_matches(&props("c", "", "", None), &ex, 1));
+    }
+
+    #[test]
+    fn selector_from_modes() {
+        assert_eq!(Selector::from_mode(&AudioMode::System), None);
+        assert_eq!(Selector::from_mode(&AudioMode::Off), None);
+        assert_eq!(
+            Selector::from_mode(&AudioMode::App {
+                pid: 0,
+                name: "x".into()
+            }),
+            Some(include(&["x"], &[]))
+        );
+        assert_eq!(
+            Selector::from_mode(&AudioMode::Apps(vec![(5, "a".into()), (6, "b".into())])),
+            Some(include(&["a", "b"], &[5, 6]))
+        );
+        assert_eq!(
+            Selector::from_mode(&AudioMode::SystemExcept {
+                pid: 9,
+                name: "Discord".into()
+            }),
+            Some(exclude(&["Discord"], &[9], true))
+        );
+        assert_eq!(
+            Selector::from_mode(&AudioMode::SystemExcept {
+                pid: 9,
+                name: "instScreen".into()
+            }),
+            Some(exclude(&["instScreen"], &[9], false))
+        );
+    }
+
+    #[test]
+    fn app_list_is_distinct_sorted_and_skips_us() {
+        let nodes = [
+            props("/usr/bin/firefox", "Firefox", "", Some(1)),
+            props("Firefox", "x", "", Some(2)),
+            props("", "mpv", "", Some(3)),
+            props("", "", "org.app.Id", Some(4)),
+            props("instscreen", "instScreen", "", Some(7)),
+            NodeProps::default(),
+            props("Zed", "", "", None),
+        ];
+        assert_eq!(app_list(&nodes, 7), ["firefox", "mpv", "org.app.Id", "Zed"]);
+    }
+
+    #[test]
+    fn pairs_ports_by_channel() {
+        use Chan::*;
+        assert_eq!(
+            pair_ports(&[(10, Left), (11, Right)], &[(1, Left), (2, Right)]),
+            [(10, 1), (11, 2)]
+        );
+        // swapped order of arrival
+        assert_eq!(
+            pair_ports(&[(11, Right), (10, Left)], &[(2, Right), (1, Left)]),
+            [(10, 1), (11, 2)]
+        );
+        assert_eq!(
+            pair_ports(&[(10, Mono)], &[(1, Left), (2, Right)]),
+            [(10, 1), (10, 2)]
+        );
+        // a lone port of unknown channel is taken as mono
+        assert_eq!(
+            pair_ports(&[(10, Other)], &[(1, Left), (2, Right)]),
+            [(10, 1), (10, 2)]
+        );
+        // our ports without channel names: L then R by id
+        assert_eq!(
+            pair_ports(&[(10, Left), (11, Right)], &[(5, Other), (4, Other)]),
+            [(10, 4), (11, 5)]
+        );
+        // surround extras are ignored; missing right leaves it unlinked
+        assert_eq!(
+            pair_ports(
+                &[(10, Left), (12, Other), (13, Other)],
+                &[(1, Left), (2, Right)]
+            ),
+            [(10, 1)]
+        );
+        assert!(pair_ports(&[], &[(1, Left), (2, Right)]).is_empty());
+        assert!(pair_ports(&[(10, Left)], &[]).is_empty());
+        assert_eq!(parse_channel("FL"), Left);
+        assert_eq!(parse_channel("FR"), Right);
+        assert_eq!(parse_channel("MONO"), Mono);
+        assert_eq!(parse_channel("FC"), Other);
+    }
+
+    proptest! {
+        #[test]
+        fn own_pid_never_matches_prop(
+            bin in "[a-zA-Z.]{0,10}", app in "[a-zA-Z ]{0,10}", pid in 1u32..1000,
+            names in proptest::collection::vec("[a-zA-Z.]{0,8}", 0..4),
+            pids in proptest::collection::vec(0u32..1000, 0..4), discord: bool, inc: bool,
+        ) {
+            let p = props(&bin, &app, "", Some(pid));
+            let sel = if inc {
+                Selector::Include { names, pids }
+            } else {
+                Selector::Exclude { names, pids, discord }
+            };
+            prop_assert!(!node_matches(&p, &sel, pid));
+        }
+
+        #[test]
+        fn include_and_exclude_are_complements(
+            bin in "[a-zA-Z.]{0,10}", app in "[a-zA-Z ]{0,10}", pid in proptest::option::of(1u32..1000),
+            names in proptest::collection::vec("[a-zA-Z.]{0,8}", 0..4),
+            pids in proptest::collection::vec(0u32..1000, 0..4),
+        ) {
+            let p = props(&bin, &app, "", pid);
+            let i = node_matches(&p, &Selector::Include { names: names.clone(), pids: pids.clone() }, 5000);
+            let e = node_matches(&p, &Selector::Exclude { names, pids, discord: false }, 5000);
+            prop_assert_eq!(i, !e);
+        }
+
+        #[test]
+        fn discord_detection_ignores_case(s in "[a-zA-Z.]{0,6}", t in 0usize..7) {
+            let name = format!("{s}{}", DISCORD_TOKENS[t]);
+            prop_assert!(is_discord(&props(&name.to_uppercase(), "", "", None)));
+            prop_assert!(is_discord(&props("", &name.to_lowercase(), "", None)));
+        }
+
+        #[test]
+        fn pairs_are_unique_and_valid(
+            outs in proptest::collection::vec((0u32..20, 0usize..4), 0..6),
+            ins in proptest::collection::vec((20u32..40, 0usize..4), 0..4),
+        ) {
+            let ch = |i: usize| [Chan::Left, Chan::Right, Chan::Mono, Chan::Other][i];
+            let outs: Vec<_> = outs.into_iter().map(|(p, c)| (p, ch(c))).collect();
+            // port ids are unique in a registry
+            let ins: Vec<_> = ins
+                .into_iter()
+                .map(|(p, c)| (p, ch(c)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_iter()
+                .collect();
+            let pairs = pair_ports(&outs, &ins);
+            prop_assert!(pairs.len() <= ins.len());
+            for (o, i) in &pairs {
+                prop_assert!(outs.iter().any(|p| p.0 == *o));
+                prop_assert!(ins.iter().any(|p| p.0 == *i));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for (_, i) in &pairs {
+                prop_assert!(seen.insert(*i), "input port linked twice");
+            }
+        }
+
+        #[test]
+        fn app_list_sorted_and_distinct(
+            names in proptest::collection::vec("[a-zA-Z]{1,6}", 0..8),
+        ) {
+            let nodes: Vec<NodeProps> =
+                names.iter().map(|n| props(n, "", "", Some(1))).collect();
+            let out = app_list(&nodes, 99);
+            let lower: Vec<String> = out.iter().map(|s| s.to_lowercase()).collect();
+            let mut sorted = lower.clone();
+            sorted.sort();
+            sorted.dedup();
+            prop_assert_eq!(lower, sorted);
+        }
+    }
+}

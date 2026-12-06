@@ -11,11 +11,16 @@ use std::sync::mpsc::{RecvTimeoutError, Sender as MpscSender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::Win32::Media::Audio::*;
+#[cfg(windows)]
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-use crate::audio::{ComGuard, Event, RATE, wave_format};
+use crate::audio::RATE;
+#[cfg(windows)]
+use crate::audio::{ComGuard, Event, wave_format};
 use crate::community::{Channel, Msg};
 use crate::playback::Playback;
 use crate::relay::Cipher;
@@ -606,7 +611,8 @@ impl Voice {
                         if let Err(e) = r {
                             eprintln!("[voz] microfone: {e:#}");
                             // Stay in voice channel in listen-only mode instead of kicking out!
-                            st.mic_error = Some(format!("Microfone indisponível (só ouvindo): {e:#}"));
+                            st.mic_error =
+                                Some(format!("Microfone indisponível (só ouvindo): {e:#}"));
                             drop(st);
                             *sh.mic_stop.lock().unwrap() = None;
                         }
@@ -671,9 +677,13 @@ impl Voice {
         make: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
         text: String,
     ) {
-        upload_bytes(&self.sh, name, crate::files::MAX_FILE, make, move |sh, f| {
-            sh.post(&to, &text, Some(&f))
-        });
+        upload_bytes(
+            &self.sh,
+            name,
+            crate::files::MAX_FILE,
+            make,
+            move |sh, f| sh.post(&to, &text, Some(&f)),
+        );
     }
 
     /// Downloads an attachment's raw decrypted bytes on a background thread (used by `web_bridge`).
@@ -941,9 +951,7 @@ fn upload_file(
         name,
         max,
         move || match std::fs::metadata(&path) {
-            Ok(m) if m.len() > max => {
-                Err(format!("Arquivo maior que {} MB.", max / (1024 * 1024)))
-            }
+            Ok(m) if m.len() > max => Err(format!("Arquivo maior que {} MB.", max / (1024 * 1024))),
             Ok(_) => std::fs::read(&path).map_err(|e| format!("Não deu para ler o arquivo: {e}")),
             Err(e) => Err(format!("Não deu para ler o arquivo: {e}")),
         },
@@ -1585,7 +1593,9 @@ fn on_reply(sh: &Shared, key: &[u8; 32], v: serde_json::Value) {
         }
         Some("kicked" | "banned") => {
             let why = crate::community::clean(
-                v["why"].as_str().unwrap_or("Você foi removido deste servidor."),
+                v["why"]
+                    .as_str()
+                    .unwrap_or("Você foi removido deste servidor."),
                 120,
             );
             s.phase = Phase::Ended(why);
@@ -1693,6 +1703,18 @@ fn encoder() -> Result<rusty_opus::OpusEncoder> {
     Ok(e)
 }
 
+/// Push-to-talk state on Linux: set by `instscreen ctl ptt-down|ptt-up` and by the portal `ptt`
+/// shortcut (there is no key polling on Wayland).
+#[cfg(target_os = "linux")]
+pub(crate) static PTT_HELD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn ptt_key_down(_vk: u32) -> bool {
+    PTT_HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
 fn ptt_key_down(vk: u32) -> bool {
     if vk == 0 {
         return false;
@@ -1836,6 +1858,53 @@ fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
         }
         return Ok(());
     }
+    device_mic_loop(sh, &mut tx, &stopped)
+}
+
+/// Linux microphone: a PipeWire capture stream (mono, 48 kHz) on its own thread delivers exact
+/// 10 ms frames; this loop forwards them to the sender. The chosen `MIC_DEVICE` (a `node.name`)
+/// becomes the stream's target, empty means the default source. Any start failure (no daemon,
+/// no source) is an `Err`, which the caller shows as "Microfone indisponível (só ouvindo)".
+#[cfg(target_os = "linux")]
+fn device_mic_loop(sh: &Shared, tx: &mut Sender, stopped: &dyn Fn() -> bool) -> Result<()> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let target = crate::audio::MIC_DEVICE
+        .lock()
+        .ok()
+        .map(|d| d.clone())
+        .filter(|d| !d.is_empty());
+    let tap = crate::pw::start_capture(crate::pw::CaptureSpec {
+        node_name: "instscreen-mic",
+        role: "Communication",
+        channels: 1,
+        frame_samples: FRAME,
+        out_channels: 1,
+        target,
+        capture_sink: false,
+        link: None,
+    })
+    .context("nenhum microfone encontrado")?;
+    while !stopped() {
+        match tap.recv_timeout(Duration::from_millis(100)) {
+            Ok(frame) => {
+                tx.frame(sh, &frame)?;
+                tap.recycle(frame);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if tap.is_dead() {
+                    return Err(anyhow!("o microfone foi desconectado (PipeWire encerrou)"));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(anyhow!("a captura do microfone encerrou"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn device_mic_loop(sh: &Shared, tx: &mut Sender, stopped: &dyn Fn() -> bool) -> Result<()> {
     let _com = ComGuard::init();
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;

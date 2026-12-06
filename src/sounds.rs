@@ -15,6 +15,7 @@ pub enum Sound {
     Undeafen,
 }
 
+#[cfg(any(windows, test))] // only the Windows backend (and tests) use this on this OS
 const RATE: u32 = 44_100;
 const WASAPI_RATE: u32 = 48_000;
 
@@ -50,6 +51,7 @@ pub(crate) fn pcm_48k_stereo(s: Sound) -> Vec<f32> {
 }
 
 /// 16-bit mono PCM WAV of soft sine notes (5 ms fades, so no clicks).
+#[cfg(any(windows, test))] // only the Windows backend (and tests) use this on this OS
 pub(crate) fn wav(s: Sound) -> Vec<u8> {
     let mut pcm: Vec<i16> = vec![];
     for &(f, ms) in notes(s) {
@@ -137,19 +139,23 @@ pub fn play(s: Sound) {
         // Clean up older slot id so the mixer table stays bounded.
         p.remove(id.wrapping_sub(8));
         p.push_from(id, &pcm[i]);
+        #[cfg_attr(not(windows), allow(clippy::needless_return))]
         return;
     }
-    // Fallback to Windows PlaySoundW if WASAPI is unavailable.
-    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-    use windows::core::PCWSTR;
-    static CACHE: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| ALL.iter().map(|&x| wav(x)).collect());
-    unsafe {
-        let _ = PlaySoundW(
-            PCWSTR(cache[i].as_ptr() as *const u16),
-            None,
-            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-        );
+    // Fallback to Windows PlaySoundW if WASAPI is unavailable (no fallback on Linux).
+    #[cfg(windows)]
+    {
+        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+        use windows::core::PCWSTR;
+        static CACHE: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| ALL.iter().map(|&x| wav(x)).collect());
+        unsafe {
+            let _ = PlaySoundW(
+                PCWSTR(cache[i].as_ptr() as *const u16),
+                None,
+                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+            );
+        }
     }
 }
 
@@ -198,9 +204,9 @@ impl Watcher {
         let fresh = st.msgs.iter().filter(|m| m.seq > seen);
         let blocked = |u: &str| st.rel.bl.iter().any(|b| b == u);
         // Skip empty-text link-preview follow-up boxes so a link doesn't chime twice.
-        if let Some(m) = fresh
-            .clone().rfind(|m| m.uid != st.uid && !blocked(&m.uid) && (!m.text.is_empty() || m.file.is_some()))
-        {
+        if let Some(m) = fresh.clone().rfind(|m| {
+            m.uid != st.uid && !blocked(&m.uid) && (!m.text.is_empty() || m.file.is_some())
+        }) {
             let ch = info.channels.iter().find(|c| c.id == m.ch);
             let body = if m.text.is_empty() && m.file.is_some() {
                 "enviou um arquivo".to_string()
@@ -226,9 +232,9 @@ impl Watcher {
                 .seen_dm
                 .get_or_insert(st.dms.last().map(|m| m.seq).unwrap_or(0));
             let new = st.dms.iter().filter(|m| m.seq > seen);
-            if let Some(m) = new
-                .clone().rfind(|m| m.uid != st.uid && !blocked(&m.uid) && (!m.text.is_empty() || m.file.is_some()))
-            {
+            if let Some(m) = new.clone().rfind(|m| {
+                m.uid != st.uid && !blocked(&m.uid) && (!m.text.is_empty() || m.file.is_some())
+            }) {
                 let body: String = match m.text.as_str() {
                     "" => "enviou um arquivo".into(),
                     t => t.chars().take(80).collect(),
@@ -342,7 +348,10 @@ mod tests {
         assert!(sounds(&mut w, &st).is_empty(), "each message once");
         st.rel.bl.push("b".into());
         std::sync::Arc::make_mut(&mut st.msgs).push(line(5, "b"));
-        assert!(sounds(&mut w, &st).is_empty(), "nothing from someone blocked");
+        assert!(
+            sounds(&mut w, &st).is_empty(),
+            "nothing from someone blocked"
+        );
         st.voice_ch = Some(9);
         assert_eq!(sounds(&mut w, &st), vec![Sound::Join], "we joined");
         st.members.push(member(2, Some(9)));
@@ -357,7 +366,10 @@ mod tests {
         st.voice_ch = None;
         assert_eq!(sounds(&mut w, &st), vec![Sound::Leave], "we left");
         st.members.push(member(4, None));
-        assert!(sounds(&mut w, &st).is_empty(), "not in voice: no join sounds");
+        assert!(
+            sounds(&mut w, &st).is_empty(),
+            "not in voice: no join sounds"
+        );
     }
 
     #[test]
@@ -372,10 +384,16 @@ mod tests {
         st.dms = vec![line(1, "a"), line(2, "a")].into();
         st.dm_have = 2;
         assert!(w.events(&st).is_empty(), "old DMs are silent");
-        std::sync::Arc::make_mut(&mut st.dms).push(Line { to: "me".into(), ..line(3, "a") });
+        std::sync::Arc::make_mut(&mut st.dms).push(Line {
+            to: "me".into(),
+            ..line(3, "a")
+        });
         st.dm_have = 3;
         let e = w.events(&st);
-        assert_eq!((e[0].text.as_str(), e[0].dm.as_deref()), ("x (mensagem direta): oi", Some("a")));
+        assert_eq!(
+            (e[0].text.as_str(), e[0].dm.as_deref()),
+            ("x (mensagem direta): oi", Some("a"))
+        );
         st.rel.inc.push("abcdefabcdef".into());
         assert_eq!(w.events(&st)[0].text, "#abcdef quer ser seu amigo");
         assert!(w.events(&st).is_empty(), "each request once");

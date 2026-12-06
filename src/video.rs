@@ -157,7 +157,9 @@ impl Gl {
         unsafe {
             let prog = gl.create_program()?;
             for (ty, src) in [(glow::VERTEX_SHADER, vs), (glow::FRAGMENT_SHADER, fs)] {
-                let s = gl.create_shader(ty).inspect_err(|_| gl.delete_program(prog))?;
+                let s = gl
+                    .create_shader(ty)
+                    .inspect_err(|_| gl.delete_program(prog))?;
                 gl.shader_source(s, &src);
                 gl.compile_shader(s);
                 if !gl.get_shader_compile_status(s) {
@@ -188,7 +190,9 @@ impl Gl {
                 }
                 Ok(t)
             };
-            let vao = gl.create_vertex_array().inspect_err(|_| gl.delete_program(prog))?;
+            let vao = gl
+                .create_vertex_array()
+                .inspect_err(|_| gl.delete_program(prog))?;
             let mut created = Vec::with_capacity(4);
             for _ in 0..4 {
                 match tex() {

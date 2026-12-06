@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=instScreen
+Comment=Compartilhe sua tela e converse por voz com amigos
+Exec=instscreen %u
+Icon=instscreen
+Terminal=false
+Categories=Network;AudioVideo;Video;
+StartupWMClass=instscreen
+MimeType=x-scheme-handler/instscreen;

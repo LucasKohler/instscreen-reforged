@@ -67,7 +67,7 @@ impl App {
             }
             for (k, (link, n)) in m.streams.iter().enumerate() {
                 let t = format!("{I_BROADCAST}  Assistir a tela {} · {n} assistindo", k + 1);
-                if ui.add(egui::Button::new(rich(&t, 13.0, TX))).clicked() {
+                if ui.add(egui::Button::new(rich(&t, 13.0, tx()))).clicked() {
                     self.watch_stream(ui.ctx(), link.clone());
                     if in_card {
                         self.card = None;
@@ -87,7 +87,7 @@ impl App {
             return;
         }
         ui.separator();
-        if !in_card && ui.button("\u{E8BD}  Ver perfil").clicked() {
+        if !in_card && ui.button(gl("\u{E8BD}  Ver perfil").into_owned()).clicked() {
             self.card = Some(uid.to_string());
             ui.close();
         }
@@ -156,7 +156,7 @@ impl App {
                 self.voice.as_ref().unwrap().server_mute(uid, on);
             }
             if ui
-                .button(RichText::new("Expulsar do servidor").color(WARN))
+                .button(RichText::new("Expulsar do servidor").color(warn()))
                 .on_hover_text(
                     "Desconecta essa pessoa agora (ela pode entrar de novo com o convite)",
                 )
@@ -177,7 +177,7 @@ impl App {
                     } else {
                         "Banir do servidor"
                     })
-                    .color(LIVE),
+                    .color(live()),
                 )
                 .on_hover_text("Expulsa e impede de entrar novamente até você desbanir")
                 .clicked()
@@ -193,7 +193,7 @@ impl App {
         ui.separator();
         let label = if blocked { "Desbloquear" } else { "Bloquear" };
         if ui
-            .button(RichText::new(label).color(if blocked { TX } else { LIVE }))
+            .button(RichText::new(label).color(if blocked { tx() } else { live() }))
             .on_hover_text(
                 "Bloqueado: some do chat, não te manda mensagens nem pedidos, e você não ouve a voz",
             )
@@ -224,7 +224,7 @@ impl App {
     pub(super) fn friends_page(&mut self, ui: &mut egui::Ui, st: &voice::State) {
         let Some(v) = self.voice.as_ref() else { return };
         ui.horizontal(|ui| {
-            ui.label(icon("\u{E716}", 18.0, DIM));
+            ui.label(icon("\u{E716}", 18.0, dim()));
             ui.label(dt("Amigos", 16.5));
         });
         ui.separator();
@@ -284,10 +284,11 @@ impl App {
                     let sub = online(u)
                         .map(|m| status_label(&m.st).to_string())
                         .unwrap_or("offline".into());
-                    (u.clone(), sub, vec![
-                        ("Mensagem", "dm"),
-                        ("Desfazer amizade", "remove"),
-                    ])
+                    (
+                        u.clone(),
+                        sub,
+                        vec![("Mensagem", "dm"), ("Desfazer amizade", "remove")],
+                    )
                 })
                 .collect(),
             2 => st
@@ -295,15 +296,18 @@ impl App {
                 .inc
                 .iter()
                 .map(|u| {
-                    (u.clone(), "quer ser seu amigo".to_string(), vec![
-                        ("Aceitar", "accept"),
-                        ("Recusar", "decline"),
-                    ])
+                    (
+                        u.clone(),
+                        "quer ser seu amigo".to_string(),
+                        vec![("Aceitar", "accept"), ("Recusar", "decline")],
+                    )
                 })
                 .chain(st.rel.out.iter().map(|u| {
-                    (u.clone(), "pedido enviado".to_string(), vec![(
-                        "Cancelar", "remove",
-                    )])
+                    (
+                        u.clone(),
+                        "pedido enviado".to_string(),
+                        vec![("Cancelar", "remove")],
+                    )
                 }))
                 .collect(),
             3 => st
@@ -311,20 +315,25 @@ impl App {
                 .bl
                 .iter()
                 .map(|u| {
-                    (u.clone(), "bloqueado".to_string(), vec![(
-                        "Desbloquear",
-                        "unblock",
-                    )])
+                    (
+                        u.clone(),
+                        "bloqueado".to_string(),
+                        vec![("Desbloquear", "unblock")],
+                    )
                 })
                 .collect(),
             _ => requests
                 .iter()
                 .map(|u| {
-                    (u.clone(), "quer conversar".to_string(), vec![
-                        ("Ver mensagem", "dm"),
-                        ("Aceitar", "ok"),
-                        ("Bloquear", "block"),
-                    ])
+                    (
+                        u.clone(),
+                        "quer conversar".to_string(),
+                        vec![
+                            ("Ver mensagem", "dm"),
+                            ("Aceitar", "ok"),
+                            ("Bloquear", "block"),
+                        ],
+                    )
                 })
                 .collect(),
         };
@@ -405,7 +414,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(sb(&name, 16.0));
                     ui.label(muted(status_label(s), 12.0).color(status_color(s)));
-                    ui.label(muted(format!("ID {uid}"), 11.0).color(DIM));
+                    ui.label(muted(format!("ID {uid}"), 11.0).color(dim()));
                 });
             });
             ui.separator();

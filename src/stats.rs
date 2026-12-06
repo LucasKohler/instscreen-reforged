@@ -5,8 +5,11 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
+#[cfg(windows)]
 use windows::Win32::Foundation::FILETIME;
+#[cfg(windows)]
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
 #[derive(Default)]
@@ -67,10 +70,12 @@ pub fn percentile(v: &mut [f32], p: f32) -> f32 {
     v[i.min(v.len() - 1)]
 }
 
+#[cfg(windows)]
 fn filetime(f: FILETIME) -> u64 {
     ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
 }
 
+#[cfg(windows)]
 fn process_cpu_100ns() -> u64 {
     let (mut c, mut e, mut k, mut u) = Default::default();
     unsafe {
@@ -79,6 +84,7 @@ fn process_cpu_100ns() -> u64 {
     filetime(k) + filetime(u)
 }
 
+#[cfg(windows)]
 pub fn ram_mb() -> f64 {
     let mut m = PROCESS_MEMORY_COUNTERS {
         cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
@@ -88,6 +94,33 @@ pub fn ram_mb() -> f64 {
         let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb);
     }
     m.WorkingSetSize as f64 / 1_048_576.0
+}
+
+/// Kernel + user CPU time of this process in 100 ns units (`getrusage`).
+#[cfg(target_os = "linux")]
+fn process_cpu_100ns() -> u64 {
+    // SAFETY: `ru` is a valid out-pointer for RUSAGE_SELF.
+    let ru = unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut ru) != 0 {
+            return 0;
+        }
+        ru
+    };
+    let tv = |t: libc::timeval| t.tv_sec as u64 * 10_000_000 + t.tv_usec as u64 * 10;
+    tv(ru.ru_utime) + tv(ru.ru_stime)
+}
+
+/// Resident set size in MiB (`/proc/self/statm`: resident pages x page size).
+#[cfg(target_os = "linux")]
+pub fn ram_mb() -> f64 {
+    let pages = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .unwrap_or(0);
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    (pages * page) as f64 / 1_048_576.0
 }
 
 /// Samples every second; `extra` fills peers/target/dropped. Writes CSV if `csv` is set.

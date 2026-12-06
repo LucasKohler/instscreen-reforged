@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
+#[cfg(any(windows, test))]
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -12,6 +13,8 @@ use std::time::Duration;
 const LATEST: &str = "https://api.github.com/repos/eduardotai/instscreen/releases/latest";
 const ASSET: &str = "instscreen.exe";
 pub(crate) const MAX_EXE: usize = 64 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const RELEASES_PAGE: &str = "https://github.com/eduardotai/instscreen/releases";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -31,7 +34,10 @@ pub(crate) fn allowed_github_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     matches!(
         h.as_str(),
-        "api.github.com" | "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+        "api.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
     ) || h.ends_with(".githubusercontent.com")
 }
 
@@ -156,6 +162,7 @@ pub fn check() -> Option<Release> {
 }
 
 /// The new .exe, only if its size and SHA-256 match what GitHub published.
+#[cfg(any(windows, test))]
 fn download(r: &Release) -> Result<Vec<u8>> {
     let exe = download_https(&r.url, MAX_EXE).context("não deu para baixar")?;
     if exe.len() != r.size {
@@ -167,7 +174,14 @@ fn download(r: &Release) -> Result<Vec<u8>> {
     Ok(exe)
 }
 
+/// Self-update replaces a Windows `.exe`; on Linux the user installs the new version themselves.
+#[cfg(target_os = "linux")]
+pub fn install(_r: &Release) -> Result<()> {
+    bail!("Atualização automática indisponível no Linux; baixe a nova versão em {RELEASES_PAGE}")
+}
+
 /// Downloads, verifies and swaps in the new .exe, then starts it. The caller then exits.
+#[cfg(windows)]
 pub fn install(r: &Release) -> Result<()> {
     let exe = download(r)?;
     let me = std::env::current_exe()?;
@@ -192,7 +206,12 @@ pub fn install(r: &Release) -> Result<()> {
     Ok(())
 }
 
+/// Linux never leaves update leftovers.
+#[cfg(target_os = "linux")]
+pub fn cleanup() {}
+
 /// Removes the previous version left by an update (it was still running then).
+#[cfg(windows)]
 pub fn cleanup() {
     if let Ok(me) = std::env::current_exe() {
         let _ = std::fs::remove_file(me.with_extension("old.exe"));
@@ -211,7 +230,10 @@ mod tests {
         let r = newer(&serde_json::from_slice(&body).unwrap(), "0.0.1").unwrap();
         assert_eq!(r.sha256.len(), 64, "GitHub publishes the digest");
         assert_eq!(download(&r).unwrap().len(), r.size);
-        let bad = Release { sha256: "00".into(), ..r };
+        let bad = Release {
+            sha256: "00".into(),
+            ..r
+        };
         assert!(download(&bad).is_err(), "a mismatching file is refused");
     }
 

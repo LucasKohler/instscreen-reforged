@@ -9,14 +9,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::app::{
-    PasteTracker, chat::should_auto_fetch_image, deaf_toggle_step, is_server_link,
-    mute_toggle_step, split_upload_shares, stop_share_transition,
+    PasteTracker,
+    chat::should_auto_fetch_image,
+    deaf_toggle_step, is_server_link, mute_toggle_step, split_upload_shares, stop_share_transition,
     widgets::{dialog_bounds, local_time, redact, split_links},
 };
 use crate::config::AppConfig;
 use crate::files::{FileRef, Progress};
 use crate::pipeline::Preset;
-use crate::preview::{Embed, entities, find_tag_end, first_link, is_public_ip, join, parse_meta, split_url};
+use crate::preview::{
+    Embed, entities, find_tag_end, first_link, is_public_ip, join, parse_meta, split_url,
+};
 use crate::relay::DEFAULT_VIEWER_URL;
 use crate::update::{MAX_EXE, allowed_github_host, newer, parse_version};
 use crate::validate_preset;

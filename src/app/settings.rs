@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::theme::*;
 use super::widgets::*;
-use super::{App, SettingsTab, Tab};
+use super::{App, PickPurpose, SettingsTab, Tab};
 use crate::voice;
 
 impl App {
@@ -19,9 +19,9 @@ impl App {
             .exact_size(236.0)
             .frame(
                 egui::Frame::new()
-                    .fill(S1)
+                    .fill(s1())
                     .inner_margin(Margin::symmetric(12, 16))
-                    .stroke(Stroke::new(1.0, LINE)),
+                    .stroke(Stroke::new(1.0, line())),
             )
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -96,11 +96,10 @@ impl App {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.horizontal(|ui| {
-                    if ghost(ui, "\u{EB9F}  Trocar foto", 32.0)
+                    let pick_clicked = ghost(ui, "\u{EB9F}  Trocar foto", 32.0)
                         .on_hover_text("PNG, JPG, GIF ou WebP de até 2 MB")
-                        .clicked()
-                        && let Some(path) = pick_file()
-                    {
+                        .clicked();
+                    if let Some(path) = self.pick_file_nb(PickPurpose::Avatar, pick_clicked) {
                         let ok = ["png", "jpg", "jpeg", "gif", "bmp", "webp"]
                             .iter()
                             .any(|e| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e)));
@@ -299,32 +298,40 @@ impl App {
             self.cfg.save();
         }
         if self.cfg.ptt_mode {
-            const PTT_KEYS: [(u32, &str); 6] = [
-                (0x56, "V"),
-                (0xA4, "Alt Esquerdo"),
-                (0x14, "Caps Lock"),
-                (0x05, "Mouse 4 (lateral)"),
-                (0x06, "Mouse 5 (lateral)"),
-                (0xC0, "' / ~"),
-            ];
-            let cur_lbl = PTT_KEYS
-                .iter()
-                .find(|(vk, _)| *vk == self.cfg.ptt_vk)
-                .map(|(_, l)| *l)
-                .unwrap_or("V");
-            ui.horizontal(|ui| {
-                ui.label(muted("Tecla PTT", 13.0));
-                egui::ComboBox::from_id_salt("settings-ptt-key")
-                    .selected_text(cur_lbl)
-                    .show_ui(ui, |ui| {
-                        for (vk, lbl) in PTT_KEYS {
-                            if ui.selectable_value(&mut self.cfg.ptt_vk, vk, lbl).changed() {
-                                proc_changed = true;
-                                self.cfg.save();
+            #[cfg(target_os = "linux")]
+            ui.label(muted(
+                "Sem captura de tecla no Wayland: use o atalho ptt (portal) ou bind/bindr com instscreen ctl ptt-down/ptt-up (veja Atalhos e rede).",
+                12.5,
+            ));
+            #[cfg(windows)]
+            {
+                const PTT_KEYS: [(u32, &str); 6] = [
+                    (0x56, "V"),
+                    (0xA4, "Alt Esquerdo"),
+                    (0x14, "Caps Lock"),
+                    (0x05, "Mouse 4 (lateral)"),
+                    (0x06, "Mouse 5 (lateral)"),
+                    (0xC0, "' / ~"),
+                ];
+                let cur_lbl = PTT_KEYS
+                    .iter()
+                    .find(|(vk, _)| *vk == self.cfg.ptt_vk)
+                    .map(|(_, l)| *l)
+                    .unwrap_or("V");
+                ui.horizontal(|ui| {
+                    ui.label(muted("Tecla PTT", 13.0));
+                    egui::ComboBox::from_id_salt("settings-ptt-key")
+                        .selected_text(cur_lbl)
+                        .show_ui(ui, |ui| {
+                            for (vk, lbl) in PTT_KEYS {
+                                if ui.selectable_value(&mut self.cfg.ptt_vk, vk, lbl).changed() {
+                                    proc_changed = true;
+                                    self.cfg.save();
+                                }
                             }
-                        }
-                    });
-            });
+                        });
+                });
+            }
         } else {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Corte de ruído (gate)").size(13.5));
@@ -349,8 +356,8 @@ impl App {
                     vec2(ui.available_width().min(480.0), 12.0),
                     Sense::hover(),
                 );
-                ui.painter().rect_filled(bar, 3, INPUT);
-                let fill_col = if level >= thr { OK } else { DIM };
+                ui.painter().rect_filled(bar, 3, input());
+                let fill_col = if level >= thr { ok() } else { dim() };
                 ui.painter().rect_filled(
                     Rect::from_min_size(bar.min, vec2(bar.width() * level, bar.height())),
                     3,
@@ -358,7 +365,8 @@ impl App {
                 );
                 if thr > 0.0 {
                     let x = bar.left() + bar.width() * thr;
-                    ui.painter().vline(x, bar.y_range(), Stroke::new(2.0, ACC));
+                    ui.painter()
+                        .vline(x, bar.y_range(), Stroke::new(2.0, acc()));
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(40));
             } else {
@@ -386,6 +394,19 @@ impl App {
             .changed()
         {
             self.cfg.save();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if ui
+                .checkbox(&mut self.cfg.follow_omarchy_theme, "Seguir tema do Omarchy")
+                .changed()
+            {
+                self.cfg.save();
+            }
+            ui.label(muted(
+                "Tema ao vivo de ~/.local/state/omarchy/current/theme. Desligado: paleta \"Sala de Controle\".",
+                12.5,
+            ));
         }
     }
 
@@ -482,12 +503,85 @@ impl App {
         self.capture_and_replay(ui);
     }
 
+    /// Linux: Hyprland bind lines for the `instscreen ctl` subcommands, with a copy button.
+    #[cfg(target_os = "linux")]
+    fn hyprland_binds(&mut self, ui: &mut egui::Ui) {
+        const LUA_BINDS: &str = "o.bind(\"CTRL + SHIFT + L\", \"instScreen: transmissão\", \"instscreen ctl toggle-live\")\n\
+o.bind(\"CTRL + SHIFT + G\", \"instScreen: jogo em foco\", \"instscreen ctl game-share\")\n\
+o.bind(\"CTRL + SHIFT + R\", \"instScreen: Instant Replay\", \"instscreen ctl replay\")\n\
+o.bind(\"CTRL + SHIFT + M\", \"instScreen: mutar\", \"instscreen ctl toggle-mute\")\n\
+o.bind(\"CTRL + SHIFT + D\", \"instScreen: ensurdecer\", \"instscreen ctl toggle-deafen\")\n\
+o.bind_hold(\"F13\", \"instScreen: falar\", \"instscreen ctl ptt-down\",\n\
+            \"instScreen: parar de falar\", \"instscreen ctl ptt-up\")";
+        const CONF_BINDS: &str = "bind = CTRL SHIFT, L, exec, instscreen ctl toggle-live\n\
+bind = CTRL SHIFT, G, exec, instscreen ctl game-share\n\
+bind = CTRL SHIFT, R, exec, instscreen ctl replay\n\
+bind = CTRL SHIFT, M, exec, instscreen ctl toggle-mute\n\
+bind = CTRL SHIFT, D, exec, instscreen ctl toggle-deafen\n\
+bind  = , F13, exec, instscreen ctl ptt-down\n\
+bindr = , F13, exec, instscreen ctl ptt-up";
+        static IS_LUA_HYPR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let is_lua = *IS_LUA_HYPR.get_or_init(|| {
+            dirs::config_dir().is_some_and(|c| {
+                c.join("hypr/bindings.lua").exists() || c.join("hypr/hyprland.lua").exists()
+            })
+        });
+        let (binds, target_hint, portal_hint) = if is_lua {
+            (
+                LUA_BINDS,
+                "Cole em ~/.config/hypr/bindings.lua (Omarchy). Alternativa: portal GlobalShortcuts.",
+                "Via portal (abra pelo launcher ou uwsm app -- instscreen): o.bind(\"CTRL + SHIFT + L\", \"instScreen\", hl.dsp.global(\"instscreen:toggle-live\")).",
+            )
+        } else {
+            (
+                CONF_BINDS,
+                "Cole em ~/.config/hypr/bindings.conf. Alternativa: o portal GlobalShortcuts do desktop.",
+                "Via portal: bind = CTRL SHIFT, L, global, instscreen:toggle-live (ids: toggle-live, game-share, replay, toggle-mute, toggle-deafen, ptt).",
+            )
+        };
+        ui.separator();
+        ui.label(sb("Atalhos no Hyprland", 14.0));
+        ui.label(muted(target_hint, 12.5));
+        egui::Frame::new()
+            .fill(input())
+            .stroke(Stroke::new(1.0, line()))
+            .corner_radius(6)
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(binds).monospace().size(12.5).color(tx()));
+            });
+        ui.label(muted(portal_hint, 12.5));
+        match self.linux.as_ref() {
+            Some(l) if !l.triggers.is_empty() => {
+                let list = l
+                    .triggers
+                    .iter()
+                    .map(|(id, t)| format!("{id} = {t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui.label(muted(format!("Portal ativo: {list}"), 12.5));
+            }
+            Some(l) if l.unavailable.is_some() => {
+                ui.label(muted(
+                    "Portal de atalhos indisponível: use os binds com instscreen ctl acima.",
+                    12.5,
+                ));
+            }
+            _ => {}
+        }
+        if ui.button("Copiar").clicked() {
+            ui.ctx().copy_text(binds.to_string());
+        }
+    }
+
     fn settings_shortcuts_net(&mut self, ui: &mut egui::Ui) {
         ui.label(dt("Atalhos e rede", 22.0));
-        ui.label(muted(
-            "Atalhos globais registrados no Windows e opções avançadas de sinalização.",
-            13.0,
-        ));
+        #[cfg(windows)]
+        let subtitle = "Atalhos globais registrados no Windows e opções avançadas de sinalização.";
+        #[cfg(target_os = "linux")]
+        let subtitle = "Atalhos globais no Wayland/Hyprland e opções avançadas de sinalização.";
+        ui.label(muted(subtitle, 13.0));
         ui.separator();
 
         ui.label(sb("Atalhos globais", 14.0));
@@ -519,30 +613,33 @@ impl App {
             ),
         ];
         egui::Frame::new()
-            .fill(S1)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(s1())
+            .stroke(Stroke::new(1.0, line()))
             .corner_radius(6)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 8.0;
-                for (k, (combo, desc, ok)) in shortcuts.iter().enumerate() {
+                for (k, (combo, desc, active)) in shortcuts.iter().enumerate() {
                     if k > 0 {
                         ui.separator();
                     }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(*combo).monospace().strong().color(ACC_HI));
+                        ui.label(RichText::new(*combo).monospace().strong().color(acc_hi()));
                         ui.label(muted(*desc, 13.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new(if *ok { "Ativo" } else { "Em uso" })
+                                RichText::new(if *active { "Ativo" } else { "Em uso" })
                                     .size(11.5)
-                                    .color(if *ok { OK } else { WARN }),
+                                    .color(if *active { ok() } else { warn() }),
                             );
                         });
                     });
                 }
             });
+
+        #[cfg(target_os = "linux")]
+        self.hyprland_binds(ui);
 
         ui.separator();
         ui.label(sb("Rede e sinalização", 14.0));

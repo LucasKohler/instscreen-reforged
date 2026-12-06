@@ -162,7 +162,13 @@ impl Cipher {
         }
         let nonce = aes_gcm::Nonce::try_from(&sealed[..12]).ok()?;
         self.0
-            .decrypt(&nonce, Payload { msg: &sealed[12..], aad })
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &sealed[12..],
+                    aad,
+                },
+            )
             .ok()
     }
 }
@@ -301,7 +307,9 @@ impl Conn {
         let host = uri
             .host()
             .ok_or_else(|| anyhow!("URL de broker sem host: {url}"))?;
-        let is_tls = uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("wss"));
+        let is_tls = uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("wss"));
         let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
         let addrs: Vec<_> = (host, port)
             .to_socket_addrs()
@@ -325,8 +333,8 @@ impl Conn {
         })?;
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-        let (mut ws, _) = tungstenite::client_tls(req, tcp)
-            .map_err(|e| anyhow!("conectar {url}: {e}"))?;
+        let (mut ws, _) =
+            tungstenite::client_tls(req, tcp).map_err(|e| anyhow!("conectar {url}: {e}"))?;
         set_timeout(&ws, Some(Duration::from_secs(5)));
         let id = format!("is-{:016x}", rand::random::<u64>());
         ws.send(Message::binary(mqtt_connect(&id, 30)))?;
@@ -345,9 +353,7 @@ impl Conn {
             let sub_deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < sub_deadline {
                 match c.read_packet()? {
-                    Some((9, _, body))
-                        if body.len() >= 3 && body[0..2] == pid.to_be_bytes() =>
-                    {
+                    Some((9, _, body)) if body.len() >= 3 && body[0..2] == pid.to_be_bytes() => {
                         if body[2] == 0x80 {
                             bail!("SUBSCRIBE recusado pelo broker");
                         }
@@ -715,7 +721,10 @@ mod tests {
             wire.extend_from_slice(&[0xAA, 0xBB]); // caller header prefix
             c.seal_append(b"hdr", msg, &mut wire);
             assert_eq!(&wire[..2], &[0xAA, 0xBB]);
-            assert!(!c.open_into(b"other", &wire[2..], &mut plain), "AAD is bound");
+            assert!(
+                !c.open_into(b"other", &wire[2..], &mut plain),
+                "AAD is bound"
+            );
             assert!(c.open_into(b"hdr", &wire[2..], &mut plain));
             assert_eq!(plain.as_slice(), msg);
         }
@@ -756,8 +765,14 @@ mod tests {
         assert_ne!(t1, t2, "topic rotates every UTC day");
         assert!(!t1.contains("tok123"), "token never appears in clear");
         let sealed = seal_aad(&k, t1.as_bytes(), b"offer");
-        assert_eq!(open_aad(&k, t1.as_bytes(), &sealed).as_deref(), Some(&b"offer"[..]));
-        assert!(open_aad(&k, t2.as_bytes(), &sealed).is_none(), "wrong topic AAD must fail");
+        assert_eq!(
+            open_aad(&k, t1.as_bytes(), &sealed).as_deref(),
+            Some(&b"offer"[..])
+        );
+        assert!(
+            open_aad(&k, t2.as_bytes(), &sealed).is_none(),
+            "wrong topic AAD must fail"
+        );
         assert!(open(&k, &sealed).is_none(), "missing AAD must fail");
     }
     #[test]

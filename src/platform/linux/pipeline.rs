@@ -1,0 +1,182 @@
+//! Linux video pipeline: capture (NV12 GStreamer frames) -> H.264 encoder, same public API and
+//! semantics as the Windows pipeline. The portable `Preset` lives in `crate::media::pipeline`.
+
+pub(crate) use crate::media::pipeline::*;
+
+use crate::capture::{Capture, CaptureTarget, Source};
+use crate::encoder::{Backend, EncodedFrame, Encoder, EncoderConfig};
+use crate::gpu::{Gpu, fit_size};
+use crate::gst::Frame;
+use crate::media::venc::Override;
+use crate::stats::Stats;
+use anyhow::Result;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+pub struct VideoPipeline {
+    // Field order = drop order: stop capture + heartbeat first, then drain the encoder.
+    capture: Capture,
+    heartbeat: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    pub encoder: Arc<Encoder>,
+    pub stats: Arc<Stats>,
+    pub out_w: u32,
+    pub out_h: u32,
+}
+
+/// Static screen: repeat the last frame at 5 fps (cheap: encoder only, no capture/convert).
+const HEARTBEAT_100NS: i64 = 2_000_000;
+
+impl Drop for VideoPipeline {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(h) = self.heartbeat.take() {
+            h.thread().unpark();
+            let _ = h.join();
+        }
+    }
+}
+
+impl VideoPipeline {
+    pub fn start(
+        gpu: Arc<Gpu>,
+        src: &Source,
+        preset: Preset,
+        cursor: bool,
+        sink: impl FnMut(&EncodedFrame) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_inner(gpu, src, preset, cursor, None, sink)
+    }
+
+    /// `ov`: explicit encoder backend override (tests); `None` honours `INSTSCREEN_ENCODER`.
+    pub(crate) fn start_inner(
+        gpu: Arc<Gpu>,
+        src: &Source,
+        preset: Preset,
+        cursor: bool,
+        ov: Option<Override>,
+        sink: impl FnMut(&EncodedFrame) + Send + 'static,
+    ) -> Result<Self> {
+        let stats = Arc::new(Stats::default());
+        // Portal first: the real size of a portal pick is only known once the user chose.
+        let stream = crate::capture::acquire_stream(src, cursor)?;
+        let (src_w, src_h) = match stream.as_ref().and_then(|s| s.size) {
+            Some(wh) => wh,
+            None => crate::capture::source_size(src)?,
+        };
+        if src_w < 2 || src_h < 2 {
+            anyhow::bail!("A janela está minimizada ou sem tamanho válido.");
+        }
+        let fps = preset.fps.max(1);
+        let (out_w, out_h) = fit_size(src_w, src_h, preset.height.max(2));
+        let cfg = EncoderConfig {
+            width: out_w,
+            height: out_h,
+            fps,
+            bitrate: preset.kbps.saturating_mul(1000),
+        };
+        let st = stats.clone();
+        let mut sink = sink;
+        let on_output = move |f: EncodedFrame| {
+            st.on_encoded(f.data.len(), f.encode_ms, f.keyframe);
+            sink(&f);
+        };
+        let encoder = Arc::new(match ov {
+            Some(ov) => Encoder::start_with(ov, cfg, on_output)?,
+            None => Encoder::start(&gpu, cfg, on_output)?,
+        });
+        let target = CaptureTarget {
+            out_w,
+            out_h,
+            va_memory: matches!(encoder.backend(), Backend::VaApi { .. }),
+        };
+
+        let enc2 = encoder.clone();
+        let st2 = stats.clone();
+        // Last frame: re-sent when the screen is static so new viewers still get a keyframe.
+        type LastFrame = Arc<Mutex<Option<(Frame, i64)>>>;
+        let last: LastFrame = Arc::new(Mutex::new(None));
+        let last_ts = Arc::new(AtomicI64::new(0));
+        let last2 = last.clone();
+        let last_ts2 = last_ts.clone();
+        let mut prio_set = false;
+        let on_frame = Box::new(move |frame: &Frame, t: i64| {
+            if !prio_set {
+                crate::prio::below_normal("Capture");
+                prio_set = true;
+            }
+            st2.captured.fetch_add(1, Relaxed);
+            if frame.info.width() < 2 || frame.info.height() < 2 {
+                return;
+            }
+            last_ts2.store(t, Relaxed);
+            if let Ok(mut l) = last2.lock() {
+                *l = Some((frame.clone(), t));
+            }
+            enc2.push(frame.clone(), t);
+        });
+        let capture = Capture::start(
+            &gpu,
+            src,
+            fps,
+            target,
+            stream,
+            encoder.soft_flag(),
+            on_frame,
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stop2, enc3) = (stop.clone(), encoder.clone());
+        let heartbeat = std::thread::Builder::new()
+            .name("instscreen-heartbeat".into())
+            .spawn(move || {
+                crate::prio::below_normal("Capture");
+                while !stop2.load(Relaxed) {
+                    std::thread::park_timeout(std::time::Duration::from_millis(100));
+                    if stop2.load(Relaxed) {
+                        break;
+                    }
+                    let lt = last_ts.load(Relaxed);
+                    if lt == 0 {
+                        continue;
+                    }
+                    let now = crate::rtc::qpc_now_100ns();
+                    if now - lt <= HEARTBEAT_100NS {
+                        continue;
+                    }
+                    if let Ok(mut g) = last.lock()
+                        && let Some((frame, t)) = g.as_mut()
+                        && now - *t > HEARTBEAT_100NS
+                    {
+                        *t = now;
+                        last_ts.store(now, Relaxed);
+                        enc3.push(frame.clone(), now);
+                    }
+                }
+            })?;
+        Ok(Self {
+            capture,
+            heartbeat: Some(heartbeat),
+            stop,
+            encoder,
+            stats,
+            out_w,
+            out_h,
+        })
+    }
+
+    pub fn set_fps(&self, fps: u32) {
+        self.capture.set_fps(fps);
+    }
+
+    pub fn set_cursor(&self, on: bool) {
+        self.capture.set_cursor(on);
+    }
+
+    pub fn source_closed(&self) -> bool {
+        self.capture.closed.load(Relaxed)
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.encoder.dropped.load(Relaxed)
+    }
+}

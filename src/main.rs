@@ -1,24 +1,16 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
-mod audio;
-mod capture;
-mod clip;
-mod clipboard_img;
 mod community;
 mod companion;
 mod config;
-mod decoder;
 mod discord;
-mod encoder;
 mod files;
-mod gpu;
 mod loadgen;
+mod media;
 mod netcheck;
-mod pipeline;
-mod playback;
+mod platform;
 mod preview;
-mod prio;
 mod relay;
 mod replay;
 mod rtc;
@@ -27,13 +19,90 @@ mod signal;
 mod sounds;
 mod stats;
 mod stun;
-mod thumb;
 mod update;
 mod video;
 mod viewer;
 mod voice;
 mod voice_host;
 mod web_bridge;
+
+// Platform-selected modules: the Windows implementation lives in `src/<name>.rs`, its Linux twin
+// in `src/platform/linux/<name>.rs`. Both re-export the portable parts from `src/media/`, so
+// every `crate::<name>::...` path resolves identically on both targets.
+#[cfg(windows)]
+mod audio;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/audio.rs"]
+mod audio;
+#[cfg(windows)]
+mod capture;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/capture.rs"]
+mod capture;
+#[cfg(windows)]
+mod clip;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/clip.rs"]
+mod clip;
+#[cfg(windows)]
+mod clipboard_img;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/clipboard_img.rs"]
+mod clipboard_img;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/ctl.rs"]
+mod ctl;
+#[cfg(windows)]
+mod decoder;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/decoder.rs"]
+mod decoder;
+#[cfg(windows)]
+mod encoder;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/encoder.rs"]
+mod encoder;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/fileuri.rs"]
+mod fileuri;
+#[cfg(windows)]
+mod gpu;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/gpu.rs"]
+mod gpu;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/gst.rs"]
+mod gst;
+#[cfg(windows)]
+mod pipeline;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/pipeline.rs"]
+mod pipeline;
+#[cfg(windows)]
+mod playback;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/playback.rs"]
+mod playback;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/portal.rs"]
+mod portal;
+#[cfg(windows)]
+mod prio;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/prio.rs"]
+mod prio;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/pw.rs"]
+mod pw;
+#[cfg(windows)]
+mod thumb;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/thumb.rs"]
+mod thumb;
+#[cfg(windows)]
+mod webcam;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/webcam.rs"]
 mod webcam;
 
 #[cfg(test)]
@@ -68,6 +137,7 @@ impl Args {
 }
 
 fn init_com() {
+    #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::System::WinRT::RoInitialize(
             windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
@@ -76,6 +146,11 @@ fn init_com() {
 }
 
 fn pick_source(a: &Args) -> Result<Source> {
+    // Linux: windows are chosen in the portal picker, not by title.
+    #[cfg(target_os = "linux")]
+    if a.get("--window").is_some() {
+        return Ok(capture::portal_window_source());
+    }
     if let Some(title) = a.get("--window") {
         return capture::windows_list()
             .into_iter()
@@ -86,7 +161,6 @@ fn pick_source(a: &Args) -> Result<Source> {
     capture::monitors()
         .into_iter()
         .nth(idx)
-        .map(|(_, s)| s)
         .with_context(|| format!("monitor {idx} não existe"))
 }
 
@@ -110,9 +184,22 @@ fn preset(a: &Args) -> Result<Preset> {
     validate_preset(height, fps, kbps)
 }
 
+#[cfg(target_os = "linux")]
+fn wait_for_pid(pid: u32) {
+    // Same budget as the Windows `WaitForSingleObject(h, 5_000)`: poll until the process is gone.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // SAFETY: signal 0 only checks that the pid exists; nothing is delivered.
+    while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(windows)]
 fn wait_for_pid(pid: u32) {
     use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
             let _ = WaitForSingleObject(h, 5_000);
@@ -215,7 +302,9 @@ fn serve(a: &Args) -> Result<()> {
             audio::AudioMode::default_auto()
         },
         upload_kbps: a.num("--upload-kbps", (app_cfg.upload_mbps * 1000.0) as u32)?,
-        max_peers: a.num("--max-viewers", app_cfg.max_viewers as u32)?.clamp(1, 10) as usize,
+        max_peers: a
+            .num("--max-viewers", app_cfg.max_viewers as u32)?
+            .clamp(1, 10) as usize,
         http_port: http_port as u16,
         relay: if a.flag("--no-internet") {
             None
@@ -472,13 +561,46 @@ fn voice_cli(a: &Args, host: bool) -> Result<()> {
 
 fn list() {
     println!("Monitores:");
-    for (i, (_, s)) in capture::monitors().iter().enumerate() {
+    for (i, s) in capture::monitors().iter().enumerate() {
         println!("  --monitor {i}   {}", s.label());
     }
     println!("Janelas:");
     for s in capture::windows_list() {
         println!("  --window \"{}\"", s.label());
     }
+    #[cfg(target_os = "linux")]
+    {
+        println!("Webcams:");
+        for s in webcam::list() {
+            if let capture::Source::Webcam { name, link } = &s {
+                println!("  {link}   {name}");
+            }
+        }
+        println!("Microfones:");
+        for (id, name) in audio::endpoints(false) {
+            println!("  {id}   {name}");
+        }
+        println!("Saídas de áudio:");
+        for (id, name) in audio::endpoints(true) {
+            println!("  {id}   {name}");
+        }
+        println!("Apps com áudio:");
+        for app in audio::audio_apps() {
+            println!("  {app}");
+        }
+    }
+}
+
+/// `instscreen ctl <cmd...>`: talks to the running instance through its control socket.
+#[cfg(target_os = "linux")]
+fn ctl_main(args: &[String]) -> Result<()> {
+    std::process::exit(ctl::run_cli(args));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ctl_main(_args: &[String]) -> Result<()> {
+    eprintln!("instscreen ctl só está disponível no Linux");
+    std::process::exit(1);
 }
 
 fn main() -> Result<()> {
@@ -502,6 +624,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.0.first().map(|s| s.as_str()) == Some("loadgen") {
+        #[cfg(windows)]
         unsafe {
             use windows::Win32::System::Console::*;
             if GetStdHandle(STD_OUTPUT_HANDLE)
@@ -513,7 +636,14 @@ fn main() -> Result<()> {
         }
         return loadgen::run(args.num("--seconds", 30)? as u64);
     }
+    if args.0.first().map(|s| s.as_str()) == Some("ctl") {
+        return ctl_main(&args.0[1..]);
+    }
     if args.0.is_empty() || args.flag("--gui") {
+        #[cfg(target_os = "linux")]
+        if ctl::forward_to_running(None) {
+            return Ok(());
+        }
         // winit initializes OLE (STA) on this thread itself; capture/encoder threads init their own COM.
         return app::run(None);
     }
@@ -525,11 +655,16 @@ fn main() -> Result<()> {
         } else {
             Some(first.to_string())
         };
+        #[cfg(target_os = "linux")]
+        if ctl::forward_to_running(link.as_deref()) {
+            return Ok(());
+        }
         return app::run(link);
     }
     init_com();
     // GUI-subsystem exe: reattach to the terminal for CLI commands, unless our std handles are
     // already redirected (pipes/files) — attaching would hide them.
+    #[cfg(windows)]
     unsafe {
         use windows::Win32::System::Console::*;
         let redirected = GetStdHandle(STD_OUTPUT_HANDLE)

@@ -1,5 +1,6 @@
-# Builds instscreen.exe and attaches it to a GitHub Release.
-# Usage: git tag v0.1.0 && git push origin v0.1.0
+# Builds instscreen.exe (Windows) and instscreen-linux-x86_64.tar.gz (Linux)
+# and attaches both + SHA256SUMS.txt to a GitHub Release.
+# Usage: git tag v0.10.0 && git push origin v0.10.0
 name: release
 on:
   push:
@@ -10,7 +11,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 jobs:
-  build:
+  build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -31,10 +32,69 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release
+          shared-key: release-windows
           cache-on-failure: true
 
       - run: cargo build --release --locked
-      - run: gh release create "$env:GITHUB_REF_NAME" target/release/instscreen.exe --generate-notes
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: target/release/instscreen.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install system packages
+        run: pacman -Syu --noconfirm --needed base-devel git rustup openssl pkgconf wayland libxkbcommon clang libpipewire gstreamer gst-plugins-base-libs gst-plugins-base gst-plugins-good gst-plugins-bad-libs tar
+
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: |
+          rustup default stable
+          rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux
+          cache-on-failure: true
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Linux tarball
+        run: |
+          mkdir -p dist/instscreen
+          cp target/release/instscreen dist/instscreen/instscreen
+          strip --strip-debug dist/instscreen/instscreen
+          cp packaging/linux/instscreen.desktop dist/instscreen/
+          cp packaging/linux/instscreen.svg dist/instscreen/
+          cp LICENSE dist/instscreen/
+          cp docs/linux.md dist/instscreen/README-linux.md
+          tar -C dist -czf instscreen-linux-x86_64.tar.gz instscreen
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: instscreen-linux-x86_64.tar.gz
+
+  publish:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Compute checksums
+        working-directory: dist
+        run: sha256sum instscreen.exe instscreen-linux-x86_64.tar.gz > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        working-directory: dist
+        run: gh release create "$GITHUB_REF_NAME" instscreen.exe instscreen-linux-x86_64.tar.gz SHA256SUMS.txt --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

@@ -18,14 +18,14 @@
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#1B1E22">
-<meta name="description" content="Compartilhe a tela com os amigos em um link — direto no navegador ou pelo app grátis de código aberto para Windows. Sem conta, sem servidor de vídeo.">
+<meta name="description" content="Compartilhe a tela com os amigos em um link — direto no navegador ou pelo app grátis de código aberto para Windows e Linux (Omarchy/Wayland). Sem conta, sem servidor de vídeo.">
 <link rel="canonical" href="https://instscreen.com.br/">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:site_name" content="instScreen">
 <meta property="og:title" content="instScreen — manda a tela, o jogo continua">
-<meta property="og:description" content="Compartilhe a tela com os amigos em um link — direto no navegador ou pelo app Windows. Sem conta, sem servidor de vídeo.">
+<meta property="og:description" content="Compartilhe a tela com os amigos em um link — direto no navegador ou pelo app para Windows e Linux. Sem conta, sem servidor de vídeo.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://instscreen.com.br/">
 <meta property="og:locale" content="pt_BR">
@@ -35,7 +35,7 @@
 <meta property="og:image:alt" content="instScreen: manda a tela. O jogo continua.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="instScreen — manda a tela, o jogo continua">
-<meta name="twitter:description" content="Compartilhe a tela com os amigos em um link — direto no navegador ou pelo app grátis para Windows.">
+<meta name="twitter:description" content="Compartilhe a tela com os amigos em um link — direto no navegador ou pelo app grátis para Windows e Linux.">
 <meta name="twitter:image" content="https://eduardotai.github.io/instscreen/og.png">
 <style>
 /* tokens: keep in sync with src/app.rs ("Sala de Controle") */
@@ -133,7 +133,7 @@ if (document.documentElement.dataset.mode === "landing") {
       <a class="lp-hide-sm" href="#numeros">Números</a>
       <a class="lp-hide-sm" href="https://github.com/eduardotai/instscreen" rel="noopener">GitHub</a>
       <a class="lp-btn lp-btn-sm" href="transmitir.html">Compartilhar tela</a>
-      <a class="lp-btn lp-btn-primary lp-btn-sm" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Baixar</a>
+      <a class="lp-btn lp-btn-primary lp-btn-sm" data-dl-nav href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Baixar</a>
     </nav>
   </header>
 
@@ -141,20 +141,20 @@ if (document.documentElement.dataset.mode === "landing") {
     <div class="lp-wrap">
       <section class="lp-hero">
         <div>
-          <p class="lp-kicker"><i></i> Grátis · navegador e Windows · código aberto</p>
+          <p class="lp-kicker"><i></i> Grátis · Windows, Linux e navegador · código aberto</p>
           <h1>Manda a tela.<br><em>O jogo continua.</em></h1>
-          <p class="lp-lead">Compartilhe direto no navegador ou pelo app Windows. Link direto, sem conta.</p>
+          <p class="lp-lead">Compartilhe direto no navegador ou pelo app nativo (Windows e Linux). Link direto, sem conta.</p>
           <div class="lp-cta-row">
-            <a class="lp-btn lp-btn-primary lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">
+            <a class="lp-btn lp-btn-primary lp-btn-lg" data-dl-primary href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 4v12M7 11l5 5 5-5"/><path d="M5 20h14"/></svg>
-              Baixar para Windows
+              <span data-dl-label>Baixar para Windows</span>
             </a>
             <a class="lp-btn lp-btn-lg" href="transmitir.html">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6"/><path d="M12 16v4"/></svg>
               Compartilhar no navegador
             </a>
           </div>
-          <p class="lp-cta-note"><strong>.exe</strong> · Windows 10+ · <strong data-release>v0.9.1</strong> · ou sem instalar no navegador · <a href="https://github.com/eduardotai/instscreen" rel="noopener">GitHub</a></p>
+          <p class="lp-cta-note"><strong data-release>v0.10.0</strong> · <a href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Windows (.exe)</a> · <a href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen-linux-x86_64.tar.gz" rel="noopener">Linux (.tar.gz)</a> · <a href="https://github.com/eduardotai/instscreen/blob/master/docs/linux.md" rel="noopener">Guia Omarchy / Arch</a> · <a href="https://github.com/eduardotai/instscreen" rel="noopener">GitHub</a></p>
           <ol class="lp-steps-inline">
             <li class="lp-step"><b>1</b><p>Escolhe a tela</p></li>
             <li class="lp-step"><b>2</b><p>Gera o link</p></li>
@@ -279,7 +279,7 @@ atraso ~40 ms</div>
           <article class="lp-card">
             <div class="lp-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg></div>
             <h3>Sem hook</h3>
-            <p>Captura oficial do Windows. Não toca no jogo.</p>
+            <p>Captura oficial (WGC no Windows, Portal/PipeWire no Linux). Não toca no jogo.</p>
           </article>
         </div>
       </div>
@@ -301,10 +301,11 @@ atraso ~40 ms</div>
     <section class="lp-final">
       <div class="lp-wrap">
         <h2>Compartilha a tela. Manda o link.</h2>
-        <p class="lp-sub">Direto no navegador, sem instalar nada — ou pelo app Windows para jogos pesados.</p>
+        <p class="lp-sub">Direto no navegador, sem instalar nada — ou pelo app nativo (Windows e Linux / Omarchy) para jogos pesados.</p>
         <div class="lp-cta-row">
           <a class="lp-btn lp-btn-primary lp-btn-lg" href="transmitir.html">Compartilhar tela agora</a>
-          <a class="lp-btn lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Baixar <span data-release>v0.9.1</span></a>
+          <a class="lp-btn lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Windows <span data-release>v0.10.0</span></a>
+          <a class="lp-btn lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen-linux-x86_64.tar.gz" rel="noopener">Linux / Omarchy</a>
           <a class="lp-btn lp-btn-lg lp-btn-ghost" href="https://github.com/eduardotai/instscreen" rel="noopener">Ver no GitHub</a>
         </div>
       </div>
@@ -355,7 +356,7 @@ atraso ~40 ms</div>
       <div class="app">
         <span class="mark" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#1C1406" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6"/></svg></span>
         <div>
-          <b>Prefere o app para Windows?</b>
+          <b>Prefere o app nativo (Windows ou Linux)?</b>
           <span>Menos atraso e tela cheia sem o navegador. Baixe o instScreen, abra <b style="display:inline">Assistir</b> e cole este mesmo link.</span>
           <div class="row">
             <a class="btn" href="https://github.com/eduardotai/instscreen/releases/latest" target="_blank" rel="noopener">Baixar o app</a>
@@ -696,6 +697,16 @@ let idle; $("stage").onmousemove = () => { $("stage").classList.remove("idle"); 
 </script>
 <script>
 if (document.documentElement.dataset.mode === "landing") {
+  var isLinuxDesktop = /Linux/i.test(navigator.userAgent || "") && !/Android/i.test(navigator.userAgent || "");
+  if (isLinuxDesktop) {
+    var linuxUrl = "https://github.com/eduardotai/instscreen/releases/latest/download/instscreen-linux-x86_64.tar.gz";
+    var dlPrimary = document.querySelector("[data-dl-primary]");
+    var dlLabel = document.querySelector("[data-dl-label]");
+    var dlNav = document.querySelector("[data-dl-nav]");
+    if (dlPrimary) dlPrimary.href = linuxUrl;
+    if (dlLabel) dlLabel.textContent = "Baixar para Linux";
+    if (dlNav) dlNav.href = linuxUrl;
+  }
   fetch("https://api.github.com/repos/eduardotai/instscreen/releases/latest")
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (d) {

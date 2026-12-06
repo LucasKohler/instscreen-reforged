@@ -1,0 +1,16 @@
+# AGENTS.md — instscreen
+
+## What this repo is
+`instscreen` is a Rust (Edition 2024) desktop screen-sharing app (`eframe`, `str0m` WebRTC, `rusty-opus`) paired with a browser viewer in `web/` (published to GitHub Pages).
+
+## Platform constraints (Omarchy / Arch Linux)
+- Linux is a native build target on this branch: `cargo clippy` / `cargo test` run locally. Windows keeps `str0m` with `wincrypto` (`windows-latest`, `lld-link`, `instscreen.exe`); never try to compile `wincrypto` on Linux.
+- Module layout: Windows twin `src/x.rs`, Linux twin `src/platform/linux/x.rs` (selected in `main.rs` via `#[cfg(...)] #[path]`), pure shared items in `src/media/`, small per-OS pieces in `src/platform/{clock,paths,secret}.rs`. Keep the public API of both twins identical.
+- Never enable tray-icon's `libappindicator`/GTK on Linux (ksni only); `just gtk-guard` enforces it.
+- Toolchain is pinned via `rust-toolchain.toml` (Edition 2024 needs Rust >= 1.85).
+
+## Verification
+- Run `just verify` before declaring any change complete (fmt, clippy, tests, web tests, gtk-guard). `just doctor` checks the local toolchain.
+- `cfg(windows)` code is type-checked locally with `just clippy-windows` (needs `rustup target add x86_64-pc-windows-msvc`).
+- Windows CI still runs clippy + tests on `windows-latest`, plus a Linux job; after pushing a PR branch, monitor with `just ci-watch` (`gh run watch`).
+- For `web/` UI changes, inspect visually with `omarchy agent look page`.

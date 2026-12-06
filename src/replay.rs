@@ -104,12 +104,7 @@ impl ReplayBuffer {
 
 /// Default clip output directory: `%USERPROFILE%\Videos\instScreen` (fallback `%APPDATA%\instScreen\clips`).
 pub fn clip_output_path() -> PathBuf {
-    let base = std::env::var_os("USERPROFILE")
-        .map(|u| PathBuf::from(u).join("Videos").join("instScreen"))
-        .or_else(|| {
-            std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("instScreen").join("clips"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base = crate::platform::paths::video_dir();
     let ts = crate::community::now_secs();
     base.join(format!("instScreen-clip-{ts}.mp4"))
 }

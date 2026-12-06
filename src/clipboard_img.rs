@@ -5,11 +5,12 @@
 //!   fallback when `egui-winit` swallows Ctrl+V without emitting `Paste` or `PasteImage`.
 //! - Decodes a local image file to `egui::ColorImage` for right-click "Copiar imagem" in chat.
 
+pub(crate) use crate::media::clipboard_img::*;
+
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use eframe::egui::ColorImage;
@@ -46,32 +47,11 @@ unsafe extern "system" {
     fn DragQueryFileW(hdrop: *mut c_void, ifile: u32, lpszfile: *mut u16, cch: u32) -> u32;
 }
 
-/// Content read directly from the Windows clipboard.
-pub enum ClipboardPayload {
-    /// Existing files copied from Windows Explorer (`CF_HDROP`).
-    Files(Vec<PathBuf>),
-    /// PNG bytes (either directly from the `"PNG"` clipboard format or converted from DIB/DIBV5).
-    ImagePng(Vec<u8>),
-}
-
-/// Generates a unique filename for a pasted clipboard image.
-pub fn paste_image_name() -> String {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let ts = crate::community::now_secs();
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    if n == 0 {
-        format!("imagem-{ts}.png")
-    } else {
-        format!("imagem-{ts}-{n}.png")
-    }
-}
-
 /// Fast non-locking check: does the Windows clipboard currently hold a file list or image?
 pub fn has_clipboard_media() -> bool {
     unsafe {
         IsClipboardFormatAvailable(CF_HDROP) != 0
-            || png_clipboard_format()
-                .is_some_and(|fmt| IsClipboardFormatAvailable(fmt) != 0)
+            || png_clipboard_format().is_some_and(|fmt| IsClipboardFormatAvailable(fmt) != 0)
             || IsClipboardFormatAvailable(CF_DIBV5) != 0
             || IsClipboardFormatAvailable(CF_DIB) != 0
     }
@@ -336,11 +316,7 @@ fn bmp_to_png(bmp: &[u8]) -> Option<Vec<u8>> {
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let in_stream: IStream = SHCreateMemStream(Some(bmp))?;
         let dec = factory
-            .CreateDecoderFromStream(
-                &in_stream,
-                std::ptr::null(),
-                WICDecodeMetadataCacheOnLoad,
-            )
+            .CreateDecoderFromStream(&in_stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
             .ok()?;
         let frame = dec.GetFrame(0).ok()?;
 
@@ -408,10 +384,8 @@ mod tests {
         let png = encode_color_image_png(&img).expect("PNG encoding should succeed");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        let tmp = std::env::temp_dir().join(format!(
-            "instscreen-clip-test-{}.png",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("instscreen-clip-test-{}.png", std::process::id()));
         std::fs::write(&tmp, &png).unwrap();
         let decoded = decode_file_to_color_image(&tmp).expect("PNG decode should succeed");
         let _ = std::fs::remove_file(&tmp);
