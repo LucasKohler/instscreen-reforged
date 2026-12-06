@@ -69,11 +69,11 @@ doctor:
     req "openssl (pkg-config)" pkg-config --exists openssl
     req "c++ compiler" c++ --version
     req "node" node --version
-    echo "--- informational, needed from Wave 2/3 ---"
-    opt "clang" "needed from Wave 2/3" clang --version
-    opt "libpipewire-0.3" "needed from Wave 2/3" pkg-config --exists libpipewire-0.3
-    opt "gstreamer-1.0" "needed from Wave 2/3" pkg-config --exists gstreamer-1.0
-    opt "gst vah264enc" "needed from Wave 2/3" gst-inspect-1.0 vah264enc
-    opt "vainfo" "needed from Wave 2/3" vainfo
+    req "clang (bindgen for pipewire)" clang --version
+    req "libpipewire-0.3" pkg-config --exists libpipewire-0.3
+    echo "--- informational, needed from Wave 3 ---"
+    opt "gstreamer-1.0" "needed from Wave 3" pkg-config --exists gstreamer-1.0
+    opt "gst vah264enc" "needed from Wave 3" gst-inspect-1.0 vah264enc
+    opt "vainfo" "needed from Wave 3" vainfo
     if [ $fail -ne 0 ]; then echo "doctor: a required tool is missing"; exit 1; fi
     echo "doctor: all required tools present"

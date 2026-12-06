@@ -68,6 +68,7 @@ features = [
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 tray-icon = { version = "0.27.0", default-features = false, features = ["ksni"] }
 libc = "0.2"
+pipewire = { version = "0.10.1", features = ["v0_3_49"] }
 dirs = "6"
 openh264 = "0.9.10"
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }

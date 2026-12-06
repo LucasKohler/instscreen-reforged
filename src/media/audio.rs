@@ -118,10 +118,24 @@ pub(crate) fn adopted_in(
     fake
 }
 
+/// Process names of Discord and its common clients (matched case-insensitively).
+#[cfg(windows)]
+const DISCORD_PROCESSES: &[&str] = &["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"];
+#[cfg(target_os = "linux")]
+const DISCORD_PROCESSES: &[&str] = &[
+    "discord",
+    "DiscordPTB",
+    "DiscordCanary",
+    "vesktop",
+    "equibop",
+    "legcord",
+    "armcord",
+    "dorion",
+    "webcord",
+];
+
 pub fn discord_pid() -> Option<u32> {
-    ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"]
-        .iter()
-        .find_map(|e| root_pid(e))
+    DISCORD_PROCESSES.iter().find_map(|e| root_pid(e))
 }
 
 /// Chosen voice devices (endpoint ids; empty = Windows default). Read each time a device opens.

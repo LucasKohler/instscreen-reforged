@@ -88,6 +88,9 @@ mod prio;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux/prio.rs"]
 mod prio;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/pw.rs"]
+mod pw;
 #[cfg(windows)]
 mod thumb;
 #[cfg(target_os = "linux")]
@@ -556,6 +559,21 @@ fn list() {
     println!("Janelas:");
     for s in capture::windows_list() {
         println!("  --window \"{}\"", s.label());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        println!("Microfones:");
+        for (id, name) in audio::endpoints(false) {
+            println!("  {id}   {name}");
+        }
+        println!("Saídas de áudio:");
+        for (id, name) in audio::endpoints(true) {
+            println!("  {id}   {name}");
+        }
+        println!("Apps com áudio:");
+        for app in audio::audio_apps() {
+            println!("  {app}");
+        }
     }
 }
 

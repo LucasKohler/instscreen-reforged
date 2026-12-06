@@ -818,14 +818,22 @@ impl App {
             .filter(|w| w.label() != TITLE)
             .collect();
         self.webcams = crate::webcam::list();
-        let mut apps: Vec<String> = audio::processes()
-            .into_iter()
-            .map(|(_, _, n)| n)
-            .filter(|n| is_app_process(n))
-            .collect();
-        apps.sort_by_key(|a| a.to_lowercase());
-        apps.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        self.apps = apps;
+        #[cfg(windows)]
+        {
+            let mut apps: Vec<String> = audio::processes()
+                .into_iter()
+                .map(|(_, _, n)| n)
+                .filter(|n| is_app_process(n))
+                .collect();
+            apps.sort_by_key(|a| a.to_lowercase());
+            apps.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            self.apps = apps;
+        }
+        // Linux: apps that currently play audio (PipeWire streams), already sorted and distinct.
+        #[cfg(target_os = "linux")]
+        {
+            self.apps = audio::audio_apps();
+        }
         self.discord = audio::discord_pid().is_some();
     }
 

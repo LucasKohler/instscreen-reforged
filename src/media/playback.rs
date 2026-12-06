@@ -11,7 +11,6 @@ use super::audio::RATE;
 /// Interleaved stereo samples per millisecond.
 pub(crate) const PER_MS: usize = RATE as usize * 2 / 1000;
 
-#[cfg_attr(target_os = "linux", allow(dead_code))] // constructed by the Windows backend; Linux backend comes later
 #[derive(Clone, Copy)]
 pub struct Tuning {
     pub target_ms: usize,

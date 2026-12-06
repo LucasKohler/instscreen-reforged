@@ -8,8 +8,12 @@ pub mod clip;
 pub mod clipboard_img;
 pub mod decoder;
 pub mod encoder;
+#[cfg(target_os = "linux")]
+pub mod frames;
 pub mod gpu;
 pub mod pipeline;
 pub mod playback;
+#[cfg(target_os = "linux")]
+pub mod pwmatch;
 pub mod thumb;
 pub mod webcam;

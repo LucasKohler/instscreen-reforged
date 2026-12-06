@@ -11,7 +11,12 @@ use crate::audio;
 
 /// One app whose sound goes on the stream (its process tree), checked first.
 pub(super) fn app_audio(exe: &str) -> Result<(u32, String), String> {
+    #[cfg(windows)]
     let pid = audio::root_pid(exe).ok_or(format!("{exe} não está aberto."))?;
+    // Linux: the picker lists PipeWire stream names, which can differ from the /proc process name
+    // (flatpak, wrappers), so a missing process is not an error: pid 0 means "match by name".
+    #[cfg(target_os = "linux")]
+    let pid = audio::root_pid(exe).unwrap_or(0);
     let fake = audio::adopted(pid);
     if !fake.is_empty() {
         return Err(format!(
@@ -23,16 +28,11 @@ pub(super) fn app_audio(exe: &str) -> Result<(u32, String), String> {
     Ok((pid, exe.trim_end_matches(".exe").to_string()))
 }
 
-/// Is this process name a candidate for "audio of one app"? Windows: user-facing `.exe`s, not
-/// shell/service processes. Linux: any named process.
+/// Is this process name a candidate for "audio of one app"? User-facing `.exe`s, not
+/// shell/service processes. (Linux lists PipeWire app streams instead: `audio::audio_apps`.)
 #[cfg(windows)]
 pub(super) fn is_app_process(n: &str) -> bool {
     n.to_lowercase().ends_with(".exe") && !is_system_process(n)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn is_app_process(n: &str) -> bool {
-    !n.is_empty()
 }
 
 /// Windows shell/service processes that are never a useful audio source.

@@ -80,7 +80,7 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install system packages
-        run: pacman -Syu --noconfirm --needed base-devel git rustup openssl pkgconf nodejs wayland libxkbcommon
+        run: pacman -Syu --noconfirm --needed base-devel git rustup openssl pkgconf nodejs wayland libxkbcommon clang libpipewire
 
       - uses: actions/checkout@v7
 

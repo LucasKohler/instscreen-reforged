@@ -1861,11 +1861,46 @@ fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
     device_mic_loop(sh, &mut tx, &stopped)
 }
 
-/// Linux microphone capture is not implemented yet: the caller shows it as a missing microphone
-/// and stays in listen-only mode.
+/// Linux microphone: a PipeWire capture stream (mono, 48 kHz) on its own thread delivers exact
+/// 10 ms frames; this loop forwards them to the sender. The chosen `MIC_DEVICE` (a `node.name`)
+/// becomes the stream's target, empty means the default source. Any start failure (no daemon,
+/// no source) is an `Err`, which the caller shows as "Microfone indisponível (só ouvindo)".
 #[cfg(target_os = "linux")]
-fn device_mic_loop(_sh: &Shared, _tx: &mut Sender, _stopped: &dyn Fn() -> bool) -> Result<()> {
-    anyhow::bail!("nenhum microfone encontrado (captura indisponível no Linux, ainda)")
+fn device_mic_loop(sh: &Shared, tx: &mut Sender, stopped: &dyn Fn() -> bool) -> Result<()> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let target = crate::audio::MIC_DEVICE
+        .lock()
+        .ok()
+        .map(|d| d.clone())
+        .filter(|d| !d.is_empty());
+    let tap = crate::pw::start_capture(crate::pw::CaptureSpec {
+        node_name: "instscreen-mic",
+        role: "Communication",
+        channels: 1,
+        frame_samples: FRAME,
+        out_channels: 1,
+        target,
+        capture_sink: false,
+        link: None,
+    })
+    .context("nenhum microfone encontrado")?;
+    while !stopped() {
+        match tap.recv_timeout(Duration::from_millis(100)) {
+            Ok(frame) => {
+                tx.frame(sh, &frame)?;
+                tap.recycle(frame);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if tap.is_dead() {
+                    return Err(anyhow!("o microfone foi desconectado (PipeWire encerrou)"));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(anyhow!("a captura do microfone encerrou"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
