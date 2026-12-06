@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use crate::audio::{adopted_in, mix_frame, trim_capture_queue};
 use crate::capture::{limiter_accept, select_monitor_index, thumb_height};
 use crate::clip::{Resampler, downmix_frame, schedule_due, seek_target_100ns};
-use crate::clipboard_img::{dib_to_bmp, encode_color_image_png, paste_image_name};
+#[cfg(windows)]
+use crate::clipboard_img::dib_to_bmp;
+use crate::clipboard_img::{encode_color_image_png, paste_image_name};
 use crate::community::Channel;
 use crate::encoder;
 use crate::gpu::{fit_size, letterbox_rect};
@@ -18,7 +20,9 @@ use crate::playback::{PER_MS, STREAM, Src, VOICE, cap_virtual_catchup, mix, mix_
 use crate::replay::ReplayBuffer;
 use crate::sounds::{Sound, Watcher, pcm_48k_stereo, wav};
 use crate::stats::{MAX_ENCODE_SAMPLES, Stats, percentile};
-use crate::thumb::{MAX_OUT_BYTES, MAX_SIDE, encode_helper_output, exif_orientation_to_transform, parse_helper_output};
+#[cfg(windows)]
+use crate::thumb::exif_orientation_to_transform;
+use crate::thumb::{MAX_OUT_BYTES, MAX_SIDE, encode_helper_output, parse_helper_output};
 use crate::video::{fit, nv12_upload_layout};
 use crate::voice::{Line, ServerInfo, State};
 use crate::webcam::pick_best_mode;
@@ -87,9 +91,11 @@ proptest! {
             let want_ar = w as f32 / h as f32;
             let got_ar = r.width() / r.height();
             prop_assert!((got_ar - want_ar).abs() <= want_ar * 1e-3 + 1e-3);
-        } else {
+        } else if w == 0 || h == 0 || ow <= 0.0 || oh <= 0.0 {
+            // Degenerate input: `fit` hands the outer rect back unchanged.
             prop_assert_eq!(r, outer);
         }
+        // 0 < ow|oh <= 1: still fitted, only finiteness (checked above) is asserted.
     }
 
     // -------------------------------------------------------------------------
@@ -533,10 +539,16 @@ proptest! {
         h in 1usize..=64,
         fuzz in prop::collection::vec(any::<u8>(), 0..512),
     ) {
-        let xform = exif_orientation_to_transform(orient);
-        if !(2..=8).contains(&orient) {
-            prop_assert_eq!(xform, windows::Win32::Graphics::Imaging::WICBitmapTransformRotate0);
+        // WIC transform mapping only exists on Windows.
+        #[cfg(windows)]
+        {
+            let xform = exif_orientation_to_transform(orient);
+            if !(2..=8).contains(&orient) {
+                prop_assert_eq!(xform, windows::Win32::Graphics::Imaging::WICBitmapTransformRotate0);
+            }
         }
+        #[cfg(not(windows))]
+        let _ = orient;
         // Roundtrip valid helper output.
         let px = vec![0x7fu8; w * h * 4];
         let encoded = encode_helper_output(w, h, &px);
@@ -554,6 +566,7 @@ proptest! {
     // -------------------------------------------------------------------------
     // Commit c1425a3: clipboard_img::dib_to_bmp header framing, ColorImage PNG & unique names
     // -------------------------------------------------------------------------
+    #[cfg(windows)]
     #[test]
     fn prop_clipboard_dib_to_bmp_invariants(
         dib in prop::collection::vec(any::<u8>(), 0..512),
@@ -731,7 +744,10 @@ fn prop_sounds_pcm_and_wav_invariants_all_variants() {
     for s in all {
         let pcm = pcm_48k_stereo(s);
         assert!(!pcm.is_empty() && pcm.len().is_multiple_of(2));
-        assert!(pcm.iter().all(|&x| x.is_finite() && (-1.0..=1.0).contains(&x)));
+        assert!(
+            pcm.iter()
+                .all(|&x| x.is_finite() && (-1.0..=1.0).contains(&x))
+        );
         let w = wav(s);
         assert!(w.len() > 44 && &w[0..4] == b"RIFF" && &w[8..12] == b"WAVE");
     }

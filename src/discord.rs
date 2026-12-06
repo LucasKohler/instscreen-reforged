@@ -110,7 +110,13 @@ fn get(local: Option<SocketAddr>, token: &str, path: &str) -> Result<(u16, Value
         let raw = match local {
             None => {
                 let mut tls = connect_tls("discord.com", Duration::from_secs(30))?;
-                exchange(&mut tls, "discord.com", Some(token), &api_path, 16 * 1024 * 1024)?
+                exchange(
+                    &mut tls,
+                    "discord.com",
+                    Some(token),
+                    &api_path,
+                    16 * 1024 * 1024,
+                )?
             }
             Some(a) => exchange(
                 &mut TcpStream::connect_timeout(&a, Duration::from_secs(5))?,
@@ -153,10 +159,8 @@ fn parse_cdn_url(url: &str, allow_local: bool) -> Option<(String, String)> {
         return None;
     }
     let host = authority.split(':').next()?.to_ascii_lowercase();
-    let allowed = matches!(
-        host.as_str(),
-        "cdn.discordapp.com" | "media.discordapp.net"
-    ) || (allow_local && matches!(host.as_str(), "127.0.0.1" | "localhost"));
+    let allowed = matches!(host.as_str(), "cdn.discordapp.com" | "media.discordapp.net")
+        || (allow_local && matches!(host.as_str(), "127.0.0.1" | "localhost"));
     allowed.then(|| (host, path.to_string()))
 }
 
@@ -197,8 +201,7 @@ pub(crate) fn parse_http(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
     let mut body = &raw[split + 4..];
     let is_chunked = head.lines().any(|l| {
         l.split_once(':').is_some_and(|(k, v)| {
-            k.trim() == "transfer-encoding"
-                && v.split(',').any(|t| t.trim() == "chunked")
+            k.trim() == "transfer-encoding" && v.split(',').any(|t| t.trim() == "chunked")
         })
     });
     if !is_chunked {
@@ -506,7 +509,10 @@ mod tests {
             "attachments": [{"url": "https://cdn.discordapp.com/x.png", "filename": "x.png", "size": 42}]
         });
         let p = message(&m).unwrap();
-        assert_eq!((p.author.as_str(), p.name.as_str(), p.text.as_str()), ("9", "Bia", "oi"));
+        assert_eq!(
+            (p.author.as_str(), p.name.as_str(), p.text.as_str()),
+            ("9", "Bia", "oi")
+        );
         assert_eq!(p.attachments.len(), 1);
         assert_eq!(p.attachments[0].name, "x.png");
         let empty_gn = serde_json::json!({
@@ -514,10 +520,15 @@ mod tests {
             "attachments": []
         });
         let p2 = message(&empty_gn).unwrap();
-        assert_eq!((p2.author.as_str(), p2.name.as_str(), p2.text.as_str()), ("9", "bia", "oi"));
+        assert_eq!(
+            (p2.author.as_str(), p2.name.as_str(), p2.text.as_str()),
+            ("9", "bia", "oi")
+        );
         assert!(message(&serde_json::json!({"type": 7, "content": "entrou"})).is_none());
         assert!(parse_cdn_url("https://cdn.discordapp.com/attachments/1/2/a.png", false).is_some());
-        assert!(parse_cdn_url("https://media.discordapp.net/attachments/1/2/a.png", false).is_some());
+        assert!(
+            parse_cdn_url("https://media.discordapp.net/attachments/1/2/a.png", false).is_some()
+        );
         assert!(parse_cdn_url("https://evil.example/a.png", false).is_none());
         assert!(parse_cdn_url("http://cdn.discordapp.com/a.png", false).is_none());
         let parts = chunks(&"a\"".repeat(500));

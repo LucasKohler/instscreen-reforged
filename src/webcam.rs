@@ -1,6 +1,8 @@
 //! Webcam as a stream source: Media Foundation's Source Reader hands RGB32 frames that we upload
 //! into one BGRA texture, so the rest of the pipeline (convert + encode) is the same as for WGC.
 
+pub(crate) use crate::media::webcam::*;
+
 use anyhow::{Context, Result, anyhow};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
@@ -80,22 +82,6 @@ fn open(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
             r => return r,
         }
     }
-}
-
-/// Picks the largest webcam mode up to 1080p (then highest fps), or the smallest mode if all exceed 1080p.
-pub(crate) fn pick_best_mode(modes: &[(u64, u32)]) -> Option<usize> {
-    let mut best_hd: Option<((u64, u32), usize)> = None;
-    let mut smallest: Option<((u64, u32), usize)> = None;
-    for (idx, &(area, fps)) in modes.iter().enumerate() {
-        if area <= 1920 * 1080 {
-            if best_hd.as_ref().is_none_or(|(k, _)| (area, fps) > *k) {
-                best_hd = Some(((area, fps), idx));
-            }
-        } else if smallest.as_ref().is_none_or(|(k, _)| area < k.0) {
-            smallest = Some(((area, fps), idx));
-        }
-    }
-    best_hd.or(smallest).map(|(_, idx)| idx)
 }
 
 /// Opens the camera at its largest mode up to 1080p (then highest fps), delivering RGB32.

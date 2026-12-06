@@ -301,7 +301,7 @@ impl App {
                     for c in &channels {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(if c.voice { "\u{E767}" } else { "#" })
+                                RichText::new(if c.voice { gl("\u{E767}") } else { "#".into() })
                                     .family(if c.voice {
                                         icons()
                                     } else {

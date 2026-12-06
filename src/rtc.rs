@@ -4,10 +4,11 @@
 use anyhow::{Context, Result, anyhow, bail};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::ops::Deref;
+#[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use str0m::bwe::BweKind;
 use str0m::change::SdpOffer;
@@ -55,6 +56,7 @@ impl Drop for PacketBuf {
 /// Tunes a Windows UDP socket for low-latency high-throughput media:
 /// 1. Expands `SO_SNDBUF`/`SO_RCVBUF` so IDR keyframes and multi-peer bursts never drop in the kernel.
 /// 2. Disables `SIO_UDP_CONNRESET` so an ICMP Port Unreachable from one peer never aborts `recv_from`.
+#[cfg(windows)]
 pub(crate) fn tune_udp_socket(sock: &UdpSocket, buf_bytes: i32) {
     #[link(name = "ws2_32")]
     unsafe extern "system" {
@@ -108,6 +110,27 @@ pub(crate) fn tune_udp_socket(sock: &UdpSocket, buf_bytes: i32) {
     }
 }
 
+/// Linux twin of the Windows tuning: enlarges `SO_SNDBUF`/`SO_RCVBUF` (the kernel clamps to
+/// `net.core.wmem_max`/`rmem_max`, which is fine). There is no `SIO_UDP_CONNRESET` equivalent to
+/// disable: Linux only reports ICMP errors on *connected* UDP sockets, and ours are unconnected,
+/// so a peer's Port Unreachable never aborts `recv_from`.
+#[cfg(target_os = "linux")]
+pub(crate) fn tune_udp_socket(sock: &UdpSocket, buf_bytes: i32) {
+    use std::os::fd::AsRawFd;
+    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        // SAFETY: valid fd borrowed from `sock`; the option value is a live i32 of the stated size.
+        unsafe {
+            let _ = libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&buf_bytes as *const i32).cast(),
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct PeerInfo {
     pub id: u64,
@@ -128,6 +151,8 @@ enum Msg {
         dest: SocketAddr,
     },
     Video(Arc<[u8]>, i64, bool),
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    // fed by the audio capture backend; Linux one comes later
     Audio(Arc<[u8]>, u64),
     Close,
 }
@@ -367,6 +392,7 @@ impl Hub {
     }
 
     /// Opus packet; `rtp_time` in 48 kHz units.
+    #[cfg_attr(target_os = "linux", allow(dead_code))] // fed by the audio capture backend; Linux one comes later
     pub fn send_audio(&self, data: &[u8], rtp_time: u64) {
         if self.peer_count.load(Relaxed) == 0 {
             return;
@@ -501,8 +527,7 @@ pub fn gather_candidates(rtc: &mut Rtc) -> Result<Vec<UdpSocket>> {
                     if local.is_ipv4() && !is_private_or_cgnat(local.ip()).0 {
                         return None;
                     }
-                    crate::stun::public_addr(s, Duration::from_millis(1500))
-                        .filter(|p| *p != local)
+                    crate::stun::public_addr(s, Duration::from_millis(1500)).filter(|p| *p != local)
                 })
             })
             .collect();
@@ -618,11 +643,7 @@ pub fn admission(n: usize, max: usize, upload: u32) -> Option<String> {
 /// Local-only connection log for METRICS M2.1 (success rate in real use). No names, no IPs (N9).
 fn log_connection(connected: bool, route: &str, dur: Duration) {
     use std::io::Write;
-    let Some(dir) =
-        std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("instScreen"))
-    else {
-        return;
-    };
+    let dir = crate::platform::paths::data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("connections.csv");
     let new = !path.exists();
@@ -702,7 +723,11 @@ fn bind_sockets() -> Result<Vec<UdpSocket>> {
             primary.push(ip);
         }
     }
-    let ips = if primary.is_empty() { fallback } else { primary };
+    let ips = if primary.is_empty() {
+        fallback
+    } else {
+        primary
+    };
     let mut out = Vec::new();
     for ip in ips {
         if let Ok(s) = UdpSocket::bind(SocketAddr::new(ip, 0)) {
@@ -742,21 +767,9 @@ impl QpcClock {
     }
 }
 
+/// Monotonic capture/pacing clock in 100 ns units (QPC on Windows, CLOCK_MONOTONIC on Linux).
 pub fn qpc_now_100ns() -> i64 {
-    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    static FREQ: OnceLock<i64> = OnceLock::new();
-    let f = *FREQ.get_or_init(|| {
-        let mut freq = 0i64;
-        unsafe {
-            let _ = QueryPerformanceFrequency(&mut freq);
-        }
-        freq.max(1)
-    });
-    let mut c = 0i64;
-    unsafe {
-        let _ = QueryPerformanceCounter(&mut c);
-    }
-    (c as i128 * 10_000_000 / f as i128) as i64
+    crate::platform::clock::now_100ns()
 }
 
 pub(crate) fn pick_pt(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
@@ -774,9 +787,10 @@ pub(crate) fn pick_pt(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
             }
             // Our stream is Baseline: prefer a constrained-baseline / baseline profile.
             if let Some(pl) = s.format.profile_level_id
-                && pl >> 16 == 0x42 {
-                    score += 1;
-                }
+                && pl >> 16 == 0x42
+            {
+                score += 1;
+            }
         }
         if best.map(|(b, _)| score > b).unwrap_or(true) {
             best = Some((score, p.pt()));
@@ -877,7 +891,9 @@ fn run_peer(
         if disconnected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(4)) {
             bail!("conexão perdida");
         }
-        if connected && needs_kf.swap(false, Relaxed) && last_kf.elapsed() > Duration::from_millis(500)
+        if connected
+            && needs_kf.swap(false, Relaxed)
+            && last_kf.elapsed() > Duration::from_millis(500)
         {
             last_kf = Instant::now();
             on_keyframe();
@@ -1015,6 +1031,20 @@ pub fn route_label(local: SocketAddr, remote: SocketAddr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Proves the crypto provider selected for this platform (`wincrypto` on Windows,
+    /// `rust-crypto` on Linux) is wired up: building an `Rtc` and an SDP offer needs the DTLS
+    /// certificate, which panics at runtime when no provider feature matches the OS.
+    #[test]
+    fn str0m_rtc_constructs_with_crypto_provider() {
+        let mut rtc = RtcConfig::new().build(Instant::now());
+        let mut api = rtc.sdp_api();
+        api.add_channel("probe".into());
+        let (offer, _pending) = api.apply().expect("a data-channel offer");
+        let json = serde_json::to_string(&offer).unwrap();
+        assert!(json.contains("fingerprint"), "{json}");
+    }
+
     #[test]
     fn bitrate_rule() {
         assert_eq!(target_kbps(6000, &[], 0, 0), 6000);

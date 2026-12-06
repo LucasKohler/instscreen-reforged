@@ -18,7 +18,9 @@ pub(crate) mod widgets;
 use crate::sounds::Sound;
 use anyhow::Result;
 use eframe::egui::{self, Color32, Margin, RichText, Sense, Stroke, vec2};
+#[cfg(windows)]
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+#[cfg(windows)]
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -49,9 +51,14 @@ pub const TITLE: &str = "instScreen";
 
 enum Cmd {
     Toggle,
+    // The next four come from the Windows global hotkeys; Linux gets them with the portal (Wave 1).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     SmartShare,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     ToggleMute,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     ToggleDeaf,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     SaveReplay,
     Show,
     Quit,
@@ -130,6 +137,7 @@ pub struct App {
     tray: Option<TrayIcon>,
     tray_live: bool,
     toggle_item: MenuItem,
+    #[cfg(windows)]
     _hotkeys: Option<GlobalHotKeyManager>,
     pub(super) hotkey_ok: bool,
     /// Per-hotkey registration status: [L (live), G (game), M (mute), D (deafen), R (replay)].
@@ -278,10 +286,9 @@ impl PasteTracker {
         for ev in events {
             match ev {
                 egui::Event::PasteImage(img) => {
-                    if self
-                        .last_img_at
-                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(350))
-                    {
+                    if self.last_img_at.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= Duration::from_millis(350)
+                    }) {
                         pasted_images.push(img.clone());
                         self.last_img_at = Some(now);
                     }
@@ -490,54 +497,61 @@ impl App {
         }));
 
         // Global hotkeys (D10 + Squad Room voice + Smart Game Share + Instant Replay).
-        let hk_live = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
-        let hk_game = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyG);
-        let hk_mute = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
-        let hk_deaf = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
-        let hk_clip = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
-        let manager = GlobalHotKeyManager::new().ok();
-        let hotkey_status = manager
-            .as_ref()
-            .map(|m| {
-                [
-                    m.register(hk_live).is_ok(),
-                    m.register(hk_game).is_ok(),
-                    m.register(hk_mute).is_ok(),
-                    m.register(hk_deaf).is_ok(),
-                    m.register(hk_clip).is_ok(),
-                ]
-            })
-            .unwrap_or([false; 5]);
-        let hotkey_ok = hotkey_status[0];
-        let ids_hk = (
-            hk_live.id(),
-            hk_game.id(),
-            hk_mute.id(),
-            hk_deaf.id(),
-            hk_clip.id(),
-        );
+        // Windows only for now: `global-hotkey` is X11-only on Linux (Wave 1: GlobalShortcuts portal).
         let (t4, c4) = (tx.clone(), ctx.clone());
-        let (t3, c3) = (tx, ctx);
-        GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-            if e.state != HotKeyState::Pressed {
-                return;
-            }
-            let cmd = if e.id == ids_hk.0 {
-                Cmd::Toggle
-            } else if e.id == ids_hk.1 {
-                Cmd::SmartShare
-            } else if e.id == ids_hk.2 {
-                Cmd::ToggleMute
-            } else if e.id == ids_hk.3 {
-                Cmd::ToggleDeaf
-            } else if e.id == ids_hk.4 {
-                Cmd::SaveReplay
-            } else {
-                return;
-            };
-            let _ = t3.send(cmd);
-            c3.request_repaint();
-        }));
+        #[cfg(windows)]
+        let (manager, hotkey_status) = {
+            let (t3, c3) = (tx, ctx);
+            let hk_live = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
+            let hk_game = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyG);
+            let hk_mute = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
+            let hk_deaf = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
+            let hk_clip = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
+            let manager = GlobalHotKeyManager::new().ok();
+            let hotkey_status = manager
+                .as_ref()
+                .map(|m| {
+                    [
+                        m.register(hk_live).is_ok(),
+                        m.register(hk_game).is_ok(),
+                        m.register(hk_mute).is_ok(),
+                        m.register(hk_deaf).is_ok(),
+                        m.register(hk_clip).is_ok(),
+                    ]
+                })
+                .unwrap_or([false; 5]);
+            let ids_hk = (
+                hk_live.id(),
+                hk_game.id(),
+                hk_mute.id(),
+                hk_deaf.id(),
+                hk_clip.id(),
+            );
+            GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+                if e.state != HotKeyState::Pressed {
+                    return;
+                }
+                let cmd = if e.id == ids_hk.0 {
+                    Cmd::Toggle
+                } else if e.id == ids_hk.1 {
+                    Cmd::SmartShare
+                } else if e.id == ids_hk.2 {
+                    Cmd::ToggleMute
+                } else if e.id == ids_hk.3 {
+                    Cmd::ToggleDeaf
+                } else if e.id == ids_hk.4 {
+                    Cmd::SaveReplay
+                } else {
+                    return;
+                };
+                let _ = t3.send(cmd);
+                c3.request_repaint();
+            }));
+            (manager, hotkey_status)
+        };
+        #[cfg(not(windows))]
+        let hotkey_status = [false; 5];
+        let hotkey_ok = hotkey_status[0];
 
         let is_server_link = watch_link.as_deref().is_some_and(is_server_link);
         let mut cfg = AppConfig::load();
@@ -570,6 +584,7 @@ impl App {
             tray,
             tray_live: false,
             toggle_item,
+            #[cfg(windows)]
             _hotkeys: manager,
             hotkey_ok,
             hotkey_status,
@@ -742,7 +757,7 @@ impl App {
     }
 
     pub(super) fn refresh_sources(&mut self, ctx: &egui::Context) {
-        self.monitors = capture::monitors().into_iter().map(|(_, s)| s).collect();
+        self.monitors = capture::monitors();
         self.thumbs = self
             .monitors
             .iter()
@@ -767,7 +782,7 @@ impl App {
         let mut apps: Vec<String> = audio::processes()
             .into_iter()
             .map(|(_, _, n)| n)
-            .filter(|n| n.to_lowercase().ends_with(".exe") && !is_system_process(n))
+            .filter(|n| is_app_process(n))
             .collect();
         apps.sort_by_key(|a| a.to_lowercase());
         apps.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
@@ -1111,7 +1126,11 @@ impl App {
             .iter()
             .map(|s| s.hub.peers().iter().filter(|p| p.connected).count() as u32)
             .collect();
-        for (s, share) in self.sessions.iter().zip(split_upload_shares(total, &counts)) {
+        for (s, share) in self
+            .sessions
+            .iter()
+            .zip(split_upload_shares(total, &counts))
+        {
             *s.hub.upload_kbps.lock().unwrap() = share;
         }
     }
@@ -1694,8 +1713,7 @@ impl eframe::App for App {
                 v.sync_gains(&self.cfg.gains, &self.cfg.muted_for_me, &st.rel.bl);
                 // Only poll for speaking-ring decay or call timer when the window is visible.
                 if !self.hidden {
-                    let anyone_speaking =
-                        st.me_speaking || st.members.iter().any(|m| m.speaking());
+                    let anyone_speaking = st.me_speaking || st.members.iter().any(|m| m.speaking());
                     if anyone_speaking {
                         ctx.request_repaint_after(Duration::from_millis(120));
                     } else if st.voice_since.is_some() {
@@ -1812,6 +1830,7 @@ pub fn run(watch_link: Option<String>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
+            .with_app_id("instscreen")
             .with_inner_size([1040.0, 720.0])
             .with_min_inner_size([780.0, 560.0])
             .with_icon(window_icon())
@@ -1849,28 +1868,30 @@ mod tests {
     #[test]
     fn links_in_messages() {
         assert_eq!(split_links("oi"), vec![(false, "oi")]);
-        assert_eq!(split_links("olha https://a.com/x?y=1, legal"), vec![
-            (false, "olha "),
-            (true, "https://a.com/x?y=1"),
-            (false, ", legal")
-        ]);
-        assert_eq!(split_links("(http://b.io)"), vec![
-            (false, "("),
-            (true, "http://b.io"),
-            (false, ")")
-        ]);
-        assert_eq!(split_links("https:// nada"), vec![
-            (false, "https://"),
-            (false, " nada")
-        ]);
-        assert_eq!(split_links("file:///C:/x ms-settings:privacy"), vec![(
-            false,
-            "file:///C:/x ms-settings:privacy"
-        )]);
-        assert_eq!(split_links("a\nhttps://c.d"), vec![
-            (false, "a\n"),
-            (true, "https://c.d")
-        ]);
+        assert_eq!(
+            split_links("olha https://a.com/x?y=1, legal"),
+            vec![
+                (false, "olha "),
+                (true, "https://a.com/x?y=1"),
+                (false, ", legal")
+            ]
+        );
+        assert_eq!(
+            split_links("(http://b.io)"),
+            vec![(false, "("), (true, "http://b.io"), (false, ")")]
+        );
+        assert_eq!(
+            split_links("https:// nada"),
+            vec![(false, "https://"), (false, " nada")]
+        );
+        assert_eq!(
+            split_links("file:///C:/x ms-settings:privacy"),
+            vec![(false, "file:///C:/x ms-settings:privacy")]
+        );
+        assert_eq!(
+            split_links("a\nhttps://c.d"),
+            vec![(false, "a\n"), (true, "https://c.d")]
+        );
     }
 
     #[test]

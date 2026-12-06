@@ -11,11 +11,16 @@ use std::sync::mpsc::{RecvTimeoutError, Sender as MpscSender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::Win32::Media::Audio::*;
+#[cfg(windows)]
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-use crate::audio::{ComGuard, Event, RATE, wave_format};
+use crate::audio::RATE;
+#[cfg(windows)]
+use crate::audio::{ComGuard, Event, wave_format};
 use crate::community::{Channel, Msg};
 use crate::playback::Playback;
 use crate::relay::Cipher;
@@ -606,7 +611,8 @@ impl Voice {
                         if let Err(e) = r {
                             eprintln!("[voz] microfone: {e:#}");
                             // Stay in voice channel in listen-only mode instead of kicking out!
-                            st.mic_error = Some(format!("Microfone indisponível (só ouvindo): {e:#}"));
+                            st.mic_error =
+                                Some(format!("Microfone indisponível (só ouvindo): {e:#}"));
                             drop(st);
                             *sh.mic_stop.lock().unwrap() = None;
                         }
@@ -671,9 +677,13 @@ impl Voice {
         make: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
         text: String,
     ) {
-        upload_bytes(&self.sh, name, crate::files::MAX_FILE, make, move |sh, f| {
-            sh.post(&to, &text, Some(&f))
-        });
+        upload_bytes(
+            &self.sh,
+            name,
+            crate::files::MAX_FILE,
+            make,
+            move |sh, f| sh.post(&to, &text, Some(&f)),
+        );
     }
 
     /// Downloads an attachment's raw decrypted bytes on a background thread (used by `web_bridge`).
@@ -941,9 +951,7 @@ fn upload_file(
         name,
         max,
         move || match std::fs::metadata(&path) {
-            Ok(m) if m.len() > max => {
-                Err(format!("Arquivo maior que {} MB.", max / (1024 * 1024)))
-            }
+            Ok(m) if m.len() > max => Err(format!("Arquivo maior que {} MB.", max / (1024 * 1024))),
             Ok(_) => std::fs::read(&path).map_err(|e| format!("Não deu para ler o arquivo: {e}")),
             Err(e) => Err(format!("Não deu para ler o arquivo: {e}")),
         },
@@ -1585,7 +1593,9 @@ fn on_reply(sh: &Shared, key: &[u8; 32], v: serde_json::Value) {
         }
         Some("kicked" | "banned") => {
             let why = crate::community::clean(
-                v["why"].as_str().unwrap_or("Você foi removido deste servidor."),
+                v["why"]
+                    .as_str()
+                    .unwrap_or("Você foi removido deste servidor."),
                 120,
             );
             s.phase = Phase::Ended(why);
@@ -1693,6 +1703,13 @@ fn encoder() -> Result<rusty_opus::OpusEncoder> {
     Ok(e)
 }
 
+/// Push-to-talk key state. Linux: never pressed (Wave 1 adds the GlobalShortcuts portal).
+#[cfg(target_os = "linux")]
+fn ptt_key_down(_vk: u32) -> bool {
+    false
+}
+
+#[cfg(windows)]
 fn ptt_key_down(vk: u32) -> bool {
     if vk == 0 {
         return false;
@@ -1836,6 +1853,18 @@ fn mic_loop(sh: &Shared, mic: Mic, mic_stop: &AtomicBool) -> Result<()> {
         }
         return Ok(());
     }
+    device_mic_loop(sh, &mut tx, &stopped)
+}
+
+/// Linux microphone capture is not implemented yet: the caller shows it as a missing microphone
+/// and stays in listen-only mode.
+#[cfg(target_os = "linux")]
+fn device_mic_loop(_sh: &Shared, _tx: &mut Sender, _stopped: &dyn Fn() -> bool) -> Result<()> {
+    anyhow::bail!("nenhum microfone encontrado (captura indisponível no Linux, ainda)")
+}
+
+#[cfg(windows)]
+fn device_mic_loop(sh: &Shared, tx: &mut Sender, stopped: &dyn Fn() -> bool) -> Result<()> {
     let _com = ComGuard::init();
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;

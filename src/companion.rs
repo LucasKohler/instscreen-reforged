@@ -29,7 +29,7 @@ pub struct StartRequest {
     #[serde(default)]
     pub monitor: Option<usize>,
     #[serde(default)]
-    pub hwnd: Option<isize>,
+    pub hwnd: Option<crate::capture::WindowId>,
     #[serde(default)]
     pub webcam: Option<String>,
     #[serde(default)]
@@ -196,12 +196,7 @@ fn header_val(req: &tiny_http::Request, name: &str) -> Option<String> {
         .map(|h| h.value.as_str().to_string())
 }
 
-fn send_json(
-    req: tiny_http::Request,
-    status: u16,
-    body: String,
-    allow_origin: Option<&str>,
-) {
+fn send_json(req: tiny_http::Request, status: u16, body: String, allow_origin: Option<&str>) {
     let mut resp = tiny_http::Response::from_string(body)
         .with_status_code(status)
         .with_header(
@@ -216,11 +211,8 @@ fn send_json(
         }
         resp = resp
             .with_header(
-                tiny_http::Header::from_bytes(
-                    "Access-Control-Allow-Methods",
-                    "GET, POST, OPTIONS",
-                )
-                .unwrap(),
+                tiny_http::Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    .unwrap(),
             )
             .with_header(
                 tiny_http::Header::from_bytes(
@@ -316,12 +308,7 @@ fn handle_http(
                     );
                 }
                 Ok(Err(msg)) => {
-                    send_json(
-                        req,
-                        403,
-                        json!({ "error": msg }).to_string(),
-                        Some(&orig),
-                    );
+                    send_json(req, 403, json!({ "error": msg }).to_string(), Some(&orig));
                 }
                 Err(_) => {
                     send_json(
@@ -459,12 +446,9 @@ fn handle_http(
                 reply: tx,
             });
             match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(Ok(())) => send_json(
-                    req,
-                    200,
-                    r#"{"ok":true}"#.into(),
-                    allowed_origin.as_deref(),
-                ),
+                Ok(Ok(())) => {
+                    send_json(req, 200, r#"{"ok":true}"#.into(), allowed_origin.as_deref())
+                }
                 Ok(Err(msg)) => send_json(
                     req,
                     400,
@@ -505,10 +489,19 @@ mod tests {
         assert_eq!(origin_of("javascript:alert(1)"), None);
 
         let trusted = origin_of("https://eduardotai.github.io/instscreen/");
-        assert!(origin_allowed("https://eduardotai.github.io", trusted.as_deref()));
+        assert!(origin_allowed(
+            "https://eduardotai.github.io",
+            trusted.as_deref()
+        ));
         assert!(origin_allowed("http://127.0.0.1:8787", trusted.as_deref()));
         assert!(origin_allowed("http://localhost:3000", trusted.as_deref()));
-        assert!(!origin_allowed("https://evil.example.com", trusted.as_deref()));
-        assert!(!origin_allowed("https://eduardotai.github.io.evil.com", trusted.as_deref()));
+        assert!(!origin_allowed(
+            "https://evil.example.com",
+            trusted.as_deref()
+        ));
+        assert!(!origin_allowed(
+            "https://eduardotai.github.io.evil.com",
+            trusted.as_deref()
+        ));
     }
 }

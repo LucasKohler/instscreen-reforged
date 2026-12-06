@@ -5,6 +5,8 @@
 //! `instscreen.exe thumb <path>` child process with a strict timeout and output cap, returning
 //! raw RGBA pixels over stdout.
 
+pub(crate) use crate::media::thumb::*;
+
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -16,10 +18,6 @@ use windows::core::{Interface, w};
 
 use crate::audio::ComGuard;
 
-/// Longest side of a preview.
-pub(crate) const MAX_SIDE: u32 = 640;
-/// Maximum serialized helper response: `[w: u32 LE][h: u32 LE][RGBA pixels]`.
-pub(crate) const MAX_OUT_BYTES: usize = 8 + (MAX_SIDE as usize * MAX_SIDE as usize * 4);
 const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn exif_orientation_to_transform(orient: u16) -> WICBitmapTransformOptions {
@@ -109,28 +107,6 @@ pub fn decode_inproc(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
     }
 }
 
-pub(crate) fn encode_helper_output(w: usize, h: usize, px: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + px.len());
-    out.extend_from_slice(&(w as u32).to_le_bytes());
-    out.extend_from_slice(&(h as u32).to_le_bytes());
-    out.extend_from_slice(px);
-    out
-}
-
-pub(crate) fn parse_helper_output(raw: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
-    if raw.len() < 8 || raw.len() > MAX_OUT_BYTES {
-        return None;
-    }
-    let w = u32::from_le_bytes(raw[0..4].try_into().ok()?) as usize;
-    let h = u32::from_le_bytes(raw[4..8].try_into().ok()?) as usize;
-    if w == 0 || h == 0 || w > MAX_SIDE as usize || h > MAX_SIDE as usize {
-        return None;
-    }
-    let expected = w.checked_mul(h)?.checked_mul(4)?;
-    let px = raw.get(8..)?;
-    (px.len() == expected).then(|| (w, h, px.to_vec()))
-}
-
 /// Child-process entrypoint for `instscreen.exe thumb <path>`.
 pub fn run_helper(path: &Path) -> anyhow::Result<()> {
     let Some((w, h, px)) = decode_inproc(path) else {
@@ -163,7 +139,9 @@ fn decode_isolated(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
     let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.take((MAX_OUT_BYTES + 1) as u64).read_to_end(&mut buf);
+        let _ = stdout
+            .take((MAX_OUT_BYTES + 1) as u64)
+            .read_to_end(&mut buf);
         buf
     });
     let deadline = Instant::now() + HELPER_TIMEOUT;

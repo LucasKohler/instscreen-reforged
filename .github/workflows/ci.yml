@@ -14,6 +14,8 @@ on:
       - 'web/relay.js'
       - 'web/servidor.html'
       - '.github/workflows/ci.yml'
+      - 'justfile'
+      - 'rust-toolchain.toml'
   pull_request:
     paths:
       - 'src/**'
@@ -26,6 +28,8 @@ on:
       - 'web/relay.js'
       - 'web/servidor.html'
       - '.github/workflows/ci.yml'
+      - 'justfile'
+      - 'rust-toolchain.toml'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -67,6 +71,44 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+      - name: Web property tests
+        run: node --test tests/web_prop.test.mjs
+
+  linux:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install system packages
+        run: pacman -Syu --noconfirm --needed base-devel git rustup openssl pkgconf nodejs wayland libxkbcommon
+
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: |
+          rustup default stable
+          rustup show
+          rustup component add clippy rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux
+          cache-on-failure: true
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: GTK guard
+        run: |
+          out=$(cargo tree --locked -e features -i gtk --target x86_64-unknown-linux-gnu 2>&1 || true)
+          echo "$out"
+          if echo "$out" | grep -qE '^gtk v'; then echo "gtk must not be in the Linux graph"; exit 1; fi
 
       - name: Web property tests
         run: node --test tests/web_prop.test.mjs

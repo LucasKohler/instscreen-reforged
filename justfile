@@ -1,0 +1,65 @@
+set dotenv-load := false
+
+# Full local verification (Linux native build; Windows cfg code is checked via `clippy-windows`)
+verify: fmt-check clippy test web-test gtk-guard
+
+fmt-check:
+    cargo fmt --check
+
+fmt:
+    cargo fmt
+
+clippy:
+    cargo clippy --all-targets --locked -- -D warnings
+
+# Cross type-check of cfg(windows) code (needs `rustup target add x86_64-pc-windows-msvc`)
+clippy-windows:
+    cargo clippy --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+
+test:
+    cargo test --locked
+
+web-test:
+    node --test tests/web_prop.test.mjs
+
+# tray-icon must never pull GTK/libappindicator on Linux (ksni backend only)
+gtk-guard:
+    #!/usr/bin/env bash
+    set -u
+    out=$(cargo tree --locked -e features -i gtk --target x86_64-unknown-linux-gnu 2>&1)
+    if echo "$out" | grep -qE '^gtk |^gtk v'; then
+        echo "FAIL: gtk is in the Linux dependency graph:"; echo "$out"; exit 1
+    fi
+    echo "OK: gtk is not in the Linux dependency graph"
+
+ci-watch:
+    gh run watch
+
+# Environment check: exit 1 only when a Wave-0 requirement is missing
+doctor:
+    #!/usr/bin/env bash
+    fail=0
+    req() { # name, command...
+        local n=$1; shift
+        if "$@" >/dev/null 2>&1; then echo "OK       $n"; else echo "MISSING  $n"; fail=1; fi
+    }
+    opt() { # name, note, command...
+        local n=$1 note=$2; shift 2
+        if "$@" >/dev/null 2>&1; then echo "OK       $n"; else echo "MISSING  $n ($note)"; fi
+    }
+    req "cargo" cargo --version
+    if rustc --version >/dev/null 2>&1; then echo "OK       rustc $(rustc --version)"; else echo "MISSING  rustc"; fail=1; fi
+    opt "rustup target x86_64-pc-windows-msvc" "optional, for just clippy-windows" \
+        bash -c 'rustup target list --installed | grep -q x86_64-pc-windows-msvc'
+    req "pkg-config" pkg-config --version
+    req "openssl (pkg-config)" pkg-config --exists openssl
+    req "c++ compiler" c++ --version
+    req "node" node --version
+    echo "--- informational, needed from Wave 2/3 ---"
+    opt "clang" "needed from Wave 2/3" clang --version
+    opt "libpipewire-0.3" "needed from Wave 2/3" pkg-config --exists libpipewire-0.3
+    opt "gstreamer-1.0" "needed from Wave 2/3" pkg-config --exists gstreamer-1.0
+    opt "gst vah264enc" "needed from Wave 2/3" gst-inspect-1.0 vah264enc
+    opt "vainfo" "needed from Wave 2/3" vainfo
+    if [ $fail -ne 0 ]; then echo "doctor: a required tool is missing"; exit 1; fi
+    echo "doctor: all required tools present"

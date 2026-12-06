@@ -410,11 +410,20 @@ pub(crate) fn parse_meta(html: &str) -> (String, String, String, Option<String>)
 /// The post id of an X/Twitter link (`x.com/<user>/status/<id>`).
 fn x_status(url: &str) -> Option<&str> {
     let (_, host, _, path) = split_url(url)?;
-    let host = host.trim_start_matches("www.").trim_start_matches("mobile.");
-    if !matches!(host, "x.com" | "twitter.com" | "fxtwitter.com" | "vxtwitter.com") {
+    let host = host
+        .trim_start_matches("www.")
+        .trim_start_matches("mobile.");
+    if !matches!(
+        host,
+        "x.com" | "twitter.com" | "fxtwitter.com" | "vxtwitter.com"
+    ) {
         return None;
     }
-    let id = url.split("/status/").nth(1)?.split(['/', '?', '#']).next()?;
+    let id = url
+        .split("/status/")
+        .nth(1)?
+        .split(['/', '?', '#'])
+        .next()?;
     (!path.is_empty() && !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()))
         .then_some(id)
 }
@@ -437,7 +446,10 @@ fn fetch_x(url: &str, id: &str, upload: &dyn Fn(&[u8], &str) -> Option<FileRef>)
         .and_then(|u| get(u, MAX_IMAGE).ok())
         .and_then(|(t, b, _)| picture(&b, &t, upload));
     // The best mp4 that should fit (bitrate × duration), then checked for real.
-    let secs = media["video_info"]["duration_millis"].as_f64().unwrap_or(30_000.0) / 1000.0;
+    let secs = media["video_info"]["duration_millis"]
+        .as_f64()
+        .unwrap_or(30_000.0)
+        / 1000.0;
     let mut mp4s: Vec<(f64, &str)> = media["video_info"]["variants"]
         .as_array()
         .into_iter()
@@ -504,7 +516,9 @@ pub fn fetch(url: &str, upload: &dyn Fn(&[u8], &str) -> Option<FileRef>) -> Opti
     let host = split_url(&final_url).map(|u| u.1).unwrap_or_default();
     let e = if ctype.starts_with("image/") {
         let img_bytes = if body.len() >= MAX_HTML {
-            get(&final_url, MAX_IMAGE).map(|(_, b, _)| b).unwrap_or(body)
+            get(&final_url, MAX_IMAGE)
+                .map(|(_, b, _)| b)
+                .unwrap_or(body)
         } else {
             body
         };
@@ -597,7 +611,11 @@ mod tests {
         let e = fetch("https://www.youtube.com/watch?v=BX9PcmFGJ90", &up).unwrap();
         eprintln!("{e:?}");
         assert!(!e.ti.is_empty() && e.img.is_some());
-        let e = fetch("https://x.com/114514ipbs/status/2126680982069915776/video/1", &up).unwrap();
+        let e = fetch(
+            "https://x.com/114514ipbs/status/2126680982069915776/video/1",
+            &up,
+        )
+        .unwrap();
         eprintln!("{e:?}");
         assert!(e.ti.contains("@114514ipbs") && e.vid.is_some());
     }
@@ -634,12 +652,18 @@ mod tests {
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
-        assert!(is_public_ip(IpAddr::V6("2001:4860:4860::8888".parse().unwrap())));
+        assert!(is_public_ip(IpAddr::V6(
+            "2001:4860:4860::8888".parse().unwrap()
+        )));
         assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert!(!is_public_ip(IpAddr::V6("fc00::1".parse().unwrap())));
         assert!(!is_public_ip(IpAddr::V6("fe80::1".parse().unwrap())));
-        assert!(!is_public_ip(IpAddr::V6("::ffff:127.0.0.1".parse().unwrap())));
-        assert!(is_public_ip(IpAddr::V6("::ffff:93.184.216.34".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6(
+            "::ffff:127.0.0.1".parse().unwrap()
+        )));
+        assert!(is_public_ip(IpAddr::V6(
+            "::ffff:93.184.216.34".parse().unwrap()
+        )));
 
         // URL parsing with userinfo, IPv6 brackets, and CRLF rejection.
         assert_eq!(

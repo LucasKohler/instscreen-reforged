@@ -87,7 +87,7 @@ impl App {
             return;
         }
         ui.separator();
-        if !in_card && ui.button("\u{E8BD}  Ver perfil").clicked() {
+        if !in_card && ui.button(gl("\u{E8BD}  Ver perfil").into_owned()).clicked() {
             self.card = Some(uid.to_string());
             ui.close();
         }
@@ -284,10 +284,11 @@ impl App {
                     let sub = online(u)
                         .map(|m| status_label(&m.st).to_string())
                         .unwrap_or("offline".into());
-                    (u.clone(), sub, vec![
-                        ("Mensagem", "dm"),
-                        ("Desfazer amizade", "remove"),
-                    ])
+                    (
+                        u.clone(),
+                        sub,
+                        vec![("Mensagem", "dm"), ("Desfazer amizade", "remove")],
+                    )
                 })
                 .collect(),
             2 => st
@@ -295,15 +296,18 @@ impl App {
                 .inc
                 .iter()
                 .map(|u| {
-                    (u.clone(), "quer ser seu amigo".to_string(), vec![
-                        ("Aceitar", "accept"),
-                        ("Recusar", "decline"),
-                    ])
+                    (
+                        u.clone(),
+                        "quer ser seu amigo".to_string(),
+                        vec![("Aceitar", "accept"), ("Recusar", "decline")],
+                    )
                 })
                 .chain(st.rel.out.iter().map(|u| {
-                    (u.clone(), "pedido enviado".to_string(), vec![(
-                        "Cancelar", "remove",
-                    )])
+                    (
+                        u.clone(),
+                        "pedido enviado".to_string(),
+                        vec![("Cancelar", "remove")],
+                    )
                 }))
                 .collect(),
             3 => st
@@ -311,20 +315,25 @@ impl App {
                 .bl
                 .iter()
                 .map(|u| {
-                    (u.clone(), "bloqueado".to_string(), vec![(
-                        "Desbloquear",
-                        "unblock",
-                    )])
+                    (
+                        u.clone(),
+                        "bloqueado".to_string(),
+                        vec![("Desbloquear", "unblock")],
+                    )
                 })
                 .collect(),
             _ => requests
                 .iter()
                 .map(|u| {
-                    (u.clone(), "quer conversar".to_string(), vec![
-                        ("Ver mensagem", "dm"),
-                        ("Aceitar", "ok"),
-                        ("Bloquear", "block"),
-                    ])
+                    (
+                        u.clone(),
+                        "quer conversar".to_string(),
+                        vec![
+                            ("Ver mensagem", "dm"),
+                            ("Aceitar", "ok"),
+                            ("Bloquear", "block"),
+                        ],
+                    )
                 })
                 .collect(),
         };

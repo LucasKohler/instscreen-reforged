@@ -23,7 +23,21 @@ pub(super) fn app_audio(exe: &str) -> Result<(u32, String), String> {
     Ok((pid, exe.trim_end_matches(".exe").to_string()))
 }
 
-pub(super) fn is_system_process(n: &str) -> bool {
+/// Is this process name a candidate for "audio of one app"? Windows: user-facing `.exe`s, not
+/// shell/service processes. Linux: any named process.
+#[cfg(windows)]
+pub(super) fn is_app_process(n: &str) -> bool {
+    n.to_lowercase().ends_with(".exe") && !is_system_process(n)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn is_app_process(n: &str) -> bool {
+    !n.is_empty()
+}
+
+/// Windows shell/service processes that are never a useful audio source.
+#[cfg(windows)]
+fn is_system_process(n: &str) -> bool {
     const SKIP: [&str; 14] = [
         "svchost.exe",
         "csrss.exe",
@@ -122,7 +136,7 @@ pub(super) fn source_row(
             p.text(
                 th.center(),
                 Align2::CENTER_CENTER,
-                glyph,
+                gl(glyph),
                 FontId::new(18.0, icons()),
                 DIM,
             );
@@ -336,7 +350,7 @@ pub(super) fn channel_row_badge(
     p.text(
         r.left_center() + vec2(12.0, 0.0),
         Align2::LEFT_CENTER,
-        glyph,
+        gl(glyph),
         FontId::new(15.0, family),
         DIM,
     );
@@ -433,7 +447,7 @@ pub(super) fn voice_member(
         p.text(
             pos2(x, r.center().y),
             Align2::RIGHT_CENTER,
-            I_MUTED,
+            gl(I_MUTED),
             FontId::new(12.0, icons()),
             LIVE,
         );
@@ -443,7 +457,7 @@ pub(super) fn voice_member(
         p.text(
             pos2(x, r.center().y),
             Align2::RIGHT_CENTER,
-            "\u{E74F}",
+            gl("\u{E74F}"),
             FontId::new(12.0, icons()),
             DIM,
         );
@@ -544,6 +558,7 @@ pub(super) fn fmt_size(b: u64) -> String {
 
 /// Opens a downloaded attachment with its default app (callers only pass media/documents), or
 /// shows it selected in Explorer.
+#[cfg(windows)]
 pub(super) fn open_path(path: &std::path::Path, select: bool) {
     let mut c = std::process::Command::new("explorer");
     if select {
@@ -554,7 +569,26 @@ pub(super) fn open_path(path: &std::path::Path, select: bool) {
     let _ = c.spawn();
 }
 
+/// Linux: `xdg-open` on the file, or on its folder when `select` (no portable "reveal in file
+/// manager" exists). Best effort: a missing `xdg-open` is ignored.
+#[cfg(target_os = "linux")]
+pub(super) fn open_path(path: &std::path::Path, select: bool) {
+    let target = if select {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+}
+
+/// Linux: no native file dialog yet (Wave 1 adds the XDG portal via `rfd`).
+#[cfg(target_os = "linux")]
+pub(super) fn pick_file() -> Option<std::path::PathBuf> {
+    None
+}
+
 /// Windows' own "open file" dialog.
+#[cfg(windows)]
 pub(super) fn pick_file() -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
@@ -625,6 +659,28 @@ pub(super) fn msg_text(ui: &mut egui::Ui, text: &str) {
     });
 }
 
+/// "dd/mm HH:MM" in the local time zone (`localtime_r` honours TZ and /etc/localtime).
+#[cfg(target_os = "linux")]
+pub(crate) fn local_time(unix: u64) -> String {
+    let t = unix.min(i64::MAX as u64) as libc::time_t;
+    // SAFETY: `tm` is a valid out-pointer and `t` a live time_t; localtime_r is thread-safe.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return String::new();
+        }
+        tm
+    };
+    format!(
+        "{:02}/{:02} {:02}:{:02}",
+        tm.tm_mday,
+        tm.tm_mon + 1,
+        tm.tm_hour,
+        tm.tm_min
+    )
+}
+
+#[cfg(windows)]
 pub(crate) fn local_time(unix: u64) -> String {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -812,7 +868,7 @@ pub(super) fn lobby_icon(ui: &mut egui::Ui, glyph: &str) {
     ui.painter().text(
         r.center(),
         Align2::CENTER_CENTER,
-        glyph,
+        gl(glyph),
         FontId::new(19.0, icons()),
         ACC,
     );

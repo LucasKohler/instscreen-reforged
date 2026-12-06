@@ -295,7 +295,7 @@ impl App {
         let mut dismiss = None;
         for (id, p) in &ups {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("\u{E898}").family(icons()).color(MUT));
+                ui.label(RichText::new(gl("\u{E898}")).family(icons()).color(MUT));
                 match &p.error {
                     Some(e) => {
                         ui.label(
@@ -597,7 +597,7 @@ impl App {
                     ui.painter().rect_filled(b.shrink(2.0), 4, S3);
                 }
                 ui.painter()
-                    .text(b.center(), Align2::CENTER_CENTER, text, font, color);
+                    .text(b.center(), Align2::CENTER_CENTER, gl(text), font, color);
                 r.on_hover_cursor(egui::CursorIcon::PointingHand)
             };
         if picking {
@@ -793,7 +793,7 @@ impl App {
                 None => ui.painter().text(
                     c + vec2(if ended { 0.0 } else { 2.0 }, 0.0),
                     egui::Align2::CENTER_CENTER,
-                    if ended { "\u{E72C}" } else { "\u{E768}" },
+                    gl(if ended { "\u{E72C}" } else { "\u{E768}" }),
                     egui::FontId::new(22.0, icons()),
                     TX,
                 ),
@@ -1010,7 +1010,7 @@ impl App {
                 ui.set_max_width(380.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(if f.is_image() { "\u{EB9F}" } else { "\u{E8A5}" })
+                        RichText::new(gl(if f.is_image() { "\u{EB9F}" } else { "\u{E8A5}" }))
                             .family(icons())
                             .size(22.0)
                             .color(ACC_HI),

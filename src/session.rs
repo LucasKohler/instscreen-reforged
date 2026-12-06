@@ -308,13 +308,7 @@ impl Session {
                 if std::thread::Builder::new()
                     .name("instscreen-preview".into())
                     .spawn(move || {
-                        crate::viewer::decode_loop(
-                            prx,
-                            frame,
-                            Default::default(),
-                            repaint,
-                            kf,
-                        )
+                        crate::viewer::decode_loop(prx, frame, Default::default(), repaint, kf)
                     })
                     .is_ok()
                 {

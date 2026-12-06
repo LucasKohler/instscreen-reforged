@@ -181,8 +181,6 @@ impl Forwarder {
     }
 
     fn cookie(&self, addr: SocketAddr) -> [u8; 8] {
-        
-        
         self.secret.hash_one(addr).to_le_bytes()
     }
 
@@ -474,7 +472,11 @@ impl VoiceHost {
                         let mut last_purge = Instant::now();
                         let mut scratch = Vec::with_capacity(MAX_PACKET);
                         let send = |dst: SocketAddr, bytes: &[u8]| {
-                            let s = if dst.is_ipv4() { Some(&v4) } else { v6.as_ref() };
+                            let s = if dst.is_ipv4() {
+                                Some(&v4)
+                            } else {
+                                v6.as_ref()
+                            };
                             if let Some(s) = s {
                                 let _ = s.send_to(bytes, dst);
                             }
@@ -538,12 +540,7 @@ impl VoiceHost {
         }
 
         for (i, s) in sockets.iter().enumerate() {
-            let (s, fwd, stop, com) = (
-                s.clone(),
-                fwd.clone(),
-                stop.clone(),
-                community.clone(),
-            );
+            let (s, fwd, stop, com) = (s.clone(), fwd.clone(), stop.clone(), community.clone());
             let host = Host {
                 v4: v4.clone(),
                 v6: v6.clone(),
@@ -759,23 +756,28 @@ impl Host {
             if let Ok((n, src)) = sock.recv_from(&mut buf) {
                 let pkt = &buf[..n];
                 // Decrypt & parse HELLO outside `fwd.lock()` so IPv4/IPv6 voice forwarding never waits on JSON.
-                let hello_info: Option<(Option<String>, Option<u32>)> =
-                    if pkt.len() > HEADER && version_ok(pkt[0]) && pkt[1] == HELLO && pkt[2..HEADER] == self.room {
-                        if open_packet_into(&self.cipher, pkt, &mut hello_plain) && hello_plain.len() > 4 {
-                            serde_json::from_slice::<serde_json::Value>(&hello_plain[4..])
-                                .ok()
-                                .map(|j| {
-                                    (
-                                        j["uid"].as_str().map(String::from),
-                                        j["vc"].as_u64().map(|c| c as u32),
-                                    )
-                                })
-                        } else {
-                            None
-                        }
+                let hello_info: Option<(Option<String>, Option<u32>)> = if pkt.len() > HEADER
+                    && version_ok(pkt[0])
+                    && pkt[1] == HELLO
+                    && pkt[2..HEADER] == self.room
+                {
+                    if open_packet_into(&self.cipher, pkt, &mut hello_plain)
+                        && hello_plain.len() > 4
+                    {
+                        serde_json::from_slice::<serde_json::Value>(&hello_plain[4..])
+                            .ok()
+                            .map(|j| {
+                                (
+                                    j["uid"].as_str().map(String::from),
+                                    j["vc"].as_u64().map(|c| c as u32),
+                                )
+                            })
                     } else {
                         None
-                    };
+                    }
+                } else {
+                    None
+                };
                 let (action, is_mem) = {
                     let mut fwd = self.fwd.lock().unwrap();
                     if pkt.len() >= HEADER
@@ -879,7 +881,10 @@ impl Host {
             if bound {
                 let is_banned = self.banned.lock().unwrap().contains(&u);
                 let is_smuted = self.smute.lock().unwrap().contains(&u);
-                self.fwd.lock().unwrap().set_uid(src, u, is_banned, is_smuted);
+                self.fwd
+                    .lock()
+                    .unwrap()
+                    .set_uid(src, u, is_banned, is_smuted);
             }
         }
         let (replies, mod_changed, new_banned, new_smute) = {
@@ -1077,7 +1082,11 @@ mod tests {
         f.set_vc(c, Some(3));
         f.set_vc(text_only, None);
         let voice = pkt(VOICE, &room, &[42; 60]);
-        let dsts: Vec<SocketAddr> = f.route(now, a, &voice).into_iter().map(|(d, _)| d).collect();
+        let dsts: Vec<SocketAddr> = f
+            .route(now, a, &voice)
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
         assert_eq!(dsts, vec![b]);
         // Text-only user's HELLO still reaches everyone.
         let hello = pkt(HELLO, &room, &[9; 30]);
@@ -1115,7 +1124,10 @@ mod tests {
         let cipher = Cipher::new(&room_key("secret-token"));
         let mut p = seal_packet(&cipher, VOICE, &room, b"audio-bytes");
         assert_eq!(p[0], VERSION);
-        assert_eq!(open_packet(&cipher, &p).as_deref(), Some(&b"audio-bytes"[..]));
+        assert_eq!(
+            open_packet(&cipher, &p).as_deref(),
+            Some(&b"audio-bytes"[..])
+        );
         // Changing packet kind (VOICE -> HELLO) must fail AEAD authentication.
         p[1] = HELLO;
         assert!(open_packet(&cipher, &p).is_none());
@@ -1134,7 +1146,11 @@ mod tests {
         let mut plain = Vec::new();
         seal_packet_into(&c, VOICE, &room, b"hi", &mut wire);
         assert_eq!(open_packet(&c, &wire).as_deref(), Some(&b"hi"[..]));
-        assert!(open_packet_into(&c, &seal_packet(&c, RES, &room, b"yo"), &mut plain));
+        assert!(open_packet_into(
+            &c,
+            &seal_packet(&c, RES, &room, b"yo"),
+            &mut plain
+        ));
         assert_eq!(plain, b"yo");
         wire[1] = RES; // header is AAD: a rewritten kind must not open
         assert!(!open_packet_into(&c, &wire, &mut plain));

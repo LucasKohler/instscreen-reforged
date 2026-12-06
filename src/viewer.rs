@@ -165,7 +165,10 @@ pub(crate) enum End {
     /// A private stream: waiting for the streamer to let us in (we ask again).
     Wait(String),
     Signal(String),
-    Ice { local_v6: bool, remote_v6: bool },
+    Ice {
+        local_v6: bool,
+        remote_v6: bool,
+    },
     Dropped,
     Stopped,
 }
@@ -175,7 +178,9 @@ pub(crate) enum End {
 pub(crate) fn sdp_has_ipv6(sdp: &str) -> bool {
     sdp.lines().any(|l| {
         l.starts_with("a=candidate:")
-            && l.split_whitespace().nth(4).is_some_and(|ip| ip.contains(':'))
+            && l.split_whitespace()
+                .nth(4)
+                .is_some_and(|ip| ip.contains(':'))
     })
 }
 
@@ -228,7 +233,11 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
     let mut retries = 0u64;
     let mut ever_live = false;
     loop {
-        match step_watch_retry(session(ctx, link, name, brokers), &mut ever_live, &mut retries) {
+        match step_watch_retry(
+            session(ctx, link, name, brokers),
+            &mut ever_live,
+            &mut retries,
+        ) {
             RetryStep::Stop => return,
             RetryStep::Wait(msg) => {
                 ctx.set(Phase::Connecting(msg));
@@ -409,9 +418,7 @@ fn session(
     if let Some(e) = res["error"].as_str() {
         return Err((End::Refused(e.to_string()), false));
     }
-    let remote_v6 = res["answer"]["sdp"]
-        .as_str()
-        .is_some_and(sdp_has_ipv6);
+    let remote_v6 = res["answer"]["sdp"].as_str().is_some_and(sdp_has_ipv6);
     let answer: SdpAnswer =
         serde_json::from_value(res["answer"].clone()).map_err(|e| sig(e.into()))?;
     rtc.sdp_api()
@@ -469,7 +476,13 @@ fn run(
     if rtc.handle_input(Input::Timeout(started)).is_err() {
         drop(vtx);
         let _ = decoder.join();
-        return Err((End::Ice { local_v6, remote_v6 }, false));
+        return Err((
+            End::Ice {
+                local_v6,
+                remote_v6,
+            },
+            false,
+        ));
     }
     let mut connected = false;
     let mut disconnected_at: Option<Instant> = None;
@@ -569,7 +582,10 @@ fn run(
                 if connected {
                     End::Dropped
                 } else {
-                    End::Ice { local_v6, remote_v6 }
+                    End::Ice {
+                        local_v6,
+                        remote_v6,
+                    }
                 },
                 connected,
             ));
@@ -579,13 +595,22 @@ fn run(
                 if connected {
                     End::Dropped
                 } else {
-                    End::Ice { local_v6, remote_v6 }
+                    End::Ice {
+                        local_v6,
+                        remote_v6,
+                    }
                 },
                 connected,
             ));
         }
         if !connected && started.elapsed() > Duration::from_secs(20) {
-            break Err((End::Ice { local_v6, remote_v6 }, false));
+            break Err((
+                End::Ice {
+                    local_v6,
+                    remote_v6,
+                },
+                false,
+            ));
         }
         if connected
             && !decoder_dead
@@ -609,7 +634,10 @@ fn run(
                     if connected {
                         End::Dropped
                     } else {
-                        End::Ice { local_v6, remote_v6 }
+                        End::Ice {
+                            local_v6,
+                            remote_v6,
+                        }
                     },
                     connected,
                 ));
@@ -665,7 +693,10 @@ fn run(
                 if connected {
                     End::Dropped
                 } else {
-                    End::Ice { local_v6, remote_v6 }
+                    End::Ice {
+                        local_v6,
+                        remote_v6,
+                    }
                 },
                 connected,
             ));
@@ -683,6 +714,7 @@ pub fn decode_loop(
     repaint: Repaint,
     need_kf: Arc<AtomicBool>,
 ) {
+    #[cfg(windows)]
     let _com = crate::audio::ComGuard::init();
     let mut dec = match Decoder::new() {
         Ok(d) => d,
@@ -694,7 +726,8 @@ pub fn decode_loop(
     for au in rx {
         let r = dec.decode(&au, |f| {
             let now = Instant::now();
-            let freeze = seen_any && now.saturating_duration_since(last_frame) > Duration::from_millis(250);
+            let freeze =
+                seen_any && now.saturating_duration_since(last_frame) > Duration::from_millis(250);
             let size_changed = (f.w, f.h) != last_size;
             if size_changed || freeze {
                 let mut st = stats.lock().unwrap();
@@ -784,7 +817,13 @@ mod tests {
             room: "r".into(),
             token: "t".into(),
         };
-        let msg = |local_v6, remote_v6| match end_phase(End::Ice { local_v6, remote_v6 }, &link) {
+        let msg = |local_v6, remote_v6| match end_phase(
+            End::Ice {
+                local_v6,
+                remote_v6,
+            },
+            &link,
+        ) {
             Phase::Ended { text, .. } => text,
             other => panic!("unexpected phase: {other:?}"),
         };

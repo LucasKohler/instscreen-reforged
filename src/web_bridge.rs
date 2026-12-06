@@ -481,11 +481,7 @@ impl Bridge {
         self.in_vc.store(st.voice_ch.is_some(), Relaxed);
         let muted = v.muted.load(Relaxed);
         Some(build_snapshot_from_state(
-            &st,
-            self.sent,
-            self.edits,
-            self.gone,
-            muted,
+            &st, self.sent, self.edits, self.gone, muted,
         ))
     }
 

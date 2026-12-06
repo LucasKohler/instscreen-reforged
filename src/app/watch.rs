@@ -502,15 +502,18 @@ impl App {
                 .max_rect(facts)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                facts_row(ui, &[
-                    (I_LOCK, "Direto e criptografado", "nada passa por servidor"),
-                    (
-                        "\u{E80A}",
-                        "Várias telas juntas",
-                        "grade lado a lado na mesma aba",
-                    ),
-                    (I_FULL, "Tela cheia", "F11 ou duplo clique"),
-                ]);
+                facts_row(
+                    ui,
+                    &[
+                        (I_LOCK, "Direto e criptografado", "nada passa por servidor"),
+                        (
+                            "\u{E80A}",
+                            "Várias telas juntas",
+                            "grade lado a lado na mesma aba",
+                        ),
+                        (I_FULL, "Tela cheia", "F11 ou duplo clique"),
+                    ],
+                );
             },
         );
     }
@@ -1490,23 +1493,35 @@ impl App {
             if count >= 2 {
                 match mode {
                     CellMode::Grid => {
-                        if ui.button("\u{E740}  Focar esta tela").clicked() {
+                        if ui
+                            .button(gl("\u{E740}  Focar esta tela").into_owned())
+                            .clicked()
+                        {
                             actions.push(StreamAction::ToggleFocusLayout(i));
                             ui.close();
                         }
                     }
                     CellMode::FocusMain => {
-                        if ui.button("\u{E80A}  Voltar para grade").clicked() {
+                        if ui
+                            .button(gl("\u{E80A}  Voltar para grade").into_owned())
+                            .clicked()
+                        {
                             actions.push(StreamAction::SetGrid);
                             ui.close();
                         }
                     }
                     CellMode::Strip => {
-                        if ui.button("\u{E740}  Focar esta tela").clicked() {
+                        if ui
+                            .button(gl("\u{E740}  Focar esta tela").into_owned())
+                            .clicked()
+                        {
                             actions.push(StreamAction::Focus(i));
                             ui.close();
                         }
-                        if ui.button("\u{E80A}  Voltar para grade").clicked() {
+                        if ui
+                            .button(gl("\u{E80A}  Voltar para grade").into_owned())
+                            .clicked()
+                        {
                             actions.push(StreamAction::SetGrid);
                             ui.close();
                         }
@@ -1538,7 +1553,10 @@ impl App {
                 ui.label(muted(format!("{}%", v.round() as u32), 11.5));
             });
             if count >= 2 {
-                if ui.button("\u{E767}  Ouvir só esta tela").clicked() {
+                if ui
+                    .button(gl("\u{E767}  Ouvir só esta tela").into_owned())
+                    .clicked()
+                {
                     actions.push(StreamAction::Solo(i));
                     ui.close();
                 }
@@ -1549,7 +1567,9 @@ impl App {
             }
             ui.separator();
             if matches!(phase, Phase::Ended { .. })
-                && ui.button("\u{E72C}  Tentar de novo").clicked()
+                && ui
+                    .button(gl("\u{E72C}  Tentar de novo").into_owned())
+                    .clicked()
             {
                 actions.push(StreamAction::Reconnect(i));
                 ui.close();

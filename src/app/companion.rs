@@ -65,8 +65,8 @@ impl App {
                     .windows
                     .iter()
                     .filter_map(|s| match s {
-                        Source::Window { hwnd, title } => Some(serde_json::json!({
-                            "hwnd": hwnd,
+                        Source::Window { id, title } => Some(serde_json::json!({
+                            "hwnd": id,
                             "title": title,
                         })),
                         _ => None,
@@ -119,14 +119,12 @@ impl App {
                         capture::monitors()
                             .into_iter()
                             .nth(idx)
-                            .map(|(_, s)| s)
                             .ok_or_else(|| format!("Monitor {} não encontrado.", idx + 1))
                     }
                     "window" => {
-                        let hwnd = req.hwnd.unwrap_or(0);
                         capture::windows_list()
                             .into_iter()
-                            .find(|s| matches!(s, Source::Window { hwnd: h, .. } if *h == hwnd))
+                            .find(|s| matches!(s, Source::Window { id, .. } if Some(id) == req.hwnd.as_ref()))
                             .ok_or_else(|| "Janela não encontrada ou minimizada.".to_string())
                     }
                     "webcam" => {

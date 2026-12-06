@@ -1,5 +1,7 @@
 //! Windows.Graphics.Capture: monitor/window capture without hooks or injection (N1).
 
+pub(crate) use crate::media::capture::*;
+
 use anyhow::{Context, Result, anyhow};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,36 +28,14 @@ use windows::core::{IInspectable, Interface};
 
 use crate::gpu::Gpu;
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Source {
-    Monitor {
-        index: usize,
-        name: String,
-        w: u32,
-        h: u32,
-    },
-    Window {
-        hwnd: isize,
-        title: String,
-    },
-    /// `link` = Media Foundation symbolic link (stable id of the device).
-    Webcam {
-        name: String,
-        link: String,
-    },
+pub fn monitors() -> Vec<Source> {
+    monitors_with_handles()
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect()
 }
 
-impl Source {
-    pub fn label(&self) -> String {
-        match self {
-            Source::Monitor { index, w, h, .. } => format!("Monitor {} · {w}×{h}", index + 1),
-            Source::Window { title, .. } => title.clone(),
-            Source::Webcam { name, .. } => name.clone(),
-        }
-    }
-}
-
-pub fn monitors() -> Vec<(HMONITOR, Source)> {
+fn monitors_with_handles() -> Vec<(HMONITOR, Source)> {
     unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         let v = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
         v.push(m);
@@ -97,14 +77,6 @@ pub fn monitors() -> Vec<(HMONITOR, Source)> {
             (m, s)
         })
         .collect()
-}
-
-/// Computes thumbnail height from `(w, h, tw)` using 64-bit arithmetic (never overflows `u32` or divides by 0).
-pub(crate) fn thumb_height(w: u32, h: u32, tw: u32) -> Option<u32> {
-    if w == 0 || h == 0 || tw == 0 {
-        return None;
-    }
-    Some(((tw as u64 * h as u64) / w as u64).max(1) as u32)
 }
 
 /// Small RGBA snapshot of a monitor for the source picker (GDI StretchBlt; UI only, never streamed).
@@ -209,7 +181,7 @@ pub fn windows_list() -> Vec<Source> {
                 let title = String::from_utf16_lossy(&buf[..n as usize]);
                 if title != "Program Manager" {
                     v.push(Source::Window {
-                        hwnd: hwnd.0 as isize,
+                        id: WindowId(hwnd.0 as isize),
                         title,
                     });
                 }
@@ -224,27 +196,12 @@ pub fn windows_list() -> Vec<Source> {
     v
 }
 
-/// Selects a monitor index from a list of device names, matching by non-empty name first
-/// (survives display hot-plug reordering) and falling back to `fallback_index`.
-pub(crate) fn select_monitor_index(
-    names: &[&str],
-    wanted_name: &str,
-    fallback_index: usize,
-) -> Option<usize> {
-    if !wanted_name.is_empty()
-        && let Some(idx) = names.iter().position(|&n| n == wanted_name)
-    {
-        return Some(idx);
-    }
-    (fallback_index < names.len()).then_some(fallback_index)
-}
-
 fn item_for(src: &Source) -> Result<GraphicsCaptureItem> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     unsafe {
         match src {
             Source::Monitor { index, name, .. } => {
-                let list = monitors();
+                let list = monitors_with_handles();
                 let names: Vec<&str> = list
                     .iter()
                     .map(|(_, s)| match s {
@@ -256,28 +213,10 @@ fn item_for(src: &Source) -> Result<GraphicsCaptureItem> {
                     .ok_or_else(|| anyhow!("monitor {index} não existe"))?;
                 Ok(interop.CreateForMonitor(list[picked].0)?)
             }
-            Source::Window { hwnd, .. } => Ok(interop.CreateForWindow(HWND(*hwnd as _))?),
+            Source::Window { id, .. } => Ok(interop.CreateForWindow(HWND(id.0 as _))?),
             Source::Webcam { .. } => Err(anyhow!("webcam não usa WGC")),
         }
     }
-}
-
-/// Frame limiter with an accumulator: `due` advances by exactly one interval per accepted frame,
-/// so jittery sources average the target rate instead of snapping to coarser multiples.
-pub(crate) fn limiter_accept(due: &AtomicI64, t: i64, interval: i64) -> bool {
-    let tolerance = interval / 8;
-    let d = due.load(Ordering::Relaxed);
-    if t + tolerance < d {
-        return false;
-    }
-    // Fell far behind (static screen, pause): restart the schedule from now.
-    let next = if t - d > interval {
-        t + interval
-    } else {
-        d + interval
-    };
-    due.store(next, Ordering::Relaxed);
-    true
 }
 
 pub fn source_size(src: &Source) -> Result<(u32, u32)> {
@@ -339,7 +278,7 @@ pub fn foreground_window() -> Option<(Source, Option<String>)> {
             });
         Some((
             Source::Window {
-                hwnd: hwnd.0 as isize,
+                id: WindowId(hwnd.0 as isize),
                 title,
             },
             exe,
@@ -486,28 +425,5 @@ impl Drop for Capture {
             let _ = session.Close();
             let _ = pool.Close();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn limiter_60_from_200hz() {
-        let due = AtomicI64::new(0);
-        let interval = 10_000_000 / 60;
-        let accepted = (0..2000)
-            .filter(|i| limiter_accept(&due, i * 50_000, interval))
-            .count(); // 10 s at 200 Hz
-        assert!((595..=605).contains(&accepted), "{accepted}");
-    }
-    #[test]
-    fn limiter_passes_60hz() {
-        let due = AtomicI64::new(0);
-        let interval = 10_000_000 / 60;
-        let accepted = (0..600)
-            .filter(|i| limiter_accept(&due, i * interval + (i % 3) * 5_000, interval))
-            .count();
-        assert!(accepted >= 598, "{accepted}");
     }
 }

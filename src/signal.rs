@@ -303,8 +303,7 @@ mod tests {
         assert!(body.contains("BROKERS"));
         let (st, _, _) = get("/landing.css");
         assert_eq!(
-            st,
-            404,
+            st, 404,
             "exe does not serve landing assets; LAN links have #t= so the viewer never asks for them"
         );
         let _ = srv;

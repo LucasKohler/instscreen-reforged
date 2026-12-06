@@ -191,9 +191,7 @@ impl Store {
     }
 
     pub fn open() -> Option<Self> {
-        let dir = PathBuf::from(std::env::var_os("APPDATA")?)
-            .join("instScreen")
-            .join("anexos");
+        let dir = crate::platform::paths::data_dir().join("anexos");
         Self::at(dir)
     }
 
@@ -302,7 +300,11 @@ impl Store {
                         .file_name()
                         .into_string()
                         .ok()
-                        .and_then(|n| n.strip_suffix(".bin")?.split_once('_').map(|(h, _)| h.to_string()))
+                        .and_then(|n| {
+                            n.strip_suffix(".bin")?
+                                .split_once('_')
+                                .map(|(h, _)| h.to_string())
+                        })
                         .and_then(|h| unhex(&h))
                         .and_then(|v| v.try_into().ok());
                     Some((m.modified().ok()?, m.len(), p, fid))
@@ -467,9 +469,10 @@ impl Store {
         let id = req["id"].as_str().unwrap_or("");
         let fid: FileId = unhex(id)?.try_into().ok()?;
         if op == "fnew"
-            && let Err(e) = self.create(fid, req["size"].as_u64().unwrap_or(u64::MAX)) {
-                return Some(json!({ "op": "fhave", "id": id, "error": e }));
-            }
+            && let Err(e) = self.create(fid, req["size"].as_u64().unwrap_or(u64::MAX))
+        {
+            return Some(json!({ "op": "fhave", "id": id, "error": e }));
+        }
         let missing = match self.uploads.get(&fid) {
             Some(up) => ranges(&up.have),
             None if self.exists(&fid) => vec![],
@@ -544,8 +547,7 @@ pub(crate) fn cache_path(f: &FileRef) -> Option<PathBuf> {
         }
     };
     Some(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("instScreen")
+        crate::platform::paths::cache_dir()
             .join("anexos")
             .join(f.fid().map(|i| hex(&i))?)
             .join(name),
@@ -565,9 +567,13 @@ pub fn save_cache(f: &FileRef, data: &[u8]) -> Result<PathBuf, String> {
     let fail = |e: std::io::Error| format!("Não deu para salvar: {e}");
     std::fs::create_dir_all(p.parent().unwrap()).map_err(fail)?;
     std::fs::write(&p, data).map_err(fail)?;
-    let mut ads = p.clone().into_os_string();
-    ads.push(":Zone.Identifier");
-    let _ = std::fs::write(ads, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    // NTFS alternate data streams only exist on Windows.
+    #[cfg(windows)]
+    {
+        let mut ads = p.clone().into_os_string();
+        ads.push(":Zone.Identifier");
+        let _ = std::fs::write(ads, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
     Ok(p)
 }
 

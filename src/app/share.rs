@@ -448,7 +448,7 @@ impl App {
                         ui.painter().text(
                             r.center() - vec2(0.0, 12.0),
                             Align2::CENTER_CENTER,
-                            glyph,
+                            gl(glyph),
                             FontId::new(34.0, icons()),
                             DIM,
                         );
@@ -860,7 +860,7 @@ impl App {
                     ui.painter().text(
                         r.center() - vec2(0.0, 12.0),
                         Align2::CENTER_CENTER,
-                        "\u{E890}",
+                        gl("\u{E890}"),
                         FontId::new(30.0, icons()),
                         DIM,
                     );

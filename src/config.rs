@@ -130,7 +130,7 @@ impl Default for AppConfig {
 }
 
 fn path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("instScreen").join("config.json"))
+    Some(crate::platform::paths::config_dir().join("config.json"))
 }
 
 impl AppConfig {
@@ -231,7 +231,11 @@ impl AppConfig {
         }
         c.saved_servers.truncate(16);
         c.gains.values_mut().for_each(|g| {
-            *g = if g.is_finite() { g.clamp(0.0, 2.0) } else { 1.0 };
+            *g = if g.is_finite() {
+                g.clamp(0.0, 2.0)
+            } else {
+                1.0
+            };
         });
         if !matches!(c.status.as_str(), "on" | "idle" | "dnd" | "inv") {
             c.status = "on".into();

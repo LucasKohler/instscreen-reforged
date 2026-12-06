@@ -11,13 +11,15 @@ use crate::community::{
 };
 use crate::discord;
 use crate::files::{
-    CHUNK, FileRef, MAX_FILE, MAX_GET, MAX_UPLOADS, STALE, Store, Transfers, cache_path,
-    chunk_len, chunks, is_bidi, is_windows_reserved, open_chunk, parse_id, ranges, seal_chunk,
+    CHUNK, FileRef, MAX_FILE, MAX_GET, MAX_UPLOADS, STALE, Store, Transfers, cache_path, chunk_len,
+    chunks, is_bidi, is_windows_reserved, open_chunk, parse_id, ranges, seal_chunk,
 };
 use crate::preview::Embed;
 use crate::relay::Cipher;
 use crate::voice::{Line, Phase, State};
-use crate::web_bridge::{MAX_SNAPSHOT_BYTES, b64_decode, b64_encode, build_snapshot_from_state, parse_streams};
+use crate::web_bridge::{
+    MAX_SNAPSHOT_BYTES, b64_decode, b64_encode, build_snapshot_from_state, parse_streams,
+};
 
 fn first_op(replies: &[(To, Value)]) -> Option<&str> {
     replies.first().and_then(|(_, v)| v["op"].as_str())
@@ -27,10 +29,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn fresh_temp_dir(tag: &str) -> std::path::PathBuf {
     let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!(
-        "instscreen-prop-{tag}-{}-{n}",
-        std::process::id()
-    ));
+    let p = std::env::temp_dir().join(format!("instscreen-prop-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
     p
@@ -664,7 +663,9 @@ fn prop_discord_import_is_all_or_nothing_across_failure_points() {
         let stop2 = stop.clone();
         let handle = std::thread::spawn(move || {
             for _ in 0..12 {
-                let Ok((mut s, _)) = listener.accept() else { break };
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
                 if stop2.load(Ordering::Relaxed) {
                     break;
                 }
@@ -706,7 +707,10 @@ fn prop_discord_import_is_all_or_nothing_across_failure_points() {
         let res = discord::import_from(Some(addr), None, "tok", "g1", &com, &[7u8; 32], &|_| {});
         stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(addr);
-        assert!(res.is_err(), "expected failure when channel {fail_on_ch} fails");
+        assert!(
+            res.is_err(),
+            "expected failure when channel {fail_on_ch} fails"
+        );
         let after = com.lock().unwrap();
         assert_eq!(after.channels.len(), before_chs.len());
         assert_eq!(after.msgs.len(), before_msgs.len());
