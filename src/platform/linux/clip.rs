@@ -19,7 +19,6 @@ pub(crate) use crate::media::clip::*;
 
 use crate::decoder::{Decoder, Nv12};
 use crate::gst::gst_init;
-use crate::media::vdec::DecOverride;
 use crate::playback::{Playback, Tuning};
 use anyhow::{Context, Result, anyhow, bail};
 use gstreamer as gst;
@@ -299,7 +298,7 @@ impl VideoDec {
     fn new(src: VideoSrc) -> Result<Self> {
         Ok(Self {
             src,
-            dec: Decoder::with_override(DecOverride::OpenH264)?,
+            dec: Decoder::new()?,
             pending: BinaryHeap::new(),
             ready: VecDeque::new(),
             failures: 0,
@@ -355,7 +354,7 @@ impl VideoDec {
         self.ready.clear();
         self.failures = 0;
         self.drained = false;
-        if let Ok(d) = Decoder::with_override(DecOverride::OpenH264) {
+        if let Ok(d) = Decoder::new() {
             self.dec = d;
         }
     }

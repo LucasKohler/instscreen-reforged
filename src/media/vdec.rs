@@ -3,6 +3,7 @@
 
 use crate::media::encoder::nals;
 use anyhow::{Result, bail};
+use std::time::Duration;
 
 /// Which engine turns H.264 access units into pictures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +86,75 @@ impl FailTracker {
     pub fn fail(&mut self) -> bool {
         self.streak = self.streak.saturating_add(1);
         self.streak >= MAX_VA_FAILURES
+    }
+}
+
+/// Silence needed before the VA pipeline is declared wedged and restarted: at least this many
+/// consecutive access units pushed with no picture out (H.264 holds back at most 16 frames in
+/// the DPB, so a healthy decoder never stays silent this long) ...
+pub const MAX_SILENT_AUS: u32 = 20;
+/// ... and at least this much time without any picture. Both are required: bursts of access
+/// units (file playback) outrun the asynchronous decoder without anything being wrong.
+pub const MIN_SILENT: Duration = Duration::from_millis(400);
+/// When more than this many access units are in flight, `decode` blocks briefly for output even
+/// after a miss, so a burst of pushes cannot run arbitrarily far ahead of the decoder.
+pub const LAG_BACKPRESSURE: u32 = 4;
+
+/// Watches the one-in, N-out relation of the VA decoder. Decoders may hold pictures back
+/// (reordering, parser or DPB delay), so "no picture yet" is only an error after
+/// [`MAX_SILENT_AUS`] pushes and [`MIN_SILENT`] with nothing out. Also drives the adaptive wait:
+/// a call blocks briefly for output only while the decoder has been answering pushes.
+#[derive(Debug, Default, Clone)]
+pub struct OutputWatch {
+    pushed: u64,
+    emitted: u64,
+    silent: u32,
+    last_hit: bool,
+    /// Time of the last picture, or of the first push when none came out yet.
+    progress_at: Option<Duration>,
+}
+
+impl OutputWatch {
+    /// Forgets everything (fresh or restarted pipeline).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// True before the first access unit of a fresh pipeline (device warm-up may be slow).
+    pub fn is_fresh(&self) -> bool {
+        self.pushed == 0
+    }
+
+    /// True when a short blocking wait for output is worth its latency: the decoder has been
+    /// answering pushes (or has not produced anything yet), or too many units are in flight.
+    pub fn should_wait(&self) -> bool {
+        self.emitted == 0 || self.last_hit || self.lag() > LAG_BACKPRESSURE
+    }
+
+    /// Call right before a push, with a monotonic clock reading.
+    pub fn begin(&mut self, now: Duration) {
+        self.progress_at.get_or_insert(now);
+    }
+
+    /// Records one push that made `emitted` pictures come out. Returns true when the silence
+    /// thresholds are exceeded and the pipeline must be restarted.
+    pub fn on_push(&mut self, emitted: u32, now: Duration) -> bool {
+        self.pushed = self.pushed.saturating_add(1);
+        self.emitted = self.emitted.saturating_add(u64::from(emitted));
+        self.last_hit = emitted > 0;
+        if emitted > 0 {
+            self.silent = 0;
+            self.progress_at = Some(now);
+            return false;
+        }
+        self.silent = self.silent.saturating_add(1);
+        let since = now.saturating_sub(self.progress_at.unwrap_or(now));
+        self.silent >= MAX_SILENT_AUS && since >= MIN_SILENT
+    }
+
+    /// Access units pushed whose picture has not come out yet.
+    pub fn lag(&self) -> u32 {
+        u32::try_from(self.pushed.saturating_sub(self.emitted)).unwrap_or(u32::MAX)
     }
 }
 
@@ -182,6 +252,72 @@ mod tests {
         assert!(t.fail());
     }
 
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn watch_tolerates_delay_but_not_silence() {
+        let mut w = OutputWatch::default();
+        assert!(w.is_fresh() && w.should_wait());
+        // A decoder holding back two frames: nothing, nothing, then one per push.
+        w.begin(ms(0));
+        assert!(!w.on_push(0, ms(10)));
+        assert!(!w.on_push(0, ms(20)));
+        assert!(!w.is_fresh());
+        assert_eq!(w.lag(), 2);
+        for i in 0..50 {
+            assert!(!w.on_push(1, ms(30 + i)));
+        }
+        assert_eq!(w.lag(), 2);
+        assert!(w.should_wait());
+        // Silence trips only with both enough units and enough time since the last picture.
+        let t0 = 100;
+        for i in 0..MAX_SILENT_AUS - 1 {
+            assert!(!w.on_push(0, ms(t0 + 100 * u64::from(i))));
+        }
+        assert!(w.on_push(0, ms(t0 + 100 * u64::from(MAX_SILENT_AUS))));
+        w.reset();
+        w.begin(ms(0));
+        for _ in 0..MAX_SILENT_AUS - 1 {
+            assert!(!w.on_push(0, ms(1000)));
+        }
+        // A picture resets the streak.
+        assert!(!w.on_push(3, ms(1001)));
+        assert!(!w.on_push(0, ms(5000)));
+        assert_eq!(w.lag(), MAX_SILENT_AUS - 2);
+    }
+
+    #[test]
+    fn watch_burst_of_pushes_is_not_silence() {
+        // Far more units than the limit, all within a few ms (a file feeding a slow decoder).
+        let mut w = OutputWatch::default();
+        w.begin(ms(0));
+        for i in 0..200 {
+            assert!(!w.on_push(0, ms(i / 10)));
+        }
+        // Slow trickle: enough time but too few units.
+        let mut w = OutputWatch::default();
+        w.begin(ms(0));
+        for i in 0..MAX_SILENT_AUS - 1 {
+            assert!(!w.on_push(0, ms(10_000 + u64::from(i))));
+        }
+    }
+
+    #[test]
+    fn watch_waits_on_backpressure_after_a_miss() {
+        let mut w = OutputWatch::default();
+        w.begin(ms(0));
+        w.on_push(1, ms(1));
+        w.on_push(0, ms(2));
+        assert!(!w.should_wait());
+        for i in 0..LAG_BACKPRESSURE {
+            w.on_push(0, ms(3 + u64::from(i)));
+        }
+        assert!(w.lag() > LAG_BACKPRESSURE);
+        assert!(w.should_wait());
+    }
+
     #[test]
     fn copies_padded_picture_exactly() {
         // 4x2 visible, Y stride 6 and 4 coded rows, UV stride 8.
@@ -240,6 +376,33 @@ mod tests {
                 prop_assert_eq!(&out[s * r + row * s..s * r + (row + 1) * s], &uv[row * uvs..row * uvs + s]);
             }
             prop_assert!(crate::video::nv12_upload_layout(w as u32, h as u32, s as u32, r as u32, out.len()).is_some());
+        }
+
+        #[test]
+        fn prop_watch_never_panics_and_trips_only_on_silence(
+            steps in proptest::collection::vec((0u32..4, 0u64..300), 0..300),
+        ) {
+            let mut w = OutputWatch::default();
+            let (mut run, mut now, mut last_pic) = (0u32, 0u64, 0u64);
+            w.begin(Duration::ZERO);
+            for (n, dt) in steps {
+                now += dt;
+                let tripped = w.on_push(n, Duration::from_millis(now));
+                if n > 0 {
+                    run = 0;
+                    last_pic = now;
+                } else {
+                    run += 1;
+                }
+                prop_assert_eq!(tripped, n == 0 && run >= MAX_SILENT_AUS && now - last_pic >= 400);
+                prop_assert!(u64::from(w.lag()) <= 1 << 40);
+                if tripped {
+                    w.reset();
+                    w.begin(Duration::from_millis(now));
+                    run = 0;
+                    last_pic = now;
+                }
+            }
         }
 
         #[test]

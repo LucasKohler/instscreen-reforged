@@ -1,0 +1,76 @@
+# Maintainer: eduardotai (https://github.com/eduardotai)
+
+pkgname=instscreen
+pkgver=0.9.1
+pkgrel=1
+pkgdesc='Screen, audio and voice sharing between friends over P2P WebRTC (native Linux/Wayland build)'
+arch=('x86_64')
+url='https://github.com/eduardotai/instscreen'
+license=('MIT')
+# Runtime libraries:
+# - pipewire: audio (playback, mic, loopback, per-app capture) and the screencast stream
+# - gstreamer + gst-plugins-{base,good,bad-libs}: capture/encode/clip pipelines (v4l2src, qtdemux,
+#   mp4mux, h264parse); gst-plugin-va: vah264enc/vah264dec; gst-plugin-pipewire: pipewiresrc
+# - libva: VA-API hardware encode/decode
+# - wayland, libxkbcommon: windowing (eframe/winit, wayland + x11 features)
+# - openssl: TLS for the MQTT-over-WebSocket signaling (native-tls)
+# - gcc-libs, glibc: standard Rust/C runtime
+depends=(
+  gcc-libs
+  glibc
+  gst-plugin-pipewire
+  gst-plugin-va
+  gst-plugins-bad-libs
+  gst-plugins-base
+  gst-plugins-good
+  gstreamer
+  libva
+  libxkbcommon
+  openssl
+  pipewire
+  wayland
+)
+# `cargo` is provided by `rust`; rustup users satisfy it through the `rustup` package
+# (it provides `cargo`), so only `cargo` is listed. clang is needed by bindgen (pipewire-rs);
+# git is required by the git+ source.
+makedepends=(cargo clang git pkgconf)
+optdepends=(
+  'hyprland: Hyprland integration (monitor discovery, Smart Game Share, binds)'
+  'xdg-desktop-portal-hyprland: screen capture and global shortcuts on Hyprland'
+  'gst-libav: extra codecs for playing/saving clips (avdec_h264, other AAC/H.264 variants)'
+  'libva-utils: vainfo, to diagnose VA-API hardware acceleration'
+)
+source=("git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # GPU/portal tests are #[ignore]d. `voice::tests::social_end_to_end` opens a real UDP host on
+  # a fixed port and needs a usable network interface, which a clean chroot may not provide.
+  cargo test --frozen --release -- --skip social_end_to_end
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 target/release/instscreen "$pkgdir/usr/bin/instscreen"
+  install -Dm644 packaging/linux/instscreen.desktop \
+    "$pkgdir/usr/share/applications/instscreen.desktop"
+  install -Dm644 packaging/linux/instscreen.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/instscreen.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

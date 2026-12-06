@@ -506,19 +506,42 @@ impl App {
     /// Linux: Hyprland bind lines for the `instscreen ctl` subcommands, with a copy button.
     #[cfg(target_os = "linux")]
     fn hyprland_binds(&mut self, ui: &mut egui::Ui) {
-        const BINDS: &str = "bind = CTRL SHIFT, L, exec, instscreen ctl toggle-live\n\
+        const LUA_BINDS: &str = "o.bind(\"CTRL + SHIFT + L\", \"instScreen: transmissão\", \"instscreen ctl toggle-live\")\n\
+o.bind(\"CTRL + SHIFT + G\", \"instScreen: jogo em foco\", \"instscreen ctl game-share\")\n\
+o.bind(\"CTRL + SHIFT + R\", \"instScreen: Instant Replay\", \"instscreen ctl replay\")\n\
+o.bind(\"CTRL + SHIFT + M\", \"instScreen: mutar\", \"instscreen ctl toggle-mute\")\n\
+o.bind(\"CTRL + SHIFT + D\", \"instScreen: ensurdecer\", \"instscreen ctl toggle-deafen\")\n\
+o.bind_hold(\"F13\", \"instScreen: falar\", \"instscreen ctl ptt-down\",\n\
+            \"instScreen: parar de falar\", \"instscreen ctl ptt-up\")";
+        const CONF_BINDS: &str = "bind = CTRL SHIFT, L, exec, instscreen ctl toggle-live\n\
 bind = CTRL SHIFT, G, exec, instscreen ctl game-share\n\
 bind = CTRL SHIFT, R, exec, instscreen ctl replay\n\
 bind = CTRL SHIFT, M, exec, instscreen ctl toggle-mute\n\
 bind = CTRL SHIFT, D, exec, instscreen ctl toggle-deafen\n\
 bind  = , F13, exec, instscreen ctl ptt-down\n\
 bindr = , F13, exec, instscreen ctl ptt-up";
+        static IS_LUA_HYPR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let is_lua = *IS_LUA_HYPR.get_or_init(|| {
+            dirs::config_dir().is_some_and(|c| {
+                c.join("hypr/bindings.lua").exists() || c.join("hypr/hyprland.lua").exists()
+            })
+        });
+        let (binds, target_hint, portal_hint) = if is_lua {
+            (
+                LUA_BINDS,
+                "Cole em ~/.config/hypr/bindings.lua (Omarchy). Alternativa: portal GlobalShortcuts.",
+                "Via portal (abra pelo launcher ou uwsm app -- instscreen): o.bind(\"CTRL + SHIFT + L\", \"instScreen\", hl.dsp.global(\"instscreen:toggle-live\")).",
+            )
+        } else {
+            (
+                CONF_BINDS,
+                "Cole em ~/.config/hypr/bindings.conf. Alternativa: o portal GlobalShortcuts do desktop.",
+                "Via portal: bind = CTRL SHIFT, L, global, instscreen:toggle-live (ids: toggle-live, game-share, replay, toggle-mute, toggle-deafen, ptt).",
+            )
+        };
         ui.separator();
         ui.label(sb("Atalhos no Hyprland", 14.0));
-        ui.label(muted(
-            "Cole em ~/.config/hypr/bindings.conf. Alternativa: o portal GlobalShortcuts do desktop.",
-            12.5,
-        ));
+        ui.label(muted(target_hint, 12.5));
         egui::Frame::new()
             .fill(input())
             .stroke(Stroke::new(1.0, line()))
@@ -526,12 +549,9 @@ bindr = , F13, exec, instscreen ctl ptt-up";
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(BINDS).monospace().size(12.5).color(tx()));
+                ui.label(RichText::new(binds).monospace().size(12.5).color(tx()));
             });
-        ui.label(muted(
-            "Via portal: bind = CTRL SHIFT, L, global, instscreen:toggle-live (ids: toggle-live, game-share, replay, toggle-mute, toggle-deafen, ptt).",
-            12.5,
-        ));
+        ui.label(muted(portal_hint, 12.5));
         match self.linux.as_ref() {
             Some(l) if !l.triggers.is_empty() => {
                 let list = l
@@ -551,16 +571,17 @@ bindr = , F13, exec, instscreen ctl ptt-up";
             _ => {}
         }
         if ui.button("Copiar").clicked() {
-            ui.ctx().copy_text(BINDS.to_string());
+            ui.ctx().copy_text(binds.to_string());
         }
     }
 
     fn settings_shortcuts_net(&mut self, ui: &mut egui::Ui) {
         ui.label(dt("Atalhos e rede", 22.0));
-        ui.label(muted(
-            "Atalhos globais registrados no Windows e opções avançadas de sinalização.",
-            13.0,
-        ));
+        #[cfg(windows)]
+        let subtitle = "Atalhos globais registrados no Windows e opções avançadas de sinalização.";
+        #[cfg(target_os = "linux")]
+        let subtitle = "Atalhos globais no Wayland/Hyprland e opções avançadas de sinalização.";
+        ui.label(muted(subtitle, 13.0));
         ui.separator();
 
         ui.label(sb("Atalhos globais", 14.0));

@@ -3,15 +3,18 @@
 //! picture types live in `crate::media::decoder`; selection, the plane copy and the failure
 //! state machine are pure code in `crate::media::vdec`.
 //!
-//! Override with `INSTSCREEN_DECODER=openh264|vaapi`. The VA path decodes one access unit per
-//! `decode` call (push, then a bounded wait for the picture). If it cannot start, or fails
-//! repeatedly without recovering, the decoder switches to openh264 for good.
+//! Override with `INSTSCREEN_DECODER=openh264|vaapi`. The VA path is latency tolerant: each
+//! `decode` call pushes one access unit and delivers every picture that is ready, which may be
+//! zero (parser / reorder delay) or several. It blocks briefly for output only while the decoder
+//! has been answering pushes, so a live 1:1 stream keeps minimal latency. `flush` drains the
+//! pictures still held back. If the pipeline cannot start, or fails repeatedly before ever
+//! producing a picture, the decoder switches to openh264 for good.
 
 pub(crate) use crate::media::decoder::*;
 
 use crate::gst::gst_init;
 use crate::media::vdec::{
-    DecBackend, DecOverride, FailTracker, VA_DECODE_LAUNCH, copy_nv12_planes, has_idr,
+    DecBackend, DecOverride, FailTracker, OutputWatch, VA_DECODE_LAUNCH, copy_nv12_planes, has_idr,
     select_decoder,
 };
 use anyhow::{Result, anyhow};
@@ -23,12 +26,16 @@ use openh264::OpenH264API;
 use openh264::decoder::{Decoder as OhDecoder, DecoderConfig, Flush};
 use openh264::formats::YUVSource;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// How long one `decode` call waits for the picture of the access unit it just pushed.
-const VA_WAIT: Duration = Duration::from_millis(50);
-/// First IDR on a fresh pipeline: the VA device may still be warming up.
-const VA_FIRST_WAIT: Duration = Duration::from_millis(1500);
+/// How long one `decode` call waits for output after a push while the decoder has been
+/// answering pushes (steady state).
+const VA_WAIT: Duration = Duration::from_millis(20);
+/// First access unit on a fresh pipeline: the VA device may still be warming up. Not an error
+/// when nothing comes out (a delaying decoder holds the first picture back).
+const VA_FIRST_WAIT: Duration = Duration::from_millis(150);
+/// Upper bound for the end-of-stream drain in `flush`.
+const VA_DRAIN_MAX: Duration = Duration::from_secs(2);
 
 enum Engine {
     Va(Box<VaDecoder>),
@@ -116,11 +123,12 @@ impl Decoder {
         Ok(())
     }
 
-    /// Drains pictures the decoder still holds back (reordering) at the end of a stream. Only
-    /// the software engine buffers pictures; the VA engine is one-in-one-out and has none.
+    /// Drains pictures the decoder still holds back (reordering, parser delay) at the end of a
+    /// stream. The VA pipeline is ended with EOS and rebuilt lazily by the next keyframe.
     pub fn flush(&mut self, mut on_frame: impl FnMut(Nv12)) -> Result<()> {
-        let Engine::Soft(oh) = &mut self.engine else {
-            return Ok(());
+        let oh = match &mut self.engine {
+            Engine::Va(va) => return va.flush(&self.pool, &mut on_frame),
+            Engine::Soft(oh) => oh,
         };
         let pics = oh
             .flush_remaining()
@@ -176,6 +184,11 @@ struct VaDecoder {
     need_key: bool,
     got_frame: bool,
     pts: u64,
+    watch: OutputWatch,
+    /// Monotonic reference for the watch.
+    epoch: Instant,
+    /// The pipeline saw EOS (`flush`); rebuild it before the next push.
+    stale: bool,
 }
 
 struct VaPipe {
@@ -255,6 +268,9 @@ impl VaDecoder {
             need_key: true,
             got_frame: false,
             pts: 0,
+            watch: OutputWatch::default(),
+            epoch: Instant::now(),
+            stale: false,
         })
     }
 
@@ -262,6 +278,9 @@ impl VaDecoder {
     /// gives up when the streak is too long.
     fn failed(&mut self, e: anyhow::Error) -> VaOutcome {
         self.need_key = true;
+        self.stale = false;
+        self.watch.reset();
+        self.pts = 0;
         // Only a decoder that never produced a picture is abandoned: once it has worked, a damaged
         // stream just restarts the pipeline and waits for the next keyframe.
         if !self.got_frame && self.fails.fail() {
@@ -284,9 +303,21 @@ impl VaDecoder {
         if idr {
             self.need_key = false;
         }
+        if self.stale {
+            match VaPipe::new() {
+                Ok(p) => {
+                    self.pipe = p;
+                    self.stale = false;
+                    self.watch.reset();
+                    self.pts = 0;
+                }
+                Err(e) => return VaOutcome::GiveUp(e),
+            }
+        }
         if let Some(err) = self.pipe.poll_error() {
             return self.failed(anyhow!("erro no pipeline vah264dec: {err}"));
         }
+        self.watch.begin(self.epoch.elapsed());
         let mut buffer = gst::Buffer::from_slice(au.to_vec());
         if let Some(b) = buffer.get_mut() {
             b.set_pts(gst::ClockTime::from_nseconds(self.pts));
@@ -295,12 +326,14 @@ impl VaDecoder {
         if let Err(e) = self.pipe.src.push_buffer(buffer) {
             return self.failed(anyhow!("push_buffer: {e:?}"));
         }
-        let mut wait = if self.got_frame || !idr {
+        let mut wait = if self.watch.is_fresh() {
+            VA_FIRST_WAIT
+        } else if self.watch.should_wait() {
             VA_WAIT
         } else {
-            VA_FIRST_WAIT
+            Duration::ZERO
         };
-        let mut produced = false;
+        let mut emitted = 0u32;
         while let Some(sample) = self
             .pipe
             .sink
@@ -309,13 +342,14 @@ impl VaDecoder {
             wait = Duration::ZERO;
             match sample_to_nv12(&sample, pool) {
                 Ok(f) => {
-                    produced = true;
+                    emitted += 1;
                     on_frame(f);
                 }
                 Err(e) => return self.failed(e),
             }
         }
-        if produced {
+        let silent = self.watch.on_push(emitted, self.epoch.elapsed());
+        if emitted > 0 {
             self.fails.ok();
             self.got_frame = true;
             return VaOutcome::Done;
@@ -323,10 +357,44 @@ impl VaDecoder {
         if let Some(err) = self.pipe.poll_error() {
             return self.failed(anyhow!("erro no pipeline vah264dec: {err}"));
         }
-        if idr && !self.got_frame {
-            return self.failed(anyhow!("vah264dec não produziu imagem"));
+        if silent {
+            return self.failed(anyhow!(
+                "vah264dec não produziu imagens após várias unidades"
+            ));
         }
+        // No picture yet is not an error: the decoder may be holding frames back.
         VaOutcome::Done
+    }
+
+    /// Ends the stream: EOS through the pipeline, delivering every picture still inside, bounded
+    /// by [`VA_DRAIN_MAX`]. The pipeline is rebuilt on the next keyframe.
+    fn flush(&mut self, pool: &Nv12Pool, on_frame: &mut impl FnMut(Nv12)) -> Result<()> {
+        if self.stale || self.need_key || self.watch.lag() == 0 {
+            return Ok(());
+        }
+        self.stale = true;
+        self.need_key = true;
+        let _ = self.pipe.src.end_of_stream();
+        let deadline = Instant::now() + VA_DRAIN_MAX;
+        loop {
+            match self
+                .pipe
+                .sink
+                .try_pull_sample(gst::ClockTime::from_mseconds(50))
+            {
+                Some(sample) => on_frame(sample_to_nv12(&sample, pool)?),
+                None => {
+                    if self.pipe.sink.is_eos() || self.pipe.poll_error().is_some() {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        eprintln!("[decoder] vah264dec não terminou o esvaziamento a tempo");
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -547,7 +615,6 @@ mod tests {
 
     use crate::encoder::{EncodedFrame, Encoder, EncoderConfig};
     use crate::media::venc::Override;
-    use std::time::Instant;
 
     fn luma_mean(y: &[u8], stride: usize, w: usize, h: usize) -> f64 {
         let mut sum = 0u64;
@@ -781,5 +848,289 @@ mod tests {
             dec.backend()
         );
         assert!(got >= aus.len() - 1, "stream did not recover: {got}");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Buffered (delaying) streams
+    // -----------------------------------------------------------------------------------------
+
+    const BW: u32 = 640;
+    const BH: u32 = 360;
+    const BFPS: u32 = 30;
+
+    /// Source luma of frame `i`: constant per frame, distinct from its neighbours.
+    fn src_luma(i: usize) -> u8 {
+        16 + (3 * i as u32 % 220) as u8
+    }
+
+    fn flat_nv12(i: usize) -> gst::Buffer {
+        let mut d = vec![src_luma(i); (BW * BH) as usize];
+        d.extend([128u8, 128].repeat((BW * BH / 4) as usize));
+        gst::Buffer::from_mut_slice(d)
+    }
+
+    /// Pulls every access unit (decode order) out of `appsink` until EOS.
+    fn pull_aus(sink: &gst_app::AppSink) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(s) = sink.try_pull_sample(gst::ClockTime::from_seconds(10)) {
+            if let Some(b) = s.buffer().and_then(|b| b.map_readable().ok()) {
+                out.push(b.as_slice().to_vec());
+            }
+        }
+        out
+    }
+
+    fn appsink_of(p: &gst::Pipeline) -> gst_app::AppSink {
+        p.by_name("out")
+            .expect("appsink")
+            .downcast::<gst_app::AppSink>()
+            .expect("AppSink")
+    }
+
+    /// `n` flat frames through the OpenH264 encoder, muxed into an MP4 and demuxed back to
+    /// access units, like the clip player reads a file.
+    fn mp4_demuxed_aus(n: usize) -> Vec<Vec<u8>> {
+        gst_init().expect("gst");
+        let dir = std::env::temp_dir().join(format!("instscreen-dec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("clip.mp4");
+        let (tx, rx) = std::sync::mpsc::channel::<EncodedFrame>();
+        let enc = Encoder::start_with(
+            Override::Software,
+            EncoderConfig {
+                width: BW,
+                height: BH,
+                fps: BFPS,
+                bitrate: 2_000_000,
+            },
+            move |f| {
+                let _ = tx.send(f);
+            },
+        )
+        .expect("encoder");
+        let mux = gst::parse::launch(&format!(
+            "appsrc name=src format=time is-live=false ! h264parse ! mp4mux ! filesink location={}",
+            path.display()
+        ))
+        .expect("mux")
+        .downcast::<gst::Pipeline>()
+        .expect("pipeline");
+        let src = mux
+            .by_name("src")
+            .expect("appsrc")
+            .downcast::<gst_app::AppSrc>()
+            .expect("AppSrc");
+        src.set_caps(Some(
+            &gst::Caps::builder("video/x-h264")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .field("framerate", gst::Fraction::new(BFPS as i32, 1))
+                .build(),
+        ));
+        mux.set_state(gst::State::Playing).expect("playing");
+        let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, BW, BH)
+            .fps(gst::Fraction::new(BFPS as i32, 1))
+            .build()
+            .expect("info");
+        let step = 10_000_000i64 / i64::from(BFPS);
+        let dur = 1_000_000_000 / u64::from(BFPS);
+        for i in 0..n {
+            if i % BFPS as usize == 0 {
+                enc.force_keyframe();
+            }
+            let frame = crate::gst::Frame::system(flat_nv12(i), info.clone()).expect("frame");
+            enc.push(frame, 1_000_000 + i as i64 * step);
+            let f = rx.recv_timeout(Duration::from_secs(10)).expect("encoded");
+            let mut buf = gst::Buffer::from_slice(f.data.to_vec());
+            {
+                let b = buf.get_mut().expect("buffer");
+                let t = gst::ClockTime::from_nseconds(i as u64 * dur);
+                b.set_pts(t);
+                b.set_dts(t);
+                b.set_duration(gst::ClockTime::from_nseconds(dur));
+            }
+            src.push_buffer(buf).expect("push");
+        }
+        src.end_of_stream().expect("eos");
+        let msg = mux.bus().expect("bus").timed_pop_filtered(
+            gst::ClockTime::from_seconds(10),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        assert!(
+            matches!(
+                msg.as_ref().map(|m| m.view()),
+                Some(gst::MessageView::Eos(_))
+            ),
+            "mux failed: {msg:?}"
+        );
+        let _ = mux.set_state(gst::State::Null);
+        drop(enc);
+        let demux = gst::parse::launch(&format!(
+            "filesrc location={} ! qtdemux ! h264parse config-interval=-1 ! \
+             video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=out sync=false",
+            path.display()
+        ))
+        .expect("demux")
+        .downcast::<gst::Pipeline>()
+        .expect("pipeline");
+        let sink = appsink_of(&demux);
+        demux.set_state(gst::State::Playing).expect("playing");
+        let aus = pull_aus(&sink);
+        let _ = demux.set_state(gst::State::Null);
+        let _ = std::fs::remove_dir_all(&dir);
+        aus
+    }
+
+    /// `n` flat frames through `vah264enc` with B-frames, access units in decode order.
+    fn bframe_aus(n: usize, bframes: u32, profile: &str) -> Vec<Vec<u8>> {
+        gst_init().expect("gst");
+        let p = gst::parse::launch(&format!(
+            "appsrc name=src format=time caps=video/x-raw,format=NV12,width={BW},height={BH},framerate={BFPS}/1 ! \
+             vah264enc b-frames={bframes} ref-frames=2 key-int-max=30 cabac=false rate-control=cqp ! \
+             h264parse config-interval=-1 ! \
+             video/x-h264,stream-format=byte-stream,alignment=au,profile={profile} ! \
+             appsink name=out sync=false"
+        ))
+        .expect("enc pipeline")
+        .downcast::<gst::Pipeline>()
+        .expect("pipeline");
+        let src = p
+            .by_name("src")
+            .expect("appsrc")
+            .downcast::<gst_app::AppSrc>()
+            .expect("AppSrc");
+        let sink = appsink_of(&p);
+        p.set_state(gst::State::Playing).expect("playing");
+        let pusher = std::thread::spawn(move || {
+            let dur = 1_000_000_000 / u64::from(BFPS);
+            for i in 0..n {
+                let mut b = flat_nv12(i);
+                if let Some(m) = b.get_mut() {
+                    m.set_pts(gst::ClockTime::from_nseconds(i as u64 * dur));
+                    m.set_duration(gst::ClockTime::from_nseconds(dur));
+                }
+                if src.push_buffer(b).is_err() {
+                    return;
+                }
+            }
+            let _ = src.end_of_stream();
+        });
+        let aus = pull_aus(&sink);
+        let _ = pusher.join();
+        let _ = p.set_state(gst::State::Null);
+        aus
+    }
+
+    struct Buffered {
+        pictures: Vec<f64>,
+        max_lag: usize,
+        own_calls: usize,
+        avg_ms: f64,
+        first_ms: f64,
+        backend: DecBackend,
+    }
+
+    /// Feeds `aus` one by one, then flushes. Tracks the in/out lag after every call.
+    fn feed_buffered(aus: &[Vec<u8>]) -> Buffered {
+        let mut dec = Decoder::with_override(DecOverride::Vaapi).expect("decoder");
+        let mut r = Buffered {
+            pictures: vec![],
+            max_lag: 0,
+            own_calls: 0,
+            avg_ms: 0.0,
+            first_ms: 0.0,
+            backend: dec.backend(),
+        };
+        let mut total = 0.0;
+        for (i, au) in aus.iter().enumerate() {
+            let before = r.pictures.len();
+            let t = Instant::now();
+            let res = dec.decode(au, |f| {
+                r.pictures.push(luma_mean(
+                    &f.data,
+                    f.stride as usize,
+                    f.w as usize,
+                    f.h as usize,
+                ));
+            });
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            if i == 0 {
+                r.first_ms = ms;
+            }
+            total += ms;
+            res.unwrap_or_else(|e| panic!("decode of AU {i} failed: {e:#}"));
+            r.own_calls += usize::from(r.pictures.len() > before);
+            r.max_lag = r.max_lag.max((i + 1).saturating_sub(r.pictures.len()));
+        }
+        dec.flush(|f| {
+            r.pictures.push(luma_mean(
+                &f.data,
+                f.stride as usize,
+                f.w as usize,
+                f.h as usize,
+            ));
+        })
+        .expect("flush");
+        r.avg_ms = total / aus.len().max(1) as f64;
+        r.backend = dec.backend();
+        r
+    }
+
+    fn check_order(r: &Buffered, label: &str) {
+        for (i, m) in r.pictures.iter().enumerate() {
+            let want = f64::from(src_luma(i));
+            assert!(
+                (m - want).abs() < 6.0,
+                "{label}: picture {i} luma {m} want {want}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a VA-API GPU"]
+    fn va_smoke_decode_buffered_stream() {
+        println!(
+            "stream            | AUs | pics | max lag | own-call % | fallback | first ms | avg ms"
+        );
+        let mut rows = Vec::new();
+        let mp4 = mp4_demuxed_aus(90);
+        assert!(mp4.len() >= 80, "demuxed only {} AUs", mp4.len());
+        let r = feed_buffered(&mp4);
+        check_order(&r, "mp4");
+        rows.push(("mp4 (openh264)", mp4.len(), r));
+        for (label, b, prof) in [
+            ("vah264enc B=2 main", 2, "main"),
+            ("vah264enc B=1 main", 1, "main"),
+        ] {
+            let aus = bframe_aus(90, b, prof);
+            assert!(aus.len() >= 80, "{label}: encoded only {} AUs", aus.len());
+            let r = feed_buffered(&aus);
+            check_order(&r, label);
+            rows.push((label, aus.len(), r));
+        }
+        // Live 1:1 low-latency stream: every call must return its own picture.
+        let live = va_encode(1280, 720, 60, 1000);
+        let live_aus: Vec<Vec<u8>> = live.iter().map(|(f, _)| f.data.to_vec()).collect();
+        let r = feed_buffered(&live_aus);
+        assert!(
+            r.own_calls * 100 >= live_aus.len() * 95,
+            "live latency: only {}/{} calls returned a picture",
+            r.own_calls,
+            live_aus.len()
+        );
+        rows.push(("live va 720p 1:1", live_aus.len(), r));
+        for (label, aus, r) in &rows {
+            println!(
+                "{label:<17} | {aus:3} | {:4} | {:7} | {:10.0} | {:8} | {:8.1} | {:.2}",
+                r.pictures.len(),
+                r.max_lag,
+                100.0 * r.own_calls as f64 / *aus as f64,
+                r.backend != DecBackend::Vaapi,
+                r.first_ms,
+                r.avg_ms
+            );
+            assert_eq!(r.backend, DecBackend::Vaapi, "{label}: fell back");
+            assert_eq!(r.pictures.len(), *aus, "{label}: pictures in != out");
+        }
     }
 }

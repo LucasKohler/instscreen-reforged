@@ -132,6 +132,17 @@ instscreen voz "<código>" [--name N] [--tone] [--say TEXTO]
 
 Faixas aceitas pelo CLI: `--height` 144–4320, `--fps` 1–240, `--kbps` 200–50000, `--port` 1024–65520, `--max-viewers` 1–10. Presets da UI (`src/pipeline.rs`): 720p30 / 720p60 / 1080p60 / 1440p60.
 
+## Linux / Omarchy
+
+Há um build nativo para Linux (Wayland, testado no Omarchy com Hyprland): captura pelo portal e PipeWire, áudio por app (com a opção de excluir o Discord), encode e decode H.264 por VA-API (com OpenH264 como reserva), tema do Omarchy ao vivo e webcam V4L2.
+
+- **Instalar:** `makepkg -si` em `packaging/arch`, ou `cargo build --release` + `just install-desktop`. `just doctor` confere as dependências.
+- **Abrir:** pelo launcher ou `uwsm app -- instscreen`. Aberto direto de um terminal, os atalhos globais do portal não casam com o `instscreen` do Hyprland.
+- **Atalhos:** `bind = CTRL SHIFT, L, exec, instscreen ctl toggle-live` (e `game-share`, `replay`, `toggle-mute`, `toggle-deafen`, `ptt-down`/`ptt-up`), ou o portal GlobalShortcuts.
+- **Dados:** `~/.config/instscreen/`; socket de controle em `$XDG_RUNTIME_DIR/instscreen.sock`.
+
+Guia completo (atalhos, regras de janela, áudio, aceleração e solução de problemas): [docs/linux.md](docs/linux.md).
+
 ## App web (viewer e servidor no navegador)
 
 Não há `package.json` nem passo de build. A pasta `web/` é HTML/JS estático:
