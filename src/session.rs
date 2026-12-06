@@ -59,6 +59,10 @@ pub struct Session {
     pub internet_link: Option<String>,
     pub started: Instant,
     pub encoder_name: String,
+    #[cfg(target_os = "linux")]
+    encoder_backend: crate::encoder::Backend,
+    #[cfg(target_os = "linux")]
+    encoder_soft: Arc<AtomicBool>,
     pub out_size: (u32, u32),
     pub last: Arc<Mutex<Snapshot>>,
     pub stopped: Arc<AtomicBool>,
@@ -128,6 +132,9 @@ impl Session {
         .context("falha ao iniciar captura/encoder")?;
         let _ = encoder.set(pipeline.encoder.clone());
         let encoder_name = pipeline.encoder.name.clone();
+        #[cfg(target_os = "linux")]
+        let (encoder_backend, encoder_soft) =
+            (pipeline.encoder.backend(), pipeline.encoder.soft_flag());
         let out_size = (pipeline.out_w, pipeline.out_h);
         let replay = (cfg.replay_secs > 0).then(|| {
             let rb = crate::replay::ReplayBuffer::new(
@@ -216,42 +223,48 @@ impl Session {
                         if stopped.load(Relaxed) {
                             break;
                         }
-                        let guard = pipeline.lock().unwrap();
-                        let Some(p) = guard.as_ref() else { break };
-                        if preview_kf.swap(false, Relaxed) {
-                            p.encoder.force_keyframe();
-                        }
                         let target = hub.target_kbps();
-                        // Only touch the encoder on >10% changes: rate-control resets cost quality.
-                        if let Some(bps) = next_encoder_bitrate(current, target) {
-                            p.encoder.set_bitrate(bps);
-                            current = target;
-                        }
-                        // Adaptive FPS fallback: under sustained heavy congestion (<2 Mbps), drop
-                        // 60 -> 30 fps so each frame keeps 2x bits/pixel instead of turning blocky.
-                        if base_fps > 30 {
-                            if target < 2000 {
-                                low_bw_streak += 1;
-                                high_bw_streak = 0;
-                                if low_bw_streak >= 3 && cur_fps > 30 {
-                                    cur_fps = 30;
-                                    p.set_fps(30);
-                                }
-                            } else if target >= 2800 {
-                                high_bw_streak += 1;
-                                low_bw_streak = 0;
-                                if high_bw_streak >= 4 && cur_fps != base_fps {
-                                    cur_fps = base_fps;
-                                    p.set_fps(base_fps);
-                                }
-                            } else {
-                                low_bw_streak = 0;
-                                high_bw_streak = 0;
+                        let viewers = hub.len();
+                        let (snap, source_closed) = {
+                            let guard = pipeline.lock().unwrap();
+                            let Some(p) = guard.as_ref() else { break };
+                            if preview_kf.swap(false, Relaxed) {
+                                p.encoder.force_keyframe();
                             }
-                        }
-                        let snap = sampler.sample(&p.stats, p.dropped(), hub.len(), current);
+                            // Only touch the encoder on >10% changes: rate-control resets cost quality.
+                            if let Some(bps) = next_encoder_bitrate(current, target) {
+                                p.encoder.set_bitrate(bps);
+                                current = target;
+                            }
+                            // Adaptive FPS fallback: under sustained heavy congestion (<2 Mbps), drop
+                            // 60 -> 30 fps so each frame keeps 2x bits/pixel instead of turning blocky.
+                            if base_fps > 30 {
+                                if target < 2000 {
+                                    low_bw_streak += 1;
+                                    high_bw_streak = 0;
+                                    if low_bw_streak >= 3 && cur_fps > 30 {
+                                        cur_fps = 30;
+                                        p.set_fps(30);
+                                    }
+                                } else if target >= 2800 {
+                                    high_bw_streak += 1;
+                                    low_bw_streak = 0;
+                                    if high_bw_streak >= 4 && cur_fps != base_fps {
+                                        cur_fps = base_fps;
+                                        p.set_fps(base_fps);
+                                    }
+                                } else {
+                                    low_bw_streak = 0;
+                                    high_bw_streak = 0;
+                                }
+                            }
+                            (
+                                sampler.sample(&p.stats, p.dropped(), viewers, current),
+                                p.source_closed(),
+                            )
+                        };
                         *last.lock().unwrap() = snap;
-                        if p.source_closed() {
+                        if source_closed {
                             *end_reason.lock().unwrap() = Some(closed_msg.into());
                             stopped.store(true, Relaxed);
                         }
@@ -265,6 +278,10 @@ impl Session {
             internet_link,
             started: Instant::now(),
             encoder_name,
+            #[cfg(target_os = "linux")]
+            encoder_backend,
+            #[cfg(target_os = "linux")]
+            encoder_soft,
             out_size,
             last,
             stopped,
@@ -284,16 +301,21 @@ impl Session {
         })
     }
 
-    /// Label of the encoder in use. On Linux it follows a runtime VA-API -> OpenH264 fallback;
-    /// on Windows it is the name chosen at start.
+    /// Label of the encoder in use. On Linux it follows a runtime VA-API -> OpenH264 fallback
+    /// lock-free via atomic state (never locking `self.pipeline` on the UI thread).
     pub fn encoder_label(&self) -> String {
         #[cfg(target_os = "linux")]
-        if let Ok(g) = self.pipeline.lock()
-            && let Some(p) = g.as_ref()
         {
-            return p.encoder.display_name();
+            crate::media::venc::effective_backend(
+                self.encoder_backend,
+                self.encoder_soft.load(std::sync::atomic::Ordering::Acquire),
+            )
+            .display_name()
         }
-        self.encoder_name.clone()
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.encoder_name.clone()
+        }
     }
 
     pub fn set_cursor(&self, on: bool) {
@@ -350,6 +372,40 @@ impl Session {
 
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Relaxed)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// Regression for the Linux UI ABBA deadlock: holding `session.pipeline` (like the control
+    /// loop) and reading `encoder_label()` (like `App::live`) must never contend on `pipeline`.
+    #[test]
+    fn encoder_label_is_lock_free_while_pipeline_is_locked() {
+        let gpu = Arc::new(Gpu::new().expect("linux gpu"));
+        let cfg = SessionConfig {
+            source: crate::capture::test_source::source(320, 180),
+            preset: Preset {
+                height: 180,
+                fps: 15,
+                kbps: 800,
+            },
+            audio: crate::audio::AudioMode::Off,
+            upload_kbps: 5000,
+            max_peers: 2,
+            http_port: 0,
+            relay: None,
+            stats_csv: None,
+            cursor: false,
+            replay_secs: 0,
+        };
+        let session = Session::start(gpu, cfg).expect("test session");
+        let _pipeline_guard = session.pipeline.lock().unwrap();
+        let _last_guard = session.last.lock().unwrap();
+        let _upload_guard = session.hub.upload_kbps.lock().unwrap();
+        let label = session.encoder_label();
+        assert!(!label.is_empty());
     }
 }
 

@@ -174,6 +174,7 @@ impl Encoder {
 
     /// Label of the live engine, for the UI and the companion (unlike `name`, it follows a
     /// runtime VA-API -> OpenH264 fallback).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn display_name(&self) -> String {
         self.backend().display_name()
     }

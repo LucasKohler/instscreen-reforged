@@ -214,6 +214,7 @@
 
       const peers = new Map(); // id -> { id, name, pc, videoSender, connected, discTimer }
       let stopped = false;
+      let statsBusy = false;
       let peerSeq = 0;
       let prevBytes = 0, prevTs = 0;
       let lastStats = {
@@ -227,7 +228,11 @@
         h: 0,
       };
 
-      const notify = () => { if (typeof opts.onChange === "function") opts.onChange(controller); };
+      const notify = () => {
+        if (!stopped && typeof opts.onChange === "function") {
+          try { opts.onChange(controller); } catch {}
+        }
+      };
 
       const applyBitrates = () => {
         const active = Math.max(1, [...peers.values()].filter(p => p.connected).length);
@@ -253,8 +258,10 @@
         peers.delete(id);
         try { p.pc.onconnectionstatechange = null; p.pc.close(); } catch {}
         lastStats.viewers = [...peers.values()].filter(x => x.connected).length;
-        applyBitrates();
-        notify();
+        if (!stopped) {
+          applyBitrates();
+          notify();
+        }
       };
 
       const handleOffer = async body => {
@@ -341,16 +348,19 @@
       }
 
       const statTimer = setInterval(async () => {
-        if (stopped) return;
+        if (stopped || statsBusy) return;
         const first = [...peers.values()].find(p => p.connected);
         if (!first) {
+          const changed = prevBytes !== 0 || prevTs !== 0 || lastStats.fps !== 0 || lastStats.kbps !== 0 || lastStats.viewers !== 0;
           prevBytes = 0; prevTs = 0;
-          lastStats.fps = 0; lastStats.kbps = 0;
-          notify();
+          lastStats.viewers = 0; lastStats.fps = 0; lastStats.kbps = 0;
+          if (changed) notify();
           return;
         }
+        statsBusy = true;
         try {
           const rep = await first.pc.getStats();
+          if (stopped) return;
           let out = null, codec = null;
           rep.forEach(s => { if (s.type === "outbound-rtp" && s.kind === "video") out = s; });
           if (out && out.codecId) codec = rep.get(out.codecId);
@@ -362,7 +372,7 @@
             prevBytes = out.bytesSent || 0;
             prevTs = now;
             const impl = out.encoderImplementation || "";
-            lastStats = {
+            const nextStats = {
               viewers: [...peers.values()].filter(x => x.connected).length,
               codec: codec && codec.mimeType ? codec.mimeType.replace("video/", "") : "H264",
               encoderImpl: impl,
@@ -372,19 +382,33 @@
               w: out.frameWidth || 0,
               h: out.frameHeight || 0,
             };
-            notify();
+            const changed = nextStats.viewers !== lastStats.viewers
+              || nextStats.codec !== lastStats.codec
+              || nextStats.encoderImpl !== lastStats.encoderImpl
+              || nextStats.hwStatus !== lastStats.hwStatus
+              || nextStats.fps !== lastStats.fps
+              || nextStats.kbps !== lastStats.kbps
+              || nextStats.w !== lastStats.w
+              || nextStats.h !== lastStats.h;
+            lastStats = nextStats;
+            if (changed) notify();
           }
-        } catch {}
+        } catch {} finally {
+          statsBusy = false;
+        }
       }, 2000);
 
       const stop = () => {
         if (stopped) return;
         stopped = true;
         clearInterval(statTimer);
-        relay.stop();
-        for (const id of [...peers.keys()]) removePeer(id);
+        try { videoTrack.removeEventListener("ended", stop); } catch {}
         stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
-        if (typeof opts.onEnd === "function") opts.onEnd(controller);
+        try { relay.stop(); } catch {}
+        for (const id of [...peers.keys()]) removePeer(id);
+        if (typeof opts.onEnd === "function") {
+          try { opts.onEnd(controller); } catch {}
+        }
       };
 
       videoTrack.addEventListener("ended", stop, { once: true });

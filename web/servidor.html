@@ -137,6 +137,7 @@ select.field{width:100%;height:40px;padding:0 10px;border-radius:8px;border:1px 
   <div style="display:grid;justify-items:center;gap:10px;text-align:center">
     <div class="spinner"></div><b id="connMsg">Conectando…</b>
     <span class="muted">A conexão vai direto para o PC de quem hospeda.</span>
+    <button class="btn on" id="cancelConnBtn" type="button" style="margin-top:6px">Cancelar</button>
   </div>
 </div>
 <div id="app" class="app" hidden>
@@ -267,7 +268,7 @@ const ST_COLOR = { on: "#4FD69C", idle: "#FFB547", dnd: "#FF4B3E", inv: "#6E6C68
 const ST_LABEL = { on: "online", idle: "ausente", dnd: "não perturbe", inv: "invisível" };
 let pc = null, dc = null, sender = null, micTrack = null, st = null, sel = 0, lines = [], me = "", rev = 0;
 let wantVc = null, wantMuted = false, deaf = false, mutedBeforeDeaf = false, vol = 1.0;
-let connTimer = null, retryTimer = null, retries = 0, everLive = false;
+let connTimer = null, retryTimer = null, discTimer = null, retries = 0, everLive = false;
 let sideKey = "", memKey = "", drawn = "", unread = {};
 const fileCache = Object.create(null);
 let uploading = false;
@@ -444,14 +445,58 @@ $("joinForm").onsubmit = e => {
 async function connect() {
   clearTimeout(connTimer); connTimer = null;
   clearTimeout(retryTimer); retryTimer = null;
+  clearTimeout(discTimer); discTimer = null;
   stopMic();
-  if (pc) { try { pc.close(); } catch {} pc = null; }
+  if (pc) {
+    pc.onconnectionstatechange = null;
+    if (dc) dc.onclose = null;
+    try { pc.close(); } catch {}
+    pc = null; dc = null;
+  }
   show("connecting");
+  $("cancelConnBtn").textContent = myShares.length ? "Parar transmissão e sair" : "Cancelar";
   $("connMsg").textContent = retries > 0 ? `Reconectando (${retries}/3)…` : "Preparando conexão…";
-  pc = new RTCPeerConnection({ iceServers: ICE });
-  dc = pc.createDataChannel("srv");
-  sender = pc.addTransceiver("audio", { direction: "sendrecv" }).sender;
-  pc.ontrack = e => {
+  const curPc = new RTCPeerConnection({ iceServers: ICE });
+  pc = curPc;
+  dc = curPc.createDataChannel("srv");
+  sender = curPc.addTransceiver("audio", { direction: "sendrecv" }).sender;
+  let handledDisconnect = false;
+  const onDisconnect = () => {
+    if (handledDisconnect || pc !== curPc) return;
+    handledDisconnect = true;
+    clearTimeout(discTimer); discTimer = null;
+    if (everLive && retries < 3) {
+      retries++;
+      clearTimeout(connTimer); connTimer = null;
+      stopMic();
+      curPc.onconnectionstatechange = null;
+      if (dc) dc.onclose = null;
+      try { curPc.close(); } catch {}
+      pc = null; dc = null; sender = null;
+      st = null; lines = []; drawn = ""; sideKey = ""; memKey = "";
+      show("connecting");
+      $("cancelConnBtn").textContent = myShares.length ? "Parar transmissão e sair" : "Cancelar";
+      $("connMsg").textContent = `Conexão caiu. Reconectando (${retries}/3)…`;
+      retryTimer = setTimeout(connect, 2000 * retries);
+    } else {
+      fail("A conexão com o servidor caiu.");
+    }
+  };
+  curPc.onconnectionstatechange = () => {
+    if (pc !== curPc) return;
+    const s = curPc.connectionState;
+    if (s === "connected") {
+      clearTimeout(discTimer); discTimer = null;
+    } else if (s === "failed" || s === "closed") {
+      onDisconnect();
+    } else if (s === "disconnected") {
+      clearTimeout(discTimer);
+      discTimer = setTimeout(() => {
+        if (pc === curPc && curPc.connectionState !== "connected") onDisconnect();
+      }, 5000);
+    }
+  };
+  curPc.ontrack = e => {
     $("remote").srcObject = new MediaStream([e.track]);
     $("remote").volume = deaf ? 0 : vol;
     // Smallest jitter buffer the browser allows: voice favors latency over smoothness.
@@ -476,20 +521,7 @@ async function connect() {
       render(msg);
     } catch {}
   };
-  dc.onclose = () => {
-    if (everLive && retries < 3) {
-      retries++;
-      clearTimeout(connTimer); connTimer = null;
-      stopMic();
-      if (pc) { try { pc.close(); } catch {} pc = null; }
-      st = null; lines = []; drawn = ""; sideKey = ""; memKey = "";
-      show("connecting");
-      $("connMsg").textContent = `Conexão caiu. Reconectando (${retries}/3)…`;
-      retryTimer = setTimeout(connect, 2000 * retries);
-    } else {
-      fail("A conexão com o servidor caiu.");
-    }
-  };
+  dc.onclose = onDisconnect;
   try {
     await pc.setLocalDescription(await pc.createOffer());
     await new Promise(res => {
@@ -517,13 +549,21 @@ async function connect() {
 function fail(text) {
   clearTimeout(connTimer); connTimer = null;
   clearTimeout(retryTimer); retryTimer = null;
+  clearTimeout(discTimer); discTimer = null;
   stopMic();
   stopAllShares(false);
-  if (pc) { try { pc.close(); } catch {} pc = null; }
+  if (dc) { dc.onclose = null; }
+  if (pc) { pc.onconnectionstatechange = null; try { pc.close(); } catch {} pc = null; }
+  try { $("remote").pause(); } catch {}
+  $("remote").srcObject = null;
   dc = null; sender = null; st = null; wantVc = null;
   lines = []; drawn = ""; sideKey = ""; memKey = ""; unread = {};
   show("join"); $("joinErr").hidden = false; $("joinErr").textContent = text;
 }
+$("cancelConnBtn").onclick = () => {
+  everLive = false;
+  fail("Conexão cancelada.");
+};
 
 async function joinVoice(id) {
   wantVc = id;
@@ -547,6 +587,11 @@ $("leaveVc").onclick = () => {
   stopAllShares(true);
   send({ op: "voice", ch: null });
   stopMic();
+  if (st && st.me) st.me.voice_ch = null;
+  $("vcInfo").hidden = true;
+  $("shareBtn").hidden = true;
+  $("leaveVc").hidden = true;
+  if (st) { sideKey = ""; render(st); }
 };
 $("muteBtn").onclick = () => {
   wantMuted = !wantMuted;
@@ -589,7 +634,11 @@ $("filePick").onchange = e => {
   if (f) uploadFile(f);
 };
 $("lightbox").onclick = () => { $("lightbox").hidden = true; $("lightImg").src = ""; };
-window.addEventListener("keydown", e => { if (e.key === "Escape" && !$("lightbox").hidden) { $("lightbox").hidden = true; $("lightImg").src = ""; } });
+window.addEventListener("keydown", e => {
+  if (e.key !== "Escape") return;
+  if (!$("lightbox").hidden) { $("lightbox").hidden = true; $("lightImg").src = ""; }
+  else if (!$("shareModal").hidden) { $("shareModal").hidden = true; }
+});
 window.addEventListener("paste", e => {
   if ($("app").hidden) return;
   const items = e.clipboardData && e.clipboardData.items;
@@ -817,6 +866,7 @@ function drawMsgs(forceScroll, gotForSel) {
 let myShares = []; // { id, mode:"native"|"browser", kind, label, link, viewers, encoder, hwStatus, fps, kbps, ctrl? }
 let shareTab = "native", nativeKind = "monitor", browserKind = "camera", nativeSources = null;
 let nativePollTimer = null;
+const liveBarEls = new Map(); // id -> { bar, video, tagEl, statEl }
 
 function setShareErr(msg) {
   $("shareErr").hidden = !msg;
@@ -832,46 +882,73 @@ function syncStreams() {
   renderLiveBars();
 }
 
+function liveBarTag(s) {
+  if (s.mode === "native") return { cls: "tag hw", text: `GPU nativa · ${s.encoder || "zero-copy"}` };
+  if (s.hwStatus === "hw") return { cls: "tag hw", text: `Navegador · ${s.codec || "H264"} HW` };
+  if (s.hwStatus === "sw") return { cls: "tag sw", text: `Navegador · CPU (${s.encoderImpl || "software"}) — use o app nativo p/ jogos` };
+  return { cls: "tag unk", text: `Navegador · ${s.codec || "H264"}` };
+}
+
+function liveBarStat(s) {
+  return `${s.viewers || 0} assistindo` + (s.fps ? ` · ${s.fps} fps · ${(s.kbps / 1000).toFixed(1)} Mbps` : "");
+}
+
 function renderLiveBars() {
   const host = $("liveBars");
-  host.replaceChildren();
+  const activeIds = new Set(myShares.map(s => s.id));
+  for (const [id, refs] of liveBarEls) {
+    if (!activeIds.has(id)) {
+      if (refs.video) {
+        try { refs.video.pause(); } catch {}
+        refs.video.srcObject = null;
+      }
+      refs.bar.remove();
+      liveBarEls.delete(id);
+    }
+  }
   for (const s of myShares) {
-    const bar = el("div", "livebar");
-    if (s.ctrl && s.ctrl.stream) {
-      const v = document.createElement("video");
-      v.muted = true; v.autoplay = true; v.playsInline = true;
-      v.srcObject = s.ctrl.stream;
-      bar.append(v);
+    let refs = liveBarEls.get(s.id);
+    if (!refs) {
+      const bar = el("div", "livebar");
+      let video = null;
+      if (s.ctrl && s.ctrl.stream) {
+        video = document.createElement("video");
+        video.muted = true; video.autoplay = true; video.playsInline = true;
+        video.srcObject = s.ctrl.stream;
+        bar.append(video);
+      }
+      const dot = el("span", "live", "AO VIVO");
+      dot.style.cursor = "default";
+      const tagEl = el("span", "tag unk", "");
+      const statEl = el("span", "muted", "");
+      bar.append(dot, el("b", "", s.label), tagEl, statEl);
+      const spacer = el("span"); spacer.style.flex = "1";
+      bar.append(spacer);
+      const copyBtn = el("button", "btn", "Copiar link");
+      copyBtn.type = "button";
+      copyBtn.onclick = async () => {
+        try { await navigator.clipboard.writeText(s.link); copyBtn.textContent = "Copiado"; setTimeout(() => copyBtn.textContent = "Copiar link", 1400); } catch {}
+      };
+      const addBtn = el("button", "btn", "+ Tela/Câmera");
+      addBtn.type = "button";
+      addBtn.onclick = () => openShareModal();
+      const shareId = s.id;
+      const stopBtn = el("button", "btn on", "Parar");
+      stopBtn.type = "button";
+      stopBtn.onclick = () => stopOneShare(shareId, true);
+      bar.append(copyBtn, addBtn, stopBtn);
+      host.append(bar);
+      refs = { bar, video, tagEl, statEl };
+      liveBarEls.set(s.id, refs);
     }
-    const dot = el("span", "live", "AO VIVO");
-    dot.style.cursor = "default";
-    bar.append(dot, el("b", "", s.label));
-    if (s.mode === "native") {
-      bar.append(el("span", "tag hw", `GPU nativa · ${s.encoder || "zero-copy"}`));
-    } else if (s.hwStatus === "hw") {
-      bar.append(el("span", "tag hw", `Navegador · ${s.codec || "H264"} HW`));
-    } else if (s.hwStatus === "sw") {
-      bar.append(el("span", "tag sw", `Navegador · CPU (${s.encoderImpl || "software"}) — use o app nativo p/ jogos`));
-    } else {
-      bar.append(el("span", "tag unk", `Navegador · ${s.codec || "H264"}`));
+    if (refs.video && s.ctrl && s.ctrl.stream && refs.video.srcObject !== s.ctrl.stream) {
+      refs.video.srcObject = s.ctrl.stream;
     }
-    const statText = `${s.viewers || 0} assistindo` + (s.fps ? ` · ${s.fps} fps · ${(s.kbps / 1000).toFixed(1)} Mbps` : "");
-    bar.append(el("span", "muted", statText));
-    const spacer = el("span"); spacer.style.flex = "1";
-    bar.append(spacer);
-    const copyBtn = el("button", "btn", "Copiar link");
-    copyBtn.type = "button";
-    copyBtn.onclick = async () => {
-      try { await navigator.clipboard.writeText(s.link); copyBtn.textContent = "Copiado"; setTimeout(() => copyBtn.textContent = "Copiar link", 1400); } catch {}
-    };
-    const addBtn = el("button", "btn", "+ Tela/Câmera");
-    addBtn.type = "button";
-    addBtn.onclick = () => openShareModal();
-    const stopBtn = el("button", "btn on", "Parar");
-    stopBtn.type = "button";
-    stopBtn.onclick = () => stopOneShare(s.id, true);
-    bar.append(copyBtn, addBtn, stopBtn);
-    host.append(bar);
+    const tag = liveBarTag(s);
+    if (refs.tagEl.className !== tag.cls) refs.tagEl.className = tag.cls;
+    if (refs.tagEl.textContent !== tag.text) refs.tagEl.textContent = tag.text;
+    const statText = liveBarStat(s);
+    if (refs.statEl.textContent !== statText) refs.statEl.textContent = statText;
   }
 }
 
@@ -880,12 +957,13 @@ async function stopOneShare(id, stopNativeRemote) {
   if (idx < 0) return;
   const s = myShares.splice(idx, 1)[0];
   if (s.mode === "browser" && s.ctrl) {
-    s.ctrl.stop();
-  } else if (s.mode === "native" && stopNativeRemote) {
-    try { await window.InstCompanion.stop({ link: s.link }); } catch {}
+    try { s.ctrl.stop(); } catch {}
   }
   ensureNativePoller();
   syncStreams();
+  if (s.mode === "native" && stopNativeRemote) {
+    try { await window.InstCompanion.stop({ link: s.link }); } catch {}
+  }
 }
 
 function stopAllShares(stopNativeRemote) {
@@ -893,7 +971,7 @@ function stopAllShares(stopNativeRemote) {
   myShares = [];
   for (const s of copy) {
     if (s.mode === "browser" && s.ctrl) {
-      s.ctrl.stop();
+      try { s.ctrl.stop(); } catch {}
     } else if (s.mode === "native" && stopNativeRemote) {
       window.InstCompanion.stop({ link: s.link }).catch(() => {});
     }
@@ -1172,11 +1250,19 @@ $("startBrowserBtn").onclick = async () => {
   }
 };
 
-window.addEventListener("beforeunload", () => {
+function stopBrowserSharesOnUnload() {
   for (const s of myShares) {
-    if (s.mode === "browser" && s.ctrl) s.ctrl.stop();
+    if (s.mode === "browser" && s.ctrl) { try { s.ctrl.stop(); } catch {} }
   }
-});
+  for (const refs of liveBarEls.values()) {
+    if (refs.video) {
+      try { refs.video.pause(); } catch {}
+      refs.video.srcObject = null;
+    }
+  }
+}
+window.addEventListener("pagehide", stopBrowserSharesOnUnload);
+window.addEventListener("beforeunload", stopBrowserSharesOnUnload);
 </script>
 </body>
 </html>
