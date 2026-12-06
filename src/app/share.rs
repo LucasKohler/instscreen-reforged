@@ -671,18 +671,18 @@ impl App {
         let Some(s) = self.sessions.get(self.cur) else {
             return;
         };
-        let (link, lan, peers, snap, relay, upload_kbps, max, started, size, enc) = (
-            s.internet_link.clone(),
-            s.lan_links.first().cloned(),
-            s.hub.peers(),
-            s.last.lock().unwrap().clone(),
-            s.relay_status(),
-            *s.hub.upload_kbps.lock().unwrap(),
-            *s.hub.max_peers.lock().unwrap(),
-            s.started,
-            s.out_size,
-            s.encoder_label(),
-        );
+        // Keep each MutexGuard scoped to its own statement (never inside a tuple expression,
+        // where temporary guards stay alive until the semicolon and risk ABBA deadlocks).
+        let link = s.internet_link.clone();
+        let lan = s.lan_links.first().cloned();
+        let peers = s.hub.peers();
+        let snap = s.last.lock().unwrap().clone();
+        let relay = s.relay_status();
+        let upload_kbps = *s.hub.upload_kbps.lock().unwrap();
+        let max = *s.hub.max_peers.lock().unwrap();
+        let started = s.started;
+        let size = s.out_size;
+        let enc = s.encoder_label();
         egui::Panel::bottom("live-actions")
             .resizable(false)
             .exact_size(76.0)

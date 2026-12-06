@@ -617,3 +617,240 @@ test("prop(66995b6, eea432d, 73fa3d2): web/servidor.html safeHttp, txt() XSS saf
     "drawMsgs must filter out lines with empty text, no file, and no embed",
   );
 });
+
+// =============================================================================
+// 7. web/servidor.html: renderLiveBars() reuses <video>/buttons and releases srcObject on stop
+// =============================================================================
+test("prop: web/servidor.html renderLiveBars reuses <video> and Stop button across stats ticks and detaches srcObject on removal", () => {
+  const elSrc = extractFunction(SERVIDOR_HTML, "el");
+  const liveBarTagSrc = extractFunction(SERVIDOR_HTML, "liveBarTag");
+  const liveBarStatSrc = extractFunction(SERVIDOR_HTML, "liveBarStat");
+  const renderLiveBarsSrc = extractFunction(SERVIDOR_HTML, "renderLiveBars");
+
+  let videoCreated = 0;
+  let stopClicks = [];
+  function makeNode(tag) {
+    const node = {
+      tag,
+      className: "",
+      style: {},
+      children: [],
+      parent: null,
+      _text: "",
+      srcObject: null,
+      paused: false,
+      pause() { this.paused = true; },
+      set textContent(v) { this._text = String(v); },
+      get textContent() {
+        return this._text + this.children.map(c => (typeof c === "string" ? c : c.textContent)).join("");
+      },
+      append(...items) {
+        for (const it of items) {
+          if (it && typeof it === "object") it.parent = this;
+          this.children.push(it);
+        }
+      },
+      remove() {
+        if (!this.parent) return;
+        const idx = this.parent.children.indexOf(this);
+        if (idx >= 0) this.parent.children.splice(idx, 1);
+        this.parent = null;
+      },
+    };
+    if (tag === "video") videoCreated++;
+    return node;
+  }
+
+  const host = makeNode("div");
+  const streamA = { id: "cam-stream-A" };
+  const streamB = { id: "scr-stream-B" };
+  const ctx = vm.createContext({
+    Map,
+    Set,
+    document: { createElement: tag => makeNode(tag) },
+    $: id => (id === "liveBars" ? host : null),
+    navigator: { clipboard: { writeText: async () => {} } },
+    setTimeout,
+    openShareModal() {},
+    stopOneShare(id, remote) { stopClicks.push({ id, remote }); },
+    myShares: [],
+    liveBarEls: new Map(),
+  });
+  vm.runInContext(`${elSrc}\n${liveBarTagSrc}\n${liveBarStatSrc}\n${renderLiveBarsSrc}`, ctx);
+
+  // Start sharing camera and simulate 150 consecutive 2-second stats ticks (5 minutes).
+  const camShare = {
+    id: "room-cam",
+    mode: "browser",
+    kind: "camera",
+    label: "USB Camera",
+    link: "https://instscreen.com.br/#s=room-cam&t=abc",
+    viewers: 1,
+    codec: "H264",
+    encoderImpl: "OpenH264",
+    hwStatus: "sw",
+    fps: 30,
+    kbps: 1800,
+    ctrl: { stream: streamA },
+  };
+  ctx.myShares.push(camShare);
+  ctx.renderLiveBars();
+
+  assert.equal(videoCreated, 1, "must create exactly one <video> for the share");
+  assert.equal(host.children.length, 1);
+  const firstBar = host.children[0];
+  const firstVideo = firstBar.children.find(c => c.tag === "video");
+  const firstStopBtn = firstBar.children.find(c => c.tag === "button" && c.textContent === "Parar");
+  assert.ok(firstVideo && firstStopBtn);
+  assert.equal(firstVideo.srcObject, streamA);
+
+  for (let tick = 0; tick < 150; tick++) {
+    camShare.fps = 25 + (tick % 10);
+    camShare.kbps = 1200 + tick * 5;
+    camShare.hwStatus = tick % 2 === 0 ? "hw" : "sw";
+    ctx.renderLiveBars();
+  }
+
+  assert.equal(videoCreated, 1, "stats updates must NEVER create additional <video> elements");
+  assert.equal(host.children.length, 1);
+  assert.equal(host.children[0], firstBar, "livebar DOM node must stay stable across stats ticks");
+  assert.equal(host.children[0].children.find(c => c.tag === "button" && c.textContent === "Parar"), firstStopBtn);
+
+  // Clicking the retained Stop button routes to stopOneShare with the share id.
+  firstStopBtn.onclick();
+  assert.deepEqual(stopClicks, [{ id: "room-cam", remote: true }]);
+
+  // Add a second concurrent share and remove the first: first <video> must be paused & detached.
+  ctx.myShares.push({
+    id: "room-scr",
+    mode: "browser",
+    kind: "screen",
+    label: "Monitor 1",
+    link: "https://instscreen.com.br/#s=room-scr&t=xyz",
+    viewers: 0,
+    codec: "H264",
+    hwStatus: "unknown",
+    fps: 0,
+    kbps: 0,
+    ctrl: { stream: streamB },
+  });
+  ctx.renderLiveBars();
+  assert.equal(videoCreated, 2);
+  assert.equal(host.children.length, 2);
+
+  ctx.myShares.shift();
+  ctx.renderLiveBars();
+  assert.equal(firstVideo.paused, true, "removed <video> must be paused");
+  assert.equal(firstVideo.srcObject, null, "removed <video> must clear srcObject to release camera consumer");
+  assert.equal(host.children.length, 1);
+  assert.equal(ctx.liveBarEls.size, 1);
+
+  // Verify connecting screen has a cancel button and leaveVc updates UI optimistically.
+  assert.ok(SERVIDOR_HTML.includes('id="cancelConnBtn"'), "#connecting must expose a cancel/stop button");
+  assert.ok(SERVIDOR_HTML.includes("curPc.onconnectionstatechange ="), "server pc must monitor ICE failures");
+});
+
+// =============================================================================
+// 8. web/broadcast.js: stop() releases camera tracks first even on callback errors, no idle stat spam
+// =============================================================================
+test("prop: web/broadcast.js stop() always stops tracks first and statTimer skips redundant idle notifications", async () => {
+  const BROADCAST_SRC = fs.readFileSync(path.join(WEB_DIR, "broadcast.js"), "utf8");
+  const intervals = [];
+  let relayStopped = false;
+  let trackStoppedCount = 0;
+  let endedRemoved = false;
+  let pcClosed = false;
+
+  const fakeTrack = {
+    label: "Fake Webcam",
+    stop() { trackStoppedCount++; },
+    addEventListener() {},
+    removeEventListener(ev) { if (ev === "ended") endedRemoved = true; },
+  };
+  const fakeStream = {
+    getVideoTracks: () => [fakeTrack],
+    getAudioTracks: () => [],
+    getTracks: () => [fakeTrack],
+  };
+
+  const win = {
+    relayRandomId: n => "a".repeat(n),
+    relayHost: async () => ({
+      connectedCount: () => 1,
+      errors: () => "",
+      stop() {
+        relayStopped = true;
+        throw new Error("simulated relay close error");
+      },
+    }),
+  };
+
+  const ctx = vm.createContext({
+    window: win,
+    location: { href: "https://instscreen.com.br/servidor.html" },
+    URL,
+    navigator: {
+      mediaDevices: {
+        getUserMedia: async () => fakeStream,
+      },
+    },
+    RTCPeerConnection: class {
+      close() { pcClosed = true; }
+    },
+    RTCRtpSender: { getCapabilities: () => ({ codecs: [] }) },
+    Map,
+    Set,
+    Promise,
+    Error,
+    Math,
+    Date,
+    String,
+    Object,
+    Array,
+    performance: { now: () => 1000 },
+    setTimeout,
+    clearTimeout,
+    setInterval(fn) {
+      const id = intervals.length + 1;
+      intervals.push({ id, fn, cleared: false });
+      return id;
+    },
+    clearInterval(id) {
+      const it = intervals.find(x => x.id === id);
+      if (it) it.cleared = true;
+    },
+  });
+  vm.runInContext(BROADCAST_SRC, ctx, { filename: "web/broadcast.js" });
+
+  let changeCount = 0;
+  let endCalled = false;
+  const ctrl = await win.InstBrowserShare.start({
+    kind: "camera",
+    preset: 0,
+    onChange() { changeCount++; },
+    onEnd() {
+      endCalled = true;
+      throw new Error("simulated UI error on end");
+    },
+  });
+
+  // Initial notify on start = 1.
+  assert.equal(changeCount, 1);
+  assert.equal(intervals.length, 1);
+
+  // Repeated stat ticks with 0 viewers must NOT spam onChange.
+  for (let i = 0; i < 20; i++) {
+    await intervals[0].fn();
+  }
+  assert.equal(changeCount, 1, "idle 0-viewer ticks must not trigger redundant onChange rebuilds");
+
+  // stop() must stop tracks FIRST, clear interval, call relay.stop() and onEnd() without throwing.
+  assert.doesNotThrow(() => ctrl.stop());
+  assert.equal(trackStoppedCount, 1, "media track must be stopped immediately");
+  assert.equal(endedRemoved, true, "ended listener must be removed");
+  assert.equal(relayStopped, true, "relay must be stopped");
+  assert.equal(endCalled, true, "onEnd callback must still run");
+  assert.equal(intervals[0].cleared, true, "statTimer must be cleared");
+  assert.equal(changeCount, 1, "stop() must not emit extra onChange notifications");
+  assert.equal(pcClosed, false);
+});

@@ -298,6 +298,7 @@ function renderLive() {
     $("setupCard").hidden = false;
     $("liveCard").hidden = true;
     $("livePill").hidden = true;
+    try { $("preview").pause(); } catch {}
     $("preview").srcObject = null;
     return;
   }
@@ -353,13 +354,13 @@ async function stopActive(stopRemote) {
   if (nativePoll) { clearInterval(nativePoll); nativePoll = null; }
   const cur = active;
   active = null;
-  if (cur) {
-    if (cur.mode === "browser" && cur.ctrl) cur.ctrl.stop();
-    else if (cur.mode === "native" && stopRemote) {
-      try { await window.InstCompanion.stop({ link: cur.link }); } catch {}
-    }
+  if (cur && cur.mode === "browser" && cur.ctrl) {
+    try { cur.ctrl.stop(); } catch {}
   }
   renderLive();
+  if (cur && cur.mode === "native" && stopRemote) {
+    try { await window.InstCompanion.stop({ link: cur.link }); } catch {}
+  }
 }
 
 $("tabNative").onclick = () => setTab("native");
@@ -469,7 +470,15 @@ $("copyLinkBtn").onclick = async () => {
     setTimeout(() => $("copyLinkBtn").textContent = "Copiar link", 1400);
   }
 };
-window.addEventListener("beforeunload", () => { if (active && active.mode === "browser" && active.ctrl) active.ctrl.stop(); });
+function stopBrowserOnUnload() {
+  if (active && active.mode === "browser" && active.ctrl) {
+    try { active.ctrl.stop(); } catch {}
+  }
+  try { $("preview").pause(); } catch {}
+  $("preview").srcObject = null;
+}
+window.addEventListener("pagehide", stopBrowserOnUnload);
+window.addEventListener("beforeunload", stopBrowserOnUnload);
 
 if (!window.isSecureContext) {
   setErr("Compartilhar tela pelo navegador precisa de HTTPS (ou localhost).");
