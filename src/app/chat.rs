@@ -7,9 +7,9 @@ use eframe::egui::{
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::App;
 use super::theme::*;
 use super::widgets::*;
+use super::{App, PickPurpose};
 use crate::voice;
 
 /// Whether an image attachment should be auto-fetched to decode its preview thumbnail.
@@ -151,12 +151,12 @@ impl App {
 
     fn channel_header(&mut self, ui: &mut egui::Ui, st: &voice::State, name: &str) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("#").size(20.0).color(DIM));
+            ui.label(RichText::new("#").size(20.0).color(dim()));
             ui.label(dt(name, 16.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (txt, c) = match &st.phase {
-                    voice::Phase::Live => (format!("Conectado · {}", st.route), OK),
-                    voice::Phase::Connecting(m) | voice::Phase::Ended(m) => (m.clone(), WARN),
+                    voice::Phase::Live => (format!("Conectado · {}", st.route), ok()),
+                    voice::Phase::Connecting(m) | voice::Phase::Ended(m) => (m.clone(), warn()),
                 };
                 ui.label(muted(txt, 12.0));
                 let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
@@ -196,8 +196,8 @@ impl App {
     fn live_banner(&mut self, ui: &mut egui::Ui, text: &str, button: &str) -> bool {
         let mut clicked = false;
         egui::Frame::new()
-            .fill(LIVE_BG)
-            .stroke(Stroke::new(1.0, LIVE_LINE))
+            .fill(live_bg())
+            .stroke(Stroke::new(1.0, live_line()))
             .corner_radius(4)
             .inner_margin(Margin {
                 left: 12,
@@ -208,7 +208,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(icon(I_BROADCAST, 15.0, LIVE));
+                    ui.label(icon(I_BROADCAST, 15.0, live()));
                     let room = (ui.available_width() - 100.0).max(30.0);
                     ui.allocate_ui(vec2(room, 30.0), |ui| {
                         ui.add(egui::Label::new(sb(text, 13.5)).truncate());
@@ -216,8 +216,8 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         clicked = ui
                             .add(
-                                egui::Button::new(rich(button, 13.0, INK))
-                                    .fill(ACC)
+                                egui::Button::new(rich(button, 13.0, ink()))
+                                    .fill(acc())
                                     .min_size(vec2(0.0, 30.0))
                                     .corner_radius(4),
                             )
@@ -243,7 +243,7 @@ impl App {
             ui.label(muted(status_label(s), 12.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let more = ui
-                    .add(egui::Button::new(icon("\u{E712}", 15.0, MUT)).frame(false))
+                    .add(egui::Button::new(icon("\u{E712}", 15.0, mut_())).frame(false))
                     .on_hover_text("Mais");
                 egui::Popup::menu(&more)
                     .show(|ui| self.person_menu(ui, st, uid, m.as_ref(), false));
@@ -256,7 +256,7 @@ impl App {
         let we_wrote = st.dms.iter().any(|l| l.uid == st.uid && l.to == uid);
         if self.cfg.dm_requests && stranger && they_wrote && !we_wrote {
             egui::Frame::new()
-                .fill(S2)
+                .fill(s2())
                 .corner_radius(4)
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
@@ -295,13 +295,13 @@ impl App {
         let mut dismiss = None;
         for (id, p) in &ups {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(gl("\u{E898}")).family(icons()).color(MUT));
+                ui.label(RichText::new(gl("\u{E898}")).family(icons()).color(mut_()));
                 match &p.error {
                     Some(e) => {
                         ui.label(
                             RichText::new(format!("{}: {e}", p.name))
                                 .size(12.5)
-                                .color(WARN),
+                                .color(warn()),
                         );
                         if ui.small_button("Fechar").clicked() {
                             dismiss = Some(id.clone());
@@ -368,9 +368,7 @@ impl App {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
-        if pick {
-            files.extend(pick_file());
-        }
+        files.extend(self.pick_file_nb(PickPurpose::ChatAttach, pick));
         // Ctrl+V / Shift+Insert with an image or copied file in the Windows clipboard:
         // egui-winit intercepts Ctrl+V on key-down and emits Event::PasteImage (for PNG/DIBV5)
         // instead of Event::Key::V, or emits nothing on key-down for CF_HDROP (Explorer files)
@@ -488,7 +486,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(sb(&m.name, 14.0));
                         if m.uid.starts_with("discord:") {
-                            ui.label(RichText::new("Discord").size(10.5).color(ACC_HI))
+                            ui.label(RichText::new("Discord").size(10.5).color(acc_hi()))
                                 .on_hover_text("Mensagem importada do Discord");
                         }
                         ui.label(muted(local_time(m.ts), 11.5));
@@ -527,7 +525,7 @@ impl App {
                     msg_text(ui, &m.text);
                 }
                 if m.edited && !editing {
-                    ui.label(muted("(editado)", 10.5).color(DIM));
+                    ui.label(muted("(editado)", 10.5).color(dim()));
                 }
                 if let Some(f) = &m.file {
                     self.attachment(ui, f, transfers);
@@ -546,8 +544,12 @@ impl App {
                                     egui::Button::new(
                                         RichText::new(format!("{e} {}", who.len())).size(13.0),
                                     )
-                                    .fill(if mine { ACC.gamma_multiply(0.25) } else { S2 })
-                                    .stroke(Stroke::new(1.0, if mine { ACC } else { LINE }))
+                                    .fill(if mine {
+                                        acc().gamma_multiply(0.25)
+                                    } else {
+                                        s2()
+                                    })
+                                    .stroke(Stroke::new(1.0, if mine { acc() } else { line() }))
                                     .corner_radius(10),
                                 )
                                 .on_hover_text(names.join(", "));
@@ -594,7 +596,7 @@ impl App {
                     Sense::click(),
                 );
                 if r.hovered() {
-                    ui.painter().rect_filled(b.shrink(2.0), 4, S3);
+                    ui.painter().rect_filled(b.shrink(2.0), 4, s3());
                 }
                 ui.painter()
                     .text(b.center(), Align2::CENTER_CENTER, gl(text), font, color);
@@ -606,12 +608,12 @@ impl App {
                 pos2(rect.right() - w - 6.0, rect.top() - 4.0),
                 vec2(w, 32.0),
             );
-            ui.painter().rect_filled(bar, 6, S2);
+            ui.painter().rect_filled(bar, 6, s2());
             ui.painter()
-                .rect_stroke(bar, 6, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+                .rect_stroke(bar, 6, Stroke::new(1.0, line()), egui::StrokeKind::Inside);
             for (i, e) in crate::community::REACTIONS.iter().enumerate() {
                 let b = Rect::from_min_size(bar.min + vec2(i as f32 * 34.0, 0.0), vec2(34.0, 32.0));
-                if button(ui, b, i, e, FontId::proportional(17.0), TX).clicked() {
+                if button(ui, b, i, e, FontId::proportional(17.0), tx()).clicked() {
                     if let Some(v) = &self.voice {
                         v.react(m.seq, dm, e);
                     }
@@ -638,13 +640,13 @@ impl App {
             pos2(rect.right() - w - 6.0, rect.top() - 4.0),
             vec2(w, 28.0),
         );
-        ui.painter().rect_filled(bar, 6, S2);
+        ui.painter().rect_filled(bar, 6, s2());
         ui.painter()
-            .rect_stroke(bar, 6, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+            .rect_stroke(bar, 6, Stroke::new(1.0, line()), egui::StrokeKind::Inside);
         for (i, (glyph, tip)) in tools.into_iter().enumerate() {
             let b = Rect::from_min_size(bar.min + vec2(i as f32 * 32.0, 0.0), vec2(32.0, 28.0));
             let armed = tip == "Apagar" && self.confirm_del == Some(key);
-            let color = if armed { LIVE } else { MUT };
+            let color = if armed { live() } else { mut_() };
             let tip = if armed {
                 "Clique de novo para apagar"
             } else {
@@ -680,8 +682,8 @@ impl App {
         transfers: &std::collections::HashMap<String, crate::files::Progress>,
     ) {
         egui::Frame::new()
-            .fill(S1)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(s1())
+            .stroke(Stroke::new(1.0, line()))
             .corner_radius(6)
             .inner_margin(Margin {
                 left: 14,
@@ -698,7 +700,7 @@ impl App {
                         pos2(bar.left() - 7.0, bar.bottom() + 4.0),
                     ),
                     2,
-                    ACC,
+                    acc(),
                 );
                 ui.spacing_mut().item_spacing.y = 4.0;
                 if !e.s.is_empty() {
@@ -712,7 +714,7 @@ impl App {
                 ui.hyperlink_to(RichText::new(title).size(14.0).strong(), &e.u)
                     .on_hover_text(format!("Abrir no navegador: {}", e.u));
                 if !e.d.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(&e.d).size(12.5).color(MUT)).wrap());
+                    ui.add(egui::Label::new(RichText::new(&e.d).size(12.5).color(mut_())).wrap());
                 }
                 if let Some(vid) = &e.vid {
                     ui.add_space(4.0);
@@ -788,14 +790,14 @@ impl App {
                     egui::Align2::CENTER_CENTER,
                     format!("{:.0}%", p.done * 100.0),
                     egui::FontId::proportional(13.0),
-                    TX,
+                    tx(),
                 ),
                 None => ui.painter().text(
                     c + vec2(if ended { 0.0 } else { 2.0 }, 0.0),
                     egui::Align2::CENTER_CENTER,
                     gl(if ended { "\u{E72C}" } else { "\u{E768}" }),
                     egui::FontId::new(22.0, icons()),
-                    TX,
+                    tx(),
                 ),
             };
         }
@@ -803,7 +805,7 @@ impl App {
             .and_then(|p| p.error.clone())
             .or_else(|| mine.and_then(|c| c.1.as_ref()).and_then(|c| c.error()))
         {
-            ui.label(RichText::new(err).size(12.0).color(WARN));
+            ui.label(RichText::new(err).size(12.0).color(warn()));
         }
         let r = r
             .on_hover_text(match (started, ended, paused) {
@@ -861,7 +863,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 4.0;
             let btn = |ui: &mut egui::Ui, g: &str, tip: &str| {
                 ui.add(
-                    egui::Button::new(icon(g, 14.0, TX))
+                    egui::Button::new(icon(g, 14.0, tx()))
                         .frame(false)
                         .min_size(vec2(26.0, 26.0)),
                 )
@@ -1002,8 +1004,8 @@ impl App {
             return;
         }
         egui::Frame::new()
-            .fill(S1)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(s1())
+            .stroke(Stroke::new(1.0, line()))
             .corner_radius(10)
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
@@ -1013,7 +1015,7 @@ impl App {
                         RichText::new(gl(if f.is_image() { "\u{EB9F}" } else { "\u{E8A5}" }))
                             .family(icons())
                             .size(22.0)
-                            .color(ACC_HI),
+                            .color(acc_hi()),
                     );
                     ui.vertical(|ui| {
                         ui.label(sb(&f.name, 13.5));
@@ -1036,7 +1038,7 @@ impl App {
                                 ui.label(
                                     RichText::new(p.error.clone().unwrap_or_default())
                                         .size(12.0)
-                                        .color(WARN),
+                                        .color(warn()),
                                 );
                                 if ui.small_button("Tentar de novo").clicked() {
                                     v.forget(&f.id);

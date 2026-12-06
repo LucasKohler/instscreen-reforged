@@ -411,7 +411,7 @@ impl App {
         let h = (w * 9.0 / 16.0).min(area.height() - 56.0).max(320.0);
         let top = area.top() + ((area.height() - 56.0 - h) / 2.0).max(0.0);
         let mon = Rect::from_min_size(pos2(area.center().x - w / 2.0, top), vec2(w, h));
-        screen(ui, mon, Stroke::new(1.0, LINE));
+        screen(ui, mon, Stroke::new(1.0, line()));
         let form_w = (w - 64.0).min(560.0);
         let connecting = matches!(phase, Some(Phase::Connecting(_)));
         let est = if connecting { 170.0 } else { 250.0 };
@@ -429,7 +429,7 @@ impl App {
             |ui| {
                 if let Some(Phase::Connecting(msg)) = &phase {
                     ui.vertical_centered(|ui| {
-                        ui.add(egui::Spinner::new().size(34.0).color(ACC));
+                        ui.add(egui::Spinner::new().size(34.0).color(acc()));
                         ui.add_space(6.0);
                         ui.label(dt(msg, 19.0));
                         ui.label(muted(
@@ -445,14 +445,14 @@ impl App {
                 }
                 if let Some(Phase::Ended { title, text }) = &phase {
                     egui::Frame::new()
-                        .fill(LIVE_BG)
-                        .stroke(Stroke::new(1.0, LIVE_LINE))
+                        .fill(live_bg())
+                        .stroke(Stroke::new(1.0, live_line()))
                         .corner_radius(4)
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(sb(title, 14.0).color(LIVE_TX));
-                            ui.label(RichText::new(text).size(13.0).color(TX));
+                            ui.label(sb(title, 14.0).color(live_tx()));
+                            ui.label(RichText::new(text).size(13.0).color(tx()));
                         });
                     ui.add_space(4.0);
                 }
@@ -492,7 +492,7 @@ impl App {
                             .char_limit(24)
                             .desired_width(180.0),
                     );
-                    ui.label(muted("aparece para quem transmite", 12.5).color(DIM));
+                    ui.label(muted("aparece para quem transmite", 12.5).color(dim()));
                 });
             },
         );
@@ -655,11 +655,11 @@ impl App {
                     &mut actions,
                     &mut dbl_fs,
                 );
-                ui.painter().rect_filled(strip_rect, 0, BG);
+                ui.painter().rect_filled(strip_rect, 0, bg());
                 ui.painter().vline(
                     strip_rect.left() - 0.5,
                     full.y_range(),
-                    Stroke::new(1.0, LINE),
+                    Stroke::new(1.0, line()),
                 );
                 let inner = strip_rect.shrink2(vec2(8.0, 8.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
@@ -695,11 +695,11 @@ impl App {
                     Rect::from_min_max(full.min, pos2(full.right(), full.top() + strip_h));
                 let main_rect =
                     Rect::from_min_max(pos2(full.left(), full.top() + strip_h + 1.0), full.max);
-                ui.painter().rect_filled(strip_rect, 0, BG);
+                ui.painter().rect_filled(strip_rect, 0, bg());
                 ui.painter().hline(
                     full.x_range(),
                     strip_rect.bottom() + 0.5,
-                    Stroke::new(1.0, LINE),
+                    Stroke::new(1.0, line()),
                 );
                 let inner = strip_rect.shrink2(vec2(8.0, 6.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
@@ -752,7 +752,7 @@ impl App {
                 Color32::from_rgba_unmultiplied(0x1B, 0x1E, 0x22, 240),
             );
             ui.painter()
-                .hline(bar_rect.x_range(), bar_rect.top(), Stroke::new(1.0, LINE));
+                .hline(bar_rect.x_range(), bar_rect.top(), Stroke::new(1.0, line()));
             let mut b = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(bar_rect.shrink2(vec2(16.0, 10.0)))
@@ -765,7 +765,7 @@ impl App {
                     egui::Button::new(icon(
                         if all_muted { "\u{E74F}" } else { "\u{E767}" },
                         16.0,
-                        if all_muted { LIVE_TX } else { TX },
+                        if all_muted { live_tx() } else { tx() },
                     ))
                     .frame(false)
                     .min_size(vec2(26.0, 26.0)),
@@ -1028,8 +1028,11 @@ impl App {
 
         let framed = matches!(mode, CellMode::Grid | CellMode::Strip);
         let rounding = if framed { 6 } else { 0 };
-        ui.painter()
-            .rect_filled(rect, rounding, if framed { SCREEN } else { Color32::BLACK });
+        ui.painter().rect_filled(
+            rect,
+            rounding,
+            if framed { screen_bg() } else { Color32::BLACK },
+        );
 
         // Base click/double-click & context menu sensor FIRST so overlay controls on top take priority.
         let resp = ui.interact(
@@ -1057,14 +1060,14 @@ impl App {
                         ui.add(
                             egui::Spinner::new()
                                 .size(if compact { 18.0 } else { 28.0 })
-                                .color(ACC),
+                                .color(acc()),
                         );
                         ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(msg)
                                     .size(if compact { 11.5 } else { 13.5 })
-                                    .color(TX),
+                                    .color(tx()),
                             )
                             .truncate(),
                         );
@@ -1080,14 +1083,15 @@ impl App {
                         ui.add_space(((inner.height() - est) * 0.5).max(4.0));
                         ui.add(
                             egui::Label::new(
-                                sb(title, if compact { 12.0 } else { 14.5 }).color(LIVE_TX),
+                                sb(title, if compact { 12.0 } else { 14.5 }).color(live_tx()),
                             )
                             .truncate(),
                         );
                         if !compact && rect.width() >= 240.0 {
                             ui.add_space(2.0);
                             ui.add(
-                                egui::Label::new(RichText::new(text).size(12.0).color(MUT)).wrap(),
+                                egui::Label::new(RichText::new(text).size(12.0).color(mut_()))
+                                    .wrap(),
                             );
                         }
                         ui.add_space(8.0);
@@ -1125,7 +1129,7 @@ impl App {
                         Align2::CENTER_CENTER,
                         e,
                         FontId::proportional(13.5),
-                        WARN,
+                        warn(),
                     );
                 } else if st.w == 0 {
                     ui.painter().text(
@@ -1133,7 +1137,7 @@ impl App {
                         Align2::CENTER_CENTER,
                         "Esperando o primeiro quadro…",
                         FontId::proportional(if mode == CellMode::Strip { 11.5 } else { 14.0 }),
-                        MUT,
+                        mut_(),
                     );
                 }
             }
@@ -1159,17 +1163,17 @@ impl App {
                                 .corner_radius(3)
                                 .inner_margin(Margin::symmetric(8, 3))
                                 .show(ui, |ui| {
-                                    ui.label(sb(&label, 12.5).color(TX));
+                                    ui.label(sb(&label, 12.5).color(tx()));
                                 });
                         }
                         if is_muted {
                             egui::Frame::new()
-                                .fill(LIVE_BG)
-                                .stroke(Stroke::new(1.0, LIVE_LINE))
+                                .fill(live_bg())
+                                .stroke(Stroke::new(1.0, live_line()))
                                 .corner_radius(3)
                                 .inner_margin(Margin::symmetric(7, 3))
                                 .show(ui, |ui| {
-                                    ui.label(rich("\u{E74F}  Mudo", 11.5, LIVE_TX));
+                                    ui.label(rich("\u{E74F}  Mudo", 11.5, live_tx()));
                                 });
                         }
                         if !st.route.is_empty() && (show_ui || self.show_stats) {
@@ -1181,7 +1185,7 @@ impl App {
                                     ui.label(
                                         RichText::new(format!("Conexão direta · {}", st.route))
                                             .size(12.5)
-                                            .color(TX),
+                                            .color(tx()),
                                     );
                                 });
                         }
@@ -1214,7 +1218,7 @@ impl App {
                 if self.show_stats && phase == Phase::Live {
                     egui::Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(0x14, 0x16, 0x19, 225))
-                        .stroke(Stroke::new(1.0, LINE))
+                        .stroke(Stroke::new(1.0, line()))
                         .corner_radius(6)
                         .inner_margin(10)
                         .show(&mut top, |ui| {
@@ -1256,13 +1260,13 @@ impl App {
                     };
                     let pill_max_w = (head_rect.width() - controls_reserve - 6.0).max(60.0);
                     let dot_col = match phase {
-                        Phase::Live => LIVE,
-                        Phase::Connecting(_) => WARN,
-                        Phase::Ended { .. } => DIM,
+                        Phase::Live => live(),
+                        Phase::Connecting(_) => warn(),
+                        Phase::Ended { .. } => dim(),
                     };
                     egui::Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(14, 16, 18, 205))
-                        .stroke(Stroke::new(1.0, LINE))
+                        .stroke(Stroke::new(1.0, line()))
                         .corner_radius(4)
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(&mut h, |ui| {
@@ -1273,12 +1277,12 @@ impl App {
                                     ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
                                 ui.painter().circle_filled(dr.center(), 3.5, dot_col);
                                 ui.add(
-                                    egui::Label::new(sb(&label, 12.0).color(TX))
+                                    egui::Label::new(sb(&label, 12.0).color(tx()))
                                         .truncate()
                                         .selectable(false),
                                 );
                                 if is_muted {
-                                    ui.label(icon("\u{E74F}", 11.5, LIVE_TX));
+                                    ui.label(icon("\u{E74F}", 11.5, live_tx()));
                                 } else if (vol - 1.0).abs() > 0.02 {
                                     ui.label(muted(
                                         format!("{}%", (vol * 100.0).round() as u32),
@@ -1299,7 +1303,7 @@ impl App {
                                 ui.add(
                                     egui::Button::new(icon(glyph, 12.5, fg))
                                         .fill(fill)
-                                        .stroke(Stroke::new(1.0, LINE))
+                                        .stroke(Stroke::new(1.0, line()))
                                         .min_size(vec2(26.0, 26.0))
                                         .corner_radius(4),
                                 )
@@ -1307,7 +1311,7 @@ impl App {
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                             };
                             let dark_btn = Color32::from_rgba_unmultiplied(20, 22, 25, 220);
-                            if cell_btn(ui, "\u{E711}", LIVE_BG, LIVE_TX, "Fechar esta tela")
+                            if cell_btn(ui, "\u{E711}", live_bg(), live_tx(), "Fechar esta tela")
                                 .clicked()
                             {
                                 actions.push(StreamAction::Close(i));
@@ -1316,7 +1320,7 @@ impl App {
                                 ui,
                                 "\u{E740}",
                                 dark_btn,
-                                TX,
+                                tx(),
                                 "Focar esta tela (ou dois cliques)",
                             )
                             .clicked()
@@ -1326,8 +1330,8 @@ impl App {
                             if cell_btn(
                                 ui,
                                 if is_muted { "\u{E74F}" } else { "\u{E767}" },
-                                if is_muted { LIVE_BG } else { dark_btn },
-                                if is_muted { LIVE_TX } else { TX },
+                                if is_muted { live_bg() } else { dark_btn },
+                                if is_muted { live_tx() } else { tx() },
                                 if is_muted {
                                     "Ativar som desta tela"
                                 } else {
@@ -1341,7 +1345,7 @@ impl App {
                             if rect.width() >= 330.0 {
                                 egui::Frame::new()
                                     .fill(dark_btn)
-                                    .stroke(Stroke::new(1.0, LINE))
+                                    .stroke(Stroke::new(1.0, line()))
                                     .corner_radius(4)
                                     .inner_margin(Margin::symmetric(6, 3))
                                     .show(ui, |ui| {
@@ -1371,7 +1375,7 @@ impl App {
                     let mut st_ui = ui.new_child(egui::UiBuilder::new().max_rect(stats_rect));
                     egui::Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(0x14, 0x16, 0x19, 215))
-                        .stroke(Stroke::new(1.0, LINE))
+                        .stroke(Stroke::new(1.0, line()))
                         .corner_radius(4)
                         .inner_margin(Margin::symmetric(7, 4))
                         .show(&mut st_ui, |ui| {
@@ -1386,7 +1390,7 @@ impl App {
                                 ))
                                 .monospace()
                                 .size(11.0)
-                                .color(TX),
+                                .color(tx()),
                             );
                         });
                 }
@@ -1418,7 +1422,7 @@ impl App {
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     text,
                     FontId::proportional(11.5),
-                    if is_muted { MUT } else { TX },
+                    if is_muted { mut_() } else { tx() },
                 );
                 job.wrap =
                     egui::text::TextWrapping::truncate_at_width((bar.width() - 14.0).max(20.0));
@@ -1426,7 +1430,7 @@ impl App {
                 ui.painter().galley(
                     pos2(bar.left() + 7.0, bar.center().y - g.size().y * 0.5),
                     g,
-                    TX,
+                    tx(),
                 );
                 if hovered || is_muted {
                     let top_r = Rect::from_min_size(
@@ -1442,7 +1446,7 @@ impl App {
                     if hovered
                         && tr
                             .add(
-                                egui::Button::new(icon("\u{E711}", 10.0, LIVE_TX))
+                                egui::Button::new(icon("\u{E711}", 10.0, live_tx()))
                                     .fill(Color32::from_rgba_unmultiplied(14, 16, 18, 210))
                                     .min_size(vec2(22.0, 22.0))
                                     .corner_radius(4),
@@ -1457,7 +1461,7 @@ impl App {
                             egui::Button::new(icon(
                                 if is_muted { "\u{E74F}" } else { "\u{E767}" },
                                 10.0,
-                                if is_muted { LIVE_TX } else { TX },
+                                if is_muted { live_tx() } else { tx() },
                             ))
                             .fill(Color32::from_rgba_unmultiplied(14, 16, 18, 210))
                             .min_size(vec2(22.0, 22.0))
@@ -1475,11 +1479,11 @@ impl App {
         // Crisp cell border painted on top.
         if framed {
             let stroke = if hovered {
-                Stroke::new(1.5, ACC)
+                Stroke::new(1.5, acc())
             } else if mode == CellMode::Grid && i == self.focus && show_ui {
-                Stroke::new(1.0, ACC.gamma_multiply(0.55))
+                Stroke::new(1.0, acc().gamma_multiply(0.55))
             } else {
-                Stroke::new(1.0, LINE)
+                Stroke::new(1.0, line())
             };
             ui.painter()
                 .rect_stroke(rect, 6, stroke, egui::StrokeKind::Inside);
@@ -1575,7 +1579,7 @@ impl App {
                 ui.close();
             }
             if ui
-                .button(rich("\u{E711}  Fechar esta tela", 13.0, LIVE_TX))
+                .button(rich("\u{E711}  Fechar esta tela", 13.0, live_tx()))
                 .clicked()
             {
                 actions.push(StreamAction::Close(i));
@@ -1638,7 +1642,9 @@ impl App {
                     .inner_margin(Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(err).size(12.5).color(WARN)).wrap());
+                        ui.add(
+                            egui::Label::new(RichText::new(err).size(12.5).color(warn())).wrap(),
+                        );
                     });
             }
             let ready = !self.watch_link.trim().is_empty();
@@ -1658,8 +1664,8 @@ impl App {
                 let go = ui
                     .add_enabled_ui(ready, |ui| {
                         ui.add(
-                            egui::Button::new(rich("\u{E768}  Assistir", 13.5, INK))
-                                .fill(ACC)
+                            egui::Button::new(rich("\u{E768}  Assistir", 13.5, ink()))
+                                .fill(acc())
                                 .stroke(Stroke::NONE)
                                 .min_size(vec2(114.0, 38.0))
                                 .corner_radius(4),
@@ -1673,16 +1679,16 @@ impl App {
             });
             if !server_streams.is_empty() {
                 ui.separator();
-                ui.label(sb("TELAS AO VIVO NO SERVIDOR", 11.5).color(MUT));
+                ui.label(sb("TELAS AO VIVO NO SERVIDOR", 11.5).color(mut_()));
                 for (label, link, viewers) in &server_streams {
                     let already = self.watches.iter().any(|w| w.link == *link);
                     ui.horizontal(|ui| {
-                        ui.label(icon(I_BROADCAST, 14.0, LIVE));
+                        ui.label(icon(I_BROADCAST, 14.0, live()));
                         ui.label(sb(label, 13.0));
                         ui.label(muted(format!("· {viewers} assistindo"), 12.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if already {
-                                ui.label(rich("\u{E73E}  Aberta", 12.5, OK));
+                                ui.label(rich("\u{E73E}  Aberta", 12.5, ok()));
                             } else if ghost(ui, "\u{E710}  Assistir", 28.0).clicked() {
                                 pick_server_link = Some(link.clone());
                             }

@@ -88,9 +88,13 @@ proptest! {
             prop_assert!(r.height() <= oh + 1e-2);
             prop_assert!((r.center().x - outer.center().x).abs() < 1e-2);
             prop_assert!((r.center().y - outer.center().y).abs() < 1e-2);
-            let want_ar = w as f32 / h as f32;
-            let got_ar = r.width() / r.height();
-            prop_assert!((got_ar - want_ar).abs() <= want_ar * 1e-3 + 1e-3);
+            // Sub-pixel sides (e.g. 6335x1 into a 1860 px box) lose their aspect to f32
+            // rounding of large rect coordinates; only check rects at least 1 px on each side.
+            if r.width() >= 1.0 && r.height() >= 1.0 {
+                let want_ar = w as f32 / h as f32;
+                let got_ar = r.width() / r.height();
+                prop_assert!((got_ar - want_ar).abs() <= want_ar * 1e-3 + 1e-3);
+            }
         } else if w == 0 || h == 0 || ow <= 0.0 || oh <= 0.0 {
             // Degenerate input: `fit` hands the outer rect back unchanged.
             prop_assert_eq!(r, outer);

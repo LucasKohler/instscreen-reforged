@@ -324,8 +324,8 @@ impl App {
                     }
                     if ui
                         .add(
-                            egui::Button::new(rich("Aceitar", 13.0, INK))
-                                .fill(ACC)
+                            egui::Button::new(rich("Aceitar", 13.0, ink()))
+                                .fill(acc())
                                 .min_size(vec2(0.0, 28.0))
                                 .corner_radius(4),
                         )
@@ -345,15 +345,15 @@ impl App {
             .exact_size(76.0)
             .frame(
                 egui::Frame::new()
-                    .fill(S1)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(s1())
+                    .stroke(Stroke::new(1.0, line()))
                     .inner_margin(Margin::symmetric(20, 0)),
             )
             .show(ui, |ui| {
                 let more = !self.sessions.is_empty();
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 18.0;
-                    ui.label(dt("00:00:00", 26.0).color(DIM));
+                    ui.label(dt("00:00:00", 26.0).color(dim()));
                     let room = (ui.available_width() - if more { 390.0 } else { 250.0 }).max(0.0);
                     ui.allocate_ui(vec2(room, 40.0), |ui| {
                         ui.add(
@@ -403,7 +403,11 @@ impl App {
             } else {
                 330.0
             })
-            .frame(egui::Frame::new().fill(S1).stroke(Stroke::new(1.0, LINE)))
+            .frame(
+                egui::Frame::new()
+                    .fill(s1())
+                    .stroke(Stroke::new(1.0, line())),
+            )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("rack")
@@ -428,7 +432,7 @@ impl App {
             .show(ui, |ui| {
                 let (title, sub) = self.source_caption();
                 let r = self.monitor_rect(ui);
-                screen(ui, r, Stroke::new(1.0, LINE));
+                screen(ui, r, Stroke::new(1.0, line()));
                 let tex = match self.cfg.source {
                     SourceChoice::Monitor(i) => self.thumbs.get(i).and_then(|t| t.clone()),
                     _ => None,
@@ -450,14 +454,14 @@ impl App {
                             Align2::CENTER_CENTER,
                             gl(glyph),
                             FontId::new(34.0, icons()),
-                            DIM,
+                            dim(),
                         );
                         ui.painter().text(
                             r.center() + vec2(0.0, 22.0),
                             Align2::CENTER_CENTER,
                             "A imagem aparece quando a transmissão começar",
                             FontId::proportional(13.0),
-                            DIM,
+                            dim(),
                         );
                     }
                 }
@@ -530,8 +534,8 @@ impl App {
             .exact_size(44.0)
             .frame(
                 egui::Frame::new()
-                    .fill(S1)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(s1())
+                    .stroke(Stroke::new(1.0, line()))
                     .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| {
@@ -585,14 +589,14 @@ impl App {
             .exact_size(76.0)
             .frame(
                 egui::Frame::new()
-                    .fill(S1)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(s1())
+                    .stroke(Stroke::new(1.0, line()))
                     .inner_margin(Margin::symmetric(20, 0)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
-                    ui.label(dt(hms(started.elapsed()), 26.0).color(LIVE));
+                    ui.label(dt(hms(started.elapsed()), 26.0).color(live()));
                     ui.add_space(4.0);
                     let series =
                         |f: fn(&Sample) -> f32| self.hist.iter().map(f).collect::<Vec<f32>>();
@@ -607,12 +611,12 @@ impl App {
                         format!("{:.1} Mbps", sent as f32 / 1000.0)
                     };
                     let meters = [
-                        ("Upload usado", up, series(|s| s.sent_mbps), ACC),
+                        ("Upload usado", up, series(|s| s.sent_mbps), acc()),
                         (
                             "Stream",
                             format!("{:.0} fps", snap.fps_encoded),
                             series(|s| s.fps),
-                            OK,
+                            ok(),
                         ),
                         (
                             "Encode p99",
@@ -665,7 +669,7 @@ impl App {
             } else {
                 330.0
             })
-            .frame(egui::Frame::new().fill(S1).stroke(Stroke::new(1.0, LINE)))
+            .frame(egui::Frame::new().fill(s1()).stroke(Stroke::new(1.0, line())))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("live-rack")
@@ -711,13 +715,13 @@ impl App {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let (txt, c) = match relay {
                                     Some((c, n)) if c > 0 => {
-                                        (format!("Sinalização pela internet: ok ({c}/{n})"), OK)
+                                        (format!("Sinalização pela internet: ok ({c}/{n})"), ok())
                                     }
                                     Some((_, n)) => {
-                                        (format!("Sinalização: conectando (0/{n})"), WARN)
+                                        (format!("Sinalização: conectando (0/{n})"), warn())
                                     }
                                     None => {
-                                        ("Sinalização pela internet desativada".to_string(), WARN)
+                                        ("Sinalização pela internet desativada".to_string(), warn())
                                     }
                                 };
                                 let (r, _) =
@@ -759,7 +763,7 @@ impl App {
                                     if k > 0 {
                                         let x = ui.max_rect().x_range();
                                         let y = ui.cursor().top();
-                                        ui.painter().hline(x, y, Stroke::new(1.0, LINE));
+                                        ui.painter().hline(x, y, Stroke::new(1.0, line()));
                                     }
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
@@ -773,7 +777,7 @@ impl App {
                                                 ui.label(
                                                     RichText::new("rede instável")
                                                         .size(12.0)
-                                                        .color(WARN),
+                                                        .color(warn()),
                                                 );
                                             } else {
                                                 ui.label(muted(
@@ -793,7 +797,7 @@ impl App {
                                                 if ui
                                                     .add(
                                                         egui::Button::new(icon(
-                                                            "\u{E711}", 12.0, MUT,
+                                                            "\u{E711}", 12.0, mut_(),
                                                         ))
                                                         .frame(false)
                                                         .min_size(vec2(28.0, 28.0)),
@@ -828,7 +832,7 @@ impl App {
                                             "Bitrate ajustado para a pior rede. Continua 1 encode para todos.",
                                         )
                                         .size(12.0)
-                                        .color(WARN),
+                                        .color(warn()),
                                     );
                                 }
                                 if let Some(id) = kick
@@ -849,7 +853,7 @@ impl App {
                 let on = s.preview_on();
                 let preview = s.preview.clone();
                 let r = self.monitor_rect(ui);
-                screen(ui, r, Stroke::new(3.0, LIVE));
+                screen(ui, r, Stroke::new(3.0, live()));
                 if on {
                     self.self_view.paint(
                         ui,
@@ -862,17 +866,17 @@ impl App {
                         Align2::CENTER_CENTER,
                         gl("\u{E890}"),
                         FontId::new(30.0, icons()),
-                        DIM,
+                        dim(),
                     );
                     ui.painter().text(
                         r.center() + vec2(0.0, 22.0),
                         Align2::CENTER_CENTER,
                         "Prévia desligada: \"Mostrar prévia\" exibe o que os amigos veem",
                         FontId::proportional(13.0),
-                        DIM,
+                        dim(),
                     );
                 }
-                screen_tag(ui, r, "AO VIVO", LIVE);
+                screen_tag(ui, r, "AO VIVO", live());
                 ui.add_space(14.0);
                 self.caption(
                     ui,

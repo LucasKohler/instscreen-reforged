@@ -24,7 +24,7 @@ impl App {
             };
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.3);
-                ui.add(egui::Spinner::new().size(34.0).color(ACC));
+                ui.add(egui::Spinner::new().size(34.0).color(acc()));
                 ui.add_space(8.0);
                 ui.label(dt(msg, 19.0));
                 ui.label(muted(
@@ -68,8 +68,8 @@ impl App {
             .exact_size(64.0)
             .frame(
                 egui::Frame::new()
-                    .fill(S1)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(s1())
+                    .stroke(Stroke::new(1.0, line()))
                     .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| self.call_bar(ui, &st, &info));
@@ -81,9 +81,9 @@ impl App {
             .exact_size(244.0)
             .frame(
                 egui::Frame::new()
-                    .fill(S1)
+                    .fill(s1())
                     .inner_margin(Margin::symmetric(12, 14))
-                    .stroke(Stroke::new(1.0, LINE)),
+                    .stroke(Stroke::new(1.0, line())),
             )
             .show(ui, |ui| self.channel_list(ui, &st, &info));
         if ui.available_width() > 560.0 {
@@ -92,9 +92,9 @@ impl App {
                 .exact_size(212.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(S1)
+                        .fill(s1())
                         .inner_margin(Margin::symmetric(12, 14))
-                        .stroke(Stroke::new(1.0, LINE)),
+                        .stroke(Stroke::new(1.0, line())),
                 )
                 .show(ui, |ui| self.member_list(ui, &st));
         }
@@ -115,7 +115,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 4.0;
             let name = ui
                 .add(
-                    egui::Button::new(rich(&format!("{}  \u{E70D}", info.name), 15.5, TX))
+                    egui::Button::new(rich(&format!("{}  \u{E70D}", info.name), 15.5, tx()))
                         .frame(false),
                 )
                 .on_hover_text("Opções do servidor")
@@ -125,7 +125,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.community.is_some()
                     && ui
-                        .add(egui::Button::new(icon("\u{E713}", 15.0, MUT)).frame(false))
+                        .add(egui::Button::new(icon("\u{E713}", 15.0, mut_())).frame(false))
                         .on_hover_text("Configurações do servidor")
                         .clicked()
                 {
@@ -195,7 +195,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 match self.server_side_tab {
                     ServerSideTab::Channels => {
-                        ui.label(muted("Canais de texto", 12.0).color(DIM));
+                        ui.label(muted("Canais de texto", 12.0).color(dim()));
                         for c in info.channels.iter().filter(|c| !c.voice) {
                             let here = self.sel_ch == c.id && self.dm.is_none() && !self.friends;
                             let u_cnt = self.unread_ch.get(&c.id).copied().unwrap_or(0);
@@ -215,7 +215,7 @@ impl App {
                             r.context_menu(|ui| self.channel_menu(ui, c, false));
                         }
                         ui.add_space(12.0);
-                        ui.label(muted("Canais de voz", 12.0).color(DIM));
+                        ui.label(muted("Canais de voz", 12.0).color(dim()));
                         for c in info.channels.iter().filter(|c| c.voice) {
                             let here = st.voice_ch == Some(c.id);
                             let r =
@@ -325,12 +325,12 @@ impl App {
                             }
                         }
                         ui.add_space(10.0);
-                        ui.label(muted("Mensagens diretas", 12.0).color(DIM));
+                        ui.label(muted("Mensagens diretas", 12.0).color(dim()));
                         if threads.is_empty() {
                             ui.add_space(4.0);
                             ui.label(
                                 muted("Clique em alguém na lista para iniciar uma DM.", 12.0)
-                                    .color(DIM),
+                                    .color(dim()),
                             );
                         }
                         for u in threads {
@@ -386,7 +386,7 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .inner_margin(Margin::symmetric(16, 0))
-                    .stroke(Stroke::new(1.0, LINE)),
+                    .stroke(Stroke::new(1.0, line())),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -470,7 +470,7 @@ impl App {
                         egui::Popup::menu(&add_btn).show(|ui| {
                             ui.set_min_width(230.0);
                             if !server_streams.is_empty() {
-                                ui.label(sb("TELAS NO SERVIDOR", 11.0).color(MUT));
+                                ui.label(sb("TELAS NO SERVIDOR", 11.0).color(mut_()));
                                 for (label, link, viewers) in &server_streams {
                                     if let Some(idx) =
                                         self.watches.iter().position(|w| w.link == *link)
@@ -479,7 +479,7 @@ impl App {
                                             .button(rich(
                                                 &format!("\u{E73E}  {label} (fechar)"),
                                                 13.0,
-                                                OK,
+                                                ok(),
                                             ))
                                             .clicked()
                                         {
@@ -490,7 +490,7 @@ impl App {
                                         .button(rich(
                                             &format!("\u{E710}  {label} · {viewers} assistindo"),
                                             13.0,
-                                            TX,
+                                            tx(),
                                         ))
                                         .clicked()
                                     {
@@ -506,7 +506,7 @@ impl App {
                                                 "\u{E80A}  Assistir todas ao vivo (+{unwatched_count})"
                                             ),
                                             13.0,
-                                            ACC_HI,
+                                            acc_hi(),
                                         ))
                                         .clicked()
                                     {
@@ -521,7 +521,7 @@ impl App {
                                 ui.separator();
                             }
                             if ui
-                                .button(rich("\u{E71B}  Adicionar por link…", 13.0, TX))
+                                .button(rich("\u{E71B}  Adicionar por link…", 13.0, tx()))
                                 .clicked()
                             {
                                 open_link_modal = true;
@@ -571,7 +571,7 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .inner_margin(Margin::symmetric(16, 0))
-                    .stroke(Stroke::new(1.0, LINE)),
+                    .stroke(Stroke::new(1.0, line())),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -669,7 +669,7 @@ impl App {
                                 .map(|t| format!(" · {}", hms(t.elapsed())))
                                 .unwrap_or_default();
                             ui.add(
-                                egui::Label::new(sb(format!("● {name}{time}"), 13.5).color(OK))
+                                egui::Label::new(sb(format!("● {name}{time}"), 13.5).color(ok()))
                                     .truncate(),
                             )
                             .on_hover_text("Na voz · tempo nesta chamada");
@@ -677,11 +677,11 @@ impl App {
                                 ui.label(
                                     RichText::new("Mutado no servidor por quem hospeda")
                                         .size(11.5)
-                                        .color(WARN),
+                                        .color(warn()),
                                 );
                             } else if let Some(e) = &st.mic_error {
                                 ui.add(
-                                    egui::Label::new(RichText::new(e).size(11.5).color(WARN))
+                                    egui::Label::new(RichText::new(e).size(11.5).color(warn()))
                                         .truncate(),
                                 )
                                 .on_hover_text(e);
@@ -689,7 +689,7 @@ impl App {
                                 ui.label(
                                     RichText::new("Teste: você está se ouvindo")
                                         .size(11.5)
-                                        .color(WARN),
+                                        .color(warn()),
                                 );
                             } else if let Some(p) = st.ping_ms {
                                 ui.add(
@@ -709,7 +709,7 @@ impl App {
                             }
                         }
                         None => {
-                            ui.label(sb("Fora da voz", 13.5).color(MUT));
+                            ui.label(sb("Fora da voz", 13.5).color(mut_()));
                             ui.add(
                                 egui::Label::new(muted(
                                     "Clique num canal de voz para entrar",
@@ -806,8 +806,8 @@ impl App {
                 };
                 if ui
                     .add(
-                        egui::Button::new(rich(&txt, 12.5, INK))
-                            .fill(ACC)
+                        egui::Button::new(rich(&txt, 12.5, ink()))
+                            .fill(acc())
                             .min_size(vec2(0.0, 32.0))
                             .corner_radius(4),
                     )
@@ -827,7 +827,7 @@ impl App {
                 };
                 if ui
                     .add(
-                        egui::Button::new(icon("\u{E7E8}", 15.0, LIVE_TX))
+                        egui::Button::new(icon("\u{E7E8}", 15.0, live_tx()))
                             .frame(false)
                             .min_size(vec2(30.0, 30.0)),
                     )
@@ -856,7 +856,7 @@ impl App {
                 if r.drag_stopped() {
                     self.cfg.save();
                 }
-                ui.label(icon("\u{E767}", 15.0, MUT));
+                ui.label(icon("\u{E767}", 15.0, mut_()));
             });
         });
     }
@@ -902,7 +902,7 @@ impl App {
     ) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_filled(rect.expand(2.0), 4, S2);
+            ui.painter().rect_filled(rect.expand(2.0), 4, s2());
         }
         let mut watch = None;
         ui.scope_builder(
@@ -951,7 +951,7 @@ impl App {
             .iter()
             .filter(|m| (m.st != "inv" || m.vc.is_some()) && !blocked(&m.uid))
             .collect();
-        ui.label(muted(format!("Online · {}", online.len() + 1), 12.0).color(DIM));
+        ui.label(muted(format!("Online · {}", online.len() + 1), 12.0).color(dim()));
         ui.add_space(2.0);
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -1001,7 +1001,7 @@ impl App {
                     .collect();
                 if !away.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(muted(format!("Amigos offline · {}", away.len()), 12.0).color(DIM));
+                    ui.label(muted(format!("Amigos offline · {}", away.len()), 12.0).color(dim()));
                 }
                 for u in away {
                     let name = st.name_of(u);
@@ -1050,8 +1050,8 @@ impl App {
                         ui.add_space(10.0);
                         let half = (w / 2.0).floor();
                         let r = egui::Frame::new()
-                            .fill(S1)
-                            .stroke(Stroke::new(1.0, LINE))
+                            .fill(s1())
+                            .stroke(Stroke::new(1.0, line()))
                             .corner_radius(6)
                             .show(ui, |ui| {
                                 ui.set_width(w);
@@ -1122,11 +1122,11 @@ impl App {
                         ui.painter().vline(
                             r.left() + half,
                             r.y_range().shrink(1.0),
-                            Stroke::new(1.0, LINE),
+                            Stroke::new(1.0, line()),
                         );
                         if !self.cfg.saved_servers.is_empty() {
                             ui.add_space(12.0);
-                            ui.label(sb("SALAS SALVAS", 11.5).color(MUT));
+                            ui.label(sb("SALAS SALVAS", 11.5).color(mut_()));
                             let mut join_code: Option<String> = None;
                             let mut remove_idx: Option<usize> = None;
                             ui.horizontal_wrapped(|ui| {
@@ -1135,8 +1135,8 @@ impl App {
                                     self.cfg.saved_servers.iter().enumerate()
                                 {
                                     egui::Frame::new()
-                                        .fill(S1)
-                                        .stroke(Stroke::new(1.0, LINE))
+                                        .fill(s1())
+                                        .stroke(Stroke::new(1.0, line()))
                                         .corner_radius(6)
                                         .inner_margin(Margin::symmetric(12, 8))
                                         .show(ui, |ui| {

@@ -1703,10 +1703,15 @@ fn encoder() -> Result<rusty_opus::OpusEncoder> {
     Ok(e)
 }
 
-/// Push-to-talk key state. Linux: never pressed (Wave 1 adds the GlobalShortcuts portal).
+/// Push-to-talk state on Linux: set by `instscreen ctl ptt-down|ptt-up` and by the portal `ptt`
+/// shortcut (there is no key polling on Wayland).
+#[cfg(target_os = "linux")]
+pub(crate) static PTT_HELD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(target_os = "linux")]
 fn ptt_key_down(_vk: u32) -> bool {
-    false
+    PTT_HELD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(windows)]

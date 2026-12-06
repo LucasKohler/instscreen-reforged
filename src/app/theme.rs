@@ -4,37 +4,227 @@ use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, RichText, St
 use std::sync::Arc;
 
 // ---------- design tokens: "Sala de Controle" (graphite + amber tally) ----------
-pub(super) const BG: Color32 = Color32::from_rgb(0x14, 0x16, 0x19);
-/// Panels: top bar, rack, channel list, transport bars.
-pub(super) const S1: Color32 = Color32::from_rgb(0x1B, 0x1E, 0x22);
-pub(super) const S2: Color32 = Color32::from_rgb(0x24, 0x28, 0x2E);
-pub(super) const S3: Color32 = Color32::from_rgb(0x30, 0x35, 0x3C);
-/// Text fields and the unselected segments: a step darker than the panels.
-pub(super) const INPUT: Color32 = Color32::from_rgb(0x11, 0x13, 0x16);
-/// The empty "monitor" frames (preview, watch).
-pub(super) const SCREEN: Color32 = Color32::from_rgb(0x0E, 0x10, 0x12);
-pub(super) const LINE: Color32 = Color32::from_rgb(0x2E, 0x32, 0x38);
-pub(super) const TX: Color32 = Color32::from_rgb(0xEE, 0xEB, 0xE4);
-pub(super) const MUT: Color32 = Color32::from_rgb(0xA3, 0xA0, 0x9A);
-pub(super) const DIM: Color32 = Color32::from_rgb(0x6E, 0x6C, 0x68);
-pub(super) const ACC: Color32 = Color32::from_rgb(0xF5, 0xB2, 0x3D);
-pub(super) const ACC_HI: Color32 = Color32::from_rgb(0xFF, 0xD2, 0x7A);
-/// Text on the amber accent.
-pub(super) const INK: Color32 = Color32::from_rgb(0x1C, 0x14, 0x06);
-pub(super) const LIVE: Color32 = Color32::from_rgb(0xFF, 0x4B, 0x3E);
-pub(super) const LIVE_BG: Color32 = Color32::from_rgb(0x3B, 0x24, 0x26);
-pub(super) const LIVE_LINE: Color32 = Color32::from_rgb(0x82, 0x32, 0x2F);
-pub(super) const LIVE_TX: Color32 = Color32::from_rgb(0xFF, 0x8F, 0x86);
-pub(super) const OK: Color32 = Color32::from_rgb(0x4F, 0xD6, 0x9C);
-pub(super) const WARN: Color32 = Color32::from_rgb(0xFF, 0xB5, 0x47);
-pub(super) const AVATARS: [Color32; 6] = [
-    Color32::from_rgb(0xF5, 0xB2, 0x3D),
-    Color32::from_rgb(0x4F, 0xD6, 0x9C),
-    Color32::from_rgb(0x7F, 0xB4, 0xFF),
-    Color32::from_rgb(0xFF, 0x8A, 0x7A),
-    Color32::from_rgb(0xC9, 0xA3, 0xFF),
-    Color32::from_rgb(0x5F, 0xD3, 0xD9),
-];
+
+/// Every color the UI draws with. `CLASSIC` is the "Sala de Controle" look; on Linux the live
+/// palette can follow the Omarchy theme (see `omarchy.rs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Palette {
+    pub(super) bg: Color32,
+    /// Panels: top bar, rack, channel list, transport bars.
+    pub(super) s1: Color32,
+    pub(super) s2: Color32,
+    pub(super) s3: Color32,
+    /// Text fields and the unselected segments: a step darker than the panels.
+    pub(super) input: Color32,
+    /// The empty "monitor" frames (preview, watch).
+    pub(super) screen_bg: Color32,
+    pub(super) line: Color32,
+    /// Stronger border of a hovered widget.
+    pub(super) line_hi: Color32,
+    pub(super) tx: Color32,
+    pub(super) mut_: Color32,
+    pub(super) dim: Color32,
+    pub(super) acc: Color32,
+    pub(super) acc_hi: Color32,
+    /// Text selection background.
+    pub(super) sel: Color32,
+    /// Text on the accent.
+    pub(super) ink: Color32,
+    pub(super) live: Color32,
+    pub(super) live_bg: Color32,
+    pub(super) live_line: Color32,
+    pub(super) live_tx: Color32,
+    pub(super) ok: Color32,
+    pub(super) warn: Color32,
+    pub(super) avatars: [Color32; 6],
+    /// Dark base visuals (`false` = light base, only produced by light Omarchy themes).
+    #[cfg(target_os = "linux")]
+    pub(super) dark: bool,
+}
+
+pub(super) const CLASSIC: Palette = Palette {
+    bg: Color32::from_rgb(0x14, 0x16, 0x19),
+    s1: Color32::from_rgb(0x1B, 0x1E, 0x22),
+    s2: Color32::from_rgb(0x24, 0x28, 0x2E),
+    s3: Color32::from_rgb(0x30, 0x35, 0x3C),
+    input: Color32::from_rgb(0x11, 0x13, 0x16),
+    screen_bg: Color32::from_rgb(0x0E, 0x10, 0x12),
+    line: Color32::from_rgb(0x2E, 0x32, 0x38),
+    line_hi: Color32::from_rgb(0x46, 0x4C, 0x55),
+    tx: Color32::from_rgb(0xEE, 0xEB, 0xE4),
+    mut_: Color32::from_rgb(0xA3, 0xA0, 0x9A),
+    dim: Color32::from_rgb(0x6E, 0x6C, 0x68),
+    acc: Color32::from_rgb(0xF5, 0xB2, 0x3D),
+    acc_hi: Color32::from_rgb(0xFF, 0xD2, 0x7A),
+    sel: Color32::from_rgb(0x5C, 0x45, 0x1C),
+    ink: Color32::from_rgb(0x1C, 0x14, 0x06),
+    live: Color32::from_rgb(0xFF, 0x4B, 0x3E),
+    live_bg: Color32::from_rgb(0x3B, 0x24, 0x26),
+    live_line: Color32::from_rgb(0x82, 0x32, 0x2F),
+    live_tx: Color32::from_rgb(0xFF, 0x8F, 0x86),
+    ok: Color32::from_rgb(0x4F, 0xD6, 0x9C),
+    warn: Color32::from_rgb(0xFF, 0xB5, 0x47),
+    avatars: [
+        Color32::from_rgb(0xF5, 0xB2, 0x3D),
+        Color32::from_rgb(0x4F, 0xD6, 0x9C),
+        Color32::from_rgb(0x7F, 0xB4, 0xFF),
+        Color32::from_rgb(0xFF, 0x8A, 0x7A),
+        Color32::from_rgb(0xC9, 0xA3, 0xFF),
+        Color32::from_rgb(0x5F, 0xD3, 0xD9),
+    ],
+    #[cfg(target_os = "linux")]
+    dark: true,
+};
+
+/// Linux: the live palette, one relaxed atomic word (0xRRGGBB, always opaque) per color, so
+/// the Omarchy watcher thread can swap it while the UI thread reads it lock-free.
+#[cfg(target_os = "linux")]
+mod live {
+    use super::{CLASSIC, Palette};
+    use eframe::egui::Color32;
+    use std::sync::atomic::{
+        AtomicBool, AtomicU32, AtomicU64,
+        Ordering::{Relaxed, Release},
+    };
+
+    const N: usize = 27;
+
+    const fn pack(c: Color32) -> u32 {
+        ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | c.b() as u32
+    }
+
+    const fn words(p: &Palette) -> [u32; N] {
+        [
+            pack(p.bg),
+            pack(p.s1),
+            pack(p.s2),
+            pack(p.s3),
+            pack(p.input),
+            pack(p.screen_bg),
+            pack(p.line),
+            pack(p.line_hi),
+            pack(p.tx),
+            pack(p.mut_),
+            pack(p.dim),
+            pack(p.acc),
+            pack(p.acc_hi),
+            pack(p.sel),
+            pack(p.ink),
+            pack(p.live),
+            pack(p.live_bg),
+            pack(p.live_line),
+            pack(p.live_tx),
+            pack(p.ok),
+            pack(p.warn),
+            pack(p.avatars[0]),
+            pack(p.avatars[1]),
+            pack(p.avatars[2]),
+            pack(p.avatars[3]),
+            pack(p.avatars[4]),
+            pack(p.avatars[5]),
+        ]
+    }
+
+    const INIT: [u32; N] = words(&CLASSIC);
+
+    macro_rules! atoms {
+        ($($i:literal)*) => { [$(AtomicU32::new(INIT[$i])),*] };
+    }
+
+    static WORDS: [AtomicU32; N] =
+        atoms!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26);
+    static DARK: AtomicBool = AtomicBool::new(true);
+    /// Bumped on every palette swap; the UI re-applies the egui visuals when it changes.
+    pub(super) static GEN: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    pub(super) fn get(i: usize) -> Color32 {
+        let w = WORDS[i].load(Relaxed);
+        Color32::from_rgb((w >> 16) as u8, (w >> 8) as u8, w as u8)
+    }
+
+    pub(super) fn is_dark() -> bool {
+        DARK.load(Relaxed)
+    }
+
+    pub(super) fn set(p: &Palette) {
+        for (slot, w) in WORDS.iter().zip(words(p)) {
+            slot.store(w, Relaxed);
+        }
+        DARK.store(p.dark, Relaxed);
+        GEN.fetch_add(1, Release);
+    }
+}
+
+/// Linux: installs `p` as the live palette (every accessor below follows) and bumps the generation.
+#[cfg(target_os = "linux")]
+pub(super) fn set_palette(p: &Palette) {
+    live::set(p);
+}
+
+/// Linux: changes whenever the live palette changed.
+#[cfg(target_os = "linux")]
+pub(super) fn palette_gen() -> u64 {
+    live::GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Palette accessors. Windows: `const fn`s over [`CLASSIC`] (inlined to the same literal
+/// colors as the former constants, zero runtime cost). Linux: relaxed atomic loads.
+macro_rules! accessors {
+    ($($name:ident = $idx:literal;)*) => {$(
+        #[cfg(windows)]
+        #[inline(always)]
+        pub(super) const fn $name() -> Color32 {
+            CLASSIC.$name
+        }
+        #[cfg(target_os = "linux")]
+        #[inline]
+        pub(super) fn $name() -> Color32 {
+            live::get($idx)
+        }
+    )*};
+}
+accessors! {
+    bg = 0; s1 = 1; s2 = 2; s3 = 3; input = 4; screen_bg = 5; line = 6; line_hi = 7; tx = 8;
+    mut_ = 9; dim = 10; acc = 11; acc_hi = 12; sel = 13; ink = 14; live = 15; live_bg = 16;
+    live_line = 17; live_tx = 18; ok = 19; warn = 20;
+}
+
+/// The six avatar fill colors.
+#[cfg(windows)]
+#[inline(always)]
+pub(super) const fn avatars() -> [Color32; 6] {
+    CLASSIC.avatars
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(super) fn avatars() -> [Color32; 6] {
+    [
+        live::get(21),
+        live::get(22),
+        live::get(23),
+        live::get(24),
+        live::get(25),
+        live::get(26),
+    ]
+}
+
+/// Base visuals for the palette: egui's dark set (always, on Windows) or its light set.
+#[cfg(windows)]
+#[inline(always)]
+fn base_visuals() -> egui::Visuals {
+    egui::Visuals::dark()
+}
+
+#[cfg(target_os = "linux")]
+fn base_visuals() -> egui::Visuals {
+    if live::is_dark() {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    }
+}
 
 // Segoe Fluent Icons / MDL2 Assets code points (Windows icon font). Linux has no such font:
 // the same icons use glyphs shipped in egui's default fonts (Noto Emoji / emoji-icon-font),
@@ -374,7 +564,7 @@ pub(super) fn dt(text: impl Into<String>, size: f32) -> RichText {
 }
 
 pub(super) fn muted(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text.into()).size(size).color(MUT)
+    RichText::new(text.into()).size(size).color(mut_())
 }
 
 pub(super) fn icon(glyph: &str, size: f32, color: Color32) -> RichText {
@@ -385,29 +575,29 @@ pub(super) fn icon(glyph: &str, size: f32, color: Color32) -> RichText {
 }
 
 pub(super) fn style(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = S1;
-    v.window_stroke = Stroke::new(1.0, LINE);
-    v.extreme_bg_color = INPUT;
-    v.faint_bg_color = S2;
-    v.override_text_color = Some(TX);
-    v.selection.bg_fill = Color32::from_rgb(0x5C, 0x45, 0x1C);
-    v.selection.stroke = Stroke::new(1.0, ACC);
+    let mut v = base_visuals();
+    v.panel_fill = bg();
+    v.window_fill = s1();
+    v.window_stroke = Stroke::new(1.0, line());
+    v.extreme_bg_color = input();
+    v.faint_bg_color = s2();
+    v.override_text_color = Some(tx());
+    v.selection.bg_fill = sel();
+    v.selection.stroke = Stroke::new(1.0, acc());
     v.slider_trailing_fill = true;
-    v.widgets.inactive.bg_fill = S2;
-    v.widgets.inactive.weak_bg_fill = S2;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
-    v.widgets.hovered.bg_fill = S3;
-    v.widgets.hovered.weak_bg_fill = S3;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x46, 0x4C, 0x55));
-    v.widgets.active.bg_fill = S3;
-    v.widgets.active.weak_bg_fill = S3;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACC);
-    v.widgets.open.bg_fill = S2;
-    v.widgets.open.weak_bg_fill = S2;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    v.hyperlink_color = ACC;
+    v.widgets.inactive.bg_fill = s2();
+    v.widgets.inactive.weak_bg_fill = s2();
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, line());
+    v.widgets.hovered.bg_fill = s3();
+    v.widgets.hovered.weak_bg_fill = s3();
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, line_hi());
+    v.widgets.active.bg_fill = s3();
+    v.widgets.active.weak_bg_fill = s3();
+    v.widgets.active.bg_stroke = Stroke::new(1.0, acc());
+    v.widgets.open.bg_fill = s2();
+    v.widgets.open.weak_bg_fill = s2();
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, line());
+    v.hyperlink_color = acc();
     for w in [
         &mut v.widgets.inactive,
         &mut v.widgets.hovered,

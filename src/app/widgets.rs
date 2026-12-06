@@ -72,21 +72,21 @@ pub(super) fn section<R>(
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(dt(title, 13.0).color(MUT));
+                ui.label(dt(title, 13.0).color(mut_()));
                 if !note.is_empty() {
-                    ui.add(egui::Label::new(muted(note, 12.0).color(DIM)).truncate());
+                    ui.add(egui::Label::new(muted(note, 12.0).color(dim())).truncate());
                 }
             });
             add(ui)
         });
     ui.painter()
-        .hline(full, r.response.rect.bottom(), Stroke::new(1.0, LINE));
+        .hline(full, r.response.rect.bottom(), Stroke::new(1.0, line()));
     r.inner
 }
 
 /// A dark "monitor" frame: the preview and the watch page live inside one.
 pub(super) fn screen(ui: &egui::Ui, r: Rect, border: Stroke) {
-    ui.painter().rect_filled(r, 6, SCREEN);
+    ui.painter().rect_filled(r, 6, screen_bg());
     ui.painter()
         .rect_stroke(r, 6, border, egui::StrokeKind::Inside);
 }
@@ -118,27 +118,27 @@ pub(super) fn source_row(
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
     let p = ui.painter();
     if selected || resp.hovered() {
-        p.rect_filled(r, 4, S2);
+        p.rect_filled(r, 4, s2());
     }
     if selected {
-        p.rect_stroke(r, 4, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        p.rect_stroke(r, 4, Stroke::new(1.0, line()), egui::StrokeKind::Inside);
         p.rect_filled(
             Rect::from_min_size(r.left_top() + vec2(0.0, 9.0), vec2(3.0, r.height() - 18.0)),
             2,
-            ACC,
+            acc(),
         );
     }
     let th = Rect::from_min_size(r.left_top() + vec2(8.0, 7.0), vec2(74.0, 42.0));
     match thumb {
         Thumb::Tex(t) => egui::Image::new(t).corner_radius(3).paint_at(ui, th),
         Thumb::Placeholder(glyph) => {
-            p.rect_filled(th, 3, S3);
+            p.rect_filled(th, 3, s3());
             p.text(
                 th.center(),
                 Align2::CENTER_CENTER,
                 gl(glyph),
                 FontId::new(18.0, icons()),
-                DIM,
+                dim(),
             );
         }
     }
@@ -149,18 +149,19 @@ pub(super) fn source_row(
         job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(20.0));
         ui.painter().layout_job(job)
     };
-    let t = line(title, FontId::new(13.5, semibold()), TX);
-    let s = line(sub, FontId::proportional(12.0), MUT);
+    let t = line(title, FontId::new(13.5, semibold()), tx());
+    let s = line(sub, FontId::proportional(12.0), mut_());
     let y = r.center().y - (t.size().y + s.size().y) / 2.0;
-    ui.painter().galley(pos2(x, y), t.clone(), TX);
-    ui.painter().galley(pos2(x, y + t.size().y), s, MUT);
+    ui.painter().galley(pos2(x, y), t.clone(), tx());
+    ui.painter().galley(pos2(x, y + t.size().y), s, mut_());
     let dot = pos2(r.right() - 18.0, r.center().y);
     if selected {
-        ui.painter().circle_filled(dot, 8.0, ACC);
-        ui.painter().circle_filled(dot, 4.5, S2);
-        ui.painter().circle_filled(dot, 3.0, ACC);
+        ui.painter().circle_filled(dot, 8.0, acc());
+        ui.painter().circle_filled(dot, 4.5, s2());
+        ui.painter().circle_filled(dot, 3.0, acc());
     } else {
-        ui.painter().circle_stroke(dot, 7.5, Stroke::new(1.5, DIM));
+        ui.painter()
+            .circle_stroke(dot, 7.5, Stroke::new(1.5, dim()));
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, title));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -172,14 +173,14 @@ pub(super) fn slots(ui: &mut egui::Ui, fit: usize, total: usize) {
     for i in 0..total {
         let s = Rect::from_min_size(r.min + vec2(i as f32 * 26.0, 0.0), vec2(22.0, 8.0));
         ui.painter()
-            .rect_filled(s, 2, if i < fit { ACC } else { S3 });
+            .rect_filled(s, 2, if i < fit { acc() } else { s3() });
     }
 }
 
 pub(super) fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(rich(text, 14.5, INK))
-            .fill(ACC)
+        egui::Button::new(rich(text, 14.5, ink()))
+            .fill(acc())
             .stroke(Stroke::NONE)
             .min_size(vec2(0.0, 44.0))
             .corner_radius(4),
@@ -189,9 +190,9 @@ pub(super) fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 pub(super) fn ghost(ui: &mut egui::Ui, text: &str, h: f32) -> egui::Response {
     ui.add(
-        egui::Button::new(rich(text, 13.5, TX))
-            .fill(S2)
-            .stroke(Stroke::new(1.0, LINE))
+        egui::Button::new(rich(text, 13.5, tx()))
+            .fill(s2())
+            .stroke(Stroke::new(1.0, line()))
             .min_size(vec2(0.0, h))
             .corner_radius(4),
     )
@@ -200,9 +201,9 @@ pub(super) fn ghost(ui: &mut egui::Ui, text: &str, h: f32) -> egui::Response {
 /// Red-tinted button: stop, leave. `h` 44 for the main action, smaller in bars.
 pub(super) fn danger(ui: &mut egui::Ui, text: &str, h: f32) -> egui::Response {
     ui.add(
-        egui::Button::new(rich(text, if h >= 44.0 { 14.5 } else { 13.5 }, LIVE_TX))
-            .fill(LIVE_BG)
-            .stroke(Stroke::new(1.0, LIVE_LINE))
+        egui::Button::new(rich(text, if h >= 44.0 { 14.5 } else { 13.5 }, live_tx()))
+            .fill(live_bg())
+            .stroke(Stroke::new(1.0, live_line()))
             .min_size(vec2(0.0, h))
             .corner_radius(4),
     )
@@ -211,9 +212,9 @@ pub(super) fn danger(ui: &mut egui::Ui, text: &str, h: f32) -> egui::Response {
 /// A toggle that reads as pressed when on (light fill).
 pub(super) fn toggle(ui: &mut egui::Ui, on: bool, text: &str, h: f32) -> egui::Response {
     let r = ui.add(
-        egui::Button::new(rich(text, 13.5, if on { BG } else { TX }))
-            .fill(if on { TX } else { S2 })
-            .stroke(Stroke::new(1.0, if on { TX } else { LINE }))
+        egui::Button::new(rich(text, 13.5, if on { bg() } else { tx() }))
+            .fill(if on { tx() } else { s2() })
+            .stroke(Stroke::new(1.0, if on { tx() } else { line() }))
             .min_size(vec2(h, h))
             .corner_radius(4),
     );
@@ -240,16 +241,16 @@ pub(super) fn segmented(ui: &mut egui::Ui, labels: &[&str], sel: &mut usize) {
             se: r4,
         };
         let fill = if on {
-            ACC
+            acc()
         } else if resp.hovered() {
-            S2
+            s2()
         } else {
-            INPUT
+            input()
         };
         let p = ui.painter();
         p.rect_filled(r, cr, fill);
         if i > 0 {
-            p.vline(r.left(), r.y_range(), Stroke::new(1.0, LINE));
+            p.vline(r.left(), r.y_range(), Stroke::new(1.0, line()));
         }
         p.text(
             r.center(),
@@ -257,11 +258,11 @@ pub(super) fn segmented(ui: &mut egui::Ui, labels: &[&str], sel: &mut usize) {
             *l,
             FontId::new(12.5, semibold()),
             if on {
-                INK
+                ink()
             } else if resp.hovered() {
-                TX
+                tx()
             } else {
-                MUT
+                mut_()
             },
         );
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *l));
@@ -270,7 +271,7 @@ pub(super) fn segmented(ui: &mut egui::Ui, labels: &[&str], sel: &mut usize) {
         }
     }
     ui.painter()
-        .rect_stroke(rect, 4, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        .rect_stroke(rect, 4, Stroke::new(1.0, line()), egui::StrokeKind::Inside);
 }
 
 /// "AO VIVO" tag with a breathing dot (only shown over video, which repaints anyway).
@@ -278,7 +279,7 @@ pub(super) fn live_pill(ui: &mut egui::Ui, text: &str) {
     let t = ui.input(|i| i.time) as f32;
     let a = 0.5 + 0.5 * (t * 2.6).sin();
     egui::Frame::new()
-        .fill(LIVE)
+        .fill(live())
         .corner_radius(3)
         .inner_margin(Margin::symmetric(9, 4))
         .show(ui, |ui| {
@@ -298,7 +299,7 @@ pub(super) fn avatar_color(name: &str) -> Color32 {
     let h = name
         .bytes()
         .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-    AVATARS[h as usize % AVATARS.len()]
+    avatars()[h as usize % avatars().len()]
 }
 
 pub(super) fn avatar(ui: &mut egui::Ui, name: &str, size: f32) -> Rect {
@@ -328,7 +329,7 @@ pub(super) fn channel_row_badge(
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
     let p = ui.painter();
     if selected || resp.hovered() {
-        p.rect_filled(r, 4, S2);
+        p.rect_filled(r, 4, s2());
     }
     if selected {
         p.rect_filled(
@@ -339,7 +340,7 @@ pub(super) fn channel_row_badge(
                 ne: 0,
                 se: 0,
             },
-            ACC,
+            acc(),
         );
     }
     let family = if glyph == "#" || glyph == "@" {
@@ -352,14 +353,14 @@ pub(super) fn channel_row_badge(
         Align2::LEFT_CENTER,
         gl(glyph),
         FontId::new(15.0, family),
-        DIM,
+        dim(),
     );
     p.text(
         r.left_center() + vec2(32.0, 0.0),
         Align2::LEFT_CENTER,
         name,
         FontId::new(14.0, semibold()),
-        if selected || unread > 0 { TX } else { MUT },
+        if selected || unread > 0 { tx() } else { mut_() },
     );
     if unread > 0 && !selected {
         let txt = if unread > 99 {
@@ -367,12 +368,12 @@ pub(super) fn channel_row_badge(
         } else {
             unread.to_string()
         };
-        let g = p.layout_no_wrap(txt, FontId::new(11.0, display()), INK);
+        let g = p.layout_no_wrap(txt, FontId::new(11.0, display()), ink());
         let w = (g.size().x + 10.0).max(18.0);
         let pill =
             Rect::from_center_size(pos2(r.right() - w / 2.0 - 6.0, r.center().y), vec2(w, 16.0));
-        p.rect_filled(pill, 8, ACC);
-        p.galley(pill.center() - g.size() / 2.0, g, INK);
+        p.rect_filled(pill, 8, acc());
+        p.galley(pill.center() - g.size() / 2.0, g, ink());
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -400,7 +401,7 @@ pub(super) fn voice_member(
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(r, 4, S2);
+        p.rect_filled(r, 4, s2());
     }
     let c = r.left_center() + vec2(42.0, 0.0);
     let col = avatar_color(name);
@@ -414,14 +415,14 @@ pub(super) fn voice_member(
         col,
     );
     if speaking {
-        p.circle_stroke(c, 13.5, Stroke::new(1.8, OK));
+        p.circle_stroke(c, 13.5, Stroke::new(1.8, ok()));
     }
     p.text(
         c + vec2(20.0, 0.0),
         Align2::LEFT_CENTER,
         name,
         FontId::new(13.0, FontFamily::Proportional),
-        if speaking { TX } else { MUT },
+        if speaking { tx() } else { mut_() },
     );
     let mut x = r.right() - 6.0;
     if let Some(n) = live {
@@ -433,7 +434,7 @@ pub(super) fn voice_member(
         };
         let w = if n > 0 { 70.0 } else { 50.0 };
         let pill = Rect::from_min_max(pos2(x - w, r.center().y - 8.0), pos2(x, r.center().y + 8.0));
-        p.rect_filled(pill, 3, LIVE);
+        p.rect_filled(pill, 3, super::theme::live());
         p.text(
             pill.center(),
             Align2::CENTER_CENTER,
@@ -449,7 +450,7 @@ pub(super) fn voice_member(
             Align2::RIGHT_CENTER,
             gl(I_MUTED),
             FontId::new(12.0, icons()),
-            LIVE,
+            super::theme::live(),
         );
         x -= 18.0;
     }
@@ -459,7 +460,7 @@ pub(super) fn voice_member(
             Align2::RIGHT_CENTER,
             gl("\u{E74F}"),
             FontId::new(12.0, icons()),
-            DIM,
+            dim(),
         );
     }
     let resp = if live.is_some() {
@@ -475,10 +476,10 @@ pub(super) fn voice_member(
 /// Status color: online, away, busy, invisible/offline.
 pub(super) fn status_color(st: &str) -> Color32 {
     match st {
-        "idle" => WARN,
-        "dnd" => LIVE,
-        "inv" | "off" => DIM,
-        _ => OK,
+        "idle" => warn(),
+        "dnd" => live(),
+        "inv" | "off" => dim(),
+        _ => ok(),
     }
 }
 
@@ -496,7 +497,7 @@ pub(super) fn status_label(st: &str) -> &'static str {
 pub(super) fn status_dot(ui: &egui::Ui, face: Rect, st: &str) {
     let c = face.right_bottom() - vec2(face.width() * 0.15, face.height() * 0.15);
     let r = (face.width() * 0.17).max(4.0);
-    ui.painter().circle_filled(c, r + 2.0, S1);
+    ui.painter().circle_filled(c, r + 2.0, s1());
     ui.painter().circle_filled(c, r, status_color(st));
 }
 
@@ -527,8 +528,8 @@ pub(super) fn dialog<'a>(
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .frame(
             egui::Frame::new()
-                .fill(S1)
-                .stroke(Stroke::new(1.0, LINE))
+                .fill(s1())
+                .stroke(Stroke::new(1.0, line()))
                 .corner_radius(6)
                 .inner_margin(18)
                 .shadow(egui::Shadow {
@@ -569,22 +570,53 @@ pub(super) fn open_path(path: &std::path::Path, select: bool) {
     let _ = c.spawn();
 }
 
-/// Linux: `xdg-open` on the file, or on its folder when `select` (no portable "reveal in file
-/// manager" exists). Best effort: a missing `xdg-open` is ignored.
+/// Linux: `xdg-open` on the file; with `select`, asks the file manager to reveal it
+/// (`org.freedesktop.FileManager1.ShowItems`) and falls back to opening its folder.
+/// Best effort: a missing `xdg-open` is ignored. Never blocks the caller.
 #[cfg(target_os = "linux")]
 pub(super) fn open_path(path: &std::path::Path, select: bool) {
-    let target = if select {
-        path.parent().unwrap_or(path)
+    if select {
+        reveal_in_folder(path);
     } else {
-        path
-    };
-    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
 }
 
-/// Linux: no native file dialog yet (Wave 1 adds the XDG portal via `rfd`).
 #[cfg(target_os = "linux")]
-pub(super) fn pick_file() -> Option<std::path::PathBuf> {
-    None
+fn reveal_in_folder(path: &std::path::Path) {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let folder = abs.parent().unwrap_or(&abs).to_path_buf();
+    let uri = crate::fileuri::path_to_file_uri(&abs);
+    let _ = std::thread::Builder::new()
+        .name("instscreen-reveal".into())
+        .spawn(move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::Builder::new()
+                .name("instscreen-reveal-dbus".into())
+                .spawn(move || {
+                    let _ = tx.send(file_manager_show_items(&uri));
+                });
+            let revealed = worker.is_ok()
+                && matches!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(true));
+            if !revealed {
+                let _ = std::process::Command::new("xdg-open").arg(&folder).spawn();
+            }
+        });
+}
+
+#[cfg(target_os = "linux")]
+fn file_manager_show_items(uri: &str) -> bool {
+    let Ok(conn) = zbus::blocking::Connection::session() else {
+        return false;
+    };
+    conn.call_method(
+        Some("org.freedesktop.FileManager1"),
+        "/org/freedesktop/FileManager1",
+        Some("org.freedesktop.FileManager1"),
+        "ShowItems",
+        &(vec![uri], ""),
+    )
+    .is_ok()
 }
 
 /// Windows' own "open file" dialog.
@@ -643,7 +675,7 @@ pub(crate) fn split_links(text: &str) -> Vec<(bool, &str)> {
 pub(super) fn msg_text(ui: &mut egui::Ui, text: &str) {
     let parts = split_links(text);
     if !parts.iter().any(|p| p.0) {
-        ui.add(egui::Label::new(RichText::new(text).size(14.0).color(TX)).wrap());
+        ui.add(egui::Label::new(RichText::new(text).size(14.0).color(tx())).wrap());
         return;
     }
     ui.horizontal_wrapped(|ui| {
@@ -653,7 +685,7 @@ pub(super) fn msg_text(ui: &mut egui::Ui, text: &str) {
                 ui.hyperlink_to(RichText::new(piece).size(14.0), piece)
                     .on_hover_text(format!("Abrir no navegador: {piece}"));
             } else {
-                ui.add(egui::Label::new(RichText::new(piece).size(14.0).color(TX)).wrap());
+                ui.add(egui::Label::new(RichText::new(piece).size(14.0).color(tx())).wrap());
             }
         }
     });
@@ -722,16 +754,16 @@ pub(super) fn signal_level(connected: bool, rtt: Option<u32>, loss: Option<f32>)
 pub(super) fn signal_bars(ui: &mut egui::Ui, level: u8) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(18.0, 16.0), Sense::hover());
     let c = match level {
-        0 => DIM,
-        1 => WARN,
-        _ => OK,
+        0 => dim(),
+        1 => warn(),
+        _ => ok(),
     };
     for i in 0..3u8 {
         let h = 6.0 + i as f32 * 4.0;
         let x = r.left() + i as f32 * 6.0;
         let bar = Rect::from_min_max(pos2(x, r.bottom() - h), pos2(x + 4.0, r.bottom()));
         ui.painter()
-            .rect_filled(bar, 1.5, if i < level { c } else { S3 });
+            .rect_filled(bar, 1.5, if i < level { c } else { s3() });
     }
     resp
 }
@@ -740,7 +772,7 @@ pub(super) fn signal_bars(ui: &mut egui::Ui, level: u8) -> egui::Response {
 pub(super) fn sparkline(ui: &egui::Ui, r: Rect, series: &[f32], color: Color32) {
     if series.len() < 2 {
         ui.painter()
-            .hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, LINE));
+            .hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, line()));
         return;
     }
     let max = series.iter().cloned().fold(0.0f32, f32::max).max(1e-3) * 1.15;
@@ -763,7 +795,7 @@ pub(super) fn sparkline(ui: &egui::Ui, r: Rect, series: &[f32], color: Color32) 
 pub(super) fn meter(ui: &mut egui::Ui, label: &str, value: String, series: &[f32], color: Color32) {
     let (d, _) = ui.allocate_exact_size(vec2(1.0, 40.0), Sense::hover());
     ui.painter()
-        .vline(d.center().x, d.y_range(), Stroke::new(1.0, LINE));
+        .vline(d.center().x, d.y_range(), Stroke::new(1.0, line()));
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.label(muted(label, 11.5));
@@ -777,15 +809,15 @@ pub(super) fn meter(ui: &mut egui::Ui, label: &str, value: String, series: &[f32
 pub(super) fn logo(ui: &mut egui::Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(r, 5, ACC);
+    p.rect_filled(r, 5, acc());
     let screen = Rect::from_center_size(r.center() - vec2(0.0, 2.0), vec2(14.0, 10.0));
-    p.rect_stroke(screen, 2, Stroke::new(2.0, INK), egui::StrokeKind::Middle);
+    p.rect_stroke(screen, 2, Stroke::new(2.0, ink()), egui::StrokeKind::Middle);
     p.line_segment(
         [
             pos2(r.center().x - 3.5, r.bottom() - 6.0),
             pos2(r.center().x + 3.5, r.bottom() - 6.0),
         ],
-        Stroke::new(2.0, INK),
+        Stroke::new(2.0, ink()),
     );
     ui.add_space(-2.0);
     ui.label(dt("instScreen", 16.0));
@@ -805,11 +837,15 @@ pub(super) fn tab(
 ) -> egui::Response {
     let g = ui
         .painter()
-        .layout_no_wrap(label.into(), FontId::new(14.0, semibold()), TX);
+        .layout_no_wrap(label.into(), FontId::new(14.0, semibold()), tx());
     let w = g.size().x + 32.0 + if dot.is_some() { 14.0 } else { 0.0 };
     let (r, resp) = ui.allocate_exact_size(vec2(w, ui.available_height()), Sense::click());
     let p = ui.painter();
-    let c = if selected || resp.hovered() { TX } else { MUT };
+    let c = if selected || resp.hovered() {
+        tx()
+    } else {
+        mut_()
+    };
     p.galley(pos2(r.left() + 16.0, r.center().y - g.size().y / 2.0), g, c);
     if let Some(d) = dot {
         p.circle_filled(pos2(r.right() - 20.0, r.center().y), 3.0, d);
@@ -818,7 +854,7 @@ pub(super) fn tab(
         p.rect_filled(
             Rect::from_min_max(pos2(r.left(), r.bottom() - 2.0), r.right_bottom()),
             0,
-            ACC,
+            acc(),
         );
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
@@ -837,9 +873,9 @@ pub(super) fn call_button(
         None => glyph.to_string(),
     };
     ui.add(
-        egui::Button::new(rich(&text, 13.5, if on { LIVE_TX } else { TX }))
-            .fill(if on { LIVE_BG } else { S2 })
-            .stroke(Stroke::new(1.0, if on { LIVE_LINE } else { LINE }))
+        egui::Button::new(rich(&text, 13.5, if on { live_tx() } else { tx() }))
+            .fill(if on { live_bg() } else { s2() })
+            .stroke(Stroke::new(1.0, if on { live_line() } else { line() }))
             .min_size(vec2(40.0, 40.0))
             .corner_radius(4),
     )
@@ -853,7 +889,7 @@ pub(super) fn facts_row(ui: &mut egui::Ui, items: &[(&str, &str, &str)]) {
         if k > 0 {
             ui.add_space(18.0);
         }
-        ui.label(icon(g, 14.0, ACC));
+        ui.label(icon(g, 14.0, acc()));
         ui.label(sb(*b, 13.0));
         if full {
             ui.label(muted(*s, 13.0));
@@ -864,12 +900,12 @@ pub(super) fn facts_row(ui: &mut egui::Ui, items: &[(&str, &str, &str)]) {
 /// The amber glyph tile on the lobby's two halves.
 pub(super) fn lobby_icon(ui: &mut egui::Ui, glyph: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
-    ui.painter().rect_filled(r, 6, S2);
+    ui.painter().rect_filled(r, 6, s2());
     ui.painter().text(
         r.center(),
         Align2::CENTER_CENTER,
         gl(glyph),
         FontId::new(19.0, icons()),
-        ACC,
+        acc(),
     );
 }

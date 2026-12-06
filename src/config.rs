@@ -82,6 +82,9 @@ pub struct AppConfig {
     pub mic_gain: f32,
     /// Bookmarked Squad Rooms: (display name, invite code).
     pub saved_servers: Vec<(String, String)>,
+    /// Linux: follow the live Omarchy theme (off = the classic "Sala de Controle" palette).
+    /// Kept on Windows too so a config file moves between systems unchanged; unused there.
+    pub follow_omarchy_theme: bool,
 }
 
 impl Default for AppConfig {
@@ -125,6 +128,7 @@ impl Default for AppConfig {
             ptt_vk: 0x56, // 'V'
             mic_gain: 1.0,
             saved_servers: vec![],
+            follow_omarchy_theme: cfg!(target_os = "linux"),
         }
     }
 }
@@ -273,6 +277,20 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_omarchy_theme_roundtrip_and_old_config() {
+        let c = AppConfig {
+            follow_omarchy_theme: !AppConfig::default().follow_omarchy_theme,
+            ..Default::default()
+        };
+        let back = AppConfig::parse(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.follow_omarchy_theme, c.follow_omarchy_theme);
+        // A config written before the field existed gets the platform default.
+        let old = AppConfig::parse(r#"{"preset":1}"#).unwrap();
+        assert_eq!(old.follow_omarchy_theme, cfg!(target_os = "linux"));
+    }
+
     #[test]
     fn roundtrip_and_defaults() {
         let c = AppConfig {

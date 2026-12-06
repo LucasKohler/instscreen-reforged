@@ -29,7 +29,7 @@ impl App {
                 13.0,
             ));
             if !self.sessions.is_empty() {
-                ui.label(dt("No ar agora", 13.0).color(MUT));
+                ui.label(dt("No ar agora", 13.0).color(mut_()));
                 for (i, s) in self.sessions.iter().enumerate() {
                     let n = s.hub.peers().iter().filter(|p| p.connected).count();
                     ui.horizontal(|ui| {
@@ -57,20 +57,20 @@ impl App {
                     });
                 }
                 ui.separator();
-                ui.label(dt("Mais uma tela", 13.0).color(MUT));
+                ui.label(dt("Mais uma tela", 13.0).color(mut_()));
             } else {
-                ui.label(dt("O que mostrar", 13.0).color(MUT));
+                ui.label(dt("O que mostrar", 13.0).color(mut_()));
             }
             self.source_list(ui, "go-live");
             ui.add_space(4.0);
-            ui.label(dt("Áudio", 13.0).color(MUT));
+            ui.label(dt("Áudio", 13.0).color(mut_()));
             self.audio_picker(ui);
             ui.label(muted(
                 "O áudio vai sem a própria chamada: ninguém ouve a própria voz de volta.",
                 12.5,
             ));
             ui.add_space(4.0);
-            ui.label(dt("Qualidade", 13.0).color(MUT));
+            ui.label(dt("Qualidade", 13.0).color(mut_()));
             let labels: Vec<&str> = Preset::ALL.iter().map(|(n, _)| *n).collect();
             let prev_preset = self.cfg.preset;
             segmented(ui, &labels, &mut self.cfg.preset);
@@ -116,7 +116,7 @@ impl App {
             .add(egui::Button::new(rich(
                 "\u{E8C8}  Convidar amigos (copiar código)",
                 13.0,
-                TX,
+                tx(),
             )))
             .clicked()
         {
@@ -129,7 +129,7 @@ impl App {
                 .add(egui::Button::new(rich(
                     "\u{E713}  Configurações do servidor",
                     13.0,
-                    TX,
+                    tx(),
                 )))
                 .clicked()
         {
@@ -140,7 +140,7 @@ impl App {
             .add(egui::Button::new(rich(
                 "\u{E713}  Configurações do app (perfil, áudio, privacidade)",
                 13.0,
-                TX,
+                tx(),
             )))
             .clicked()
         {
@@ -174,7 +174,7 @@ impl App {
         } else {
             "Sair do servidor"
         };
-        if ui.button(RichText::new(leave).color(LIVE)).clicked() {
+        if ui.button(RichText::new(leave).color(live())).clicked() {
             self.leave_voice();
             ui.close();
         }
@@ -213,7 +213,7 @@ impl App {
         } else {
             "Excluir canal"
         };
-        if ui.button(RichText::new(label).color(LIVE)).clicked() {
+        if ui.button(RichText::new(label).color(live())).clicked() {
             if confirm {
                 let mut cm = com.lock().unwrap();
                 cm.remove_channel(c.id);
@@ -307,7 +307,7 @@ impl App {
                                     } else {
                                         FontFamily::Proportional
                                     })
-                                    .color(DIM),
+                                    .color(dim()),
                             );
                             ui.label(&c.name);
                             ui.with_layout(
@@ -322,7 +322,7 @@ impl App {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new(label).size(12.0).color(LIVE),
+                                                RichText::new(label).size(12.0).color(live()),
                                             )
                                             .frame(false),
                                         )
@@ -477,7 +477,7 @@ impl App {
                         ui.label(
                             RichText::new(status)
                                 .size(12.5)
-                                .color(if busy { MUT } else { ACC_HI }),
+                                .color(if busy { mut_() } else { acc_hi() }),
                         );
                     }
                 }

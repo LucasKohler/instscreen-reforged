@@ -49,6 +49,9 @@ mod clipboard_img;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux/clipboard_img.rs"]
 mod clipboard_img;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/ctl.rs"]
+mod ctl;
 #[cfg(windows)]
 mod decoder;
 #[cfg(target_os = "linux")]
@@ -59,6 +62,9 @@ mod encoder;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux/encoder.rs"]
 mod encoder;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/fileuri.rs"]
+mod fileuri;
 #[cfg(windows)]
 mod gpu;
 #[cfg(target_os = "linux")]
@@ -74,6 +80,9 @@ mod playback;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux/playback.rs"]
 mod playback;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/portal.rs"]
+mod portal;
 #[cfg(windows)]
 mod prio;
 #[cfg(target_os = "linux")]
@@ -550,6 +559,18 @@ fn list() {
     }
 }
 
+/// `instscreen ctl <cmd...>`: talks to the running instance through its control socket.
+#[cfg(target_os = "linux")]
+fn ctl_main(args: &[String]) -> Result<()> {
+    std::process::exit(ctl::run_cli(args));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ctl_main(_args: &[String]) -> Result<()> {
+    eprintln!("instscreen ctl só está disponível no Linux");
+    std::process::exit(1);
+}
+
 fn main() -> Result<()> {
     let mut raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(i) = raw_args.iter().position(|a| a == "--wait-pid") {
@@ -583,7 +604,14 @@ fn main() -> Result<()> {
         }
         return loadgen::run(args.num("--seconds", 30)? as u64);
     }
+    if args.0.first().map(|s| s.as_str()) == Some("ctl") {
+        return ctl_main(&args.0[1..]);
+    }
     if args.0.is_empty() || args.flag("--gui") {
+        #[cfg(target_os = "linux")]
+        if ctl::forward_to_running(None) {
+            return Ok(());
+        }
         // winit initializes OLE (STA) on this thread itself; capture/encoder threads init their own COM.
         return app::run(None);
     }
@@ -595,6 +623,10 @@ fn main() -> Result<()> {
         } else {
             Some(first.to_string())
         };
+        #[cfg(target_os = "linux")]
+        if ctl::forward_to_running(link.as_deref()) {
+            return Ok(());
+        }
         return app::run(link);
     }
     init_com();

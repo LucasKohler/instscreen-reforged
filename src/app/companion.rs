@@ -231,7 +231,7 @@ impl App {
                     "A página em {origin} pediu permissão para iniciar transmissões de tela e câmera usando o encoder de hardware nativo (zero-copy na GPU) do instScreen."
                 ))
                 .size(13.5)
-                .color(TX),
+                .color(tx()),
             );
             ui.label(muted(
                 "A permissão vale só até você fechar o instScreen. Nenhuma transmissão começa sem você clicar no navegador.",

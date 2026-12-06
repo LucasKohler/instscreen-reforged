@@ -32,6 +32,20 @@ gtk-guard:
     fi
     echo "OK: gtk is not in the Linux dependency graph"
 
+# Installs the desktop entry + icon for the current user (never run by `verify`).
+# Exec points at target/release/instscreen when it exists, else at `instscreen` on PATH.
+install-desktop:
+    #!/usr/bin/env bash
+    set -eu
+    data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    exe=instscreen
+    if [ -x "$PWD/target/release/instscreen" ]; then exe="$PWD/target/release/instscreen"; fi
+    mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps"
+    sed "s|^Exec=instscreen|Exec=$exe|" packaging/linux/instscreen.desktop > "$data/applications/instscreen.desktop"
+    install -m 644 packaging/linux/instscreen.svg "$data/icons/hicolor/scalable/apps/instscreen.svg"
+    if command -v update-desktop-database >/dev/null; then update-desktop-database "$data/applications"; fi
+    echo "installed to $data (Exec=$exe)"
+
 ci-watch:
     gh run watch
 
