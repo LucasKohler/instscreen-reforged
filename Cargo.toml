@@ -71,12 +71,16 @@ libc = "0.2"
 pipewire = { version = "0.10.1", features = ["v0_3_49"] }
 dirs = "6"
 openh264 = "0.9.10"
+openh264-sys2 = { version = "0.9.10", default-features = false }
+gstreamer = { version = "0.25.4", features = ["v1_28"] }
+gstreamer-app = { version = "0.25.2", features = ["v1_28"] }
+gstreamer-video = { version = "0.25.4", features = ["v1_28"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 oo7 = { version = "=0.6.0", default-features = false, features = ["async-std", "native_crypto"] }
 async-io = "2.6"
 async-channel = "2"
 futures-lite = "2.6"
-ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "global_shortcuts", "file_chooser"] }
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "global_shortcuts", "file_chooser", "screencast"] }
 wl-clipboard-rs = "=0.9.5"
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }

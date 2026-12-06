@@ -3,11 +3,13 @@
 //! worker threads call `request_repaint` so a hidden/idle window still wakes up.
 
 use super::{App, Cmd, PickPurpose};
+use crate::capture::{self, Source};
+use crate::config::AudioChoice;
 use crate::ctl::{self, CtlCommand, SharedStatus, StatusSnapshot};
-use crate::portal::{Portal, PortalEvent};
+use crate::portal::{Portal, PortalEvent, PortalStream, ScreencastError};
 use eframe::egui;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,6 +55,8 @@ pub(super) struct LinuxIpc {
     status: SharedStatus,
     status_at: Instant,
     portal: Portal,
+    /// Wakes the UI when a portal ScreenCast answer arrives.
+    ctx: egui::Context,
     portal_rx: Receiver<PortalEvent>,
     pick: Option<(PickPurpose, Receiver<Option<PathBuf>>)>,
     /// Triggers the compositor assigned to our portal shortcuts, `(id, description)`.
@@ -75,6 +79,7 @@ impl LinuxIpc {
             status: early.status,
             status_at: Instant::now() - Duration::from_secs(1),
             portal,
+            ctx: ctx.clone(),
             portal_rx,
             pick: None,
             triggers: vec![],
@@ -181,6 +186,7 @@ impl App {
         for c in cmds {
             self.handle_cmd(ctx, c);
         }
+        self.poll_pending_share(ctx);
     }
 
     /// Opens the portal file chooser (one at a time); the answer lands in `picked_file`.
@@ -209,5 +215,156 @@ impl App {
             }
         }
         self.set_window_visible(ctx, true);
+    }
+}
+
+/// What to do once a deferred share has actually started (or failed).
+pub(super) enum PostStart {
+    /// Copy the new share's link, with an optional toast.
+    CopyLink { toast: Option<String> },
+    /// Answer the browser companion's start request.
+    Companion {
+        before: usize,
+        reply: SyncSender<Result<crate::companion::SessionInfo, String>>,
+    },
+}
+
+/// A share waiting for the portal picker. The UI never blocks on it: `poll_pending_share` checks
+/// the receiver once per frame.
+pub(super) struct PendingShare {
+    rx: Receiver<Result<PortalStream, ScreencastError>>,
+    source: Source,
+    /// True until the call that created it registered its post-start action.
+    fresh: bool,
+    /// Preset / audio / cursor as the caller had set them (the companion and Smart Game Share
+    /// override them temporarily around `start_with_source`).
+    preset: usize,
+    audio: AudioChoice,
+    cursor: bool,
+    posts: Vec<PostStart>,
+}
+
+impl App {
+    /// Linux half of `start_with_source`: asks the portal for the screen / window and returns
+    /// `true` when the start was taken over (request issued, or one is already pending and this
+    /// call is ignored). `false`: nothing to ask the portal for, start synchronously.
+    pub(super) fn begin_portal_share(&mut self, source: &Source) -> bool {
+        if self.pending_share.is_some() {
+            return true;
+        }
+        let Some(l) = &self.linux else { return false };
+        let Some(req) = capture::screencast_request(&self.cfg, source, self.cfg.cursor) else {
+            return false;
+        };
+        capture::clear_portal_stream();
+        let ctx = l.ctx.clone();
+        let rx = crate::portal::start_screencast(req, move || ctx.request_repaint());
+        self.error = None;
+        self.pending_share = Some(PendingShare {
+            rx,
+            source: source.clone(),
+            fresh: true,
+            preset: self.cfg.preset,
+            audio: self.cfg.audio.clone(),
+            cursor: self.cfg.cursor,
+            posts: vec![],
+        });
+        true
+    }
+
+    /// Registers what to do when the pending share finishes. `None`: consumed (the caller must
+    /// not act now). `Some(post)`: nothing is pending, the start was synchronous, act now. A
+    /// duplicate request (button mashing) is dropped; a duplicate companion request is refused.
+    pub(super) fn defer_post(&mut self, post: PostStart) -> Option<PostStart> {
+        let Some(p) = &mut self.pending_share else {
+            return Some(post);
+        };
+        if p.fresh {
+            p.fresh = false;
+            p.posts.push(post);
+        } else if let PostStart::Companion { reply, .. } = post {
+            let _ = reply.send(Err(
+                "Já existe um pedido de transmissão em andamento.".into()
+            ));
+        }
+        None
+    }
+
+    /// Per frame: completes the pending share when the portal answered.
+    pub(super) fn poll_pending_share(&mut self, ctx: &egui::Context) {
+        let answer = match &self.pending_share {
+            None => return,
+            Some(p) => match p.rx.try_recv() {
+                Ok(a) => a,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(ScreencastError::Failed(
+                    "o portal de captura não respondeu".into(),
+                )),
+            },
+        };
+        let Some(p) = self.pending_share.take() else {
+            return;
+        };
+        let stream = match answer {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = match e {
+                    // The user dismissed the picker: back to idle, nothing to report.
+                    ScreencastError::Cancelled => "Seleção de tela cancelada.".to_string(),
+                    other => {
+                        self.error = Some(other.to_string());
+                        self.set_window_visible(ctx, true);
+                        other.to_string()
+                    }
+                };
+                for post in p.posts {
+                    if let PostStart::Companion { reply, .. } = post {
+                        let _ = reply.send(Err(msg.clone()));
+                    }
+                }
+                return;
+            }
+        };
+        capture::absorb_stream(&mut self.cfg, &p.source, &stream);
+        capture::stash_portal_stream(stream);
+        let current = (
+            self.cfg.preset,
+            std::mem::replace(&mut self.cfg.audio, p.audio),
+            self.cfg.cursor,
+        );
+        self.cfg.preset = p.preset;
+        self.cfg.cursor = p.cursor;
+        let before = self.sessions.len();
+        self.start_source_now(p.source);
+        // A start that failed before reaching the pipeline must not leave a stale stream behind.
+        capture::clear_portal_stream();
+        self.cfg.preset = current.0;
+        self.cfg.audio = current.1;
+        self.cfg.cursor = current.2;
+        let started = self.sessions.len() > before;
+        for post in p.posts {
+            match post {
+                PostStart::CopyLink { toast } if started => {
+                    if let Some(link) = self
+                        .sessions
+                        .get(self.cur)
+                        .and_then(|s| s.internet_link.clone())
+                    {
+                        ctx.copy_text(link.clone());
+                        self.copied = Some((link, Instant::now()));
+                        if let Some(t) = toast {
+                            self.toasts.push((t, Instant::now()));
+                        }
+                    }
+                }
+                PostStart::CopyLink { .. } => {}
+                PostStart::Companion { before, reply } => {
+                    self.companion_start_reply(before, reply);
+                }
+            }
+        }
+        if self.error.is_some() {
+            self.set_window_visible(ctx, true);
+        }
     }
 }

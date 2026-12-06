@@ -46,6 +46,10 @@ install-desktop:
     if command -v update-desktop-database >/dev/null; then update-desktop-database "$data/applications"; fi
     echo "installed to $data (Exec=$exe)"
 
+# Live VA-API encoder smoke test (needs a GPU; prints the per-frame size table)
+va-smoke:
+    cargo test --locked va_smoke -- --ignored --nocapture --test-threads=1
+
 ci-watch:
     gh run watch
 
@@ -71,9 +75,9 @@ doctor:
     req "node" node --version
     req "clang (bindgen for pipewire)" clang --version
     req "libpipewire-0.3" pkg-config --exists libpipewire-0.3
-    echo "--- informational, needed from Wave 3 ---"
-    opt "gstreamer-1.0" "needed from Wave 3" pkg-config --exists gstreamer-1.0
-    opt "gst vah264enc" "needed from Wave 3" gst-inspect-1.0 vah264enc
-    opt "vainfo" "needed from Wave 3" vainfo
+    req "gstreamer-1.0 (gstreamer + gst-plugins-base)" pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0
+    echo "--- recommended ---"
+    opt "gst vah264enc (gst-plugin-va)" "sem VA-API: encoder por software" gst-inspect-1.0 vah264enc
+    opt "vainfo" "diagnostico de VA-API" vainfo
     if [ $fail -ne 0 ]; then echo "doctor: a required tool is missing"; exit 1; fi
     echo "doctor: all required tools present"

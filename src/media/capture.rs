@@ -1,6 +1,6 @@
 //! Portable capture types and pure helpers (frame limiter, monitor selection...).
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 use std::sync::atomic::{AtomicI64, Ordering};
 
 /// Platform window identifier: the `HWND` value on Windows (JSON: a number, unchanged).
@@ -61,7 +61,7 @@ pub enum Source {
 impl Source {
     pub fn label(&self) -> String {
         match self {
-            Source::Monitor { index, w, h, .. } => format!("Monitor {} · {w}×{h}", index + 1),
+            Source::Monitor { index, name, w, h } => monitor_label(*index, name, *w, *h),
             Source::Window { title, .. } => title.clone(),
             Source::Webcam { name, .. } => name.clone(),
         }
@@ -93,7 +93,23 @@ pub(crate) fn select_monitor_index(
     (fallback_index < names.len()).then_some(fallback_index)
 }
 
-#[cfg(any(windows, test))] // only the Windows backend (and tests) use this on this OS
+/// Windows: "Monitor 2 · 1920×1080". Linux: the connector ("DP-3 · 1920×1080"), or the portal
+/// placeholder whose screen is chosen in the system picker.
+fn monitor_label(index: usize, name: &str, w: u32, h: u32) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if w == 0 || h == 0 {
+            return "Monitor (escolher no portal)".into();
+        }
+        if !name.is_empty() {
+            return format!("{name} · {w}×{h}");
+        }
+    }
+    let _ = name;
+    format!("Monitor {} · {w}×{h}", index + 1)
+}
+
+#[cfg(any(windows, target_os = "linux", test))] // Windows + Linux capture backends (and tests)
 /// Frame limiter with an accumulator: `due` advances by exactly one interval per accepted frame,
 /// so jittery sources average the target rate instead of snapping to coarser multiples.
 pub(crate) fn limiter_accept(due: &AtomicI64, t: i64, interval: i64) -> bool {

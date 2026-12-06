@@ -141,6 +141,9 @@ pub struct App {
     /// Control socket + portal worker; attached right after construction.
     #[cfg(target_os = "linux")]
     linux: Option<linux_ipc::LinuxIpc>,
+    /// A share waiting for the portal screen picker (Linux).
+    #[cfg(target_os = "linux")]
+    pending_share: Option<linux_ipc::PendingShare>,
     /// Finished portal file pick waiting for its consumer (Linux).
     #[cfg(target_os = "linux")]
     picked_file: Option<(PickPurpose, Option<std::path::PathBuf>)>,
@@ -605,6 +608,8 @@ impl App {
             #[cfg(target_os = "linux")]
             linux: None,
             #[cfg(target_os = "linux")]
+            pending_share: None,
+            #[cfg(target_os = "linux")]
             picked_file: None,
             gpu: None,
             cfg,
@@ -845,6 +850,9 @@ impl App {
                 .or(self.monitors.first())
                 .cloned()
                 .ok_or("Nenhum monitor encontrado.".into()),
+            #[cfg(target_os = "linux")]
+            SourceChoice::Window(_) => Ok(capture::portal_window_source()),
+            #[cfg(windows)]
             SourceChoice::Window(title) => capture::windows_list()
                 .into_iter()
                 .find(|w| matches!(w, Source::Window { title: t, .. } if t == title))
@@ -897,7 +905,17 @@ impl App {
         self.start_with_source(source);
     }
 
+    /// Windows: starts right away. Linux: asks the portal first (without blocking the UI) and
+    /// finishes in `poll_pending_share` once the user picked a screen.
     pub(super) fn start_with_source(&mut self, source: Source) {
+        #[cfg(target_os = "linux")]
+        if self.begin_portal_share(&source) {
+            return;
+        }
+        self.start_source_now(source);
+    }
+
+    pub(super) fn start_source_now(&mut self, source: Source) {
         self.error = None;
         if self.gpu.is_none() {
             match Gpu::new() {
@@ -972,6 +990,15 @@ impl App {
     pub(super) fn start_smart_game(&mut self, ctx: &egui::Context) {
         let Some((src, exe)) = capture::foreground_window() else {
             self.start();
+            #[cfg(target_os = "linux")]
+            if self
+                .defer_post(linux_ipc::PostStart::CopyLink {
+                    toast: Some("Transmissão iniciada e link copiado!".into()),
+                })
+                .is_none()
+            {
+                return;
+            }
             if let Some(link) = self
                 .sessions
                 .get(self.cur)
@@ -993,6 +1020,15 @@ impl App {
         }
         self.start_with_source(src);
         self.cfg.audio = prev_audio;
+        #[cfg(target_os = "linux")]
+        if self
+            .defer_post(linux_ipc::PostStart::CopyLink {
+                toast: Some(format!("Transmitindo \"{label}\" · link copiado!")),
+            })
+            .is_none()
+        {
+            return;
+        }
         if let Some(link) = self
             .sessions
             .get(self.cur)
@@ -1600,6 +1636,13 @@ impl App {
                     self.stop_all();
                 } else {
                     self.start();
+                    #[cfg(target_os = "linux")]
+                    if self
+                        .defer_post(linux_ipc::PostStart::CopyLink { toast: None })
+                        .is_none()
+                    {
+                        return;
+                    }
                     if let Some(link) = self
                         .sessions
                         .get(self.cur)

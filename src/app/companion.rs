@@ -35,6 +35,32 @@ impl App {
         })
     }
 
+    /// Answers a companion start request once the share started (or failed).
+    pub(super) fn companion_start_reply(
+        &mut self,
+        before: usize,
+        reply: std::sync::mpsc::SyncSender<Result<crate::companion::SessionInfo, String>>,
+    ) {
+        if self.sessions.len() > before {
+            let idx = self.sessions.len() - 1;
+            if let Some(info) = self.companion_session_info(idx) {
+                self.toasts.push((
+                    format!("Navegador iniciou: {} (GPU nativa)", info.label),
+                    Instant::now(),
+                ));
+                let _ = reply.send(Ok(info));
+            } else {
+                let _ = reply.send(Err("Sessão não disponível.".into()));
+            }
+        } else {
+            let err = self
+                .error
+                .clone()
+                .unwrap_or_else(|| "Não foi possível iniciar a transmissão.".into());
+            let _ = reply.send(Err(err));
+        }
+    }
+
     pub(super) fn handle_companion(&mut self, ctx: &egui::Context, req: crate::companion::Request) {
         use crate::companion::Request;
         match req {
@@ -176,24 +202,14 @@ impl App {
                 self.cfg.preset = prev_preset;
                 self.cfg.audio = prev_audio;
                 self.cfg.cursor = prev_cursor;
-                if self.sessions.len() > before {
-                    let idx = self.sessions.len() - 1;
-                    if let Some(info) = self.companion_session_info(idx) {
-                        self.toasts.push((
-                            format!("Navegador iniciou: {} (GPU nativa)", info.label),
-                            Instant::now(),
-                        ));
-                        let _ = reply.send(Ok(info));
-                    } else {
-                        let _ = reply.send(Err("Sessão não disponível.".into()));
-                    }
-                } else {
-                    let err = self
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "Não foi possível iniciar a transmissão.".into());
-                    let _ = reply.send(Err(err));
-                }
+                #[cfg(target_os = "linux")]
+                let reply = match self
+                    .defer_post(super::linux_ipc::PostStart::Companion { before, reply })
+                {
+                    Some(super::linux_ipc::PostStart::Companion { reply, .. }) => reply,
+                    _ => return,
+                };
+                self.companion_start_reply(before, reply);
             }
             Request::Stop { req, reply } => {
                 if req.all {

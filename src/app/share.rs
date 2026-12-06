@@ -13,9 +13,38 @@ use crate::config::{AudioChoice, SourceChoice};
 use crate::pipeline::Preset;
 
 impl App {
+    /// True while the portal screen picker is open for a share (Linux only).
+    fn share_pending(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.pending_share.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     /// What the selected source is called, for the preview caption.
     pub(super) fn source_caption(&self) -> (String, String) {
         match &self.cfg.source {
+            #[cfg(target_os = "linux")]
+            SourceChoice::Monitor(i) => match self.monitors.get(*i) {
+                Some(m @ Source::Monitor { w, h, .. }) if *w > 0 => (
+                    m.label().split(" · ").next().unwrap_or_default().into(),
+                    format!("{w}×{h}"),
+                ),
+                _ => (
+                    "Monitor".into(),
+                    "O seletor do sistema pergunta qual tela".into(),
+                ),
+            },
+            #[cfg(target_os = "linux")]
+            SourceChoice::Window(_) => (
+                "Uma janela".into(),
+                "Escolha no seletor do sistema ao iniciar".into(),
+            ),
+            #[cfg(windows)]
             SourceChoice::Monitor(i) => {
                 let sub = match self.monitors.get(*i) {
                     Some(Source::Monitor { w, h, .. }) => {
@@ -25,9 +54,11 @@ impl App {
                 };
                 (format!("Monitor {}", i + 1), sub)
             }
+            #[cfg(windows)]
             SourceChoice::Window(t) if t.is_empty() => {
                 ("Uma janela".into(), "Escolha a janela na lista".into())
             }
+            #[cfg(windows)]
             SourceChoice::Window(t) => ("Uma janela".into(), t.clone()),
             SourceChoice::Webcam(n) if n.is_empty() => {
                 ("Webcam".into(), "Nenhuma encontrada".into())
@@ -71,6 +102,7 @@ impl App {
     }
 
     /// Monitors, a window, the webcam: one row each, plus the window/camera lists.
+    #[cfg(windows)]
     pub(super) fn source_list(&mut self, ui: &mut egui::Ui, id: &str) {
         ui.spacing_mut().item_spacing.y = 2.0;
         for (i, m) in self.monitors.clone().iter().enumerate() {
@@ -116,6 +148,68 @@ impl App {
         }
         self.webcam_choice(ui);
         self.webcam_combo(ui, id);
+    }
+
+    /// Linux: monitors (Hyprland connectors), "one window" (system picker) and the webcam.
+    #[cfg(target_os = "linux")]
+    pub(super) fn source_list(&mut self, ui: &mut egui::Ui, id: &str) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (i, m) in self.monitors.clone().iter().enumerate() {
+            let Source::Monitor { name, w, h, .. } = m else {
+                continue;
+            };
+            let sel = self.cfg.source == SourceChoice::Monitor(i);
+            let (title, mut sub) = if *w == 0 {
+                (
+                    "Monitor (escolher no portal)".to_string(),
+                    "O seletor do sistema pergunta qual tela".to_string(),
+                )
+            } else {
+                (name.clone(), format!("{w}×{h}"))
+            };
+            if crate::capture::has_saved_selection(&self.cfg, m) {
+                sub.push_str(" · seleção salva");
+            }
+            let thumb = match self.thumbs.get(i).and_then(|t| t.as_ref()) {
+                Some(t) => Thumb::Tex(t),
+                None => Thumb::Placeholder(I_MONITOR),
+            };
+            if source_row(ui, sel, &title, &sub, thumb).clicked() {
+                self.cfg.source = SourceChoice::Monitor(i);
+            }
+        }
+        let is_win = matches!(self.cfg.source, SourceChoice::Window(_));
+        let win = crate::capture::portal_window_source();
+        let sub = if crate::capture::has_saved_selection(&self.cfg, &win) {
+            "Só o jogo ou um app · seleção salva"
+        } else {
+            "Só o jogo ou um app · escolha no seletor"
+        };
+        if source_row(
+            ui,
+            is_win,
+            "Uma janela (escolher no seletor)",
+            sub,
+            Thumb::Placeholder(I_WINDOW),
+        )
+        .clicked()
+        {
+            self.cfg.source = SourceChoice::Window("portal".into());
+        }
+        self.webcam_choice(ui);
+        self.webcam_combo(ui, id);
+        let saved =
+            !self.cfg.screencast_tokens.is_empty() || self.cfg.screencast_window_token.is_some();
+        if saved {
+            ui.add_space(6.0);
+            if ghost(ui, "Esquecer seleções salvas", 28.0)
+                .on_hover_text("O seletor do sistema volta a perguntar a tela na próxima vez")
+                .clicked()
+            {
+                crate::capture::forget_selections(&mut self.cfg);
+                self.cfg.save();
+            }
+        }
     }
 
     /// Audio: whole system / specific apps / none, what that means, and the app list.
@@ -351,6 +445,7 @@ impl App {
             )
             .show(ui, |ui| {
                 let more = !self.sessions.is_empty();
+                let pending = self.share_pending();
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 18.0;
                     ui.label(dt("00:00:00", 26.0).color(dim()));
@@ -358,7 +453,9 @@ impl App {
                     ui.allocate_ui(vec2(room, 40.0), |ui| {
                         ui.add(
                             egui::Label::new(muted(
-                                if more {
+                                if pending {
+                                    "Escolha a tela no seletor do sistema…"
+                                } else if more {
                                     "Mais uma tela, com o próprio link: as outras continuam no ar."
                                 } else {
                                     "O vídeo vai direto do seu PC para cada amigo, criptografado."
@@ -369,7 +466,9 @@ impl App {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = if more {
+                        let label = if pending {
+                            "\u{E93E}  Aguardando o seletor…"
+                        } else if more {
                             "\u{E93E}  Transmitir esta também"
                         } else {
                             "\u{E93E}  Iniciar transmissão"

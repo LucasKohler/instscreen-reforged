@@ -70,6 +70,9 @@ mod gpu;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux/gpu.rs"]
 mod gpu;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/gst.rs"]
+mod gst;
 #[cfg(windows)]
 mod pipeline;
 #[cfg(target_os = "linux")]
@@ -143,6 +146,11 @@ fn init_com() {
 }
 
 fn pick_source(a: &Args) -> Result<Source> {
+    // Linux: windows are chosen in the portal picker, not by title.
+    #[cfg(target_os = "linux")]
+    if a.get("--window").is_some() {
+        return Ok(capture::portal_window_source());
+    }
     if let Some(title) = a.get("--window") {
         return capture::windows_list()
             .into_iter()

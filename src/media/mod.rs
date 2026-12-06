@@ -11,9 +11,13 @@ pub mod encoder;
 #[cfg(target_os = "linux")]
 pub mod frames;
 pub mod gpu;
+#[cfg(target_os = "linux")]
+pub mod h264;
 pub mod pipeline;
 pub mod playback;
 #[cfg(target_os = "linux")]
 pub mod pwmatch;
 pub mod thumb;
+#[cfg(target_os = "linux")]
+pub mod venc;
 pub mod webcam;

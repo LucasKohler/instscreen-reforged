@@ -85,6 +85,12 @@ pub struct AppConfig {
     /// Linux: follow the live Omarchy theme (off = the classic "Sala de Controle" palette).
     /// Kept on Windows too so a config file moves between systems unchanged; unused there.
     pub follow_omarchy_theme: bool,
+    /// Linux: portal ScreenCast restore tokens of saved monitor picks, by connector name
+    /// ("DP-3"; "portal" when the monitor is unknown). Rotated after every successful start.
+    /// Kept on Windows too so a config file moves between systems unchanged; unused there.
+    pub screencast_tokens: std::collections::BTreeMap<String, String>,
+    /// Linux: restore token of the last "one window" pick. Unused on Windows.
+    pub screencast_window_token: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -129,6 +135,8 @@ impl Default for AppConfig {
             mic_gain: 1.0,
             saved_servers: vec![],
             follow_omarchy_theme: cfg!(target_os = "linux"),
+            screencast_tokens: Default::default(),
+            screencast_window_token: None,
         }
     }
 }
@@ -289,6 +297,23 @@ mod tests {
         // A config written before the field existed gets the platform default.
         let old = AppConfig::parse(r#"{"preset":1}"#).unwrap();
         assert_eq!(old.follow_omarchy_theme, cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn screencast_tokens_roundtrip_and_old_config() {
+        let mut c = AppConfig::default();
+        c.screencast_tokens.insert("DP-3".into(), "tok-a".into());
+        c.screencast_window_token = Some("tok-w".into());
+        let back = AppConfig::parse(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(
+            back.screencast_tokens.get("DP-3").map(String::as_str),
+            Some("tok-a")
+        );
+        assert_eq!(back.screencast_window_token.as_deref(), Some("tok-w"));
+        // A config written before the fields existed loads with them empty.
+        let old = AppConfig::parse(r#"{"preset":1,"cursor":false}"#).unwrap();
+        assert!(old.screencast_tokens.is_empty());
+        assert!(old.screencast_window_token.is_none());
     }
 
     #[test]
