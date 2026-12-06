@@ -226,45 +226,22 @@ fn base_visuals() -> egui::Visuals {
     }
 }
 
-// Segoe Fluent Icons / MDL2 Assets code points (Windows icon font). Linux has no such font:
-// the same icons use glyphs shipped in egui's default fonts (Noto Emoji / emoji-icon-font),
-// and `gl()` maps every other Segoe code point used in the UI the same way.
-#[cfg(windows)]
-mod ic {
-    pub(in crate::app) const BROADCAST: &str = "\u{E93E}";
-    pub(in crate::app) const MONITOR: &str = "\u{E7F4}";
-    pub(in crate::app) const WINDOW: &str = "\u{E737}";
-    pub(in crate::app) const WEBCAM: &str = "\u{E8B8}";
-    pub(in crate::app) const LOCK: &str = "\u{E72E}";
-    pub(in crate::app) const BOLT: &str = "\u{E945}";
-    pub(in crate::app) const FULL: &str = "\u{E740}";
-    pub(in crate::app) const WARN: &str = "\u{E7BA}";
-    pub(in crate::app) const MIC: &str = "\u{E720}";
-    pub(in crate::app) const MUTED: &str = "\u{E74F}";
-}
+// Segoe Fluent Icons / MDL2 Assets code points (Windows icon font). On Linux, `gl()` / `rich()`
+// translate every Segoe PUA code point into crisp Nerd Font glyphs (installed on Omarchy) when
+// available, falling back to guaranteed BMP symbols covered by egui's bundled fonts.
+pub(super) const I_BROADCAST: &str = "\u{E93E}";
+pub(super) const I_MONITOR: &str = "\u{E7F4}";
+pub(super) const I_WINDOW: &str = "\u{E737}";
+pub(super) const I_WEBCAM: &str = "\u{E8B8}";
+pub(super) const I_LOCK: &str = "\u{E72E}";
+pub(super) const I_BOLT: &str = "\u{E945}";
+pub(super) const I_FULL: &str = "\u{E740}";
+pub(super) const I_WARN: &str = "\u{E7BA}";
+pub(super) const I_MIC: &str = "\u{E720}";
+pub(super) const I_MUTED: &str = "\u{E74F}";
+
 #[cfg(target_os = "linux")]
-mod ic {
-    pub(in crate::app) const BROADCAST: &str = "\u{1F4E1}";
-    pub(in crate::app) const MONITOR: &str = "\u{1F5A5}";
-    pub(in crate::app) const WINDOW: &str = "\u{1F5D7}";
-    pub(in crate::app) const WEBCAM: &str = "\u{1F4F7}";
-    pub(in crate::app) const LOCK: &str = "\u{1F512}";
-    pub(in crate::app) const BOLT: &str = "\u{26A1}";
-    pub(in crate::app) const FULL: &str = "\u{26F6}";
-    pub(in crate::app) const WARN: &str = "\u{26A0}";
-    pub(in crate::app) const MIC: &str = "\u{1F3A4}";
-    pub(in crate::app) const MUTED: &str = "\u{1F507}";
-}
-pub(super) const I_BROADCAST: &str = ic::BROADCAST;
-pub(super) const I_MONITOR: &str = ic::MONITOR;
-pub(super) const I_WINDOW: &str = ic::WINDOW;
-pub(super) const I_WEBCAM: &str = ic::WEBCAM;
-pub(super) const I_LOCK: &str = ic::LOCK;
-pub(super) const I_BOLT: &str = ic::BOLT;
-pub(super) const I_FULL: &str = ic::FULL;
-pub(super) const I_WARN: &str = ic::WARN;
-pub(super) const I_MIC: &str = ic::MIC;
-pub(super) const I_MUTED: &str = ic::MUTED;
+static HAS_NERD_FONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Segoe icon text as drawable text: identity on Windows (the icon font is loaded there).
 #[cfg(windows)]
@@ -296,55 +273,109 @@ fn icon_glyph(c: char) -> char {
 
 #[cfg(target_os = "linux")]
 fn icon_glyph(c: char) -> char {
+    if HAS_NERD_FONT.load(std::sync::atomic::Ordering::Relaxed) {
+        return match c {
+            '\u{E93E}' => '\u{F09E}', // broadcast waves (nf-fa-rss)
+            '\u{E8BD}' => '\u{F075}', // chat
+            '\u{E8C8}' => '\u{F0C5}', // copy
+            '\u{E8A7}' => '\u{F08E}', // open in new window
+            '\u{E890}' => '\u{F06E}', // view
+            '\u{E774}' => '\u{F0AC}', // globe
+            '\u{E737}' => '\u{F2D0}', // window
+            '\u{E71B}' => '\u{F0C1}', // link
+            '\u{E71A}' => '\u{F04D}', // stop
+            '\u{EB9F}' => '\u{F03E}', // picture
+            '\u{E9D9}' => '\u{F080}', // stats
+            '\u{E76E}' => '\u{F118}', // react
+            '\u{E73F}' => '\u{F066}', // leave full screen
+            '\u{E716}' => '\u{F0C0}', // people
+            '\u{E70F}' => '\u{F044}', // edit
+            '\u{ED1A}' => '\u{F070}', // hide
+            '\u{E945}' => '\u{F0E7}', // bolt
+            '\u{E8D6}' => '\u{F028}', // test voice
+            '\u{E8B8}' => '\u{F03D}', // webcam
+            '\u{E8A5}' => '\u{F15B}', // document
+            '\u{E898}' => '\u{F062}', // up
+            '\u{E896}' => '\u{F019}', // download
+            '\u{E7FC}' => '\u{F11B}', // game
+            '\u{E7F6}' => '\u{F028}', // sound on (not deafened)
+            '\u{E7F4}' => '\u{F108}', // monitor
+            '\u{E7E8}' => '\u{F011}', // power / leave
+            '\u{E7BA}' => '\u{F071}', // warning
+            '\u{E786}' => '\u{F008}', // clip
+            '\u{E77B}' => '\u{F007}', // contact
+            '\u{E778}' => '\u{F095}', // hang up
+            '\u{E769}' => '\u{F04C}', // pause
+            '\u{E74D}' => '\u{F1F8}', // delete
+            '\u{E72E}' => '\u{F023}', // lock
+            '\u{E72B}' => '\u{F060}', // back
+            '\u{E723}' => '\u{F0C6}', // attach
+            '\u{E720}' => '\u{F130}', // microphone
+            '\u{E712}' => '\u{F141}', // more
+            '\u{E70D}' => '\u{F078}', // chevron down
+            '\u{E767}' => '\u{F028}', // volume
+            '\u{E74F}' => '\u{F131}', // muted
+            '\u{E711}' => '\u{F00D}', // close
+            '\u{E768}' => '\u{F04B}', // play
+            '\u{E80A}' => '\u{F00A}', // grid
+            '\u{E72C}' => '\u{F021}', // refresh
+            '\u{E710}' => '\u{F067}', // add
+            '\u{E740}' => '\u{F065}', // full screen
+            '\u{E73E}' => '\u{F00C}', // check
+            '\u{E713}' => '\u{F013}', // settings
+            other => other,
+        };
+    }
+    // Fallback when no Nerd Font is installed: guaranteed BMP symbols in egui's bundled fonts.
     match c {
-        '\u{E93E}' => '\u{1F4E1}', // broadcast
-        '\u{E8BD}' => '\u{1F4AC}', // chat
-        '\u{E8C8}' => '\u{1F4CB}', // copy
-        '\u{E8A7}' => '\u{2197}',  // open in new window
-        '\u{E890}' => '\u{1F441}', // view
-        '\u{E774}' => '\u{1F310}', // globe
-        '\u{E737}' => '\u{1F5D7}', // window
-        '\u{E71B}' => '\u{1F517}', // link
-        '\u{E71A}' => '\u{23F9}',  // stop
-        '\u{EB9F}' => '\u{1F5BC}', // picture
-        '\u{E9D9}' => '\u{1F4CA}', // stats
-        '\u{E76E}' => '\u{263A}',  // react
-        '\u{E73F}' => '\u{2B1C}',  // leave full screen
-        '\u{E716}' => '\u{1F465}', // people
-        '\u{E70F}' => '\u{270F}',  // edit
-        '\u{ED1A}' => '\u{1F6AB}', // hide
-        '\u{E945}' => '\u{26A1}',  // bolt
-        '\u{E8D6}' => '\u{1F50A}', // test voice
-        '\u{E8B8}' => '\u{1F4F7}', // webcam
-        '\u{E8A5}' => '\u{1F4C4}', // document
-        '\u{E898}' => '\u{2B06}',  // up
-        '\u{E896}' => '\u{2B07}',  // download
-        '\u{E7FC}' => '\u{1F3AE}', // game
-        '\u{E7F6}' => '\u{1F508}', // sound on (not deafened)
-        '\u{E7F4}' => '\u{1F5A5}', // monitor
-        '\u{E7E8}' => '\u{2716}',  // power / leave
-        '\u{E7BA}' => '\u{26A0}',  // warning
-        '\u{E786}' => '\u{1F3AC}', // clip
-        '\u{E77B}' => '\u{1F464}', // contact
-        '\u{E778}' => '\u{260E}',  // hang up
-        '\u{E769}' => '\u{23F8}',  // pause
-        '\u{E74D}' => '\u{1F5D1}', // delete
-        '\u{E72E}' => '\u{1F512}', // lock
-        '\u{E72B}' => '\u{2B05}',  // back
-        '\u{E723}' => '\u{1F4CE}', // attach
-        '\u{E720}' => '\u{1F3A4}', // microphone
-        '\u{E712}' => '\u{2026}',  // more
-        '\u{E70D}' => '\u{23F7}',  // chevron down
-        '\u{E767}' => '\u{1F50A}', // volume
-        '\u{E74F}' => '\u{1F507}', // muted
-        '\u{E711}' => '\u{2716}',  // close
-        '\u{E768}' => '\u{25B6}',  // play
-        '\u{E80A}' => '\u{229E}',  // grid
-        '\u{E72C}' => '\u{1F504}', // refresh
-        '\u{E710}' => '\u{2795}',  // add
-        '\u{E740}' => '\u{26F6}',  // full screen
-        '\u{E73E}' => '\u{2714}',  // check
-        '\u{E713}' => '\u{2699}',  // settings
+        '\u{E93E}' => '\u{25C9}', // broadcast (fisheye)
+        '\u{E8BD}' => '\u{2709}', // chat
+        '\u{E8C8}' => '\u{2398}', // copy
+        '\u{E8A7}' => '\u{2197}', // open in new window
+        '\u{E890}' => '\u{25CE}', // view
+        '\u{E774}' => '\u{25CF}', // globe
+        '\u{E737}' => '\u{25A3}', // window
+        '\u{E71B}' => '\u{221E}', // link
+        '\u{E71A}' => '\u{25A0}', // stop
+        '\u{EB9F}' => '\u{25A3}', // picture
+        '\u{E9D9}' => '\u{2261}', // stats
+        '\u{E76E}' => '\u{263A}', // react
+        '\u{E73F}' => '\u{25A2}', // leave full screen
+        '\u{E716}' => '\u{25CF}', // people
+        '\u{E70F}' => '\u{270E}', // edit
+        '\u{ED1A}' => '\u{2298}', // hide
+        '\u{E945}' => '\u{26A1}', // bolt
+        '\u{E8D6}' => '\u{266A}', // test voice
+        '\u{E8B8}' => '\u{25CE}', // webcam
+        '\u{E8A5}' => '\u{25A4}', // document
+        '\u{E898}' => '\u{2191}', // up
+        '\u{E896}' => '\u{2193}', // download
+        '\u{E7FC}' => '\u{25C6}', // game
+        '\u{E7F6}' => '\u{266A}', // sound on
+        '\u{E7F4}' => '\u{25A2}', // monitor
+        '\u{E7E8}' => '\u{2715}', // power / leave
+        '\u{E7BA}' => '\u{26A0}', // warning
+        '\u{E786}' => '\u{25B6}', // clip
+        '\u{E77B}' => '\u{25CF}', // contact
+        '\u{E778}' => '\u{260E}', // hang up
+        '\u{E769}' => '\u{23F8}', // pause
+        '\u{E74D}' => '\u{2715}', // delete
+        '\u{E72E}' => '\u{25A0}', // lock
+        '\u{E72B}' => '\u{2190}', // back
+        '\u{E723}' => '\u{2295}', // attach
+        '\u{E720}' => '\u{25CF}', // microphone
+        '\u{E712}' => '\u{2026}', // more
+        '\u{E70D}' => '\u{25BE}', // chevron down
+        '\u{E767}' => '\u{266A}', // volume
+        '\u{E74F}' => '\u{2715}', // muted
+        '\u{E711}' => '\u{2715}', // close
+        '\u{E768}' => '\u{25B6}', // play
+        '\u{E80A}' => '\u{229E}', // grid
+        '\u{E72C}' => '\u{21BB}', // refresh
+        '\u{E710}' => '+',        // add
+        '\u{E740}' => '\u{26F6}', // full screen
+        '\u{E73E}' => '\u{2713}', // check
+        '\u{E713}' => '\u{2699}', // settings
         other => other,
     }
 }
@@ -441,38 +472,82 @@ fn system_fonts(f: &mut egui::FontDefinitions) -> (bool, bool) {
     (mono, icon)
 }
 
-/// Linux: a system monospace font (`fc-match monospace`, else well-known paths). There is no
-/// Segoe icon font; icons use glyphs from egui's bundled fonts (see `gl`), so `icon` is false.
+/// Linux: loads a system monospace font and (when present, e.g. on Omarchy) a Nerd Font for
+/// monochrome vector UI icons so `icon()` / `rich()` / `gl()` never show missing-glyph boxes.
 #[cfg(target_os = "linux")]
 fn system_fonts(f: &mut egui::FontDefinitions) -> (bool, bool) {
-    let from_fc = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}", "monospace"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| std::path::PathBuf::from(s.trim()));
-    let known = [
-        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
-        "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    ]
-    .map(std::path::PathBuf::from);
-    // egui can only parse .ttf/.otf (not .ttc/.pcf): skip whatever else fc-match picked.
+    let fc_path = |pattern: &str| {
+        std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", pattern])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| std::path::PathBuf::from(s.trim()))
+    };
+    // egui can only parse .ttf/.otf (not .ttc/.pcf/.woff2): skip whatever else fc-match picked.
     let usable = |p: &std::path::PathBuf| {
         p.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf"))
     };
-    for path in from_fc.into_iter().chain(known).filter(usable) {
-        if let Ok(b) = std::fs::read(path) {
-            f.font_data
-                .insert("mono".into(), Arc::new(egui::FontData::from_owned(b)));
-            return (true, false);
+    let nerd_known = [
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+        "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Regular.ttf",
+        "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf",
+        "/usr/share/fonts/TTF/MesloLGSNerdFont-Regular.ttf",
+        "/usr/share/fonts/TTF/FiraCodeNerdFont-Regular.ttf",
+    ]
+    .map(std::path::PathBuf::from);
+    let mono_known = [
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+        "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    ]
+    .map(std::path::PathBuf::from);
+
+    let mono_fc = fc_path("monospace");
+    let mut mono_loaded = false;
+    let mut icon_loaded = false;
+    let mut mono_bytes_if_nerd: Option<Arc<egui::FontData>> = None;
+
+    for path in mono_fc.into_iter().chain(mono_known).filter(usable) {
+        if let Ok(b) = std::fs::read(&path) {
+            let data = Arc::new(egui::FontData::from_owned(b));
+            let is_nerd = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("NerdFont"));
+            if is_nerd {
+                mono_bytes_if_nerd = Some(data.clone());
+            }
+            f.font_data.insert("mono".into(), data);
+            mono_loaded = true;
+            break;
         }
     }
-    (false, false)
+
+    if let Some(data) = mono_bytes_if_nerd {
+        f.font_data.insert("icons".into(), data);
+        icon_loaded = true;
+    } else {
+        let nerd_fc = fc_path("JetBrainsMono Nerd Font").filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("NerdFont"))
+        });
+        for path in nerd_fc.into_iter().chain(nerd_known).filter(usable) {
+            if let Ok(b) = std::fs::read(&path) {
+                f.font_data
+                    .insert("icons".into(), Arc::new(egui::FontData::from_owned(b)));
+                icon_loaded = true;
+                break;
+            }
+        }
+    }
+    HAS_NERD_FONT.store(icon_loaded, std::sync::atomic::Ordering::Relaxed);
+    (mono_loaded, icon_loaded)
 }
 
 /// Archivo (bundled, OFL) for text, its SemiExpanded Bold for titles and numbers; Consolas and
@@ -516,6 +591,17 @@ pub(super) fn fonts(ctx: &egui::Context) {
     let mut ic = base.clone();
     if icon {
         ic.insert(0, "icons".into());
+        #[cfg(target_os = "linux")]
+        {
+            // Also register Nerd Font as fallback in Proportional and semibold so direct `gl(...)`
+            // labels render icons crisply without missing-glyph boxes.
+            if let Some(prop) = f.families.get_mut(&FontFamily::Proportional) {
+                prop.push("icons".into());
+            }
+            if let Some(sb_fam) = f.families.get_mut(&FontFamily::Name("sb".into())) {
+                sb_fam.push("icons".into());
+            }
+        }
     }
     f.families.insert(FontFamily::Name("icons".into()), ic);
     ctx.set_fonts(f);
