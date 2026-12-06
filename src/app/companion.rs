@@ -29,7 +29,7 @@ impl App {
             lan_links: s.lan_links.clone(),
             viewers: s.hub.len(),
             out_size: s.out_size,
-            encoder: s.encoder_name.clone(),
+            encoder: s.encoder_label(),
             fps: snap.fps_encoded as f32,
             kbps: snap.target_kbps,
         })

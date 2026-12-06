@@ -76,7 +76,10 @@ doctor:
     req "clang (bindgen for pipewire)" clang --version
     req "libpipewire-0.3" pkg-config --exists libpipewire-0.3
     req "gstreamer-1.0 (gstreamer + gst-plugins-base)" pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0
+    req "gst-plugins-good (qtdemux, mp4mux, v4l2src)" bash -c 'for e in qtdemux mp4mux v4l2src; do gst-inspect-1.0 "$e" || exit 1; done'
+    req "gst-plugins-bad-libs (h264parse)" gst-inspect-1.0 h264parse
     echo "--- recommended ---"
+    opt "gst-libav (avdec_h264)" "clipes com outros codecs" gst-inspect-1.0 avdec_h264
     opt "gst vah264enc (gst-plugin-va)" "sem VA-API: encoder por software" gst-inspect-1.0 vah264enc
     opt "vainfo" "diagnostico de VA-API" vainfo
     if [ $fail -ne 0 ]; then echo "doctor: a required tool is missing"; exit 1; fi

@@ -27,6 +27,16 @@ impl Backend {
     }
 }
 
+/// The engine actually producing frames: a VA-API encoder that gave up at runtime has been
+/// replaced by OpenH264 (`fell_back`), so labels must say so.
+pub fn effective_backend(started: Backend, fell_back: bool) -> Backend {
+    if fell_back {
+        Backend::OpenH264
+    } else {
+        started
+    }
+}
+
 /// `INSTSCREEN_ENCODER` override.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Override {
@@ -438,6 +448,23 @@ mod tests {
         assert!(s.contains("profile=constrained-baseline,stream-format=byte-stream,alignment=au"));
         assert!(s.contains("is-live=true format=time block=false"));
         assert!(s.contains("appsink name=out sync=false max-buffers=4 drop=false"));
+    }
+
+    #[test]
+    fn effective_backend_follows_runtime_fallback() {
+        let va = Backend::VaApi {
+            element: "vah264enc",
+        };
+        assert_eq!(effective_backend(va, false), va);
+        assert_eq!(effective_backend(va, true), Backend::OpenH264);
+        assert_eq!(
+            effective_backend(Backend::OpenH264, true),
+            Backend::OpenH264
+        );
+        assert_eq!(
+            effective_backend(va, true).display_name(),
+            "OpenH264 (software)"
+        );
     }
 
     #[test]

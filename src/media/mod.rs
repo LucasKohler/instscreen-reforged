@@ -19,5 +19,7 @@ pub mod playback;
 pub mod pwmatch;
 pub mod thumb;
 #[cfg(target_os = "linux")]
+pub mod vdec;
+#[cfg(target_os = "linux")]
 pub mod venc;
 pub mod webcam;

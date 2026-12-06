@@ -55,8 +55,6 @@ pub(super) struct LinuxIpc {
     status: SharedStatus,
     status_at: Instant,
     portal: Portal,
-    /// Wakes the UI when a portal ScreenCast answer arrives.
-    ctx: egui::Context,
     portal_rx: Receiver<PortalEvent>,
     pick: Option<(PickPurpose, Receiver<Option<PathBuf>>)>,
     /// Triggers the compositor assigned to our portal shortcuts, `(id, description)`.
@@ -79,7 +77,6 @@ impl LinuxIpc {
             status: early.status,
             status_at: Instant::now() - Duration::from_secs(1),
             portal,
-            ctx: ctx.clone(),
             portal_rx,
             pick: None,
             triggers: vec![],
@@ -252,12 +249,11 @@ impl App {
         if self.pending_share.is_some() {
             return true;
         }
-        let Some(l) = &self.linux else { return false };
         let Some(req) = capture::screencast_request(&self.cfg, source, self.cfg.cursor) else {
             return false;
         };
         capture::clear_portal_stream();
-        let ctx = l.ctx.clone();
+        let ctx = self.repaint_ctx.clone();
         let rx = crate::portal::start_screencast(req, move || ctx.request_repaint());
         self.error = None;
         self.pending_share = Some(PendingShare {

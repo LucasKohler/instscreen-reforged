@@ -284,6 +284,18 @@ impl Session {
         })
     }
 
+    /// Label of the encoder in use. On Linux it follows a runtime VA-API -> OpenH264 fallback;
+    /// on Windows it is the name chosen at start.
+    pub fn encoder_label(&self) -> String {
+        #[cfg(target_os = "linux")]
+        if let Ok(g) = self.pipeline.lock()
+            && let Some(p) = g.as_ref()
+        {
+            return p.encoder.display_name();
+        }
+        self.encoder_name.clone()
+    }
+
     pub fn set_cursor(&self, on: bool) {
         if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
             p.set_cursor(on);

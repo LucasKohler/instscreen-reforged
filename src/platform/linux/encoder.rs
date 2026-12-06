@@ -19,7 +19,7 @@ use crate::gst::{Frame, gst_init};
 use crate::media::h264::{is_constrained_baseline, parse_sps_profile};
 use crate::media::venc::{
     Availability, BITRATE_GATE_MS, BitrateGate, I420, Override, PtsMap, backend_chain,
-    nv12_to_i420, select_backend, va_launch_string,
+    effective_backend, nv12_to_i420, select_backend, va_launch_string,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use gstreamer as gst;
@@ -67,8 +67,9 @@ pub struct Encoder {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     backend: Backend,
-    /// Raised by the worker when a VA-API encoder fell back to OpenH264 at runtime. `name` and
-    /// `backend()` keep describing the engine chosen at start.
+    /// Raised by the worker when a VA-API encoder fell back to OpenH264 at runtime. `name` keeps
+    /// the engine chosen at start (API parity with Windows); `backend()` and `display_name()`
+    /// report the live one.
     soft: Arc<AtomicBool>,
     pub name: String,
     pub dropped: Arc<AtomicU64>,
@@ -166,8 +167,15 @@ impl Encoder {
         })
     }
 
+    /// The engine currently producing frames (OpenH264 after a runtime fallback).
     pub fn backend(&self) -> Backend {
-        self.backend
+        effective_backend(self.backend, self.soft.load(Acquire))
+    }
+
+    /// Label of the live engine, for the UI and the companion (unlike `name`, it follows a
+    /// runtime VA-API -> OpenH264 fallback).
+    pub fn display_name(&self) -> String {
+        self.backend().display_name()
     }
 
     /// True once a VA-API encoder gave up and the worker switched to OpenH264: the capture then
@@ -738,7 +746,8 @@ mod tests {
         let (enc, rx) = start_soft(W, H, 8_000_000);
         assert_eq!(enc.backend(), Backend::OpenH264);
         assert_eq!(enc.name, "OpenH264 (software)");
-        let mut dec = Decoder::new().expect("decoder");
+        let mut dec =
+            Decoder::with_override(crate::media::vdec::DecOverride::OpenH264).expect("decoder");
         let mut decoded = 0;
         let mut keys = 0;
         for i in 0..10u32 {
@@ -790,7 +799,8 @@ mod tests {
     #[test]
     fn set_bitrate_in_place_keeps_stream_decodable_without_idr() {
         let (enc, rx) = start_soft(W, H, 4_000_000);
-        let mut dec = Decoder::new().expect("decoder");
+        let mut dec =
+            Decoder::with_override(crate::media::vdec::DecOverride::OpenH264).expect("decoder");
         let mut keys = Vec::new();
         for i in 0..10u32 {
             if i == 4 {
@@ -829,6 +839,21 @@ mod tests {
         // Whatever the machine has, a probe never panics and names a coherent backend.
         let b = probe_backend();
         assert!(b.display_name().contains("H.264") || b == Backend::OpenH264);
+    }
+
+    /// Live GPU test: the label follows the runtime fallback flag the worker raises.
+    #[test]
+    #[ignore = "needs a VA-API GPU"]
+    fn va_smoke_runtime_fallback_label() {
+        gst_init().expect("gst init");
+        let enc =
+            Encoder::start_with(Override::Vaapi, cfg(W, H, 1_000_000), |_| {}).expect("start");
+        assert!(matches!(enc.backend(), Backend::VaApi { .. }));
+        assert!(enc.display_name().starts_with("VA-API H.264"));
+        enc.soft.store(true, Release); // what the worker does when VA gives up
+        assert_eq!(enc.backend(), Backend::OpenH264);
+        assert_eq!(enc.display_name(), "OpenH264 (software)");
+        assert!(enc.name.starts_with("VA-API"), "start-time name is kept");
     }
 
     #[test]

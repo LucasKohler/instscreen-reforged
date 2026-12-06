@@ -329,6 +329,7 @@ pub fn source_size(src: &Source) -> Result<(u32, u32)> {
         return Ok(wh);
     }
     match src {
+        Source::Webcam { link, .. } => crate::webcam::size(link),
         Source::Monitor { w, h, .. } if *w > 0 && *h > 0 => Ok((*w, *h)),
         _ => bail!("o tamanho da tela só é conhecido depois que o portal liberar a captura"),
     }
@@ -492,12 +493,16 @@ pub(crate) fn acquire_stream(src: &Source, cursor: bool) -> Result<Option<Portal
     if test_source::size(src).is_some() {
         return Ok(None);
     }
+    // A webcam needs no portal: V4L2 is opened directly.
+    if matches!(src, Source::Webcam { .. }) {
+        return Ok(None);
+    }
     if let Some(s) = take_portal_stream() {
         return Ok(Some(s));
     }
     let mut cfg = AppConfig::load();
     let Some(req) = screencast_request(&cfg, src, cursor) else {
-        bail!("a webcam ainda não é suportada no Linux");
+        bail!("esta fonte não pode ser capturada pelo portal");
     };
     eprintln!("[capture] aguardando o seletor de tela do portal...");
     let stream = crate::portal::start_screencast(req, || {})
@@ -696,6 +701,8 @@ fn bus_loop(shared: &Shared, closed: &AtomicBool, soft: &AtomicBool) {
 pub struct Capture {
     pub closed: Arc<AtomicBool>,
     inner: Option<Inner>,
+    /// Webcam source: V4L2 stream (no portal session).
+    cam: Option<crate::webcam::Cam>,
     #[cfg(test)]
     _test: Option<test_source::TestCapture>,
 }
@@ -712,7 +719,7 @@ impl Capture {
     /// `stream`: the portal stream from [`acquire_stream`] (`None` only for the test source).
     /// `soft`: raised by the encoder when it fell back to OpenH264 (VA frames are then useless).
     pub fn start(
-        _gpu: &Gpu,
+        gpu: &Gpu,
         src: &Source,
         fps: u32,
         target: CaptureTarget,
@@ -733,10 +740,22 @@ impl Capture {
             return Ok(Self {
                 closed: Arc::new(AtomicBool::new(false)),
                 inner: None,
+                cam: None,
                 _test: Some(t),
             });
         }
-        let _ = src;
+        if let Source::Webcam { link, .. } = src {
+            let closed = Arc::new(AtomicBool::new(false));
+            let cam =
+                crate::webcam::Cam::start(gpu, link, fps, target, soft, on_frame, closed.clone())?;
+            return Ok(Self {
+                closed,
+                inner: None,
+                cam: Some(cam),
+                #[cfg(test)]
+                _test: None,
+            });
+        }
         let stream = stream.ok_or_else(|| anyhow!("sem fluxo do portal para capturar"))?;
         gst_init()?;
         let shared = Arc::new(Shared {
@@ -782,12 +801,16 @@ impl Capture {
                 bus: Some(bus),
                 stream: Some(stream),
             }),
+            cam: None,
             #[cfg(test)]
             _test: None,
         })
     }
 
     pub fn set_fps(&self, fps: u32) {
+        if let Some(c) = &self.cam {
+            c.set_fps(fps);
+        }
         if let Some(i) = &self.inner {
             i.shared.interval.store(interval_100ns(fps), Relaxed);
         }
@@ -798,7 +821,7 @@ impl Capture {
     pub fn set_cursor(&self, _on: bool) {}
 }
 
-fn interval_100ns(fps: u32) -> i64 {
+pub(crate) fn interval_100ns(fps: u32) -> i64 {
     10_000_000 / i64::from(fps.max(1))
 }
 

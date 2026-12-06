@@ -570,6 +570,12 @@ fn list() {
     }
     #[cfg(target_os = "linux")]
     {
+        println!("Webcams:");
+        for s in webcam::list() {
+            if let capture::Source::Webcam { name, link } = &s {
+                println!("  {link}   {name}");
+            }
+        }
         println!("Microfones:");
         for (id, name) in audio::endpoints(false) {
             println!("  {id}   {name}");

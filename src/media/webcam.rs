@@ -1,7 +1,7 @@
 //! Portable webcam mode selection.
 
 /// Picks the largest webcam mode up to 1080p (then highest fps), or the smallest mode if all exceed 1080p.
-#[cfg(any(windows, test))] // only the Windows backend (and tests) use this on this OS
+#[cfg(any(windows, target_os = "linux", test))] // Windows + Linux backends (and tests)
 pub(crate) fn pick_best_mode(modes: &[(u64, u32)]) -> Option<usize> {
     let mut best_hd: Option<((u64, u32), usize)> = None;
     let mut smallest: Option<((u64, u32), usize)> = None;

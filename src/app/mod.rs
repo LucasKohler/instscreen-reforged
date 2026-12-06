@@ -144,6 +144,10 @@ pub struct App {
     /// A share waiting for the portal screen picker (Linux).
     #[cfg(target_os = "linux")]
     pending_share: Option<linux_ipc::PendingShare>,
+    /// Always available (unlike `linux`, attached after `new` returns): wakes the UI when the
+    /// portal screen picker answers.
+    #[cfg(target_os = "linux")]
+    repaint_ctx: egui::Context,
     /// Finished portal file pick waiting for its consumer (Linux).
     #[cfg(target_os = "linux")]
     picked_file: Option<(PickPurpose, Option<std::path::PathBuf>)>,
@@ -609,6 +613,8 @@ impl App {
             linux: None,
             #[cfg(target_os = "linux")]
             pending_share: None,
+            #[cfg(target_os = "linux")]
+            repaint_ctx: cc.egui_ctx.clone(),
             #[cfg(target_os = "linux")]
             picked_file: None,
             gpu: None,

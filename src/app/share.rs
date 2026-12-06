@@ -681,7 +681,7 @@ impl App {
             *s.hub.max_peers.lock().unwrap(),
             s.started,
             s.out_size,
-            s.encoder_name.clone(),
+            s.encoder_label(),
         );
         egui::Panel::bottom("live-actions")
             .resizable(false)
