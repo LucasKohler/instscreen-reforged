@@ -1,4 +1,5 @@
 User-agent: *
 Allow: /
+Disallow: /servidor.html
 
 Sitemap: https://instscreen.com.br/sitemap.xml

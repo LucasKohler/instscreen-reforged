@@ -14,6 +14,7 @@ const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..",
 const RELAY_SRC = fs.readFileSync(path.join(WEB_DIR, "relay.js"), "utf8");
 const INDEX_HTML = fs.readFileSync(path.join(WEB_DIR, "index.html"), "utf8");
 const SERVIDOR_HTML = fs.readFileSync(path.join(WEB_DIR, "servidor.html"), "utf8");
+const TRANSMITIR_HTML = fs.readFileSync(path.join(WEB_DIR, "transmitir.html"), "utf8");
 
 // Deterministic xorshift64* PRNG for reproducible property testing.
 function makeRng(seed = 0x9e3779b97f4a7c15n) {
@@ -854,3 +855,80 @@ test("prop: web/broadcast.js stop() always stops tracks first and statTimer skip
   assert.equal(changeCount, 1, "stop() must not emit extra onChange notifications");
   assert.equal(pcClosed, false);
 });
+
+// =============================================================================
+// 9. Public site SEO: crawlable title/meta, JSON-LD claims, OG image, robots/sitemap
+// =============================================================================
+test("seo: landing tags, JSON-LD, og.png, robots/sitemap, dual-mode and noindex for fragment pages", () => {
+  assert.match(INDEX_HTML, /<html lang="pt-BR">/);
+  assert.match(INDEX_HTML, /<title>instScreen — compartilhar tela com um link<\/title>/);
+  assert.match(INDEX_HTML, /compartilhar tela com um link/);
+  assert.match(INDEX_HTML, /alternativa ao Discord para compartilhar tela/i);
+  assert.match(INDEX_HTML, /transmitir tela sem instalar nada/i);
+  assert.match(INDEX_HTML, /<link rel="canonical" href="https:\/\/instscreen.com.br\/">/);
+  assert.match(INDEX_HTML, /<meta name="theme-color" content="#1B1E22">/);
+  assert.match(INDEX_HTML, /<meta property="og:image" content="https:\/\/instscreen.com.br\/og.png">/);
+  assert.match(INDEX_HTML, /<meta name="twitter:card" content="summary_large_image">/);
+  assert.match(INDEX_HTML, /<meta name="twitter:image" content="https:\/\/instscreen.com.br\/og.png">/);
+  assert.equal(INDEX_HTML.includes("eduardotai.github.io/instscreen/og.png"), false);
+  assert.match(INDEX_HTML, /<link rel="icon" href="favicon.svg"/);
+  assert.match(INDEX_HTML, /<link rel="apple-touch-icon" href="apple-touch-icon.png"/);
+
+  const landingCssWrite = INDEX_HTML.indexOf('document.write(\'<link rel="stylesheet" href="landing.css">\')');
+  assert.ok(landingCssWrite !== -1, "landing.css stays landing-only so LAN /#t= never requests it");
+  assert.match(INDEX_HTML, /dataset.mode = landing \? "landing" : "viewer"/);
+  assert.match(INDEX_HTML, /p.get\("t"\) \|\| p.get\("s"\)/);
+  assert.equal(INDEX_HTML.includes('href="/instscreen/') || INDEX_HTML.includes('src="/instscreen/'), false);
+
+  // Viewer rooms are hash URLs: inject noindex only in the viewer branch, never on the landing.
+  const modeScriptEnd = INDEX_HTML.indexOf("</script>");
+  const modeScript = INDEX_HTML.slice(0, modeScriptEnd);
+  assert.match(modeScript, /robots.content = "noindex, nofollow"/);
+  assert.match(modeScript, /else \{/);
+  assert.equal(/<meta name="robots"/i.test(INDEX_HTML.slice(modeScriptEnd)), false);
+
+  const ldMatch = INDEX_HTML.match(/<script type="application\/ld\+json">\s*([\s\S]*?)<\/script>/);
+  assert.ok(ldMatch, "JSON-LD script");
+  const ld = JSON.parse(ldMatch[1]);
+  const graph = ld["@graph"];
+  assert.ok(Array.isArray(graph));
+  const types = new Set(graph.map(n => n["@type"]));
+  assert.equal(types.has("SoftwareApplication"), true);
+  assert.equal(types.has("Organization"), true);
+  assert.equal(types.has("WebSite"), true);
+  const app = graph.find(n => n["@type"] === "SoftwareApplication");
+  assert.equal(app.name, "instScreen");
+  assert.equal(app.applicationCategory, "MultimediaApplication");
+  assert.equal(app.operatingSystem, "Windows, Linux");
+  assert.equal(app.offers["@type"], "Offer");
+  assert.equal(app.offers.price, "0");
+  assert.equal(app.isAccessibleForFree, true);
+  assert.ok(app.sameAs.includes("https://github.com/eduardotai/instscreen"));
+  assert.equal(app.downloadUrl, "https://github.com/eduardotai/instscreen/releases/latest");
+  assert.match(app.license, /LICENSE/);
+  const blob = JSON.stringify(app);
+  assert.equal(/cortou|bloquead/i.test(blob), false, "JSON-LD must not claim Discord is down");
+
+  const og = fs.readFileSync(path.join(WEB_DIR, "og.png"));
+  assert.equal(og.toString("ascii", 1, 4), "PNG");
+  assert.equal(og.readUInt32BE(16), 1200);
+  assert.equal(og.readUInt32BE(20), 630);
+
+  const robots = fs.readFileSync(path.join(WEB_DIR, "robots.txt"), "utf8");
+  assert.match(robots, /Sitemap: https:\/\/instscreen.com.br\/sitemap.xml/);
+  assert.match(robots, /Disallow: \/servidor.html/);
+
+  const sitemap = fs.readFileSync(path.join(WEB_DIR, "sitemap.xml"), "utf8");
+  assert.match(sitemap, /<loc>https:\/\/instscreen.com.br\/<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/instscreen.com.br\/transmitir.html<\/loc>/);
+  assert.equal(sitemap.includes("servidor.html"), false);
+  assert.equal(sitemap.includes("#s="), false);
+
+  assert.match(TRANSMITIR_HTML, /<link rel="canonical" href="https:\/\/instscreen.com.br\/transmitir.html">/);
+  assert.match(TRANSMITIR_HTML, /<meta property="og:image" content="https:\/\/instscreen.com.br\/og.png">/);
+  assert.match(SERVIDOR_HTML, /<meta name="robots" content="noindex, nofollow">/);
+
+  assert.equal(/O Discord cortou o Go Live/i.test(INDEX_HTML), false);
+  assert.match(INDEX_HTML, /Alternativa de código aberto ao Discord/);
+});
+

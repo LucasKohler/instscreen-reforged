@@ -188,6 +188,7 @@ html[data-mode="landing"] a:hover {
 .lp-brand img {
   height: 32px;
   width: auto;
+  aspect-ratio: 152 / 45;
   display: block;
 }
 .lp-mark {
