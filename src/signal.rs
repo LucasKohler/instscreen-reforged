@@ -243,6 +243,22 @@ mod tests {
             !html.contains("href=\"/instscreen/") && !html.contains("src=\"/instscreen/"),
             "no root-relative /instscreen/ paths — they break the custom domain root"
         );
+        assert!(
+            html.contains(r#"content="https://instscreen.com.br/og.png""#),
+            "og:image must be the custom domain (github.io 301s; many crawlers skip image redirects)"
+        );
+        assert!(
+            !html.contains("eduardotai.github.io/instscreen/og.png"),
+            "do not point social cards at the github.io URL"
+        );
+        assert!(
+            html.contains(r#"type="application/ld+json""#),
+            "JSON-LD for the public landing (crawlers; LAN ignores it)"
+        );
+        assert!(
+            html.contains("compartilhar tela com um link"),
+            "static <title> must be crawlable without JS"
+        );
     }
 
     #[test]

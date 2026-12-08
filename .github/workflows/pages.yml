@@ -1,7 +1,6 @@
-# Publishes web/ (viewer + servidor) to GitHub Pages: https://instscreen.com.br/
-# (project site also at https://eduardotai.github.io/instscreen/ until the custom domain is set).
-# One-time setup: repo Settings -> Pages -> Source: "GitHub Actions".
-# Do not add a CNAME in this repo until DNS for instscreen.com.br points at GitHub.
+# Publishes web/ (landing + viewer + servidor) to GitHub Pages: https://instscreen.com.br/
+# Custom domain is web/CNAME (instscreen.com.br). One-time setup: Settings -> Pages ->
+# Source: "GitHub Actions". The github.io project URL 301s to the custom domain.
 name: viewer-page
 on:
   push:

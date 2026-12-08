@@ -2,13 +2,13 @@
 
 # instScreen
 
-**Mande sua tela para os amigos com um link.** Direto de um aparelho para o outro (P2P), cifrado e sem conta.
+**Compartilhe a tela com um link.** A forma mais fácil, de código aberto, de transmitir a tela para os amigos: quem assiste não instala nada. App nativo para Windows e Linux, ou pelo navegador. P2P, grátis, sem conta.
 
-**[Compartilhar no navegador](https://instscreen.com.br/transmitir.html)** · **[Baixar para Windows](https://github.com/eduardotai/instscreen/releases/latest)** · **[instscreen.com.br](https://instscreen.com.br/)**
+**[instscreen.com.br](https://instscreen.com.br/)** · **[Compartilhar no navegador](https://instscreen.com.br/transmitir.html)** · **[Baixar](https://github.com/eduardotai/instscreen/releases/latest)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Compartilhamento de tela, áudio, texto e voz entre amigos — **grátis, de código aberto**, escrito em Rust para o Windows.
+Compartilhamento de tela, áudio, texto e voz entre amigos — **grátis, de código aberto**, escrito em Rust para Windows e Linux. Alternativa ao Discord para compartilhar tela.
 
 O vídeo sai **do seu PC direto para cada amigo (P2P)**, cifrado, sem servidor de mídia e com custo de infra zero. Quem transmite usa o app nativo (recomendado para jogos) ou o próprio navegador; quem assiste abre um link no navegador, ou o app.
 

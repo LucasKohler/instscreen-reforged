@@ -8,35 +8,94 @@
   var landing = !(p.get("t") || p.get("s"));
   document.documentElement.dataset.mode = landing ? "landing" : "viewer";
   if (landing) {
-    document.title = "instScreen — manda a tela, o jogo continua";
     document.write('<link rel="preload" href="fonts/archivo-semiexpanded-bold.woff2" as="font" type="font/woff2" crossorigin>');
+  } else {
+    document.title = "instScreen";
+    var robots = document.createElement("meta");
+    robots.name = "robots";
+    robots.content = "noindex, nofollow";
+    document.head.appendChild(robots);
   }
 })();
 </script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>instScreen</title>
+<title>instScreen — compartilhar tela com um link</title>
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#1B1E22">
-<meta name="description" content="Compartilhe a tela com os amigos em um link — direto no navegador ou pelo app grátis de código aberto para Windows e Linux (Omarchy/Wayland). Sem conta, sem servidor de vídeo.">
+<meta name="description" content="Compartilhe a tela com um link. Alternativa ao Discord para compartilhar tela, de código aberto. Transmitir tela sem instalar nada para quem assiste. Grátis, P2P, Windows e Linux.">
 <link rel="canonical" href="https://instscreen.com.br/">
-<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="alternate" hreflang="pt-BR" href="https://instscreen.com.br/">
+<link rel="alternate" hreflang="x-default" href="https://instscreen.com.br/">
+<link rel="icon" href="favicon.svg" type="image/svg+xml" sizes="any">
 <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
-<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png" sizes="180x180">
 <meta property="og:site_name" content="instScreen">
-<meta property="og:title" content="instScreen — manda a tela, o jogo continua">
-<meta property="og:description" content="Compartilhe a tela com os amigos em um link — direto no navegador ou pelo app para Windows e Linux. Sem conta, sem servidor de vídeo.">
+<meta property="og:title" content="instScreen — compartilhar tela com um link">
+<meta property="og:description" content="A forma mais fácil de compartilhar a tela com um link. Alternativa ao Discord, de código aberto. Quem assiste não instala nada.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://instscreen.com.br/">
 <meta property="og:locale" content="pt_BR">
-<meta property="og:image" content="https://eduardotai.github.io/instscreen/og.png">
+<meta property="og:image" content="https://instscreen.com.br/og.png">
+<meta property="og:image:secure_url" content="https://instscreen.com.br/og.png">
+<meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="instScreen: manda a tela. O jogo continua.">
+<meta property="og:image:alt" content="instScreen: compartilhe a tela com um link. Grátis, código aberto, Windows e Linux.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="instScreen — manda a tela, o jogo continua">
-<meta name="twitter:description" content="Compartilhe a tela com os amigos em um link — direto no navegador ou pelo app grátis para Windows e Linux.">
-<meta name="twitter:image" content="https://eduardotai.github.io/instscreen/og.png">
+<meta name="twitter:title" content="instScreen — compartilhar tela com um link">
+<meta name="twitter:description" content="Compartilhe a tela com um link. Alternativa ao Discord, de código aberto. Quem assiste não instala nada.">
+<meta name="twitter:image" content="https://instscreen.com.br/og.png">
+<meta name="twitter:image:alt" content="instScreen: compartilhe a tela com um link. Grátis, código aberto, Windows e Linux.">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": "https://instscreen.com.br/#org",
+      "name": "instScreen",
+      "url": "https://instscreen.com.br/",
+      "logo": "https://instscreen.com.br/apple-touch-icon.png",
+      "sameAs": ["https://github.com/eduardotai/instscreen"]
+    },
+    {
+      "@type": "WebSite",
+      "@id": "https://instscreen.com.br/#website",
+      "url": "https://instscreen.com.br/",
+      "name": "instScreen",
+      "inLanguage": "pt-BR",
+      "publisher": { "@id": "https://instscreen.com.br/#org" }
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://instscreen.com.br/#app",
+      "name": "instScreen",
+      "alternateName": "instscreen",
+      "url": "https://instscreen.com.br/",
+      "image": "https://instscreen.com.br/og.png",
+      "description": "Compartilhe a tela com um link. Alternativa ao Discord para compartilhar tela, de código aberto. Quem assiste não instala nada. P2P, grátis, Windows e Linux.",
+      "applicationCategory": "MultimediaApplication",
+      "operatingSystem": "Windows, Linux",
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "BRL" },
+      "isAccessibleForFree": true,
+      "license": "https://github.com/eduardotai/instscreen/blob/master/LICENSE",
+      "downloadUrl": "https://github.com/eduardotai/instscreen/releases/latest",
+      "sameAs": ["https://github.com/eduardotai/instscreen"],
+      "inLanguage": "pt-BR",
+      "author": { "@type": "Person", "name": "Eduardo Tai de Salles Rodrigues" },
+      "publisher": { "@id": "https://instscreen.com.br/#org" },
+      "featureList": [
+        "Compartilhar tela com um link",
+        "Quem assiste não instala nada",
+        "Áudio e voz P2P",
+        "App nativo para Windows e Linux",
+        "Compartilhamento pelo navegador"
+      ]
+    }
+  ]
+}
+</script>
 <style>
 /* tokens: keep in sync with src/app.rs ("Sala de Controle") */
 :root{--bg:#141619;--side:#1B1E22;--s1:#1B1E22;--s2:#24282E;--s3:#30353C;--sel:#382E1B;--line:#2E3238;--tx:#EEEBE4;--mut:#A3A09A;--dim:#6E6C68;--acc:#F5B23D;--acc-hi:#FFD27A;--ink:#1C1406;--live:#FF4B3E;--ok:#4FD69C;--warn:#FFB547}
@@ -126,7 +185,7 @@ if (document.documentElement.dataset.mode === "landing") {
 
   <header class="lp-nav">
     <a class="lp-brand" href="#">
-      <img src="logo.png" alt="instScreen" width="152" height="45">
+      <img src="logo.png" alt="instScreen — compartilhar tela com um link" width="152" height="45" decoding="async" fetchpriority="high">
     </a>
     <nav class="lp-links" aria-label="Seções">
       <a class="lp-hide-sm" href="#por-que">Por que</a>
@@ -141,9 +200,9 @@ if (document.documentElement.dataset.mode === "landing") {
     <div class="lp-wrap">
       <section class="lp-hero">
         <div>
-          <p class="lp-kicker"><i></i> Grátis · Windows, Linux e navegador · código aberto</p>
+          <p class="lp-kicker"><i></i> Grátis · código aberto · Windows, Linux e navegador</p>
           <h1>Manda a tela.<br><em>O jogo continua.</em></h1>
-          <p class="lp-lead">Compartilhe direto no navegador ou pelo app nativo (Windows e Linux). Link direto, sem conta.</p>
+          <p class="lp-lead">Compartilhe a tela com um link. Quem assiste não instala nada.</p>
           <div class="lp-cta-row">
             <a class="lp-btn lp-btn-primary lp-btn-lg" data-dl-primary href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 4v12M7 11l5 5 5-5"/><path d="M5 20h14"/></svg>
@@ -252,8 +311,8 @@ atraso ~40 ms</div>
     <section class="lp-section" id="por-que">
       <div class="lp-wrap lp-why">
         <div>
-          <h2>O Discord cortou o Go Live.</h2>
-          <p class="lp-sub">Transmissões in-game bloqueadas no Brasil. A tela vai direto do PC — sem servidor de vídeo.</p>
+          <h2>Alternativa de código aberto ao Discord.</h2>
+          <p class="lp-sub">Compartilhe a tela com um link. P2P, grátis, sem conta — a tela vai direto do PC.</p>
         </div>
         <blockquote class="lp-quote">
           “Abre aí, vou mostrar o jogo.”
@@ -301,7 +360,7 @@ atraso ~40 ms</div>
     <section class="lp-final">
       <div class="lp-wrap">
         <h2>Compartilha a tela. Manda o link.</h2>
-        <p class="lp-sub">Direto no navegador, sem instalar nada — ou pelo app nativo (Windows e Linux / Omarchy) para jogos pesados.</p>
+        <p class="lp-sub">Quem assiste abre o link no navegador. Você transmite pelo app nativo (Windows e Linux / Omarchy) ou pelo navegador.</p>
         <div class="lp-cta-row">
           <a class="lp-btn lp-btn-primary lp-btn-lg" href="transmitir.html">Compartilhar tela agora</a>
           <a class="lp-btn lp-btn-lg" href="https://github.com/eduardotai/instscreen/releases/latest/download/instscreen.exe" rel="noopener">Windows <span data-release>v0.10.1</span></a>
