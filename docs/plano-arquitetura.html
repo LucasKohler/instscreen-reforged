@@ -60,7 +60,7 @@
 <li><strong>Duas qualidades simultâneas</strong> (1080p60 e 720p30): cada amigo recebe a que a internet dele aguenta. O seu PC faz o papel de um "mini-SFU".</li>
 <li><strong>Quadros-chave sob controle:</strong> só quando alguém pede, no máximo 1 por segundo.</li>
 </ol>
-<p style="margin:8px 0 0"><strong>Vários transmitindo + webcam:</strong> cada pessoa que transmite é o próprio mini-SFU e paga o próprio upload. Quem assiste recebe em 1080p60 a tela que está em foco e as outras telas e câmeras numa camada menor, trocando com um clique (seção 2.1).</p>
+<p style="margin:8px 0 0"><strong>Vários transmitindo + webcam:</strong> até 4 pessoas por sala transmitem ao mesmo tempo; cada uma é o próprio mini-SFU e paga o próprio upload. Quem assiste recebe em 1080p60 a tela que está em foco e as outras telas e câmeras numa camada menor, trocando com um clique (seção 2.1).</p>
 </div>
 
 <h2>1. Ponto de partida: o que o instscreen já faz</h2>
@@ -160,7 +160,7 @@
 <p>O <code>str0m</code> já traz as peças de WebRTC para isso: estimativa de banda (TWCC), retransmissão (NACK/RTX) e pacer. O trabalho é ligar essas peças por amigo e acrescentar o seletor.</p>
 
 <h3>2.1 Várias pessoas transmitindo + webcam</h3>
-<p>Na mesma sala fixa, qualquer participante pode transmitir a tela, abrir a webcam, ou as duas coisas. Não muda a arquitetura: <strong>cada pessoa que transmite é o próprio mini-SFU</strong>, com as mesmas regras do quadro acima, e manda o vídeo direto para cada amigo. Sem servidor no meio, cada um paga o próprio upload; ninguém repassa o vídeo de outro.</p>
+<p>Na mesma sala fixa, qualquer participante pode transmitir a tela, abrir a webcam, ou as duas coisas. Não muda a arquitetura: <strong>cada pessoa que transmite é o próprio mini-SFU</strong>, com as mesmas regras do quadro acima, e manda o vídeo direto para cada amigo. Sem servidor no meio, cada um paga o próprio upload; ninguém repassa o vídeo de outro. <strong>Teto: 4 transmissores por sala</strong> (tela, webcam ou as duas contam como um transmissor); o quinto vê o botão de transmitir desligado até alguém parar. O teto protege a decodificação de quem assiste, que soma todas as faixas.</p>
 <table>
 <tr><th>Faixa</th><th>Camada alta</th><th>Camada baixa</th><th>Controles</th></tr>
 <tr><td>Tela</td><td>1080p60 · ~9 Mbps</td><td>720p30 · ~2,5 Mbps</td><td rowspan="2">Os mesmos para as duas: BWE/TWCC por amigo, IDR só sob pedido (no máx. 1/s por camada), buffer de 30–50 ms no viewer, decodificação DXVA, troca automática de camada</td></tr>
@@ -170,10 +170,20 @@
 <ul>
 <li><strong>Uma tela em foco, em 1080p60.</strong> As outras telas aparecem em grade na camada 720p30; as webcams, na camada 360p30. Um clique troca o foco: o app pede a camada alta da nova tela (com um IDR, dentro do limite de 1/s) e baixa a anterior.</li>
 <li><strong>Webcam ampliada</strong> sobe para a camada alta dela, do mesmo jeito.</li>
-<li><strong>Áudio:</strong> o áudio de cada tela vem junto com ela (Opus); o app toca o da tela em foco e deixa os outros com volume ajustável.</li>
+<li><strong>Áudio:</strong> o áudio de cada tela vem junto com ela (Opus); o app toca o da tela em foco e deixa os outros com volume ajustável. <strong>Sem microfone:</strong> a webcam vai sem som, e a voz fica com o app de chamada que o grupo já usa (seção 2.2).</li>
 <li><strong>PC fraco:</strong> o app soma o tempo de decodificação de todas as faixas (<code>WatchStats</code>). Se passar do orçamento, baixa primeiro as miniaturas (menos fps, ou pausa as que estão fora da tela) e só por último a tela em foco, que cai para 720p30 (seção 5.5).</li>
 </ul>
 <p><strong>Para quem transmite:</strong> tela e webcam juntas são 4 codificações na GPU (2 camadas cada). AMD e Intel não limitam sessões; a NVIDIA limita em placas de consumo, então isso entra no teste de hardware (seção 10). A admissão por ~70% do upload passa a contar tela + webcam (seção 5.4).</p>
+
+<h3>2.2 Áudio por aplicativo (pass-through)</h3>
+<p>Quem transmite manda o som do PC, mas não o som da chamada: senão os amigos ouvem a própria voz de volta pelo Discord. O app escolhe quais aplicativos entram no áudio da transmissão.</p>
+<ul>
+<li><strong>Padrão:</strong> exclui os apps de chamada (Discord, inclusive PTB/Canary e, no Linux, Vesktop/Equibop/Legcord; TeamSpeak, Mumble, Zoom, Microsoft Teams, Slack, WhatsApp, Telegram, Skype, Guilded). O próprio instscreen fica <strong>sempre</strong> fora, para quem transmite não reenviar o áudio dos outros transmissores.</li>
+<li><strong>Escolha do usuário:</strong> lista "tocando agora" na tela 1.2 e lista completa nas configurações (3.3), com modo "excluir estes" ou "só estes". A mudança vale na hora: a captura reabre sem derrubar a faixa Opus.</li>
+<li><strong>Windows:</strong> loopback por processo do WASAPI (Windows 10 2004+). Cada stream aceita uma só árvore de processos; como o próprio app já ocupa uma exclusão, com 1 ou mais apps excluídos o app abre um stream <code>INCLUDE</code> por app que está tocando (lista via <code>IAudioSessionManager2</code>) e mistura com o <code>mix_frame</code> que já existe. Windows sem suporte cai para o sistema inteiro, com aviso.</li>
+<li><strong>Linux:</strong> PipeWire com <code>Selector::Exclude</code> recebendo a lista inteira de nomes e o próprio PID.</li>
+</ul>
+<p>Detalhes de implementação e da tela em <code>docs/plano-implementacao-ui.md</code>, seção 4.1.</p>
 
 <h2>3. Dentro do app: o caminho de cada quadro</h2>
 <figure>
@@ -441,7 +451,8 @@
 <tr><td>2. Mini-SFU</td><td>BWE por amigo, encoder B (720p30), seletor com troca no quadro-chave, admissão por orçamento de upload; troca automática para 720p30 quando o amigo não dá conta de decodificar; encoder por software em 720p30 para quem não tem encoder na placa (seção 5.5)</td><td>Ao limitar a banda de 1 amigo, os outros continuam em 1080p60 sem queda; um PC fraco cai para 720p30 sem travar</td></tr>
 <tr><td>3. Várias telas + webcam</td><td>
   <ul>
-  <li>Sala com vários transmissores: presença de cada um na sala fixa; cada um é o próprio mini-SFU da Etapa 2.</li>
+  <li>Sala com até 4 transmissores: presença de cada um na sala fixa; cada um é o próprio mini-SFU da Etapa 2; o quinto espera vaga.</li>
+  <li>Áudio por aplicativo: exclusão padrão dos apps de chamada e do próprio instscreen, escolha na 1.2 e na 3.3 (seção 2.2).</li>
   <li>Webcam como faixa própria, junto com a tela ou sozinha, com 2 camadas (alta até 1080p, 360p30) e os mesmos controles: BWE, IDR sob pedido, buffer, DXVA.</li>
   <li>Viewer com várias faixas: tela em foco em 1080p60, grade em 720p30, webcams em 360p30; troca de foco com um clique; orçamento de decodificação somado, baixando as miniaturas primeiro.</li>
   <li>Admissão de upload contando tela + webcam.</li>
@@ -461,14 +472,12 @@
 <li><strong>Computador fraco.</strong> Decodificar 1080p60 por software pesa em CPU fraca, várias telas e webcams somam carga, e quem não tem encoder na placa de vídeo hoje não transmite. Mitigação: DXVA na Etapa 1, troca automática para 720p30 e encoder por software em 720p30 na Etapa 2, orçamento de decodificação somado com as miniaturas caindo primeiro na Etapa 3 (seções 2.1 e 5.5).</li>
 <li><strong>CGNAT duplo sem IPv6.</strong> Pode não conectar (seção 6).</li>
 <li><strong>Áudio do sistema.</strong> O áudio da tela (<code>rusty-opus</code>) precisa continuar funcionando depois dos cortes da Etapa 0, que removem a voz; conferir que nada dele depende dos módulos cortados.</li>
+<li><strong>Áudio por aplicativo no Windows.</strong> O loopback por processo exige Windows 10 2004+ e aceita uma árvore de processos por stream, então excluir apps vira vários streams <code>INCLUDE</code> misturados; apps que o Windows conta como filhos errado podem escapar. Mitigação: manter o tratamento de processos adotados, cair para o sistema inteiro com aviso e testar com Discord e Teams abertos.</li>
 </ul>
 
-<h2>11. Decisões em aberto</h2>
-<ol>
-<li><strong>Microfone junto da webcam?</strong> A voz sai do plano, então hoje a webcam iria sem som. Dá para mandar o microfone como faixa Opus da própria webcam, sem trazer de volta o módulo de voz.</li>
-<li><strong>Limite de telas simultâneas na sala?</strong> A arquitetura não impõe; o que limita é o upload de cada um e a decodificação de quem assiste. Definir um teto padrão (por exemplo 4 telas) depois de medir na Etapa 3.</li>
-</ol>
-<p><strong>Já decidido:</strong> várias pessoas podem transmitir na mesma sala ao mesmo tempo, e cada uma pode abrir a webcam, junto com a tela ou sozinha, com a mesma qualidade e os mesmos controles de estabilidade (seção 2.1). Só app nativo. Não há viewer nem transmissão pelo navegador; com isso, o suporte ao Firefox deixa de existir como questão e o perfil High fica liberado.</p>
+<h2>11. Decisões</h2>
+<p>Nenhuma decisão em aberto no momento.</p>
+<p><strong>Já decidido:</strong> sem microfone: a webcam vai sem som e a voz fica com o app de chamada do grupo. No máximo 4 transmissores por sala (seção 2.1). Áudio por aplicativo, excluindo por padrão os apps de chamada e sempre o próprio instscreen (seção 2.2). Várias pessoas podem transmitir na mesma sala ao mesmo tempo, e cada uma pode abrir a webcam, junto com a tela ou sozinha, com a mesma qualidade e os mesmos controles de estabilidade (seção 2.1). Só app nativo. Não há viewer nem transmissão pelo navegador; com isso, o suporte ao Firefox deixa de existir como questão e o perfil High fica liberado.</p>
 
 </main>
 </body>
