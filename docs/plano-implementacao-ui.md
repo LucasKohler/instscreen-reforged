@@ -19,6 +19,7 @@ Este documento diz **o que construir** e **onde encontrar cada tela**. Por que a
 | Sala | Fixa e persistida: o mesmo link vale para sempre (até o usuário clicar em "Gerar novo link"). |
 | Quem transmite | **Até 4 transmissores** por sala ao mesmo tempo. Cada um é o próprio mini-SFU e manda direto a cada amigo. |
 | O que transmite | Tela e/ou webcam, mais o **áudio do PC**. **Sem microfone** e sem voz. |
+| Áudio por app | **Pass-through por aplicativo** (como no Parsec): o áudio do PC sai **sem** os apps de chamada (Discord, Zoom, Teams etc.), para quem assiste não ouvir a call. O próprio instscreen nunca entra na captura. Detalhes na seção 4.1. |
 | Qualidade | Tela: 1080p60 + camada 720p30. Webcam: até 1080p (melhor modo da câmera) + camada 360p30. BWE/TWCC por amigo, IDR sob pedido (≤ 1/s por camada), buffer de 30–50 ms, DXVA. |
 | Fora do app | Chat, voz, comunidade, replay, clipe, Discord, servidor, social. |
 
@@ -86,6 +87,8 @@ Cada linha aponta para a imagem (`screen.png`) e o HTML de referência (`code.ht
     - Seletor `DISPOSITIVO DE VÍDEO`.
     - Legenda `ATÉ 1080P · CAMADA BAIXA 360P30`.
   - Cartão **ÁUDIO DO PC** com chave ("Seus amigos ouvem o som do jogo").
+    - Logo abaixo, o resumo da exclusão em mono, por exemplo `SEM: DISCORD, ZOOM`, com o link "Escolher apps" que abre a seção de áudio da 3.3 (seção 4.1).
+    - Se um app de chamada está tocando som e **não** está excluído, aviso âmbar: "O Discord vai aparecer na transmissão" com o botão "Excluir".
   - Legenda `1080P60 · CAMADA BAIXA 720P30`.
   - Nota: "Outras pessoas da sala também podem transmitir ao mesmo tempo."
 - **Ação principal:** ENTRAR AO VIVO. Fica desabilitado sem tela e sem webcam; é possível transmitir só a webcam.
@@ -97,7 +100,7 @@ Cada linha aponta para a imagem (`screen.png`) e o HTML de referência (`code.ht
 ### 1.3 Transmitindo ao vivo · [`telas/1.3_transmitindo_ao_vivo`](telas/1.3_transmitindo_ao_vivo/screen.png)
 - **Elementos:**
   - Topo: selo magenta `● AO VIVO` e cronômetro `00:42:17`.
-  - Prévia do que sai: fonte e áudio, por exemplo `MONITOR 1 · ÁUDIO DO PC LIGADO`.
+  - Prévia do que sai: fonte e áudio, por exemplo `MONITOR 1 · ÁUDIO DO PC LIGADO · SEM DISCORD`.
   - Quando a webcam está ligada, a prévia mostra um **indicador da webcam** (miniatura ou selo `CAM`).
   - HUD em mono: `TAXA 60 FPS`, `BITRATE 8.2 Mbps ↑`, `LATÊNCIA ~120 ms`, `REDE P2P DIRETO`.
   - Lista `ASSISTINDO (n)`: por amigo, nome, camada recebida (`1080p60` / `720p30`, com "PC mais fraco" quando caiu) e RTT em ms.
@@ -193,10 +196,45 @@ Cada linha aponta para a imagem (`screen.png`) e o HTML de referência (`code.ht
   - `SEU NOME` ("Aparece para quem assiste").
   - `QUALIDADE`: AUTO / 1080p60 / 720p30. No AUTO, cada amigo recebe o que o PC e a internet dele aguentam.
   - `ÁUDIO DO PC` ("Capturar som do sistema").
+  - `ÁUDIO DE APLICATIVOS` (pass-through por app, seção 4.1): modo, lista de apps com chave e "Restaurar padrão". Fica desabilitado quando `ÁUDIO DO PC` está desligado.
   - `ABRIR COM O WINDOWS` ("Sua sala fica online assim que o PC liga").
   - `LINK DA SALA` com COPIAR e **GERAR NOVO LINK**. Gerar novo link pede confirmação, porque o link antigo para de funcionar.
 - **Rodapé:** `v<versão> · P2P · SEM SERVIDOR`.
-- **Código:** `app/settings.rs`, `config.rs`, `session.rs`.
+- **Código:** `app/settings.rs`, `config.rs`, `session.rs`, `audio.rs` e o gêmeo Linux.
+
+### 4.1 Feature: áudio por aplicativo (pass-through)
+
+**Por quê:** o caso mais comum é estar numa call do Discord e abrir o instscreen para mostrar a tela. Quem assiste deve ouvir o jogo/vídeo, **não** a call (eco e vozes em dobro). Vale para qualquer app de chat. É o mesmo recurso do Parsec.
+
+**O que já existe (base):** `src/media/audio.rs` tem `AudioMode::SystemExcept { pid, name }` (sistema menos **um** app) e `AudioMode::default_auto()`, que já exclui o Discord quando ele está aberto. `AudioMode::Apps` captura só apps escolhidos. Falta: excluir **vários** apps, lista editável pelo usuário e a UI.
+
+**UI (seção `ÁUDIO DE APLICATIVOS` da 3.3):**
+- Modo, em segmentado: **`TODO O PC, MENOS…`** (padrão) / `SÓ ESTES APPS`.
+- Lista de apps com chave por linha, em duas partes:
+  - `TOCANDO AGORA`: apps com sessão de áudio ativa, atualizada ao vivo (~2 s), com um medidor de nível pequeno ao lado do nome.
+  - `APPS DE CHAMADA` (sempre listados, mesmo fechados), já **excluídos por padrão**: Discord (+ PTB/Canary e, no Linux, Vesktop/Equibop/Legcord), TeamSpeak, Mumble, Zoom, Microsoft Teams, Slack, WhatsApp, Telegram, Skype, Guilded.
+- `+ ADICIONAR APP` para incluir um executável que ainda não está tocando (escolhe da lista de processos).
+- "Restaurar padrão" volta à lista de apps de chamada.
+- Linha fixa, sem chave: `instscreen (sempre fora: é o som dos outros transmissores)`.
+- Mudança vale na hora, inclusive durante a transmissão (reabre a captura sem derrubar a faixa Opus).
+
+**Config (`config.rs`):**
+- Novo campo `audio_excluded_apps: Vec<String>` (nomes de executável, sem diferenciar maiúsculas) e `audio_app_mode: Exclude | Include`. A lista `Include` reaproveita `AudioChoice::Apps`.
+- Migração: `AudioChoice::Auto` vira `Exclude` com a lista padrão de apps de chamada. `AudioChoice::App(nome)` antigo vira `Include` com um item.
+
+**Captura — Windows (`audio.rs`, WASAPI process loopback, Windows 10 2004+):**
+- O `EXCLUDE_TARGET_PROCESS_TREE` aceita **uma** árvore por stream. Então:
+  - **0 apps excluídos:** loopback do sistema inteiro, menos o próprio instscreen (exclude do próprio PID).
+  - **1 ou mais apps excluídos:** como o próprio instscreen também precisa ficar fora, já são 2 árvores, e um stream `EXCLUDE` não basta. Por isso: enumerar as sessões de áudio (`IAudioSessionManager2` + `IAudioSessionNotification` para apps novos) e abrir um stream `INCLUDE_TARGET_PROCESS_TREE` para **cada app tocando que não está excluído** (e nunca o próprio PID). Misturar com `mix_frame` (já existe). Fechar o stream quando a sessão expira.
+  - Se o processo não suporta loopback por app (Windows antigo), cair para o sistema inteiro e mostrar aviso na 1.2: "Seu Windows não separa o som por app".
+  - Mantenha o tratamento de `adopted()` (processos que o Windows conta como filhos errado).
+- Comparação por nome de executável e pela árvore de processos (`processes()` → pid, ppid, exe), para pegar os processos filhos do Discord/Teams.
+
+**Captura — Linux (gêmeo, PipeWire):** o `LinkManager` já liga nós `Stream/Output/Audio` por `Selector` (`media/pwmatch.rs`). Trocar `Selector::Exclude { names, pids, discord }` para receber a lista inteira de nomes; o próprio PID sempre entra em `pids`. Apps novos já entram sozinhos, porque o `LinkManager` reage a nós novos.
+
+**Exclusão do próprio app:** hoje só acontece quando `voice` está ativo (`resolve_audio` em `app/mod.rs`). Como `voice` sai na Etapa 0, a exclusão do próprio PID passa a valer **sempre**, para quem transmite não reenviar o áudio dos outros transmissores.
+
+**Testes:** lógica pura (resolver nomes → conjunto de PIDs incluídos, migração da config, lista padrão) em `src/media/` com testes de unidade nos dois SOs. A captura em si é conferida à mão.
 
 ## 5. O que sai do código (antes do redesign)
 
@@ -223,9 +261,10 @@ A UI vem por último na ordem das etapas (Etapa 6 do plano de arquitetura), mas 
 3. **Fluxo de quem transmite:** 1.1 → 1.2 → 1.3 com 1 transmissor, só tela.
 4. **Fluxo de quem assiste:** 2.1 → 2.2 → 2.3 → 3.1, com o link `instscreen://` abrindo direto na 2.1.
 5. **3.3 Configurações.**
-6. **Webcam na 1.2/1.3** e a faixa de webcam na 2.3.
-7. **Várias transmissões:** 2.4, 2.5 e 2.6. Depende da Etapa 3 (várias faixas, pedido de camada).
-8. **Degradação:** escada e 3.2. Depende de `WatchStats` somado e da troca de camada (Etapas 2–3).
+6. **Áudio por aplicativo (4.1):** config + captura multi-exclusão (Windows e Linux) + seção na 3.3 + resumo/aviso na 1.2. Pode andar em paralelo com 3–5, porque é só áudio.
+7. **Webcam na 1.2/1.3** e a faixa de webcam na 2.3.
+8. **Várias transmissões:** 2.4, 2.5 e 2.6. Depende da Etapa 3 (várias faixas, pedido de camada).
+9. **Degradação:** escada e 3.2. Depende de `WatchStats` somado e da troca de camada (Etapas 2–3).
 
 ## 7. Critérios de aceite
 
@@ -237,5 +276,7 @@ A UI vem por último na ordem das etapas (Etapa 6 do plano de arquitetura), mas 
 - A sala recusa um 5º transmissor com mensagem clara (1.2).
 - Com 3 transmissores e 5 assistindo, a tela em foco segue em 1080p60, e trocar o foco leva menos de 1 s.
 - Num PC fraco, as miniaturas caem antes da tela em foco, e a 3.2 só aparece no último degrau.
+- Numa call do Discord (e no Zoom/Teams), quem assiste ouve o jogo, mas **não** ouve a call. Excluir 2 apps ao mesmo tempo funciona. Um app aberto depois do início da transmissão segue a regra sem reiniciar nada.
+- Quem transmite nunca reenvia o som de outro transmissor da sala.
 - O link copiado na 1.1 abre o app direto na 2.1 em outra máquina, mesmo depois de reiniciar o app do dono.
 - **Pronto quando:** `just verify` passa, `just clippy-windows` passa e a interface foi conferida visualmente no Windows e no Linux.
