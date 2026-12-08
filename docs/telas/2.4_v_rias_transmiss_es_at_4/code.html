@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="pt-BR"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>INSTSCREEN — Assistindo: VÁRIAS TRANSMISSÕES</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@500;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-primary": "#4e6700",
+            "outline": "#76747c",
+            "error-dim": "#d53d18",
+            "on-background": "#f3eff9",
+            "secondary": "#ff6a9d",
+            "on-error": "#450900",
+            "on-secondary-fixed-variant": "#a10050",
+            "primary-fixed-dim": "#b8ef00",
+            "surface-bright": "#2b2b35",
+            "secondary-fixed-dim": "#ffadc3",
+            "on-tertiary-fixed-variant": "#00515d",
+            "primary-fixed": "#c5fe18",
+            "on-tertiary-container": "#004752",
+            "on-tertiary": "#00515d",
+            "inverse-surface": "#fcf8ff",
+            "inverse-primary": "#4e6700",
+            "tertiary-dim": "#00cbe7",
+            "on-tertiary-fixed": "#003139",
+            "surface": "#0e0e14",
+            "primary": "#f3ffcd",
+            "background": "#0e0e14",
+            "primary-dim": "#b8ef00",
+            "on-primary-fixed": "#384b00",
+            "secondary-fixed": "#ffc1d0",
+            "on-secondary": "#470020",
+            "tertiary-container": "#00daf7",
+            "secondary-dim": "#ff6a9d",
+            "tertiary": "#62e5ff",
+            "tertiary-fixed": "#00daf7",
+            "on-surface-variant": "#acaab2",
+            "surface-container-high": "#1f1f27",
+            "on-primary-container": "#475f00",
+            "on-primary-fixed-variant": "#506900",
+            "on-secondary-fixed": "#6c0034",
+            "surface-container-low": "#13131a",
+            "surface-container-lowest": "#000000",
+            "error": "#ff7351",
+            "primary-container": "#c5fe18",
+            "tertiary-fixed-dim": "#00cbe7",
+            "outline-variant": "#48474e",
+            "surface-variant": "#25252e",
+            "on-secondary-container": "#fff5f6",
+            "on-surface": "#f3eff9",
+            "secondary-container": "#ba005d",
+            "surface-container-highest": "#25252e",
+            "inverse-on-surface": "#55545c",
+            "surface-dim": "#0e0e14",
+            "surface-container": "#191920",
+            "on-error-container": "#ffd2c8",
+            "surface-tint": "#f3ffcd",
+            "error-container": "#b92902"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {},
+          "fontFamily": {
+            "headline": [
+              "Anybody"
+            ],
+            "display": [
+              "Anybody"
+            ],
+            "body": [
+              "Space Grotesk"
+            ],
+            "label": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {}
+        },
+      },
+    }
+  </script>
+<style>
+    .chamfer-lg {
+      clip-path: polygon(14px 0, 100% 0, 100% calc(100% - 14px), calc(100% - 14px) 100%, 0 100%, 0 14px);
+    }
+    .chamfer-sm {
+      clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
+    }
+    .arena-grid {
+      background-image:
+        linear-gradient(to right, rgba(72, 71, 78, 0.12) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(72, 71, 78, 0.12) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+    .neon-glow-lime {
+      box-shadow: 0 0 18px rgba(197, 254, 24, 0.28);
+    }
+    .neon-glow-magenta {
+      box-shadow: 0 0 16px rgba(186, 0, 93, 0.45);
+    }
+    input[type="range"].hud-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      background: transparent;
+      cursor: pointer;
+    }
+    input[type="range"].hud-slider::-webkit-slider-runnable-track {
+      height: 4px;
+      background: #25252e;
+      border-radius: 2px;
+    }
+    input[type="range"].hud-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 12px;
+      height: 12px;
+      background: #c5fe18;
+      margin-top: -4px;
+      clip-path: polygon(3px 0, 100% 0, 100% calc(100% - 3px), calc(100% - 3px) 100%, 0 100%, 0 3px);
+    }
+  </style>
+</head>
+<body class="bg-background text-on-background font-body antialiased selection:bg-primary-container selection:text-on-primary-container min-h-screen flex flex-col arena-grid overflow-x-hidden">
+<!-- TopNavBar (Shared Component) -->
+<header class="bg-surface dark:bg-surface docked full-width top-0 shadow-none z-40">
+<div class="flex justify-between items-center w-full px-6 py-3">
+<div class="flex items-center gap-4">
+<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface dark:text-on-surface">INSTSCREEN</span>
+<span class="hidden sm:inline-block font-label text-xs uppercase tracking-wider text-on-surface-variant bg-surface-container px-2.5 py-1 rounded">SALA: VÁRIAS TRANSMISSÕES</span>
+</div>
+<div class="flex items-center gap-4">
+<div class="flex items-center gap-2 font-label text-xs uppercase tracking-wider text-primary-container dark:text-primary-container">
+<span class="w-2 h-2 rounded-full bg-primary-container animate-pulse"></span>
+<span>ONLINE</span>
+</div>
+<button aria-label="Configurações" class="text-on-surface-variant dark:text-on-surface-variant hover:text-primary-container dark:hover:text-primary-container transition-colors duration-150 active:scale-95 p-1" type="button">
+<span class="material-symbols-outlined text-xl" data-icon="settings">settings</span>
+</button>
+</div>
+</div>
+</header>
+<!-- Main Workspace -->
+<main class="flex-1 flex flex-col px-6 pt-2 pb-4 gap-3 max-w-[1920px] w-full mx-auto">
+<!-- 2-Column Arena Layout: ~75% Left Focus + ~25% Right Thumbnails & Webcams -->
+<div class="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-0">
+<!-- 1. TELA EM FOCO (~75% -> 9 cols) -->
+<section class="lg:col-span-9 flex flex-col min-h-[420px] lg:min-h-[580px]">
+<div class="relative flex-1 bg-surface-container-lowest border border-outline-variant chamfer-lg overflow-hidden group" id="focus-stage">
+<!-- Main Focused Gameplay Image -->
+<img class="w-full h-full object-cover transition-opacity duration-300" data-alt="First-person shooter cyberpunk video game screen in intense action inside a neon-lit futuristic metropolis at night. Glowing acid lime and electric cyan HUD reticles, holographic weapon sights, and rain-slicked streets reflecting hot magenta neon signs. High-contrast dark gaming aesthetic matching a competitive Neon Arena interface." id="focus-image" src="https://lh3.googleusercontent.com/aida-public/AB6AXuD2vxDTeWk3rkOIOZK2QGxkoJ1arc1PQPn3nEbAYeJPq8oTwGuJaFxosIk7a5VKkcL3LmPrBuUGDCWD09ZDP7JwSWI4b4h8u9GNBtmfYBY9dmJ1lKwqM_JAsaVDK6M-FsztVyPvsZr4-V4ihleERA5br_v7MP5IOrbzUXV3cjtfZlNzxBHfxT_JiM8RAh2Ckdtz06xAyqX2JDhcUgDqy6AN4kE-thYn_OfYDJ8juFvPSLLs4BIaIl_AeYbN0P0t0L0"/>
+<!-- Subtle HUD Vignette -->
+<div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-surface-container-lowest/70 via-transparent to-surface-container-lowest/60"></div>
+<!-- Top-Left: Badge AO VIVO + Name -->
+<div class="absolute top-4 left-4 flex items-center gap-2.5 z-10">
+<span class="inline-flex items-center gap-1.5 bg-secondary-container text-on-secondary-container font-label text-xs font-bold uppercase tracking-wider px-2.5 py-1 chamfer-sm neon-glow-magenta">
+<span class="w-1.5 h-1.5 rounded-full bg-on-secondary-container animate-pulse"></span>
+              AO VIVO
+            </span>
+<span class="font-headline text-lg font-extrabold uppercase tracking-tight text-on-surface bg-surface-container/85 backdrop-blur-sm px-3 py-0.5 border border-outline-variant chamfer-sm" id="focus-name">
+              RAFA
+            </span>
+</div>
+<!-- Top-Right: Mono HUD Stats -->
+<div class="absolute top-4 right-4 z-10">
+<div class="font-label text-xs font-bold uppercase tracking-wider text-tertiary bg-surface-container/85 backdrop-blur-sm px-3 py-1.5 border border-outline-variant chamfer-sm" id="focus-stats">
+              1080P60 · 42 MS
+            </div>
+</div>
+<!-- Bottom-Right Overlay: Focused Streamer Webcam -->
+<div class="absolute bottom-4 right-4 z-10 w-44 sm:w-52 aspect-video bg-surface-container border border-primary-container/70 chamfer-sm overflow-hidden shadow-lg">
+<img class="w-full h-full object-cover" data-alt="Close-up webcam feed of a young Brazilian gamer wearing a sleek dark headset in a dimly lit room illuminated by acid lime and cyan RGB ambient lighting. Focused competitive expression, crisp digital camera look, dark Neon Arena gamer setup background." id="focus-webcam" src="https://lh3.googleusercontent.com/aida-public/AB6AXuBHW4g1qho4QxFvSBxzEARdf0cIEYT3C-1r0p3dToeqnsHwVbvXyy4h4UX5hUOhQ9Rf3-xz9QF45ueKdXYF0w0cpnN6dwqASIZhyMAV1TOdD9eyKvajq36jEZm1ktyxzzdtF8pyTbNGaTlS6o1337SDAIE7TawguaywgEjncx6YXGukej1JaJ1EP7tgsG8FkTl1lmzDYC_RsB0Cqb1MfJiAUfrwgmkxecmtcvfXWJAgSgnR_zdLyR2Nt3ciSNmTBU8"/>
+<div class="absolute bottom-1.5 left-2 bg-surface-container-lowest/80 px-1.5 py-0.5 font-label text-[10px] uppercase tracking-wider text-on-surface">
+              CAM · <span id="focus-cam-name">RAFA</span>
+</div>
+</div>
+</div>
+</section>
+<!-- 2 & 3. RIGHT COLUMN (~25% -> 3 cols): Other 2 Live Screens + Small Webcams Strip -->
+<aside class="lg:col-span-3 flex flex-col gap-3 justify-between">
+<!-- Other 2 Live Thumbnails -->
+<div class="flex flex-col gap-3 flex-1">
+<!-- Thumbnail Card: BIA -->
+<div class="bg-surface-container border border-outline-variant hover:border-primary-container transition-colors duration-150 chamfer-sm overflow-hidden flex flex-col flex-1">
+<div class="relative flex-1 min-h-[140px] bg-surface-container-lowest overflow-hidden">
+<img class="w-full h-full object-cover" data-alt="Fast-paced futuristic sci-fi arena shooter gameplay screenshot with vibrant electric cyan energy shields, dark metallic corridors, and neon magenta laser trails. Clean esports HUD overlay, dark mode gaming aesthetic." id="thumb-bia-img" src="https://lh3.googleusercontent.com/aida-public/AB6AXuBkGsTFAvy6D3wf_AwN4IycUJuqBa1Qck7uKY84PKX911ibQpuCXm8B5ax9FD84Pke36cht1JLAuDKPg48b8fX6LD830PFACUP7BhShT_9woPAmOiVBMHAEmoO0AJP6xWPGEP5xZ6_87uTobvZdP9fKLeMHUU2ENN2VtQjHC6kXUWM0CPbKAwQIYzkM38r_j5EoxfxrBHDD8M8I4uirS-Xae04SmwWHYwViVqqQr7QFCTD9yy0s4v7cBlabJWZsKK8"/>
+<div class="absolute top-2.5 left-2.5 flex items-center gap-2">
+<span class="bg-surface-container-lowest/85 border border-outline-variant px-2 py-0.5 font-headline text-sm font-extrabold uppercase tracking-tight text-on-surface">BIA</span>
+</div>
+<div class="absolute top-2.5 right-2.5">
+<span class="bg-surface-container-lowest/85 border border-outline-variant px-2 py-0.5 font-label text-[11px] uppercase tracking-wider text-tertiary">720P30</span>
+</div>
+</div>
+<div class="p-2.5 bg-surface-container-low flex items-center justify-between border-t border-outline-variant/60">
+<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">TELA 02</span>
+<button class="bg-surface-container-high hover:bg-primary-container hover:text-on-primary-container text-primary-container border border-primary-container/60 font-label text-xs font-bold uppercase tracking-wider px-3 py-1 chamfer-sm transition-colors duration-150 active:scale-95" onclick="focusStreamer('bia')" type="button">
+                FOCAR
+              </button>
+</div>
+</div>
+<!-- Thumbnail Card: DUDA -->
+<div class="bg-surface-container border border-outline-variant hover:border-primary-container transition-colors duration-150 chamfer-sm overflow-hidden flex flex-col flex-1">
+<div class="relative flex-1 min-h-[140px] bg-surface-container-lowest overflow-hidden">
+<img class="w-full h-full object-cover" data-alt="Competitive tactical cyberpunk battle royale gameplay screen showing neon-lit rooftops, glowing lime tactical minimap, and futuristic sniper scope view. High-contrast dark aesthetic with magenta and cyan accents." id="thumb-duda-img" src="https://lh3.googleusercontent.com/aida-public/AB6AXuCT3bUjFFuZVOd8hrxbbCoA-J33xBx3Evx9ChNIl79wE_b0jEWs9iPY3fmA53xkhfe2SNdQXZZ0ZiJbmw3tzxpp21OhcpgdwuyoOSjl8QPXR4fU96uUb0VZVzppJHOERUsGexxz4JXomDmX30m3b9fv-_7c9FcQXNbj7xOqH0_OZMDbdigwsBQPzM8p1jttMEEIcASGc7_GmcVbKmFmbTcvC99eSA0n8_RCaSUq3to-U9efuixqBkhlr5CwGzpMosY"/>
+<div class="absolute top-2.5 left-2.5 flex items-center gap-2">
+<span class="bg-surface-container-lowest/85 border border-outline-variant px-2 py-0.5 font-headline text-sm font-extrabold uppercase tracking-tight text-on-surface">DUDA</span>
+</div>
+<div class="absolute top-2.5 right-2.5">
+<span class="bg-surface-container-lowest/85 border border-outline-variant px-2 py-0.5 font-label text-[11px] uppercase tracking-wider text-tertiary">720P30</span>
+</div>
+</div>
+<div class="p-2.5 bg-surface-container-low flex items-center justify-between border-t border-outline-variant/60">
+<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">TELA 03</span>
+<button class="bg-surface-container-high hover:bg-primary-container hover:text-on-primary-container text-primary-container border border-primary-container/60 font-label text-xs font-bold uppercase tracking-wider px-3 py-1 chamfer-sm transition-colors duration-150 active:scale-95" onclick="focusStreamer('duda')" type="button">
+                FOCAR
+              </button>
+</div>
+</div>
+</div>
+<!-- 3. Horizontal Strip: Small Chamfered Webcams + 360P30 -->
+<div class="bg-surface-container border border-outline-variant p-2.5 chamfer-sm">
+<div class="flex items-center justify-between mb-2">
+<span class="font-label text-[10px] uppercase tracking-wider text-on-surface-variant">WEBCAMS</span>
+<span class="font-label text-[10px] uppercase tracking-wider text-tertiary">360P30</span>
+</div>
+<div class="grid grid-cols-3 gap-2">
+<div class="relative aspect-video bg-surface-container-lowest border border-outline-variant chamfer-sm overflow-hidden">
+<img class="w-full h-full object-cover" data-alt="Small webcam portrait of gamer Rafa with headset in a dark room with acid lime neon backlight, focused expression." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDSdg4GopkncPp_idiushS5tPwXsLqkaG4S7d0_k_4sZDC1419db2lwVhWet1GliAoLEhC5UmJghwxMreD98Aw5d0S9BK-1dz7Gz-YjE0ok9bIm8FjV_ss_5YahXHtok7YHlvAKkxvfiZ43nzLzl3T1hSBywdF6pM6eBhBOBBDCV-mfiI7br75QOoEC0P8IqiqgXAN7ahMqJnNunULquNSMWG6_QccCoFsBW80EUzdx6of4TBNTebaPhJZ_lqJd9tQ"/>
+<span class="absolute bottom-0.5 left-1 font-label text-[9px] uppercase text-on-surface bg-surface-container-lowest/80 px-1">RAFA</span>
+</div>
+<div class="relative aspect-video bg-surface-container-lowest border border-outline-variant chamfer-sm overflow-hidden">
+<img class="w-full h-full object-cover" data-alt="Small webcam portrait of female gamer Bia wearing headphones in a dark room with electric cyan RGB glow, smiling while playing." src="https://lh3.googleusercontent.com/aida-public/AB6AXuA1YnDtwyKYViNCG1KuReBzkm5zRBZILIOh8SrNI_R4H7xXBD11nMxbVKP9a0OQwhDwLWoqlUgYAkDKt08yvWdWrZR8Bebvzpsf8R2Eg3BnjxN7Db78jwCHW36So8HtPuZUiCXH-I63-pS2HhzdE9ht-mmKHNXybvdQNVwZzthILa1fvk2kwp5LNi4TxmqGwEZ1lbmeXj0el59iGOapqF1UZkT8_psQkiZTUG_IjDj1CHWRVvxr8Oq9hIL_l_Cr3R0"/>
+<span class="absolute bottom-0.5 left-1 font-label text-[9px] uppercase text-on-surface bg-surface-container-lowest/80 px-1">BIA</span>
+</div>
+<div class="relative aspect-video bg-surface-container-lowest border border-outline-variant chamfer-sm overflow-hidden">
+<img class="w-full h-full object-cover" data-alt="Small webcam portrait of gamer Duda with dark headset in a moody room lit by hot magenta neon strip, concentrated look." src="https://lh3.googleusercontent.com/aida-public/AB6AXuCaXiTyFd-vb9Fe9HbK48gQ3wkwI9M3AneJ0mONa4oob0yW_PgfcRjsCRlL9J-2J_3FE5u4Mq51-nQU1ZvB3GKhJ-WjToTwUjaNsotQ2XHpUCoi5fBRSSr5Ze03rxxM7ifgZZlVmVTOipFHN9fR2Oz3NXAaSjWucvDayXhGa92oHdbNROM7sKBj6iKxMEb4SNJZTjD14Y6g2XJnjvXlqVVSafwQDEEhfrEbCaaHNEK2m0AbgroP8kEICVKJSi215Bw"/>
+<span class="absolute bottom-0.5 left-1 font-label text-[9px] uppercase text-on-surface bg-surface-container-lowest/80 px-1">DUDA</span>
+</div>
+</div>
+</div>
+</aside>
+</div>
+<!-- 5. Hint Line in Mono -->
+<div class="flex items-center justify-center lg:justify-start">
+<p class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">
+        CLIQUE NUMA MINIATURA PARA TROCAR O FOCO
+      </p>
+</div>
+<!-- 4. Discreet Bottom Bar -->
+<footer class="bg-surface-container border border-outline-variant px-4 py-2.5 chamfer-sm flex flex-wrap items-center justify-between gap-4">
+<!-- Volume Control -->
+<div class="flex items-center gap-3">
+<button aria-label="Volume" class="text-on-surface-variant hover:text-primary-container transition-colors" id="mute-btn" onclick="toggleMute()" type="button">
+<span class="material-symbols-outlined text-xl" data-icon="volume_up" id="volume-icon">volume_up</span>
+</button>
+<input class="hud-slider w-28 sm:w-36" id="volume-slider" max="100" min="0" type="range" value="80"/>
+<span class="font-label text-xs text-on-surface-variant w-9" id="volume-value">80%</span>
+</div>
+<!-- Action Buttons -->
+<div class="flex items-center gap-3 ml-auto">
+<button class="border border-primary-container text-primary-container hover:bg-primary-container hover:text-on-primary-container font-label text-xs font-bold uppercase tracking-wider px-4 py-2 chamfer-sm transition-colors duration-150 active:scale-95" type="button">
+          TRANSMITIR TAMBÉM
+        </button>
+<button class="inline-flex items-center gap-1.5 bg-surface-container-high hover:bg-surface-bright text-on-surface border border-outline-variant font-label text-xs uppercase tracking-wider px-3.5 py-2 chamfer-sm transition-colors duration-150 active:scale-95" onclick="toggleFullscreen()" type="button">
+<span class="material-symbols-outlined text-base" data-icon="fullscreen">fullscreen</span>
+<span>TELA CHEIA</span>
+</button>
+<button class="inline-flex items-center gap-1.5 bg-surface-container-high hover:bg-secondary-container text-secondary hover:text-on-secondary-container border border-outline-variant hover:border-secondary-container font-label text-xs font-bold uppercase tracking-wider px-3.5 py-2 chamfer-sm transition-colors duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-base" data-icon="logout">logout</span>
+<span>SAIR</span>
+</button>
+</div>
+</footer>
+</main>
+<script>
+    const streamers = {
+      rafa: {
+        name: "RAFA",
+        stats: "1080P60 · 42 MS"
+      },
+      bia: {
+        name: "BIA",
+        stats: "1080P60 · 38 MS"
+      },
+      duda: {
+        name: "DUDA",
+        stats: "1080P60 · 45 MS"
+      }
+    };
+
+    function focusStreamer(key) {
+      const data = streamers[key];
+      if (!data) return;
+      document.getElementById("focus-name").textContent = data.name;
+      document.getElementById("focus-cam-name").textContent = data.name;
+      document.getElementById("focus-stats").textContent = data.stats;
+    }
+
+    const volumeSlider = document.getElementById("volume-slider");
+    const volumeValue = document.getElementById("volume-value");
+    const volumeIcon = document.getElementById("volume-icon");
+    let lastVolume = 80;
+
+    volumeSlider.addEventListener("input", (e) => {
+      const val = Number(e.target.value);
+      volumeValue.textContent = val + "%";
+      volumeIcon.textContent = val === 0 ? "volume_off" : "volume_up";
+      if (val > 0) lastVolume = val;
+    });
+
+    function toggleMute() {
+      const current = Number(volumeSlider.value);
+      if (current > 0) {
+        lastVolume = current;
+        volumeSlider.value = 0;
+        volumeValue.textContent = "0%";
+        volumeIcon.textContent = "volume_off";
+      } else {
+        volumeSlider.value = lastVolume;
+        volumeValue.textContent = lastVolume + "%";
+        volumeIcon.textContent = "volume_up";
+      }
+    }
+
+    function toggleFullscreen() {
+      const stage = document.getElementById("focus-stage");
+      if (!document.fullscreenElement) {
+        stage.requestFullscreen?.();
+      } else {
+        document.exitFullscreen?.();
+      }
+    }
+  </script>
+</body></html>

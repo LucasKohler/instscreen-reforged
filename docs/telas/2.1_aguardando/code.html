@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="pt-BR"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>INSTSCREEN — Assistir · AGUARDANDO</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary-fixed-dim": "#b8ef00",
+            "surface-variant": "#25252e",
+            "on-surface": "#f3eff9",
+            "outline": "#76747c",
+            "secondary-dim": "#ff6a9d",
+            "error": "#ff7351",
+            "on-surface-variant": "#acaab2",
+            "primary-dim": "#b8ef00",
+            "tertiary-fixed-dim": "#00cbe7",
+            "surface-container-high": "#1f1f27",
+            "on-background": "#f3eff9",
+            "on-primary": "#4e6700",
+            "on-primary-fixed": "#384b00",
+            "surface-tint": "#f3ffcd",
+            "inverse-surface": "#fcf8ff",
+            "error-dim": "#d53d18",
+            "on-error": "#450900",
+            "secondary-fixed-dim": "#ffadc3",
+            "on-tertiary": "#00515d",
+            "inverse-primary": "#4e6700",
+            "background": "#0e0e14",
+            "on-primary-container": "#475f00",
+            "surface": "#0e0e14",
+            "on-secondary": "#470020",
+            "surface-bright": "#2b2b35",
+            "on-error-container": "#ffd2c8",
+            "on-primary-fixed-variant": "#506900",
+            "surface-container-low": "#13131a",
+            "primary": "#f3ffcd",
+            "primary-container": "#c5fe18",
+            "on-secondary-container": "#fff5f6",
+            "on-tertiary-fixed": "#003139",
+            "error-container": "#b92902",
+            "on-tertiary-container": "#004752",
+            "outline-variant": "#48474e",
+            "secondary-fixed": "#ffc1d0",
+            "primary-fixed": "#c5fe18",
+            "on-tertiary-fixed-variant": "#00515d",
+            "on-secondary-fixed": "#6c0034",
+            "surface-container-lowest": "#000000",
+            "inverse-on-surface": "#55545c",
+            "tertiary-fixed": "#00daf7",
+            "secondary-container": "#ba005d",
+            "tertiary-dim": "#00cbe7",
+            "secondary": "#ff6a9d",
+            "on-secondary-fixed-variant": "#a10050",
+            "surface-dim": "#0e0e14",
+            "surface-container-highest": "#25252e",
+            "tertiary": "#62e5ff",
+            "surface-container": "#191920",
+            "tertiary-container": "#00daf7"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {},
+          "fontFamily": {
+            "headline": [
+              "Anybody"
+            ],
+            "display": [
+              "Anybody"
+            ],
+            "body": [
+              "Space Grotesk"
+            ],
+            "label": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {}
+        },
+      },
+    }
+  </script>
+<style>
+    .hud-grid-bg {
+      background-image:
+        linear-gradient(to right, rgba(72, 71, 78, 0.14) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(72, 71, 78, 0.14) 1px, transparent 1px);
+      background-size: 36px 36px;
+    }
+
+    .hud-scanlines {
+      background: repeating-linear-gradient(
+        to bottom,
+        transparent 0px,
+        transparent 3px,
+        rgba(0, 0, 0, 0.22) 3px,
+        rgba(0, 0, 0, 0.22) 4px
+      );
+    }
+
+    @keyframes radar-spin {
+      from {
+        transform: rotate(0deg);
+      }
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    @keyframes pulse-ring {
+      0%, 100% {
+        opacity: 0.35;
+        transform: scale(0.98);
+      }
+      50% {
+        opacity: 0.8;
+        transform: scale(1.02);
+      }
+    }
+
+    .radar-sweep {
+      background: conic-gradient(
+        from 0deg,
+        rgba(0, 218, 247, 0.42) 0deg,
+        rgba(0, 218, 247, 0.12) 42deg,
+        rgba(0, 218, 247, 0) 95deg,
+        rgba(0, 218, 247, 0) 360deg
+      );
+      animation: radar-spin 3.2s linear infinite;
+    }
+
+    .radar-pulse {
+      animation: pulse-ring 2.6s ease-in-out infinite;
+    }
+
+    .chamfer-chip {
+      clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface font-body min-h-screen flex flex-col justify-between relative overflow-hidden select-none">
+<!-- Subtle Arena Grid & Scanline Texture -->
+<div class="fixed inset-0 hud-grid-bg pointer-events-none"></div>
+<div class="fixed inset-0 hud-scanlines pointer-events-none opacity-60"></div>
+<div class="fixed inset-0 bg-radial pointer-events-none" style="background: radial-gradient(circle at 50% 45%, rgba(0, 218, 247, 0.06) 0%, rgba(14, 14, 20, 0) 58%);"></div>
+<!-- Top Bar -->
+<header class="sticky top-0 z-20 w-full bg-surface-container-low/90 backdrop-blur-md">
+<div class="flex justify-between items-center w-full px-6 py-3">
+<!-- Left: Wordmark -->
+<div class="flex items-center gap-3">
+<span class="w-2 h-2 bg-primary-container inline-block shadow-[0_0_10px_rgba(197,254,24,0.6)]"></span>
+<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface">INSTSCREEN</span>
+</div>
+<!-- Right: Room Chip & Status Pill -->
+<div class="flex items-center gap-3">
+<div class="chamfer-chip bg-surface-container-high px-3.5 py-1.5 border border-outline-variant/60 flex items-center gap-2">
+<span class="font-label text-xs tracking-wider text-on-surface-variant">SALA:</span>
+<span class="font-label text-xs font-semibold tracking-wider text-on-surface">lucas-7F3K</span>
+</div>
+<div class="chamfer-chip bg-tertiary-container/10 border border-tertiary/50 px-3.5 py-1.5 flex items-center gap-2 shadow-[0_0_16px_rgba(0,218,247,0.18)]">
+<span class="font-label text-xs font-bold tracking-wider text-tertiary animate-pulse">◌</span>
+<span class="font-label text-xs font-bold uppercase tracking-wider text-tertiary">AGUARDANDO</span>
+</div>
+</div>
+</div>
+</header>
+<!-- Center Hero -->
+<main class="relative z-10 flex-1 flex flex-col items-center justify-center px-6 py-8 text-center">
+<!-- Radar Sweep Graphic -->
+<div class="relative w-56 h-56 sm:w-64 sm:h-64 flex items-center justify-center mb-10">
+<!-- Outer Glow -->
+<div class="absolute inset-0 rounded-full bg-tertiary-container/5 blur-2xl"></div>
+<!-- Subtle Crosshair Grid Lines -->
+<div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+<div class="w-full h-px bg-tertiary/20"></div>
+</div>
+<div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+<div class="h-full w-px bg-tertiary/20"></div>
+</div>
+<!-- Concentric Rings -->
+<div class="absolute inset-0 rounded-full border border-tertiary/30"></div>
+<div class="absolute inset-7 rounded-full border border-tertiary/25"></div>
+<div class="absolute inset-14 rounded-full border border-tertiary/35 radar-pulse"></div>
+<div class="absolute inset-[5.25rem] rounded-full border border-tertiary/50"></div>
+<!-- Rotating Sweep Wedge & Leading Line -->
+<div class="absolute inset-1 rounded-full radar-sweep overflow-hidden">
+<div class="absolute top-0 left-1/2 w-0.5 h-1/2 bg-tertiary shadow-[0_0_12px_rgba(98,229,255,0.9)] origin-bottom -translate-x-1/2"></div>
+</div>
+<!-- Center Node -->
+<div class="relative z-10 w-3.5 h-3.5 rounded-full bg-tertiary shadow-[0_0_16px_rgba(98,229,255,0.95)] ring-4 ring-tertiary/20"></div>
+</div>
+<!-- Headline -->
+<h1 class="font-headline text-2xl sm:text-4xl font-extrabold uppercase tracking-tight text-on-surface max-w-xl leading-tight mb-3">
+      LUCAS AINDA NÃO ESTÁ AO VIVO
+    </h1>
+<!-- Subline -->
+<p class="font-body text-base sm:text-lg text-on-surface-variant max-w-md mb-5">
+      Pode deixar aberto — você entra sozinho quando começar.
+    </p>
+<!-- Monospace Status Line -->
+<div class="inline-flex items-center gap-2 px-3 py-1 bg-surface-container-low/80 border border-outline-variant/40 rounded">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary animate-ping"></span>
+<span class="font-label text-xs uppercase tracking-widest text-on-surface-variant" id="status-readout">
+        VERIFICANDO SALA · ÚLTIMA VEZ AO VIVO: ONTEM 22:14
+      </span>
+</div>
+</main>
+<!-- Bottom Action -->
+<footer class="relative z-10 w-full pb-8 pt-4 flex justify-center">
+<button class="font-label text-xs font-semibold uppercase tracking-widest text-on-surface-variant hover:text-on-surface px-5 py-2.5 transition-colors duration-150 active:scale-95" onclick="window.close()" type="button">
+      SAIR
+    </button>
+</footer>
+</body></html>

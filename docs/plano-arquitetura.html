@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>instscreen-reforged — plano de arquitetura</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1d2129; --muted: #5b6472; --line: #d7dbe2; --card: #f5f7fa;
+    --host: #eef2f8; --media: #1f6feb; --signal: #d9822b; --ok: #1a7f37; --warn: #b54708;
+    --l1: #1f6feb; --l2: #7c3aed; --l3: #0e9f6e; --l4: #d9822b; --l5: #e11d48; --l6: #64748b; --l7: #0891b2; --l8: #a16207;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --fg: #e6e9ee; --muted: #9aa3b2; --line: #343a44; --card: #1c2027; --host: #1b2230; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 32px 20px 80px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 21px; margin: 44px 0 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+  h3 { font-size: 16px; margin: 24px 0 6px; }
+  p, li { color: var(--fg); }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .tldr { background: var(--card); border-left: 4px solid var(--media); padding: 14px 18px; border-radius: 6px; }
+  .note { background: var(--card); border-left: 4px solid var(--warn); padding: 12px 16px; border-radius: 6px; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 14px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 7px 8px; text-align: left; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  code { font: 13px ui-monospace, Consolas, monospace; background: var(--card); padding: 1px 4px; border-radius: 4px; }
+  figure { margin: 16px 0 8px; }
+  figcaption { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  svg { width: 100%; height: auto; display: block; }
+  svg text { fill: var(--fg); font: 13px system-ui, "Segoe UI", sans-serif; }
+  svg .t-sm { font-size: 11.5px; fill: var(--muted); }
+  svg .t-b { font-weight: 600; }
+  svg .t-lbl { paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; }
+  svg .box { fill: var(--card); stroke: var(--line); stroke-width: 1.2; }
+  svg .host { fill: var(--host); stroke: var(--media); stroke-width: 1.5; }
+  svg .media { stroke: var(--media); stroke-width: 3; fill: none; }
+  svg .signal { stroke: var(--signal); stroke-width: 2; fill: none; stroke-dasharray: 6 5; }
+  svg .plain { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+  svg .fb { stroke: var(--warn); stroke-width: 1.8; fill: none; stroke-dasharray: 4 4; }
+  svg .lifeline { stroke: var(--line); stroke-width: 2; stroke-dasharray: 3 4; }
+  .yes { color: var(--ok); font-weight: 600; }
+  .no { color: #c0392b; font-weight: 600; }
+  .maybe { color: var(--warn); font-weight: 600; }
+  .sw { display: inline-block; width: 11px; height: 11px; border-radius: 2px; vertical-align: -1px; margin-right: 6px; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>instscreen-reforged: plano de arquitetura</h1>
+<p class="sub">Fork do instscreen (MIT, Eduardo Tai), focado em compartilhar a tela em 1080p60 com baixa latência, numa sala fixa, sem servidor próprio. Várias pessoas podem transmitir ao mesmo tempo na mesma sala, e cada uma pode abrir a própria webcam, com a mesma qualidade e as mesmas proteções de estabilidade. Rascunho de 08/12/2026.</p>
+
+<div class="tldr">
+<strong>Em uma frase:</strong> a arquitetura do instscreen já é a certa para um app sem VPS. A conexão é direta do seu PC para o app de cada amigo, a captura e a codificação são por hardware, e os amigos se encontram por servidores MQTT públicos. O plano <strong>não troca de stack</strong>. Ele corta tudo o que não é transmitir tela ou câmera, fixa a sala e adiciona três peças de estabilidade, que valem para cada tela e cada webcam da sala:
+<ol style="margin:8px 0 0">
+<li><strong>Controle de banda por amigo:</strong> o app mede a internet de cada amigo separadamente.</li>
+<li><strong>Duas qualidades simultâneas</strong> (1080p60 e 720p30): cada amigo recebe a que a internet dele aguenta. O seu PC faz o papel de um "mini-SFU".</li>
+<li><strong>Quadros-chave sob controle:</strong> só quando alguém pede, no máximo 1 por segundo.</li>
+</ol>
+<p style="margin:8px 0 0"><strong>Vários transmitindo + webcam:</strong> cada pessoa que transmite é o próprio mini-SFU e paga o próprio upload. Quem assiste recebe em 1080p60 a tela que está em foco e as outras telas e câmeras numa camada menor, trocando com um clique (seção 2.1).</p>
+</div>
+
+<h2>1. Ponto de partida: o que o instscreen já faz</h2>
+<table>
+<tr><th>Peça</th><th>Como funciona hoje</th><th>Fica?</th></tr>
+<tr><td>Captura</td><td>WGC no Windows, zero-cópia na GPU; PipeWire no Linux</td><td class="yes">fica</td></tr>
+<tr><td>Codificação</td><td>Media Foundation com o encoder da placa (AMF, NVENC ou QSV), H.264. Mediu p50 ~5 ms e p99 ~10–12 ms</td><td class="yes">fica, ajustada</td></tr>
+<tr><td>Transporte</td><td><code>str0m</code> (WebRTC em Rust), direto para cada viewer: IPv6, hole punch IPv4, só STUN</td><td class="yes">fica</td></tr>
+<tr><td>Sinalização</td><td>MQTT em brokers públicos (emqx, hivemq, mosquitto), criptografado com AES-256-GCM</td><td class="yes">fica</td></tr>
+<tr><td>Viewer nativo (<code>viewer.rs</code>)</td><td>Mesmo link e sinalização da página; decodifica H.264 pelo Media Foundation em modo low-latency (hoje por software) e o áudio Opus</td><td class="yes">fica: único viewer</td></tr>
+<tr><td>Viewer web (<code>web/index.html</code>)</td><td>Página estática no GitHub Pages; o navegador decodifica</td><td class="no">sai</td></tr>
+<tr><td>Webcam (<code>webcam.rs</code> e o gêmeo Linux)</td><td>Media Foundation Source Reader (Linux: gêmeo próprio); escolhe o melhor modo até 1080p (<code>media/webcam.rs</code>) e reaproveita o caminho de conversão e codificação da tela. Hoje é <em>alternativa</em> à tela: uma fonte por vez</td><td class="yes">fica, ampliada: pode ir junto com a tela (seção 2.1)</td></tr>
+<tr><td>Várias pessoas transmitindo</td><td>Cada transmissão é independente, com o próprio link</td><td class="yes">fica, na mesma sala fixa (seção 2.1)</td></tr>
+<tr><td>Chat, voz, comunidade, replay, Discord, clipes, arquivos…</td><td>Cerca de metade das 48 mil linhas de Rust</td><td class="no">sai</td></tr>
+</table>
+<p>O <code>METRICS.md</code> já mostra 59–61 fps e 0% de frames perdidos num teste de 4 h com 5 viewers. A falta de estabilidade aparece em internet real:</p>
+<ul>
+<li><strong>Um viewer ruim piora todos.</strong> Existe um único encoder, e o bitrate é dividido igualmente: 70% do upload dividido por N.</li>
+<li><strong>Cascata de quadros-chave.</strong> Cada viewer que perde pacote pede um quadro-chave, e todos recebem esse pico.</li>
+<li><strong>Medição de banda desligada</strong> (<code>rtc.rs:436</code>).</li>
+<li><strong>Buffer do viewer em zero:</strong> qualquer variação de rede vira engasgo.</li>
+</ul>
+
+<h2>2. Arquitetura alvo</h2>
+<figure>
+<svg viewBox="0 0 960 470" role="img" aria-label="Arquitetura geral">
+  <defs>
+    <marker id="aM" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f6feb"/></marker>
+    <marker id="aS" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d9822b"/></marker>
+    <marker id="aP" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a94a3"/></marker>
+    <marker id="aF" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b54708"/></marker>
+  </defs>
+
+  <!-- Host -->
+  <rect class="host" x="20" y="125" width="330" height="315" rx="10"/>
+  <text x="36" y="150" class="t-b">Seu PC: app instscreen</text>
+  <text x="36" y="167" class="t-sm">cada pessoa que transmite · instalado · sem servidor</text>
+  <rect class="box" x="36" y="180" width="298" height="38" rx="6"/><text x="48" y="204">Captura: tela (WGC / PipeWire) + webcam</text>
+  <rect class="box" x="36" y="226" width="298" height="38" rx="6"/><text x="48" y="250">Encoder GPU: tela ×2 + webcam ×2</text>
+  <rect class="box" x="36" y="272" width="298" height="38" rx="6"/><text x="48" y="296">Mini-SFU: qualidade por amigo + BWE</text>
+  <rect class="box" x="36" y="318" width="298" height="38" rx="6"/><text x="48" y="342">str0m: WebRTC (SRTP, NACK, TWCC)</text>
+  <rect class="box" x="36" y="364" width="298" height="38" rx="6"/><text x="48" y="388">Sinalização MQTT · UPnP / NAT-PMP</text>
+  <text x="36" y="426" class="t-sm">Sala fixa salva em config.json → link nunca muda</text>
+
+  <!-- Brokers -->
+  <rect class="box" x="380" y="20" width="270" height="80" rx="10"/>
+  <text x="396" y="45" class="t-b">Brokers MQTT públicos</text>
+  <text x="396" y="64" class="t-sm">emqx · hivemq · mosquitto (em paralelo)</text>
+  <text x="396" y="82" class="t-sm">só convites e presença · poucos KB · cifrado</text>
+
+  <!-- Pages -->
+  <rect class="box" x="690" y="20" width="250" height="80" rx="10"/>
+  <text x="706" y="45" class="t-b">Página de download</text>
+  <text x="706" y="64" class="t-sm">GitHub Pages · só o instalador</text>
+  <text x="706" y="82" class="t-sm">opcional · não passa vídeo</text>
+
+  <!-- Viewers -->
+  <rect class="box" x="700" y="175" width="240" height="64" rx="8"/>
+  <text x="716" y="200" class="t-b">Amigo A: app instscreen</text><text x="716" y="220" class="t-sm">recebe 1080p60 · ~9 Mbps</text>
+  <rect class="box" x="700" y="275" width="240" height="64" rx="8"/>
+  <text x="716" y="300" class="t-b">Amigo B: app instscreen</text><text x="716" y="320" class="t-sm">recebe 1080p60 · ~9 Mbps</text>
+  <rect class="box" x="700" y="375" width="240" height="64" rx="8"/>
+  <text x="716" y="400" class="t-b">Amigo C: internet fraca</text><text x="716" y="420" class="t-sm">recebe 720p30 · ~2,5 Mbps</text>
+
+  <!-- Media -->
+  <path class="media" d="M350,296 C520,296 540,207 698,207" marker-end="url(#aM)"/>
+  <path class="media" d="M350,300 L698,307" marker-end="url(#aM)"/>
+  <path class="media" d="M350,304 C520,304 540,407 698,407" marker-end="url(#aM)"/>
+  <text x="380" y="195" class="t-lbl t-b" style="fill:#1f6feb">Vídeo direto P2P (WebRTC)</text>
+  <text x="380" y="212" class="t-lbl t-sm">IPv6 · hole punch IPv4 · porta via UPnP</text>
+  <text x="400" y="455" class="t-lbl t-sm">Upload do seu PC = soma do que cada amigo recebe de você (tela + webcam)</text>
+
+  <!-- Signaling -->
+  <path class="signal" d="M185,125 V60 H378" marker-end="url(#aS)"/>
+  <text x="196" y="52" class="t-lbl t-sm" style="fill:#d9822b">presença + convite SDP</text>
+  <path class="signal" d="M600,100 V140 H760 V173" marker-end="url(#aS)"/>
+  <text x="610" y="133" class="t-lbl t-sm" style="fill:#d9822b">convite SDP</text>
+  <path class="plain" d="M880,100 V173" marker-end="url(#aP)" stroke-dasharray="2 3"/>
+  <text x="888" y="145" class="t-lbl t-sm">instala 1 vez</text>
+</svg>
+<figcaption><span class="sw" style="background:#1f6feb"></span>vídeo (direto, sem intermediário) &nbsp; <span class="sw" style="background:#d9822b"></span>sinalização (só no início da conexão) &nbsp; <span class="sw" style="background:#8a94a3"></span>download do instalador (uma vez)</figcaption>
+</figure>
+
+<p><strong>Infraestrutura própria: nenhuma.</strong></p>
+<ul>
+<li>Os brokers MQTT são públicos e só transportam o "aperto de mão": a oferta e a resposta SDP, e a presença da sala.</li>
+<li>Depois que a conexão abre, o vídeo vai direto do seu PC para cada amigo.</li>
+<li>Quem assiste também usa o app, instalado uma vez. O link da sala abre o app direto (<code>instscreen://</code>); a página de download no GitHub Pages é opcional.</li>
+</ul>
+
+<h3>Mini-SFU dentro do app</h3>
+<p>Um SFU de verdade, como LiveKit ou mediasoup, fica num servidor. Ele recebe algumas qualidades do mesmo vídeo e repassa a cada participante a melhor que a internet dele aguenta. Aqui o seu PC faz isso sozinho:</p>
+<ul>
+<li>Codifica duas vezes na GPU.</li>
+<li>Para cada amigo, escolhe qual das duas versões enviar, conforme a banda medida daquele amigo.</li>
+</ul>
+<p>O <code>str0m</code> já traz as peças de WebRTC para isso: estimativa de banda (TWCC), retransmissão (NACK/RTX) e pacer. O trabalho é ligar essas peças por amigo e acrescentar o seletor.</p>
+
+<h3>2.1 Várias pessoas transmitindo + webcam</h3>
+<p>Na mesma sala fixa, qualquer participante pode transmitir a tela, abrir a webcam, ou as duas coisas. Não muda a arquitetura: <strong>cada pessoa que transmite é o próprio mini-SFU</strong>, com as mesmas regras do quadro acima, e manda o vídeo direto para cada amigo. Sem servidor no meio, cada um paga o próprio upload; ninguém repassa o vídeo de outro.</p>
+<table>
+<tr><th>Faixa</th><th>Camada alta</th><th>Camada baixa</th><th>Controles</th></tr>
+<tr><td>Tela</td><td>1080p60 · ~9 Mbps</td><td>720p30 · ~2,5 Mbps</td><td rowspan="2">Os mesmos para as duas: BWE/TWCC por amigo, IDR só sob pedido (no máx. 1/s por camada), buffer de 30–50 ms no viewer, decodificação DXVA, troca automática de camada</td></tr>
+<tr><td>Webcam</td><td>melhor modo da câmera até 1080p (o <code>pick_best_mode</code> já escolhe), em geral 720p30 ou 1080p30 · ~2,5–4 Mbps</td><td>360p30 · ~0,6 Mbps</td></tr>
+</table>
+<p><strong>Para quem assiste:</strong></p>
+<ul>
+<li><strong>Uma tela em foco, em 1080p60.</strong> As outras telas aparecem em grade na camada 720p30; as webcams, na camada 360p30. Um clique troca o foco: o app pede a camada alta da nova tela (com um IDR, dentro do limite de 1/s) e baixa a anterior.</li>
+<li><strong>Webcam ampliada</strong> sobe para a camada alta dela, do mesmo jeito.</li>
+<li><strong>Áudio:</strong> o áudio de cada tela vem junto com ela (Opus); o app toca o da tela em foco e deixa os outros com volume ajustável.</li>
+<li><strong>PC fraco:</strong> o app soma o tempo de decodificação de todas as faixas (<code>WatchStats</code>). Se passar do orçamento, baixa primeiro as miniaturas (menos fps, ou pausa as que estão fora da tela) e só por último a tela em foco, que cai para 720p30 (seção 5.5).</li>
+</ul>
+<p><strong>Para quem transmite:</strong> tela e webcam juntas são 4 codificações na GPU (2 camadas cada). AMD e Intel não limitam sessões; a NVIDIA limita em placas de consumo, então isso entra no teste de hardware (seção 10). A admissão por ~70% do upload passa a contar tela + webcam (seção 5.4).</p>
+
+<h2>3. Dentro do app: o caminho de cada quadro</h2>
+<figure>
+<svg viewBox="0 0 960 330" role="img" aria-label="Pipeline de mídia do host">
+  <rect class="box" x="10" y="120" width="95" height="60" rx="8"/><text x="24" y="146" class="t-b">Tela</text><text x="24" y="164" class="t-sm">jogo / app</text>
+  <rect class="host" x="125" y="120" width="125" height="60" rx="8"/><text x="137" y="146" class="t-b">Captura WGC</text><text x="137" y="164" class="t-sm">GPU, zero-cópia</text>
+  <rect class="host" x="270" y="120" width="135" height="60" rx="8"/><text x="282" y="146" class="t-b">BGRA → NV12</text><text x="282" y="164" class="t-sm">+ escala p/ 720p</text>
+  <rect class="host" x="430" y="55" width="155" height="62" rx="8"/><text x="442" y="80" class="t-b">Encoder A</text><text x="442" y="99" class="t-sm">1080p60 · 8–12 Mbps</text>
+  <rect class="host" x="430" y="183" width="155" height="62" rx="8"/><text x="442" y="208" class="t-b">Encoder B</text><text x="442" y="227" class="t-sm">720p30 · 2–3 Mbps</text>
+  <rect class="host" x="610" y="85" width="160" height="130" rx="8"/>
+  <text x="622" y="110" class="t-b">Seletor por amigo</text>
+  <text x="622" y="132" class="t-sm">banda por amigo (TWCC)</text>
+  <text x="622" y="150" class="t-sm">desce: banda caiu ~2 s</text>
+  <text x="622" y="168" class="t-sm">sobe: sondou com folga</text>
+  <text x="622" y="186" class="t-sm">troca no quadro-chave</text>
+  <rect class="box" x="795" y="45" width="155" height="52" rx="8"/><text x="807" y="67" class="t-b">Amigo A · pacer</text><text x="807" y="85" class="t-sm">camada 1080p60</text>
+  <rect class="box" x="795" y="124" width="155" height="52" rx="8"/><text x="807" y="146" class="t-b">Amigo B · pacer</text><text x="807" y="164" class="t-sm">camada 1080p60</text>
+  <rect class="box" x="795" y="203" width="155" height="52" rx="8"/><text x="807" y="225" class="t-b">Amigo C · pacer</text><text x="807" y="243" class="t-sm">camada 720p30</text>
+
+  <path class="media" d="M105,150 H123" marker-end="url(#aM)"/>
+  <path class="media" d="M250,150 H268" marker-end="url(#aM)"/>
+  <path class="media" d="M405,140 C418,140 415,86 428,86" marker-end="url(#aM)"/>
+  <path class="media" d="M405,160 C418,160 415,214 428,214" marker-end="url(#aM)"/>
+  <path class="media" d="M585,86 C598,86 596,125 608,125" marker-end="url(#aM)"/>
+  <path class="media" d="M585,214 C598,214 596,175 608,175" marker-end="url(#aM)"/>
+  <path class="media" d="M770,120 C782,120 780,71 793,71" marker-end="url(#aM)"/>
+  <path class="media" d="M770,150 H793" marker-end="url(#aM)"/>
+  <path class="media" d="M770,180 C782,180 780,229 793,229" marker-end="url(#aM)"/>
+
+  <path class="fb" d="M872,255 V295 H507 V247" marker-end="url(#aF)"/>
+  <path class="fb" d="M507,295 H415 V30 H507 V53" marker-end="url(#aF)"/>
+  <text x="480" y="315" class="t-lbl t-sm" style="fill:#b54708">amigo perdeu imagem (PLI/FIR) → quadro-chave, no máx. 1/s por camada</text>
+  <text x="125" y="215" class="t-sm">tela parada: reenvio a 5 fps</text>
+  <text x="125" y="232" class="t-sm">(heartbeat que já existe)</text>
+</svg>
+<figcaption>Um quadro capturado vira duas versões codificadas. Cada amigo tem um pacer próprio e recebe uma das versões.</figcaption>
+</figure>
+
+<p><strong>O que muda em relação a hoje:</strong></p>
+<ul>
+<li><strong>Hoje:</strong> há um único encoder, cujo bitrate é recalculado a cada segundo pela divisão do upload entre todos. Se alguém está mal, todos caem juntos para 30 fps.</li>
+<li><strong>No plano:</strong>
+  <ul>
+  <li>O encoder A fica em 1080p60 enquanto houver ao menos um amigo que aguente.</li>
+  <li>Quem não aguenta recebe o encoder B, sem afetar ninguém.</li>
+  <li>A fila que descarta pacotes até o próximo quadro-chave (<code>rtc.rs:603–617</code>) continua, agora por amigo, como última defesa.</li>
+  </ul>
+</li>
+</ul>
+
+<h2>4. Do link à imagem</h2>
+<figure>
+<svg viewBox="0 0 960 510" role="img" aria-label="Fluxo de conexão">
+  <rect class="host" x="60" y="10" width="180" height="40" rx="8"/><text x="96" y="35" class="t-b">App (quem transmite)</text>
+  <rect class="box" x="390" y="10" width="180" height="40" rx="8"/><text x="420" y="35" class="t-b">Brokers MQTT públicos</text>
+  <rect class="box" x="720" y="10" width="180" height="40" rx="8"/><text x="752" y="35" class="t-b">Amigo (app)</text>
+  <line class="lifeline" x1="150" y1="50" x2="150" y2="500"/>
+  <line class="lifeline" x1="480" y1="50" x2="480" y2="500"/>
+  <line class="lifeline" x1="810" y1="50" x2="810" y2="500"/>
+
+  <path class="signal" d="M150,90 H476" marker-end="url(#aS)"/>
+  <text x="165" y="82" class="t-lbl t-sm">① abre o app → anuncia "online" (mensagem retida + LWT "offline")</text>
+
+  <path class="plain" d="M150,142 H806" marker-end="url(#aP)" stroke-dasharray="2 3"/>
+  <text x="165" y="134" class="t-lbl t-sm">② manda o link fixo no grupo (WhatsApp etc.): sempre o mesmo</text>
+
+  <rect class="box" x="650" y="165" width="300" height="38" rx="6"/>
+  <text x="662" y="189" class="t-sm">③ clica no link → abre o app (instscreen://)</text>
+
+  <path class="signal" d="M480,246 H806" marker-end="url(#aS)"/>
+  <text x="490" y="238" class="t-lbl t-sm">④ sala online? sim → conecta · não → "aguardando"</text>
+
+  <path class="signal" d="M810,298 H154" marker-end="url(#aS)"/>
+  <text x="300" y="290" class="t-lbl t-sm">⑤ oferta SDP, cifrada com o token da sala (AES-256-GCM)</text>
+
+  <path class="signal" d="M150,350 H806" marker-end="url(#aS)"/>
+  <text x="165" y="342" class="t-lbl t-sm">⑥ resposta SDP + endereços: IPv6, IPv4 público, porta aberta via UPnP</text>
+
+  <path class="media" d="M154,402 H806" marker-start="url(#aM)" marker-end="url(#aM)"/>
+  <text x="250" y="394" class="t-lbl t-b" style="fill:#1f6feb">⑦ ICE: conexão direta. O broker sai de cena</text>
+
+  <path class="media" d="M150,454 H806" marker-end="url(#aM)" style="stroke-width:5"/>
+  <text x="200" y="446" class="t-lbl t-b" style="fill:#1f6feb">⑧ quadro-chave + vídeo 1080p60 · 1º quadro em menos de 1 s</text>
+  <text x="165" y="490" class="t-sm">Se o app fechar: o broker publica o LWT "offline" → o app do amigo volta a "aguardando" e reconecta sozinho.</text>
+</svg>
+<figcaption>As linhas laranja passam pelos brokers públicos; as azuis são diretas.</figcaption>
+</figure>
+<p><strong>A sala fixa usa dois recursos do próprio protocolo MQTT</strong>, sem servidor nosso:</p>
+<ul>
+<li><strong>Mensagem retida:</strong> quem chega já vê que a sala está online.</li>
+<li><strong>Last Will (LWT):</strong> se o app cair, o broker publica "offline" sozinho.</li>
+</ul>
+<p><strong>Sala e reconexão:</strong></p>
+<ul>
+<li>A sala (id e token) é gerada uma vez e fica salva no <code>config.json</code>. Hoje ela muda a cada sessão (<code>session.rs:158</code>).</li>
+<li>O app do amigo tenta reconectar indefinidamente, com espera crescente entre tentativas. Hoje desiste após 20 s.</li>
+</ul>
+
+<h2>5. Como chegar a 1080p60, baixa latência e imagem fiel sem servidor</h2>
+
+<h3>5.1 Orçamento de latência (do quadro na sua tela ao quadro na tela do amigo)</h3>
+<figure>
+<svg viewBox="0 0 960 150" role="img" aria-label="Orçamento de latência">
+  <rect x="390" y="30" width="525" height="60" fill="#1a7f37" opacity="0.12"/>
+  <text x="400" y="24" class="t-sm" style="fill:#1a7f37">meta do projeto: 100–250 ms</text>
+  <rect x="40"    y="45" width="28"   height="34" fill="var(--l1)"/>
+  <rect x="68"    y="45" width="3.5"  height="34" fill="var(--l2)"/>
+  <rect x="71.5"  y="45" width="21"   height="34" fill="var(--l3)"/>
+  <rect x="92.5"  y="45" width="10.5" height="34" fill="var(--l4)"/>
+  <rect x="103"   y="45" width="70"   height="34" fill="var(--l5)"/>
+  <rect x="173"   y="45" width="140"  height="34" fill="var(--l6)"/>
+  <rect x="313"   y="45" width="14"   height="34" fill="var(--l7)"/>
+  <rect x="327"   y="45" width="28"   height="34" fill="var(--l8)"/>
+  <text x="118" y="67" style="fill:#fff;font-size:12px">rede</text>
+  <text x="200" y="67" style="fill:#fff;font-size:12px">buffer do viewer</text>
+  <line x1="355" y1="38" x2="355" y2="88" stroke="var(--fg)" stroke-width="1.5"/>
+  <text x="300" y="105" class="t-b">≈ 90 ms típico</text>
+  <line x1="40" y1="120" x2="915" y2="120" stroke="var(--line)"/>
+  <g class="t-sm">
+    <text x="36" y="138">0</text><text x="207" y="138">50</text><text x="380" y="138">100</text>
+    <text x="555" y="138">150</text><text x="730" y="138">200</text><text x="900" y="138">250 ms</text>
+  </g>
+</svg>
+</figure>
+<table>
+<tr><th>Etapa</th><th>Típico</th><th>Pior caso</th><th>De onde vem</th></tr>
+<tr><td><span class="sw" style="background:var(--l1)"></span>Captura (espera do próximo quadro)</td><td>8 ms</td><td>16 ms</td><td>60 fps = um quadro a cada 16,7 ms</td></tr>
+<tr><td><span class="sw" style="background:var(--l2)"></span>Conversão de cor e escala na GPU</td><td>1 ms</td><td>2 ms</td><td>ID3D11VideoProcessor</td></tr>
+<tr><td><span class="sw" style="background:var(--l3)"></span>Codificação na GPU</td><td>6 ms</td><td>12 ms</td><td>p50/p99 medidos no <code>METRICS.md</code></td></tr>
+<tr><td><span class="sw" style="background:var(--l4)"></span>Empacotar + pacer</td><td>3 ms</td><td>10 ms</td><td>frames de tamanho estável ajudam (VBV curto)</td></tr>
+<tr><td><span class="sw" style="background:var(--l5)"></span>Rede (Brasil, conexão direta)</td><td>20 ms</td><td>60 ms</td><td>sem servidor no meio = rota mais curta possível</td></tr>
+<tr><td><span class="sw" style="background:var(--l6)"></span>Buffer do viewer</td><td>40 ms</td><td>60 ms</td><td>hoje é 0 (engasga); 30–50 ms troca um pouco de atraso por fluidez</td></tr>
+<tr><td><span class="sw" style="background:var(--l7)"></span>Decodificação no app</td><td>4 ms</td><td>8 ms</td><td>Media Foundation low-latency; estes números supõem hardware (DXVA), que entra na Etapa 1. Hoje é software</td></tr>
+<tr><td><span class="sw" style="background:var(--l8)"></span>Exibição (vsync)</td><td>8 ms</td><td>16 ms</td><td>monitor de 60 Hz</td></tr>
+<tr><td><strong>Total</strong></td><td><strong>≈ 90 ms</strong></td><td><strong>≈ 185 ms</strong></td><td>dentro da meta nos dois casos</td></tr>
+</table>
+<p>Valores típicos são estimativas a medir na Etapa 1 com as estatísticas que o viewer nativo já coleta (<code>WatchStats</code>). O único item que o plano <em>aumenta</em> de propósito é o buffer do viewer: são ~40 ms a mais em troca de não engasgar.</p>
+
+<h3>5.2 Parâmetros: hoje × plano</h3>
+<table>
+<tr><th>Parâmetro</th><th>Hoje</th><th>Plano</th><th>Por quê</th></tr>
+<tr><td>Bitrate 1080p60</td><td>6 Mbps fixo</td><td>8–12 Mbps, com teto pela banda de cada amigo</td><td>Texto nítido mesmo com a tela em movimento</td></tr>
+<tr><td>Medição de banda</td><td>desligada; alvo = 70% do upload ÷ N</td><td>TWCC/BWE do <code>str0m</code>, uma por amigo</td><td>Um amigo ruim não derruba os outros</td></tr>
+<tr><td>Qualidades</td><td>1 encoder para todos</td><td>2 encoders: 1080p60 + 720p30</td><td>Cada amigo recebe o que aguenta</td></tr>
+<tr><td>Quadro-chave (IDR)</td><td>a cada 2 s, mais pedidos por amigo (500 ms de intervalo cada)</td><td>só sob pedido, no máx. 1/s por camada somando todos, mais 1 de segurança a cada ~10 s</td><td>O IDR é 5–10× maior que um quadro normal; IDR periódico vira pico e engasgo</td></tr>
+<tr><td>Buffer do encoder (VBV)</td><td><code>max(bitrate/32, 64 KB)</code>, unidade a conferir</td><td>1–2 quadros (≈ bitrate ÷ 60)</td><td>Quadros de tamanho previsível = latência baixa e estável</td></tr>
+<tr><td>Perfil H.264</td><td>Baseline, nível automático</td><td>Nível 4.2 explícito; perfil High sem B-frames (Constrained High)</td><td>4.2 é o nível certo para 1080p60. O Baseline existia pela compatibilidade com o Firefox (<code>encoder.rs:387</code>); sem navegador, o High rende ~10–15% a mais de qualidade pelos mesmos bits</td></tr>
+<tr><td>Buffer do viewer</td><td>nenhum (exibe ao chegar)</td><td>30–50 ms no viewer nativo</td><td>Absorve a variação normal da internet</td></tr>
+<tr><td>Queda para 30 fps</td><td>a sessão inteira, abaixo de 2 Mbps</td><td>só para o amigo afetado, que passa à camada 720p30</td><td>Isola o problema</td></tr>
+<tr><td>Reconexão</td><td>desiste em 20 s</td><td>tenta sempre, com espera crescente</td><td>A sala fixa espera você voltar</td></tr>
+</table>
+
+<h3>5.3 Fidelidade de imagem: limites honestos</h3>
+<ul>
+<li><strong>Cor 4:2:0.</strong> Os encoders e decoders H.264 das GPUs trabalham com cor reduzida (4:2:0). Texto colorido pequeno, como vermelho sobre preto, pode borrar um pouco. É assim no Discord e no Meet; 4:4:4 exigiria hardware específico dos dois lados e fica fora do plano.</li>
+<li><strong>AV1, mais adiante.</strong> Tem ferramentas próprias para conteúdo de tela e ~30% mais qualidade por bit. Só existe encoder de hardware em GPUs recentes (RTX 40+, RX 7000+, Intel Arc). Seria uma 3ª opção automática quando a GPU de quem transmite e a de quem assiste suportarem, sempre com H.264 como base.</li>
+<li><strong>60 fps garantido no envio.</strong> O encoder no p99 (12 ms) cabe nos 16,7 ms de um quadro. O limitador de captura e o heartbeat de tela parada já existem.</li>
+</ul>
+
+<h3>5.4 O limite do "sem servidor"</h3>
+<div class="note">
+<p style="margin:0">Sem servidor no meio, o seu PC envia uma cópia do vídeo para cada amigo. <strong>Upload necessário ≈ (amigos em 1080p60 × ~9 Mbps) + (amigos em 720p30 × ~2,5 Mbps)</strong>, mais a webcam, se ligada: <strong>(amigos com a sua câmera ampliada × ~2,5–4 Mbps) + (demais amigos × ~0,6 Mbps)</strong>. Isso vale para qualquer app P2P. A tabela abaixo é o pior caso, em que todos têm a sua tela em foco.</p>
+<table style="margin-bottom:0">
+<tr><th>Seu upload</th><th>Amigos em 1080p60</th><th>Ou misturando</th></tr>
+<tr><td>50 Mbps</td><td>~3–4</td><td>3 em 1080p + 4 em 720p</td></tr>
+<tr><td>100 Mbps</td><td>~7</td><td>6 em 1080p + 6 em 720p</td></tr>
+<tr><td>300 Mbps</td><td>~10, limite prático da CPU/rede local</td><td>10 em 1080p + vários em 720p</td></tr>
+</table>
+<p style="margin:8px 0 0">A admissão usa ~70% do upload medido, contando tela + webcam. Quem chega depois que o orçamento de 1080p acabou entra direto em 720p30, em vez de piorar quem já está assistindo. Webcam ligada com 5 amigos custa ~3 Mbps a mais (todos na camada 360p30).</p>
+<p style="margin:8px 0 0"><strong>Várias pessoas transmitindo:</strong> cada uma paga só o próprio upload, pela mesma conta. Na prática a conta fica mais leve, porque cada amigo põe em foco uma tela só: quem não está em foco manda 720p30 (~2,5 Mbps) para aquele amigo. O <strong>download</strong> de quem assiste é a soma do que recebe, por exemplo 1 tela em foco + 2 telas em grade + 3 webcams ≈ 9 + 5 + 1,8 ≈ 16 Mbps, folgado para banda larga comum.</p>
+</div>
+
+<h3>5.5 Computador fraco</h3>
+<p>O que o código já faz: a conversão de cor do quadro roda na placa de vídeo (<code>video.rs</code>, shader OpenGL), e a tela só é redesenhada quando chega quadro novo. O que ainda pesa é decodificar na CPU e copiar cada quadro decodificado para a memória antes de enviá-lo à placa de vídeo.</p>
+<table>
+<tr><th>Situação</th><th>O que fazer</th><th>Quando</th></tr>
+<tr><td>Amigo com CPU fraca</td><td><strong>Decodificar na placa de vídeo (DXVA), passo 1: decodificar na GPU e copiar para a memória.</strong> Passar um dispositivo D3D11 ao decoder Media Foundation que já existe e copiar o quadro decodificado para a memória, entregando ao OpenGL como hoje. Tira da CPU a parte mais pesada (decodificar); a cópia que sobra custa bem menos. Quase toda GPU dos últimos ~10 anos, inclusive as integradas, decodifica H.264 1080p60. Volta para software se o driver recusar</td><td>Etapa 1</td></tr>
+<tr><td>Cópia do quadro pesando</td><td><strong>DXVA, passo 2: textura direto para o OpenGL.</strong> Compartilhar a textura D3D11 com o OpenGL pela extensão de interop (<code>WGL_NV_DX_interop2</code>, suportada por AMD, NVIDIA e Intel no Windows), sem passar pela memória. Mais trabalho e depende do driver, então mantém o passo 1 como volta</td><td>Só se a medição da Etapa 1 mostrar que precisa</td></tr>
+<tr><td>Amigo que mesmo assim não dá conta de 1080p60</td><td><strong>Trocar de camada sozinho.</strong> O app mede o tempo de decodificação (<code>WatchStats</code>); se passar de ~14 ms por quadro, pede 720p30, e volta para 1080p60 quando sobrar folga</td><td>Etapa 2</td></tr>
+<tr><td>Várias telas e webcams ao mesmo tempo</td><td><strong>Decodificar tudo na GPU (DXVA) e priorizar a tela em foco.</strong> A GPU decodifica várias faixas juntas (1 em 1080p60 + algumas em 720p30/360p30 cabem nas integradas recentes). O orçamento de decodificação é somado entre as faixas; quando estoura, o app baixa as miniaturas primeiro (menos fps, pausa as que estão fora da tela) e só depois a tela em foco (seção 2.1)</td><td>Etapa 3</td></tr>
+<tr><td>Nem 720p30 roda liso</td><td>3ª camada 540p30. Custa uma codificação a mais para quem transmite</td><td>Último recurso, só se medido</td></tr>
+<tr><td>Quem transmite sem encoder na placa de vídeo</td><td>Hoje o app recusa transmitir. Plano: encoder H.264 por software do Media Foundation, limitado a 720p30, com aviso na tela</td><td>Etapa 2</td></tr>
+</table>
+<p><strong>Por que a decodificação na GPU não é imediata:</strong> o quadro decodificado pela GPU fica numa textura Direct3D 11, mas o app desenha a tela com OpenGL, e os dois não compartilham textura direto. Daí os dois passos acima. O autor original deixou isso para depois (<code>decoder.rs:3</code>). No Linux, o gêmeo <code>platform/linux/decoder.rs</code> precisa do equivalente via VA-API.</p>
+<p>Com DXVA e a troca automática, a meta é que qualquer PC dos últimos ~10 anos assista à tela em foco em 1080p60, e o que não aguentar caia para 720p30 sem travar. Com o passo 1 pronto, o app decodifica como o navegador decodificaria, e com o controle de buffer que o navegador não dá.</p>
+
+<h2>6. Conectar sem servidor (NAT)</h2>
+<p><strong>Ordem de tentativa, do mais fácil ao mais difícil:</strong></p>
+<ol>
+<li><strong>IPv6 direto.</strong> Muito comum em fibra no Brasil; não tem NAT, então quase sempre conecta. Já funciona (<code>rtc.rs:139</code>).</li>
+<li><strong>Porta aberta no roteador via UPnP-IGD ou NAT-PMP/PCP.</strong> Novo. O app pede ao roteador para encaminhar uma porta e anuncia esse endereço ao amigo. Resolve o caso "o amigo está atrás de um NAT chato", porque o seu lado vira alcançável. Crates prontos: <code>igd-next</code> (UPnP) e <code>crab_nat</code> (NAT-PMP/PCP), a confirmar na implementação.</li>
+<li><strong>Hole punch IPv4 via STUN.</strong> Já funciona; resolve a maioria dos NATs domésticos.</li>
+</ol>
+<p><strong>Onde ainda pode falhar:</strong> CGNAT de operadora nos dois lados, sem IPv6 em nenhum deles e sem UPnP útil. Sem um relay (TURN) não há como conectar esses casos.</p>
+<ul>
+<li>Com IPv6 e UPnP, a estimativa é que seja uma minoria pequena. Na Etapa 4 vamos medir isso com amigos reais.</li>
+<li>O app vai mostrar uma mensagem clara: "a rede do seu amigo bloqueou a conexão direta".</li>
+<li>Ficam como opção futura, fora deste plano: um TURN gratuito de terceiros, como o do Cloudflare, configurável por quem quiser.</li>
+</ul>
+
+<h2>7. Soluções existentes avaliadas</h2>
+<p>Você pediu para usar algo pronto quando couber. O resultado: <strong>as peças prontas certas já estão no instscreen</strong> (<code>str0m</code>, o encoder e o decoder via Media Foundation e o MQTT público). O que falta são peças pequenas e prontas em volta delas, não uma troca de base.</p>
+<table>
+<tr><th>Solução</th><th>Serve sem VPS?</th><th>Decisão</th><th>Motivo</th></tr>
+<tr><td><code>str0m</code> (WebRTC em Rust)</td><td class="yes">sim</td><td class="yes">manter</td><td>Já em uso; tem TWCC/BWE, NACK/RTX e pacer. É a base do mini-SFU</td></tr>
+<tr><td>Navegador como viewer</td><td class="yes">sim</td><td class="no">não (decidido)</td><td>Seria o caminho sem instalar, mas o projeto é só app nativo: um viewer só para manter, com controle total de buffer, decoder e reconexão</td></tr>
+<tr><td>Media Foundation + AMF/NVENC/QSV</td><td class="yes">sim</td><td class="yes">manter</td><td>Já medido a 60 fps; trocar por FFmpeg traria dependência grande sem ganho claro</td></tr>
+<tr><td>MQTT público (mensagem retida + LWT)</td><td class="yes">sim</td><td class="yes">manter e usar mais</td><td>Presença da sala fixa sem servidor próprio</td></tr>
+<tr><td><code>igd-next</code> / <code>crab_nat</code></td><td class="yes">sim</td><td class="yes">adotar</td><td>UPnP e NAT-PMP/PCP prontos, para conectar mais amigos sem TURN</td></tr>
+<tr><td>Relays Nostr / trackers WebTorrent (estilo Trystero)</td><td class="yes">sim</td><td class="maybe">talvez depois</td><td>Mais caminhos públicos de sinalização, caso os brokers MQTT falhem</td></tr>
+<tr><td>Sunshine + Moonlight</td><td class="maybe">sim</td><td class="no">não</td><td>Ótima latência, mas 1 viewer por host e a licença é GPL-3</td></tr>
+<tr><td>GStreamer <code>webrtcsink</code></td><td class="maybe">parcial</td><td class="no">não</td><td>Exige servidor de sinalização e traz um runtime pesado no Windows; o <code>str0m</code> já cobre</td></tr>
+<tr><td>OBS + WHIP</td><td class="no">não</td><td class="no">não</td><td>WHIP precisa de um servidor receptor</td></tr>
+<tr><td>LiveKit, MediaMTX, Broadcast Box, mediasoup</td><td class="no">não</td><td class="no">não</td><td>São servidores (SFU); exigiriam VPS</td></tr>
+<tr><td>Cloudflare Realtime (SFU/TURN gerenciado)</td><td class="maybe">sem VPS, mas com conta</td><td class="maybe">opcional no futuro</td><td>Faixa gratuita existe, mas exige conta e chave de API; foge de "baixa e usa"</td></tr>
+</table>
+
+<h3>7.1 Tecnologias: o que fica e o que muda</h3>
+<p>Rust continua sendo a base. Nenhuma peça central precisa ser trocada para atingir a meta; o redesign da Etapa 6 é visual, feito no próprio egui.</p>
+<table>
+<tr><th>Peça</th><th>Decisão</th><th>Observação</th></tr>
+<tr><td>Rust (Edition 2024)</td><td class="yes">manter</td><td>Desempenho e controle de memória que o caminho do quadro exige</td></tr>
+<tr><td>eframe/egui (interface)</td><td class="yes">manter</td><td>Sem página web para compartilhar código, o Tauri perde o motivo. O vídeo precisa de superfície nativa, e o egui já desenha o quadro decodificado na placa de vídeo (OpenGL via glow)</td></tr>
+<tr><td><code>str0m</code></td><td class="yes">manter</td><td>Acompanhar a maturidade do BWE; avaliar na Etapa 2 se a estimativa por amigo é estável</td></tr>
+<tr><td>Media Foundation + AMF/NVENC/QSV</td><td class="yes">manter</td><td>Plano B: FFmpeg (<code>h264_nvenc</code>/<code>h264_amf</code>/<code>h264_qsv</code>) com intra-refresh, se os picos de quadro-chave continuarem depois da Etapa 1</td></tr>
+<tr><td>WGC (captura), PipeWire no Linux</td><td class="yes">manter</td><td>Captura por GPU, sem cópia para a CPU</td></tr>
+<tr><td>MQTT público + AES-256-GCM</td><td class="yes">manter</td><td>Sinalização sem servidor próprio</td></tr>
+<tr><td>Decoder Media Foundation (viewer)</td><td class="yes">manter</td><td>H.264 com <code>MF_LOW_LATENCY</code>; passa para DXVA/D3D11 (hardware) na Etapa 1: primeiro com cópia para a memória, depois interop D3D11→OpenGL se preciso, sempre com volta para software (seção 5.5). No Linux, o gêmeo em <code>platform/linux/decoder.rs</code>, via VA-API</td></tr>
+</table>
+
+<h2>8. O que sai do código</h2>
+<ul>
+<li><strong>Rust:</strong> <code>community</code>, <code>voice</code>, <code>voice_host</code>, <code>web_bridge</code>, <code>files</code>, <code>discord</code>, <code>preview</code>, <code>replay</code>, <code>sounds</code>, <code>companion</code>, <code>clip</code>, <code>clipboard_img</code>, <code>thumb</code>; <code>app/{chat, server, social, modals, companion, omarchy}</code>; os gêmeos Linux desses módulos; <code>platform/secret</code>. A <code>webcam</code> (e o gêmeo Linux) <strong>fica</strong>.</li>
+<li><strong>Web:</strong> <code>index.html</code> (viewer web), <code>servidor.html</code>, <code>transmitir.html</code>, <code>broadcast.js</code> e o que só eles usam. O GitHub Pages pode ficar só como página de download.</li>
+<li><strong>Antes de cortar, mover:</strong> <code>community::hex</code> e <code>now_secs</code>; os utilitários HTTP de <code>preview</code>/<code>discord</code> usados pelo <code>update.rs</code>; <code>voice::PTT_HELD</code> no Linux; as partes de replay espalhadas em <code>session.rs</code>, <code>config.rs</code> e <code>app/</code>.</li>
+<li><strong>Domínio:</strong> trocar <code>instscreen.com.br</code> pelo seu (CNAME do Pages, se mantido, <code>update.rs</code>, link em <code>relay.rs</code>, teste em <code>signal.rs</code>). Manter o aviso MIT do autor original.</li>
+</ul>
+
+<h2>9. Etapas</h2>
+<figure>
+<svg viewBox="0 0 1125 120" role="img" aria-label="Etapas">
+  <g>
+    <rect class="box" x="5"   y="15" width="148" height="90" rx="8"/><text x="17"  y="40" class="t-sm">Etapa 0</text><text x="17"  y="62" class="t-b">Cortes</text><text x="17"  y="82" class="t-sm">~metade do código</text>
+    <rect class="host" x="165" y="15" width="148" height="90" rx="8"/><text x="177" y="40" class="t-sm">Etapa 1</text><text x="177" y="62" class="t-b">Sala fixa + ajustes</text><text x="177" y="82" class="t-sm">bitrate, IDR, buffer</text>
+    <rect class="host" x="325" y="15" width="148" height="90" rx="8"/><text x="337" y="40" class="t-sm">Etapa 2</text><text x="337" y="62" class="t-b">Mini-SFU</text><text x="337" y="82" class="t-sm">BWE + 2 camadas</text>
+    <rect class="host" x="485" y="15" width="148" height="90" rx="8"/><text x="497" y="40" class="t-sm">Etapa 3</text><text x="497" y="62" class="t-b">Várias telas</text><text x="497" y="82" class="t-sm">+ webcam, foco</text>
+    <rect class="host" x="645" y="15" width="148" height="90" rx="8"/><text x="657" y="40" class="t-sm">Etapa 4</text><text x="657" y="62" class="t-b">Conexão robusta</text><text x="657" y="82" class="t-sm">UPnP, IPv6, brokers</text>
+    <rect class="box" x="805" y="15" width="148" height="90" rx="8"/><text x="817" y="40" class="t-sm">Etapa 5</text><text x="817" y="62" class="t-b">Instalador</text><text x="817" y="82" class="t-sm">link abre o app</text>
+    <rect class="box" x="965" y="15" width="148" height="90" rx="8"/><text x="977" y="40" class="t-sm">Etapa 6</text><text x="977" y="62" class="t-b">Redesign visual</text><text x="977" y="82" class="t-sm">UI nova</text>
+  </g>
+</svg>
+<figcaption>Em destaque, as etapas que mexem diretamente em qualidade e estabilidade.</figcaption>
+</figure>
+<table>
+<tr><th>Etapa</th><th>Entrega</th><th>Pronto quando</th></tr>
+<tr><td>0. Cortes</td><td>Remover módulos e páginas listados na seção 8 (a webcam fica); trocar o domínio</td><td><code>just verify</code> e <code>just clippy-windows</code> passam; transmitir a tela, transmitir a webcam e assistir funcionam como antes</td></tr>
+<tr><td>1. Sala fixa + ajustes</td><td>
+  <ul>
+  <li>Sala persistida, com presença por mensagem retida + LWT.</li>
+  <li>Viewer nativo que espera e reconecta sozinho.</li>
+  <li>Parâmetros: bitrate, IDR sob pedido com dedupe global, nível 4.2, VBV, buffer de 30–50 ms.</li>
+  <li>Decodificação na placa de vídeo (DXVA, passo 1: decodificar na GPU e copiar para a memória), com volta para software; medir CPU e cópia para decidir o passo 2 (seção 5.5).</li>
+  </ul>
+</td><td>Mesmo link funciona após reiniciar o app; 1080p60 sem engasgo com 3–5 amigos; latência medida dentro da meta</td></tr>
+<tr><td>2. Mini-SFU</td><td>BWE por amigo, encoder B (720p30), seletor com troca no quadro-chave, admissão por orçamento de upload; troca automática para 720p30 quando o amigo não dá conta de decodificar; encoder por software em 720p30 para quem não tem encoder na placa (seção 5.5)</td><td>Ao limitar a banda de 1 amigo, os outros continuam em 1080p60 sem queda; um PC fraco cai para 720p30 sem travar</td></tr>
+<tr><td>3. Várias telas + webcam</td><td>
+  <ul>
+  <li>Sala com vários transmissores: presença de cada um na sala fixa; cada um é o próprio mini-SFU da Etapa 2.</li>
+  <li>Webcam como faixa própria, junto com a tela ou sozinha, com 2 camadas (alta até 1080p, 360p30) e os mesmos controles: BWE, IDR sob pedido, buffer, DXVA.</li>
+  <li>Viewer com várias faixas: tela em foco em 1080p60, grade em 720p30, webcams em 360p30; troca de foco com um clique; orçamento de decodificação somado, baixando as miniaturas primeiro.</li>
+  <li>Admissão de upload contando tela + webcam.</li>
+  </ul>
+</td><td>3 pessoas transmitindo tela e 2 com webcam na mesma sala, com 5 assistindo: a tela em foco fica em 1080p60 sem engasgo; trocar o foco leva menos de 1 s; num PC fraco as miniaturas caem antes da tela em foco</td></tr>
+<tr><td>4. Conexão robusta</td><td>UPnP/NAT-PMP, prioridade IPv6, broker extra de reserva, mensagem de erro clara</td><td>Taxa de conexão medida com amigos reais em operadoras diferentes</td></tr>
+<tr><td>5. Instalador</td><td>Instalador Windows simples, o mesmo para quem transmite e quem assiste; registra o protocolo <code>instscreen://</code> para o link abrir o app direto na sala; na primeira abertura o app mostra o link da sala para copiar</td><td>Alguém sem conhecimento técnico instala e transmite, e um amigo instala e assiste, em menos de 1 minuto cada</td></tr>
+<tr><td>6. Redesign</td><td>Nova interface do app, no egui (seção 7.1)</td><td>Definido depois</td></tr>
+</table>
+
+<h2>10. Riscos</h2>
+<ul>
+<li><strong>Brokers públicos sem garantia.</strong> Se todos caírem, ninguém se encontra. Mitigação: já usamos 3 em paralelo; dá para acrescentar outros, e relays Nostr como alternativa.</li>
+<li><strong>Upload de quem transmite.</strong> É o limite físico da seção 5.4, agora com a webcam somada; a admissão e as camadas menores evitam que ele derrube a transmissão. Com várias pessoas transmitindo, cada uma paga só o próprio upload.</li>
+<li><strong>Várias sessões de encoder ao mesmo tempo.</strong> Tela + webcam são 4 sessões (2 camadas cada). AMD e Intel não limitam. A NVIDIA limita sessões simultâneas em placas de consumo; 4 devem caber, mas o limite muda com o driver, então é preciso medir. Se não couber, a webcam vai só com a camada baixa. Testado até hoje só em AMD (<code>METRICS.md</code>), então é preciso testar em NVIDIA e Intel.</li>
+<li><strong>O amigo precisa instalar o app.</strong> Sem versão no navegador, a primeira vez exige baixar e instalar, e o Windows SmartScreen avisa em <code>.exe</code> sem assinatura. Mitigação: instalador pequeno e link <code>instscreen://</code> que abre direto na sala.</li>
+<li><strong>Computador fraco.</strong> Decodificar 1080p60 por software pesa em CPU fraca, várias telas e webcams somam carga, e quem não tem encoder na placa de vídeo hoje não transmite. Mitigação: DXVA na Etapa 1, troca automática para 720p30 e encoder por software em 720p30 na Etapa 2, orçamento de decodificação somado com as miniaturas caindo primeiro na Etapa 3 (seções 2.1 e 5.5).</li>
+<li><strong>CGNAT duplo sem IPv6.</strong> Pode não conectar (seção 6).</li>
+<li><strong>Áudio do sistema.</strong> O áudio da tela (<code>rusty-opus</code>) precisa continuar funcionando depois dos cortes da Etapa 0, que removem a voz; conferir que nada dele depende dos módulos cortados.</li>
+</ul>
+
+<h2>11. Decisões em aberto</h2>
+<ol>
+<li><strong>Microfone junto da webcam?</strong> A voz sai do plano, então hoje a webcam iria sem som. Dá para mandar o microfone como faixa Opus da própria webcam, sem trazer de volta o módulo de voz.</li>
+<li><strong>Limite de telas simultâneas na sala?</strong> A arquitetura não impõe; o que limita é o upload de cada um e a decodificação de quem assiste. Definir um teto padrão (por exemplo 4 telas) depois de medir na Etapa 3.</li>
+</ol>
+<p><strong>Já decidido:</strong> várias pessoas podem transmitir na mesma sala ao mesmo tempo, e cada uma pode abrir a webcam, junto com a tela ou sozinha, com a mesma qualidade e os mesmos controles de estabilidade (seção 2.1). Só app nativo. Não há viewer nem transmissão pelo navegador; com isso, o suporte ao Firefox deixa de existir como questão e o perfil High fica liberado.</p>
+
+</main>
+</body>
+</html>

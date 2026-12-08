@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="pt-BR"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>INSTSCREEN — Configurações</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800&amp;family=JetBrains+Mono:wght@400;500;700&amp;family=Space+Grotesk:wght@400;500;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary-container": "#fff5f6",
+            "outline-variant": "#48474e",
+            "outline": "#76747c",
+            "on-secondary": "#470020",
+            "on-surface-variant": "#acaab2",
+            "surface-container-highest": "#25252e",
+            "secondary-fixed": "#ffc1d0",
+            "surface-bright": "#2b2b35",
+            "on-tertiary-fixed": "#003139",
+            "on-surface": "#f3eff9",
+            "primary-container": "#c5fe18",
+            "secondary-dim": "#ff6a9d",
+            "tertiary-dim": "#00cbe7",
+            "surface-container": "#191920",
+            "secondary-fixed-dim": "#ffadc3",
+            "on-secondary-fixed": "#6c0034",
+            "on-primary-fixed-variant": "#506900",
+            "surface-variant": "#25252e",
+            "on-primary-fixed": "#384b00",
+            "primary-fixed-dim": "#b8ef00",
+            "inverse-surface": "#fcf8ff",
+            "tertiary-container": "#00daf7",
+            "surface-tint": "#f3ffcd",
+            "surface": "#0e0e14",
+            "primary-dim": "#b8ef00",
+            "tertiary-fixed-dim": "#00cbe7",
+            "on-tertiary-container": "#004752",
+            "secondary": "#ff6a9d",
+            "surface-container-lowest": "#000000",
+            "tertiary-fixed": "#00daf7",
+            "error-container": "#b92902",
+            "tertiary": "#62e5ff",
+            "on-error-container": "#ffd2c8",
+            "inverse-primary": "#4e6700",
+            "on-error": "#450900",
+            "on-primary-container": "#475f00",
+            "primary": "#f3ffcd",
+            "on-background": "#f3eff9",
+            "on-primary": "#4e6700",
+            "on-tertiary": "#00515d",
+            "surface-container-high": "#1f1f27",
+            "error-dim": "#d53d18",
+            "inverse-on-surface": "#55545c",
+            "background": "#0e0e14",
+            "surface-container-low": "#13131a",
+            "on-tertiary-fixed-variant": "#00515d",
+            "error": "#ff7351",
+            "surface-dim": "#0e0e14",
+            "on-secondary-fixed-variant": "#a10050",
+            "secondary-container": "#ba005d",
+            "primary-fixed": "#c5fe18"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {},
+          "fontFamily": {
+            "headline": [
+              "Anybody"
+            ],
+            "display": [
+              "Anybody"
+            ],
+            "body": [
+              "Space Grotesk"
+            ],
+            "label": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {}
+        },
+      },
+    }
+  </script>
+<style>
+    .hud-grid-bg {
+      background-image:
+        linear-gradient(to right, rgba(72, 71, 78, 0.14) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(72, 71, 78, 0.14) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+
+    .hud-scanlines {
+      background: repeating-linear-gradient(
+        to bottom,
+        transparent 0px,
+        transparent 2px,
+        rgba(0, 0, 0, 0.18) 3px,
+        rgba(0, 0, 0, 0.18) 4px
+      );
+      pointer-events: none;
+    }
+
+    .chamfer-card {
+      clip-path: polygon(
+        0 0,
+        calc(100% - 14px) 0,
+        100% 14px,
+        100% 100%,
+        14px 100%,
+        0 calc(100% - 14px)
+      );
+    }
+
+    .chamfer-btn {
+      clip-path: polygon(
+        0 0,
+        calc(100% - 10px) 0,
+        100% 10px,
+        100% 100%,
+        10px 100%,
+        0 calc(100% - 10px)
+      );
+    }
+
+    .neon-lime-glow {
+      box-shadow: 0 0 18px rgba(197, 254, 24, 0.35);
+    }
+
+    .neon-cyan-glow {
+      box-shadow: 0 0 16px rgba(0, 218, 247, 0.3);
+    }
+  </style>
+</head>
+<body class="bg-background text-on-background font-body min-h-screen flex flex-col relative selection:bg-primary-container selection:text-on-primary-container">
+<div class="fixed inset-0 hud-grid-bg pointer-events-none"></div>
+<div class="fixed inset-0 hud-scanlines pointer-events-none"></div>
+<header class="sticky top-0 z-30 w-full bg-surface/95 backdrop-blur-sm border-b border-outline-variant">
+<div class="max-w-2xl mx-auto px-6 py-3.5 flex items-center justify-between gap-4">
+<button class="font-label text-xs uppercase tracking-wider text-on-surface-variant hover:text-primary-container transition-colors duration-150 active:scale-95 flex items-center gap-1.5 py-1.5 px-2 -ml-2" type="button">
+<span>← VOLTAR</span>
+</button>
+<h1 class="font-headline text-lg sm:text-xl font-extrabold uppercase tracking-tight text-on-surface">
+        CONFIGURAÇÕES
+      </h1>
+<div class="font-label text-xs uppercase tracking-wider text-primary-container bg-primary-container/10 border border-primary-container/40 px-2.5 py-1 rounded transition-opacity duration-200" id="save-toast">
+        ✓ SALVO
+      </div>
+</div>
+</header>
+<main class="relative z-10 flex-1 w-full max-w-2xl mx-auto px-6 py-8 flex flex-col gap-5">
+<!-- Card 1: SEU NOME -->
+<section class="chamfer-card bg-surface-container border border-outline-variant p-5 sm:p-6 transition-colors duration-150 hover:border-outline">
+<label class="block font-label text-xs uppercase tracking-wider text-on-surface-variant mb-3" for="user-name">
+        SEU NOME
+      </label>
+<input class="w-full bg-surface-container-low border border-outline-variant focus:border-primary-container focus:ring-1 focus:ring-primary-container text-on-surface font-body text-lg font-medium px-4 py-3.5 rounded outline-none transition-colors duration-150" id="user-name" type="text" value="Lucas"/>
+<p class="mt-2.5 text-sm text-on-surface-variant">
+        Aparece para quem assiste
+      </p>
+</section>
+<!-- Card 2: QUALIDADE -->
+<section class="chamfer-card bg-surface-container border border-outline-variant p-5 sm:p-6 transition-colors duration-150 hover:border-outline">
+<div class="font-label text-xs uppercase tracking-wider text-on-surface-variant mb-3">
+        QUALIDADE
+      </div>
+<div aria-label="QUALIDADE" class="grid grid-cols-3 gap-2.5" role="radiogroup">
+<button class="quality-btn chamfer-btn font-label text-sm font-bold uppercase tracking-wider py-3.5 px-3 bg-primary-container text-on-primary-container neon-lime-glow transition-all duration-150 active:scale-95" data-quality="AUTO" type="button">
+          AUTO
+        </button>
+<button class="quality-btn chamfer-btn font-label text-sm font-bold uppercase tracking-wider py-3.5 px-3 bg-surface-container-high text-on-surface-variant border border-outline-variant hover:text-on-surface hover:border-outline transition-all duration-150 active:scale-95" data-quality="1080p60" type="button">
+          1080p60
+        </button>
+<button class="quality-btn chamfer-btn font-label text-sm font-bold uppercase tracking-wider py-3.5 px-3 bg-surface-container-high text-on-surface-variant border border-outline-variant hover:text-on-surface hover:border-outline transition-all duration-150 active:scale-95" data-quality="720p30" type="button">
+          720p30
+        </button>
+</div>
+<p class="mt-3 text-sm text-on-surface-variant">
+        No AUTO, cada amigo recebe o que o PC e a internet dele aguentam.
+      </p>
+</section>
+<!-- Card 3: ÁUDIO DO PC -->
+<section class="chamfer-card bg-surface-container border border-outline-variant p-5 sm:p-6 flex items-center justify-between gap-4 transition-colors duration-150 hover:border-outline">
+<div>
+<div class="font-label text-xs uppercase tracking-wider text-on-surface-variant">
+          ÁUDIO DO PC
+        </div>
+<div class="mt-1 text-base font-medium text-on-surface">
+          Capturar som do sistema
+        </div>
+</div>
+<button aria-checked="true" class="toggle-switch relative inline-flex h-9 w-16 shrink-0 cursor-pointer items-center rounded border border-primary-container bg-primary-container/20 p-1 transition-colors duration-150 active:scale-95" data-toggle="audio" role="switch" type="button">
+<span class="toggle-knob pointer-events-none inline-block h-6 w-6 translate-x-7 rounded-sm bg-primary-container neon-lime-glow transition-transform duration-150"></span>
+</button>
+</section>
+<!-- Card 4: ABRIR COM O WINDOWS -->
+<section class="chamfer-card bg-surface-container border border-outline-variant p-5 sm:p-6 flex items-center justify-between gap-4 transition-colors duration-150 hover:border-outline">
+<div>
+<div class="font-label text-xs uppercase tracking-wider text-on-surface-variant">
+          ABRIR COM O WINDOWS
+        </div>
+<p class="mt-1.5 text-sm text-on-surface-variant">
+          Sua sala fica online assim que o PC liga
+        </p>
+</div>
+<button aria-checked="false" class="toggle-switch relative inline-flex h-9 w-16 shrink-0 cursor-pointer items-center rounded border border-outline-variant bg-surface-container-low p-1 transition-colors duration-150 active:scale-95" data-toggle="autostart" role="switch" type="button">
+<span class="toggle-knob pointer-events-none inline-block h-6 w-6 translate-x-0 rounded-sm bg-on-surface-variant transition-transform duration-150"></span>
+</button>
+</section>
+<!-- Card 5: LINK DA SALA -->
+<section class="chamfer-card bg-surface-container border border-outline-variant p-5 sm:p-6 transition-colors duration-150 hover:border-outline">
+<div class="font-label text-xs uppercase tracking-wider text-on-surface-variant mb-3">
+        LINK DA SALA
+      </div>
+<div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+<div class="flex-1 bg-surface-container-low border border-outline-variant px-4 py-3.5 rounded font-label text-sm text-tertiary tracking-wide truncate select-all" id="room-link">
+          instscreen://sala/lucas-7F3K
+        </div>
+<button class="chamfer-btn bg-tertiary-container text-on-tertiary-container font-label text-sm font-bold uppercase tracking-wider px-6 py-3.5 neon-cyan-glow hover:bg-tertiary transition-all duration-150 active:scale-95 shrink-0" id="copy-btn" type="button">
+          COPIAR
+        </button>
+</div>
+<div class="mt-4 flex justify-start">
+<button class="font-label text-xs uppercase tracking-wider text-secondary hover:text-secondary-dim underline underline-offset-4 transition-colors duration-150 active:scale-95" id="regen-btn" type="button">
+          GERAR NOVO LINK
+        </button>
+</div>
+</section>
+</main>
+<footer class="relative z-10 w-full max-w-2xl mx-auto px-6 pb-8 pt-2 text-center">
+<p class="font-label text-xs uppercase tracking-widest text-on-surface-variant/70">
+      v0.11 · P2P · SEM SERVIDOR
+    </p>
+</footer>
+<script>
+    (function () {
+      const toast = document.getElementById('save-toast');
+      let toastTimeout;
+
+      function triggerSaved() {
+        toast.classList.remove('opacity-40');
+        toast.classList.add('opacity-100');
+        clearTimeout(toastTimeout);
+        toastTimeout = setTimeout(() => {
+          toast.classList.remove('opacity-100');
+          toast.classList.add('opacity-80');
+        }, 1200);
+      }
+
+      const nameInput = document.getElementById('user-name');
+      nameInput.addEventListener('input', triggerSaved);
+
+      const qualityBtns = document.querySelectorAll('.quality-btn');
+      qualityBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          qualityBtns.forEach((b) => {
+            b.className = 'quality-btn chamfer-btn font-label text-sm font-bold uppercase tracking-wider py-3.5 px-3 bg-surface-container-high text-on-surface-variant border border-outline-variant hover:text-on-surface hover:border-outline transition-all duration-150 active:scale-95';
+          });
+          btn.className = 'quality-btn chamfer-btn font-label text-sm font-bold uppercase tracking-wider py-3.5 px-3 bg-primary-container text-on-primary-container neon-lime-glow transition-all duration-150 active:scale-95';
+          triggerSaved();
+        });
+      });
+
+      const toggles = document.querySelectorAll('.toggle-switch');
+      toggles.forEach((toggle) => {
+        toggle.addEventListener('click', () => {
+          const isChecked = toggle.getAttribute('aria-checked') === 'true';
+          const next = !isChecked;
+          toggle.setAttribute('aria-checked', String(next));
+          const knob = toggle.querySelector('.toggle-knob');
+
+          if (next) {
+            toggle.classList.remove('border-outline-variant', 'bg-surface-container-low');
+            toggle.classList.add('border-primary-container', 'bg-primary-container/20');
+            knob.classList.remove('translate-x-0', 'bg-on-surface-variant');
+            knob.classList.add('translate-x-7', 'bg-primary-container', 'neon-lime-glow');
+          } else {
+            toggle.classList.remove('border-primary-container', 'bg-primary-container/20');
+            toggle.classList.add('border-outline-variant', 'bg-surface-container-low');
+            knob.classList.remove('translate-x-7', 'bg-primary-container', 'neon-lime-glow');
+            knob.classList.add('translate-x-0', 'bg-on-surface-variant');
+          }
+          triggerSaved();
+        });
+      });
+
+      const copyBtn = document.getElementById('copy-btn');
+      const roomLink = document.getElementById('room-link');
+      copyBtn.addEventListener('click', () => {
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(roomLink.textContent.trim()).catch(() => {});
+        }
+        const original = copyBtn.textContent;
+        copyBtn.textContent = 'COPIADO!';
+        setTimeout(() => {
+          copyBtn.textContent = original;
+        }, 1200);
+      });
+
+      const regenBtn = document.getElementById('regen-btn');
+      regenBtn.addEventListener('click', () => {
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        let code = '';
+        for (let i = 0; i < 4; i++) {
+          code += chars.charAt(Math.floor(Math.random() * chars.length));
+        }
+        roomLink.textContent = `instscreen://sala/lucas-${code}`;
+        triggerSaved();
+      });
+    })();
+  </script>
+</body></html>

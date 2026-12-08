@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="pt-BR"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>INSTSCREEN — Assistindo</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800&amp;family=JetBrains+Mono:wght@400;500;700&amp;family=Space+Grotesk:wght@400;500;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container-high": "#1f1f27",
+            "secondary-container": "#ba005d",
+            "outline": "#76747c",
+            "background": "#0e0e14",
+            "error-container": "#b92902",
+            "on-tertiary": "#00515d",
+            "secondary-fixed-dim": "#ffadc3",
+            "on-tertiary-container": "#004752",
+            "surface-variant": "#25252e",
+            "secondary-dim": "#ff6a9d",
+            "on-primary": "#4e6700",
+            "on-error": "#450900",
+            "outline-variant": "#48474e",
+            "secondary-fixed": "#ffc1d0",
+            "inverse-surface": "#fcf8ff",
+            "on-secondary": "#470020",
+            "tertiary-fixed-dim": "#00cbe7",
+            "on-secondary-fixed-variant": "#a10050",
+            "on-primary-fixed-variant": "#506900",
+            "primary": "#f3ffcd",
+            "surface-container": "#191920",
+            "error-dim": "#d53d18",
+            "on-primary-container": "#475f00",
+            "tertiary-fixed": "#00daf7",
+            "tertiary-container": "#00daf7",
+            "on-secondary-fixed": "#6c0034",
+            "on-error-container": "#ffd2c8",
+            "surface-tint": "#f3ffcd",
+            "on-secondary-container": "#fff5f6",
+            "surface-container-lowest": "#000000",
+            "error": "#ff7351",
+            "surface-container-highest": "#25252e",
+            "surface-dim": "#0e0e14",
+            "surface-container-low": "#13131a",
+            "primary-container": "#c5fe18",
+            "inverse-on-surface": "#55545c",
+            "on-tertiary-fixed-variant": "#00515d",
+            "inverse-primary": "#4e6700",
+            "primary-dim": "#b8ef00",
+            "secondary": "#ff6a9d",
+            "on-surface": "#f3eff9",
+            "surface-bright": "#2b2b35",
+            "tertiary-dim": "#00cbe7",
+            "on-tertiary-fixed": "#003139",
+            "primary-fixed": "#c5fe18",
+            "surface": "#0e0e14",
+            "on-surface-variant": "#acaab2",
+            "tertiary": "#62e5ff",
+            "primary-fixed-dim": "#b8ef00",
+            "on-background": "#f3eff9",
+            "on-primary-fixed": "#384b00"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {},
+          "fontFamily": {
+            "headline": [
+              "Anybody"
+            ],
+            "display": [
+              "Anybody"
+            ],
+            "body": [
+              "Space Grotesk"
+            ],
+            "label": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {}
+        },
+      },
+    }
+  </script>
+<style>
+    .chamfer {
+      clip-path: polygon(
+        10px 0,
+        100% 0,
+        100% calc(100% - 10px),
+        calc(100% - 10px) 100%,
+        0 100%,
+        0 10px
+      );
+    }
+    .chamfer-sm {
+      clip-path: polygon(
+        6px 0,
+        100% 0,
+        100% calc(100% - 6px),
+        calc(100% - 6px) 100%,
+        0 100%,
+        0 6px
+      );
+    }
+    input[type="range"].neon-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      background: transparent;
+      cursor: pointer;
+    }
+    input[type="range"].neon-slider::-webkit-slider-runnable-track {
+      height: 4px;
+      border-radius: 2px;
+      background: #25252e;
+    }
+    input[type="range"].neon-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      margin-top: -5px;
+      height: 14px;
+      width: 14px;
+      background: #c5fe18;
+      border-radius: 2px;
+      box-shadow: 0 0 10px rgba(197, 254, 24, 0.5);
+    }
+  </style>
+</head>
+<body class="bg-background text-on-background font-body antialiased selection:bg-primary-container selection:text-on-primary-container overflow-hidden">
+<main class="relative w-screen h-screen overflow-hidden bg-surface-container-lowest">
+<!-- Edge-to-edge shared game screen -->
+<img class="absolute inset-0 w-full h-full object-cover select-none" data-alt="A high-action first-person shooter video game scene in full screen, featuring a futuristic neon-lit cyberpunk arena with glowing cyan and magenta holographic barriers, intense muzzle flash sparks from a sleek sci-fi rifle, and dynamic motion blur. The dark metallic environment is illuminated by sharp volumetric lighting and acid lime HUD reticles, capturing a fast-paced competitive esports match in crisp 1080p60 clarity." src="https://lh3.googleusercontent.com/aida-public/AB6AXuCGt1_JO5IhUBuUAUK_2Biq-L849g117W-WZOWe2dSvIyijUUd7w9j8au3F6LmuFNws0tNf1HMlCyhkx2jFfgduo52x2e3KDSUgHz6larMf0nfJB-h_MbVuGyqwSgYHdJeR-G8aO2hBARcGSupnst0oolN3QDRnq3J-xo5nIxH5Pb1fXKYYFNaphSQFYXz8EmzM2SpNiNamiKejss1gPiOcndKGTcl-nO99KCZbrHoKH2CqyCjpUN-kV__FWtY7PpU"/>
+<!-- Top-left floating chip -->
+<div class="absolute top-5 left-5 z-20 flex items-center gap-2 px-3.5 py-2 bg-background/70 backdrop-blur-md border border-outline-variant chamfer-sm">
+<span class="w-2.5 h-2.5 rounded-full bg-secondary-container shadow-[0_0_10px_rgba(255,46,136,0.8)] animate-pulse"></span>
+<span class="font-label text-xs font-bold tracking-wider uppercase text-on-surface">● AO VIVO · LUCAS</span>
+</div>
+<!-- Top-right floating mono HUD -->
+<div class="absolute top-5 right-5 z-20 px-3.5 py-2 bg-background/70 backdrop-blur-md border border-outline-variant chamfer-sm">
+<span class="font-label text-xs font-medium tracking-wider text-tertiary-fixed">1080p60 · 112 ms</span>
+</div>
+<!-- Right-side inset card: ESTADO: RECONECTANDO -->
+<aside class="absolute right-5 top-1/2 -translate-y-1/2 z-20 w-64 bg-background/80 backdrop-blur-md border border-outline-variant p-3 chamfer">
+<div class="flex items-center justify-between mb-2">
+<span class="font-label text-[11px] font-bold tracking-wider uppercase text-tertiary-fixed">ESTADO: RECONECTANDO</span>
+</div>
+<div class="relative w-full h-32 overflow-hidden border border-outline-variant bg-surface-container-lowest mb-2.5">
+<img class="w-full h-full object-cover opacity-35" data-alt="A dimmed miniature preview of a futuristic first-person shooter arena with neon cyan and magenta lights, dark metallic corridors, and subtle scanline texture, rendered in a dark cyberpunk aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuBV1Bk75S7KSSBFHdeHoLZ3gO1XY8Z6YddWdvbTgf4V6bRrW09UNoKrFKxfgualLiGDGg4QHR3KVZzdjEew6pzB5X1sWd-8OzE-bb-zUy3wiZFkpV9punzZTEbnZTYvL74o-hJuud1rCTCGy11gwn-i8ReKzkZYZH-7XQ1BkPXilBaGc-D0vA0AmYvVKUZqT2FliUQazR8Xix0lsY5koXFQOBQ9xU3x2KSKVtw7zwWoQuB7XOMLC-2hkUB9Up19YoE"/>
+<div class="absolute inset-0 flex items-center justify-center bg-background/40">
+<div class="w-7 h-7 rounded-full border-2 border-tertiary-fixed/25 border-t-tertiary-fixed animate-spin"></div>
+</div>
+</div>
+<p class="font-label text-[11px] leading-snug text-on-surface-variant">
+        RECONECTANDO… tentando de novo sozinho
+      </p>
+</aside>
+<!-- Bottom center floating control bar -->
+<div class="absolute bottom-6 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-2">
+<div class="flex items-center gap-4 px-5 py-3 bg-background/70 backdrop-blur-md border border-outline-variant chamfer shadow-[0_0_24px_rgba(0,0,0,0.6)]">
+<!-- Volume slider -->
+<div class="flex items-center gap-2.5 pr-2 border-r border-outline-variant">
+<span class="material-symbols-outlined text-on-surface-variant text-xl">volume_up</span>
+<input aria-label="Volume" class="neon-slider w-24" max="100" min="0" type="range" value="80"/>
+</div>
+<!-- TELA CHEIA button -->
+<button class="flex items-center gap-2 px-4 py-2 bg-primary-container text-on-primary-container font-label text-xs font-bold tracking-wider uppercase chamfer-sm shadow-[0_0_16px_rgba(197,254,24,0.35)] hover:bg-primary-dim transition-colors active:scale-95" type="button">
+<span class="material-symbols-outlined text-base">fullscreen</span>
+<span>TELA CHEIA</span>
+</button>
+<!-- SAIR button -->
+<button class="px-4 py-2 bg-transparent border border-secondary-container text-secondary font-label text-xs font-bold tracking-wider uppercase chamfer-sm hover:bg-secondary-container/20 transition-colors active:scale-95" type="button">
+          SAIR
+        </button>
+</div>
+<span class="font-label text-[10px] tracking-wider uppercase text-on-surface-variant/80">
+        some em 3 s
+      </span>
+</div>
+</main>
+</body></html>
