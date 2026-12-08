@@ -41,12 +41,12 @@
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="instScreen: compartilhe a tela com um link. Grátis, código aberto, Windows e Linux.">
+<meta property="og:image:alt" content="instScreen: compartilha a tela com um link. Grátis e código aberto. Windows, Linux e navegador.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="instScreen — compartilhar tela com um link">
 <meta name="twitter:description" content="Compartilhe a tela com um link. Alternativa ao Discord, de código aberto. Quem assiste não instala nada.">
 <meta name="twitter:image" content="https://instscreen.com.br/og.png">
-<meta name="twitter:image:alt" content="instScreen: compartilhe a tela com um link. Grátis, código aberto, Windows e Linux.">
+<meta name="twitter:image:alt" content="instScreen: compartilha a tela com um link. Grátis e código aberto. Windows, Linux e navegador.">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -352,7 +352,7 @@ atraso ~40 ms</div>
           <div class="lp-metric"><b>0</b><span>cópias GPU→CPU</span></div>
           <div class="lp-metric"><b>0,4–0,9%</b><span>CPU do instScreen</span></div>
           <div class="lp-metric"><b>0,03%</b><span>ΔFPS no proxy</span></div>
-          <div class="lp-metric"><b>13 MB</b><span>tamanho do .exe</span></div>
+          <div class="lp-metric"><b data-exe-size>18 MB</b><span>tamanho do .exe</span></div>
         </div>
       </div>
     </section>
@@ -400,7 +400,7 @@ atraso ~40 ms</div>
   <section class="screen" id="join">
     <form class="card" id="joinForm">
       <h1>Seu amigo está transmitindo.</h1>
-      <p>O vídeo vai direto do PC de quem transmite para você, criptografado. Nada passa por servidor.</p>
+      <p>O vídeo vai direto do PC de quem transmite para você, criptografado. O vídeo não passa por servidor.</p>
       <div class="chips" aria-hidden="true">
         <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Criptografado</span>
         <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>Direto (P2P)</span>
@@ -773,6 +773,13 @@ if (document.documentElement.dataset.mode === "landing") {
       document.querySelectorAll("[data-release]").forEach(function (el) {
         el.textContent = d.tag_name;
       });
+      var exe = (d.assets || []).find(function (a) { return a.name === "instscreen.exe"; });
+      if (exe && exe.size) {
+        var mb = Math.round(exe.size / 1e6) + " MB";
+        document.querySelectorAll("[data-exe-size]").forEach(function (el) {
+          el.textContent = mb;
+        });
+      }
     })
     .catch(function () {});
 }

@@ -930,5 +930,9 @@ test("seo: landing tags, JSON-LD, og.png, robots/sitemap, dual-mode and noindex 
 
   assert.equal(/O Discord cortou o Go Live/i.test(INDEX_HTML), false);
   assert.match(INDEX_HTML, /Alternativa de código aberto ao Discord/);
+  assert.equal(INDEX_HTML.includes("13 MB"), false, "landing must not keep the stale 13 MB .exe size");
+  assert.match(INDEX_HTML, /data-exe-size/);
+  assert.equal(INDEX_HTML.includes("Nada passa por servidor"), false);
+  assert.match(INDEX_HTML, /O vídeo não passa por servidor/);
 });
 
