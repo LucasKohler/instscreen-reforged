@@ -150,20 +150,27 @@ impl AppConfig {
         let Some(p) = path() else {
             return Self::default();
         };
-        match std::fs::read_to_string(&p) {
+        Self::load_from(&p)
+    }
+
+    /// `load` from an explicit path (tests use a temporary file, never the real config).
+    fn load_from(p: &std::path::Path) -> Self {
+        match std::fs::read_to_string(p) {
             Ok(s) => match Self::parse_with_migration(&s) {
                 Some((c, migrated)) => {
                     if migrated {
-                        c.save();
+                        c.save_to(p);
                     }
                     c
                 }
                 None => {
                     // Unreadable JSON: keep it aside so a subsequent save never silently
                     // replaces the user's `auth` (identity on servers) without a backup.
-                    let aside =
-                        p.with_extension(format!("ilegivel-{}.json", crate::community::now_secs()));
-                    let _ = std::fs::rename(&p, aside);
+                    let aside = p.with_extension(format!(
+                        "ilegivel-{}.json",
+                        crate::platform::clock::now_secs()
+                    ));
+                    let _ = std::fs::rename(p, aside);
                     Self::default()
                 }
             },
@@ -268,6 +275,10 @@ impl AppConfig {
 
     pub fn save(&self) {
         let Some(p) = path() else { return };
+        self.save_to(&p);
+    }
+
+    fn save_to(&self, p: &std::path::Path) {
         let Ok(json) = serde_json::to_string_pretty(self) else {
             return;
         };
@@ -277,7 +288,7 @@ impl AppConfig {
         // Write-then-rename with PID-scoped temp file so a crash or parallel instance never truncates.
         let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
+            let _ = std::fs::rename(&tmp, p);
         }
     }
 }
@@ -353,6 +364,67 @@ mod tests {
         assert_eq!(clamped.status, "on");
         assert!(!clamped.brokers.is_empty());
         assert_eq!(clamped.stream_volume, 1.0);
+    }
+
+    fn temp_config_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-config-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_from_moves_unreadable_json_aside() {
+        let dir = temp_config_dir("ilegivel");
+        let p = dir.join("config.json");
+        std::fs::write(&p, "{quebrado").unwrap();
+
+        let c = AppConfig::load_from(&p);
+
+        let expected = AppConfig {
+            auth: c.auth.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            serde_json::to_value(&expected).unwrap(),
+            "unreadable JSON falls back to defaults"
+        );
+        assert!(!p.exists(), "the unreadable file is moved aside");
+        let mut aside = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let candidate = entry.unwrap().path();
+            let name = candidate.file_name().unwrap().to_string_lossy();
+            if name.starts_with("config.ilegivel-") && name.ends_with(".json") {
+                aside.push(candidate);
+            }
+        }
+        assert_eq!(aside.len(), 1, "one backup is kept: {aside:?}");
+        assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "{quebrado");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_saves_migration_to_the_same_path() {
+        let dir = temp_config_dir("migracao");
+        let p = dir.join("config.json");
+        let legacy = r#"{"viewer_url":"https://eduardotai.github.io/instscreen/"}"#;
+        std::fs::write(&p, legacy).unwrap();
+
+        let c = AppConfig::load_from(&p);
+
+        assert_eq!(c.viewer_url, crate::relay::DEFAULT_VIEWER_URL);
+        let saved = std::fs::read_to_string(&p).unwrap();
+        let (again, migrated_again) = AppConfig::parse_with_migration(&saved).unwrap();
+        assert!(
+            !migrated_again,
+            "the migration was persisted to the same file"
+        );
+        assert_eq!(again.viewer_url, crate::relay::DEFAULT_VIEWER_URL);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

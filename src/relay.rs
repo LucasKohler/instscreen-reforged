@@ -13,10 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
+use crate::platform::clock::now_secs;
 use crate::session::Room;
 
 /// Answers one signaling request body (JSON) with (status, JSON). Runs on its own thread.
@@ -54,11 +55,22 @@ pub fn utc_day(secs: u64) -> u64 {
     secs / 86_400
 }
 
+/// Lowercase hex encoding. Shared by the updater (SHA-256 digests) and community sealed boxes.
+pub fn hex(b: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(b.len() * 2);
+    for &x in b {
+        out.push(LUT[(x >> 4) as usize] as char);
+        out.push(LUT[(x & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Opaque daily-rotating topic tag derived from the room token: observers on public brokers
 /// cannot read the room id or correlate server activity across days.
 pub fn topic_tag_v2(token: &str, day: u64) -> String {
     let h = Sha256::digest(format!("instscreen-v2-topic:{token}:{day}").as_bytes());
-    crate::community::hex(&h[..8])
+    hex(&h[..8])
 }
 
 pub fn topic_host_v2(token: &str, day: u64) -> String {
@@ -191,13 +203,6 @@ pub fn seal_aad(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Vec<u8> {
 
 pub fn open_aad(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
     Cipher::new(key).open_aad(aad, sealed)
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 // ---------- minimal MQTT 3.1.1 ----------
@@ -749,6 +754,12 @@ mod tests {
         let mut part = p[..10].to_vec();
         assert!(mqtt_next(&mut part).is_none());
         assert_eq!(part.len(), 10);
+    }
+    #[test]
+    fn hex_encodes_lowercase() {
+        assert_eq!(hex(&[]), "");
+        assert_eq!(hex(&[0, 255, 16]), "00ff10");
+        assert_eq!(hex(&[0xab, 0xcd]), "abcd");
     }
     #[test]
     fn known_key() {

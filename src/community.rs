@@ -171,15 +171,8 @@ pub fn clean(s: &str, max: usize) -> String {
         .to_string()
 }
 
-pub fn hex(b: &[u8]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(b.len() * 2);
-    for &x in b {
-        out.push(LUT[(x >> 4) as usize] as char);
-        out.push(LUT[(x & 0x0f) as usize] as char);
-    }
-    out
-}
+/// Hex encoding lives in `relay`; re-exported while existing callers use this path.
+pub use crate::relay::hex;
 
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
@@ -297,12 +290,8 @@ pub fn uid(auth: &str) -> String {
     hex(&Sha256::digest(format!("instscreen-uid:{auth}").as_bytes())[..6])
 }
 
-pub fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+/// Unix seconds live in `platform::clock`; re-exported while existing callers use this path.
+pub use crate::platform::clock::now_secs;
 
 fn path() -> Option<PathBuf> {
     Some(crate::platform::paths::config_dir().join("servidor.json"))

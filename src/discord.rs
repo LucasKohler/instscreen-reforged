@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::community::{Community, seal_msg, seal_text};
 use crate::files::{FileRef, MAX_FILE, Store};
 use crate::relay::Cipher;
+use crate::update::parse_http;
 
 /// shortcut: newest 1000 messages per channel; raise it (it's only API calls) if people need more.
 const MAX_PER_CHANNEL: usize = 1000;
@@ -184,48 +185,6 @@ fn download_attachment(local: Option<SocketAddr>, url: &str) -> Option<Vec<u8>> 
         return None;
     }
     Some(body)
-}
-
-/// Status and body of an HTTP/1.1 response (plain or chunked).
-pub(crate) fn parse_http(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .context("resposta HTTP inválida")?;
-    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
-    let status: u16 = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .context("resposta HTTP sem status")?;
-    let mut body = &raw[split + 4..];
-    let is_chunked = head.lines().any(|l| {
-        l.split_once(':').is_some_and(|(k, v)| {
-            k.trim() == "transfer-encoding" && v.split(',').any(|t| t.trim() == "chunked")
-        })
-    });
-    if !is_chunked {
-        return Ok((status, body.to_vec()));
-    }
-    let mut out = vec![];
-    loop {
-        let line_end = body
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .context("chunk inválido")?;
-        let size_hex = String::from_utf8_lossy(&body[..line_end]);
-        let size = usize::from_str_radix(size_hex.split(';').next().unwrap_or("").trim(), 16)
-            .context("chunk inválido")?;
-        if size == 0 {
-            return Ok((status, out));
-        }
-        let start = line_end.checked_add(2).context("chunk inválido")?;
-        let end = start.checked_add(size).context("chunk inválido")?;
-        let next = end.checked_add(2).context("chunk inválido")?;
-        let chunk = body.get(start..end).context("chunk cortado")?;
-        out.extend_from_slice(chunk);
-        body = body.get(next..).unwrap_or(&[]);
-    }
 }
 
 fn snowflake_secs(id: &str) -> u64 {
@@ -486,6 +445,7 @@ pub(crate) fn import_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::parse_http;
 
     #[test]
     fn http_plain_and_chunked() {

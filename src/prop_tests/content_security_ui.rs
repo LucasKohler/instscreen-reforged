@@ -17,16 +17,16 @@ use crate::app::{
 use crate::config::AppConfig;
 use crate::files::{FileRef, Progress};
 use crate::pipeline::Preset;
-use crate::preview::{
-    Embed, entities, find_tag_end, first_link, is_public_ip, join, parse_meta, split_url,
-};
+use crate::preview::{Embed, entities, find_tag_end, first_link, parse_meta};
 use crate::relay::DEFAULT_VIEWER_URL;
-use crate::update::{MAX_EXE, allowed_github_host, newer, parse_version};
+use crate::update::{
+    MAX_EXE, allowed_github_host, is_public_ip, join, newer, parse_version, split_url,
+};
 use crate::validate_preset;
 
 proptest! {
     // -------------------------------------------------------------------------
-    // Commit 73fa3d2: preview::is_public_ip SSRF guard (IPv4, IPv6, IPv4-mapped parity)
+    // Commit 73fa3d2: update::is_public_ip SSRF guard (IPv4, IPv6, IPv4-mapped parity)
     // -------------------------------------------------------------------------
     #[test]
     fn prop_preview_ssrf_is_public_ip_blocks_non_public_and_v4_mapped_matches(
@@ -67,7 +67,7 @@ proptest! {
     }
 
     // -------------------------------------------------------------------------
-    // Commits 3b3106e, 73fa3d2: preview::split_url & join (userinfo, IPv6, CRLF injection)
+    // Commits 3b3106e, 73fa3d2: update::split_url & join (userinfo, IPv6, CRLF injection)
     // -------------------------------------------------------------------------
     #[test]
     fn prop_preview_split_url_fuzz_and_userinfo_ipv6_crlf(

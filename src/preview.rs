@@ -5,11 +5,12 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::community::clean;
 use crate::files::FileRef;
+use crate::update::{header, is_public_ip, join, parse_http, split_url};
 
 const MAX_HTML: usize = 512 * 1024;
 const MAX_IMAGE: usize = 3 * 1024 * 1024;
@@ -64,41 +65,6 @@ impl Embed {
     }
 }
 
-/// Rejects private, loopback, link-local, CGNAT, multicast, and documentation IPs (SSRF guard).
-pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v) => {
-            let o = v.octets();
-            let cgnat = o[0] == 100 && (64..128).contains(&o[1]);
-            let this_net = o[0] == 0;
-            let ietf_proto = o[0] == 192 && o[1] == 0 && o[2] == 0;
-            let benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
-            let reserved = o[0] >= 240;
-            !(v.is_private()
-                || v.is_loopback()
-                || v.is_link_local()
-                || v.is_broadcast()
-                || v.is_documentation()
-                || v.is_unspecified()
-                || v.is_multicast()
-                || cgnat
-                || this_net
-                || ietf_proto
-                || benchmark
-                || reserved)
-        }
-        IpAddr::V6(v) => {
-            if let Some(v4) = v.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            let seg = v.segments();
-            let global_unicast = (seg[0] & 0xe000) == 0x2000;
-            let doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
-            global_unicast && !doc
-        }
-    }
-}
-
 /// The first http(s) link in a message.
 pub fn first_link(text: &str) -> Option<String> {
     let start = ["https://", "http://"]
@@ -113,85 +79,6 @@ pub fn first_link(text: &str) -> Option<String> {
     url.split_once("://")
         .is_some_and(|(_, h)| !h.is_empty())
         .then(|| url.to_string())
-}
-
-/// (scheme is https, host, port, path)
-pub(crate) fn split_url(url: &str) -> Option<(bool, String, u16, String)> {
-    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else {
-        (false, url.strip_prefix("http://")?)
-    };
-    let (authority, path) = match rest.find(['/', '?', '#']) {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let path = path.split('#').next().unwrap_or("/");
-    if path.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return None;
-    }
-    let path = if path.starts_with('?') {
-        format!("/{path}")
-    } else {
-        path.to_string()
-    };
-    // Strip user:pass@ BEFORE parsing :port so a password colon is never mistaken for a port.
-    let hostport = authority.rsplit('@').next()?;
-    let default_port = if https { 443 } else { 80 };
-    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
-        let (addr, tail) = rest.split_once(']')?;
-        let port = if let Some(p) = tail.strip_prefix(':') {
-            p.parse().ok()?
-        } else if tail.is_empty() {
-            default_port
-        } else {
-            return None;
-        };
-        (format!("[{addr}]"), port)
-    } else if let Some((h, p)) = hostport.rsplit_once(':') {
-        (h.to_string(), p.parse().ok()?)
-    } else {
-        (hostport.to_string(), default_port)
-    };
-    let ok = !host.is_empty()
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'));
-    ok.then_some((https, host, port, path))
-}
-
-/// Resolves a link found in a page against the page's address.
-pub(crate) fn join(base: &str, link: &str) -> Option<String> {
-    let link = link.trim();
-    if link.starts_with("https://") || link.starts_with("http://") {
-        return Some(link.to_string());
-    }
-    let (https, host, port, path) = split_url(base)?;
-    let origin = format!(
-        "{}://{host}{}",
-        if https { "https" } else { "http" },
-        if (https && port == 443) || (!https && port == 80) {
-            String::new()
-        } else {
-            format!(":{port}")
-        }
-    );
-    Some(if let Some(rest) = link.strip_prefix("//") {
-        format!("{}://{rest}", if https { "https" } else { "http" })
-    } else if link.starts_with('/') {
-        format!("{origin}{link}")
-    } else {
-        let dir = path.split('?').next().unwrap_or("/");
-        let dir = &dir[..dir.rfind('/').map(|i| i + 1).unwrap_or(1)];
-        format!("{origin}{dir}{link}")
-    })
-}
-
-pub(crate) fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
-    head.lines().find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
-    })
 }
 
 /// GET with redirects and SSRF protection: (content type, body, final url).
@@ -281,8 +168,7 @@ pub(crate) fn get(url: &str, max: usize) -> Result<(String, Vec<u8>, String)> {
             .unwrap_or("")
             .to_ascii_lowercase();
         // Truncated bodies are fine for HTML (the head is what matters), not for chunked framing.
-        let (_, mut body) =
-            crate::discord::parse_http(&raw).unwrap_or((200, raw[split + 4..].to_vec()));
+        let (_, mut body) = parse_http(&raw).unwrap_or((200, raw[split + 4..].to_vec()));
         body.truncate(max);
         return Ok((ctype, body, url));
     }
@@ -551,6 +437,7 @@ pub fn fetch(url: &str, upload: &dyn Fn(&[u8], &str) -> Option<FileRef>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::{is_public_ip, join, split_url};
 
     #[test]
     fn meta_and_urls() {

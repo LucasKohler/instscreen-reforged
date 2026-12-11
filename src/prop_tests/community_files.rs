@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::community::{
-    Community, MAX_NAME, MAX_SEALED, MAX_TEXT, To, hex, open_msg, seal_msg, seal_text, uid, unhex,
+    Community, MAX_NAME, MAX_SEALED, MAX_TEXT, To, open_msg, seal_msg, seal_text, uid, unhex,
 };
 use crate::discord;
 use crate::files::{
@@ -15,7 +15,8 @@ use crate::files::{
     chunks, is_bidi, is_windows_reserved, open_chunk, parse_id, ranges, seal_chunk,
 };
 use crate::preview::Embed;
-use crate::relay::Cipher;
+use crate::relay::{Cipher, hex};
+use crate::update::parse_http;
 use crate::voice::{Line, Phase, State};
 use crate::web_bridge::{
     MAX_SNAPSHOT_BYTES, b64_decode, b64_encode, build_snapshot_from_state, parse_streams,
@@ -37,7 +38,7 @@ fn fresh_temp_dir(tag: &str) -> std::path::PathBuf {
 
 proptest! {
     // -------------------------------------------------------------------------
-    // Commit 548cf23: community::hex / unhex LUT roundtrip, case-insensitivity & rejection
+    // Commit 548cf23: relay::hex / community::unhex roundtrip, case-insensitivity & rejection
     // -------------------------------------------------------------------------
     #[test]
     fn prop_hex_unhex_roundtrip_and_invalid_rejection(
@@ -474,7 +475,7 @@ proptest! {
     }
 
     // -------------------------------------------------------------------------
-    // Commit 73fa3d2: discord::parse_http chunk-size overflow guard & chunked roundtrip
+    // Commit 73fa3d2: update::parse_http chunk-size overflow guard & chunked roundtrip (used by Discord)
     // -------------------------------------------------------------------------
     #[test]
     fn prop_discord_parse_http_chunked_roundtrip_and_fuzz(
@@ -483,10 +484,10 @@ proptest! {
         huge_hex in prop_oneof![Just("ffffffffffffffff"), Just("8000000000000000"), Just("7fffffffffffffff")],
     ) {
         // Fuzz never panics.
-        let _ = discord::parse_http(&fuzz);
+        let _ = parse_http(&fuzz);
         // Huge hex chunk size never panics/overflows!
         let evil = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n{huge_hex}\r\nabc");
-        prop_assert!(discord::parse_http(evil.as_bytes()).is_err());
+        prop_assert!(parse_http(evil.as_bytes()).is_err());
 
         // Valid chunked response with optional chunk extensions roundtrips exact body.
         let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
@@ -498,7 +499,7 @@ proptest! {
             expected.extend_from_slice(p);
         }
         raw.extend_from_slice(b"0\r\n\r\n");
-        let (status, body) = discord::parse_http(&raw).expect("valid chunked");
+        let (status, body) = parse_http(&raw).expect("valid chunked");
         prop_assert_eq!(status, 200);
         prop_assert_eq!(body, expected);
     }
