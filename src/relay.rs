@@ -28,9 +28,10 @@ pub const DEFAULT_BROKERS: [&str; 3] = [
     "wss://broker.hivemq.com:8884/mqtt",
     "wss://test.mosquitto.org:8081/mqtt",
 ];
-/// Canonical prefix of the intermediate native invite. The fragment carries the same
-/// `s=`/`t=` fields the old published-page link used; the native viewer reads them and
-/// signals through the brokers, so no published page is involved.
+/// Canonical prefix of the native invite: `instscreen://sala/<id>#t=<token>`.
+/// The native viewer reads the id from the path and the token from the fragment
+/// and signals through the brokers, so no published page is involved. The old
+/// `instscreen://#s=<id>&t=<token>` form is still parsed for compatibility.
 pub const INVITE_PREFIX: &str = "instscreen://";
 
 #[derive(Clone, Debug)]
@@ -48,7 +49,7 @@ impl Default for RelayConfig {
 
 impl RelayConfig {
     pub fn link(&self, room: &Room) -> String {
-        format!("{INVITE_PREFIX}#s={}&t={}", room.id, room.token)
+        format!("{INVITE_PREFIX}sala/{}#t={}", room.id, room.token)
     }
 }
 
@@ -795,7 +796,7 @@ mod tests {
             token: "segredo".into(),
         };
         let link = cfg.link(&room);
-        assert_eq!(link, "instscreen://#s=sala&t=segredo");
+        assert_eq!(link, "instscreen://sala/sala#t=segredo");
         assert!(
             !link.starts_with("http://") && !link.starts_with("https://"),
             "invite must not depend on a published page: {link}"

@@ -27,11 +27,11 @@ use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::audio::{self, AudioMode};
 use crate::capture::{self, Source};
-use crate::config::{AppConfig, AudioChoice, SourceChoice};
+use crate::config::{AppConfig, AudioChoice, RoomAcquisition, SourceChoice};
 use crate::gpu::Gpu;
 use crate::pipeline::Preset;
 use crate::relay::RelayConfig;
-use crate::session::{Session, SessionConfig};
+use crate::session::{Room, Session, SessionConfig};
 use crate::video::VideoView;
 use crate::viewer::{Phase, Watch};
 
@@ -57,6 +57,28 @@ pub(super) enum Tab {
     Share,
     Watch,
     Settings,
+}
+
+/// How a new session gets its room. `Resolve` carries no snapshot: possession
+/// of the fixed room is acquired in `start_source_now`, when the share really
+/// starts, so a Linux portal answer that arrives after the live sessions
+/// changed still reuses the fixed pair when it is free. `Exact` carries the
+/// acquisition chosen up front by a confirmed rotation — possession itself,
+/// moved (never cloned) so it survives teardown and the portal wait until
+/// the next session starts — to be used as-is after the portal too.
+pub(super) enum RoomIntent {
+    Resolve,
+    Exact(RoomAcquisition),
+}
+
+/// True while a live share holds the persisted fixed pair. A live share on an
+/// ephemeral pair does not occupy the fixed room: the next `Resolve` start
+/// may reuse it (or first-persist it). Production possession is the lease in
+/// each session's acquisition; this snapshot comparison remains only as the
+/// seam the tests pin down.
+#[cfg(test)]
+fn fixed_room_in_use<'a>(fixed: Option<&Room>, mut rooms: impl Iterator<Item = &'a Room>) -> bool {
+    fixed.is_some_and(|fixed| rooms.any(|room| room == fixed))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,6 +131,9 @@ pub struct App {
     pub(super) cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     pub(super) adding_share: bool,
+    /// Share (by its room pair) whose "Novo link" confirmation dialog is open.
+    /// Keyed by the session that opened it, never by the currently shown tab.
+    pub(super) pending_new_link: Option<Room>,
     pub(super) error: Option<String>,
     pub(super) monitors: Vec<Source>,
     pub(super) thumbs: Vec<Option<egui::TextureHandle>>,
@@ -311,6 +336,7 @@ impl App {
             session_sources: vec![],
             cur: 0,
             adding_share: false,
+            pending_new_link: None,
             error: None,
             monitors: vec![],
             thumbs: vec![],
@@ -520,14 +546,24 @@ impl App {
     /// Windows: starts right away. Linux: asks the portal first (without blocking the UI) and
     /// finishes in `poll_pending_share` once the user picked a screen.
     pub(super) fn start_with_source(&mut self, source: Source) {
-        #[cfg(target_os = "linux")]
-        if self.begin_portal_share(&source) {
-            return;
-        }
-        self.start_source_now(source);
+        // No room decision here: `Resolve` decides in `start_source_now`, when
+        // the share really starts (on Linux, after the portal answers).
+        self.start_with_room_intent(source, RoomIntent::Resolve);
     }
 
-    pub(super) fn start_source_now(&mut self, source: Source) {
+    pub(super) fn start_with_room_intent(&mut self, source: Source, intent: RoomIntent) {
+        // On Linux the portal may take over the start (the intent — including
+        // a transferred fixed-room possession — then waits inside the pending
+        // share) or hand it straight back for a synchronous start.
+        #[cfg(target_os = "linux")]
+        if let Some(intent) = self.begin_portal_share(&source, intent) {
+            self.start_source_now(source, intent);
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.start_source_now(source, intent);
+    }
+
+    pub(super) fn start_source_now(&mut self, source: Source, intent: RoomIntent) {
         self.error = None;
         if self.gpu.is_none() {
             match Gpu::new() {
@@ -542,6 +578,26 @@ impl App {
             Ok(a) => a,
             Err(e) => return self.error = Some(e),
         };
+        // The acquisition is decided now, at the moment the share really
+        // starts (on Linux, after the portal answers): `Resolve` takes the
+        // fixed-room lease when free — live ephemeral sessions hold no lease
+        // and never block it — or an ephemeral pair when another instance
+        // holds the fixed room. `Exact` moves in the acquisition a confirmed
+        // rotation already holds (or a fresh ephemeral one). Either way the
+        // handle travels into the session and releases the lease only when
+        // that session is torn down or this start fails.
+        let acquisition = match intent {
+            RoomIntent::Resolve => match self.cfg.acquire_room_for_share() {
+                Ok(acquisition) => acquisition,
+                Err(e) => {
+                    return self.error = Some(format!(
+                        "Não foi possível salvar a sala fixa. A transmissão não começou. ({e:#})"
+                    ));
+                }
+            },
+            RoomIntent::Exact(acquisition) => acquisition,
+        };
+        let room = acquisition.room.clone();
         let cfg = SessionConfig {
             source: source.clone(),
             preset: self.preset(),
@@ -554,6 +610,8 @@ impl App {
             }),
             stats_csv: std::env::var("INSTSCREEN_STATS_CSV").ok(),
             cursor: self.cfg.cursor,
+            room,
+            room_acquisition: Some(acquisition),
         };
         self.cfg.save();
         match Session::start(gpu, cfg) {
@@ -576,14 +634,84 @@ impl App {
         }
     }
 
-    /// Restarts the currently focused share with a fresh room token using its original capture source.
-    pub(super) fn restart_current(&mut self) {
-        if let Some(src) = self.session_sources.get(self.cur).cloned()
-            && self.cur < self.sessions.len()
-        {
-            self.stop_share(self.cur);
-            self.start_with_source(src);
+    /// True when share `i` holds the fixed room under its lease — real
+    /// possession carried by the session acquisition, never a comparison
+    /// against the persisted pair snapshot in `cfg` (another instance may
+    /// have rotated it since this `AppConfig` was loaded).
+    fn session_is_fixed(&self, i: usize) -> bool {
+        self.sessions.get(i).is_some_and(|s| s.is_fixed_room())
+    }
+
+    /// Confirmed "Novo link" for the share identified by `target` (the room pair
+    /// captured when its dialog opened, regardless of the tab now shown).
+    /// A fixed share rotates the persisted pair first: if saving fails, the
+    /// session and the previous pair stay untouched. Only then is the old
+    /// session stopped (revoking the old invite) and restarted with the new
+    /// pair; if that restart fails, the new pair remains the fixed one. An
+    /// additional share restarts with a fresh ephemeral pair, leaving the
+    /// fixed pair (and the old secret) exactly as they were.
+    pub(super) fn rotate_link_for(&mut self, target: &Room) {
+        // Refuse the confirmed rotation before persisting a new pair or
+        // stopping the target session: on Linux a portal request already
+        // pending would swallow the restart below (`begin_portal_share`
+        // ignores a second start), leaving the new pair saved (fixed share)
+        // or the session stopped with no replacement (ephemeral share). The
+        // current session, pair and invite stay valid; once the user finishes
+        // or cancels that other selection, "Novo link" can be tried again.
+        if self.share_pending() {
+            self.error = Some(
+                "Há outra seleção de tela aberta no seletor do sistema. Conclua ou cancele aquela seleção e tente Novo link de novo; o convite atual continua valendo."
+                    .to_string(),
+            );
+            return;
         }
+        let Some(i) = self.sessions.iter().position(|s| &s.room == target) else {
+            return;
+        };
+        let Some(source) = self.session_sources.get(i).cloned() else {
+            return;
+        };
+        // Take the target session's acquisition out first: for the fixed
+        // share, rotate under its live lease (persisting the new pair before
+        // anything stops) and keep holding the same handle in this local
+        // across teardown and the portal wait, so possession transfers to
+        // the next session with no gap. A failed rotation puts the handle
+        // back and leaves the session and its invite untouched. An
+        // additional (ephemeral) share just gets a fresh ephemeral pair.
+        let fixed_holder = if self.session_is_fixed(i) {
+            self.sessions
+                .get_mut(i)
+                .and_then(|s| s.room_acquisition.take())
+                .filter(|a| a.is_fixed())
+        } else {
+            None
+        };
+        let acquisition = match fixed_holder {
+            Some(mut holder) => match holder.rotate(&mut self.cfg) {
+                Ok(()) => holder,
+                Err(e) => {
+                    if let Some(s) = self.sessions.get_mut(i) {
+                        s.room_acquisition = Some(holder);
+                    }
+                    self.error = Some(format!(
+                        "Não foi possível salvar o novo link. O convite atual continua valendo. ({e:#})"
+                    ));
+                    return;
+                }
+            },
+            None => {
+                // Ephemeral share (or a session started without an
+                // acquisition): drop any lease-less handle it carried and
+                // restart on a fresh ephemeral pair, leaving the fixed pair
+                // — and its secret — exactly as they were.
+                if let Some(s) = self.sessions.get_mut(i) {
+                    s.room_acquisition = None;
+                }
+                RoomAcquisition::ephemeral(Room::generate())
+            }
+        };
+        self.stop_share(i);
+        self.start_with_room_intent(source, RoomIntent::Exact(acquisition));
     }
 
     /// 1-click Smart Game Share: grabs the active foreground window (+ process audio) and copies link.
@@ -1189,6 +1317,7 @@ impl eframe::App for App {
                 }
             });
         self.add_watch_window(ui.ctx());
+        self.new_link_dialog(ui.ctx());
         self.toasts(ui.ctx());
     }
 }
@@ -1239,6 +1368,39 @@ mod tests {
             redact("http://192.168.0.2:8787/"),
             "http://192.168.0.2:8787/"
         );
+        assert_eq!(
+            redact("instscreen://sala/abc123XYZ9#t=SEGREDO123"),
+            "instscreen://sala/abc123XYZ9#t=…"
+        );
+    }
+
+    #[test]
+    fn ephemeral_share_does_not_occupy_fixed_room() {
+        let fixed = crate::session::Room {
+            id: "sala-fixa".into(),
+            token: "token-fixo".into(),
+        };
+        let ephemeral = crate::session::Room {
+            id: "sala-extra".into(),
+            token: "token-extra".into(),
+        };
+        let only_ephemeral = [&ephemeral];
+        let only_fixed = [&fixed];
+        let both = [&ephemeral, &fixed];
+        // Only an ephemeral share live: the fixed room is free to reuse.
+        assert!(!super::fixed_room_in_use(
+            Some(&fixed),
+            only_ephemeral.into_iter()
+        ));
+        // A live share holding the fixed pair occupies it, alone or alongside.
+        assert!(super::fixed_room_in_use(
+            Some(&fixed),
+            only_fixed.into_iter()
+        ));
+        assert!(super::fixed_room_in_use(Some(&fixed), both.into_iter()));
+        // No persisted fixed pair, or no live share: nothing occupies it.
+        assert!(!super::fixed_room_in_use(None, only_fixed.into_iter()));
+        assert!(!super::fixed_room_in_use(Some(&fixed), std::iter::empty()));
     }
 
     #[test]

@@ -435,7 +435,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.watch_link)
-                            .hint_text("instscreen://#s=…&t=…")
+                            .hint_text("instscreen://sala/…#t=…")
                             .font(egui::TextStyle::Monospace)
                             .desired_width(ui.available_width() - 160.0)
                             .margin(vec2(12.0, 13.0)),
@@ -1589,7 +1589,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.watch_link)
-                        .hint_text("instscreen://#s=…&t=…")
+                        .hint_text("instscreen://sala/…#t=…")
                         .font(egui::TextStyle::Monospace)
                         .desired_width((ui.available_width() - 126.0).max(140.0))
                         .margin(vec2(10.0, 10.0)),

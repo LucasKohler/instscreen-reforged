@@ -2,7 +2,7 @@
 //! Everything arrives on channels polled once per frame; the worker threads call
 //! `request_repaint` so a hidden/idle window still wakes up.
 
-use super::{App, Cmd};
+use super::{App, Cmd, RoomIntent};
 use crate::capture::{self, Source};
 use crate::config::AudioChoice;
 use crate::ctl::{self, CtlCommand, SharedStatus, StatusSnapshot};
@@ -180,6 +180,11 @@ pub(super) enum PostStart {
 pub(super) struct PendingShare {
     rx: Receiver<Result<PortalStream, ScreencastError>>,
     source: Source,
+    /// Room intent carried across the portal wait. `Exact` (a confirmed
+    /// rotation) is used as-is; `Resolve` decides the fixed room's occupation
+    /// only in `start_source_now`, when the portal has answered and the share
+    /// really starts.
+    room_intent: RoomIntent,
     /// True until the call that created it registered its post-start action.
     fresh: bool,
     /// Preset / audio / cursor as the caller had set them (Smart Game Share overrides them
@@ -191,15 +196,23 @@ pub(super) struct PendingShare {
 }
 
 impl App {
-    /// Linux half of `start_with_source`: asks the portal for the screen / window and returns
-    /// `true` when the start was taken over (request issued, or one is already pending and this
-    /// call is ignored). `false`: nothing to ask the portal for, start synchronously.
-    pub(super) fn begin_portal_share(&mut self, source: &Source) -> bool {
+    /// Linux half of `start_with_source`: asks the portal for the screen / window.
+    /// `None`: the start was taken over (request issued with the intent stored
+    /// in the pending share — a transferred fixed-room possession thus waits
+    /// across the picker with its lease held — or one is already pending and
+    /// this call is ignored, dropping a `Resolve` intent that owns nothing).
+    /// `Some(intent)`: nothing to ask the portal for, start synchronously with
+    /// the intent handed straight back.
+    pub(super) fn begin_portal_share(
+        &mut self,
+        source: &Source,
+        intent: RoomIntent,
+    ) -> Option<RoomIntent> {
         if self.pending_share.is_some() {
-            return true;
+            return None;
         }
         let Some(req) = capture::screencast_request(&self.cfg, source, self.cfg.cursor) else {
-            return false;
+            return Some(intent);
         };
         capture::clear_portal_stream();
         let ctx = self.repaint_ctx.clone();
@@ -208,13 +221,14 @@ impl App {
         self.pending_share = Some(PendingShare {
             rx,
             source: source.clone(),
+            room_intent: intent,
             fresh: true,
             preset: self.cfg.preset,
             audio: self.cfg.audio.clone(),
             cursor: self.cfg.cursor,
             posts: vec![],
         });
-        true
+        None
     }
 
     /// Registers what to do when the pending share finishes. `None`: consumed (the caller must
@@ -257,6 +271,9 @@ impl App {
                         self.set_window_visible(ctx, true);
                     }
                 }
+                // Returning drops `p`, including a transferred fixed-room
+                // possession in `room_intent`: a cancelled/failed picker
+                // releases the lease instead of leaking it.
                 return;
             }
         };
@@ -270,7 +287,9 @@ impl App {
         self.cfg.preset = p.preset;
         self.cfg.cursor = p.cursor;
         let before = self.sessions.len();
-        self.start_source_now(p.source);
+        // Moves the intent (and any transferred possession) into the start:
+        // on success it lives in the new session, on failure it drops there.
+        self.start_source_now(p.source, p.room_intent);
         // A start that failed before reaching the pipeline must not leave a stale stream behind.
         capture::clear_portal_stream();
         self.cfg.preset = current.0;

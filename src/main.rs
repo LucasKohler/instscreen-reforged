@@ -241,7 +241,7 @@ fn bench(a: &Args) -> Result<()> {
 
 /// Headless share: prints the links and runs until Ctrl+C / the source closes.
 fn serve(a: &Args) -> Result<()> {
-    let app_cfg = config::AppConfig::load();
+    let mut app_cfg = config::AppConfig::load();
     stun::set_servers(app_cfg.stun_servers.clone());
     let src = pick_source(a)?;
     let p = preset(a)?;
@@ -249,6 +249,12 @@ fn serve(a: &Args) -> Result<()> {
     if !(1024..=65520).contains(&http_port) {
         bail!("--port deve estar entre 1024 e 65520");
     }
+    // Same acquisition as the GUI: fixed room under its local lease when
+    // free, ephemeral pair while another instance holds it. The handle moves
+    // into the session config below, so the lease survives until the session
+    // stops (or fails to start) and is released with it.
+    let acquisition = app_cfg.acquire_room_for_share()?;
+    let room = acquisition.room.clone();
     let gpu = Arc::new(gpu::Gpu::new()?);
     let cfg = session::SessionConfig {
         source: src.clone(),
@@ -287,6 +293,8 @@ fn serve(a: &Args) -> Result<()> {
         },
         stats_csv: a.get("--stats-csv").map(String::from),
         cursor: app_cfg.cursor,
+        room,
+        room_acquisition: Some(acquisition),
     };
     println!("áudio: {}", cfg.audio.label());
     let s = session::Session::start(gpu, cfg)?;

@@ -14,7 +14,7 @@ use crate::pipeline::Preset;
 
 impl App {
     /// True while the portal screen picker is open for a share (Linux only).
-    fn share_pending(&self) -> bool {
+    pub(super) fn share_pending(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
             self.pending_share.is_some()
@@ -595,6 +595,62 @@ impl App {
         });
     }
 
+    /// Confirmation before "Novo link" revokes the current invite: cancel,
+    /// close (X) or Esc keep the session and its room pair untouched. The
+    /// target is the pair captured when the dialog opened, so confirming
+    /// never acts on a tab switched to in the meantime. Session mutations are
+    /// deferred to after the dialog closes, like `add_watch_window`.
+    pub(super) fn new_link_dialog(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.pending_new_link.clone() else {
+            return;
+        };
+        if !self.sessions.iter().any(|s| s.room == target) {
+            self.pending_new_link = None;
+            return;
+        }
+        let fixed = self.cfg.room.as_ref() == Some(&target);
+        let mut open = true;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut confirm = false;
+        dialog(ctx, "Gerar novo link?", &mut open, 430.0).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.add(
+                egui::Label::new(muted(
+                    "O convite atual perderá o acesso e os espectadores serão desconectados.",
+                    13.5,
+                ))
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(muted(
+                    if fixed {
+                        "Esta é a sala fixa salva: o novo par será salvo antes de encerrar o acesso anterior."
+                    } else {
+                        "Um novo link será gerado para esta tela; a sala fixa salva não muda."
+                    },
+                    13.0,
+                ))
+                .wrap(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if danger(ui, "Gerar novo link", 36.0).clicked() {
+                    confirm = true;
+                }
+                if ghost(ui, "Cancelar", 36.0).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel || !open {
+            self.pending_new_link = None;
+            return;
+        }
+        if confirm {
+            self.pending_new_link = None;
+            self.rotate_link_for(&target);
+        }
+    }
+
     pub(super) fn live(&mut self, ui: &mut egui::Ui) {
         // Defer session mutations (stop / restart) to the end of the frame so we never
         // index an emptied `self.sessions` mid-frame.
@@ -605,7 +661,7 @@ impl App {
             self.cur = self.sessions.len() - 1;
         }
         let mut do_stop = false;
-        let mut do_restart = false;
+        let mut do_new_link = false;
 
         egui::Panel::top("live-screens")
             .resizable(false)
@@ -653,6 +709,7 @@ impl App {
         // Keep each MutexGuard scoped to its own statement (never inside a tuple expression,
         // where temporary guards stay alive until the semicolon and risk ABBA deadlocks).
         let link = s.internet_link.clone();
+        let target_room = s.room.clone();
         let lan = s.lan_links.first().cloned();
         let peers = s.hub.peers();
         let snap = s.last.lock().unwrap().clone();
@@ -765,11 +822,11 @@ impl App {
                                     }
                                     if ghost(ui, "Novo link", 40.0)
                                         .on_hover_text(
-                                            "Gera um link novo e derruba quem está com o antigo",
+                                            "Gera um link novo e desconecta quem está com o antigo",
                                         )
                                         .clicked()
                                     {
-                                        do_restart = true;
+                                        do_new_link = true;
                                     }
                                 });
                             }
@@ -974,8 +1031,8 @@ impl App {
         if do_stop {
             self.stop();
             ui.ctx().request_repaint();
-        } else if do_restart {
-            self.restart_current();
+        } else if do_new_link {
+            self.pending_new_link = Some(target_room);
             ui.ctx().request_repaint();
         }
     }

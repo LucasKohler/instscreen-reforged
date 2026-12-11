@@ -1,6 +1,7 @@
 //! A live share: video pipeline + (optional) audio + WebRTC hub + signaling + stats loop.
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -14,7 +15,8 @@ use crate::pipeline::{Preset, VideoPipeline};
 use crate::rtc::Hub;
 use crate::stats::{Sampler, Snapshot};
 
-#[derive(Clone, Debug)]
+// No `Clone`/`Debug`: the config moves the room possession handle, which can
+// be neither cloned (a lease is owned, not copied) nor printed.
 pub struct SessionConfig {
     pub source: Source,
     pub preset: Preset,
@@ -25,11 +27,42 @@ pub struct SessionConfig {
     pub relay: Option<crate::signal::RelayConfig>,
     pub stats_csv: Option<String>,
     pub cursor: bool,
+    /// Room pair resolved by the caller (persisted fixed room, or an ephemeral
+    /// pair for an additional share); HTTP and relay share this same pair.
+    pub room: Room,
+    /// Possession of that pair, moved in from the caller. `Some` carries the
+    /// lease handle for the fixed room (released only when the session is
+    /// torn down); `None` is a session started without an acquisition.
+    pub room_acquisition: Option<crate::config::RoomAcquisition>,
 }
 
+/// A fixed room: an indivisible id/token pair. Serialized whole (both fields
+/// or, as `Option<Room>`, neither) so a persisted room never keeps one half.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Room {
     pub id: String,
     pub token: String,
+}
+
+impl Room {
+    /// Fresh pair from the existing generator: 10-char id, 22-char token.
+    pub fn generate() -> Self {
+        Self {
+            id: random_id(10),
+            token: random_id(22),
+        }
+    }
+}
+
+/// Never print the token: logs and panic messages may carry a `Room`, and
+/// the token is the room secret. Serialization still writes it (persistence).
+impl std::fmt::Debug for Room {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Room")
+            .field("id", &self.id)
+            .field("token", &"…")
+            .finish()
+    }
 }
 
 pub fn random_id(n: usize) -> String {
@@ -52,6 +85,13 @@ pub(crate) fn next_encoder_bitrate(current: u32, target: u32) -> Option<u32> {
 }
 
 pub struct Session {
+    /// Room pair this session admitted viewers with (identifies the share in the UI).
+    pub room: Room,
+    /// Possession handle tied to this transmission until teardown: dropping
+    /// the session releases the fixed-room lease (if any). A confirmed
+    /// "Novo link" takes it out before stopping the session so possession
+    /// transfers to the next session without a gap.
+    pub room_acquisition: Option<crate::config::RoomAcquisition>,
     pub hub: Arc<Hub>,
     pub lan_links: Vec<String>,
     pub internet_link: Option<String>,
@@ -136,10 +176,7 @@ impl Session {
             }
         };
 
-        let room = Room {
-            id: random_id(10),
-            token: random_id(22),
-        };
+        let room = cfg.room.clone();
         let http =
             crate::signal::HttpServer::start(cfg.http_port, hub.clone(), room.token.clone())?;
         let lan_links = http.lan_links(&room.token);
@@ -254,6 +291,8 @@ impl Session {
         };
 
         Ok(Self {
+            room,
+            room_acquisition: cfg.room_acquisition,
             hub,
             lan_links,
             internet_link,
@@ -279,6 +318,12 @@ impl Session {
             preview_tx,
             _timer: timer,
         })
+    }
+
+    /// True while this session holds the fixed room under its lease (real
+    /// possession, not a comparison against a possibly stale persisted pair).
+    pub fn is_fixed_room(&self) -> bool {
+        self.room_acquisition.as_ref().is_some_and(|a| a.is_fixed())
     }
 
     /// Label of the encoder in use. On Linux it follows a runtime VA-API -> OpenH264 fallback
@@ -378,6 +423,8 @@ mod tests {
             relay: None,
             stats_csv: None,
             cursor: false,
+            room: Room::generate(),
+            room_acquisition: None,
         };
         let session = Session::start(gpu, cfg).expect("test session");
         let _pipeline_guard = session.pipeline.lock().unwrap();
@@ -405,5 +452,31 @@ impl Drop for Session {
             let _ = c.join();
         }
         self.pipeline.lock().unwrap().take();
+    }
+}
+
+#[cfg(test)]
+mod room_rotation_tests {
+    use super::*;
+
+    // Revocation is admission, not parser syntax: once the host holds the new
+    // token, an offer carrying the previous token is refused at the door (403),
+    // while the current token gets past it to SDP handling (409 on this junk SDP).
+    #[test]
+    fn previous_room_token_is_denied_at_admission_after_rotation() {
+        let hub = crate::rtc::Hub::new(4000, 0, 5, Arc::new(|| {}));
+        let ask = |t: &str| {
+            let body = serde_json::json!({ "sdp": "v=0", "name": "Convidado", "t": t }).to_string();
+            crate::signal::handle_offer(&hub, "token-novo-sintetico", &body)
+        };
+        let (code, resp) = ask("token-anterior-sintetico");
+        assert_eq!(code, 403, "previous token must be denied: {resp}");
+        let resp: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert!(
+            resp["error"].as_str().unwrap().contains("Link inválido"),
+            "{resp}"
+        );
+        let (code, resp) = ask("token-novo-sintetico");
+        assert_eq!(code, 409, "current token must pass admission: {resp}");
     }
 }

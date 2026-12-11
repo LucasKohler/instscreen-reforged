@@ -428,9 +428,14 @@ proptest! {
         let room = Room { id: room_id.clone(), token: token.clone() };
         let cfg = RelayConfig { brokers: vec![] };
         let link = cfg.link(&room);
-        prop_assert!(link.starts_with("instscreen://#s="));
+        prop_assert_eq!(&link, &format!("instscreen://sala/{room_id}#t={token}"));
         prop_assert_eq!(
             parse_link(&link).ok(),
+            Some(Link::Internet { room: room_id.clone(), token: token.clone() })
+        );
+        let legacy_native = format!("instscreen://#s={room_id}&t={token}");
+        prop_assert_eq!(
+            parse_link(&legacy_native).ok(),
             Some(Link::Internet { room: room_id.clone(), token: token.clone() })
         );
         // Legacy published-page links still parse to the same Internet link (compat).

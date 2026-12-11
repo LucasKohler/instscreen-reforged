@@ -22,8 +22,9 @@ use crate::playback::Playback;
 pub enum Link {
     /// `http://ip:port/#t=TOKEN` (host LAN offer endpoint).
     Lan { addr: String, token: String },
-    /// `instscreen://#s=ROOM&t=TOKEN` (signaling through the MQTT brokers).
-    /// Legacy `https://…/#s=ROOM&t=TOKEN` links are still accepted for compatibility.
+    /// `instscreen://sala/ROOM#t=TOKEN` (signaling through the MQTT brokers).
+    /// Legacy `instscreen://#s=ROOM&t=TOKEN` and `https://…/#s=ROOM&t=TOKEN`
+    /// links are still accepted for compatibility.
     Internet { room: String, token: String },
 }
 
@@ -35,6 +36,40 @@ pub fn parse_link(s: &str) -> Result<Link> {
     let (base, frag) = s
         .split_once('#')
         .context("Esse link não parece do instScreen (falta o código da sala).")?;
+    // Canonical form: exactly one id segment in the path (`sala/<id>`) and
+    // exactly one non-empty `t=` in the fragment. A legacy `s=` field, a
+    // duplicated `t=`, an extra path segment or an empty id/token are all
+    // ambiguous, so they are rejected instead of first-wins. Controls and
+    // whitespace were already rejected above for every form.
+    let canonical_prefix = "instscreen://sala/";
+    if base
+        .get(..canonical_prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(canonical_prefix))
+    {
+        let id = &base[canonical_prefix.len()..];
+        if id.is_empty() || id.contains('/') || id.contains('?') || frag.contains('#') {
+            anyhow::bail!("Link inválido.");
+        }
+        let mut token: Option<&str> = None;
+        for field in frag.split('&') {
+            if field.starts_with("s=") {
+                anyhow::bail!("Link inválido.");
+            }
+            if let Some(t) = field.strip_prefix("t=") {
+                if token.is_some() {
+                    anyhow::bail!("Link inválido.");
+                }
+                token = Some(t);
+            }
+        }
+        let token = token
+            .filter(|t| !t.is_empty())
+            .context("Link incompleto: falta o código da sala.")?;
+        return Ok(Link::Internet {
+            room: id.to_string(),
+            token: token.to_string(),
+        });
+    }
     let kv = |k: &str| {
         frag.split('&')
             .find_map(|p| p.strip_prefix(&format!("{k}=")))
@@ -818,6 +853,45 @@ mod tests {
         assert!(parse_link("instscreen://#s=&t=k").is_err());
         assert!(parse_link("https://x/#s=&t=k").is_err());
         assert!(parse_link("http://192.168.0.5:8787\r\n/#t=abc").is_err());
+    }
+
+    #[test]
+    fn links_reject_incomplete_forms() {
+        // Generic incompleteness, independent of the invite shape: a missing token
+        // (distinct from the empty `t=` already covered in `links`), a token-only
+        // paste with no room/addr, an empty LAN addr, and interior whitespace
+        // (leading/trailing whitespace is trimmed, see `links`).
+        assert!(parse_link("instscreen://#s=room1").is_err());
+        assert!(parse_link("http://192.168.0.5:8787/#").is_err());
+        assert!(parse_link("#t=abc").is_err());
+        assert!(parse_link("192.168.0.5:8787/#t=abc").is_err());
+        assert!(parse_link("http:///#t=abc").is_err());
+        assert!(parse_link("instscreen://#s=room1&t=to ken").is_err());
+    }
+
+    #[test]
+    fn canonical_sala_link_parses_id_and_token_intact() {
+        assert_eq!(
+            parse_link("instscreen://sala/room1#t=tok").unwrap(),
+            Link::Internet {
+                room: "room1".into(),
+                token: "tok".into()
+            }
+        );
+    }
+
+    #[test]
+    fn canonical_sala_link_rejects_missing_duplicated_or_ambiguous_fields() {
+        // Absent ID or token in the canonical form.
+        assert!(parse_link("instscreen://sala/#t=tok").is_err());
+        assert!(parse_link("instscreen://sala/room1#").is_err());
+        assert!(parse_link("instscreen://sala/room1#t=").is_err());
+        // Duplicated token field is ambiguous, never first-wins.
+        assert!(parse_link("instscreen://sala/room1#t=tok&t=tok2").is_err());
+        // Room named twice: path segment and legacy fragment field.
+        assert!(parse_link("instscreen://sala/room1#s=room2&t=tok").is_err());
+        // Extra path segment makes the ID ambiguous.
+        assert!(parse_link("instscreen://sala/room1/extra#t=tok").is_err());
     }
 
     #[test]
