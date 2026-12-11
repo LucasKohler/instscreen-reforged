@@ -72,7 +72,7 @@ pub fn random_id(n: usize) -> String {
         .collect()
 }
 
-type PreviewTx = Arc<Mutex<Option<SyncSender<Arc<[u8]>>>>>;
+type PreviewTx = Arc<Mutex<Option<SyncSender<(Arc<[u8]>, Option<i64>)>>>>;
 
 /// Returns `Some(bps)` when `target` differs from `current` by >10% (avoids unnecessary encoder
 /// rate-control resets and `u32` overflow on `target * 1000`).
@@ -176,7 +176,7 @@ impl Session {
                 && let Ok(mut guard) = ptx_slot.lock()
                 && let Some(ptx) = guard.as_ref()
             {
-                match ptx.try_send(f.data.clone()) {
+                match ptx.try_send((f.data.clone(), None)) {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => kf.store(true, Relaxed),
                     Err(TrySendError::Disconnected(_)) => {
@@ -274,6 +274,8 @@ impl Session {
                             let guard = pipeline.lock().unwrap();
                             let Some(p) = guard.as_ref() else { break };
                             if preview_kf.swap(false, Relaxed) {
+                                // Coalesced by the encoder's IDR gate with viewers'
+                                // PLI/FIR: at most one IDR per second per layer.
                                 p.encoder.force_keyframe();
                             }
                             // Only touch the encoder on >10% changes: rate-control resets cost quality.
@@ -390,7 +392,7 @@ impl Session {
         if on {
             let mut slot = self.preview_tx.lock().unwrap();
             if slot.is_none() {
-                let (ptx, prx) = std::sync::mpsc::sync_channel::<Arc<[u8]>>(2);
+                let (ptx, prx) = std::sync::mpsc::sync_channel::<(Arc<[u8]>, Option<i64>)>(2);
                 let (frame, kf) = (self.preview.clone(), self.preview_kf.clone());
                 if std::thread::Builder::new()
                     .name("instscreen-preview".into())
@@ -491,6 +493,41 @@ impl Drop for Session {
 #[cfg(test)]
 mod room_rotation_tests {
     use super::*;
+
+    // Caminho real de configuração (sem GPU): preset -> Hub (capacidade) ->
+    // alvo em kbps -> bps que o loop de controle manda ao encoder. Com
+    // capacidade de sobra o 1080p60 fica na faixa de 8-12 Mbps; com o upload
+    // dividido, o teto por espectador derruba abaixo dela (conforme capacidade).
+    #[test]
+    fn capacity_caps_1080p60_target_and_allows_9mbps_with_headroom() {
+        let preset = |height: u32, fps: u32| {
+            Preset::ALL
+                .iter()
+                .map(|(_, p)| *p)
+                .find(|p| p.height == height && p.fps == fps)
+                .expect("preset")
+        };
+        let p1080 = preset(1080, 60);
+        let hub = Hub::new(p1080.kbps, 100_000, 5, Arc::new(|| {}));
+        assert_eq!(hub.target_kbps(), p1080.kbps);
+        assert_eq!(
+            next_encoder_bitrate(6_000, hub.target_kbps()),
+            Some(p1080.kbps.saturating_mul(1000))
+        );
+        assert!((8_000_000..=12_000_000).contains(&(p1080.kbps * 1000)));
+        // Upload de 20 Mbps para 2 espectadores: teto de 70% / 2 = 7 Mbps.
+        assert_eq!(
+            crate::rtc::target_kbps(p1080.kbps, &[None, None], 20_000, 2),
+            7_000
+        );
+        // Modo menor não herda o piso de 8 Mbps do 1080p60.
+        let p720 = preset(720, 30);
+        assert_eq!(p720.kbps, 2500);
+        assert_eq!(
+            Hub::new(p720.kbps, 100_000, 5, Arc::new(|| {})).target_kbps(),
+            2500
+        );
+    }
 
     // Revocation is admission, not parser syntax: once the host holds the new
     // token, an offer carrying the previous token is refused at the door (403),

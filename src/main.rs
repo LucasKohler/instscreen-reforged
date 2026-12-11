@@ -152,7 +152,15 @@ pub(crate) fn validate_preset(height: u32, fps: u32, kbps: u32) -> Result<Preset
 fn preset(a: &Args) -> Result<Preset> {
     let height = a.num("--height", 1080)?;
     let fps = a.num("--fps", 60)?;
-    let kbps = a.num("--kbps", 6000)?;
+    // Sem `--kbps`, o modo 1080p60 usa o alvo do preset (9 Mbps); os demais
+    // modos mantêm o padrão histórico de 6 Mbps. Override explícito sempre vale.
+    let kbps = if a.get("--kbps").is_some() {
+        a.num("--kbps", 6000)?
+    } else if height == 1080 && fps == 60 {
+        9_000
+    } else {
+        6000
+    };
     validate_preset(height, fps, kbps)
 }
 
@@ -573,7 +581,7 @@ fn main() -> Result<()> {
         Some("help") | Some("--help") | Some("-h") => {
             println!(
                 "instscreen [--gui] [<link>]\n\
-                 instscreen serve [--monitor N | --window TITULO] [--height 1080] [--fps 60] [--kbps 6000] [--port 8787] [--private] [--no-audio | --audio-system | --audio-app EXE] [--no-internet] [--seconds N]\n\
+                 instscreen serve [--monitor N | --window TITULO] [--height 1080] [--fps 60] [--kbps 9000 em 1080p60] [--port 8787] [--private] [--no-audio | --audio-system | --audio-app EXE] [--no-internet] [--seconds N]\n\
                  instscreen watch <link> | watch-test <link> [--name NOME] [--seconds N]\n\
                  instscreen bench [--seconds 30] [--out f.h264] [--stats-csv f.csv] | loadgen [--seconds 30]\n\
                  instscreen list | upload-test | relay-test <link> | --license"

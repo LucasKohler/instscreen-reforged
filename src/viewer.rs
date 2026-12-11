@@ -621,7 +621,7 @@ fn session_inner(
 ) -> std::result::Result<(), (End, bool)> {
     let sig = |e: anyhow::Error| (End::Signal(format!("{e:#}")), false);
     let _timer = crate::prio::HighResTimer::acquire();
-    let mut rtc = RtcConfig::new()
+    let mut rtc_cfg = RtcConfig::new()
         .clear_codecs()
         .enable_h264(true)
         .enable_opus(true, false)
@@ -630,8 +630,10 @@ fn session_inner(
         .set_reordering_timeout_audio(Some(Duration::from_millis(40)))
         // Tighter video reordering (default 30 packets can stall low-latency streams on a single drop).
         .set_reordering_size_video(8)
-        .set_stats_interval(Some(Duration::from_secs(1)))
-        .build(Instant::now());
+        .set_stats_interval(Some(Duration::from_secs(1)));
+    // Offer the High 4.2 the host encoders emit (its answer keeps 64002a).
+    crate::rtc::add_h264_high_4_2(&mut rtc_cfg);
+    let mut rtc = rtc_cfg.build(Instant::now());
     let sockets = crate::rtc::gather_candidates(&mut rtc).map_err(sig)?;
     let local_v6 = sockets
         .iter()
@@ -719,7 +721,9 @@ fn run(
 
     // Decode off the network thread; a full queue (2 frames ≈ 33 ms) drops the frame and asks for a keyframe.
     let need_kf = Arc::new(AtomicBool::new(false));
-    let (vtx, vrx) = sync_channel::<Arc<[u8]>>(2);
+    // (access unit, media-timeline ms): the decode thread spaces releases by
+    // the media clock, not by arrival (see TimedBuffer).
+    let (vtx, vrx) = sync_channel::<(Arc<[u8]>, Option<i64>)>(2);
     // Set by the decode thread when a frame reaches the slot this attempt;
     // reads back after the join below, so queued frames drained during the
     // join still count as delivered here.
@@ -742,31 +746,38 @@ fn run(
         std::thread::Builder::new()
             .name("instscreen-decode".into())
             .spawn(move || {
-                decode_loop_inner(vrx, stats, repaint, need_kf, move |f| {
-                    // A late queued frame after Cancel must not resurrect the
-                    // watch: no slot write, no tracker stamp, no Live.
-                    if stop.load(Relaxed) {
-                        return;
-                    }
-                    let now = Instant::now();
-                    if internet {
-                        note_frame_delivered(&frame, &phase, &tracker, f, now);
-                        flag.store(true, Relaxed);
-                    } else {
-                        *frame.lock().unwrap() = Some(f);
-                        tracker.lock().unwrap().frame_delivered(now);
-                    }
-                    let (entry, resume) = {
-                        let t = tracker.lock().unwrap();
-                        (t.entry_latency(), t.resume_latency())
-                    };
-                    {
-                        let mut st = stats2.lock().unwrap();
-                        st.entry_latency = entry;
-                        st.resume_latency = resume;
-                    }
-                    *last_frame.lock().unwrap() = Some(now);
-                })
+                decode_loop_inner(
+                    vrx,
+                    stats,
+                    repaint,
+                    need_kf,
+                    VIEWER_BUFFER_DELAY,
+                    move |f| {
+                        // A late queued frame after Cancel must not resurrect the
+                        // watch: no slot write, no tracker stamp, no Live.
+                        if stop.load(Relaxed) {
+                            return;
+                        }
+                        let now = Instant::now();
+                        if internet {
+                            note_frame_delivered(&frame, &phase, &tracker, f, now);
+                            flag.store(true, Relaxed);
+                        } else {
+                            *frame.lock().unwrap() = Some(f);
+                            tracker.lock().unwrap().frame_delivered(now);
+                        }
+                        let (entry, resume) = {
+                            let t = tracker.lock().unwrap();
+                            (t.entry_latency(), t.resume_latency())
+                        };
+                        {
+                            let mut st = stats2.lock().unwrap();
+                            st.entry_latency = entry;
+                            st.resume_latency = resume;
+                        }
+                        *last_frame.lock().unwrap() = Some(now);
+                    },
+                )
             })
             .map_err(|e| (End::Signal(e.to_string()), false))?
     };
@@ -796,6 +807,7 @@ fn run(
     let mut decoder_dead = false;
     let mut last_kf = Instant::now() - Duration::from_secs(10);
     let mut bytes = 0u64;
+    let mut media_cursor = MediaCursor::default();
     let mut mark = Instant::now();
     let mut last_gate_media = Instant::now() - Duration::from_secs(10);
     let result = loop {
@@ -845,7 +857,8 @@ fn run(
                             need_kf.store(true, Relaxed);
                         }
                         if !decoder_dead {
-                            match vtx.try_send(d.data) {
+                            let media_ms = media_cursor.stamp(d.time.numer(), d.time.denom());
+                            match vtx.try_send((d.data, Some(media_ms))) {
                                 Ok(()) => {}
                                 Err(TrySendError::Full(_)) => need_kf.store(true, Relaxed),
                                 Err(TrySendError::Disconnected(_)) => {
@@ -1045,23 +1058,173 @@ fn run(
     }
 }
 
+/// Native-viewer jitter buffer: hold encoded access units back by this much
+/// before decoding, absorbing normal arrival variation. Encoded (not decoded)
+/// frames are held, so the memory bound stays small; depth and bytes are
+/// both capped, and the local preview path passes a zero delay instead.
+pub(crate) const VIEWER_BUFFER_DELAY: Duration = Duration::from_millis(40);
+const VIEWER_BUFFER_MAX_AUS: usize = 8;
+const VIEWER_BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Unwraps the RTP timeline of an incoming video feed into a monotonic
+/// millisecond cursor. RTP timestamps are 32-bit and wrap every ~13 h at
+/// 90 kHz; only deltas between consecutive access units matter here, so the
+/// wrap is handled modulo 2^32 ticks. Deltas accumulate in ticks and convert
+/// to milliseconds once per stamp: truncating each 60 fps interval on its own
+/// (1500/90000 -> 16 ms) would lose ~0.67 ms per frame (~40 ms/s of drift).
+#[derive(Default)]
+struct MediaCursor {
+    prev_ticks: Option<u64>,
+    cursor_ticks: i64,
+    denom: u32,
+}
+
+impl MediaCursor {
+    fn stamp(&mut self, numer: u64, denom: u32) -> i64 {
+        let ticks = numer & 0xffff_ffff;
+        let Some(prev) = self.prev_ticks else {
+            self.prev_ticks = Some(ticks);
+            self.denom = denom.max(1);
+            return 0;
+        };
+        self.prev_ticks = Some(ticks);
+        let mut delta = (ticks.wrapping_sub(prev) & 0xffff_ffff) as i64;
+        if delta >= 1 << 31 {
+            delta -= 1 << 32;
+        }
+        self.cursor_ticks += delta;
+        (self.cursor_ticks * 1_000) / i64::from(self.denom)
+    }
+}
+
+/// FIFO of encoded access units released on the media timeline, not on
+/// arrival: the first AU of a burst anchors the schedule at `arrival +
+/// delay`, and each later AU is due at `anchor + (media - anchor_media)`,
+/// so access units that arrive together (or jittered) still come out spaced
+/// as recorded -- shifting every arrival by the same delay would keep the
+/// jitter intact. Release times are clamped non-decreasing in queue order
+/// (a late AU never overtakes the spacing of the ones ahead), and once the
+/// queue drains the next AU re-anchors with a fresh cushion (heartbeat gaps,
+/// reconnects). Without a media time (local preview) the release stays
+/// `arrival + delay`. Only the front release time needs checking.
+struct TimedBuffer<T> {
+    queue: std::collections::VecDeque<(Instant, usize, T)>,
+    buffered_bytes: usize,
+    max_aus: usize,
+    max_bytes: usize,
+    delay: Duration,
+    anchor: Option<(i64, Instant)>,
+    last_due: Option<Instant>,
+}
+
+impl<T> TimedBuffer<T> {
+    fn new(delay: Duration) -> Self {
+        Self::with_limits(delay, VIEWER_BUFFER_MAX_AUS, VIEWER_BUFFER_MAX_BYTES)
+    }
+
+    fn with_limits(delay: Duration, max_aus: usize, max_bytes: usize) -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+            buffered_bytes: 0,
+            max_aus,
+            max_bytes,
+            delay,
+            anchor: None,
+            last_due: None,
+        }
+    }
+
+    /// Queues `item` for release on the media timeline (see the struct doc).
+    /// False when the item alone or together with the queued ones would
+    /// exceed either bound; the caller drops it and asks for a keyframe, as
+    /// with a full channel.
+    fn push(&mut self, now: Instant, item: T, size: usize, media_ms: Option<i64>) -> bool {
+        if self.queue.len() >= self.max_aus
+            || size > self.max_bytes
+            || self.buffered_bytes + size > self.max_bytes
+        {
+            return false;
+        }
+        let mut due = match media_ms {
+            Some(m) => {
+                if self.queue.is_empty() {
+                    self.anchor = Some((m, now + self.delay));
+                    self.last_due = None;
+                }
+                let (base_media, base_due) = match self.anchor {
+                    Some(a) => a,
+                    None => {
+                        self.anchor = Some((m, now + self.delay));
+                        (m, now + self.delay)
+                    }
+                };
+                let delta = m - base_media;
+                let shifted = if delta >= 0 {
+                    base_due.checked_add(Duration::from_millis(delta as u64))
+                } else {
+                    base_due.checked_sub(Duration::from_millis(delta.unsigned_abs()))
+                };
+                shifted.unwrap_or(now)
+            }
+            None => now + self.delay,
+        };
+        if let Some(last) = self.last_due {
+            due = due.max(last);
+        }
+        self.last_due = Some(due);
+        self.queue.push_back((due, size, item));
+        self.buffered_bytes += size;
+        true
+    }
+
+    /// The oldest item if its release time has come.
+    fn pop_due(&mut self, now: Instant) -> Option<T> {
+        if self.queue.front().is_some_and(|(due, _, _)| *due <= now) {
+            self.pop_oldest()
+        } else {
+            None
+        }
+    }
+
+    /// The oldest item regardless of its release time (disconnect flush).
+    fn pop_oldest(&mut self) -> Option<T> {
+        let (_, size, item) = self.queue.pop_front()?;
+        self.buffered_bytes -= size;
+        Some(item)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// How long until the front item is due (a long sleep when empty: the
+    /// receive wakes us earlier on the next frame or on disconnect).
+    fn wait_until_due(&self, now: Instant) -> Duration {
+        self.queue
+            .front()
+            .map(|(due, _, _)| due.saturating_duration_since(now))
+            .unwrap_or(Duration::from_secs(3600))
+    }
+}
+
 pub fn decode_loop(
-    rx: std::sync::mpsc::Receiver<Arc<[u8]>>,
+    rx: std::sync::mpsc::Receiver<(Arc<[u8]>, Option<i64>)>,
     frame: Arc<Mutex<Option<Nv12>>>,
     stats: Arc<Mutex<WatchStats>>,
     repaint: Repaint,
     need_kf: Arc<AtomicBool>,
 ) {
-    decode_loop_inner(rx, stats, repaint, need_kf, move |f| {
+    decode_loop_inner(rx, stats, repaint, need_kf, Duration::ZERO, move |f| {
         *frame.lock().unwrap() = Some(f);
     });
 }
 
 fn decode_loop_inner(
-    rx: std::sync::mpsc::Receiver<Arc<[u8]>>,
+    rx: std::sync::mpsc::Receiver<(Arc<[u8]>, Option<i64>)>,
     stats: Arc<Mutex<WatchStats>>,
     repaint: Repaint,
     need_kf: Arc<AtomicBool>,
+    buffer_delay: Duration,
     mut deliver: impl FnMut(Nv12),
 ) {
     #[cfg(windows)]
@@ -1073,35 +1236,60 @@ fn decode_loop_inner(
     let (mut n, mut mark, mut last_frame) = (0u32, Instant::now(), Instant::now());
     let mut seen_any = false;
     let mut last_size = (0u32, 0u32);
-    for au in rx {
-        let r = dec.decode(&au, |f| {
-            let now = Instant::now();
-            let freeze =
-                seen_any && now.saturating_duration_since(last_frame) > Duration::from_millis(250);
-            let size_changed = (f.w, f.h) != last_size;
-            if size_changed || freeze {
-                let mut st = stats.lock().unwrap();
-                if size_changed {
-                    (st.w, st.h) = (f.w, f.h);
-                    last_size = (f.w, f.h);
-                }
-                if freeze {
-                    st.freezes += 1;
+    // Encoded frames pass through the timed buffer first (zero delay on the
+    // preview path). Delivery to the slot, repaint and every metric below
+    // still happen together, at decode time, exactly as before; on
+    // disconnect the buffer flushes in order so queued frames still count
+    // as delivered during the join (the deliver closure itself guards
+    // cancellation, so a flushed frame cannot resurrect a stopped watch
+    // nor clear its last frame).
+    let mut buffer = TimedBuffer::new(buffer_delay);
+    let mut input_open = true;
+    while input_open || !buffer.is_empty() {
+        match rx.recv_timeout(buffer.wait_until_due(Instant::now())) {
+            Ok((au, media_ms)) => {
+                let size = au.len();
+                if !buffer.push(Instant::now(), au, size, media_ms) {
+                    need_kf.store(true, Relaxed);
                 }
             }
-            seen_any = true;
-            last_frame = now;
-            n += 1;
-            deliver(f);
-            repaint();
-        });
-        if r.is_err() {
-            need_kf.store(true, Relaxed);
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => input_open = false,
         }
-        let elapsed = mark.elapsed();
-        if elapsed >= Duration::from_secs(1) {
-            stats.lock().unwrap().fps = n as f32 / elapsed.as_secs_f32();
-            (n, mark) = (0, Instant::now());
+        while let Some(au) = if input_open {
+            buffer.pop_due(Instant::now())
+        } else {
+            buffer.pop_oldest()
+        } {
+            let r = dec.decode(&au, |f| {
+                let now = Instant::now();
+                let freeze = seen_any
+                    && now.saturating_duration_since(last_frame) > Duration::from_millis(250);
+                let size_changed = (f.w, f.h) != last_size;
+                if size_changed || freeze {
+                    let mut st = stats.lock().unwrap();
+                    if size_changed {
+                        (st.w, st.h) = (f.w, f.h);
+                        last_size = (f.w, f.h);
+                    }
+                    if freeze {
+                        st.freezes += 1;
+                    }
+                }
+                seen_any = true;
+                last_frame = now;
+                n += 1;
+                deliver(f);
+                repaint();
+            });
+            if r.is_err() {
+                need_kf.store(true, Relaxed);
+            }
+            let elapsed = mark.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                stats.lock().unwrap().fps = n as f32 / elapsed.as_secs_f32();
+                (n, mark) = (0, Instant::now());
+            }
         }
     }
 }
@@ -1716,6 +1904,138 @@ mod tests {
             assert!(delay >= previous && delay <= Duration::from_secs(30));
             previous = delay;
         }
+    }
+
+    // ---- 2.1: buffer nativo de 30-50 ms sobre a timeline de mídia ----
+    // A saída é agendada pela timeline RTP/MediaData (alvo de 40 ms), não pela
+    // chegada; a entrega ao slot continua sendo o carimbo de
+    // note_frame_delivered (métricas na entrega).
+
+    #[test]
+    fn viewer_buffer_delay_is_between_30_and_50_ms() {
+        assert!(VIEWER_BUFFER_DELAY >= Duration::from_millis(30));
+        assert!(VIEWER_BUFFER_DELAY <= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn viewer_buffer_spaces_burst_by_media_time_not_arrival() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut b = TimedBuffer::with_limits(Duration::from_millis(40), 8, 1024);
+        // Quatro AUs de mídia (0, 17, 33, 50 ms) chegam JUNTOS em t=100.
+        // Deslocar cada chegada em +40 ms os soltaria todos juntos (jitter
+        // intacto); a timeline de mídia os espaça de novo: saídas em
+        // 140/157/173/190, intervalos iguais aos da mídia.
+        for (id, m) in [(1u32, 0i64), (2, 17), (3, 33), (4, 50)] {
+            assert!(b.push(at(100), id, 1, Some(m)));
+        }
+        assert_eq!(b.pop_due(at(139)), None, "nada sai antes do alvo");
+        assert_eq!(b.pop_due(at(140)), Some(1));
+        assert_eq!(b.pop_due(at(156)), None, "o segundo não sai junto");
+        assert_eq!(b.pop_due(at(157)), Some(2));
+        assert_eq!(b.pop_due(at(172)), None);
+        assert_eq!(b.pop_due(at(173)), Some(3));
+        assert_eq!(b.pop_due(at(189)), None);
+        assert_eq!(b.pop_due(at(190)), Some(4));
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn viewer_buffer_late_arrival_keeps_order_and_reanchors_after_gap() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut b = TimedBuffer::with_limits(Duration::from_millis(40), 8, 1024);
+        assert!(b.push(at(0), 1u32, 1, Some(0))); // alvo em 40
+        // Atrasados: o alvo já passou quando chegam; saem na chegada, em
+        // ordem, sem ultrapassar o espaçamento de quem está na frente.
+        assert!(b.push(at(70), 2u32, 1, Some(17)));
+        assert!(b.push(at(75), 3u32, 1, Some(33)));
+        assert_eq!(b.pop_due(at(40)), Some(1));
+        assert_eq!(b.pop_due(at(70)), Some(2));
+        assert_eq!(b.pop_due(at(75)), Some(3));
+        // Gap (heartbeat/reconexão): fila vazia reancora com colchão novo,
+        // mesmo com a mídia muito à frente da anterior.
+        assert!(b.push(at(500), 4u32, 1, Some(1_000)));
+        assert_eq!(b.pop_due(at(539)), None);
+        assert_eq!(b.pop_due(at(540)), Some(4));
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn media_cursor_unwraps_rtp_timestamps() {
+        let mut c = MediaCursor::default();
+        assert_eq!(c.stamp(90_000, 90_000), 0); // origem arbitrária: só deltas
+        assert_eq!(c.stamp(90_000 + 1_500, 90_000), 16); // 1500 ticks = 16,6 ms
+        assert_eq!(c.stamp(90_000 + 3_000, 90_000), 33); // acumulado: 33,3 ms
+        // Wrap de 32 bits: a sequência continua monotônica.
+        let mut c = MediaCursor::default();
+        assert_eq!(c.stamp(0xffff_ffff - 900, 90_000), 0);
+        assert_eq!(c.stamp(899, 90_000), 20); // 1800 ticks = 20 ms
+        assert_eq!(c.stamp(899 + 1_500, 90_000), 36); // 3300 ticks = 36,6 ms
+    }
+
+    #[test]
+    fn media_cursor_60_exact_frame_deltas_sum_to_1000ms() {
+        // Regressão do truncamento por quadro: 60 x 1500 ticks a 90 kHz são
+        // 90000 ticks = 1 s exatos, não 60 x 16 ms = 960 ms.
+        let mut c = MediaCursor::default();
+        assert_eq!(c.stamp(123_456, 90_000), 0);
+        let mut last = 0;
+        for i in 1..=60u64 {
+            last = c.stamp(123_456 + i * 1_500, 90_000);
+        }
+        assert_eq!(last, 1_000);
+        for i in 61..=120u64 {
+            last = c.stamp(123_456 + i * 1_500, 90_000);
+        }
+        assert_eq!(last, 2_000);
+    }
+
+    #[test]
+    fn viewer_buffer_stable_60fps_keeps_40ms_cushion_without_reanchor() {
+        // Sequência estável de 60 fps (mídia e chegada juntas, 1500 ticks e
+        // 16,67 ms por quadro): a fila nunca esvazia após o primeiro AU, logo
+        // não há reancoragem -- cada saída fica exatamente no alvo de 40 ms
+        // sobre a mídia (dentro da faixa de 30-50 ms), sem deriva em 2 s.
+        let t0 = Instant::now();
+        let mut cursor = MediaCursor::default();
+        let mut b = TimedBuffer::with_limits(Duration::from_millis(40), 256, 1 << 20);
+        let mut stamps = Vec::new();
+        for i in 0..120u64 {
+            let arrival = t0 + Duration::from_nanos(i * 1_000_000_000 / 60);
+            let media = cursor.stamp(i * 1_500, 90_000);
+            stamps.push(media);
+            assert!(b.push(arrival, i as u32, 1, Some(media)));
+        }
+        assert_eq!(stamps[60], 1_000);
+        assert_eq!(stamps[119], 1_983); // 119 x 1500 ticks = 1983,3 ms
+        for (i, media) in stamps.iter().enumerate() {
+            let due = t0 + Duration::from_millis(40) + Duration::from_millis(*media as u64);
+            assert_eq!(b.pop_due(due - Duration::from_millis(1)), None, "frame {i}");
+            assert_eq!(b.pop_due(due), Some(i as u32), "frame {i} no alvo");
+        }
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn viewer_buffer_is_bounded_and_flushes_oldest_on_disconnect() {
+        let t0 = Instant::now();
+        let mut by_count = TimedBuffer::with_limits(Duration::from_millis(40), 2, 1024);
+        assert!(by_count.push(t0, 1u32, 1, None));
+        assert!(by_count.push(t0, 2u32, 1, None));
+        assert!(!by_count.push(t0, 3u32, 1, None), "teto de quadros");
+        // Desconexão: o loop descarrega do mais antigo (preserva o último quadro).
+        assert_eq!(by_count.pop_oldest(), Some(1));
+        assert_eq!(by_count.pop_oldest(), Some(2));
+        assert_eq!(by_count.pop_oldest(), None);
+        let mut by_bytes = TimedBuffer::with_limits(Duration::from_millis(40), 8, 10);
+        assert!(by_bytes.push(t0, 1u32, 6, None));
+        assert!(!by_bytes.push(t0, 2u32, 5, None), "6+5 estoura os 10 B");
+        assert!(by_bytes.push(t0, 3u32, 4, None), "6+4 cabe no teto");
+        assert!(
+            !by_bytes.push(t0, 4u32, 11, None),
+            "um quadro sozinho maior que o teto"
+        );
     }
 
     #[test]

@@ -416,13 +416,15 @@ impl Hub {
         };
         let offer: SdpOffer = serde_json::from_str(offer_json).context("oferta SDP inválida")?;
         // No BWE: its pacer queues up to ~2 s when the encoder overshoots the estimate. We prefer loss to lag.
-        let mut rtc = RtcConfig::new()
+        let mut rtc_cfg = RtcConfig::new()
             .clear_codecs()
             .enable_h264(true)
             .enable_opus(true, false)
             .enable_bwe(None)
-            .set_stats_interval(Some(Duration::from_secs(1)))
-            .build(Instant::now());
+            .set_stats_interval(Some(Duration::from_secs(1)));
+        // Offer the High 4.2 the encoders actually emit (see the helper).
+        add_h264_high_4_2(&mut rtc_cfg);
+        let mut rtc = rtc_cfg.build(Instant::now());
 
         let sockets = gather_candidates(&mut rtc)?;
         let answer = rtc
@@ -759,6 +761,63 @@ pub fn qpc_now_100ns() -> i64 {
     crate::platform::clock::now_100ns()
 }
 
+/// Scores an H.264 payload format for the stream we actually encode.
+/// Packetization-mode 1 dominates everything else: our sender fragments
+/// access units larger than the MTU, which mode 0 cannot carry, so a
+/// mode-1 Baseline must beat a mode-0 High (the old weights let mode 0 win).
+/// Within mode 1, High profile (100) at level 4.2 (42) wins, with a small
+/// bonus for the constraint byte our encoders actually emit (Linux SPS:
+/// 0x0c, the Constrained High pattern; Windows MF: 0x00). Both advertised
+/// entries are profile 100 -- the plan's operational Constrained High -- and
+/// a High decoder accepts either constraint pattern.
+fn h264_pt_score(packetization_mode_1: bool, profile_level_id: Option<u32>) -> i32 {
+    const PREFERRED_CONSTRAINTS: u32 = if cfg!(target_os = "linux") {
+        0x0c
+    } else {
+        0x00
+    };
+    let mut score = 0;
+    if packetization_mode_1 {
+        score += 8;
+    }
+    if let Some(pl) = profile_level_id {
+        // profile-level-id: profile | constraints | level (100 = High, 42 = 4.2).
+        if pl >> 16 == 0x64 {
+            score += 2;
+            if (pl >> 8) & 0xff == PREFERRED_CONSTRAINTS {
+                score += 1;
+            }
+        }
+        if pl & 0xff == 0x2a {
+            score += 2;
+        }
+    }
+    score
+}
+
+/// Adds packetization-mode=1 High at level 4.2 on top of str0m's default H264
+/// list, whose best High entry is 64001f (level 3.1) -- scoring alone cannot
+/// offer a level the configured list does not contain. Call after
+/// `enable_h264(true)` (which rewrites the H264 entries) and before `build`.
+///
+/// Two entries, because str0m (following RFC 6184 table 5) treats the
+/// constraint byte as part of the profile: `64002a` is plain High (pattern
+/// 0x00) and `640c2a` is Constrained High (pattern 0x0c), and they only match
+/// peers offering the same profile. Our encoders all emit profile_idc 100
+/// without B-frames (the plan's operational Constrained High), but the SPS
+/// constraint byte varies by backend -- Linux OpenH264 emits 0x0c, Windows MF
+/// typically 0x00, VA is driver-dependent -- so both profiles are offered and
+/// `pick_pt` prefers the one this platform emits. str0m matches by profile,
+/// penalizes level distance, and keeps the locally configured level in the
+/// answer: a native peer negotiates a 4.2 entry, a peer offering only 64001f
+/// still negotiates that entry (SDP success then is no proof the 4.2 SPS
+/// plays there -- compatibility with such peers stays open, see the tests).
+pub(crate) fn add_h264_high_4_2(cfg: &mut RtcConfig) {
+    let codecs = cfg.codec_config();
+    codecs.add_h264(116.into(), Some(117.into()), true, 0x64002a);
+    codecs.add_h264(126.into(), Some(113.into()), true, 0x640c2a);
+}
+
 pub(crate) fn pick_pt(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
     let w = rtc.writer(mid)?;
     let mut best: Option<(i32, Pt)> = None;
@@ -769,15 +828,11 @@ pub(crate) fn pick_pt(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
         }
         let mut score = 0;
         if codec == Codec::H264 {
-            if s.format.packetization_mode == Some(1) {
-                score += 2;
-            }
-            // Our stream is Baseline: prefer a constrained-baseline / baseline profile.
-            if let Some(pl) = s.format.profile_level_id
-                && pl >> 16 == 0x42
-            {
-                score += 1;
-            }
+            // Our stream is High profile without B-frames (level 4.2 when it fits).
+            score += h264_pt_score(
+                s.format.packetization_mode == Some(1),
+                s.format.profile_level_id,
+            );
         }
         if best.map(|(b, _)| score > b).unwrap_or(true) {
             best = Some((score, p.pt()));
@@ -1018,6 +1073,7 @@ pub fn route_label(local: SocketAddr, remote: SocketAddr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use str0m::media::Direction;
 
     /// Proves the crypto provider selected for this platform (`wincrypto` on Windows,
     /// `rust-crypto` on Linux) is wired up: building an `Rtc` and an SDP offer needs the DTLS
@@ -1041,6 +1097,116 @@ mod tests {
         assert_eq!(target_kbps(400, &[Some(100)], 0, 1), 400); // custom preset below MIN_KBPS/2
         assert_eq!(target_kbps(6000, &[None], 10_000_000, 1), 6000); // no u32 overflow on huge upload
     }
+    #[test]
+    fn h264_pt_prefers_constrained_high_4_2() {
+        // profile-level-id: perfil | constraints | nível (42 = 4.2).
+        let high_4_2 = h264_pt_score(true, Some(0x64_00_2a));
+        let constrained_4_2 = h264_pt_score(true, Some(0x64_0c_2a));
+        let high_4_0 = h264_pt_score(true, Some(0x64_00_28));
+        let baseline_pm1 = h264_pt_score(true, Some(0x42_e0_1f));
+        let high_pm0 = h264_pt_score(false, Some(0x64_00_2a));
+        // Packetization-mode 1 domina: sem ele não fragmentamos AUs grandes,
+        // então Baseline mode 1 vence High mode 0 (regressão coberta aqui).
+        assert!(
+            baseline_pm1 > high_pm0,
+            "mode 1 vence perfil superior em mode 0"
+        );
+        assert!(high_4_2 > high_4_0);
+        assert!(high_4_2 > baseline_pm1 && constrained_4_2 > baseline_pm1);
+        assert!(high_4_0 > h264_pt_score(false, Some(0x42_e0_1f)));
+        // Desempate pelos constraints que esta plataforma emite no SPS.
+        #[cfg(target_os = "linux")]
+        assert!(constrained_4_2 > high_4_2, "Linux emite constraints 0x0c");
+        #[cfg(not(target_os = "linux"))]
+        assert!(high_4_2 > constrained_4_2, "Windows emite constraints 0x00");
+        assert_eq!(h264_pt_score(false, None), 0);
+    }
+
+    /// Production negotiation path: viewer config (session_inner's codec
+    /// setup) offers, host config (accept_offer's) answers. The answer must
+    /// advertise High 4.2 with packetization-mode=1, and the offerer must
+    /// accept it.
+    #[test]
+    fn native_negotiation_advertises_high_4_2_pm1() {
+        let mut viewer_cfg = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false);
+        add_h264_high_4_2(&mut viewer_cfg);
+        let mut viewer = viewer_cfg.build(Instant::now());
+        let mut vapi = viewer.sdp_api();
+        vapi.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, pending) = vapi.apply().expect("viewer offer");
+        let mut host_cfg = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            .enable_bwe(None);
+        add_h264_high_4_2(&mut host_cfg);
+        let mut host = host_cfg.build(Instant::now());
+        let answer = host.sdp_api().accept_offer(offer).expect("host answer");
+        let json = serde_json::to_string(&answer).unwrap();
+        // Os dois padrões de constraints de perfil 100 são ofertados e
+        // negociados (o byte varia por backend); ambos em mode 1 nível 4.2.
+        assert!(json.contains("profile-level-id=64002a"), "{json}");
+        assert!(json.contains("profile-level-id=640c2a"), "{json}");
+        assert!(json.contains("packetization-mode=1"), "{json}");
+        viewer
+            .sdp_api()
+            .accept_answer(pending, answer)
+            .expect("accept");
+    }
+
+    /// A peer offering only Constrained High (640c1f, constraints 0x0c -- the
+    /// pattern Linux encoders emit) must negotiate our 640c2a entry: str0m
+    /// treats plain High (64002a) and Constrained High (640c2a) as distinct
+    /// profiles, so offering only one would leave such peers unmatched.
+    #[test]
+    fn constrained_high_peer_negotiates_640c2a() {
+        let mut peer_cfg = RtcConfig::new().clear_codecs();
+        peer_cfg
+            .codec_config()
+            .add_h264(102.into(), Some(103.into()), true, 0x640c1f);
+        let mut peer = peer_cfg.build(Instant::now());
+        let mut papi = peer.sdp_api();
+        papi.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, _pending) = papi.apply().expect("peer offer");
+        let mut host_cfg = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            .enable_bwe(None);
+        add_h264_high_4_2(&mut host_cfg);
+        let mut host = host_cfg.build(Instant::now());
+        let answer = host.sdp_api().accept_offer(offer).expect("host answer");
+        let json = serde_json::to_string(&answer).unwrap();
+        assert!(json.contains("profile-level-id=640c2a"), "{json}");
+    }
+
+    /// Compatibility: a peer on str0m defaults only (best High = 64001f, like
+    /// pre-2.1 native builds and generic WebRTC stacks) still negotiates --
+    /// the host answers its 64001f entry instead of failing or forcing 4.2.
+    #[test]
+    fn default_peer_still_negotiates_h264() {
+        let mut peer = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .build(Instant::now());
+        let mut papi = peer.sdp_api();
+        papi.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, _pending) = papi.apply().expect("peer offer");
+        let mut host_cfg = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            .enable_bwe(None);
+        add_h264_high_4_2(&mut host_cfg);
+        let mut host = host_cfg.build(Instant::now());
+        let answer = host.sdp_api().accept_offer(offer).expect("host answer");
+        let json = serde_json::to_string(&answer).unwrap();
+        assert!(json.contains("profile-level-id=64001f"), "{json}");
+    }
+
     #[test]
     fn admission_rule() {
         assert!(admission(5, 5, 0).is_some());

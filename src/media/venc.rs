@@ -162,20 +162,46 @@ impl BitrateGate {
 /// 1024 makes IDRs effectively on-demand only (Windows MF behaves the same), about 17 s at 60 fps.
 pub const VA_KEY_INT_MAX: u32 = 1024;
 
+/// VBV (CPB) buffer for `vah264enc`, in kbit (the unit of its `cpb-size`
+/// and `bitrate` properties): two frames' worth at the given rate. It is set
+/// once in the launch string; runtime bitrate changes do not rewrite it (a
+/// property change in PLAYING is not assumed to be accepted -- whether the
+/// element would take a new `cpb-size` in PLAYING is unverified without a
+/// VA GPU, so the initial sizing simply persists across rate changes).
+pub fn va_vbv_buffer_kbit(bitrate_kbps: u32, fps: u32) -> u32 {
+    let fps = u64::from(fps.max(1));
+    (u64::from(bitrate_kbps) * 2 / fps).min(u64::from(u32::MAX)) as u32
+}
+
 /// Encode pipeline description for a VA element. Properties that are not mutable in PLAYING
 /// (`b-frames`, `ref-frames`, `cabac`, `key-int-max`, `aud`) are fixed here. The low-power
 /// encoder has no B-frames, so `b-frames` is only set for `vah264enc`.
-pub fn va_launch_string(element: &str, kbps: u32) -> String {
+///
+/// Profile is High (Constrained High in operation: CABAC on, no B-frames) at
+/// explicit level 4.2 when the mode fits it (`level_4_2`); modes above 4.2
+/// leave the level to the driver, which picks the level they require.
+/// IDR cadence is not fixed here beyond the maximum `key-int-max`: the
+/// encoder-side IDR gate owns on-demand and safety (~10 s) keyframes.
+pub fn va_launch_string(element: &str, kbps: u32, fps: u32, level_4_2: bool) -> String {
     let bframes = if element == "vah264enc" {
         " b-frames=0"
     } else {
         ""
     };
+    // `cpb-size` (kbit) is the VBV knob of `vah264enc`; the low-power element
+    // has no documented equivalent in the launch string, so it is only
+    // applied there when the element exposes it (see the VA engine setup).
+    let cpb = if element == "vah264enc" {
+        format!(" cpb-size={}", va_vbv_buffer_kbit(kbps, fps))
+    } else {
+        String::new()
+    };
+    let level = if level_4_2 { "level=(string)4.2," } else { "" };
     format!(
         "appsrc name=src is-live=true format=time block=false ! \
-         {element} name=enc rate-control=cbr bitrate={kbps}{bframes} ref-frames=1 cabac=false \
+         {element} name=enc rate-control=cbr bitrate={kbps}{bframes}{cpb} ref-frames=1 cabac=true \
          aud=false key-int-max={VA_KEY_INT_MAX} ! \
-         video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au ! \
+         video/x-h264,profile=high,{level}stream-format=byte-stream,alignment=au ! \
          h264parse config-interval=-1 ! \
          appsink name=out sync=false max-buffers=4 drop=false"
     )
@@ -318,6 +344,7 @@ impl<T> PtsMap<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::encoder::level_4_2_fits;
     use proptest::prelude::*;
 
     const BOTH: Availability = Availability {
@@ -442,12 +469,42 @@ mod tests {
 
     #[test]
     fn launch_string_vah264enc() {
-        let s = va_launch_string("vah264enc", 4000);
+        let s = va_launch_string("vah264enc", 4000, 60, true);
         assert!(s.contains("vah264enc name=enc rate-control=cbr bitrate=4000 b-frames=0"));
-        assert!(s.contains("cabac=false aud=false key-int-max=1024"));
-        assert!(s.contains("profile=constrained-baseline,stream-format=byte-stream,alignment=au"));
+        // VBV de 2 quadros em kbit fixo na inicialização: 4000*2/60 = 133.
+        assert!(s.contains("cpb-size=133"), "{s}");
+        assert!(s.contains("cabac=true aud=false key-int-max=1024"));
+        assert!(
+            s.contains("profile=high,level=(string)4.2,stream-format=byte-stream,alignment=au")
+        );
         assert!(s.contains("is-live=true format=time block=false"));
         assert!(s.contains("appsink name=out sync=false max-buffers=4 drop=false"));
+    }
+
+    #[test]
+    fn launch_string_real_1080p60_config_is_high_4_2_without_b_frames() {
+        // Caminho real: EncoderConfig 1920x1080@60 a 9 Mbps (preset 1080p60)
+        // -> kbps/fps para a launch string do VA.
+        let s = va_launch_string("vah264enc", 9000, 60, level_4_2_fits(1920, 1080, 60));
+        assert!(s.contains("bitrate=9000 b-frames=0 cpb-size=300"), "{s}");
+        assert!(s.contains("profile=high,level=(string)4.2"), "{s}");
+        assert!(s.contains("cabac=true"), "{s}");
+        // Modo acima do nível 4.2 (1440p60) sai sem o nível explícito:
+        // o driver escolhe o nível que a resolução/fps exigem.
+        let big = va_launch_string("vah264enc", 10000, 60, level_4_2_fits(2560, 1440, 60));
+        assert!(
+            big.contains("profile=high,stream-format=byte-stream"),
+            "{big}"
+        );
+        assert!(!big.contains("level="), "{big}");
+    }
+
+    #[test]
+    fn va_vbv_buffer_is_two_frames_in_kbit() {
+        // bitrate do elemento VA é em kbit/s; 2 quadros a 60 fps de 9 Mbps = 300 kbit.
+        assert_eq!(va_vbv_buffer_kbit(9000, 60), 300);
+        assert_eq!(va_vbv_buffer_kbit(2500, 30), 166);
+        assert_eq!(va_vbv_buffer_kbit(9000, 0), 18_000);
     }
 
     #[test]
@@ -469,9 +526,15 @@ mod tests {
 
     #[test]
     fn launch_string_lp_has_no_bframes() {
-        let s = va_launch_string("vah264lpenc", 1000);
+        let s = va_launch_string("vah264lpenc", 1000, 60, true);
         assert!(!s.contains("b-frames"));
+        assert!(
+            !s.contains("cpb-size"),
+            "lp não recebe cpb na launch string: {s}"
+        );
         assert!(s.contains("vah264lpenc name=enc"));
+        assert!(s.contains("profile=high,level=(string)4.2"));
+        assert!(s.contains("cabac=true"));
     }
 
     #[test]

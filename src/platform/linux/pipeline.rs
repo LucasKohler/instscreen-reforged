@@ -4,7 +4,7 @@
 pub(crate) use crate::media::pipeline::*;
 
 use crate::capture::{Capture, CaptureTarget, Source};
-use crate::encoder::{Backend, EncodedFrame, Encoder, EncoderConfig};
+use crate::encoder::{Backend, EncodedFrame, Encoder};
 use crate::gpu::{Gpu, fit_size};
 use crate::gst::Frame;
 use crate::media::venc::Override;
@@ -23,9 +23,6 @@ pub struct VideoPipeline {
     pub out_w: u32,
     pub out_h: u32,
 }
-
-/// Static screen: repeat the last frame at 5 fps (cheap: encoder only, no capture/convert).
-const HEARTBEAT_100NS: i64 = 2_000_000;
 
 impl Drop for VideoPipeline {
     fn drop(&mut self) {
@@ -69,12 +66,7 @@ impl VideoPipeline {
         }
         let fps = preset.fps.max(1);
         let (out_w, out_h) = fit_size(src_w, src_h, preset.height.max(2));
-        let cfg = EncoderConfig {
-            width: out_w,
-            height: out_h,
-            fps,
-            bitrate: preset.kbps.saturating_mul(1000),
-        };
+        let cfg = preset.encoder_config(out_w, out_h);
         let st = stats.clone();
         let mut sink = sink;
         let on_output = move |f: EncodedFrame| {
@@ -136,16 +128,13 @@ impl VideoPipeline {
                         break;
                     }
                     let lt = last_ts.load(Relaxed);
-                    if lt == 0 {
-                        continue;
-                    }
                     let now = crate::rtc::qpc_now_100ns();
-                    if now - lt <= HEARTBEAT_100NS {
+                    if !heartbeat_due(lt, now) {
                         continue;
                     }
                     if let Ok(mut g) = last.lock()
                         && let Some((frame, t)) = g.as_mut()
-                        && now - *t > HEARTBEAT_100NS
+                        && heartbeat_due(*t, now)
                     {
                         *t = now;
                         last_ts.store(now, Relaxed);

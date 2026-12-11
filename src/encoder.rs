@@ -349,7 +349,8 @@ impl Mft {
                     var_u32(eAVEncCommonRateControlMode_CBR.0 as u32),
                 );
                 set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(cfg.bitrate));
-                // Cap burst size and VBV buffer (~250 ms) so IDR keyframes don't bloat WebRTC pacing.
+                // VBV of 2 frames, in bytes (this codec API's BufferSize unit), so
+                // burst size stays predictable and WebRTC pacing does not bloat.
                 set_codec(
                     c,
                     &CODECAPI_AVEncCommonMaxBitRate,
@@ -358,9 +359,15 @@ impl Mft {
                 set_codec(
                     c,
                     &CODECAPI_AVEncCommonBufferSize,
-                    var_u32((cfg.bitrate / 32).max(65_536)),
+                    var_u32(vbv_buffer_bytes(cfg.bitrate, fps)),
                 );
-                set_codec(c, &CODECAPI_AVEncMPVGOPSize, var_u32(fps * 2));
+                // No periodic GOP from the driver (effectively never): the IdrGate
+                // in `run` owns on-demand keyframes plus the ~10 s safety IDR.
+                set_codec(
+                    c,
+                    &CODECAPI_AVEncMPVGOPSize,
+                    var_u32(fps.saturating_mul(3600)),
+                );
                 set_codec(c, &CODECAPI_AVEncMPVDefaultBPictureCount, var_u32(0u32));
                 set_codec(
                     c,
@@ -384,8 +391,14 @@ impl Mft {
             out_t.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
             out_t.SetUINT64(&MF_MT_FRAME_RATE, frame_rate)?;
             out_t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            // shortcut: Baseline (no CABAC) for max browser compatibility (Firefox/OpenH264). Try High once CP1 works everywhere.
-            out_t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
+            // Constrained High in operation: High profile (CABAC), no B-frames
+            // (DefaultBPictureCount=0 above), level 4.2 when the mode fits it.
+            // MF level values are level_idc*10; modes above 4.2 (1440p60+) leave
+            // the level unset so the driver picks the level they require.
+            out_t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            if level_4_2_fits(cfg.width, cfg.height, fps) {
+                out_t.SetUINT32(&MF_MT_MPEG2_LEVEL, 42)?;
+            }
             out_t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
             out_t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
             mft.SetOutputType(out_id, &out_t, 0)
@@ -452,6 +465,11 @@ impl Mft {
         let mut submitted_any = false;
         let mut seq_header: Option<Vec<u8>> = None;
         let mut need = 0u32;
+        // One gate per encoder/layer: every force_keyframe caller (all viewers'
+        // PLI/FIR, the local preview) coalesces here; safety comes from the
+        // gate too, and its clock restarts only on emitted IDRs (below).
+        let mut idr = IdrGate::new();
+        let idr_t0 = Instant::now();
 
         let start_drain = |draining: &mut bool, deadline: &mut Option<Instant>| {
             if !*draining {
@@ -468,7 +486,9 @@ impl Mft {
             |need: &mut u32,
              ready_frames: &mut VecDeque<(Arc<SendCom<ID3D11Texture2D>>, i64)>,
              in_flight: &mut VecDeque<(i64, Instant, Arc<SendCom<ID3D11Texture2D>>)>,
-             submitted_any: &mut bool|
+             submitted_any: &mut bool,
+             idr: &mut IdrGate,
+             idr_t0: Instant|
              -> Result<()> {
                 while *need > 0
                     && let Some((tex, ts)) = ready_frames.pop_front()
@@ -476,19 +496,32 @@ impl Mft {
                     *need -= 1;
                     if has_pending.swap(false, Acquire) {
                         let p = std::mem::take(&mut *pending.lock().unwrap());
-                        if let Some(c) = &self.codec {
-                            if let Some(b) = p.bitrate {
-                                set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(b));
-                                set_codec(
-                                    c,
-                                    &CODECAPI_AVEncCommonMaxBitRate,
-                                    var_u32(b.saturating_mul(5) / 4),
-                                );
-                            }
-                            if p.keyframe {
-                                set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, var_u32(1u32));
-                            }
+                        if p.keyframe {
+                            idr.request();
                         }
+                        if let Some(c) = &self.codec
+                            && let Some(b) = p.bitrate
+                        {
+                            set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(b));
+                            set_codec(
+                                c,
+                                &CODECAPI_AVEncCommonMaxBitRate,
+                                var_u32(b.saturating_mul(5) / 4),
+                            );
+                            set_codec(
+                                c,
+                                &CODECAPI_AVEncCommonBufferSize,
+                                var_u32(vbv_buffer_bytes(b, cfg.fps.max(1))),
+                            );
+                        }
+                    }
+                    // Gate check per fed frame: pending requests coalesced above
+                    // and the ~10 s safety force both land only here, at most
+                    // one approved IDR per second since the last emission.
+                    if idr.poll(idr_t0.elapsed().as_millis() as u64)
+                        && let Some(c) = &self.codec
+                    {
+                        set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, var_u32(1u32));
                     }
                     unsafe {
                         let buf =
@@ -525,6 +558,8 @@ impl Mft {
                     &mut ready_frames,
                     &mut in_flight,
                     &mut submitted_any,
+                    &mut idr,
+                    idr_t0,
                 )?;
             }
 
@@ -573,17 +608,35 @@ impl Mft {
                         let sample = std::mem::ManuallyDrop::into_inner(o.pSample);
                         if let Err(e) = r {
                             if e.code() == MF_E_TRANSFORM_STREAM_CHANGE {
-                                // Encoder renegotiated; pick an H.264 output type and drop cached SPS/PPS.
+                                // Encoder renegotiated; pick an H.264 output type (preferring
+                                // the High profile we configured) and drop cached SPS/PPS.
                                 seq_header = None;
                                 unsafe {
-                                    for i in 0.. {
-                                        let t = self.mft.GetOutputAvailableType(self.out_id, i)?;
+                                    let mut chosen: Option<u32> = None;
+                                    let mut first_h264: Option<u32> = None;
+                                    for i in 0..32u32 {
+                                        let Ok(t) = self.mft.GetOutputAvailableType(self.out_id, i)
+                                        else {
+                                            break;
+                                        };
                                         if t.GetGUID(&MF_MT_SUBTYPE).ok()
-                                            == Some(MFVideoFormat_H264)
+                                            != Some(MFVideoFormat_H264)
                                         {
-                                            self.mft.SetOutputType(self.out_id, &t, 0)?;
+                                            continue;
+                                        }
+                                        if first_h264.is_none() {
+                                            first_h264 = Some(i);
+                                        }
+                                        if t.GetUINT32(&MF_MT_MPEG2_PROFILE).unwrap_or(0)
+                                            == eAVEncH264VProfile_High.0 as u32
+                                        {
+                                            chosen = Some(i);
                                             break;
                                         }
+                                    }
+                                    if let Some(i) = chosen.or(first_h264) {
+                                        let t = self.mft.GetOutputAvailableType(self.out_id, i)?;
+                                        self.mft.SetOutputType(self.out_id, &t, 0)?;
                                     }
                                 }
                                 continue;
@@ -634,6 +687,12 @@ impl Mft {
                             })
                             .unwrap_or(0.0);
                         if !data.is_empty() {
+                            // The gate clock restarts here, at emission -- and
+                            // only on a real IDR slice, not MF's generic
+                            // CleanPoint flag. An IDR the driver emits on its
+                            // own (bitrate change, scene change) also lands
+                            // here, so the 1 s window is measured from it.
+                            idr.note_emitted(idr_t0.elapsed().as_millis() as u64, has_idr(&data));
                             on_output(EncodedFrame {
                                 data,
                                 capture_time: ts,

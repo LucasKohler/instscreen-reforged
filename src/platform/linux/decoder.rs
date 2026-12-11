@@ -118,6 +118,20 @@ impl Decoder {
             .decode(au)
             .map_err(|e| anyhow!("falha ao decodificar H.264: {e}"))?;
         let Some(pic) = pic else {
+            // With `NoFlush`, OpenH264 holds a picture back when the SPS
+            // signals reorder buffering (the High-profile SPS does; the old
+            // Constrained Baseline one did not): that access unit yields no
+            // picture and the held one only emerges with the next AU, so at
+            // stream end the last frame is lost and every frame lags by one.
+            // Our streams carry no B-frames, so drain the held picture(s)
+            // right away -- `flush_remaining` outputs DPB pictures in
+            // display order and keeps the references later P-frames need.
+            let pics = oh
+                .flush_remaining()
+                .map_err(|e| anyhow!("falha ao esvaziar o decodificador H.264: {e}"))?;
+            for pic in &pics {
+                on_frame(soft_to_nv12(&self.pool, pic)?);
+            }
             return Ok(());
         };
         on_frame(soft_to_nv12(&self.pool, &pic)?);

@@ -10,16 +10,18 @@
 //!
 //! Key frames: `key-int-max` is 1024 (the property maximum; 0 would mean an automatic periodic
 //! GOP), so IDRs happen on demand (`force_keyframe`) and at start, like the Windows encoder.
+//! Every request, from any viewer, coalesces in the shared `IdrGate` (at most one IDR per
+//! second per layer, safety IDR about 10 s after the last emission).
 
 pub(crate) use crate::media::encoder::*;
 pub(crate) use crate::media::venc::Backend;
 
 use crate::gpu::Gpu;
 use crate::gst::{Frame, gst_init};
-use crate::media::h264::{is_constrained_baseline, parse_sps_profile};
+use crate::media::h264::{is_constrained_baseline, is_high_profile, parse_sps_profile};
 use crate::media::venc::{
     Availability, BITRATE_GATE_MS, BitrateGate, I420, Override, PtsMap, backend_chain,
-    effective_backend, nv12_to_i420, select_backend, va_launch_string,
+    effective_backend, nv12_to_i420, select_backend, va_launch_string, va_vbv_buffer_kbit,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use gstreamer as gst;
@@ -117,18 +119,24 @@ impl Encoder {
         }
         gst_init()?;
         let out: Output = Arc::new(Mutex::new(Box::new(on_output)));
+        // One IDR gate per encoder/layer, shared by the worker thread and the
+        // VA output callback (which stamps emissions on its own thread).
+        let idr_gate = Arc::new(Mutex::new(IdrGate::new()));
+        let idr_t0 = Instant::now();
         let mut init = Init::Soft;
         let mut backend = Backend::OpenH264;
         for b in backend_chain(ov, probe_availability()) {
             match b {
-                Backend::VaApi { element } => match VaEngine::new(element, &cfg, out.clone()) {
-                    Ok(e) => {
-                        init = Init::Va(Box::new(e));
-                        backend = b;
-                        break;
+                Backend::VaApi { element } => {
+                    match VaEngine::new(element, &cfg, out.clone(), idr_gate.clone(), idr_t0) {
+                        Ok(e) => {
+                            init = Init::Va(Box::new(e));
+                            backend = b;
+                            break;
+                        }
+                        Err(e) => eprintln!("[encoder] {element} indisponível: {e:#}"),
                     }
-                    Err(e) => eprintln!("[encoder] {element} indisponível: {e:#}"),
-                },
+                }
                 Backend::OpenH264 => break,
             }
         }
@@ -148,6 +156,8 @@ impl Encoder {
             stop: stop.clone(),
             soft: soft.clone(),
             out,
+            idr: idr_gate,
+            idr_t0,
         };
         let thread = std::thread::Builder::new()
             .name("instscreen-encoder".into())
@@ -250,6 +260,8 @@ struct Worker {
     stop: Arc<AtomicBool>,
     soft: Arc<AtomicBool>,
     out: Output,
+    idr: Arc<Mutex<IdrGate>>,
+    idr_t0: Instant,
 }
 
 impl Worker {
@@ -267,8 +279,6 @@ impl Worker {
             Engine::Va(_) => BITRATE_GATE_MS,
             Engine::Soft(_) => 0,
         });
-        let t0 = Instant::now();
-        let mut want_key = false;
         let mut cur_bps = cfg.bitrate;
         loop {
             let msg = match self.rx.recv_timeout(Duration::from_millis(100)) {
@@ -286,7 +296,11 @@ impl Worker {
                 if let Some(b) = p.bitrate {
                     gate.request(b);
                 }
-                want_key |= p.keyframe;
+                if p.keyframe
+                    && let Ok(mut g) = self.idr.lock()
+                {
+                    g.request();
+                }
             }
             if let Engine::Va(va) = &mut engine
                 && let Some(err) = va.poll_error()
@@ -297,7 +311,9 @@ impl Worker {
                     ..cfg
                 })));
                 gate.set_interval(0);
-                want_key = true;
+                if let Ok(mut g) = self.idr.lock() {
+                    g.request();
+                }
                 self.soft.store(true, Relaxed);
             }
             let (frame, ct) = match msg {
@@ -308,8 +324,12 @@ impl Worker {
                 }
                 None => continue,
             };
-            let now_ms = t0.elapsed().as_millis() as u64;
-            if let Some(bps) = gate.poll(now_ms, want_key) {
+            let now_ms = self.idr_t0.elapsed().as_millis() as u64;
+            // IDR approval happens before the bitrate gate: on VA a
+            // bitrate change can emit its own IDR, so it may only use the
+            // bypass when the IDR gate approved a force for this frame.
+            let force_idr = self.idr.lock().map(|mut g| g.poll(now_ms)).unwrap_or(false);
+            if let Some(bps) = gate.poll(now_ms, force_idr) {
                 cur_bps = bps;
                 match &mut engine {
                     Engine::Va(va) => va.set_bitrate(bps),
@@ -320,7 +340,7 @@ impl Worker {
                     }
                 }
             }
-            if std::mem::take(&mut want_key) {
+            if force_idr {
                 match &mut engine {
                     Engine::Va(va) => va.force_keyframe(),
                     Engine::Soft(s) => s.force_keyframe(),
@@ -338,12 +358,20 @@ impl Worker {
                             ..cfg
                         })));
                         gate.set_interval(0);
-                        want_key = true;
+                        if let Ok(mut g) = self.idr.lock() {
+                            g.request();
+                        }
                         self.soft.store(true, Relaxed);
                     }
                 }
                 Engine::Soft(s) => match s.encode(&frame, ct) {
-                    Ok(Some(f)) => emit(&self.out, f),
+                    Ok(Some(f)) => {
+                        let emitted_ms = self.idr_t0.elapsed().as_millis() as u64;
+                        if let Ok(mut g) = self.idr.lock() {
+                            g.note_emitted(emitted_ms, has_idr(&f.data));
+                        }
+                        emit(&self.out, f);
+                    }
                     Ok(None) => {}
                     Err(e) => eprintln!("[encoder] OpenH264: {e:#}"),
                 },
@@ -371,8 +399,19 @@ struct VaEngine {
 }
 
 impl VaEngine {
-    fn new(element: &str, cfg: &EncoderConfig, out: Output) -> Result<Self> {
-        let desc = va_launch_string(element, (cfg.bitrate / 1000).max(1));
+    fn new(
+        element: &str,
+        cfg: &EncoderConfig,
+        out: Output,
+        idr: Arc<Mutex<IdrGate>>,
+        idr_t0: Instant,
+    ) -> Result<Self> {
+        let desc = va_launch_string(
+            element,
+            (cfg.bitrate / 1000).max(1),
+            cfg.fps.max(1),
+            level_4_2_fits(cfg.width, cfg.height, cfg.fps.max(1)),
+        );
         let pipeline = gst::parse::launch(&desc)
             .map_err(|e| anyhow!("pipeline {element}: {e}"))?
             .downcast::<gst::Pipeline>()
@@ -386,12 +425,22 @@ impl VaEngine {
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| anyhow!("src não é AppSrc"))?;
         let enc = by_name("enc")?;
+        // `vah264enc` received its 2-frame VBV (`cpb-size`, kbit) in the launch
+        // string. For an element without it there (the low-power encoder), set
+        // the same property here when it exposes one -- still before PLAYING,
+        // since a runtime change in PLAYING is not assumed to be accepted.
+        if element != "vah264enc" && enc.find_property("cpb-size").is_some() {
+            enc.set_property(
+                "cpb-size",
+                va_vbv_buffer_kbit((cfg.bitrate / 1000).max(1), cfg.fps.max(1)),
+            );
+        }
         let sink = by_name("out")?
             .downcast::<gst_app::AppSink>()
             .map_err(|_| anyhow!("out não é AppSink"))?;
         let map = Arc::new(Mutex::new(PtsMap::<Instant>::new(64)));
         let produced = Arc::new(AtomicU64::new(0));
-        let (map2, produced2) = (map.clone(), produced.clone());
+        let (map2, produced2, idr2) = (map.clone(), produced.clone(), idr.clone());
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
@@ -414,10 +463,21 @@ impl VaEngine {
                         match parse_sps_profile(&data) {
                             Some((p, c, l)) => eprintln!(
                                 "[encoder] primeiro AU: perfil H.264 {p} (constraints {c:#04x}, nível {l}){}",
-                                if is_constrained_baseline(p, c) { "" } else { " — NÃO é Constrained Baseline" }
+                                if is_high_profile(p, c) {
+                                    ""
+                                } else if is_constrained_baseline(p, c) {
+                                    " — ainda Constrained Baseline"
+                                } else {
+                                    " — NÃO é High"
+                                }
                             ),
                             None => eprintln!("[encoder] primeiro AU sem SPS"),
                         }
+                    }
+                    if let Ok(mut g) = idr2.lock() {
+                        // Only a real IDR slice restarts the gate clock, not
+                        // the generic DELTA_UNIT-derived flag.
+                        g.note_emitted(idr_t0.elapsed().as_millis() as u64, has_idr(&data));
                     }
                     emit(
                         &out,
@@ -478,6 +538,13 @@ impl VaEngine {
 
     fn set_bitrate(&self, bps: u32) {
         // `bitrate` is a guint in kbps and mutable in PLAYING on both va encoders.
+        // `cpb-size` is deliberately not rewritten here: it is fixed at
+        // initialization (launch string / pre-PLAYING) at two frames of the
+        // initial rate, and a property change in PLAYING is not assumed safe.
+        // Whether `vah264enc` accepts a `cpb-size` change in PLAYING is
+        // unverified (needs a VA GPU; the smoke tests are ignored without
+        // one), so after a rate change the CPB stays at the initial sizing:
+        // looser than 2 frames at a lower rate, tighter at a higher one.
         if self.enc.find_property("bitrate").is_some() {
             self.enc.set_property("bitrate", (bps / 1000).max(1));
         }
@@ -571,7 +638,13 @@ impl SoftEngine {
         }
     }
 
-    /// Constrained-Baseline-compatible screen-content encoder. `intra_frame_period` stays 0
+    /// High-profile (Constrained High in operation: no B-frames) screen-content encoder.
+    /// The bundled OpenH264 API exposes target and maximum bitrate, but no
+    /// configurable VBV depth. This fallback uses rate control and frame skipping. The
+    /// level stays automatic (the library picks the smallest level the mode
+    /// requires, 4.2 at 1080p60 -- verified by
+    /// `openh264_1080p60_sps_is_high_level_4_2`).
+    /// `intra_frame_period` stays 0
     /// ("auto" = only the first IDR), so further IDRs happen on demand only. Frame skipping must
     /// stay on: OpenH264 cannot enforce the target bitrate without it (a skipped frame yields no
     /// access unit, which only happens when the rate budget is exceeded, e.g. right after an IDR).
@@ -581,7 +654,7 @@ impl SoftEngine {
             .max_frame_rate(FrameRate::from_hz(self.fps as f32))
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
-            .profile(Profile::Baseline)
+            .profile(Profile::High)
             .skip_frames(true)
             .adaptive_quantization(false)
             .background_detection(false)
@@ -684,7 +757,7 @@ impl SoftEngine {
 mod tests {
     use super::*;
     use crate::decoder::Decoder;
-    use crate::media::h264::{is_constrained_baseline, parse_sps_profile};
+    use crate::media::h264::{is_high_profile, parse_sps_profile};
     use crate::platform::clock::now_100ns;
     use std::sync::mpsc;
 
@@ -759,11 +832,11 @@ mod tests {
             assert_eq!(f.capture_time, ct);
             if i == 0 {
                 assert!(f.keyframe, "first frame must be an IDR");
-                let (p, c, _) = parse_sps_profile(&f.data).expect("SPS in first AU");
-                assert_eq!(p, 66, "Baseline profile_idc");
+                let (p, c, l) = parse_sps_profile(&f.data).expect("SPS in first AU");
+                assert_eq!(p, 100, "High profile_idc (Constrained High sem B-frames)");
                 eprintln!(
-                    "openh264 SPS constraints {c:#04x} cb={}",
-                    is_constrained_baseline(p, c)
+                    "openh264 SPS constraints {c:#04x} level {l} high={}",
+                    is_high_profile(p, c)
                 );
             }
             keys += f.keyframe as u32;
@@ -778,23 +851,51 @@ mod tests {
         assert_eq!(enc.dropped.load(Relaxed), 0);
     }
 
+    /// O caminho real do fallback OpenH264 não tem knob de nível: a biblioteca
+    /// escolhe o menor nível que o modo exige. A 1080p60 isso é o 4.2 -- o SPS
+    /// emitido pelo caminho de produção (SoftEngine) tem que dizer isso.
+    #[test]
+    fn openh264_1080p60_sps_is_high_level_4_2() {
+        let (enc, rx) = start_soft(1920, 1080, 9_000_000);
+        assert_eq!(enc.backend(), Backend::OpenH264);
+        enc.push(synth(1920, 1080, 0), BASE);
+        let f = next(&rx);
+        assert!(f.keyframe, "first frame must be an IDR");
+        let (p, c, l) = parse_sps_profile(&f.data).expect("SPS in first AU");
+        assert_eq!(p, 100, "High profile_idc");
+        assert!(is_high_profile(p, c));
+        assert_eq!(l, 42, "level_idc 4.2 at 1080p60 (constraints {c:#04x})");
+    }
+
     #[test]
     fn force_keyframe_arrives_within_two_frames() {
+        // 2.1: teto de 1 IDR/s em tempo real. O pedido no quadro 6 (poucos ms
+        // após o IDR inicial) fica coalescido no portão e sai quando a janela
+        // de 1 s abre; seguimos alimentando quadros, com pausas curtas para o
+        // relógio andar, até o IDR chegar. Sem o portão ele viria no quadro 6/7.
         let (enc, rx) = start_soft(W, H, 8_000_000);
         let mut keys = Vec::new();
+        let mut forced = false;
         for i in 0..12u32 {
             if i == 6 {
                 enc.force_keyframe();
             }
             enc.push(synth(W, H, i), BASE + i as i64 * STEP);
-            keys.push(next(&rx).keyframe);
+            let k = next(&rx).keyframe;
+            forced |= i >= 6 && k;
+            keys.push(k);
         }
         assert!(keys[0]);
-        assert!(
-            keys[6..=7].iter().any(|k| *k),
-            "no IDR within 2 frames of the request: {keys:?}"
-        );
         assert!(!keys[1..6].iter().any(|k| *k), "unexpected IDR: {keys:?}");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut i = 12u32;
+        while !forced && Instant::now() < deadline {
+            enc.push(synth(W, H, i), BASE + i as i64 * STEP);
+            forced |= next(&rx).keyframe;
+            i += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(forced, "no IDR within ~1 s of the request: {keys:?}");
     }
 
     #[test]
@@ -976,12 +1077,13 @@ mod tests {
         assert!(rows.len() >= 60, "only {} AUs", rows.len());
         let first = &outs[0];
         assert!(first.keyframe);
-        let (p, c, _) = parse_sps_profile(&first.data).expect("SPS");
-        assert_eq!(p, 66, "profile_idc");
-        assert!(is_constrained_baseline(p, c), "constraint flags {c:#04x}");
-        // forced IDR at 30 (or at most 2 frames later).
-        let near = rows.iter().find(|r| r.2 && (30..=32).contains(&r.0));
-        assert!(near.is_some(), "no IDR near frame 30");
+        let (p, c, l) = parse_sps_profile(&first.data).expect("SPS");
+        assert_eq!(p, 100, "High profile_idc");
+        assert!(is_high_profile(p, c), "constraint flags {c:#04x}");
+        assert_eq!(l, 42, "caps fixam level 4.2 quando o modo cabe nele");
+        // Pedido no quadro 30 (~0,5 s): o teto de 1 IDR/s adia para ~1 s (quadro ~60).
+        let near = rows.iter().find(|r| r.2 && (59..=75).contains(&r.0));
+        assert!(near.is_some(), "no IDR near 1 s gate opening: {rows:?}");
         // Bitrate drop.
         let mean = |lo: usize, hi: usize| {
             let v: Vec<usize> = rows

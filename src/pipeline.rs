@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
 
 use crate::capture::{Capture, Source};
-use crate::encoder::{EncodedFrame, Encoder, EncoderConfig};
+use crate::encoder::{EncodedFrame, Encoder};
 use crate::gpu::{Converter, Gpu, SendCom, fit_size};
 use crate::stats::Stats;
 
@@ -22,9 +22,6 @@ pub struct VideoPipeline {
     pub out_w: u32,
     pub out_h: u32,
 }
-
-/// Static screen: repeat the last frame at 5 fps (cheap: GPU encoder only, no capture/convert).
-const HEARTBEAT_100NS: i64 = 2_000_000;
 
 impl Drop for VideoPipeline {
     fn drop(&mut self) {
@@ -51,12 +48,7 @@ impl VideoPipeline {
         }
         let fps = preset.fps.max(1);
         let (out_w, out_h) = fit_size(src_w, src_h, preset.height.max(2));
-        let cfg = EncoderConfig {
-            width: out_w,
-            height: out_h,
-            fps,
-            bitrate: preset.kbps.saturating_mul(1000),
-        };
+        let cfg = preset.encoder_config(out_w, out_h);
         let st = stats.clone();
         let mut sink = sink;
         let encoder = Arc::new(Encoder::start(&gpu.device, cfg, move |f| {
@@ -122,16 +114,13 @@ impl VideoPipeline {
                         break;
                     }
                     let lt = last_ts.load(Relaxed);
-                    if lt == 0 {
-                        continue;
-                    }
                     let now = crate::rtc::qpc_now_100ns();
-                    if now - lt <= HEARTBEAT_100NS {
+                    if !heartbeat_due(lt, now) {
                         continue;
                     }
                     let mut g = last.lock().unwrap();
                     if let Some((tex, t)) = g.as_mut()
-                        && now - *t > HEARTBEAT_100NS
+                        && heartbeat_due(*t, now)
                     {
                         *t = now;
                         last_ts.store(now, Relaxed);
