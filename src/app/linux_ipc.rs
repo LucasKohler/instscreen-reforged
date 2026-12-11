@@ -1,15 +1,14 @@
-//! Linux integration glue: control socket (`instscreen ctl`), XDG portal shortcuts and the
-//! non-blocking portal file chooser. Everything arrives on channels polled once per frame; the
-//! worker threads call `request_repaint` so a hidden/idle window still wakes up.
+//! Linux integration glue: control socket (`instscreen ctl`) and XDG portal shortcuts.
+//! Everything arrives on channels polled once per frame; the worker threads call
+//! `request_repaint` so a hidden/idle window still wakes up.
 
-use super::{App, Cmd, PickPurpose};
+use super::{App, Cmd};
 use crate::capture::{self, Source};
 use crate::config::AudioChoice;
 use crate::ctl::{self, CtlCommand, SharedStatus, StatusSnapshot};
 use crate::portal::{Portal, PortalEvent, PortalStream, ScreencastError};
 use eframe::egui;
-use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,9 +53,8 @@ pub(super) struct LinuxIpc {
     _ctl: Option<ctl::Server>,
     status: SharedStatus,
     status_at: Instant,
-    portal: Portal,
+    _portal: Portal,
     portal_rx: Receiver<PortalEvent>,
-    pick: Option<(PickPurpose, Receiver<Option<PathBuf>>)>,
     /// Triggers the compositor assigned to our portal shortcuts, `(id, description)`.
     pub(super) triggers: Vec<(String, String)>,
     /// Why the portal shortcuts are unavailable, when they are.
@@ -76,9 +74,8 @@ impl LinuxIpc {
             _ctl: early.server,
             status: early.status,
             status_at: Instant::now() - Duration::from_secs(1),
-            portal,
+            _portal: portal,
             portal_rx,
-            pick: None,
             triggers: vec![],
             unavailable: None,
         }
@@ -89,8 +86,6 @@ fn cmd_for(c: CtlCommand) -> Option<Cmd> {
     Some(match c {
         CtlCommand::ToggleLive => Cmd::Toggle,
         CtlCommand::GameShare => Cmd::SmartShare,
-        CtlCommand::ToggleMute => Cmd::ToggleMute,
-        CtlCommand::ToggleDeafen => Cmd::ToggleDeaf,
         CtlCommand::Show => Cmd::Show,
         CtlCommand::Quit => Cmd::Quit,
         CtlCommand::Watch(link) => Cmd::Watch(link),
@@ -99,13 +94,11 @@ fn cmd_for(c: CtlCommand) -> Option<Cmd> {
     })
 }
 
-/// Index into `App::hotkey_status` for a portal shortcut id: [live, game, mute, deafen].
+/// Index into `App::hotkey_status` for a portal shortcut id: [live, game].
 fn hotkey_slot(id: &str) -> Option<usize> {
     Some(match id {
         "toggle-live" => 0,
         "game-share" => 1,
-        "toggle-mute" => 2,
-        "toggle-deafen" => 3,
         _ => return None,
     })
 }
@@ -115,10 +108,9 @@ impl App {
         self.linux = Some(LinuxIpc::new(ctx, early));
     }
 
-    /// Drains ctl/portal channels, finishes file picks and refreshes the `status` snapshot.
+    /// Drains ctl/portal channels and refreshes the `status` snapshot.
     pub(super) fn poll_linux(&mut self, ctx: &egui::Context) {
         let mut cmds: Vec<Cmd> = vec![];
-        let mut picked: Option<(PickPurpose, Option<PathBuf>)> = None;
         if let Some(l) = &mut self.linux {
             while let Ok(c) = l.ctl_rx.try_recv() {
                 cmds.extend(cmd_for(c));
@@ -131,7 +123,7 @@ impl App {
                         }
                     }
                     PortalEvent::ShortcutsBound(list) => {
-                        let mut st = [false; 4];
+                        let mut st = [false; 2];
                         for (id, _) in &list {
                             if let Some(i) = hotkey_slot(id) {
                                 st[i] = true;
@@ -143,40 +135,22 @@ impl App {
                         l.triggers = list;
                     }
                     PortalEvent::ShortcutsUnavailable(why) => {
-                        self.hotkey_status = [false; 4];
+                        self.hotkey_status.fill(false);
                         self.hotkey_ok = false;
                         l.unavailable = Some(why);
                     }
                 }
-            }
-            if let Some((purpose, rx)) = &l.pick {
-                match rx.try_recv() {
-                    Ok(p) => picked = Some((*purpose, p)),
-                    Err(TryRecvError::Disconnected) => picked = Some((*purpose, None)),
-                    Err(TryRecvError::Empty) => {}
-                }
-            }
-            if picked.is_some() {
-                l.pick = None;
             }
             if l.status_at.elapsed() >= Duration::from_millis(500) {
                 l.status_at = Instant::now();
                 let snap = StatusSnapshot {
                     live: !self.sessions.is_empty(),
                     viewers: self.sessions.iter().map(|s| s.hub.peers().len()).sum(),
-                    muted: self
-                        .voice
-                        .as_ref()
-                        .is_some_and(|v| v.muted.load(std::sync::atomic::Ordering::Relaxed)),
-                    deafened: self.deaf,
                 };
                 if let Ok(mut g) = l.status.lock() {
                     *g = snap;
                 }
             }
-        }
-        if let Some(p) = picked {
-            self.picked_file = Some(p);
         }
         for c in cmds {
             self.handle_cmd(ctx, c);
@@ -184,30 +158,12 @@ impl App {
         self.poll_pending_share(ctx);
     }
 
-    /// Opens the portal file chooser (one at a time); the answer lands in `picked_file`.
-    pub(super) fn request_pick(&mut self, purpose: PickPurpose) {
-        let title = purpose.title();
-        if let Some(l) = &mut self.linux
-            && l.pick.is_none()
-        {
-            l.pick = Some((purpose, l.portal.pick_file(title)));
-        }
-    }
-
     /// Opens `link` from `instscreen ctl watch <link>` (or a second launch with a link).
     pub(super) fn open_link_from_ctl(&mut self, ctx: &egui::Context, link: String) {
-        if super::is_server_link(&link) {
-            self.tab = super::Tab::Voice;
-            self.cfg.voice_code = link.clone();
-            if !self.cfg.viewer_name.trim().is_empty() {
-                self.join_voice(ctx, &link, None);
-            }
-        } else {
-            self.tab = super::Tab::Watch;
-            self.watch_link = link;
-            if !self.cfg.viewer_name.trim().is_empty() {
-                self.start_watch(ctx);
-            }
+        self.tab = super::Tab::Watch;
+        self.watch_link = link;
+        if !self.cfg.viewer_name.trim().is_empty() {
+            self.start_watch(ctx);
         }
         self.set_window_visible(ctx, true);
     }
@@ -217,11 +173,6 @@ impl App {
 pub(super) enum PostStart {
     /// Copy the new share's link, with an optional toast.
     CopyLink { toast: Option<String> },
-    /// Answer the browser companion's start request.
-    Companion {
-        before: usize,
-        reply: SyncSender<Result<crate::companion::SessionInfo, String>>,
-    },
 }
 
 /// A share waiting for the portal picker. The UI never blocks on it: `poll_pending_share` checks
@@ -231,8 +182,8 @@ pub(super) struct PendingShare {
     source: Source,
     /// True until the call that created it registered its post-start action.
     fresh: bool,
-    /// Preset / audio / cursor as the caller had set them (the companion and Smart Game Share
-    /// override them temporarily around `start_with_source`).
+    /// Preset / audio / cursor as the caller had set them (Smart Game Share overrides them
+    /// temporarily around `start_with_source`).
     preset: usize,
     audio: AudioChoice,
     cursor: bool,
@@ -268,7 +219,7 @@ impl App {
 
     /// Registers what to do when the pending share finishes. `None`: consumed (the caller must
     /// not act now). `Some(post)`: nothing is pending, the start was synchronous, act now. A
-    /// duplicate request (button mashing) is dropped; a duplicate companion request is refused.
+    /// duplicate request (button mashing) is dropped.
     pub(super) fn defer_post(&mut self, post: PostStart) -> Option<PostStart> {
         let Some(p) = &mut self.pending_share else {
             return Some(post);
@@ -276,10 +227,6 @@ impl App {
         if p.fresh {
             p.fresh = false;
             p.posts.push(post);
-        } else if let PostStart::Companion { reply, .. } = post {
-            let _ = reply.send(Err(
-                "Já existe um pedido de transmissão em andamento.".into()
-            ));
         }
         None
     }
@@ -302,18 +249,12 @@ impl App {
         let stream = match answer {
             Ok(s) => s,
             Err(e) => {
-                let msg = match e {
+                match e {
                     // The user dismissed the picker: back to idle, nothing to report.
-                    ScreencastError::Cancelled => "Seleção de tela cancelada.".to_string(),
+                    ScreencastError::Cancelled => {}
                     other => {
                         self.error = Some(other.to_string());
                         self.set_window_visible(ctx, true);
-                        other.to_string()
-                    }
-                };
-                for post in p.posts {
-                    if let PostStart::Companion { reply, .. } = post {
-                        let _ = reply.send(Err(msg.clone()));
                     }
                 }
                 return;
@@ -352,9 +293,6 @@ impl App {
                     }
                 }
                 PostStart::CopyLink { .. } => {}
-                PostStart::Companion { before, reply } => {
-                    self.companion_start_reply(before, reply);
-                }
             }
         }
         if self.error.is_some() {

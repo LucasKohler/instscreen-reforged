@@ -1,25 +1,17 @@
 //! Desktop UI (egui) + tray icon + global hotkeys.
 //!
-//! Four top-level tabs in the top bar: "Transmitir" (ready / live), "Assistir" (native viewer),
-//! "Servidor" (text, voice, social, stage), and "Configurações" (profile, audio/voice, stream,
-//! shortcuts & network). Closing the window hides it to the tray (D10, D11).
+//! Three top-level tabs in the top bar: "Transmitir" (ready / live), "Assistir" (native viewer),
+//! and "Configurações" (name, audio output, stream, shortcuts & network). Closing the window
+//! hides it to the tray (D10, D11).
 
-pub(crate) mod chat;
-mod companion;
 #[cfg(target_os = "linux")]
 mod linux_ipc;
-mod modals;
-#[cfg(target_os = "linux")]
-mod omarchy;
-mod server;
 mod settings;
 mod share;
-mod social;
 mod theme;
 mod watch;
 pub(crate) mod widgets;
 
-use crate::sounds::Sound;
 use anyhow::Result;
 use eframe::egui::{self, Color32, Margin, RichText, Sense, Stroke, vec2};
 #[cfg(windows)]
@@ -35,7 +27,6 @@ use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::audio::{self, AudioMode};
 use crate::capture::{self, Source};
-use crate::community::Community;
 use crate::config::{AppConfig, AudioChoice, SourceChoice};
 use crate::gpu::Gpu;
 use crate::pipeline::Preset;
@@ -43,8 +34,6 @@ use crate::relay::RelayConfig;
 use crate::session::{Session, SessionConfig};
 use crate::video::VideoView;
 use crate::viewer::{Phase, Watch};
-use crate::voice::{self, Voice};
-use crate::voice_host::VoiceHost;
 
 pub use theme::window_icon;
 use theme::*;
@@ -56,38 +45,17 @@ pub const TITLE: &str = "instScreen";
 enum Cmd {
     Toggle,
     SmartShare,
-    ToggleMute,
-    ToggleDeaf,
     Show,
     Quit,
     /// `instscreen ctl watch <link>` / a second launch with a link (Linux single instance).
     #[cfg(target_os = "linux")]
     Watch(String),
-    Companion(crate::companion::Request),
-}
-
-/// Why a file is being picked; decides the dialog title and who consumes the answer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PickPurpose {
-    ChatAttach,
-    Avatar,
-}
-
-impl PickPurpose {
-    #[cfg(target_os = "linux")]
-    fn title(self) -> &'static str {
-        match self {
-            Self::ChatAttach => "Enviar arquivo (até 25 MB)",
-            Self::Avatar => "Escolher foto de perfil",
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
     Share,
     Watch,
-    Voice,
     Settings,
 }
 
@@ -99,20 +67,6 @@ pub(super) enum SettingsTab {
     ShortcutsNet,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ServerSettingsTab {
-    General,
-    Channels,
-    Moderation,
-    Discord,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ServerSideTab {
-    Channels,
-    Social,
-}
-
 /// One sample per second of the live share, for the sparklines.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Sample {
@@ -122,7 +76,8 @@ pub(super) struct Sample {
     pub target_mbps: f32,
 }
 
-pub(super) type DeviceLists = (Vec<(String, String)>, Vec<(String, String)>);
+/// Playback (render) endpoints: `(id, name)`.
+pub(super) type DeviceLists = Vec<(String, String)>;
 
 pub(super) struct Stream {
     pub link: String,
@@ -135,8 +90,6 @@ pub(super) struct Stream {
 }
 
 pub struct App {
-    #[cfg(target_os = "linux")]
-    omarchy: omarchy::Follower,
     /// Control socket + portal worker; attached right after construction.
     #[cfg(target_os = "linux")]
     linux: Option<linux_ipc::LinuxIpc>,
@@ -147,9 +100,6 @@ pub struct App {
     /// portal screen picker answers.
     #[cfg(target_os = "linux")]
     repaint_ctx: egui::Context,
-    /// Finished portal file pick waiting for its consumer (Linux).
-    #[cfg(target_os = "linux")]
-    picked_file: Option<(PickPurpose, Option<std::path::PathBuf>)>,
     pub(super) gpu: Option<Arc<Gpu>>,
     pub(super) cfg: AppConfig,
     /// Our live shares (several screens at once); `cur` is the one the Transmitir tab shows.
@@ -173,8 +123,8 @@ pub struct App {
     #[cfg(windows)]
     _hotkeys: Option<GlobalHotKeyManager>,
     pub(super) hotkey_ok: bool,
-    /// Per-hotkey registration status: [L (live), G (game), M (mute), D (deafen)].
-    pub(super) hotkey_status: [bool; 4],
+    /// Per-hotkey registration status: [L (live), G (game)].
+    pub(super) hotkey_status: [bool; 2],
     quitting: bool,
     pub(super) measuring: Option<Receiver<Result<f32, String>>>,
     pub(super) copied: Option<(String, Instant)>,
@@ -183,8 +133,6 @@ pub struct App {
     idle_hidden: Arc<std::sync::atomic::AtomicBool>,
     pub(super) tab: Tab,
     pub(super) settings_tab: SettingsTab,
-    pub(super) server_settings_tab: ServerSettingsTab,
-    pub(super) server_side_tab: ServerSideTab,
     pub(super) hist: VecDeque<Sample>,
     hist_at: Instant,
     // native viewer
@@ -196,7 +144,7 @@ pub struct App {
     pub(super) spare_views: Vec<VideoView>,
     /// Our own stream, on the live page.
     pub(super) self_view: VideoView,
-    /// Modal dialog over the live player/stage to add another screen by link.
+    /// Modal dialog over the live player to add another screen by link.
     pub(super) adding: bool,
     pub(super) adding_focus: bool,
     pub(super) add_error: Option<String>,
@@ -205,69 +153,10 @@ pub struct App {
     pub(super) pip: bool,
     pub(super) show_stats: bool,
     pub(super) last_move: Instant,
-    // voice rooms
-    pub(super) voice: Option<Voice>,
-    voice_host: Option<VoiceHost>,
-    /// The server we host (None when we only joined one).
-    pub(super) community: Option<Arc<Mutex<Community>>>,
-    pub(super) server_code: String,
-    pub(super) sel_ch: u32,
-    /// Chat message heights by seq (DMs: top bit set): (width, height, line rev), to skip laying out off-screen messages.
-    pub(super) chat_heights: std::collections::HashMap<u64, (f32, f32, u64)>,
-    /// This frame's attachment transfers (pictures, avatars).
-    pub(super) tr: std::collections::HashMap<String, crate::files::Progress>,
-    /// The message whose reaction picker is open, and the one whose delete waits for a 2nd click.
-    pub(super) react_pick: Option<u64>,
-    pub(super) confirm_del: Option<u64>,
-    /// The edit box takes the keyboard once, when editing starts.
-    pub(super) edit_focus: bool,
-    /// Per-channel / per-DM unsent drafts (keyed by `"ch:<id>"` or `"dm:<uid>"`).
-    pub(super) drafts: std::collections::HashMap<String, String>,
-    /// Unread message counts per text channel and per DM peer.
-    pub(super) unread_ch: std::collections::HashMap<u32, usize>,
-    pub(super) unread_dm: std::collections::HashMap<String, usize>,
-    pub(super) show_settings: bool,
-    pub(super) edit_name: String,
-    pub(super) new_channel: String,
-    pub(super) new_channel_voice: bool,
-    pub(super) confirm_delete: Option<u32>,
-    pub(super) dc_token: String,
-    pub(super) dc_guild: String,
-    pub(super) import_rx: Option<Receiver<Result<String, String>>>,
-    pub(super) import_status: Arc<Mutex<String>>,
-    sound_watch: crate::sounds::Watcher,
     /// On-screen notifications (text, when shown), newest last.
     pub(super) toasts: Vec<(String, Instant)>,
-    /// Deafened: the room is silent for us and our mic is off.
-    pub(super) deaf: bool,
-    muted_before_deaf: bool,
-    /// "Transmitir na chamada" picker open.
-    pub(super) go_live: bool,
-    /// Microphones and outputs, refreshed when entering Audio settings.
+    /// Playback outputs, refreshed when entering Audio settings.
     pub(super) devices: Option<DeviceLists>,
-    /// Image attachment previews, by file id.
-    pub(super) thumb_tex: std::collections::HashMap<String, egui::TextureHandle>,
-    /// The chat video playing (file id, player once downloaded, its latest picture).
-    pub(super) playing: Option<(
-        String,
-        Option<crate::clip::Clip>,
-        Option<egui::TextureHandle>,
-    )>,
-    /// Chat video volume (0..1), kept from one clip to the next.
-    pub(super) video_volume: f32,
-    /// A friend's screen shown in the middle of the server (instead of the chat).
-    pub(super) stage: bool,
-    /// The stage shows our own share `i` (its preview) instead of a friend's screen.
-    pub(super) stage_mine: Option<usize>,
-    /// The person whose DMs are open in the middle (None: a text channel), or the friends page.
-    pub(super) dm: Option<String>,
-    pub(super) friends: bool,
-    pub(super) friends_tab: usize,
-    pub(super) friend_code: String,
-    /// A message being edited: (seq, is a DM, text).
-    pub(super) editing: Option<(u64, bool, String)>,
-    /// Someone's profile card dialog.
-    pub(super) card: Option<String>,
     /// Editable drafts for Network settings in the Configurações tab.
     pub(super) net_brokers_draft: String,
     pub(super) net_stun_draft: String,
@@ -276,156 +165,11 @@ pub struct App {
     update: Arc<Mutex<Option<crate::update::Release>>>,
     updating: Option<Receiver<Result<(), String>>>,
     update_err: Option<String>,
-    /// Tracks chat Ctrl+V / Shift+Insert paste events across frames.
-    pub(super) paste: PasteTracker,
-    /// Local loopback bridge (`127.0.0.1:17879`) for browser pages to use the native GPU encoder.
-    _companion: Option<crate::companion::CompanionServer>,
-    /// Pending browser pairing consent dialog: (origin, reply channel).
-    pub(super) companion_pair:
-        Option<(String, std::sync::mpsc::SyncSender<Result<String, String>>)>,
-}
-
-/// Tracks Ctrl+V / Shift+Insert paste state across frames so we catch both `Event::PasteImage`
-/// (emitted by `egui-winit` on key-down) and `CF_HDROP` / fallback clipboard formats (where
-/// `egui-winit` swallows key-down without emitting any paste event and only key-up arrives).
-#[derive(Default)]
-pub(crate) struct PasteTracker {
-    pub v_down: bool,
-    pub ins_down: bool,
-    pub cmd_handled_at: Option<Instant>,
-    pub last_img_at: Option<Instant>,
-    pub ctrl_at: Option<Instant>,
-    pub shift_at: Option<Instant>,
-}
-
-impl PasteTracker {
-    /// Processes one frame of egui input events and returns `(pasted_images, should_fallback_paste)`.
-    pub(crate) fn process_events(
-        &mut self,
-        now: Instant,
-        modifiers: egui::Modifiers,
-        events: &[egui::Event],
-    ) -> (Vec<Arc<egui::ColorImage>>, bool) {
-        let mut pasted_images = Vec::new();
-        let mut fallback_paste = false;
-        if modifiers.command {
-            self.ctrl_at = Some(now);
-        }
-        if modifiers.shift {
-            self.shift_at = Some(now);
-        }
-        for ev in events {
-            match ev {
-                egui::Event::PasteImage(img) => {
-                    if self.last_img_at.is_none_or(|t| {
-                        now.saturating_duration_since(t) >= Duration::from_millis(350)
-                    }) {
-                        pasted_images.push(img.clone());
-                        self.last_img_at = Some(now);
-                    }
-                    self.cmd_handled_at = Some(now);
-                }
-                egui::Event::Paste(_) => {
-                    self.cmd_handled_at = Some(now);
-                }
-                egui::Event::WindowFocused(false) => {
-                    self.v_down = false;
-                    self.ins_down = false;
-                    self.last_img_at = None;
-                }
-                _ => {}
-            }
-        }
-        for ev in events {
-            if let egui::Event::Key {
-                key,
-                pressed,
-                modifiers,
-                ..
-            } = ev
-            {
-                match key {
-                    egui::Key::V => {
-                        if *pressed {
-                            self.v_down = true;
-                            if modifiers.command {
-                                fallback_paste = true;
-                                self.cmd_handled_at = Some(now);
-                            }
-                        } else {
-                            self.last_img_at = None;
-                            let was_normal = std::mem::take(&mut self.v_down);
-                            let was_handled = self.cmd_handled_at.take().is_some_and(|t| {
-                                now.saturating_duration_since(t) < Duration::from_millis(1500)
-                            });
-                            let recent_ctrl = modifiers.command
-                                || self.ctrl_at.is_some_and(|t| {
-                                    now.saturating_duration_since(t) < Duration::from_millis(600)
-                                });
-                            if !was_normal && !was_handled && recent_ctrl {
-                                fallback_paste = true;
-                            }
-                        }
-                    }
-                    egui::Key::Insert => {
-                        if *pressed {
-                            self.ins_down = true;
-                            if modifiers.shift {
-                                fallback_paste = true;
-                                self.cmd_handled_at = Some(now);
-                            }
-                        } else {
-                            self.last_img_at = None;
-                            let was_normal = std::mem::take(&mut self.ins_down);
-                            let was_handled = self.cmd_handled_at.take().is_some_and(|t| {
-                                now.saturating_duration_since(t) < Duration::from_millis(1500)
-                            });
-                            let recent_shift = modifiers.shift
-                                || self.shift_at.is_some_and(|t| {
-                                    now.saturating_duration_since(t) < Duration::from_millis(600)
-                                });
-                            if !was_normal && !was_handled && recent_shift {
-                                fallback_paste = true;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        (pasted_images, fallback_paste)
-    }
-}
-
-/// Pure mute toggle transition: unmuting while deafened automatically undeafens.
-pub(crate) fn mute_toggle_step(muted: bool, deaf: bool) -> (bool, bool) {
-    let next_muted = !muted;
-    let next_deaf = if !next_muted && deaf { false } else { deaf };
-    (next_muted, next_deaf)
-}
-
-/// Pure deafen toggle transition: deafening saves prior `muted` and forces mute; undeafening restores it.
-pub(crate) fn deaf_toggle_step(
-    muted: bool,
-    deaf: bool,
-    muted_before_deaf: bool,
-) -> (bool, bool, bool) {
-    let next_deaf = !deaf;
-    if next_deaf {
-        (true, true, muted)
-    } else {
-        (muted_before_deaf, false, muted_before_deaf)
-    }
 }
 
 /// Pure index/selection update when stopping share `i` out of `len` shares.
-/// Returns `Some((new_cur, new_stage_mine, clear_hist))` when `i < len`, or `None` if OOB.
-pub(crate) fn stop_share_transition(
-    len: usize,
-    cur: usize,
-    stage_mine: Option<usize>,
-    i: usize,
-) -> Option<(usize, Option<usize>, bool)> {
+/// Returns `Some((new_cur, clear_hist))` when `i < len`, or `None` if OOB.
+pub(crate) fn stop_share_transition(len: usize, cur: usize, i: usize) -> Option<(usize, bool)> {
     if i >= len {
         return None;
     }
@@ -436,12 +180,7 @@ pub(crate) fn stop_share_transition(
     } else {
         cur.min(new_len.saturating_sub(1))
     };
-    let next_stage_mine = match stage_mine {
-        Some(m) if m == i => None,
-        Some(m) if m > i => Some(m - 1),
-        other => other,
-    };
-    Some((next_cur, next_stage_mine, clear_hist))
+    Some((next_cur, clear_hist))
 }
 
 /// Weighted upload allocation across active shares (proportional to connected viewers).
@@ -463,19 +202,9 @@ pub(crate) fn split_upload_shares(total: u32, counts: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-pub(crate) fn is_server_link(url: &str) -> bool {
-    url.to_ascii_lowercase().contains("servidor.html#")
-}
-
 impl App {
     pub fn new(cc: &eframe::CreationContext, watch_link: Option<String>) -> Self {
         fonts(&cc.egui_ctx);
-        #[cfg(target_os = "linux")]
-        let omarchy = {
-            let mut f = omarchy::Follower::new();
-            f.preload(AppConfig::load().follow_omarchy_theme);
-            f
-        };
         style(&cc.egui_ctx);
         let (tx, cmd_rx) = channel::<Cmd>();
         let ctx = cc.egui_ctx.clone();
@@ -533,29 +262,19 @@ impl App {
             }
         }));
 
-        // Global hotkeys (D10 + Squad Room voice + Smart Game Share).
+        // Global hotkeys (D10 + Smart Game Share).
         // Windows only for now: `global-hotkey` is X11-only on Linux (Wave 1: GlobalShortcuts portal).
-        let (t4, c4) = (tx.clone(), ctx.clone());
         #[cfg(windows)]
         let (manager, hotkey_status) = {
             let (t3, c3) = (tx, ctx);
             let hk_live = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
             let hk_game = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyG);
-            let hk_mute = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
-            let hk_deaf = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
             let manager = GlobalHotKeyManager::new().ok();
             let hotkey_status = manager
                 .as_ref()
-                .map(|m| {
-                    [
-                        m.register(hk_live).is_ok(),
-                        m.register(hk_game).is_ok(),
-                        m.register(hk_mute).is_ok(),
-                        m.register(hk_deaf).is_ok(),
-                    ]
-                })
-                .unwrap_or([false; 4]);
-            let ids_hk = (hk_live.id(), hk_game.id(), hk_mute.id(), hk_deaf.id());
+                .map(|m| [m.register(hk_live).is_ok(), m.register(hk_game).is_ok()])
+                .unwrap_or([false; 2]);
+            let ids_hk = (hk_live.id(), hk_game.id());
             GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
                 if e.state != HotKeyState::Pressed {
                     return;
@@ -564,10 +283,6 @@ impl App {
                     Cmd::Toggle
                 } else if e.id == ids_hk.1 {
                     Cmd::SmartShare
-                } else if e.id == ids_hk.2 {
-                    Cmd::ToggleMute
-                } else if e.id == ids_hk.3 {
-                    Cmd::ToggleDeaf
                 } else {
                     return;
                 };
@@ -577,33 +292,19 @@ impl App {
             (manager, hotkey_status)
         };
         #[cfg(not(windows))]
-        let hotkey_status = [false; 4];
+        let hotkey_status = [false; 2];
         let hotkey_ok = hotkey_status[0];
 
-        let is_server_link = watch_link.as_deref().is_some_and(is_server_link);
-        let mut cfg = AppConfig::load();
-        if is_server_link && let Some(l) = &watch_link {
-            cfg.voice_code = l.clone();
-        }
+        let cfg = AppConfig::load();
         let net_brokers_draft = cfg.brokers.join("\n");
         let net_stun_draft = cfg.stun_servers.join("\n");
-        let companion = crate::companion::CompanionServer::start(&cfg.viewer_url, move |req| {
-            let _ = t4.send(Cmd::Companion(req));
-            c4.request_repaint();
-        })
-        .map_err(|e| eprintln!("[companion] {e:#}"))
-        .ok();
         let mut app = Self {
-            #[cfg(target_os = "linux")]
-            omarchy,
             #[cfg(target_os = "linux")]
             linux: None,
             #[cfg(target_os = "linux")]
             pending_share: None,
             #[cfg(target_os = "linux")]
             repaint_ctx: cc.egui_ctx.clone(),
-            #[cfg(target_os = "linux")]
-            picked_file: None,
             gpu: None,
             cfg,
             sessions: vec![],
@@ -630,16 +331,12 @@ impl App {
             copied: None,
             hidden: false,
             idle_hidden: Arc::default(),
-            tab: if is_server_link {
-                Tab::Voice
-            } else if watch_link.is_some() {
+            tab: if watch_link.is_some() {
                 Tab::Watch
             } else {
                 Tab::Share
             },
             settings_tab: SettingsTab::Profile,
-            server_settings_tab: ServerSettingsTab::General,
-            server_side_tab: ServerSideTab::Channels,
             hist: VecDeque::with_capacity(60),
             hist_at: Instant::now(),
             watches: vec![],
@@ -650,65 +347,21 @@ impl App {
             adding: false,
             adding_focus: false,
             add_error: None,
-            watch_link: if is_server_link {
-                String::new()
-            } else {
-                watch_link.clone().unwrap_or_default()
-            },
+            watch_link: watch_link.clone().unwrap_or_default(),
             fullscreen: false,
             pip: false,
             show_stats: false,
             last_move: Instant::now(),
-            voice: None,
-            voice_host: None,
-            community: None,
-            server_code: String::new(),
-            sel_ch: 1,
-            chat_heights: Default::default(),
-            tr: Default::default(),
-            react_pick: None,
-            confirm_del: None,
-            edit_focus: false,
-            drafts: Default::default(),
-            unread_ch: Default::default(),
-            unread_dm: Default::default(),
-            show_settings: false,
-            edit_name: String::new(),
-            new_channel: String::new(),
-            new_channel_voice: false,
-            confirm_delete: None,
-            dc_token: String::new(),
-            dc_guild: String::new(),
-            import_rx: None,
-            import_status: Arc::default(),
-            sound_watch: Default::default(),
             toasts: vec![],
-            deaf: false,
-            muted_before_deaf: false,
-            go_live: false,
             devices: None,
-            thumb_tex: Default::default(),
-            playing: None,
-            video_volume: 1.0,
-            stage: false,
-            stage_mine: None,
-            dm: None,
-            friends: false,
-            friends_tab: 0,
-            friend_code: String::new(),
-            editing: None,
-            card: None,
             net_brokers_draft,
             net_stun_draft,
             net_dirty: false,
             update: Arc::default(),
             updating: None,
             update_err: None,
-            paste: PasteTracker::default(),
-            _companion: companion,
-            companion_pair: None,
         };
-        crate::audio::set_devices(&app.cfg.mic_device, &app.cfg.out_device);
+        crate::audio::set_devices(&app.cfg.out_device);
         crate::stun::set_servers(app.cfg.stun_servers.clone());
         crate::update::cleanup();
         {
@@ -737,38 +390,8 @@ impl App {
         if std::env::var_os("INSTSCREEN_AUTOSTART").is_some() {
             app.start();
         }
-        if std::env::var_os("INSTSCREEN_AUTOSERVER").is_some() {
-            app.host_voice(&cc.egui_ctx);
-            app.tab = Tab::Voice;
-            match std::env::var("INSTSCREEN_AUTOSERVER").as_deref() {
-                Ok("settings") => app.show_settings = true,
-                Ok("profile") => app.open_settings(SettingsTab::Profile),
-                Ok("friends") => {
-                    app.server_side_tab = ServerSideTab::Social;
-                    app.friends = true;
-                }
-                Ok("golive") => app.go_live = true,
-                Ok("share") => app.tab = Tab::Share,
-                Ok("chat") => {
-                    if let Some(v) = &app.voice {
-                        v.post(&voice::Dest::Ch(1), "Olá! Mensagem de teste.");
-                        v.post(
-                            &voice::Dest::Ch(1),
-                            "Uma segunda, com link: https://example.com",
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(link) = watch_link
-            && !app.cfg.viewer_name.trim().is_empty()
-        {
-            if is_server_link {
-                app.join_voice(&cc.egui_ctx, &link, None);
-            } else {
-                app.start_watch(&cc.egui_ctx);
-            }
+        if watch_link.is_some() && !app.cfg.viewer_name.trim().is_empty() {
+            app.start_watch(&cc.egui_ctx);
         }
         app
     }
@@ -786,10 +409,7 @@ impl App {
     }
 
     pub(super) fn refresh_audio_devices(&mut self) {
-        self.devices = Some((
-            crate::audio::endpoints(false),
-            crate::audio::endpoints(true),
-        ));
+        self.devices = Some(crate::audio::endpoints(true));
     }
 
     pub(super) fn refresh_sources(&mut self, ctx: &egui::Context) {
@@ -922,14 +542,12 @@ impl App {
             Ok(a) => a,
             Err(e) => return self.error = Some(e),
         };
-        // Sharing from a voice call: exclude our own app so friends don't hear echo.
+        // Always exclude our own app: viewers must not hear our own playback echoed back.
         let audio = match audio {
-            AudioMode::System | AudioMode::SystemExcept { .. } if self.voice.is_some() => {
-                AudioMode::SystemExcept {
-                    pid: std::process::id(),
-                    name: "instScreen".into(),
-                }
-            }
+            AudioMode::System | AudioMode::SystemExcept { .. } => AudioMode::SystemExcept {
+                pid: std::process::id(),
+                name: "instScreen".into(),
+            },
             a => a,
         };
         let cfg = SessionConfig {
@@ -1034,58 +652,6 @@ impl App {
         }
     }
 
-    pub(super) fn toggle_mute(&mut self) {
-        let Some(v) = &self.voice else { return };
-        let relaxed = std::sync::atomic::Ordering::Relaxed;
-        let mic_off = v.muted.load(relaxed);
-        let was_deaf = self.deaf;
-        let (next_muted, next_deaf) = mute_toggle_step(mic_off, was_deaf);
-        v.muted.store(next_muted, relaxed);
-        self.deaf = next_deaf;
-        if was_deaf && !next_deaf {
-            v.set_volume(self.cfg.volume);
-        }
-        self.sound(if mic_off { Sound::Unmute } else { Sound::Mute });
-    }
-
-    pub(super) fn toggle_deaf(&mut self) {
-        let Some(v) = &self.voice else { return };
-        let relaxed = std::sync::atomic::Ordering::Relaxed;
-        let mic_off = v.muted.load(relaxed);
-        let was_deaf = self.deaf;
-        let (next_muted, next_deaf, next_saved) =
-            deaf_toggle_step(mic_off, was_deaf, self.muted_before_deaf);
-        self.deaf = next_deaf;
-        self.muted_before_deaf = next_saved;
-        v.set_volume(if next_deaf { 0.0 } else { self.cfg.volume });
-        v.muted.store(next_muted, relaxed);
-        self.sound(if was_deaf {
-            Sound::Undeafen
-        } else {
-            Sound::Deafen
-        });
-    }
-
-    pub(super) fn bookmark_server(&mut self, name: &str, code: &str) {
-        let code = code.trim();
-        let name = name.trim();
-        if code.is_empty() || name.is_empty() {
-            return;
-        }
-        if let Some(entry) = self.cfg.saved_servers.iter_mut().find(|(_, c)| c == code) {
-            if entry.0 != name {
-                entry.0 = name.to_string();
-                self.cfg.save();
-            }
-            return;
-        }
-        self.cfg
-            .saved_servers
-            .insert(0, (name.to_string(), code.to_string()));
-        self.cfg.saved_servers.truncate(16);
-        self.cfg.save();
-    }
-
     pub(super) fn set_pip(&mut self, ctx: &egui::Context, on: bool) {
         if self.pip == on {
             return;
@@ -1116,12 +682,10 @@ impl App {
     }
 
     pub(super) fn stop_share(&mut self, i: usize) {
-        let Some((next, next_stage_mine, clear_hist)) =
-            stop_share_transition(self.sessions.len(), self.cur, self.stage_mine, i)
+        let Some((next, clear_hist)) = stop_share_transition(self.sessions.len(), self.cur, i)
         else {
             return;
         };
-        let stopped_staged = self.stage_mine == Some(i);
         self.sessions.remove(i);
         if i < self.session_sources.len() {
             self.session_sources.remove(i);
@@ -1133,10 +697,6 @@ impl App {
         }
         self.show_share(next);
         self.split_upload();
-        self.stage_mine = next_stage_mine;
-        if stopped_staged {
-            self.stage = !self.watches.is_empty();
-        }
     }
 
     pub(super) fn stop_all(&mut self) {
@@ -1145,7 +705,6 @@ impl App {
         self.cur = 0;
         self.hist.clear();
         self.self_view.clear();
-        self.stage_mine = None;
         self.adding_share = false;
     }
 
@@ -1186,7 +745,6 @@ impl App {
                 s.set_preview(false);
             }
             self.self_view.clear();
-            self.playing = None;
         }
         self.idle_hidden.store(
             !v && self.sessions.is_empty(),
@@ -1216,136 +774,6 @@ impl App {
             } else {
                 "Iniciar transmissão"
             });
-        }
-    }
-
-    pub(super) fn voice_name(&self) -> String {
-        match self.cfg.viewer_name.trim() {
-            "" => "Amigo".to_string(),
-            n => n.to_string(),
-        }
-    }
-
-    pub(super) fn host_voice(&mut self, ctx: &egui::Context) {
-        self.leave_voice();
-        let com = Arc::new(Mutex::new(Community::load()));
-        com.lock().unwrap().owner = crate::community::uid(&self.cfg.auth);
-        self.edit_name = com.lock().unwrap().name.clone();
-        match VoiceHost::start_with_url(
-            crate::voice_host::DEFAULT_PORT,
-            self.cfg.brokers.clone(),
-            self.cfg.viewer_url.clone(),
-            com.clone(),
-        ) {
-            Ok(h) => {
-                let (code, local) = (h.code(), h.local_addr());
-                self.voice_host = Some(h);
-                self.community = Some(com);
-                self.join_voice(ctx, &code, Some(local));
-            }
-            Err(e) => self.error = Some(format!("Não deu para abrir o servidor: {e:#}")),
-        }
-    }
-
-    /// Rotates the hosted server's invite token, invalidating old invite links immediately.
-    pub(super) fn rotate_server_invite(&mut self, ctx: &egui::Context) {
-        let Some(com) = self.community.clone() else {
-            return;
-        };
-        com.lock().unwrap().rotate_token();
-        self.voice = None;
-        self.voice_host = None;
-        self.chat_heights.clear();
-        self.thumb_tex.clear();
-        self.playing = None;
-        self.sound_watch = Default::default();
-        match VoiceHost::start_with_url(
-            crate::voice_host::DEFAULT_PORT,
-            self.cfg.brokers.clone(),
-            self.cfg.viewer_url.clone(),
-            com.clone(),
-        ) {
-            Ok(h) => {
-                let (code, local) = (h.code(), h.local_addr());
-                self.voice_host = Some(h);
-                self.community = Some(com);
-                self.join_voice(ctx, &code, Some(local));
-                self.toasts.push((
-                    "Novo convite gerado (o anterior foi invalidado).".into(),
-                    Instant::now(),
-                ));
-            }
-            Err(e) => self.error = Some(format!("Não deu para reabrir o servidor: {e:#}")),
-        }
-    }
-
-    pub(super) fn join_voice(
-        &mut self,
-        ctx: &egui::Context,
-        code: &str,
-        local: Option<std::net::SocketAddr>,
-    ) {
-        self.cfg.save();
-        let c = ctx.clone();
-        match Voice::join(
-            code,
-            &self.voice_name(),
-            &self.cfg.auth,
-            self.cfg.brokers.clone(),
-            local,
-            voice::Mic::Device,
-            self.cfg.volume,
-            Arc::new(move || c.request_repaint()),
-            None,
-        ) {
-            Ok(v) => {
-                v.set_profile(voice::Profile {
-                    name: self.voice_name(),
-                    bio: self.cfg.bio.clone(),
-                    av: None,
-                    st: self.cfg.status.clone(),
-                });
-                if std::path::Path::new(&self.cfg.avatar).is_file() {
-                    v.set_avatar(self.cfg.avatar.clone().into());
-                }
-                v.set_audio_processing(self.cfg.vad_threshold, self.cfg.mic_gain);
-                self.voice = Some(v);
-                self.server_code = code.to_string();
-                self.error = None;
-            }
-            Err(e) => {
-                self.error = Some(format!("{e:#}"));
-                self.voice_host = None;
-                self.community = None;
-            }
-        }
-    }
-
-    pub(super) fn leave_voice(&mut self) {
-        self.voice = None;
-        self.chat_heights.clear();
-        self.thumb_tex.clear();
-        self.playing = None;
-        self.unread_ch.clear();
-        self.unread_dm.clear();
-        self.drafts.clear();
-        self.voice_host = None;
-        self.community = None;
-        self.show_settings = false;
-        self.sound_watch = Default::default();
-        self.deaf = false;
-        self.muted_before_deaf = false;
-        self.stage = false;
-        self.stage_mine = None;
-        self.dm = None;
-        self.friends = false;
-        self.editing = None;
-        self.card = None;
-    }
-
-    pub(super) fn sound(&self, s: crate::sounds::Sound) {
-        if self.cfg.sounds {
-            crate::sounds::play(s);
         }
     }
 
@@ -1418,7 +846,6 @@ impl App {
         if let Some(rx) = &self.updating {
             match rx.try_recv() {
                 Ok(Ok(())) => {
-                    self.leave_voice();
                     self.stop_all();
                     self.stop_all_watches(ui.ctx());
                     std::process::exit(0);
@@ -1438,9 +865,8 @@ impl App {
         let Some(r) = self.update.lock().unwrap().clone() else {
             return;
         };
-        let mut tip =
-            "Baixa do GitHub, confere a integridade e reabre o app. A transmissão e o servidor fecham."
-                .to_string();
+        let mut tip = "Baixa do GitHub, confere a integridade e reabre o app. A transmissão fecha."
+            .to_string();
         if let Some(e) = &self.update_err {
             tip = format!("A última tentativa falhou: {e}\n\n{tip}");
         }
@@ -1480,15 +906,6 @@ impl App {
             let watching = (!self.watches.is_empty()).then_some(ok());
             if tab(ui, self.tab == Tab::Watch, "Assistir", watching).clicked() {
                 self.tab = Tab::Watch;
-            }
-            let unread_any = !self.unread_ch.is_empty() || !self.unread_dm.is_empty();
-            let srv_dot = if unread_any && self.tab != Tab::Voice {
-                Some(acc())
-            } else {
-                self.voice.is_some().then_some(ok())
-            };
-            if tab(ui, self.tab == Tab::Voice, "Servidor", srv_dot).clicked() {
-                self.tab = Tab::Voice;
             }
             if tab(ui, self.tab == Tab::Settings, "Configurações", None).clicked() {
                 let cur = self.settings_tab;
@@ -1617,58 +1034,21 @@ impl App {
                     self.set_window_visible(ctx, true);
                 }
             }
-            Cmd::ToggleMute => self.toggle_mute(),
-            Cmd::ToggleDeaf => self.toggle_deaf(),
             Cmd::Show => self.set_window_visible(ctx, true),
             Cmd::Quit => {
                 self.quitting = true;
-                if let Some((_, tx)) = self.companion_pair.take() {
-                    let _ = tx.send(Err("O app foi fechado.".into()));
-                }
                 self.stop_all();
                 self.watches.clear();
-                self.leave_voice();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             #[cfg(target_os = "linux")]
             Cmd::Watch(link) => self.open_link_from_ctl(ctx, link),
-            Cmd::Companion(req) => self.handle_companion(ctx, req),
-        }
-    }
-
-    /// File picker without freezing the UI: Windows opens its modal dialog right away, Linux asks
-    /// the portal thread and returns the answer on a later frame. Call every frame; `trigger` is
-    /// true on the frame the user asked for a file.
-    pub(super) fn pick_file_nb(
-        &mut self,
-        purpose: PickPurpose,
-        trigger: bool,
-    ) -> Option<std::path::PathBuf> {
-        #[cfg(windows)]
-        {
-            let _ = purpose;
-            trigger.then(pick_file).flatten()
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if trigger {
-                self.request_pick(purpose);
-            }
-            match self.picked_file.take() {
-                Some((p, path)) if p == purpose => path,
-                other => {
-                    self.picked_file = other;
-                    None
-                }
-            }
         }
     }
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        #[cfg(target_os = "linux")]
-        self.omarchy.sync(ctx, self.cfg.follow_omarchy_theme);
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             self.handle_cmd(ctx, cmd);
         }
@@ -1702,15 +1082,12 @@ impl eframe::App for App {
                 self.split_upload();
             }
         }
-        if self.tab != Tab::Share && self.stage_mine.is_none() {
+        if self.tab != Tab::Share {
             for s in &self.sessions {
                 if s.preview_on() {
                     s.set_preview(false);
                 }
             }
-        }
-        if self.tab != Tab::Voice && self.playing.is_some() {
-            self.playing = None;
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1732,87 +1109,6 @@ impl eframe::App for App {
         if self.fullscreen && !any_live_watch {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        }
-        if let Some(v) = &self.voice {
-            let st = v.state();
-            if let voice::Phase::Ended(e) = st.phase {
-                self.error = Some(e);
-                self.leave_voice();
-            } else {
-                let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-                let dnd = self.cfg.status == "dnd";
-                for e in self.sound_watch.events(&st) {
-                    let here = match &e.dm {
-                        Some(u) => self.dm.as_ref() == Some(u),
-                        None => self.dm.is_none() && e.ch == Some(self.sel_ch),
-                    };
-                    let reading =
-                        focused && self.tab == Tab::Voice && here && !self.friends && !self.stage;
-                    if !reading {
-                        if let Some(u) = &e.dm {
-                            *self.unread_dm.entry(u.clone()).or_insert(0) += 1;
-                        } else if let Some(ch) = e.ch {
-                            *self.unread_ch.entry(ch).or_insert(0) += 1;
-                        }
-                    }
-                    if dnd {
-                        continue;
-                    }
-                    self.sound(e.sound);
-                    if !reading {
-                        self.toasts.push((e.text, Instant::now()));
-                    }
-                    if !focused {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                            egui::UserAttentionType::Informational,
-                        ));
-                    }
-                }
-                if focused && self.tab == Tab::Voice && !self.friends && !self.stage {
-                    if let Some(u) = &self.dm {
-                        self.unread_dm.remove(u);
-                    } else {
-                        self.unread_ch.remove(&self.sel_ch);
-                    }
-                }
-                for why in v.take_refused() {
-                    self.toasts.push((why, Instant::now()));
-                }
-                if self.sessions.is_empty() {
-                    v.set_stream(Vec::new());
-                } else {
-                    v.set_stream(
-                        self.sessions
-                            .iter()
-                            .filter_map(|s| {
-                                let n = s.hub.connected_count() as u32;
-                                Some((s.internet_link.clone()?, n))
-                            })
-                            .collect(),
-                    );
-                }
-                v.set_previews(self.cfg.link_previews);
-                // Per-person volume; muted for us or blocked: silent (zero-alloc when unchanged).
-                v.sync_gains(&self.cfg.gains, &self.cfg.muted_for_me, &st.rel.bl);
-                // Only poll for speaking-ring decay or call timer when the window is visible.
-                if !self.hidden {
-                    let anyone_speaking = st.me_speaking || st.members.iter().any(|m| m.speaking());
-                    if anyone_speaking {
-                        ctx.request_repaint_after(Duration::from_millis(120));
-                    } else if st.voice_since.is_some() {
-                        ctx.request_repaint_after(Duration::from_secs(1));
-                    }
-                }
-            }
-        }
-        if let Some(rx) = &self.import_rx
-            && let Ok(r) = rx.try_recv()
-        {
-            *self.import_status.lock().unwrap() = match r {
-                Ok(s) => s,
-                Err(e) => format!("Não deu para importar: {e}"),
-            };
-            self.import_rx = None;
         }
         self.sync_tray();
         self.idle_hidden.store(
@@ -1845,8 +1141,7 @@ impl eframe::App for App {
         }
         // In Assistir: keep the player open whenever 2+ screens are open (even if one is
         // connecting/ended) or 1 screen is live. In Servidor: full screen shows only the player.
-        let in_player = (self.tab == Tab::Watch && (self.watches.len() >= 2 || any_live))
-            || (self.tab == Tab::Voice && self.stage && self.fullscreen && any_live);
+        let in_player = self.tab == Tab::Watch && (self.watches.len() >= 2 || any_live);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1899,12 +1194,10 @@ impl eframe::App for App {
                     Tab::Share if !self.sessions.is_empty() && !self.adding_share => self.live(ui),
                     Tab::Share => self.ready(ui),
                     Tab::Watch => self.watch_page(ui),
-                    Tab::Voice => self.voice_page(ui),
                     Tab::Settings => self.settings_page(ui),
                 }
             });
         self.add_watch_window(ui.ctx());
-        self.companion_pair_dialog(ui.ctx());
         self.toasts(ui.ctx());
     }
 }
@@ -1945,7 +1238,7 @@ fn _assert_send(_: Sender<Cmd>) {}
 
 #[cfg(test)]
 mod tests {
-    use super::widgets::{redact, signal_level, split_links};
+    use super::widgets::{redact, signal_level};
 
     #[test]
     fn logs_never_carry_the_token() {
@@ -1954,35 +1247,6 @@ mod tests {
         assert_eq!(
             redact("http://192.168.0.2:8787/"),
             "http://192.168.0.2:8787/"
-        );
-    }
-
-    #[test]
-    fn links_in_messages() {
-        assert_eq!(split_links("oi"), vec![(false, "oi")]);
-        assert_eq!(
-            split_links("olha https://a.com/x?y=1, legal"),
-            vec![
-                (false, "olha "),
-                (true, "https://a.com/x?y=1"),
-                (false, ", legal")
-            ]
-        );
-        assert_eq!(
-            split_links("(http://b.io)"),
-            vec![(false, "("), (true, "http://b.io"), (false, ")")]
-        );
-        assert_eq!(
-            split_links("https:// nada"),
-            vec![(false, "https://"), (false, " nada")]
-        );
-        assert_eq!(
-            split_links("file:///C:/x ms-settings:privacy"),
-            vec![(false, "file:///C:/x ms-settings:privacy")]
-        );
-        assert_eq!(
-            split_links("a\nhttps://c.d"),
-            vec![(false, "a\n"), (true, "https://c.d")]
         );
     }
 

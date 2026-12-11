@@ -35,51 +35,17 @@ pub struct AppConfig {
     /// Optional custom STUN servers (`host:port`); empty uses `stun::SERVERS`.
     pub stun_servers: Vec<String>,
     pub http_port: u16,
-    /// Native viewer: name shown to the host, voice volume (0..1), and stream watch volume (0..1).
+    /// Native viewer: name shown to the host, and stream watch volume (0..1).
     pub viewer_name: String,
-    pub volume: f32,
     pub stream_volume: f32,
-    /// Last voice room code joined.
-    pub voice_code: String,
-    /// This person's secret: their public id on servers derives from it. Only the host of a
-    /// server receives it (encrypted); everyone else sees the derived id.
-    pub auth: String,
-    /// Server notification sounds (messages, join/leave, mute).
-    pub sounds: bool,
-    /// Voice devices (WASAPI endpoint ids); empty = Windows default.
-    pub mic_device: String,
+    /// Playback device (endpoint id); empty = system default.
     pub out_device: String,
-    /// Link previews for our own messages (the site sees our IP, never our friends').
-    pub link_previews: bool,
-    /// Auto-download and decode image previews in chat (off = click to load).
-    pub auto_load_images: bool,
     /// Our own bitrate for the chosen resolution (kbps); 0 = the preset's.
     pub custom_kbps: u32,
     /// Private stream: we accept each viewer (else anyone with the link gets in).
     pub private_stream: bool,
-    /// Profile shown on servers; the picture is a local image, sent to each server we join.
-    pub bio: String,
-    pub avatar: String,
-    /// "on" | "idle" | "dnd" | "inv".
-    pub status: String,
-    /// Call volume per person by id (0..2), and who is muted for us only.
-    pub gains: std::collections::HashMap<String, f32>,
-    pub muted_for_me: Vec<String>,
-    /// DMs from people who aren't friends wait as requests (else they arrive like any DM).
-    pub dm_requests: bool,
-    /// People whose DM request we accepted.
-    pub dm_ok: Vec<String>,
     /// Capture mouse cursor on screen shares.
     pub cursor: bool,
-    /// Voice noise gate RMS threshold (0.0 = always open; ~0.008 = clean default).
-    pub vad_threshold: f32,
-    /// Microphone input gain (0.0..=3.0).
-    pub mic_gain: f32,
-    /// Bookmarked Squad Rooms: (display name, invite code).
-    pub saved_servers: Vec<(String, String)>,
-    /// Linux: follow the live Omarchy theme (off = the classic "Sala de Controle" palette).
-    /// Kept on Windows too so a config file moves between systems unchanged; unused there.
-    pub follow_omarchy_theme: bool,
     /// Linux: portal ScreenCast restore tokens of saved monitor picks, by connector name
     /// ("DP-3"; "portal" when the monitor is unknown). Rotated after every successful start.
     /// Kept on Windows too so a config file moves between systems unchanged; unused there.
@@ -104,29 +70,11 @@ impl Default for AppConfig {
             stun_servers: vec![],
             http_port: 8787,
             viewer_name: String::new(),
-            volume: 1.0,
             stream_volume: 1.0,
-            voice_code: String::new(),
-            auth: crate::session::random_id(32),
-            sounds: true,
-            mic_device: String::new(),
             out_device: String::new(),
-            link_previews: true,
-            auto_load_images: true,
             custom_kbps: 0,
             private_stream: false,
-            bio: String::new(),
-            avatar: String::new(),
-            status: "on".into(),
-            gains: Default::default(),
-            muted_for_me: vec![],
-            dm_requests: false,
-            dm_ok: vec![],
             cursor: true,
-            vad_threshold: 0.008,
-            mic_gain: 1.0,
-            saved_servers: vec![],
-            follow_omarchy_theme: cfg!(target_os = "linux"),
             screencast_tokens: Default::default(),
             screencast_window_token: None,
         }
@@ -157,7 +105,7 @@ impl AppConfig {
                 }
                 None => {
                     // Unreadable JSON: keep it aside so a subsequent save never silently
-                    // replaces the user's `auth` (identity on servers) without a backup.
+                    // replaces the user's settings without a backup.
                     let aside = p.with_extension(format!(
                         "ilegivel-{}.json",
                         crate::platform::clock::now_secs()
@@ -205,11 +153,6 @@ impl AppConfig {
         let mut c: AppConfig = serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()?;
         c.preset = c.preset.min(crate::pipeline::Preset::ALL.len() - 1);
         c.max_viewers = c.max_viewers.clamp(1, 10);
-        c.volume = if c.volume.is_finite() {
-            c.volume.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
         c.stream_volume = if c.stream_volume.is_finite() {
             c.stream_volume.clamp(0.0, 1.0)
         } else {
@@ -226,27 +169,6 @@ impl AppConfig {
             c.http_port.min(65520)
         };
         c.custom_kbps = c.custom_kbps.min(50_000);
-        c.vad_threshold = if c.vad_threshold.is_finite() {
-            c.vad_threshold.clamp(0.0, 0.25)
-        } else {
-            0.008
-        };
-        c.mic_gain = if c.mic_gain.is_finite() {
-            c.mic_gain.clamp(0.0, 3.0)
-        } else {
-            1.0
-        };
-        c.saved_servers.truncate(16);
-        c.gains.values_mut().for_each(|g| {
-            *g = if g.is_finite() {
-                g.clamp(0.0, 2.0)
-            } else {
-                1.0
-            };
-        });
-        if !matches!(c.status.as_str(), "on" | "idle" | "dnd" | "inv") {
-            c.status = "on".into();
-        }
         c.brokers.retain(|b| !b.trim().is_empty());
         if c.brokers.is_empty() {
             c.brokers = crate::relay::DEFAULT_BROKERS
@@ -286,35 +208,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn follow_omarchy_theme_roundtrip_and_old_config() {
-        let c = AppConfig {
-            follow_omarchy_theme: !AppConfig::default().follow_omarchy_theme,
-            ..Default::default()
-        };
-        let back = AppConfig::parse(&serde_json::to_string(&c).unwrap()).unwrap();
-        assert_eq!(back.follow_omarchy_theme, c.follow_omarchy_theme);
-        // A config written before the field existed gets the platform default.
-        let old = AppConfig::parse(r#"{"preset":1}"#).unwrap();
-        assert_eq!(old.follow_omarchy_theme, cfg!(target_os = "linux"));
-    }
-
-    #[test]
-    fn old_replay_and_ptt_keys_are_ignored() {
-        // Configs written before the removal still carry these keys; serde ignores the unknown
+    fn old_replay_ptt_and_voice_keys_are_ignored() {
+        // Configs written before the removals still carry these keys; serde ignores the unknown
         // fields, so the valid settings around them must survive untouched.
         let c = AppConfig::parse(
-            r#"{"preset":1,"cursor":false,"max_viewers":3,"vad_threshold":0.02,"mic_gain":1.5,"replay_secs":60,"ptt_mode":true,"ptt_vk":86}"#,
+            r#"{"preset":1,"cursor":false,"max_viewers":3,"viewer_name":"Eu","vad_threshold":0.02,"mic_gain":1.5,"volume":0.5,"voice_code":"srv","saved_servers":[],"replay_secs":60,"ptt_mode":true,"ptt_vk":86}"#,
         )
         .unwrap();
         assert_eq!(c.preset, 1);
         assert!(!c.cursor);
         assert_eq!(c.max_viewers, 3);
-        assert!((c.vad_threshold - 0.02).abs() < f32::EPSILON);
-        assert!((c.mic_gain - 1.5).abs() < f32::EPSILON);
+        assert_eq!(c.viewer_name, "Eu");
         let saved = serde_json::to_value(&c).unwrap();
-        assert!(saved.get("replay_secs").is_none());
-        assert!(saved.get("ptt_mode").is_none());
-        assert!(saved.get("ptt_vk").is_none());
+        for gone in [
+            "replay_secs",
+            "ptt_mode",
+            "ptt_vk",
+            "vad_threshold",
+            "mic_gain",
+            "volume",
+            "voice_code",
+            "saved_servers",
+        ] {
+            assert!(saved.get(gone).is_none(), "{gone} deve ser descartado");
+        }
     }
 
     #[test]
@@ -349,9 +266,9 @@ mod tests {
         let partial: AppConfig = serde_json::from_str(r#"{"preset":1}"#).unwrap();
         assert_eq!(partial.preset, 1);
         assert_eq!(partial.max_viewers, 5);
-        // Saved by old Notepad (UTF-8 BOM): still read, identity kept.
+        // Saved by old Notepad (UTF-8 BOM): still read, settings kept.
         let bom = format!("\u{feff}{s}");
-        assert_eq!(AppConfig::parse(&bom).unwrap().auth, c.auth);
+        assert_eq!(AppConfig::parse(&bom).unwrap().source, c.source);
         assert_eq!(
             AppConfig::parse(r#"{"preset":99,"volume":7}"#)
                 .unwrap()
@@ -368,7 +285,6 @@ mod tests {
         .unwrap();
         assert_eq!(clamped.upload_mbps, 10_000.0);
         assert_eq!(clamped.http_port, 8787);
-        assert_eq!(clamped.status, "on");
         assert!(!clamped.brokers.is_empty());
         assert_eq!(clamped.stream_volume, 1.0);
     }
@@ -391,10 +307,7 @@ mod tests {
 
         let c = AppConfig::load_from(&p);
 
-        let expected = AppConfig {
-            auth: c.auth.clone(),
-            ..Default::default()
-        };
+        let expected = AppConfig::default();
         assert_eq!(
             serde_json::to_value(&c).unwrap(),
             serde_json::to_value(&expected).unwrap(),

@@ -35,6 +35,7 @@ const VA_WAIT: Duration = Duration::from_millis(20);
 /// when nothing comes out (a delaying decoder holds the first picture back).
 const VA_FIRST_WAIT: Duration = Duration::from_millis(150);
 /// Upper bound for the end-of-stream drain in `flush`.
+#[cfg(test)]
 const VA_DRAIN_MAX: Duration = Duration::from_secs(2);
 
 enum Engine {
@@ -125,6 +126,7 @@ impl Decoder {
 
     /// Drains pictures the decoder still holds back (reordering, parser delay) at the end of a
     /// stream. The VA pipeline is ended with EOS and rebuilt lazily by the next keyframe.
+    #[cfg(test)]
     pub fn flush(&mut self, mut on_frame: impl FnMut(Nv12)) -> Result<()> {
         let oh = match &mut self.engine {
             Engine::Va(va) => return va.flush(&self.pool, &mut on_frame),
@@ -368,6 +370,7 @@ impl VaDecoder {
 
     /// Ends the stream: EOS through the pipeline, delivering every picture still inside, bounded
     /// by [`VA_DRAIN_MAX`]. The pipeline is rebuilt on the next keyframe.
+    #[cfg(test)]
     fn flush(&mut self, pool: &Nv12Pool, on_frame: &mut impl FnMut(Nv12)) -> Result<()> {
         if self.stale || self.need_key || self.watch.lag() == 0 {
             return Ok(());

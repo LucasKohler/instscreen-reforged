@@ -4,8 +4,6 @@
 
 pub mod audio;
 pub mod capture;
-pub mod clip;
-pub mod clipboard_img;
 pub mod decoder;
 pub mod encoder;
 #[cfg(target_os = "linux")]
@@ -17,7 +15,6 @@ pub mod pipeline;
 pub mod playback;
 #[cfg(target_os = "linux")]
 pub mod pwmatch;
-pub mod thumb;
 #[cfg(target_os = "linux")]
 pub mod vdec;
 #[cfg(target_os = "linux")]

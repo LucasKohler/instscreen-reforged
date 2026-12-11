@@ -22,8 +22,6 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
 pub enum CtlCommand {
     ToggleLive,
     GameShare,
-    ToggleMute,
-    ToggleDeafen,
     Show,
     Status,
     Quit,
@@ -37,8 +35,6 @@ impl CtlCommand {
         match self {
             Self::ToggleLive => "toggle-live".into(),
             Self::GameShare => "game-share".into(),
-            Self::ToggleMute => "toggle-mute".into(),
-            Self::ToggleDeafen => "toggle-deafen".into(),
             Self::Show => "show".into(),
             Self::Status => "status".into(),
             Self::Quit => "quit".into(),
@@ -64,8 +60,6 @@ pub fn parse_command(line: &str) -> Result<CtlCommand, String> {
     match head {
         "toggle-live" => no_args(CtlCommand::ToggleLive),
         "game-share" => no_args(CtlCommand::GameShare),
-        "toggle-mute" => no_args(CtlCommand::ToggleMute),
-        "toggle-deafen" => no_args(CtlCommand::ToggleDeafen),
         "show" => no_args(CtlCommand::Show),
         "status" => no_args(CtlCommand::Status),
         "quit" => no_args(CtlCommand::Quit),
@@ -103,16 +97,11 @@ pub fn default_socket_path() -> PathBuf {
 pub struct StatusSnapshot {
     pub live: bool,
     pub viewers: usize,
-    pub muted: bool,
-    pub deafened: bool,
 }
 
 impl StatusSnapshot {
     pub fn to_json(self) -> String {
-        format!(
-            "{{\"live\":{},\"viewers\":{},\"muted\":{},\"deafened\":{}}}",
-            self.live, self.viewers, self.muted, self.deafened
-        )
+        format!("{{\"live\":{},\"viewers\":{}}}", self.live, self.viewers)
     }
 }
 
@@ -376,8 +365,6 @@ mod tests {
         for c in [
             CtlCommand::ToggleLive,
             CtlCommand::GameShare,
-            CtlCommand::ToggleMute,
-            CtlCommand::ToggleDeafen,
             CtlCommand::Show,
             CtlCommand::Status,
             CtlCommand::Quit,
@@ -408,12 +395,10 @@ mod tests {
         *status.lock().unwrap() = StatusSnapshot {
             live: true,
             viewers: 2,
-            muted: false,
-            deafened: true,
         };
         assert_eq!(
             request(&path, "status").unwrap(),
-            "ok {\"live\":true,\"viewers\":2,\"muted\":false,\"deafened\":true}"
+            "ok {\"live\":true,\"viewers\":2}"
         );
         // A second server must see the first one alive.
         let second = Server::start(path.clone(), tx, Arc::new(|| {}), status);
