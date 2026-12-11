@@ -801,7 +801,7 @@ impl App {
                                     }
                                 }
                             });
-                            ui.label(muted("Abre no navegador ou no app, aba Assistir.", 12.5));
+                            ui.label(muted("Cole no app, aba Assistir.", 12.5));
                         });
                         section(ui, "Quem pode entrar", "", |ui| self.access(ui));
                         section(

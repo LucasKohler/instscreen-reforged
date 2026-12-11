@@ -304,16 +304,6 @@ bind = CTRL SHIFT, G, exec, instscreen ctl game-share";
             }
         });
 
-        ui.label(muted("URL pública da página do viewer", 12.5));
-        let url_r = ui.add(
-            egui::TextEdit::singleline(&mut self.cfg.viewer_url)
-                .font(egui::TextStyle::Monospace)
-                .desired_width(f32::INFINITY),
-        );
-        if url_r.changed() {
-            self.net_dirty = true;
-        }
-
         ui.label(muted(
             "Brokers MQTT de sinalização (um por linha, wss://…)",
             12.5,
@@ -368,10 +358,6 @@ bind = CTRL SHIFT, G, exec, instscreen ctl game-share";
                     .map(|l| l.trim().to_string())
                     .filter(|l| !l.is_empty())
                     .collect();
-                self.cfg.viewer_url = self.cfg.viewer_url.trim().to_string();
-                if self.cfg.viewer_url.is_empty() {
-                    self.cfg.viewer_url = crate::relay::DEFAULT_VIEWER_URL.into();
-                }
                 self.net_brokers_draft = self.cfg.brokers.join("\n");
                 self.net_stun_draft = self.cfg.stun_servers.join("\n");
                 self.net_dirty = false;
@@ -382,7 +368,6 @@ bind = CTRL SHIFT, G, exec, instscreen ctl game-share";
             }
             if ghost(ui, "Restaurar padrões", 44.0).clicked() {
                 self.cfg.http_port = 8787;
-                self.cfg.viewer_url = crate::relay::DEFAULT_VIEWER_URL.into();
                 self.cfg.brokers = crate::relay::DEFAULT_BROKERS
                     .iter()
                     .map(|s| s.to_string())

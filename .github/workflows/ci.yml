@@ -10,11 +10,6 @@ on:
       - 'Cargo.lock'
       - '.cargo/**'
       - 'assets/fonts/**'
-      - 'web/broadcast.js'
-      - 'web/index.html'
-      - 'web/relay.js'
-      - 'web/servidor.html'
-      - 'web/transmitir.html'
       - '.github/workflows/ci.yml'
       - 'justfile'
       - 'rust-toolchain.toml'
@@ -26,11 +21,6 @@ on:
       - 'Cargo.lock'
       - '.cargo/**'
       - 'assets/fonts/**'
-      - 'web/broadcast.js'
-      - 'web/index.html'
-      - 'web/relay.js'
-      - 'web/servidor.html'
-      - 'web/transmitir.html'
       - '.github/workflows/ci.yml'
       - 'justfile'
       - 'rust-toolchain.toml'
@@ -76,15 +66,12 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      - name: Web property tests
-        run: node --test tests/web_prop.test.mjs
-
   linux:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
       - name: Install system packages
-        run: pacman -Syu --noconfirm --needed base-devel git rustup openssl pkgconf nodejs wayland libxkbcommon clang libpipewire gstreamer gst-plugins-base-libs gst-plugins-base gst-plugins-good gst-plugins-bad-libs
+        run: pacman -Syu --noconfirm --needed base-devel git rustup openssl pkgconf wayland libxkbcommon clang libpipewire gstreamer gst-plugins-base-libs gst-plugins-base gst-plugins-good gst-plugins-bad-libs
 
       - uses: actions/checkout@v7
 
@@ -113,6 +100,3 @@ jobs:
           out=$(cargo tree --locked -e features -i gtk --target x86_64-unknown-linux-gnu 2>&1 || true)
           echo "$out"
           if echo "$out" | grep -qE '^gtk v'; then echo "gtk must not be in the Linux graph"; exit 1; fi
-
-      - name: Web property tests
-        run: node --test tests/web_prop.test.mjs

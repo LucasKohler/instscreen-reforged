@@ -423,7 +423,7 @@ impl App {
                 }
                 ui.label(dt("Cole o link do seu amigo", 26.0));
                 ui.add_space(-6.0);
-                ui.label(muted("É o mesmo link que abre no navegador.", 14.0));
+                ui.label(muted("Cole o convite de quem está transmitindo.", 14.0));
                 ui.add_space(4.0);
                 let ready = !self.watch_link.trim().is_empty();
                 let label = if matches!(phase, Some(Phase::Ended { .. })) {
@@ -435,7 +435,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.watch_link)
-                            .hint_text("https://…/#s=…&t=…")
+                            .hint_text("instscreen://#s=…&t=…")
                             .font(egui::TextStyle::Monospace)
                             .desired_width(ui.available_width() - 160.0)
                             .margin(vec2(12.0, 13.0)),
@@ -1589,7 +1589,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.watch_link)
-                        .hint_text("https://…/#s=…&t=…")
+                        .hint_text("instscreen://#s=…&t=…")
                         .font(egui::TextStyle::Monospace)
                         .desired_width((ui.available_width() - 126.0).max(140.0))
                         .margin(vec2(10.0, 10.0)),

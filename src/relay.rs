@@ -28,26 +28,27 @@ pub const DEFAULT_BROKERS: [&str; 3] = [
     "wss://broker.hivemq.com:8884/mqtt",
     "wss://test.mosquitto.org:8081/mqtt",
 ];
-pub const DEFAULT_VIEWER_URL: &str = "https://instscreen.com.br/";
+/// Canonical prefix of the intermediate native invite. The fragment carries the same
+/// `s=`/`t=` fields the old published-page link used; the native viewer reads them and
+/// signals through the brokers, so no published page is involved.
+pub const INVITE_PREFIX: &str = "instscreen://";
 
 #[derive(Clone, Debug)]
 pub struct RelayConfig {
     pub brokers: Vec<String>,
-    pub viewer_url: String,
 }
 
 impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             brokers: DEFAULT_BROKERS.iter().map(|s| s.to_string()).collect(),
-            viewer_url: DEFAULT_VIEWER_URL.into(),
         }
     }
 }
 
 impl RelayConfig {
     pub fn link(&self, room: &Room) -> String {
-        format!("{}#s={}&t={}", self.viewer_url, room.id, room.token)
+        format!("{INVITE_PREFIX}#s={}&t={}", room.id, room.token)
     }
 }
 
@@ -89,7 +90,7 @@ pub fn topic_viewer(room: &str, vid: &str) -> String {
     format!("instscreen/v1/{room}/v/{vid}")
 }
 
-// ---------- crypto (must match web/relay.js) ----------
+// ---------- crypto (sealed broker envelopes; AAD binds the v2 topic) ----------
 
 /// Pre-expanded AES-256-GCM cipher: avoids recomputing the AES key schedule on every 10 ms voice
 /// packet or 1 KB attachment chunk.
@@ -763,7 +764,7 @@ mod tests {
     }
     #[test]
     fn known_key() {
-        // Cross-checked with WebCrypto in web/relay.js: SHA-256("instscreen-v1:abc")
+        // SHA-256("instscreen-v1:abc") must stay stable: it derives every room key.
         let k = key_for("abc");
         assert_eq!(k.len(), 32);
     }
@@ -787,15 +788,17 @@ mod tests {
         assert!(open(&k, &sealed).is_none(), "missing AAD must fail");
     }
     #[test]
-    fn default_share_link_uses_custom_domain() {
+    fn default_invite_link_is_native_and_keeps_fragment_fields() {
         let cfg = RelayConfig::default();
         let room = Room {
             id: "sala".into(),
             token: "segredo".into(),
         };
-        assert_eq!(
-            cfg.link(&room),
-            "https://instscreen.com.br/#s=sala&t=segredo"
+        let link = cfg.link(&room);
+        assert_eq!(link, "instscreen://#s=sala&t=segredo");
+        assert!(
+            !link.starts_with("http://") && !link.starts_with("https://"),
+            "invite must not depend on a published page: {link}"
         );
     }
 }

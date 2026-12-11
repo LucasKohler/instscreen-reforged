@@ -283,10 +283,6 @@ fn serve(a: &Args) -> Result<()> {
         } else {
             Some(relay::RelayConfig {
                 brokers: app_cfg.brokers,
-                viewer_url: a
-                    .get("--viewer-url")
-                    .unwrap_or(&app_cfg.viewer_url)
-                    .to_string(),
             })
         },
         stats_csv: a.get("--stats-csv").map(String::from),
@@ -492,7 +488,12 @@ fn main() -> Result<()> {
     }
     // `instscreen watch <link>` (or just a link): open the app on the matching tab.
     let first = args.0[0].as_str();
-    if first == "watch" || first.starts_with("http://") || first.starts_with("https://") {
+    if first == "watch"
+        || first.starts_with("http://")
+        || first.starts_with("https://")
+        || first.starts_with("instscreen://")
+        || first.starts_with('#')
+    {
         let link = if first == "watch" {
             args.0.get(1).cloned()
         } else {

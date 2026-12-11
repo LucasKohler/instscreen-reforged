@@ -11,7 +11,6 @@ use crate::app::{
 };
 use crate::config::AppConfig;
 use crate::pipeline::Preset;
-use crate::relay::DEFAULT_VIEWER_URL;
 use crate::update::{
     MAX_EXE, allowed_github_host, is_public_ip, join, newer, parse_version, split_url,
 };
@@ -168,7 +167,7 @@ proptest! {
 
     // -------------------------------------------------------------------------
     // Commits 40a002a, 73fa3d2, 33404fc, f3fed88: AppConfig BOM invariance, NaN/Inf/range clamping,
-    // legacy GitHub Pages migration idempotence, and corrupt JSON no-panic
+    // legacy viewer_url key ignored, and corrupt JSON no-panic
     // -------------------------------------------------------------------------
     #[test]
     fn prop_config_parse_bom_clamping_and_legacy_migration(
@@ -213,30 +212,22 @@ proptest! {
     }
 
     #[test]
-    fn prop_config_legacy_viewer_url_migration_idempotent_and_preserves_custom(
-        scheme in prop_oneof![Just("https://"), Just("http://"), Just("HTTPS://")],
-        slashes in 0usize..=4,
-        custom in prop_oneof![
-            Just("".to_string()),
-            Just("https://my.viewer.example/".to_string()),
-            Just("https://eduardotai.github.io/instscreen/extra".to_string()),
-        ],
+    fn prop_config_legacy_viewer_url_key_is_ignored(
+        raw in "[a-z0-9:/._-]{0,60}",
+        preset in 0usize..10,
     ) {
-        let legacy = format!(" {scheme}eduardotai.github.io/instscreen{} ", "/".repeat(slashes));
-        let j_legacy = json!({ "viewer_url": legacy }).to_string();
-        let (c1, migrated1) = AppConfig::parse_with_migration(&j_legacy).unwrap();
-        prop_assert!(migrated1);
-        prop_assert_eq!(&c1.viewer_url, DEFAULT_VIEWER_URL);
-        // Second parse is idempotent (migrated == false).
-        let (c2, migrated2) = AppConfig::parse_with_migration(&serde_json::to_string(&c1).unwrap()).unwrap();
+        // Any legacy `viewer_url` value is ignored; surrounding settings survive and
+        // the key is never persisted again.
+        let j = json!({ "viewer_url": raw, "preset": preset }).to_string();
+        let (c1, migrated1) = AppConfig::parse_with_migration(&j).unwrap();
+        prop_assert!(!migrated1);
+        let clamped = preset.min(Preset::ALL.len() - 1);
+        prop_assert_eq!(c1.preset, clamped);
+        let saved = serde_json::to_value(&c1).unwrap();
+        prop_assert!(saved.get("viewer_url").is_none());
+        let (c2, migrated2) = AppConfig::parse_with_migration(&saved.to_string()).unwrap();
         prop_assert!(!migrated2);
-        prop_assert_eq!(c2.viewer_url, DEFAULT_VIEWER_URL);
-
-        // Custom or empty viewer_url is NEVER overwritten!
-        let j_custom = json!({ "viewer_url": custom }).to_string();
-        let (c3, migrated3) = AppConfig::parse_with_migration(&j_custom).unwrap();
-        prop_assert!(!migrated3);
-        prop_assert_eq!(c3.viewer_url, custom);
+        prop_assert_eq!(c2.preset, clamped);
     }
 
     // -------------------------------------------------------------------------
@@ -344,13 +335,13 @@ proptest! {
         token in "[a-zA-Z0-9_-]{8,24}",
         extra in "[a-zA-Z0-9=&_-]{0,16}",
     ) {
-        let link = format!("https://instscreen.com.br/#s={room}&t={token}{extra}");
+        let link = format!("instscreen://#s={room}&t={token}{extra}");
         let r = redact(&link);
         prop_assert!(!r.contains(&token));
         prop_assert!(r.ends_with("t=…"));
         prop_assert_eq!(redact(&r), r);
 
-        let no_tok = format!("https://instscreen.com.br/#s={room}");
+        let no_tok = format!("instscreen://#s={room}");
         prop_assert_eq!(redact(&no_tok), no_tok);
     }
 

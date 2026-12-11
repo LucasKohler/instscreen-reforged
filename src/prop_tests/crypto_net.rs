@@ -4,8 +4,8 @@ use proptest::prelude::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::relay::{
-    self, Cipher, RelayConfig, mqtt_connect, mqtt_next, mqtt_parse_publish, mqtt_publish,
-    mqtt_subscribe, new_viewer_id, topic_tag_v2, utc_day,
+    Cipher, RelayConfig, mqtt_connect, mqtt_next, mqtt_parse_publish, mqtt_publish, mqtt_subscribe,
+    new_viewer_id, topic_tag_v2, utc_day,
 };
 use crate::rtc::{self, Hub, admission, has_name, shed_video_frame, target_kbps};
 use crate::session::{Room, next_encoder_bitrate};
@@ -395,7 +395,12 @@ proptest! {
     ) {
         if let Ok(link) = parse_link(&raw) {
             let trimmed = raw.trim();
-            prop_assert!(trimmed.starts_with("http://") || trimmed.starts_with("https://"));
+            prop_assert!(
+                trimmed.starts_with("http://")
+                    || trimmed.starts_with("https://")
+                    || trimmed.to_ascii_lowercase().starts_with("instscreen://")
+                    || trimmed.starts_with('#')
+            );
             prop_assert!(!trimmed.chars().any(|c| c.is_control() || c.is_whitespace()));
             match link {
                 Link::Internet { room, token } => {
@@ -411,21 +416,27 @@ proptest! {
     }
 
     #[test]
-    fn prop_viewer_parse_link_roundtrips_default_legacy_and_custom_urls(
+    fn prop_viewer_parse_link_roundtrips_native_invite_and_legacy_urls(
         room_id in "[a-z0-9]{4,16}",
         token in "[a-zA-Z0-9_-]{8,24}",
-        base in prop_oneof![
-            Just(relay::DEFAULT_VIEWER_URL.to_string()),
+        legacy_base in prop_oneof![
             Just("https://eduardotai.github.io/instscreen/".to_string()),
             Just("https://example.org/watch/".to_string()),
             Just("https://example.org/watch".to_string()),
         ],
     ) {
         let room = Room { id: room_id.clone(), token: token.clone() };
-        let cfg = RelayConfig { viewer_url: base.clone(), brokers: vec![] };
+        let cfg = RelayConfig { brokers: vec![] };
         let link = cfg.link(&room);
+        prop_assert!(link.starts_with("instscreen://#s="));
         prop_assert_eq!(
             parse_link(&link).ok(),
+            Some(Link::Internet { room: room_id.clone(), token: token.clone() })
+        );
+        // Legacy published-page links still parse to the same Internet link (compat).
+        let legacy = format!("{legacy_base}#s={room_id}&t={token}");
+        prop_assert_eq!(
+            parse_link(&legacy).ok(),
             Some(Link::Internet { room: room_id, token })
         );
     }

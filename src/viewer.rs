@@ -1,5 +1,5 @@
-//! Native viewer: watches a share inside the app, with the SAME link the browser uses.
-//! Signaling is identical to web/index.html (we send the offer, the host answers), so the host
+//! Native viewer: watches a share inside the app from an invite link.
+//! Signaling is the native offer/answer flow (we send the offer, the host answers), so the host
 //! needs no change: to it, the app is just one more viewer.
 
 use anyhow::{Context, Result, anyhow};
@@ -20,9 +20,10 @@ use crate::playback::Playback;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Link {
-    /// `http://ip:port/#t=TOKEN` (served by the host on the LAN).
+    /// `http://ip:port/#t=TOKEN` (host LAN offer endpoint).
     Lan { addr: String, token: String },
-    /// `https://pages/#s=ROOM&t=TOKEN` (signaling through the MQTT brokers).
+    /// `instscreen://#s=ROOM&t=TOKEN` (signaling through the MQTT brokers).
+    /// Legacy `https://…/#s=ROOM&t=TOKEN` links are still accepted for compatibility.
     Internet { room: String, token: String },
 }
 
@@ -43,7 +44,11 @@ pub fn parse_link(s: &str) -> Result<Link> {
         .filter(|t| !t.is_empty())
         .context("Link incompleto: falta o código da sala.")?;
     if let Some(room) = kv("s") {
-        if room.is_empty() || (!base.starts_with("https://") && !base.starts_with("http://")) {
+        let native_invite =
+            base.is_empty() || base.eq_ignore_ascii_case(crate::relay::INVITE_PREFIX);
+        if room.is_empty()
+            || (!native_invite && !base.starts_with("https://") && !base.starts_with("http://"))
+        {
             anyhow::bail!("Link inválido.");
         }
         return Ok(Link::Internet { room, token });
@@ -300,7 +305,7 @@ pub(crate) fn signal(
     match link {
         Link::Lan { addr, .. } => http_post(addr, "/offer", &body.to_string()),
         Link::Internet { room, token } => {
-            // Same as the web viewer: ask through every broker at once with ONE shared (vid, ts)
+            // Ask through every broker at once with ONE shared (vid, ts)
             // so the host deduplicates and never spawns duplicate peers; first reply wins.
             let (vid, ts) = crate::relay::new_viewer_id();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -761,6 +766,22 @@ mod tests {
     use super::*;
     #[test]
     fn links() {
+        // Canonical intermediate invite: no published page, same fragment fields.
+        assert_eq!(
+            parse_link("instscreen://#s=room1&t=tok").unwrap(),
+            Link::Internet {
+                room: "room1".into(),
+                token: "tok".into()
+            }
+        );
+        // Fragment-only paste reuses the same representation.
+        assert_eq!(
+            parse_link("#s=room1&t=tok").unwrap(),
+            Link::Internet {
+                room: "room1".into(),
+                token: "tok".into()
+            }
+        );
         assert_eq!(
             parse_link("https://instscreen.com.br/#s=room1&t=tok&n=Ana").unwrap(),
             Link::Internet {
@@ -793,6 +814,8 @@ mod tests {
         assert!(parse_link("https://example.com").is_err());
         assert!(parse_link("https://x/#s=r&t=").is_err());
         assert!(parse_link("javascript:alert(1)#s=r&t=k").is_err());
+        assert!(parse_link("ftp://x/#s=r&t=k").is_err());
+        assert!(parse_link("instscreen://#s=&t=k").is_err());
         assert!(parse_link("https://x/#s=&t=k").is_err());
         assert!(parse_link("http://192.168.0.5:8787\r\n/#t=abc").is_err());
     }

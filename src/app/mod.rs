@@ -559,7 +559,6 @@ impl App {
             http_port: self.cfg.http_port,
             relay: Some(RelayConfig {
                 brokers: self.cfg.brokers.clone(),
-                viewer_url: self.cfg.viewer_url.clone(),
             }),
             stats_csv: std::env::var("INSTSCREEN_STATS_CSV").ok(),
             cursor: self.cfg.cursor,

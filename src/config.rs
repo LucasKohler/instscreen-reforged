@@ -30,7 +30,6 @@ pub struct AppConfig {
     /// 0 = unknown (BWE only).
     pub upload_mbps: f32,
     pub max_viewers: usize,
-    pub viewer_url: String,
     pub brokers: Vec<String>,
     /// Optional custom STUN servers (`host:port`); empty uses `stun::SERVERS`.
     pub stun_servers: Vec<String>,
@@ -62,7 +61,6 @@ impl Default for AppConfig {
             preset: 2, // 1080p60
             upload_mbps: 0.0,
             max_viewers: 5,
-            viewer_url: crate::relay::DEFAULT_VIEWER_URL.into(),
             brokers: crate::relay::DEFAULT_BROKERS
                 .iter()
                 .map(|s| s.to_string())
@@ -123,27 +121,8 @@ impl AppConfig {
         }
     }
 
-    /// Old GitHub Pages address, any trailing slash, case, or surrounding whitespace.
-    fn is_legacy_github_pages_viewer_url(url: &str) -> bool {
-        let normalized = url.trim().trim_end_matches('/').to_ascii_lowercase();
-        normalized
-            .strip_prefix("https://")
-            .or_else(|| normalized.strip_prefix("http://"))
-            .is_some_and(|rest| rest == "eduardotai.github.io/instscreen")
-    }
-
-    /// Rewrites a stored GitHub Pages viewer URL to `DEFAULT_VIEWER_URL`. Custom and empty
-    /// values stay as they are. Returns whether the field changed (caller should persist).
-    fn migrate_legacy_viewer_url(url: &mut String) -> bool {
-        if Self::is_legacy_github_pages_viewer_url(url) {
-            *url = crate::relay::DEFAULT_VIEWER_URL.to_string();
-            true
-        } else {
-            false
-        }
-    }
-
     /// Settings from JSON (a UTF-8 BOM, as old Notepad writes, is fine), values kept in range.
+    /// Unknown legacy keys (e.g. the removed `viewer_url`) are ignored by serde.
     #[cfg(test)]
     pub(crate) fn parse(s: &str) -> Option<Self> {
         Self::parse_with_migration(s).map(|(c, _)| c)
@@ -179,8 +158,7 @@ impl AppConfig {
         if let AudioChoice::App(a) = &c.audio {
             c.audio = AudioChoice::Apps(vec![a.clone()]);
         }
-        let migrated = Self::migrate_legacy_viewer_url(&mut c.viewer_url);
-        Some((c, migrated))
+        Some((c, false))
     }
 
     pub fn save(&self) {
@@ -328,65 +306,24 @@ mod tests {
     }
 
     #[test]
-    fn load_from_saves_migration_to_the_same_path() {
-        let dir = temp_config_dir("migracao");
-        let p = dir.join("config.json");
-        let legacy = r#"{"viewer_url":"https://eduardotai.github.io/instscreen/"}"#;
-        std::fs::write(&p, legacy).unwrap();
-
-        let c = AppConfig::load_from(&p);
-
-        assert_eq!(c.viewer_url, crate::relay::DEFAULT_VIEWER_URL);
-        let saved = std::fs::read_to_string(&p).unwrap();
-        let (again, migrated_again) = AppConfig::parse_with_migration(&saved).unwrap();
+    fn legacy_viewer_url_key_is_ignored() {
+        // Configs written before the web viewer was removed still carry `viewer_url`;
+        // serde ignores the unknown key and the valid settings around it survive.
+        let (c, migrated) = AppConfig::parse_with_migration(
+            r#"{"preset":1,"viewer_url":"https://instscreen.com.br/"}"#,
+        )
+        .unwrap();
+        assert!(!migrated);
+        assert_eq!(c.preset, 1);
         assert!(
-            !migrated_again,
-            "the migration was persisted to the same file"
+            serde_json::to_value(&c)
+                .unwrap()
+                .get("viewer_url")
+                .is_none(),
+            "viewer_url is no longer persisted"
         );
-        assert_eq!(again.viewer_url, crate::relay::DEFAULT_VIEWER_URL);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migrates_old_github_pages_viewer_url() {
-        let cases = [
-            "https://eduardotai.github.io/instscreen/",
-            "https://eduardotai.github.io/instscreen",
-            " HTTPS://EduardoTai.GitHub.io/instScreen/ ",
-            "http://eduardotai.github.io/instscreen/",
-        ];
-        for raw in cases {
-            let json = format!(
-                r#"{{"viewer_url":{}}}"#,
-                serde_json::to_string(raw).unwrap()
-            );
-            let (c, migrated) = AppConfig::parse_with_migration(&json).unwrap();
-            assert!(migrated, "raw={raw:?}");
-            assert_eq!(
-                c.viewer_url,
-                crate::relay::DEFAULT_VIEWER_URL,
-                "raw={raw:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn keeps_custom_viewer_url() {
-        let (c, migrated) =
-            AppConfig::parse_with_migration(r#"{"viewer_url":"https://cdn.example/viewer/"}"#)
-                .unwrap();
-        assert!(!migrated);
-        assert_eq!(c.viewer_url, "https://cdn.example/viewer/");
-    }
-
-    #[test]
-    fn empty_viewer_url_stays_empty() {
-        let (c, migrated) = AppConfig::parse_with_migration(r#"{"viewer_url":""}"#).unwrap();
-        assert!(!migrated);
-        assert_eq!(c.viewer_url, "");
-        // Missing field still fills today's default (the public viewer).
         let (c, migrated) = AppConfig::parse_with_migration("{}").unwrap();
         assert!(!migrated);
-        assert_eq!(c.viewer_url, crate::relay::DEFAULT_VIEWER_URL);
+        assert_eq!(c.preset, 2);
     }
 }
