@@ -125,6 +125,7 @@ pub struct Watch {
     pub stats: Arc<Mutex<WatchStats>>,
     /// 0..1 as f32 bits.
     pub volume: Arc<AtomicU32>,
+    presence_state: Arc<Mutex<Option<crate::relay::RoomDecision>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -145,6 +146,7 @@ impl Watch {
             frame: Arc::default(),
             stats: Arc::default(),
             volume: Arc::new(AtomicU32::new(volume.to_bits())),
+            presence_state: Arc::new(Mutex::new(None)),
             stop: Arc::default(),
             thread: None,
         };
@@ -153,6 +155,7 @@ impl Watch {
             frame: w.frame.clone(),
             stats: w.stats.clone(),
             volume: w.volume.clone(),
+            presence_state: w.presence_state.clone(),
             stop: w.stop.clone(),
             repaint,
         };
@@ -166,6 +169,13 @@ impl Watch {
 
     pub fn phase(&self) -> Phase {
         self.phase.lock().unwrap().clone()
+    }
+
+    // Latest presence classification recorded by the watch loop at the
+    // reconnection point (1.4 retry/wait consumes it; 1.3 does not act on it).
+    #[allow(dead_code)]
+    pub(crate) fn presence_decision(&self) -> Option<crate::relay::RoomDecision> {
+        *self.presence_state.lock().unwrap()
     }
 
     pub fn set_volume(&self, v: f32) {
@@ -187,6 +197,7 @@ struct Ctx {
     frame: Arc<Mutex<Option<Nv12>>>,
     stats: Arc<Mutex<WatchStats>>,
     volume: Arc<AtomicU32>,
+    presence_state: Arc<Mutex<Option<crate::relay::RoomDecision>>>,
     stop: Arc<AtomicBool>,
     repaint: Repaint,
 }
@@ -272,12 +283,20 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
     // Network blip: reconnect by ourselves a few times before showing the end screen (CP6).
     let mut retries = 0u64;
     let mut ever_live = false;
+    // One gate per watch: every session begins a fresh attempt on it and
+    // feeds it from all brokers plus flowing media, across retries.
+    let presence_gate = match link {
+        Link::Internet { .. } => Some(Arc::new(Mutex::new(crate::relay::PresenceGate::new()))),
+        Link::Lan { .. } => None,
+    };
     loop {
-        match step_watch_retry(
-            session(ctx, link, name, brokers),
-            &mut ever_live,
-            &mut retries,
-        ) {
+        let (res, decision) = session(ctx, link, name, brokers, presence_gate.clone());
+        if let Some(decision) = decision {
+            // Recorded where 1.4 retry/wait will consume it, right before the
+            // existing retry step below; the step itself is unchanged in 1.3.
+            *ctx.presence_state.lock().unwrap() = Some(decision);
+        }
+        match step_watch_retry(res, &mut ever_live, &mut retries) {
             RetryStep::Stop => return,
             RetryStep::Wait(msg) => {
                 ctx.set(Phase::Connecting(msg));
@@ -331,32 +350,44 @@ pub(crate) fn end_phase(e: End, link: &Link) -> Phase {
     Phase::Ended { title, text }
 }
 
-/// Sends the offer body, returns the host's `res` JSON ({answer} or {error}).
+/// Sends the offer body, returns the host's `res` JSON ({answer} or {error})
+/// plus the presence gate for Internet links (`None` on LAN, which is
+/// untouched). The gate is begun with this attempt's fresh viewer id and fed
+/// by every broker thread; `session`/`run` keep feeding it with real media.
 pub(crate) fn signal(
     link: &Link,
     body: serde_json::Value,
     brokers: &[String],
-) -> Result<serde_json::Value> {
+    gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
+) -> Result<(
+    serde_json::Value,
+    Option<Arc<Mutex<crate::relay::PresenceGate>>>,
+)> {
     match link {
-        Link::Lan { addr, .. } => http_post(addr, "/offer", &body.to_string()),
+        Link::Lan { addr, .. } => Ok((http_post(addr, "/offer", &body.to_string())?, None)),
         Link::Internet { room, token } => {
             // Ask through every broker at once with ONE shared (vid, ts)
             // so the host deduplicates and never spawns duplicate peers; first reply wins.
+            // The vid is generated fresh here, so every attempt correlates anew.
             let (vid, ts) = crate::relay::new_viewer_id();
+            let gate =
+                gate.unwrap_or_else(|| Arc::new(Mutex::new(crate::relay::PresenceGate::new())));
+            gate.lock().unwrap().begin_attempt(&vid);
             let cancel = Arc::new(AtomicBool::new(false));
             let (tx, rx) = channel();
             for b in brokers {
-                let (tx, b, room, token, body, vid, cancel) = (
+                let (tx, b, room, token, body, vid, gate_thread, cancel) = (
                     tx.clone(),
                     b.clone(),
                     room.clone(),
                     token.clone(),
                     body.clone(),
                     vid.clone(),
+                    gate.clone(),
                     cancel.clone(),
                 );
                 std::thread::spawn(move || {
-                    let _ = tx.send(crate::relay::viewer_request_with_vid(
+                    let _ = tx.send(crate::relay::viewer_request_with_gate(
                         &b,
                         &room,
                         &token,
@@ -365,6 +396,7 @@ pub(crate) fn signal(
                         body,
                         Duration::from_secs(20),
                         Some(&cancel),
+                        gate_thread,
                     ));
                 });
             }
@@ -374,7 +406,7 @@ pub(crate) fn signal(
                 match r {
                     Ok(v) => {
                         cancel.store(true, Relaxed);
-                        return Ok(v["res"].clone());
+                        return Ok((v["res"].clone(), Some(gate)));
                     }
                     Err(e) => last = e,
                 }
@@ -418,12 +450,35 @@ fn http_post(addr: &str, path: &str, body: &str) -> Result<serde_json::Value> {
     Ok(serde_json::from_str(json)?)
 }
 
-/// One connection attempt. Err carries (why, was it live).
+/// One connection attempt (Err carries (why, was it live)) plus the presence
+/// classification it produced (`None` on LAN), computed from the shared gate
+/// after signaling/media so `watch_loop` can record it for 1.4.
 fn session(
     ctx: &Ctx,
     link: &Link,
     name: &str,
     brokers: &[String],
+    gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
+) -> (
+    std::result::Result<(), (End, bool)>,
+    Option<crate::relay::RoomDecision>,
+) {
+    let gate_for_decision = gate.clone();
+    let res = session_inner(ctx, link, name, brokers, gate);
+    let decision = gate_for_decision.map(|g| {
+        g.lock()
+            .unwrap()
+            .decision(crate::platform::clock::now_secs())
+    });
+    (res, decision)
+}
+
+fn session_inner(
+    ctx: &Ctx,
+    link: &Link,
+    name: &str,
+    brokers: &[String],
+    gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
 ) -> std::result::Result<(), (End, bool)> {
     let sig = |e: anyhow::Error| (End::Signal(format!("{e:#}")), false);
     let _timer = crate::prio::HighResTimer::acquire();
@@ -451,7 +506,7 @@ fn session(
         Link::Lan { token, .. } | Link::Internet { token, .. } => token,
     };
     let body = serde_json::json!({ "sdp": offer, "name": name, "t": token });
-    let res = signal(link, body, brokers).map_err(sig)?;
+    let (res, gate) = signal(link, body, brokers, gate).map_err(sig)?;
     if let Some(w) = res["wait"].as_str() {
         return Err((End::Wait(w.chars().take(80).collect()), false));
     }
@@ -468,9 +523,21 @@ fn session(
         return Err((End::Stopped, false));
     }
     ctx.set(Phase::Connecting("Abrindo conexão direta…".into()));
-    run(ctx, rtc, sockets, vmid, amid, local_v6, remote_v6)
+    run(ctx, rtc, sockets, vmid, amid, local_v6, remote_v6, gate)
 }
 
+fn note_gate_media(gate: &Option<Arc<Mutex<crate::relay::PresenceGate>>>, last: &mut Instant) {
+    if let Some(gate) = gate
+        && last.elapsed() >= Duration::from_secs(1)
+    {
+        gate.lock()
+            .unwrap()
+            .note_media(crate::platform::clock::now_secs());
+        *last = Instant::now();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run(
     ctx: &Ctx,
     mut rtc: str0m::Rtc,
@@ -479,6 +546,7 @@ fn run(
     amid: Mid,
     local_v6: bool,
     remote_v6: bool,
+    gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
 ) -> std::result::Result<(), (End, bool)> {
     let sockets: Vec<Arc<UdpSocket>> = sockets.into_iter().map(Arc::new).collect();
     let sock_map: Vec<(SocketAddr, Arc<UdpSocket>)> = sockets
@@ -530,6 +598,7 @@ fn run(
     let mut last_kf = Instant::now() - Duration::from_secs(10);
     let mut bytes = 0u64;
     let mut mark = Instant::now();
+    let mut last_gate_media = Instant::now() - Duration::from_secs(10);
     let result = loop {
         if ctx.stop.load(Relaxed) {
             rtc.disconnect();
@@ -565,6 +634,7 @@ fn run(
                         ctx.set(Phase::Live);
                     }
                     Event::MediaData(d) if d.mid == vmid => {
+                        note_gate_media(&gate, &mut last_gate_media);
                         bytes += d.data.len() as u64;
                         if !d.contiguous && !decoder_dead {
                             need_kf.store(true, Relaxed);
@@ -581,6 +651,7 @@ fn run(
                         }
                     }
                     Event::MediaData(d) if d.mid == amid => {
+                        note_gate_media(&gate, &mut last_gate_media);
                         bytes += d.data.len() as u64;
                         if let (Some(dec), Some(out)) = (opus.as_mut(), audio.as_ref()) {
                             if !d.contiguous

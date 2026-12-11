@@ -162,7 +162,7 @@ impl Default for AppConfig {
     }
 }
 
-fn path() -> Option<PathBuf> {
+pub(crate) fn path() -> Option<PathBuf> {
     Some(crate::platform::paths::config_dir().join("config.json"))
 }
 
@@ -328,7 +328,7 @@ impl AppConfig {
     /// under the write lock (a stale `AppConfig` picks up rotations made by
     /// others), generating and persisting it only when the disk has none.
     /// Dropping the returned acquisition releases the lease.
-    fn acquire_room_for_share_at(
+    pub(crate) fn acquire_room_for_share_at(
         &mut self,
         path: &std::path::Path,
     ) -> anyhow::Result<RoomAcquisition> {

@@ -7,13 +7,14 @@ use aes_gcm::aead::{Aead, AeadInOut, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
@@ -89,6 +90,16 @@ pub fn topic_host(room: &str) -> String {
 
 pub fn topic_viewer(room: &str, vid: &str) -> String {
     format!("instscreen/v1/{room}/v/{vid}")
+}
+
+/// Stable presence topic (the v2 signaling topics stay daily-rotating). The tag
+/// uses its own derivation domain, so it is opaque to broker observers and never
+/// equals (or reveals) the signal topic tag, the room id, or the token; sealed
+/// payloads bind this exact topic as AAD. Stability keeps a Will registered at
+/// CONNECT reachable by subscribers across any number of UTC midnights.
+pub(crate) fn topic_presence(token: &str) -> String {
+    let h = Sha256::digest(format!("instscreen-v2-presence:{token}").as_bytes());
+    format!("instscreen/v2/{}/p", hex(&h[..8]))
 }
 
 // ---------- crypto (sealed broker envelopes; AAD binds the v2 topic) ----------
@@ -207,6 +218,767 @@ pub fn open_aad(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
     Cipher::new(key).open_aad(aad, sealed)
 }
 
+// ---------- room presence (decision gate + sealed notices) ----------
+
+/// Lifetime of one sealed presence hint. The host renews the same revision well
+/// inside this window, so a dropped host (or broker) lets the hint expire on its
+/// own while renewed hints stay valid.
+pub(crate) const PRESENCE_TTL_SECS: u64 = 60;
+const PRESENCE_RENEW_AFTER: Duration = Duration::from_secs(20);
+/// Media arriving this recently still counts as flowing for gate decisions.
+const PRESENCE_MEDIA_TTL_SECS: u64 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresenceKind {
+    Online,
+    Live,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PresenceNotice {
+    pub instance: String,
+    pub connection: u64,
+    pub revision: u64,
+    pub kind: PresenceKind,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoomDecision {
+    Waiting,
+    Attempt,
+    Live,
+}
+
+fn presence_kind_str(kind: PresenceKind) -> &'static str {
+    match kind {
+        PresenceKind::Online => "online",
+        PresenceKind::Live => "live",
+    }
+}
+
+fn presence_kind_parse(s: &str) -> Option<PresenceKind> {
+    match s {
+        "online" => Some(PresenceKind::Online),
+        "live" => Some(PresenceKind::Live),
+        _ => None,
+    }
+}
+
+/// Epoch encoded at the front of host-generated instance ids
+/// (`<epoch-nanos:020>-<random:016x>`). Other ids (synthetic tests) have epoch 0
+/// and order by revision alone. Election never uses arrival order: a newer
+/// epoch wins even though the newer instance's revision counter restarted.
+fn presence_instance_epoch(instance: &str) -> u64 {
+    let Some((epoch, rand)) = instance.split_once('-') else {
+        return 0;
+    };
+    if epoch.len() != 20
+        || rand.len() != 16
+        || !epoch.bytes().all(|b| b.is_ascii_digit())
+        || !rand.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return 0;
+    }
+    epoch.parse().unwrap_or(0)
+}
+
+fn presence_order_key(notice: &PresenceNotice) -> (u64, u64, String) {
+    (
+        presence_instance_epoch(&notice.instance),
+        notice.revision,
+        notice.instance.clone(),
+    )
+}
+
+/// Fresh host instance identity: its start epoch (sortable) plus a random suffix.
+/// It only ever travels inside AEAD-sealed presence payloads.
+pub(crate) fn new_presence_instance() -> String {
+    let epoch_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    format!("{epoch_nanos:020}-{:016x}", rand::random::<u64>())
+}
+
+/// One broker's retained/live hint. Hints only ever prompt an attempt.
+struct PresenceSource {
+    order_key: (u64, u64, String),
+    connection: u64,
+    kind: PresenceKind,
+    expires_at: u64,
+}
+
+/// An authenticated response proof for the current attempt, kept apart from
+/// hints: it has its own source and expiry, is never migrated between brokers
+/// or connections, and is never renewed by a retained announcement.
+struct PresenceProof {
+    order_key: (u64, u64, String),
+    connection: u64,
+    expires_at: u64,
+}
+
+/// Bound on LWT/graceful-offline tombstones kept per gate.
+const MAX_PRESENCE_TOMBSTONES: usize = 128;
+
+/// Per-broker presence policy for one fixed room. Retained/live announcements are
+/// only hints; only a fresh, AEAD-proven response correlated to the current
+/// attempt confirms `Live`. Revision marks host-issued state changes (renewals
+/// reuse it with a later expiry), connection is a per-broker generation, and
+/// expiry is evaluated independently at decision time. Media still arriving is
+/// never ended by an MQTT hint.
+pub(crate) struct PresenceGate {
+    attempt: Option<String>,
+    hints: BTreeMap<String, PresenceSource>,
+    proofs: BTreeMap<String, PresenceProof>,
+    generations: BTreeMap<(String, String), u64>,
+    instance_revisions: BTreeMap<String, u64>,
+    dead: HashSet<(String, String, u64)>,
+    dead_queue: VecDeque<(String, String, u64)>,
+    best: Option<(u64, u64, String)>,
+    last_media: Option<u64>,
+}
+
+impl PresenceGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            attempt: None,
+            hints: BTreeMap::new(),
+            proofs: BTreeMap::new(),
+            generations: BTreeMap::new(),
+            instance_revisions: BTreeMap::new(),
+            dead: HashSet::new(),
+            dead_queue: VecDeque::new(),
+            best: None,
+            last_media: None,
+        }
+    }
+
+    pub(crate) fn begin_attempt(&mut self, attempt: &str) {
+        self.attempt = Some(attempt.to_string());
+        self.last_media = None;
+        // Proofs belong to one attempt; hints may inform the next attempt.
+        self.proofs.clear();
+    }
+
+    pub(crate) fn note_retained(&mut self, broker: &str, notice: &PresenceNotice, now: u64) {
+        self.note_notice(broker, notice, now, false);
+    }
+
+    pub(crate) fn note_lwt(
+        &mut self,
+        broker: &str,
+        instance: &str,
+        connection: u64,
+        _revision: u64,
+        _now: u64,
+    ) {
+        // Strictly scoped: only the hint/proof whose (broker, instance,
+        // connection) matches are removed, and this generation is tombstoned
+        // on that broker so it can never revive. A Will never promotes the
+        // global ordering, never clears another broker's hint, and never
+        // invalidates another broker's proof. Its revision/expiry were frozen
+        // at CONNECT, so neither is consulted.
+        let triple = (broker.to_string(), instance.to_string(), connection);
+        if self.dead.insert(triple.clone()) {
+            self.dead_queue.push_back(triple);
+            while self.dead_queue.len() > MAX_PRESENCE_TOMBSTONES {
+                if let Some(old) = self.dead_queue.pop_front() {
+                    self.dead.remove(&old);
+                }
+            }
+        }
+        if self
+            .hints
+            .get(broker)
+            .is_some_and(|s| s.order_key.2 == instance && s.connection == connection)
+        {
+            self.hints.remove(broker);
+        }
+        if self
+            .proofs
+            .get(broker)
+            .is_some_and(|p| p.order_key.2 == instance && p.connection == connection)
+        {
+            self.proofs.remove(broker);
+        }
+    }
+
+    pub(crate) fn note_response(
+        &mut self,
+        broker: &str,
+        attempt: &str,
+        notice: &PresenceNotice,
+        now: u64,
+    ) {
+        if self.attempt.as_deref() != Some(attempt) {
+            return;
+        }
+        let confirmed = notice.kind == PresenceKind::Live;
+        self.note_notice(broker, notice, now, confirmed);
+    }
+
+    pub(crate) fn note_media(&mut self, now: u64) {
+        self.last_media = Some(self.last_media.map_or(now, |t| t.max(now)));
+    }
+
+    pub(crate) fn decision(&self, now: u64) -> RoomDecision {
+        if self
+            .last_media
+            .is_some_and(|t| now.saturating_sub(t) <= PRESENCE_MEDIA_TTL_SECS)
+        {
+            return RoomDecision::Live;
+        }
+        // A still-valid authenticated proof for this attempt confirms Live on
+        // its own validity, whatever divergent hints arrived meanwhile.
+        if self.proofs.values().any(|p| now <= p.expires_at) {
+            return RoomDecision::Live;
+        }
+        let mut live_hint = false;
+        for source in self.hints.values() {
+            if now > source.expires_at || source.kind != PresenceKind::Live {
+                continue;
+            }
+            live_hint = true;
+        }
+        if live_hint {
+            RoomDecision::Attempt
+        } else {
+            RoomDecision::Waiting
+        }
+    }
+
+    fn note_notice(&mut self, broker: &str, notice: &PresenceNotice, now: u64, confirmed: bool) {
+        if now > notice.expires_at {
+            return;
+        }
+        let gen_key = (broker.to_string(), notice.instance.clone());
+        if self
+            .dead
+            .contains(&(gen_key.0.clone(), gen_key.1.clone(), notice.connection))
+        {
+            return;
+        }
+        // Connection generations are monotonic per (broker, instance): a delayed
+        // announcement from an earlier generation can neither reassociate a
+        // hint/proof nor resurrect that generation.
+        if self
+            .generations
+            .get(&gen_key)
+            .is_some_and(|&g| notice.connection < g)
+        {
+            return;
+        }
+        let key = presence_order_key(notice);
+        // Revisions are monotonic within one instance: a delayed notice from
+        // this same instance cannot go below the highest revision already
+        // accepted for it (as hint or proof, on any broker).
+        if self
+            .instance_revisions
+            .get(&notice.instance)
+            .is_some_and(|&r| notice.revision < r)
+        {
+            return;
+        }
+        // Hints obey the global ordering watermark (a newer instance retires
+        // older hints). A corroborated response does not: a fresh response
+        // from another instance confirms even below that watermark, while
+        // the same-instance check above still bars stale responses.
+        let below_best = self.best.as_ref().is_some_and(|best| key < *best);
+        if below_best && !confirmed {
+            return;
+        }
+        if confirmed && self.proofs.get(broker).is_some_and(|p| p.order_key > key) {
+            return;
+        }
+        if !below_best && self.best.as_ref() != Some(&key) {
+            self.best = Some(key.clone());
+            // Advancing the ordering retires older hints only; proofs already
+            // obtained for this attempt are separate and survive.
+            self.hints.retain(|_, source| source.order_key >= key);
+        }
+        self.instance_revisions
+            .insert(notice.instance.clone(), notice.revision);
+        let prev_generation = self.generations.insert(gen_key.clone(), notice.connection);
+        if prev_generation.is_some_and(|g| notice.connection > g) {
+            self.prune_dead_before(broker, &gen_key.1, notice.connection);
+        }
+        // Update this broker's hint (renewals extend only the hint), unless
+        // this is a below-watermark proof, which must not displace the
+        // hint ordering established by the retained announcements.
+        if !below_best {
+            if let Some(source) = self.hints.get_mut(broker) {
+                source.connection = notice.connection;
+                source.kind = notice.kind;
+                if notice.expires_at > source.expires_at {
+                    source.expires_at = notice.expires_at;
+                }
+            } else {
+                self.hints.insert(
+                    broker.to_string(),
+                    PresenceSource {
+                        order_key: key.clone(),
+                        connection: notice.connection,
+                        kind: notice.kind,
+                        expires_at: notice.expires_at,
+                    },
+                );
+            }
+        }
+        if confirmed {
+            // Store/refresh the proof for this broker only, under its own
+            // validity. A duplicate from the same source may extend it; a
+            // newer generation/revision replaces it wholesale.
+            let expires_at = match self.proofs.get(broker) {
+                Some(p) if p.order_key == key && p.connection == notice.connection => {
+                    p.expires_at.max(notice.expires_at)
+                }
+                _ => notice.expires_at,
+            };
+            self.proofs.insert(
+                broker.to_string(),
+                PresenceProof {
+                    order_key: key,
+                    connection: notice.connection,
+                    expires_at,
+                },
+            );
+        }
+    }
+
+    fn prune_dead_before(&mut self, broker: &str, instance: &str, connection: u64) {
+        self.dead
+            .retain(|(b, i, c)| !(b == broker && i == instance && *c < connection));
+        self.dead_queue = self
+            .dead_queue
+            .drain(..)
+            .filter(|(b, i, c)| !(b == broker && i == instance && *c < connection))
+            .collect();
+    }
+}
+
+impl Default for PresenceGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn presence_notice_from_fields(
+    instance: &str,
+    connection: u64,
+    revision: u64,
+    kind: &str,
+    expires_at: u64,
+) -> Option<PresenceNotice> {
+    if instance.is_empty() || instance.len() > 128 || instance.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(PresenceNotice {
+        instance: instance.to_string(),
+        connection,
+        revision,
+        kind: presence_kind_parse(kind)?,
+        expires_at,
+    })
+}
+
+/// Seals a presence notice (announcement or Will payload) with the presence topic
+/// itself as AAD. Tokens and room ids never appear on the broker.
+pub(crate) fn seal_presence_notice(
+    key: &[u8; 32],
+    topic: &str,
+    notice: &PresenceNotice,
+    will: bool,
+) -> Vec<u8> {
+    seal_presence_wire(key, topic, notice, will, false)
+}
+
+/// Seals a graceful-offline event scoped to one (instance, connection): on
+/// normal shutdown the host publishes this instead of clearing the topic, so
+/// a successor publisher on the same stable topic is never erased.
+pub(crate) fn seal_presence_offline(
+    key: &[u8; 32],
+    topic: &str,
+    notice: &PresenceNotice,
+) -> Vec<u8> {
+    seal_presence_wire(key, topic, notice, false, true)
+}
+
+fn seal_presence_wire(
+    key: &[u8; 32],
+    topic: &str,
+    notice: &PresenceNotice,
+    will: bool,
+    offline: bool,
+) -> Vec<u8> {
+    let plain = serde_json::json!({
+        "i": notice.instance,
+        "c": notice.connection,
+        "r": notice.revision,
+        "k": presence_kind_str(notice.kind),
+        "e": notice.expires_at,
+        "w": will,
+        "off": offline,
+    });
+    seal_aad(key, topic.as_bytes(), plain.to_string().as_bytes())
+}
+
+pub(crate) fn open_presence_notice(
+    key: &[u8; 32],
+    topic: &str,
+    payload: &[u8],
+) -> Option<(PresenceNotice, bool, bool)> {
+    let plain = open_aad(key, topic.as_bytes(), payload)?;
+    let v: serde_json::Value = serde_json::from_slice(&plain).ok()?;
+    let notice = presence_notice_from_fields(
+        v.get("i")?.as_str()?,
+        v.get("c")?.as_u64()?,
+        v.get("r")?.as_u64()?,
+        v.get("k")?.as_str()?,
+        v.get("e")?.as_u64()?,
+    )?;
+    let will = v.get("w").and_then(|w| w.as_bool()).unwrap_or(false);
+    let offline = v.get("off").and_then(|o| o.as_bool()).unwrap_or(false);
+    Some((notice, will, offline))
+}
+
+/// Extracts the presence proof attached to a v2 response envelope. It is only
+/// accepted when it echoes this attempt's viewer id and the envelope's own
+/// timestamp; the exact reply-topic AAD was already verified by the caller.
+pub(crate) fn presence_notice_from_response(
+    envelope: &serde_json::Value,
+    vid: &str,
+) -> Option<PresenceNotice> {
+    let p = envelope.get("presence")?;
+    if p.get("v")?.as_str()? != vid || p.get("ts")?.as_u64()? != envelope.get("ts")?.as_u64()? {
+        return None;
+    }
+    presence_notice_from_fields(
+        p.get("i")?.as_str()?,
+        p.get("c")?.as_u64()?,
+        p.get("r")?.as_u64()?,
+        p.get("k")?.as_str()?,
+        p.get("e")?.as_u64()?,
+    )
+}
+
+/// Host-side presence state shared by every broker thread of one `Relay`. The
+/// host loops publish/renew it, so integrations only flip the kind (e.g.
+/// `Online` while the app is open without a capture) instead of running a
+/// parallel announcement loop. Revision advances only on a change.
+#[derive(Clone)]
+pub(crate) struct PresenceHandle {
+    shared: Arc<Mutex<PresenceShared>>,
+}
+
+struct PresenceShared {
+    instance: String,
+    kind: PresenceKind,
+    revision: u64,
+}
+
+impl PresenceHandle {
+    pub(crate) fn new(instance: String, kind: PresenceKind) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(PresenceShared {
+                instance,
+                kind,
+                revision: 1,
+            })),
+        }
+    }
+
+    pub(crate) fn set_kind(&self, kind: PresenceKind) {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.kind != kind {
+            shared.kind = kind;
+            shared.revision = shared.revision.saturating_add(1);
+        }
+    }
+
+    fn snapshot(&self) -> (String, PresenceKind, u64) {
+        let shared = self.shared.lock().unwrap();
+        (shared.instance.clone(), shared.kind, shared.revision)
+    }
+}
+
+// ---------- simulated MQTT broker for tests (loopback WebSocket) ----------
+
+/// Test-only in-process MQTT broker over loopback WebSocket: echoes the
+/// `mqtt` subprotocol, answers CONNECT/SUBSCRIBE/PINGREQ with the MQTT
+/// decoder already in this module, records every PUBLISH with its RETAIN
+/// flag and the Will registered at CONNECT, and suppresses that Will
+/// after DISCONNECT (publishing it only on abrupt drop). It does not
+/// route between clients: tests read the recorded/retained publishes
+/// directly. No internet, GPU or display is involved.
+#[cfg(test)]
+pub(crate) mod simulated_broker {
+    use super::*;
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct RecordedPublish {
+        pub topic: String,
+        pub payload: Vec<u8>,
+        #[allow(dead_code)]
+        pub retain: bool,
+    }
+
+    struct BrokerState {
+        recorded: Mutex<Vec<RecordedPublish>>,
+        retained: Mutex<BTreeMap<String, Vec<u8>>>,
+        // Shutdown clones of every accepted socket, closed on Drop.
+        clients: Mutex<Vec<TcpStream>>,
+        registered_wills: Mutex<Vec<(String, Vec<u8>, bool)>>,
+        connects: AtomicUsize,
+        disconnects: AtomicUsize,
+    }
+
+    pub(crate) struct SimulatedBroker {
+        url: String,
+        state: Arc<BrokerState>,
+        stop: Arc<AtomicBool>,
+        accept_thread: Option<JoinHandle<()>>,
+    }
+
+    fn read_mqtt_str(body: &[u8], pos: &mut usize) -> Option<String> {
+        let len = u16::from_be_bytes([*body.get(*pos)?, *body.get(*pos + 1)?]) as usize;
+        *pos += 2;
+        let raw = body.get(*pos..*pos + len)?;
+        *pos += len;
+        String::from_utf8(raw.to_vec()).ok()
+    }
+
+    fn record_publish(state: &BrokerState, topic: &str, payload: &[u8], retain: bool) {
+        state.recorded.lock().unwrap().push(RecordedPublish {
+            topic: topic.to_string(),
+            payload: payload.to_vec(),
+            retain,
+        });
+        if retain {
+            let mut retained = state.retained.lock().unwrap();
+            if payload.is_empty() {
+                retained.remove(topic);
+            } else {
+                retained.insert(topic.to_string(), payload.to_vec());
+            }
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn echo_mqtt_subprotocol(
+        request: &tungstenite::http::Request<()>,
+        mut response: tungstenite::http::Response<()>,
+    ) -> std::result::Result<
+        tungstenite::http::Response<()>,
+        tungstenite::http::Response<Option<String>>,
+    > {
+        if let Some(protocol) = request.headers().get("Sec-WebSocket-Protocol") {
+            response
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", protocol.clone());
+        }
+        Ok(response)
+    }
+
+    /// Returns true when the connection must close (DISCONNECT received).
+    fn handle_packet(
+        state: &BrokerState,
+        will: &mut Option<(String, Vec<u8>, bool)>,
+        ws: &mut WebSocket<TcpStream>,
+        ty: u8,
+        flags: u8,
+        body: &[u8],
+    ) -> bool {
+        match ty {
+            1 => {
+                // CONNECT: parse the Will (topic + payload) registered here.
+                let mut pos = 10;
+                let _client_id = read_mqtt_str(body, &mut pos);
+                let connect_flags = body.get(7).copied().unwrap_or(0);
+                if connect_flags & 0x04 != 0 {
+                    let will_retain = connect_flags & 0x20 != 0;
+                    let will_topic = read_mqtt_str(body, &mut pos);
+                    let will_payload = body.get(pos..pos + 2).and_then(|len| {
+                        let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+                        body.get(pos + 2..pos + 2 + len).map(|p| p.to_vec())
+                    });
+                    if let (Some(topic), Some(payload)) = (will_topic, will_payload) {
+                        *will = Some((topic.clone(), payload.clone(), will_retain));
+                        state
+                            .registered_wills
+                            .lock()
+                            .unwrap()
+                            .push((topic, payload, will_retain));
+                    }
+                }
+                state.connects.fetch_add(1, Ordering::Relaxed);
+                let _ = ws.send(Message::binary(vec![0x20, 0x02, 0x00, 0x00])); // CONNACK
+                false
+            }
+            8 => {
+                // SUBSCRIBE: echo the packet id in a SUBACK (topics are not
+                // tracked; tests read recorded publishes directly).
+                let pid = [
+                    body.first().copied().unwrap_or(0),
+                    body.get(1).copied().unwrap_or(0),
+                ];
+                let _ = ws.send(Message::binary(vec![0x90, 0x03, pid[0], pid[1], 0x00]));
+                false
+            }
+            3 => {
+                if let Some((topic, payload)) = mqtt_parse_publish(flags, body) {
+                    record_publish(state, &topic, &payload, flags & 1 != 0);
+                }
+                false
+            }
+            12 => {
+                let _ = ws.send(Message::binary(vec![0xD0, 0x00])); // PINGRESP
+                false
+            }
+            14 => {
+                state.disconnects.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn client_thread(state: Arc<BrokerState>, stream: TcpStream) {
+        // The accept loop polls a nonblocking listener; accepted sockets
+        // inherit that mode on Windows, which would make every later read
+        // fail with WouldBlock. The broker session itself blocks.
+        let _ = stream.set_nonblocking(false);
+        if let Ok(socket) = stream.try_clone() {
+            state.clients.lock().unwrap().push(socket);
+        }
+        let Ok(mut ws) = tungstenite::accept_hdr(stream, echo_mqtt_subprotocol) else {
+            return;
+        };
+        let mut will: Option<(String, Vec<u8>, bool)> = None;
+        let mut graceful = false;
+        let mut buf = Vec::new();
+        'read: loop {
+            match ws.read() {
+                Ok(Message::Binary(bytes)) => {
+                    buf.extend_from_slice(&bytes);
+                    while let Some((ty, flags, body)) = mqtt_next(&mut buf) {
+                        if handle_packet(&state, &mut will, &mut ws, ty, flags, &body) {
+                            graceful = true;
+                            break 'read;
+                        }
+                    }
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = ws.send(Message::Pong(payload));
+                }
+                Ok(Message::Pong(_)) => {}
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        if !graceful && let Some((topic, payload, retain)) = will {
+            record_publish(&state, &topic, &payload, retain);
+        }
+    }
+
+    impl SimulatedBroker {
+        pub(crate) fn start() -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind simulated broker");
+            let port = listener.local_addr().unwrap().port();
+            let state = Arc::new(BrokerState {
+                recorded: Mutex::new(Vec::new()),
+                retained: Mutex::new(BTreeMap::new()),
+                clients: Mutex::new(Vec::new()),
+                registered_wills: Mutex::new(Vec::new()),
+                connects: AtomicUsize::new(0),
+                disconnects: AtomicUsize::new(0),
+            });
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_state = state.clone();
+            let thread_stop = stop.clone();
+            let accept_thread = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let s = thread_state.clone();
+                            std::thread::spawn(move || client_thread(s, stream));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url: format!("ws://127.0.0.1:{port}/mqtt"),
+                state,
+                stop,
+                accept_thread: Some(accept_thread),
+            }
+        }
+
+        pub(crate) fn url(&self) -> String {
+            self.url.clone()
+        }
+
+        pub(crate) fn recorded(&self) -> Vec<RecordedPublish> {
+            self.state.recorded.lock().unwrap().clone()
+        }
+
+        pub(crate) fn retained(&self, topic: &str) -> Option<Vec<u8>> {
+            self.state.retained.lock().unwrap().get(topic).cloned()
+        }
+
+        pub(crate) fn registered_wills(&self) -> Vec<(String, Vec<u8>, bool)> {
+            self.state.registered_wills.lock().unwrap().clone()
+        }
+
+        pub(crate) fn connect_count(&self) -> usize {
+            self.state.connects.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn disconnect_count(&self) -> usize {
+            self.state.disconnects.load(Ordering::Relaxed)
+        }
+
+        /// Polls `predicate` for up to 2s (short loopback bound, no network waits).
+        pub(crate) fn wait_for(&self, description: &str, mut predicate: impl FnMut(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if predicate(self) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("broker MQTT simulado: tempo esgotado aguardando {description}");
+        }
+    }
+
+    impl Drop for SimulatedBroker {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.accept_thread.take() {
+                let _ = t.join();
+            }
+            for socket in self.state.clients.lock().unwrap().iter() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Decrypts a recorded presence payload with a fictitious token.
+    pub(crate) fn presence_notice_for(
+        token: &str,
+        payload: &[u8],
+    ) -> Option<(PresenceNotice, bool, bool)> {
+        open_presence_notice(&key_for(token), &topic_presence(token), payload)
+    }
+}
+
 // ---------- minimal MQTT 3.1.1 ----------
 
 fn put_len(out: &mut Vec<u8>, mut n: usize) {
@@ -235,14 +1007,51 @@ fn packet(header: u8, body: Vec<u8>) -> Vec<u8> {
     p
 }
 
-pub fn mqtt_connect(client_id: &str, keepalive: u16) -> Vec<u8> {
+fn mqtt_connect_packet(
+    client_id: &str,
+    keepalive: u16,
+    will: Option<(&str, &[u8], bool)>,
+) -> Vec<u8> {
     let mut b = Vec::new();
     put_str(&mut b, "MQTT");
     b.push(4); // protocol level 3.1.1
-    b.push(0x02); // clean session
+    let mut flags = 0x02; // clean session
+    if let Some((_, _, will_retain)) = will {
+        flags |= 0x04; // Will flag, QoS 0
+        if will_retain {
+            flags |= 0x20;
+        }
+    }
+    b.push(flags);
     b.extend_from_slice(&keepalive.to_be_bytes());
     put_str(&mut b, client_id);
+    if let Some((will_topic, will_payload, _)) = will {
+        put_str(&mut b, will_topic);
+        // MQTT 3.1.1 §3.1.3.3: Will Message length (u16 BE) before the bytes.
+        // Internal payloads are short; fail loudly instead of truncating.
+        let will_len = u16::try_from(will_payload.len()).expect("Will Message excede u16");
+        b.extend_from_slice(&will_len.to_be_bytes());
+        b.extend_from_slice(will_payload);
+    }
     packet(0x10, b)
+}
+
+pub fn mqtt_connect(client_id: &str, keepalive: u16) -> Vec<u8> {
+    mqtt_connect_packet(client_id, keepalive, None)
+}
+
+pub fn mqtt_connect_with_will(
+    client_id: &str,
+    keepalive: u16,
+    will_topic: &str,
+    will_payload: &[u8],
+    will_retain: bool,
+) -> Vec<u8> {
+    mqtt_connect_packet(
+        client_id,
+        keepalive,
+        Some((will_topic, will_payload, will_retain)),
+    )
 }
 
 pub fn mqtt_subscribe(id: u16, topic: &str) -> Vec<u8> {
@@ -252,11 +1061,19 @@ pub fn mqtt_subscribe(id: u16, topic: &str) -> Vec<u8> {
     packet(0x82, b)
 }
 
-pub fn mqtt_publish(topic: &str, payload: &[u8]) -> Vec<u8> {
+fn mqtt_publish_packet(header: u8, topic: &str, payload: &[u8]) -> Vec<u8> {
     let mut b = Vec::new();
     put_str(&mut b, topic);
     b.extend_from_slice(payload);
-    packet(0x30, b)
+    packet(header, b)
+}
+
+pub fn mqtt_publish(topic: &str, payload: &[u8]) -> Vec<u8> {
+    mqtt_publish_packet(0x30, topic, payload)
+}
+
+pub fn mqtt_publish_retained(topic: &str, payload: &[u8]) -> Vec<u8> {
+    mqtt_publish_packet(0x31, topic, payload)
 }
 
 /// Pops one complete MQTT packet from `buf`: (type, flags, body).
@@ -303,10 +1120,21 @@ type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 struct Conn {
     ws: Ws,
     buf: Vec<u8>,
+    // Complete packets read while waiting for SUBACKs (e.g. retained presence),
+    // delivered in order by `read_packet` once the connection is open.
+    pending: VecDeque<(u8, u8, Vec<u8>)>,
 }
 
 impl Conn {
     fn open(url: &str, topics: &[String]) -> Result<Self> {
+        Self::open_with_will(url, topics, None)
+    }
+
+    fn open_with_will(
+        url: &str,
+        topics: &[String],
+        will: Option<(&str, &[u8], bool)>,
+    ) -> Result<Self> {
         let mut req = tungstenite::client::IntoClientRequest::into_client_request(url)?;
         req.headers_mut()
             .insert("Sec-WebSocket-Protocol", "mqtt".parse()?);
@@ -344,12 +1172,19 @@ impl Conn {
             tungstenite::client_tls(req, tcp).map_err(|e| anyhow!("conectar {url}: {e}"))?;
         set_timeout(&ws, Some(Duration::from_secs(5)));
         let id = format!("is-{:016x}", rand::random::<u64>());
-        ws.send(Message::binary(mqtt_connect(&id, 30)))?;
+        let connect = match will {
+            Some((will_topic, will_payload, will_retain)) => {
+                mqtt_connect_with_will(&id, 30, will_topic, will_payload, will_retain)
+            }
+            None => mqtt_connect(&id, 30),
+        };
+        ws.send(Message::binary(connect))?;
         let mut c = Conn {
             ws,
             buf: Vec::new(),
+            pending: VecDeque::new(),
         };
-        match c.read_packet()? {
+        match c.read_packet_raw()? {
             Some((2, _, body)) if body.get(1) == Some(&0) => {}
             other => bail!("CONNACK inesperado: {other:?}"),
         }
@@ -359,14 +1194,17 @@ impl Conn {
             // Wait for SUBACK (type 9) so callers never race SUBSCRIBE vs PUBLISH.
             let sub_deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < sub_deadline {
-                match c.read_packet()? {
+                match c.read_packet_raw()? {
                     Some((9, _, body)) if body.len() >= 3 && body[0..2] == pid.to_be_bytes() => {
                         if body[2] == 0x80 {
                             bail!("SUBSCRIBE recusado pelo broker");
                         }
                         break;
                     }
-                    Some(_) => continue,
+                    Some(pkt) => {
+                        c.pending.push_back(pkt);
+                        continue;
+                    }
                     None => bail!("tempo esgotado aguardando SUBACK"),
                 }
             }
@@ -375,8 +1213,15 @@ impl Conn {
         Ok(c)
     }
 
-    /// Ok(None) on read timeout.
+    /// Ok(None) on read timeout. Packets queued during `open` come first, in order.
     fn read_packet(&mut self) -> Result<Option<(u8, u8, Vec<u8>)>> {
+        if let Some(pkt) = self.pending.pop_front() {
+            return Ok(Some(pkt));
+        }
+        self.read_packet_raw()
+    }
+
+    fn read_packet_raw(&mut self) -> Result<Option<(u8, u8, Vec<u8>)>> {
         loop {
             if let Some(p) = mqtt_next(&mut self.buf) {
                 return Ok(Some(p));
@@ -422,72 +1267,127 @@ pub struct Relay {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     pub connected: Arc<Mutex<Vec<bool>>>,
+    presence: PresenceHandle,
+    handler: Arc<Mutex<Option<Handler>>>,
 }
 
 impl Relay {
+    /// Presence state of this publisher: flipping the kind reuses these same
+    /// host loops, which publish/renew the new revision on every broker.
+    pub(crate) fn presence(&self) -> PresenceHandle {
+        self.presence.clone()
+    }
+
     pub fn start(cfg: RelayConfig, room: &Room, handler: Handler) -> Result<Self> {
+        // A relay started for a live session announces `Live` with its handler.
+        Self::start_inner(cfg, room, PresenceKind::Live, Some(handler))
+    }
+
+    /// Publisher without a capture yet (the GUI owner idling in `Online`):
+    /// announces `initial` on every broker and admits nothing until
+    /// `set_handler` installs the capture handler.
+    pub(crate) fn start_with_presence(
+        cfg: RelayConfig,
+        room: &Room,
+        initial: PresenceKind,
+    ) -> Result<Self> {
+        Self::start_inner(cfg, room, initial, None)
+    }
+
+    /// Installs (or, with `None`, removes) the capture handler. Only the slot
+    /// is locked, and only to swap the `Arc`; the host loops clone it out
+    /// before calling, so the lock is never held during `handle_offer`.
+    pub(crate) fn set_handler(&self, handler: Option<Handler>) {
+        *self.handler.lock().unwrap() = handler;
+    }
+
+    fn start_inner(
+        cfg: RelayConfig,
+        room: &Room,
+        initial: PresenceKind,
+        handler: Option<Handler>,
+    ) -> Result<Self> {
         if cfg.brokers.is_empty() {
             bail!("nenhum broker configurado");
         }
         let stop = Arc::new(AtomicBool::new(false));
         let key = key_for(&room.token);
         let connected = Arc::new(Mutex::new(vec![false; cfg.brokers.len()]));
+        let presence = PresenceHandle::new(new_presence_instance(), initial);
+        let handler_slot = Arc::new(Mutex::new(handler));
         // Offers can arrive through several brokers at once; answer each viewer only once.
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let mut threads = Vec::new();
         for (i, url) in cfg.brokers.iter().enumerate() {
-            let (url, stop, handler, connected, seen) = (
+            let (url, thread_stop, handler, connected, seen, presence) = (
                 url.clone(),
                 stop.clone(),
-                handler.clone(),
+                handler_slot.clone(),
                 connected.clone(),
                 seen.clone(),
+                presence.clone(),
             );
             let room_id = room.id.clone();
             let token = room.token.clone();
-            threads.push(
-                std::thread::Builder::new()
-                    .name("instscreen-relay".into())
-                    .spawn(move || {
-                        let mut backoff = Duration::from_secs(1);
-                        while !stop.load(Relaxed) {
-                            let started = Instant::now();
-                            let was_ok = AtomicBool::new(false);
-                            let r = host_loop(
-                                &url,
-                                &room_id,
-                                &token,
-                                &key,
-                                &handler,
-                                &stop,
-                                &seen,
-                                &|ok| {
-                                    if ok {
-                                        was_ok.store(true, Relaxed);
-                                    }
-                                    connected.lock().unwrap()[i] = ok
-                                },
-                            );
-                            connected.lock().unwrap()[i] = false;
-                            if was_ok.load(Relaxed) && started.elapsed() > Duration::from_secs(15) {
-                                backoff = Duration::from_secs(1);
-                            }
-                            if let Err(e) = r {
-                                eprintln!("[relay] {url}: {e:#}");
-                            }
-                            let until = Instant::now() + backoff;
-                            while Instant::now() < until && !stop.load(Relaxed) {
-                                std::thread::sleep(Duration::from_millis(100));
-                            }
-                            backoff = (backoff * 2).min(Duration::from_secs(30));
+            let spawned = std::thread::Builder::new()
+                .name("instscreen-relay".into())
+                .spawn(move || {
+                    let mut backoff = Duration::from_secs(1);
+                    let mut conn_generation = 0u64;
+                    while !thread_stop.load(Relaxed) {
+                        let started = Instant::now();
+                        let was_ok = AtomicBool::new(false);
+                        conn_generation = conn_generation.saturating_add(1);
+                        let r = host_loop(
+                            &url,
+                            &room_id,
+                            &token,
+                            &key,
+                            &handler,
+                            &thread_stop,
+                            &seen,
+                            &presence,
+                            conn_generation,
+                            &|ok| {
+                                if ok {
+                                    was_ok.store(true, Relaxed);
+                                }
+                                connected.lock().unwrap()[i] = ok
+                            },
+                        );
+                        connected.lock().unwrap()[i] = false;
+                        if was_ok.load(Relaxed) && started.elapsed() > Duration::from_secs(15) {
+                            backoff = Duration::from_secs(1);
                         }
-                    })?,
-            );
+                        if let Err(e) = r {
+                            eprintln!("[relay] {url}: {e:#}");
+                        }
+                        let until = Instant::now() + backoff;
+                        while Instant::now() < until && !thread_stop.load(Relaxed) {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                    }
+                });
+            match spawned {
+                Ok(handle) => threads.push(handle),
+                Err(e) => {
+                    // Never leave already-spawned broker threads orphaned on
+                    // the shared stop flag nobody will ever set again.
+                    stop.store(true, Relaxed);
+                    for t in threads.drain(..) {
+                        let _ = t.join();
+                    }
+                    return Err(e.into());
+                }
+            }
         }
         Ok(Self {
             stop,
             threads,
             connected,
+            presence,
+            handler: handler_slot,
         })
     }
 }
@@ -507,9 +1407,11 @@ fn host_loop(
     room: &str,
     token: &str,
     key: &[u8; 32],
-    handler: &Handler,
+    handler: &Mutex<Option<Handler>>,
     stop: &AtomicBool,
     seen: &Mutex<Vec<String>>,
+    presence: &PresenceHandle,
+    connection_generation: u64,
     set_connected: &dyn Fn(bool),
 ) -> Result<()> {
     let mut sub_day = utc_day(now_secs());
@@ -521,11 +1423,27 @@ fn host_loop(
         topic_host_v2(token, sub_day.saturating_sub(1)),
         topic_host(room),
     ];
-    let mut c = Conn::open(url, &topics)?;
+    // Last Will prepared at CONNECT: sealed for this connection's generation
+    // with the presence snapshot/revision as of now. Later renewals and state
+    // changes on this connection reuse the same generation; viewers accept
+    // this Will for that generation regardless of its frozen revision/expiry.
+    let will_topic = topic_presence(token);
+    let (will_instance, will_kind, will_revision) = presence.snapshot();
+    let will_notice = PresenceNotice {
+        instance: will_instance,
+        connection: connection_generation,
+        revision: will_revision,
+        kind: will_kind,
+        expires_at: now_secs().saturating_add(PRESENCE_TTL_SECS),
+    };
+    let will_payload = seal_presence_notice(key, &will_topic, &will_notice, true);
+    let mut c = Conn::open_with_will(url, &topics, Some((&will_topic, &will_payload, true)))?;
     set_connected(true);
     let (reply_tx, reply_rx): (Sender<(String, Vec<u8>)>, Receiver<_>) = channel();
     let mut last_ping = Instant::now();
     let mut awaiting_pong: Option<Instant> = None;
+    let mut presence_published_at: Option<Instant> = None;
+    let mut presence_published_key: Option<(PresenceKind, u64)> = None;
     while !stop.load(Relaxed) {
         let cur_day = utc_day(now_secs());
         if cur_day != sub_day {
@@ -535,6 +1453,28 @@ fn host_loop(
                 sub_pid,
                 &topic_host_v2(token, sub_day),
             )))?;
+            // Presence uses a stable topic, so UTC midnight needs no presence
+            // republication or cleanup; renewals below simply continue.
+        }
+        {
+            let (instance, kind, revision) = presence.snapshot();
+            let published_key = (kind, revision);
+            let due = presence_published_key != Some(published_key)
+                || presence_published_at.is_some_and(|t| t.elapsed() >= PRESENCE_RENEW_AFTER);
+            if due {
+                let topic = topic_presence(token);
+                let notice = PresenceNotice {
+                    instance,
+                    connection: connection_generation,
+                    revision,
+                    kind,
+                    expires_at: now_secs().saturating_add(PRESENCE_TTL_SECS),
+                };
+                let sealed = seal_presence_notice(key, &topic, &notice, false);
+                c.ws.send(Message::binary(mqtt_publish_retained(&topic, &sealed)))?;
+                presence_published_at = Some(Instant::now());
+                presence_published_key = Some(published_key);
+            }
         }
         while let Ok((topic, payload)) = reply_rx.try_recv() {
             c.ws.send(Message::binary(mqtt_publish(&topic, &payload)))?;
@@ -580,6 +1520,13 @@ fn host_loop(
         {
             continue; // stale replay or junk
         }
+        // No capture installed (owner publisher idling in `Online`): do not
+        // admit and do not mark the viewer as seen — a retry after the
+        // capture starts must still be answerable. The slot lock is released
+        // here; `handle_offer` runs below on its own thread, lock-free.
+        let Some(handler) = handler.lock().unwrap().clone() else {
+            continue;
+        };
         {
             let mut s = seen.lock().unwrap();
             let dedupe = format!("{}:{}", env.v, env.ts);
@@ -591,16 +1538,43 @@ fn host_loop(
                 s.remove(0);
             }
         }
-        let (handler, key, tx) = (handler.clone(), *key, reply_tx.clone());
+        let (handler, key, tx) = (handler, *key, reply_tx.clone());
         let reply_topic = if is_v2 {
             let prefix = pub_topic.strip_suffix("/h").unwrap_or(&pub_topic);
             format!("{prefix}/v/{}", env.v)
         } else {
             topic_viewer(room, &env.v)
         };
+        let vid = env.v.clone();
+        let presence_resp = presence.clone();
         std::thread::spawn(move || {
             let (status, json) = handler(&env.body.to_string());
-            let resp = serde_json::json!({ "ts": now_secs(), "status": status, "res": serde_json::from_str::<serde_json::Value>(&json).unwrap_or_default() });
+            let resp_ts = now_secs();
+            let res: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+            let mut resp = serde_json::json!({ "ts": resp_ts, "status": status, "res": res });
+            if is_v2 {
+                // Presence proof for this very response: correlated to the
+                // viewer id/attempt and to this envelope's timestamp, sealed
+                // below with the exact reply topic as AAD. Legacy v1 replies
+                // keep their exact previous shape (no metadata).
+                let (instance, kind, revision) = presence_resp.snapshot();
+                let notice = PresenceNotice {
+                    instance,
+                    connection: connection_generation,
+                    revision,
+                    kind,
+                    expires_at: resp_ts.saturating_add(PRESENCE_TTL_SECS),
+                };
+                resp["presence"] = serde_json::json!({
+                    "v": vid,
+                    "ts": resp_ts,
+                    "i": notice.instance,
+                    "c": notice.connection,
+                    "r": notice.revision,
+                    "k": presence_kind_str(notice.kind),
+                    "e": notice.expires_at,
+                });
+            }
             let bytes = if is_v2 {
                 seal_aad(&key, reply_topic.as_bytes(), resp.to_string().as_bytes())
             } else {
@@ -608,6 +1582,26 @@ fn host_loop(
             };
             let _ = tx.send((reply_topic, bytes));
         });
+    }
+    // Graceful stop (shutdown/rotation): publish a sealed offline event
+    // scoped to this connection (viewers remove/tombstone only that triple,
+    // never a successor publisher on the same stable topic), then send
+    // DISCONNECT so the broker discards the Will instead of publishing it.
+    // On a dropped network this is unreachable and the hint just expires.
+    if stop.load(Relaxed) {
+        let (instance, kind, revision) = presence.snapshot();
+        let topic = topic_presence(token);
+        let notice = PresenceNotice {
+            instance,
+            connection: connection_generation,
+            revision,
+            kind,
+            expires_at: now_secs().saturating_add(PRESENCE_TTL_SECS),
+        };
+        let sealed = seal_presence_offline(key, &topic, &notice);
+        let _ =
+            c.ws.send(Message::binary(mqtt_publish_retained(&topic, &sealed)));
+        let _ = c.ws.send(Message::binary(vec![0xE0, 0x00]));
     }
     Ok(())
 }
@@ -618,6 +1612,31 @@ pub fn new_viewer_id() -> (String, u64) {
         format!("{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff),
         now_secs(),
     )
+}
+
+fn feed_presence_publish(
+    gate: &Arc<Mutex<PresenceGate>>,
+    key: &[u8; 32],
+    broker: &str,
+    topic: &str,
+    payload: &[u8],
+    now: u64,
+) {
+    let Some((notice, will, offline)) = open_presence_notice(key, topic, payload) else {
+        return;
+    };
+    let mut gate = gate.lock().unwrap();
+    if will || offline {
+        gate.note_lwt(
+            broker,
+            &notice.instance,
+            notice.connection,
+            notice.revision,
+            now,
+        );
+    } else {
+        gate.note_retained(broker, &notice, now);
+    }
 }
 
 /// Sends `body` on one broker using a shared `(vid, ts)` so the host deduplicates parallel requests,
@@ -633,6 +1652,27 @@ pub fn viewer_request_with_vid(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<serde_json::Value> {
+    let gate = Arc::new(Mutex::new(PresenceGate::new()));
+    gate.lock().unwrap().begin_attempt(vid);
+    viewer_request_with_gate(url, room, token, vid, ts, body, timeout, cancel, gate)
+}
+
+/// Same request as `viewer_request_with_vid`, but feeding the shared presence
+/// gate from retained/live announcements, Wills, and the authenticated v2
+/// response proof of this attempt. Responses without metadata (older hosts)
+/// are accepted exactly as before; they simply do not confirm presence.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn viewer_request_with_gate(
+    url: &str,
+    room: &str,
+    token: &str,
+    vid: &str,
+    ts: u64,
+    body: serde_json::Value,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    gate: Arc<Mutex<PresenceGate>>,
+) -> Result<serde_json::Value> {
     if cancel.is_some_and(|c| c.load(Relaxed)) {
         bail!("cancelado");
     }
@@ -642,7 +1682,11 @@ pub fn viewer_request_with_vid(
     let t_v2_v = topic_viewer_v2(token, day, vid);
     let t_v1_h = topic_host(room);
     let t_v1_v = topic_viewer(room, vid);
-    let mut c = Conn::open(url, &[t_v2_v.clone(), t_v1_v.clone()])?;
+    // Stable presence topic: retained hints and Wills stay reachable across
+    // UTC midnights (signaling topics above remain daily-rotating).
+    let presence_topics = [topic_presence(token)];
+    let topics = [t_v2_v.clone(), t_v1_v.clone(), presence_topics[0].clone()];
+    let mut c = Conn::open(url, &topics)?;
     if cancel.is_some_and(|c| c.load(Relaxed)) {
         bail!("cancelado");
     }
@@ -675,6 +1719,10 @@ pub fn viewer_request_with_vid(
         if let Some((3, flags, body)) = c.read_packet()?
             && let Some((pub_topic, p)) = mqtt_parse_publish(flags, &body)
         {
+            if presence_topics.contains(&pub_topic) {
+                feed_presence_publish(&gate, &key, url, &pub_topic, &p, now_secs());
+                continue;
+            }
             let plain = if pub_topic == t_v2_v {
                 open_aad(&key, t_v2_v.as_bytes(), &p)
             } else if pub_topic == t_v1_v {
@@ -686,6 +1734,13 @@ pub fn viewer_request_with_vid(
                 && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain)
                 && v.get("res").is_some()
             {
+                if pub_topic == t_v2_v
+                    && let Some(notice) = presence_notice_from_response(&v, vid)
+                {
+                    gate.lock()
+                        .unwrap()
+                        .note_response(url, vid, &notice, now_secs());
+                }
                 return Ok(v);
             }
         }
@@ -801,5 +1856,677 @@ mod tests {
             !link.starts_with("http://") && !link.starts_with("https://"),
             "invite must not depend on a published page: {link}"
         );
+    }
+
+    // ---- Regressão: presença da sala fixa (objetivo 1.3, testes primeiro) ----
+    // Nenhum código de produção neste bloco. O seam mínimo esperado da
+    // implementação (funções privadas/pub(crate) em relay.rs, sem API pública
+    // nova nem formato de fio imposto aqui) é:
+    //
+    //   pub(crate) enum PresenceKind { Online, Live }
+    //   pub(crate) struct PresenceNotice {
+    //       pub instance: String,    // identidade da instância do dono
+    //       pub connection: u64,     // geração da conexão naquele broker
+    //       pub revision: u64,       // revisão de estado, monotônica
+    //       pub kind: PresenceKind,
+    //       pub expires_at: u64,     // validade injetável (segundos)
+    //   }
+    //   pub(crate) enum RoomDecision { Waiting, Attempt, Live }
+    //   pub(crate) struct PresenceGate { /* privado */ }
+    //   impl PresenceGate {
+    //       pub(crate) fn new() -> Self;
+    //       pub(crate) fn begin_attempt(&mut self, attempt: &str);
+    //       pub(crate) fn note_retained(&mut self, broker: &str,
+    //           notice: &PresenceNotice, now: u64);
+    //       pub(crate) fn note_lwt(&mut self, broker: &str, instance: &str,
+    //           connection: u64, revision: u64, now: u64);
+    //       pub(crate) fn note_response(&mut self, broker: &str, attempt: &str,
+    //           notice: &PresenceNotice, now: u64);
+    //       pub(crate) fn note_media(&mut self, now: u64);
+    //       pub(crate) fn decision(&self, now: u64) -> RoomDecision;
+    //   }
+    //   pub fn mqtt_connect_with_will(client_id: &str, keepalive: u16,
+    //       will_topic: &str, will_payload: &[u8], will_retain: bool) -> Vec<u8>;
+    //   pub fn mqtt_publish_retained(topic: &str, payload: &[u8]) -> Vec<u8>;
+    //
+    // Semântica que os casos abaixo fixam: presença retida Online mantém
+    // Waiting e retida Live só vira Attempt (nunca confirma). Só uma resposta
+    // nova, autenticada (o chamador só alimenta o gate após Cipher::open_aad
+    // com o tópico do viewer como AAD, como viewer_request_with_vid já faz) e
+    // relativa à tentativa corrente confirma Live, por qualquer broker.
+    // Revisão maior de outra instância aposenta a anterior; revisão anterior
+    // ou duplicada não reaplica estado. LWT só vale para a conexão que o
+    // registrou naquele broker. Sem resposta nova, presença expirada volta a
+    // Waiting, salvo mídia ainda chegando. Os wrappers mqtt_connect e
+    // mqtt_publish atuais ficam intactos (sem Will, sem retain).
+
+    const BROKER_A: &str = "broker-a-sintetico";
+    const BROKER_B: &str = "broker-b-sintetico";
+    const NOW: u64 = 1_000;
+
+    fn presence_notice(
+        instance: &str,
+        connection: u64,
+        revision: u64,
+        kind: PresenceKind,
+    ) -> PresenceNotice {
+        PresenceNotice {
+            instance: instance.into(),
+            connection,
+            revision,
+            kind,
+            expires_at: NOW + 1_000,
+        }
+    }
+
+    #[test]
+    fn retained_online_idle_waits_and_retained_live_only_prompts_attempt() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        // App aberto sem transmissão: presença retida online mantém a espera.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Online),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "online e idle: espectador aguarda"
+        );
+        // Anúncio retido ao vivo apenas orienta a tentativa, sem confirmar.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 2, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "retido ao vivo orienta a tentativa"
+        );
+        assert_ne!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "retido nunca confirma ao vivo sozinho"
+        );
+    }
+
+    #[test]
+    fn fresh_response_on_b_confirms_despite_old_retained_and_lwt_from_a() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // LWT de A derruba a pista daquela conexão, mas não bloqueia B.
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "LWT da conexão corrente de A derruba a pista de A"
+        );
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 2, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "resposta nova autenticada em qualquer broker confirma"
+        );
+        // Retido antigo atrasado de A não rebaixa o estado confirmado.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "anúncio retido antigo não derruba a confirmação"
+        );
+    }
+
+    #[test]
+    fn delayed_lwt_from_old_connection_ignores_new_connection_even_on_same_broker() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        // Reconexão no mesmo broker: nova geração de conexão substitui a antiga.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 2, 2, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "LWT atrasado da conexão antiga não invalida a nova conexão"
+        );
+        gate.note_response(
+            BROKER_A,
+            "attempt-1",
+            &presence_notice("instancia-a", 2, 3, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "LWT atrasado da conexão antiga não derruba sessão confirmada"
+        );
+    }
+
+    #[test]
+    fn abrupt_offline_on_last_connection_waits_unless_media_is_still_flowing() {
+        // Sem mídia: offline abrupto na última conexão volta a aguardar.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_response(
+            BROKER_A,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "LWT da última conexão, sem mídia, volta a aguardar"
+        );
+
+        // Com mídia ainda chegando no mesmo instante, a sessão se preserva.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_response(
+            BROKER_A,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        gate.note_media(NOW);
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "mídia em curso preserva a sessão apesar do LWT"
+        );
+
+        // LWT de um broker não derruba enquanto a fonte confirmada é outro;
+        // quando cai a última fonte, volta a aguardar.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 2, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "LWT de A não derruba a fonte confirmada por B"
+        );
+        gate.note_lwt(BROKER_B, "instancia-a", 1, 2, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "caindo a última fonte confirmada, volta a aguardar"
+        );
+    }
+
+    #[test]
+    fn expired_presence_without_new_response_or_media_waits_again() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let mut hint = presence_notice("instancia-a", 1, 1, PresenceKind::Live);
+        hint.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &hint, NOW);
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "validade expirada sem resposta nova: aguarda de novo"
+        );
+
+        // Também vale depois de confirmado, sem resposta nova nem mídia.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let mut live = presence_notice("instancia-a", 1, 1, PresenceKind::Live);
+        live.expires_at = NOW + 10;
+        gate.note_response(BROKER_A, "attempt-1", &live, NOW);
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "confirmado mas expirado, sem resposta nova: aguarda"
+        );
+    }
+
+    #[test]
+    fn duplicates_stale_revisions_and_retired_instance_do_not_reapply_state() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 7, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Duplicada: mesmo estado, sem reaplicar.
+        gate.note_retained(
+            BROKER_B,
+            &presence_notice("instancia-a", 1, 7, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Revisão anterior da mesma instância não rebaixa a pista atual.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 6, PresenceKind::Online),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "revisão anterior não reaplica estado"
+        );
+        // Instância nova em revisão maior aposenta a anterior.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-b", 1, 8, PresenceKind::Online),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "instância nova online substitui a pista da aposentada"
+        );
+        // Aviso atrasado da instância aposentada não ressuscita a pista.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 7, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "instância aposentada não reaplica estado"
+        );
+    }
+
+    #[test]
+    fn stale_or_uncorrelated_responses_do_not_confirm_live() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 10, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Resposta de outra tentativa (sem correlação com a corrente).
+        gate.note_response(
+            BROKER_B,
+            "attempt-antiga",
+            &presence_notice("instancia-a", 1, 11, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "resposta sem correlação com a tentativa atual não confirma"
+        );
+        // Resposta da tentativa atual, mas de revisão anterior à pista vigente.
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 9, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "resposta de revisão anterior não confirma"
+        );
+        // A resposta nova e correlata confirma; duplicada é inofensiva.
+        let notice = presence_notice("instancia-a", 1, 12, PresenceKind::Live);
+        gate.note_response(BROKER_B, "attempt-1", &notice, NOW);
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        gate.note_response(BROKER_A, "attempt-1", &notice, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "resposta duplicada não muda o estado confirmado"
+        );
+
+        // Sem tentativa corrente, nenhuma resposta confirma.
+        let mut gate = PresenceGate::new();
+        gate.note_response(
+            BROKER_A,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "sem tentativa corrente não há correlação"
+        );
+    }
+
+    #[test]
+    fn lower_order_instance_response_confirms_despite_newer_other_instance_hint() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        // Pista retida de outra instancia, de ordem maior (revisao 9), chega
+        // antes: por si so, apenas orienta a tentativa.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-b", 1, 9, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Resposta nova, correlata a tentativa atual e com validade corrente,
+        // da instancia de ordem menor (revisao 5) confirma por qualquer
+        // broker; a pista retida de outra instancia nao bloqueia. (O caso de
+        // resposta antiga da mesma instancia continua rejeitado acima.)
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "resposta correlata confirma apesar da pista retida de ordem maior"
+        );
+    }
+
+    #[test]
+    fn lwt_from_a_with_newer_instance_and_revision_removes_only_a_not_b_confirmation() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        // LWT de A com instancia/revisao superiores: retira somente o que era
+        // de A; a confirmacao nova vinda de B continua valendo.
+        gate.note_lwt(BROKER_A, "instancia-b", 1, 9, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "LWT superior de A nao derruba a confirmacao de B"
+        );
+        // O Will da conexao registrada por A retira apenas a sua pista.
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 5, NOW);
+        // So o LWT da propria fonte confirmada derruba a sessao.
+        gate.note_lwt(BROKER_B, "instancia-a", 1, 5, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "LWT da fonte confirmada em B volta a aguardar"
+        );
+    }
+
+    #[test]
+    fn newer_retained_from_a_informs_attempt_without_erasing_b_confirmation() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        // Anuncio retido mais novo de A entra como pista de tentativa, mas
+        // nao apaga a confirmacao nova ja obtida por B.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 6, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "retido mais novo de A nao apaga a confirmacao de B"
+        );
+        // Caindo B, resta a pista mais nova de A apenas como tentativa.
+        gate.note_lwt(BROKER_B, "instancia-a", 1, 5, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "sem B, a pista de A informa tentativa sem confirmar"
+        );
+    }
+
+    #[test]
+    fn delayed_equal_revision_earlier_connection_cannot_reassociate_or_drop_confirmation() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        // Broker A ja na geracao de conexao 2, mesma revisao 5.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 2, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        gate.note_response(
+            BROKER_A,
+            "attempt-1",
+            &presence_notice("instancia-a", 2, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        // Anuncio atrasado da geracao anterior (1) na mesma revisao nao pode
+        // reassociar a confirmacao a geracao antiga.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "retido atrasado da geracao anterior nao reassocia a confirmacao"
+        );
+        // Nem o LWT dessa geracao antiga derruba a sessao da geracao atual.
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 5, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "LWT da geracao anterior nao derruba a confirmacao atual"
+        );
+        // O LWT da geracao confirmada, sim, encerra.
+        gate.note_lwt(BROKER_A, "instancia-a", 2, 5, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "LWT da geracao confirmada volta a aguardar"
+        );
+    }
+
+    #[test]
+    fn sealed_response_with_invalid_aead_does_not_confirm_live() {
+        let token = "token-ficticio-presenca";
+        let cipher = Cipher::new(&key_for(token));
+        let topic = topic_viewer_v2(token, 20_000, "attempt-1");
+        let notice = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        let sealed = cipher.seal_aad(topic.as_bytes(), b"resposta-autenticada");
+
+        let feed = |gate: &mut PresenceGate, payload: &[u8]| {
+            if cipher.open_aad(topic.as_bytes(), payload).is_some() {
+                gate.note_response(BROKER_B, "attempt-1", &notice, NOW);
+            }
+        };
+
+        // Selada válida para o tópico do viewer da tentativa: confirma.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        feed(&mut gate, &sealed);
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+
+        // Gate com apenas a pista retida, para as tentativas inválidas abaixo.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+
+        // Tag adulterada: o Cipher rejeita e o gate nem é alimentado.
+        let mut tampered = sealed.clone();
+        *tampered.last_mut().unwrap() ^= 0x80;
+        assert!(
+            cipher.open_aad(topic.as_bytes(), &tampered).is_none(),
+            "tag adulterada rejeitada pelo AEAD"
+        );
+        feed(&mut gate, &tampered);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "AEAD inválida não confirma ao vivo"
+        );
+
+        // Selada para o tópico de outra tentativa: AAD vinculada ao tópico barra.
+        let other_topic = topic_viewer_v2(token, 20_000, "attempt-2");
+        let sealed_other = cipher.seal_aad(other_topic.as_bytes(), b"resposta-autenticada");
+        assert!(
+            cipher.open_aad(topic.as_bytes(), &sealed_other).is_none(),
+            "AAD de outro tópico rejeitada"
+        );
+        feed(&mut gate, &sealed_other);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "resposta selada para outro tópico não confirma"
+        );
+
+        // Chave errada não abre; o legado v1 sem AAD segue abrindo como legado,
+        // mas nunca como resposta v2 vinculada ao tópico.
+        let wrong = Cipher::new(&key_for("token-ficticio-errado"));
+        assert!(wrong.open_aad(topic.as_bytes(), &sealed).is_none());
+        let legacy = cipher.seal(b"resposta-autenticada");
+        assert_eq!(
+            cipher.open(&legacy).as_deref(),
+            Some(&b"resposta-autenticada"[..]),
+            "Cipher legado v1 preservado"
+        );
+        assert!(cipher.open_aad(topic.as_bytes(), &legacy).is_none());
+    }
+
+    #[test]
+    fn mqtt_connect_with_will_sets_will_bits_and_preserves_plain_connect() {
+        fn read_str(body: &[u8], pos: &mut usize) -> Vec<u8> {
+            let len = u16::from_be_bytes([body[*pos], body[*pos + 1]]) as usize;
+            *pos += 2;
+            let s = body[*pos..*pos + len].to_vec();
+            *pos += len;
+            s
+        }
+        let pkt = mqtt_connect_with_will("cliente-teste", 30, "presenca/topico", b"offline", true);
+        let mut buf = pkt;
+        let (ty, _flags, body) = mqtt_next(&mut buf).unwrap();
+        assert_eq!(ty, 1, "CONNECT");
+        assert_eq!(&body[2..6], b"MQTT");
+        assert_eq!(body[6], 4, "MQTT 3.1.1");
+        assert_eq!(
+            body[7],
+            0x02 | 0x04 | 0x20,
+            "clean session + Will + Will Retain, Will QoS 0"
+        );
+        assert_eq!(&body[8..10], &30u16.to_be_bytes(), "keepalive");
+        let mut pos = 10;
+        assert_eq!(read_str(&body, &mut pos), b"cliente-teste".to_vec());
+        assert_eq!(read_str(&body, &mut pos), b"presenca/topico".to_vec());
+        // Will Message (MQTT 3.1.1 seção 3.1.3.3): comprimento u16 big-endian,
+        // payload em seguida e nada depois dele no CONNECT.
+        let will_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        pos += 2;
+        assert_eq!(will_len, b"offline".len(), "comprimento do Will Message");
+        assert_eq!(&body[pos..pos + will_len], b"offline");
+        assert_eq!(pos + will_len, body.len(), "nada depois do Will Message");
+
+        // Sem retain no Will, so o bit Will liga; payload binario (zeros e
+        // bytes invalidos em UTF-8) atravessa intacto no mesmo formato.
+        let bin_payload: &[u8] = &[0x00, 0xff, 0xfe, 0x80, 0x00, b'x'];
+        let pkt =
+            mqtt_connect_with_will("cliente-teste", 30, "presenca/topico", bin_payload, false);
+        let mut buf = pkt;
+        let (_ty, _flags, body) = mqtt_next(&mut buf).unwrap();
+        assert_eq!(body[7], 0x02 | 0x04, "Will sem retain");
+        let mut pos = 10;
+        assert_eq!(read_str(&body, &mut pos), b"cliente-teste".to_vec());
+        assert_eq!(read_str(&body, &mut pos), b"presenca/topico".to_vec());
+        let will_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        pos += 2;
+        assert_eq!(will_len, bin_payload.len());
+        assert_eq!(&body[pos..pos + will_len], bin_payload);
+        assert_eq!(
+            pos + will_len,
+            body.len(),
+            "nada depois do Will Message binario"
+        );
+
+        // Wrapper atual preservado: CONNECT limpo, sem Will.
+        let pkt = mqtt_connect("cliente-teste", 30);
+        let mut buf = pkt;
+        let (ty, _flags, body) = mqtt_next(&mut buf).unwrap();
+        assert_eq!(ty, 1);
+        assert_eq!(body[7], 0x02, "mqtt_connect atual não ganha Will");
+        let mut pos = 10;
+        assert_eq!(read_str(&body, &mut pos), b"cliente-teste".to_vec());
+        assert_eq!(pos, body.len(), "sem campos de Will no wrapper atual");
+    }
+
+    #[test]
+    fn mqtt_publish_retained_sets_retain_bit_and_preserves_plain_publish() {
+        let pkt = mqtt_publish_retained("presenca/topico", b"payload-retido");
+        assert_eq!(pkt[0], 0x31, "PUBLISH com retain");
+        let mut buf = pkt;
+        let (ty, flags, body) = mqtt_next(&mut buf).unwrap();
+        assert_eq!(ty, 3);
+        assert_eq!(flags, 0x01, "bit retain ligado");
+        let (topic, payload) = mqtt_parse_publish(flags, &body).unwrap();
+        assert_eq!(topic, "presenca/topico");
+        assert_eq!(payload, b"payload-retido");
+
+        // Wrapper atual preservado: PUBLISH sem retain (QoS 0).
+        let plain = mqtt_publish("presenca/topico", b"payload-retido");
+        assert_eq!(plain[0], 0x30, "mqtt_publish atual não ganha retain");
     }
 }

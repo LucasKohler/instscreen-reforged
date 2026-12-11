@@ -110,6 +110,10 @@ pub struct Session {
     control: Option<JoinHandle<()>>,
     http: Option<crate::signal::HttpServer>,
     relay: Option<crate::signal::Relay>,
+    /// Broker-connection status of the caller-owned relay this session
+    /// borrows (`start_via_owner_relay`); `None` when the session owns its
+    /// relay above. Keeps `relay_status` truthful for shared publishers.
+    relay_connected: Option<Arc<Mutex<Vec<bool>>>>,
     audio: Option<crate::audio::AudioCapture>,
     pipeline: Arc<Mutex<Option<VideoPipeline>>>,
     /// Our own stream decoded back, as friends see it (only while `preview_on`; lazy-started).
@@ -123,6 +127,28 @@ pub struct Session {
 
 impl Session {
     pub fn start(gpu: Arc<Gpu>, cfg: SessionConfig) -> Result<Self> {
+        Self::start_inner(gpu, cfg, None)
+    }
+
+    /// Start for a session whose room publisher is owned by the caller (the
+    /// GUI owner's fixed-room relay): no relay of its own is started and no
+    /// handler installed here — the caller installs its handler on the
+    /// owner's relay after this succeeds and removes it when the session
+    /// ends. The internet link still comes from `cfg.relay`, and broker
+    /// status is read from the owner's shared `relay_connected`.
+    pub(crate) fn start_via_owner_relay(
+        gpu: Arc<Gpu>,
+        cfg: SessionConfig,
+        relay_connected: Arc<Mutex<Vec<bool>>>,
+    ) -> Result<Self> {
+        Self::start_inner(gpu, cfg, Some(relay_connected))
+    }
+
+    fn start_inner(
+        gpu: Arc<Gpu>,
+        cfg: SessionConfig,
+        owner_connected: Option<Arc<Mutex<Vec<bool>>>>,
+    ) -> Result<Self> {
         let timer = crate::prio::HighResTimer::acquire();
         let encoder: Arc<OnceLock<Arc<Encoder>>> = Arc::new(OnceLock::new());
         let e2 = encoder.clone();
@@ -181,6 +207,7 @@ impl Session {
             crate::signal::HttpServer::start(cfg.http_port, hub.clone(), room.token.clone())?;
         let lan_links = http.lan_links(&room.token);
         let (relay, internet_link) = match &cfg.relay {
+            Some(rc) if owner_connected.is_some() => (None, Some(rc.link(&room))),
             Some(rc) => match crate::signal::Relay::start(rc.clone(), &room, {
                 let (hub, token) = (hub.clone(), room.token.clone());
                 Arc::new(move |body: &str| crate::signal::handle_offer(&hub, &token, body))
@@ -310,6 +337,7 @@ impl Session {
             control: Some(control),
             http: Some(http),
             relay,
+            relay_connected: owner_connected,
             audio,
             pipeline,
             preview,
@@ -389,8 +417,13 @@ impl Session {
 
     /// (brokers connected, brokers configured) for the internet signaling.
     pub fn relay_status(&self) -> Option<(usize, usize)> {
-        self.relay.as_ref().map(|r| {
+        if let Some(r) = &self.relay {
             let c = r.connected.lock().unwrap();
+            return Some((c.iter().filter(|x| **x).count(), c.len()));
+        }
+        // Borrowed owner publisher: same status, from its shared vector.
+        self.relay_connected.as_ref().map(|connected| {
+            let c = connected.lock().unwrap();
             (c.iter().filter(|x| **x).count(), c.len())
         })
     }

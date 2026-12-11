@@ -30,7 +30,7 @@ use crate::capture::{self, Source};
 use crate::config::{AppConfig, AudioChoice, RoomAcquisition, SourceChoice};
 use crate::gpu::Gpu;
 use crate::pipeline::Preset;
-use crate::relay::RelayConfig;
+use crate::relay::{Handler, PresenceKind, Relay, RelayConfig};
 use crate::session::{Room, Session, SessionConfig};
 use crate::video::VideoView;
 use crate::viewer::{Phase, Watch};
@@ -111,6 +111,141 @@ pub(super) struct Stream {
     pub muted: bool,
 }
 
+/// Fixed-room owner presence of this GUI: it holds the room lease and the
+/// single publisher for the persisted pair, announcing `Online` while the
+/// app is open without a capture and `Live` only while a capture handler is
+/// installed. A session on the fixed pair borrows this publisher (handler
+/// installed after its start, removed when it ends) instead of starting a
+/// relay of its own; the lease spans the app's life, so the announcement
+/// survives individual shares. Dropping it retires the announcement with a
+/// sealed offline before the lease is released.
+pub(super) struct OwnerPresence {
+    acquisition: RoomAcquisition,
+    relay: Option<Relay>,
+    relay_cfg: RelayConfig,
+    config_path: std::path::PathBuf,
+}
+
+impl OwnerPresence {
+    /// Takes the fixed-room lease when free and brings the publisher up in
+    /// `Online`. A spectator launch (opened from a watch link) is passive:
+    /// no lease, no file, no broker. When another instance holds the lease,
+    /// also `None` — the caller then shares ephemerally, as before.
+    pub(super) fn enter(
+        cfg: &mut AppConfig,
+        config_path: &std::path::Path,
+        relay_cfg: RelayConfig,
+        spectator_launch: bool,
+    ) -> anyhow::Result<Option<Self>> {
+        if spectator_launch {
+            return Ok(None);
+        }
+        let acquisition = cfg.acquire_room_for_share_at(config_path)?;
+        if !acquisition.is_fixed() {
+            return Ok(None);
+        }
+        let room = acquisition.room.clone();
+        let relay = Relay::start_with_presence(relay_cfg.clone(), &room, PresenceKind::Online)?;
+        Ok(Some(Self {
+            acquisition,
+            relay: Some(relay),
+            relay_cfg,
+            config_path: config_path.to_path_buf(),
+        }))
+    }
+
+    pub(super) fn room(&self) -> &Room {
+        &self.acquisition.room
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn is_fixed(&self) -> bool {
+        self.acquisition.is_fixed()
+    }
+
+    /// A capture session started successfully on the fixed pair: install its
+    /// handler first, only then announce `Live` (same instance/connection).
+    pub(super) fn capture_started(&self, handler: Handler) {
+        if let Some(relay) = &self.relay {
+            relay.set_handler(Some(handler));
+            relay.presence().set_kind(PresenceKind::Live);
+        }
+    }
+
+    /// The capture stopped, failed or aborted: remove its handler and fall
+    /// back to `Online` on the same instance/connection/lease. Without a
+    /// capture this is a no-op (already `Online`, no revision advance).
+    pub(super) fn capture_stopped(&self) {
+        if let Some(relay) = &self.relay {
+            relay.set_handler(None);
+            relay.presence().set_kind(PresenceKind::Online);
+        }
+    }
+
+    /// Confirmed rotation under the held lease: persist the new pair first
+    /// (a failure leaves publisher and announcement untouched), retire the
+    /// old publisher (sealed offline on the old pair's topic), then announce
+    /// the new pair `Online` on its distinct topic. The caller restarts the
+    /// session afterwards, which installs its handler on the new publisher.
+    pub(super) fn rotate(&mut self, cfg: &mut AppConfig) -> anyhow::Result<()> {
+        self.acquisition.rotate_at(cfg, &self.config_path)?;
+        let room = self.acquisition.room.clone();
+        drop(self.relay.take());
+        self.relay = Some(Relay::start_with_presence(
+            self.relay_cfg.clone(),
+            &room,
+            PresenceKind::Online,
+        )?);
+        Ok(())
+    }
+
+    /// Broker-connection status vector of the current publisher, shared with
+    /// the fixed-pair session so the GUI keeps reporting it truthfully.
+    pub(super) fn relay_connected(&self) -> Option<Arc<Mutex<Vec<bool>>>> {
+        self.relay.as_ref().map(|relay| relay.connected.clone())
+    }
+
+    /// Records the broker preference to apply at the next publisher rebuild
+    /// (a confirmed rotation, or the next fixed capture start) without
+    /// disturbing a publisher a live capture is using right now.
+    pub(super) fn prefer_brokers(&mut self, brokers: Vec<String>) {
+        self.relay_cfg = RelayConfig { brokers };
+    }
+
+    /// Publisher for the next fixed capture start: applies the saved broker
+    /// preference, rebuilding the publisher when it changed or when a failed
+    /// post-rotation startup left none, and returns its broker status. The
+    /// lease and pair always stay; on failure the relay stays empty for the
+    /// next start to retry, and the caller must not present the invite as
+    /// ready. Callers use this only when no fixed session is running.
+    pub(super) fn ensure_publisher(
+        &mut self,
+        brokers: Vec<String>,
+    ) -> anyhow::Result<Arc<Mutex<Vec<bool>>>> {
+        if self.relay.is_none() || self.relay_cfg.brokers != brokers {
+            drop(self.relay.take());
+            let room = self.room().clone();
+            self.relay_cfg = RelayConfig { brokers };
+            self.relay = Some(Relay::start_with_presence(
+                self.relay_cfg.clone(),
+                &room,
+                PresenceKind::Online,
+            )?);
+        }
+        self.relay_connected()
+            .ok_or_else(|| anyhow::anyhow!("publicador da sala fixa indisponível"))
+    }
+}
+
+impl Drop for OwnerPresence {
+    fn drop(&mut self) {
+        // Retire the publisher (sealed offline, then DISCONNECT) before the
+        // lease below is released: fields drop after this body, so the
+        // acquisition still holds the lease while the relay goes down.
+        drop(self.relay.take());
+    }
+}
+
 pub struct App {
     /// Control socket + portal worker; attached right after construction.
     #[cfg(target_os = "linux")]
@@ -124,6 +259,11 @@ pub struct App {
     repaint_ctx: egui::Context,
     pub(super) gpu: Option<Arc<Gpu>>,
     pub(super) cfg: AppConfig,
+    /// Fixed-room owner presence (lease + publisher) when this GUI took the
+    /// persisted pair at startup; `None` for a spectator launch or when
+    /// another instance holds the lease. Fixed-pair sessions borrow this
+    /// publisher instead of starting their own.
+    pub(super) owner: Option<OwnerPresence>,
     /// Our live shares (several screens at once); `cur` is the one the Transmitir tab shows.
     pub(super) sessions: Vec<Session>,
     /// Exact capture source of each live session (parallel to `sessions`, for "Novo link").
@@ -320,7 +460,30 @@ impl App {
         let hotkey_status = [false; 2];
         let hotkey_ok = hotkey_status[0];
 
-        let cfg = AppConfig::load();
+        let mut cfg = AppConfig::load();
+        // Owner presence first (before any autostart/watch): an eligible GUI
+        // holds the fixed-room lease and announces `Online` from here on; a
+        // spectator launch or a busy lease makes this `None` and the app
+        // behaves exactly as before. A failure here must not block startup —
+        // shares then acquire their room at start time, as they always did.
+        let owner = match crate::config::path() {
+            Some(config_path) => {
+                let brokers = cfg.brokers.clone();
+                match OwnerPresence::enter(
+                    &mut cfg,
+                    &config_path,
+                    RelayConfig { brokers },
+                    watch_link.is_some(),
+                ) {
+                    Ok(owner) => owner,
+                    Err(e) => {
+                        eprintln!("[presença] sala fixa não anunciada: {e:#}");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         let net_brokers_draft = cfg.brokers.join("\n");
         let net_stun_draft = cfg.stun_servers.join("\n");
         let mut app = Self {
@@ -332,6 +495,7 @@ impl App {
             repaint_ctx: cc.egui_ctx.clone(),
             gpu: None,
             cfg,
+            owner,
             sessions: vec![],
             session_sources: vec![],
             cur: 0,
@@ -586,18 +750,84 @@ impl App {
         // rotation already holds (or a fresh ephemeral one). Either way the
         // handle travels into the session and releases the lease only when
         // that session is torn down or this start fails.
-        let acquisition = match intent {
-            RoomIntent::Resolve => match self.cfg.acquire_room_for_share() {
-                Ok(acquisition) => acquisition,
+        // Promotion: this GUI opened passive (watch link) or without the
+        // lease, but the user is now really starting a share — try to become
+        // the owner at this effective start (on Linux, after the portal
+        // answered, since `Resolve` decides here) when the lease is free.
+        // Opening passive alone never retries; a still-busy lease falls
+        // through to the ephemeral resolution below, and a promoted owner
+        // keeps announcing `Online` after the share stops.
+        if matches!(intent, RoomIntent::Resolve)
+            && self.owner.is_none()
+            && let Some(config_path) = crate::config::path()
+        {
+            let brokers = self.cfg.brokers.clone();
+            match OwnerPresence::enter(&mut self.cfg, &config_path, RelayConfig { brokers }, false)
+            {
+                Ok(owner) => self.owner = owner,
+                Err(e) => {
+                    eprintln!("[presença] promoção da sala fixa indisponível: {e:#}");
+                }
+            }
+        }
+        // Fixed pair of the GUI owner: when this GUI holds the lease and no
+        // live session is on the fixed pair yet, the share joins the owner's
+        // publisher (lease stays with the owner; the session carries no
+        // acquisition) instead of acquiring again — acquiring now would hand
+        // out an ephemeral pair because the owner already holds the lease.
+        // A second simultaneous share still resolves ephemerally, as before.
+        let owner_room = if matches!(intent, RoomIntent::Resolve) {
+            self.owner.as_ref().and_then(|owner| {
+                let room = owner.room().clone();
+                (!self.sessions.iter().any(|s| s.room == room)).then_some(room)
+            })
+        } else {
+            None
+        };
+        let (acquisition, room, via_owner) = match (intent, owner_room) {
+            (_, Some(room)) => (None, room, true),
+            (RoomIntent::Resolve, None) => match self.cfg.acquire_room_for_share() {
+                Ok(acquisition) => {
+                    let room = acquisition.room.clone();
+                    (Some(acquisition), room, false)
+                }
                 Err(e) => {
                     return self.error = Some(format!(
                         "Não foi possível salvar a sala fixa. A transmissão não começou. ({e:#})"
                     ));
                 }
             },
-            RoomIntent::Exact(acquisition) => acquisition,
+            (RoomIntent::Exact(acquisition), None) => {
+                let room = acquisition.room.clone();
+                (Some(acquisition), room, false)
+            }
         };
-        let room = acquisition.room.clone();
+        // A fixed capture start applies the saved brokers to the owner's
+        // publisher (rebuilding it when they changed, or retrying after a
+        // failed rotation startup) before anything is presented as ready.
+        // A live fixed session never reaches here as `via_owner`, so an
+        // active capture keeps its publisher until it stops, as before.
+        let owner_connected = if via_owner {
+            let brokers = self.cfg.brokers.clone();
+            match self.owner.as_mut() {
+                Some(owner) => match owner.ensure_publisher(brokers) {
+                    Ok(connected) => Some(connected),
+                    Err(e) => {
+                        return self.error = Some(format!(
+                            "A sala fixa foi salva, mas seu publicador não pôde ser iniciado. A transmissão não começou. ({e:#})"
+                        ));
+                    }
+                },
+                None => {
+                    return self.error = Some(
+                        "A sala fixa está indisponível no momento. A transmissão não começou."
+                            .to_string(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
         let cfg = SessionConfig {
             source: source.clone(),
             preset: self.preset(),
@@ -611,16 +841,27 @@ impl App {
             stats_csv: std::env::var("INSTSCREEN_STATS_CSV").ok(),
             cursor: self.cfg.cursor,
             room,
-            room_acquisition: Some(acquisition),
+            room_acquisition: acquisition,
         };
         self.cfg.save();
-        match Session::start(gpu, cfg) {
+        // A fixed-pair session of the owner starts no relay of its own: only
+        // after it comes up do we install its handler on the owner's
+        // publisher (which flips the announcement to `Live`).
+        let started = match owner_connected {
+            Some(connected) => Session::start_via_owner_relay(gpu, cfg, connected),
+            None => Session::start(gpu, cfg),
+        };
+        match started {
             Ok(s) => {
                 eprintln!(
                     "[live] internet: {:?} lan: {:?}",
                     s.internet_link.as_deref().map(redact),
                     s.lan_links.iter().map(|l| redact(l)).collect::<Vec<_>>()
                 );
+                let handler = via_owner.then(|| {
+                    let (hub, token) = (s.hub.clone(), s.room.token.clone());
+                    Arc::new(move |body: &str| crate::signal::handle_offer(&hub, &token, body))
+                });
                 s.hub.set_private(self.cfg.private_stream);
                 self.hist.clear();
                 self.sessions.push(s);
@@ -629,8 +870,16 @@ impl App {
                 self.split_upload();
                 self.adding_share = false;
                 self.tab = Tab::Share;
+                if let (Some(owner), Some(handler)) = (&self.owner, handler) {
+                    owner.capture_started(handler);
+                }
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => {
+                if via_owner && let Some(owner) = &self.owner {
+                    owner.capture_stopped();
+                }
+                self.error = Some(format!("{e:#}"));
+            }
         }
     }
 
@@ -671,6 +920,54 @@ impl App {
         let Some(source) = self.session_sources.get(i).cloned() else {
             return;
         };
+        // Fixed share of the GUI owner: rotate under the owner's lease — the
+        // new pair is persisted first, the old publisher retired (sealed
+        // offline on the old pair's topic) and the new pair announced
+        // `Online` on its distinct topic, all before the session stops. The
+        // restart below then resolves to the owner's new room and installs
+        // its handler there (through the portal wait, including a cancelled
+        // picker, the new pair stays `Online` under the owner's lease).
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.room() == target)
+        {
+            // The publisher this rotation builds uses the saved broker
+            // preference; recording it now does not disturb the live one.
+            let rotation = if let Some(owner) = self.owner.as_mut() {
+                owner.prefer_brokers(self.cfg.brokers.clone());
+                owner.rotate(&mut self.cfg)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = rotation {
+                if self
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.room() == target)
+                {
+                    // Persistence failed: old pair, publisher, session and
+                    // invite all stay exactly as they were.
+                    self.error = Some(format!(
+                        "Não foi possível salvar o novo link. O convite atual continua valendo. ({e:#})"
+                    ));
+                    return;
+                }
+                // The new pair was persisted but its publisher failed to come
+                // up: the old invite is already revoked, so the old session
+                // must come down instead of presenting it as still valid.
+                // Lease and new pair stay with the owner; the next fixed
+                // start retries the publisher before offering the invite.
+                self.stop_share(i);
+                self.error = Some(format!(
+                    "O novo link foi salvo, mas seu publicador falhou ao iniciar. O link anterior foi revogado; tente compartilhar novamente. ({e:#})"
+                ));
+                return;
+            }
+            self.stop_share(i);
+            self.start_with_room_intent(source, RoomIntent::Resolve);
+            return;
+        }
         // Take the target session's acquisition out first: for the fixed
         // share, rotate under its live lease (persisting the new pair before
         // anything stops) and keep holding the same handle in this local
@@ -805,7 +1102,17 @@ impl App {
         else {
             return;
         };
-        self.sessions.remove(i);
+        let stopped = self.sessions.remove(i);
+        let stopped_room = stopped.room.clone();
+        // A fixed-pair session of the owner hands the publisher back first:
+        // its handler comes out (announcement back to `Online`) before the
+        // session itself is torn down, and never a second publisher.
+        if let Some(owner) = &self.owner
+            && owner.room() == &stopped_room
+        {
+            owner.capture_stopped();
+        }
+        drop(stopped);
         if i < self.session_sources.len() {
             self.session_sources.remove(i);
         }
@@ -819,6 +1126,11 @@ impl App {
     }
 
     pub(super) fn stop_all(&mut self) {
+        if let Some(owner) = &self.owner
+            && self.sessions.iter().any(|s| &s.room == owner.room())
+        {
+            owner.capture_stopped();
+        }
         self.sessions.clear();
         self.session_sources.clear();
         self.cur = 0;
@@ -1410,5 +1722,291 @@ mod tests {
         assert_eq!(signal_level(true, Some(10), Some(8.0)), 1);
         assert_eq!(signal_level(true, Some(150), Some(0.0)), 2);
         assert_eq!(signal_level(true, Some(20), Some(0.2)), 3);
+    }
+
+    // ---- Publicador proprietário da GUI (objetivo 1.3, testes primeiro) ----
+    // Nenhum código de produção neste bloco. A API mínima esperada da
+    // implementação, nos pontos de injeção que já existem
+    // (`AppConfig::acquire_room_for_share_at(path)` em config.rs, a
+    // caminho de virar `pub(crate)`, e `RelayConfig` em relay.rs), é:
+    //
+    //   // app/mod.rs (a GUI guarda `Option<OwnerPresence>` no App)
+    //   pub(super) struct OwnerPresence { /* acquisition, relay, relay_cfg, config_path */ }
+    //   impl OwnerPresence {
+    //       pub(super) fn enter(
+    //           cfg: &mut AppConfig,
+    //           config_path: &std::path::Path,
+    //           relay_cfg: RelayConfig,
+    //           spectator_launch: bool,
+    //       ) -> anyhow::Result<Option<Self>>;
+    //       pub(super) fn room(&self) -> &Room;
+    //       pub(super) fn is_fixed(&self) -> bool;
+    //       pub(super) fn capture_started(&self, handler: crate::relay::Handler);
+    //       pub(super) fn capture_stopped(&self);
+    //       pub(super) fn rotate(&mut self, cfg: &mut AppConfig) -> anyhow::Result<()>;
+    //   }
+    //   // relay.rs (suporte no fio; `start` delega Live com handler)
+    //   impl Relay {
+    //       pub(crate) fn start_with_presence(
+    //           cfg: RelayConfig, room: &Room, initial: PresenceKind,
+    //       ) -> Result<Self>;
+    //       pub(crate) fn set_handler(&self, handler: Option<Handler>);
+    //   }
+    //
+    // Semântica fixada: `enter` com `spectator_launch` (app aberto por
+    // link de assistir) devolve `None` sem tocar lease, arquivo ou
+    // broker; sem a lease livre também `None`. Titular com a lease sobe
+    // a Relay em Online (sem handler). `capture_started` instala o
+    // handler da captura e só então vira Live; `capture_stopped`
+    // (parar a sessão ou falhar/abortar a captura) retira o handler e
+    // volta a Online, na mesma instância/conexão/lease. `rotate`
+    // confirmado mantém a lease, persiste a nova dupla e troca o
+    // anúncio para o tópico dela; o Drop retira com Offline autenticado.
+    // Chamadas da GUI: `App::new` -> `enter(..., watch_link.is_some())`;
+    // sessão iniciada -> `capture_started(handler do hub)`; `stop_share`
+    // ou erro de `Session::start` -> `capture_stopped()`; "Novo link"
+    // confirmado -> `rotate()`.
+    use crate::relay::simulated_broker::{SimulatedBroker, presence_notice_for};
+    use crate::relay::{PresenceKind, RelayConfig};
+
+    fn persisted_profile(
+        tag: &str,
+        room: &crate::session::Room,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-owner-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let json = serde_json::json!({"room": {"id": room.id, "token": room.token}});
+        std::fs::write(&path, json.to_string()).unwrap();
+        (dir, path)
+    }
+
+    fn retained_notice(
+        broker: &SimulatedBroker,
+        token: &str,
+    ) -> (crate::relay::PresenceNotice, bool, bool) {
+        let payload = broker
+            .retained(&crate::relay::topic_presence(token))
+            .unwrap();
+        presence_notice_for(token, &payload).unwrap()
+    }
+
+    fn wait_kind(broker: &SimulatedBroker, token: &str, kind: PresenceKind) {
+        broker.wait_for("presença retida esperada", |b| {
+            b.retained(&crate::relay::topic_presence(token))
+                .is_some_and(|payload| {
+                    presence_notice_for(token, &payload)
+                        .is_some_and(|(n, will, offline)| n.kind == kind && !will && !offline)
+                })
+        });
+    }
+
+    fn capture_handler() -> crate::relay::Handler {
+        std::sync::Arc::new(|_| (200, "{}".to_string()))
+    }
+
+    fn enter_owner(
+        cfg: &mut crate::config::AppConfig,
+        path: &std::path::Path,
+        broker: &SimulatedBroker,
+    ) -> Option<super::OwnerPresence> {
+        super::OwnerPresence::enter(
+            cfg,
+            path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn spectator_entry_takes_no_lease_and_owner_entry_publishes_online() {
+        // Lançamento espectador: não toma a lease, não escreve o config
+        // e não publica nada. Titular logo depois: Online sem captura
+        // com a sala persistida; um segundo titular não obtém a lease.
+        let room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("spectator", &room);
+        let bytes_before = std::fs::read(&path).unwrap();
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+
+        let spectator = super::OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            true,
+        )
+        .unwrap();
+        assert!(spectator.is_none(), "espectador é passivo");
+        assert_eq!(broker.connect_count(), 0, "espectador não publica");
+        assert!(broker.recorded().is_empty());
+        assert!(
+            !path.with_extension("room.lock").exists(),
+            "espectador nem abre a lease"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+        assert!(
+            cfg.room.is_none(),
+            "espectador não toca o config em memória"
+        );
+
+        let owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        assert_eq!(owner.room(), &room);
+        assert!(owner.is_fixed());
+        assert_eq!(cfg.room, Some(room.clone()));
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        let wills = broker.registered_wills();
+        assert_eq!(wills.len(), 1);
+        assert!(wills[0].2, "Will retido");
+        let (will_notice, is_will, _) = presence_notice_for(&room.token, &wills[0].1).unwrap();
+        assert!(is_will && will_notice.kind == PresenceKind::Online);
+
+        // Segundo titular com a lease ocupada: nada, e nenhuma conexão nova.
+        let rival = enter_owner(&mut crate::config::AppConfig::default(), &path, &broker);
+        assert!(rival.is_none(), "a lease continua com o primeiro titular");
+        assert_eq!(broker.connect_count(), 1);
+
+        drop(owner);
+        broker.wait_for("offline retido ao sair", |b| {
+            b.retained(&crate::relay::topic_presence(&room.token))
+                .is_some_and(|payload| {
+                    presence_notice_for(&room.token, &payload)
+                        .is_some_and(|(_, will, offline)| offline && !will)
+                })
+        });
+        let recovered = enter_owner(&mut cfg, &path, &broker).expect("lease liberada");
+        assert_eq!(recovered.room(), &room);
+        drop(recovered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_handler_install_is_the_only_way_to_live_and_stop_or_abort_returns_online() {
+        // Live só quando o handler de captura é instalado; parar ou
+        // abortar/falhar volta a Online na mesma conexão e lease.
+        let room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("capture", &room);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        let online = retained_notice(&broker, &room.token).0;
+
+        // Parar sem captura instalada não sai do Online nem revisa.
+        owner.capture_stopped();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let topic = crate::relay::topic_presence(&room.token);
+        let kinds: Vec<PresenceKind> = broker
+            .recorded()
+            .into_iter()
+            .filter(|r| r.topic == topic)
+            .filter_map(|r| presence_notice_for(&room.token, &r.payload))
+            .map(|(n, _, _)| n.kind)
+            .collect();
+        assert!(
+            kinds.iter().all(|k| *k == PresenceKind::Online),
+            "sem handler de captura, nunca Live: {kinds:?}"
+        );
+
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &room.token, PresenceKind::Live);
+        let live = retained_notice(&broker, &room.token).0;
+        assert_eq!(live.instance, online.instance);
+        assert_eq!(live.connection, online.connection);
+        assert_eq!(live.revision, online.revision + 1);
+        assert!(owner.is_fixed(), "mesma lease durante a captura");
+        assert_eq!(broker.connect_count(), 1);
+
+        owner.capture_stopped();
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        let back = retained_notice(&broker, &room.token).0;
+        assert_eq!(back.instance, online.instance);
+        assert_eq!(back.revision, live.revision + 1);
+
+        // Novo ciclo interrompido por falha/abort: Live e volta a Online.
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &room.token, PresenceKind::Live);
+        let live2 = retained_notice(&broker, &room.token).0;
+        assert_eq!(live2.instance, online.instance);
+        assert_eq!(live2.revision, back.revision + 1);
+        owner.capture_stopped();
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        let aborted = retained_notice(&broker, &room.token).0;
+        assert_eq!(aborted.instance, online.instance);
+        assert_eq!(aborted.connection, online.connection);
+        assert_eq!(aborted.revision, live2.revision + 1);
+        assert_eq!(broker.connect_count(), 1, "uma conexão em todo o ciclo");
+        assert_eq!(broker.disconnect_count(), 0);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirmed_rotation_and_shutdown_replace_invite_on_a_distinct_topic() {
+        // Rotação confirmada sob a mesma lease: convite antigo Offline
+        // autenticado no seu tópico, novo anúncio Online no tópico da
+        // nova dupla; desligar retira o novo sem ressuscitar o antigo.
+        let old_room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("rotation", &old_room);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let mut owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &old_room.token, PresenceKind::Live);
+        let old_live = retained_notice(&broker, &old_room.token).0;
+
+        owner.rotate(&mut cfg).unwrap();
+        let new_room = owner.room().clone();
+        assert_ne!(new_room, old_room);
+        assert_ne!(new_room.token, old_room.token);
+        assert!(owner.is_fixed(), "rotação não libera a lease");
+        assert_eq!(cfg.room, Some(new_room.clone()));
+        assert_ne!(
+            crate::relay::topic_presence(&old_room.token),
+            crate::relay::topic_presence(&new_room.token),
+            "tópicos distintos por convite"
+        );
+
+        broker.wait_for("offline retido do convite anterior", |b| {
+            b.retained(&crate::relay::topic_presence(&old_room.token))
+                .is_some_and(|payload| {
+                    presence_notice_for(&old_room.token, &payload)
+                        .is_some_and(|(_, will, offline)| offline && !will)
+                })
+        });
+        wait_kind(&broker, &new_room.token, PresenceKind::Online);
+        let (old_offline, _, old_is_offline) = retained_notice(&broker, &old_room.token);
+        assert!(old_is_offline);
+        assert_eq!(old_offline.instance, old_live.instance);
+        let old_payload = broker
+            .retained(&crate::relay::topic_presence(&old_room.token))
+            .unwrap();
+        assert!(presence_notice_for(&new_room.token, &old_payload).is_none());
+        let new_payload = broker
+            .retained(&crate::relay::topic_presence(&new_room.token))
+            .unwrap();
+        assert!(presence_notice_for(&old_room.token, &new_payload).is_none());
+
+        drop(owner);
+        broker.wait_for("offline retido do novo convite ao desligar", |b| {
+            b.retained(&crate::relay::topic_presence(&new_room.token))
+                .is_some_and(|payload| {
+                    presence_notice_for(&new_room.token, &payload)
+                        .is_some_and(|(_, will, offline)| offline && !will)
+                })
+        });
+        assert!(
+            retained_notice(&broker, &old_room.token).2,
+            "o antigo continua retirado"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
