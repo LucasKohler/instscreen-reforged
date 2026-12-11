@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="pt-BR"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>INSTSCREEN — Transmitindo AO VIVO</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@500;700;800&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-error": "#450900",
+            "on-tertiary-fixed": "#003139",
+            "error-container": "#b92902",
+            "surface": "#0e0e14",
+            "on-primary": "#4e6700",
+            "outline-variant": "#48474e",
+            "outline": "#76747c",
+            "primary-container": "#c5fe18",
+            "surface-container": "#191920",
+            "surface-variant": "#25252e",
+            "surface-container-low": "#13131a",
+            "primary-dim": "#b8ef00",
+            "surface-tint": "#f3ffcd",
+            "on-error-container": "#ffd2c8",
+            "on-secondary-fixed": "#6c0034",
+            "tertiary-fixed-dim": "#00cbe7",
+            "secondary-fixed-dim": "#ffadc3",
+            "on-secondary-fixed-variant": "#a10050",
+            "inverse-surface": "#fcf8ff",
+            "background": "#0e0e14",
+            "inverse-on-surface": "#55545c",
+            "surface-dim": "#0e0e14",
+            "inverse-primary": "#4e6700",
+            "on-tertiary-fixed-variant": "#00515d",
+            "error": "#ff7351",
+            "tertiary": "#62e5ff",
+            "on-surface": "#f3eff9",
+            "secondary": "#ff6a9d",
+            "secondary-container": "#ba005d",
+            "tertiary-dim": "#00cbe7",
+            "on-primary-fixed-variant": "#506900",
+            "on-secondary-container": "#fff5f6",
+            "secondary-dim": "#ff6a9d",
+            "error-dim": "#d53d18",
+            "surface-container-high": "#1f1f27",
+            "tertiary-container": "#00daf7",
+            "surface-bright": "#2b2b35",
+            "tertiary-fixed": "#00daf7",
+            "primary-fixed": "#c5fe18",
+            "on-background": "#f3eff9",
+            "primary": "#f3ffcd",
+            "surface-container-highest": "#25252e",
+            "on-primary-fixed": "#384b00",
+            "on-tertiary": "#00515d",
+            "primary-fixed-dim": "#b8ef00",
+            "on-primary-container": "#475f00",
+            "on-secondary": "#470020",
+            "secondary-fixed": "#ffc1d0",
+            "on-tertiary-container": "#004752",
+            "on-surface-variant": "#acaab2",
+            "surface-container-lowest": "#000000"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {},
+          "fontFamily": {
+            "headline": ["Anybody"],
+            "display": ["Anybody"],
+            "body": ["Space Grotesk"],
+            "label": ["JetBrains Mono"]
+          },
+          "fontSize": {}
+        },
+      },
+    }
+  </script>
+<style>
+    .hud-grid {
+      background-image:
+        linear-gradient(to right, rgba(172, 170, 178, 0.04) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(172, 170, 178, 0.04) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+    .chamfer-card {
+      clip-path: polygon(14px 0, 100% 0, 100% calc(100% - 14px), calc(100% - 14px) 100%, 0 100%, 0 14px);
+    }
+    .chamfer-btn {
+      clip-path: polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
+    }
+    .glow-magenta {
+      box-shadow: 0 0 24px rgba(186, 0, 93, 0.45);
+    }
+    .glow-magenta-soft {
+      box-shadow: 0 0 16px rgba(255, 106, 157, 0.3);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased min-h-screen flex flex-col hud-grid selection:bg-primary-container selection:text-on-primary-container">
+<!-- TopNavBar -->
+<header class="bg-surface dark:bg-surface border-b border-outline-variant dark:border-outline-variant shadow-none docked full-width top-0 z-30">
+<div class="flex justify-between items-center w-full px-6 py-3">
+<!-- Left: Wordmark -->
+<div class="flex items-center gap-3">
+<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface dark:text-on-surface">INSTSCREEN</span>
+</div>
+<!-- Center/Right: Live Badge, Timer & Settings -->
+<div class="flex items-center gap-5">
+<div class="flex items-center gap-2.5 bg-secondary-container/25 border border-secondary px-3.5 py-1 rounded glow-magenta-soft">
+<span class="w-2 h-2 rounded-full bg-secondary animate-pulse"></span>
+<span class="font-label text-xs font-bold uppercase tracking-wider text-secondary">● AO VIVO</span>
+</div>
+<div class="font-label text-base font-bold tracking-wider text-on-surface tabular-nums" id="live-timer">
+          00:42:17
+        </div>
+<button aria-label="Configurações" class="text-on-surface-variant dark:text-on-surface-variant hover:text-primary-container dark:hover:text-primary-container transition-colors duration-150 active:scale-95 p-1" type="button">
+<span class="material-symbols-outlined text-xl" data-icon="settings">settings</span>
+</button>
+</div>
+</div>
+</header>
+<!-- Main Content -->
+<main class="flex-1 w-full max-w-7xl mx-auto px-6 py-6 flex flex-col justify-between gap-6">
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+<!-- Left 60% (7 cols) -->
+<section class="lg:col-span-7 flex flex-col gap-4">
+<!-- Chamfered Live Preview Frame -->
+<div class="relative p-[2px] bg-secondary chamfer-card glow-magenta-soft">
+<div class="relative bg-surface-container-lowest chamfer-card overflow-hidden aspect-video">
+<img class="w-full h-full object-cover" data-alt="A vibrant futuristic cyberpunk first-person shooter video game scene in action, featuring glowing neon acid lime and hot magenta HUD reticles, sleek sci-fi weapon in the foreground, rain-slicked dark metallic arena with electric cyan holographic billboards, intense dynamic lighting, high-contrast Neon Arena esports aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuAKl0gihDMPMtD8rjniYvQnbNlf8JUVWlPlrTnfZyR8Di6W3d7I2IE7kTTc05TcrqzOWC-DIjOGjp71BYADzVzU8YSqddWBtzpv-x-QPsYq1ru_HRd9qCAjqkefIJNw37Qi9xA_L8gIvDaGtLv0mayRb1EkkFqlOKL10cXR1yZ_C5FK6ZgimA-AcvXPHUpld_BfnfsgaMpz2KHWIwzsK4dyf7I2MPu6ARtQ8oS1TmjQfYdoG0CpX4baWypAwgNoqi4"/>
+<div class="absolute top-3 left-3 bg-surface-container-lowest/85 backdrop-blur-sm border border-secondary/60 px-2.5 py-1 rounded">
+<span class="font-label text-[11px] font-bold uppercase tracking-wider text-secondary">PREVIEW AO VIVO</span>
+</div>
+</div>
+</div>
+<!-- Caption -->
+<div class="flex items-center justify-between px-1">
+<div class="flex items-center gap-2 text-on-surface-variant">
+<span class="material-symbols-outlined text-base text-tertiary" data-icon="desktop_windows">desktop_windows</span>
+<span class="font-label text-xs uppercase tracking-wider font-medium">MONITOR 1 · ÁUDIO DO PC LIGADO</span>
+</div>
+<span class="font-label text-xs uppercase tracking-wider text-primary-container">1080p60</span>
+</div>
+<!-- HUD Stat Strip -->
+<div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+<div class="bg-surface-container border border-outline-variant rounded px-4 py-3 flex flex-col gap-1">
+<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">TAXA</span>
+<span class="font-label text-xl font-bold text-primary-container tabular-nums">60 FPS</span>
+</div>
+<div class="bg-surface-container border border-outline-variant rounded px-4 py-3 flex flex-col gap-1">
+<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">BITRATE</span>
+<span class="font-label text-xl font-bold text-on-surface tabular-nums">8.2 Mbps ↑</span>
+</div>
+<div class="bg-surface-container border border-outline-variant rounded px-4 py-3 flex flex-col gap-1">
+<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">LATÊNCIA</span>
+<span class="font-label text-xl font-bold text-tertiary tabular-nums">~120 ms</span>
+</div>
+<div class="bg-surface-container border border-outline-variant rounded px-4 py-3 flex flex-col gap-1">
+<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">REDE</span>
+<span class="font-label text-xl font-bold text-tertiary">P2P DIRETO</span>
+</div>
+</div>
+</section>
+<!-- Right 40% (5 cols) -->
+<aside class="lg:col-span-5 flex flex-col gap-4">
+<div class="bg-surface-container border border-outline-variant chamfer-card p-5 flex flex-col gap-4">
+<div class="flex items-center justify-between border-b border-outline-variant pb-3">
+<h1 class="font-headline text-lg font-extrabold uppercase tracking-tight text-on-surface">ASSISTINDO (3)</h1>
+<span class="font-label text-xs uppercase tracking-wider text-tertiary">SALA PRIVADA</span>
+</div>
+<!-- Friends HUD Rows -->
+<div class="flex flex-col gap-3">
+<!-- Row 1: Rafa -->
+<div class="bg-surface-container-low border border-outline-variant/80 rounded px-3.5 py-3 flex items-center justify-between gap-3">
+<div class="flex items-center gap-3 min-w-0">
+<div class="w-9 h-9 rounded bg-primary-container/20 border border-primary-container flex items-center justify-center shrink-0">
+<span class="font-headline text-sm font-extrabold text-primary-container">R</span>
+</div>
+<span class="font-body text-base font-semibold text-on-surface truncate">Rafa</span>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="font-label text-xs font-bold uppercase tracking-wider bg-primary-container text-on-primary-container px-2.5 py-0.5 rounded">1080p60</span>
+<span class="font-label text-xs font-bold text-on-surface-variant tabular-nums w-12 text-right">18 ms</span>
+</div>
+</div>
+<!-- Row 2: Bia -->
+<div class="bg-surface-container-low border border-outline-variant/80 rounded px-3.5 py-3 flex items-center justify-between gap-3">
+<div class="flex items-center gap-3 min-w-0">
+<div class="w-9 h-9 rounded bg-primary-container/20 border border-primary-container flex items-center justify-center shrink-0">
+<span class="font-headline text-sm font-extrabold text-primary-container">B</span>
+</div>
+<span class="font-body text-base font-semibold text-on-surface truncate">Bia</span>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="font-label text-xs font-bold uppercase tracking-wider bg-primary-container text-on-primary-container px-2.5 py-0.5 rounded">1080p60</span>
+<span class="font-label text-xs font-bold text-on-surface-variant tabular-nums w-12 text-right">32 ms</span>
+</div>
+</div>
+<!-- Row 3: Duda -->
+<div class="bg-surface-container-low border border-outline-variant/80 rounded px-3.5 py-3 flex items-center justify-between gap-3">
+<div class="flex items-center gap-3 min-w-0">
+<div class="w-9 h-9 rounded bg-tertiary/15 border border-tertiary flex items-center justify-center shrink-0">
+<span class="font-headline text-sm font-extrabold text-tertiary">D</span>
+</div>
+<div class="flex flex-col min-w-0">
+<span class="font-body text-base font-semibold text-on-surface truncate">Duda</span>
+<span class="font-label text-[11px] text-on-surface-variant">PC mais fraco</span>
+</div>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="font-label text-xs font-bold uppercase tracking-wider bg-tertiary text-on-tertiary px-2.5 py-0.5 rounded">720p30</span>
+<span class="font-label text-xs font-bold text-on-surface-variant tabular-nums w-12 text-right">95 ms</span>
+</div>
+</div>
+</div>
+<!-- Secondary Action: Copy Room Link -->
+<div class="pt-2 border-t border-outline-variant/60 flex justify-end">
+<button class="inline-flex items-center gap-2 font-label text-xs font-bold uppercase tracking-wider text-tertiary hover:text-primary-container transition-colors duration-150 active:scale-95 py-1" id="copy-link-btn" type="button">
+<span class="material-symbols-outlined text-base" data-icon="content_copy">content_copy</span>
+<span id="copy-link-text">COPIAR LINK DA SALA</span>
+</button>
+</div>
+</div>
+</aside>
+</div>
+<!-- Bottom: Primary Destructive Action -->
+<div class="flex justify-center pt-2 pb-2">
+<button class="bg-secondary-container hover:bg-secondary text-on-secondary-container font-headline text-lg font-extrabold uppercase tracking-wider px-14 py-4 chamfer-btn glow-magenta transition-all duration-150 active:scale-95 flex items-center gap-3" type="button">
+<span class="material-symbols-outlined text-2xl" data-icon="stop_circle">stop_circle</span>
+<span>PARAR</span>
+</button>
+</div>
+</main>
+<script>
+    const copyBtn = document.getElementById('copy-link-btn');
+    const copyText = document.getElementById('copy-link-text');
+    if (copyBtn && copyText) {
+      copyBtn.addEventListener('click', () => {
+        const original = copyText.textContent;
+        copyText.textContent = 'LINK COPIADO!';
+        setTimeout(() => {
+          copyText.textContent = original;
+        }, 1800);
+      });
+    }
+  </script>
+</body></html>

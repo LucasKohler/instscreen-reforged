@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="pt-BR"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>INSTSCREEN — Erro de conexão</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@400;500;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-surface": "#f3eff9",
+            "secondary-dim": "#ff6a9d",
+            "outline": "#76747c",
+            "secondary-fixed-dim": "#ffadc3",
+            "on-primary-fixed-variant": "#506900",
+            "surface-container-high": "#1f1f27",
+            "on-secondary-container": "#fff5f6",
+            "on-secondary-fixed": "#6c0034",
+            "error-container": "#b92902",
+            "secondary-fixed": "#ffc1d0",
+            "secondary-container": "#ba005d",
+            "inverse-primary": "#4e6700",
+            "background": "#0e0e14",
+            "inverse-on-surface": "#55545c",
+            "primary-fixed": "#c5fe18",
+            "on-surface-variant": "#acaab2",
+            "secondary": "#ff6a9d",
+            "surface": "#0e0e14",
+            "surface-tint": "#f3ffcd",
+            "on-tertiary": "#00515d",
+            "inverse-surface": "#fcf8ff",
+            "surface-dim": "#0e0e14",
+            "on-error-container": "#ffd2c8",
+            "error-dim": "#d53d18",
+            "error": "#ff7351",
+            "on-error": "#450900",
+            "primary-dim": "#b8ef00",
+            "on-tertiary-fixed": "#003139",
+            "primary-container": "#c5fe18",
+            "surface-container-highest": "#25252e",
+            "on-tertiary-fixed-variant": "#00515d",
+            "surface-variant": "#25252e",
+            "on-secondary-fixed-variant": "#a10050",
+            "tertiary": "#62e5ff",
+            "primary": "#f3ffcd",
+            "surface-container-low": "#13131a",
+            "tertiary-fixed-dim": "#00cbe7",
+            "tertiary-container": "#00daf7",
+            "on-tertiary-container": "#004752",
+            "tertiary-fixed": "#00daf7",
+            "outline-variant": "#48474e",
+            "on-primary-container": "#475f00",
+            "on-primary-fixed": "#384b00",
+            "tertiary-dim": "#00cbe7",
+            "on-primary": "#4e6700",
+            "on-secondary": "#470020",
+            "on-background": "#f3eff9",
+            "primary-fixed-dim": "#b8ef00",
+            "surface-bright": "#2b2b35",
+            "surface-container": "#191920",
+            "surface-container-lowest": "#000000"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {},
+          "fontFamily": {
+            "headline": ["Anybody"],
+            "display": ["Anybody"],
+            "body": ["Space Grotesk"],
+            "label": ["JetBrains Mono"]
+          },
+          "fontSize": {}
+        },
+      },
+    }
+  </script>
+<style>
+    .hud-grid {
+      background-image:
+        linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+      background-size: 36px 36px;
+    }
+
+    .chamfer-btn {
+      clip-path: polygon(
+        14px 0, 100% 0, 100% calc(100% - 14px),
+        calc(100% - 14px) 100%, 0 100%, 0 14px
+      );
+    }
+
+    .chamfer-chip {
+      clip-path: polygon(
+        8px 0, 100% 0, 100% calc(100% - 8px),
+        calc(100% - 8px) 100%, 0 100%, 0 8px
+      );
+    }
+
+    .lime-glow {
+      box-shadow: 0 0 28px rgba(197, 254, 24, 0.35), 0 0 8px rgba(197, 254, 24, 0.2);
+    }
+
+    .lime-glow:hover {
+      box-shadow: 0 0 36px rgba(197, 254, 24, 0.5), 0 0 12px rgba(197, 254, 24, 0.3);
+    }
+
+    .magenta-glow {
+      box-shadow: 0 0 18px rgba(255, 46, 136, 0.35);
+    }
+
+    @keyframes rgbGlitch {
+      0%, 88%, 100% {
+        transform: translate(0, 0);
+        text-shadow: -2px 0 rgba(98, 229, 255, 0.7), 2px 0 rgba(255, 106, 157, 0.7);
+      }
+      90% {
+        transform: translate(-2px, 1px);
+        text-shadow: -4px -1px rgba(98, 229, 255, 0.9), 4px 1px rgba(255, 106, 157, 0.9);
+      }
+      92% {
+        transform: translate(2px, -1px);
+        text-shadow: 3px 0 rgba(98, 229, 255, 0.85), -3px 0 rgba(255, 106, 157, 0.85);
+      }
+      94% {
+        transform: translate(0, 0);
+        text-shadow: -2px 0 rgba(98, 229, 255, 0.7), 2px 0 rgba(255, 106, 157, 0.7);
+      }
+    }
+
+    .glitch-icon {
+      animation: rgbGlitch 4.2s infinite;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface font-body min-h-screen flex flex-col hud-grid antialiased selection:bg-primary-container selection:text-on-primary-container">
+<header class="bg-surface-container-low/90 backdrop-blur-md w-full px-6 py-3 flex justify-between items-center sticky top-0 z-20 shadow-lg shadow-black/40">
+<div class="flex items-center gap-3">
+<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface">INSTSCREEN</span>
+</div>
+<div class="flex items-center gap-3">
+<div class="chamfer-chip bg-surface-container-high border border-outline-variant/60 px-3.5 py-1.5 flex items-center gap-2">
+<span class="font-label text-xs uppercase tracking-wider text-on-surface-variant">SALA:</span>
+<span class="font-label text-xs font-bold tracking-wider text-tertiary">lucas-7F3K</span>
+</div>
+<div class="bg-secondary-container text-on-secondary-container px-3.5 py-1.5 rounded-full flex items-center gap-1.5 magenta-glow">
+<span class="font-label text-xs font-bold uppercase tracking-wider">✕ SEM CONEXÃO</span>
+</div>
+</div>
+</header>
+<main class="flex-1 flex items-center justify-center px-6 py-12">
+<div class="w-full max-w-lg flex flex-col items-center text-center">
+<div class="relative mb-7 flex items-center justify-center">
+<div class="absolute w-28 h-28 rounded-full bg-secondary-container/20 blur-2xl pointer-events-none"></div>
+<span class="material-symbols-outlined glitch-icon text-secondary-dim select-none" data-icon="link_off" style="font-size: 84px; font-variation-settings: 'wght' 600;">link_off</span>
+</div>
+<h1 class="font-headline text-3xl sm:text-4xl font-extrabold uppercase tracking-tight text-on-surface mb-4">
+        NÃO DEU PARA CONECTAR
+      </h1>
+<p class="font-body text-base sm:text-lg text-on-surface-variant leading-relaxed max-w-md mb-6">
+        A rede de vocês dois não deixou a conexão direta passar. Na maioria das vezes, tentar de novo resolve.
+      </p>
+<div class="w-full max-w-sm mb-9">
+<button aria-expanded="false" class="mx-auto flex items-center gap-1.5 font-label text-xs uppercase tracking-wider text-on-surface-variant hover:text-on-surface transition-colors duration-150 py-1.5 px-3 rounded bg-surface-container-low/80 border border-outline-variant/40 hover:border-outline-variant" id="details-toggle" type="button">
+<span>CÓDIGO: ICE-TIMEOUT · 3 TENTATIVAS</span>
+<span class="material-symbols-outlined transition-transform duration-150" data-icon="expand_more" id="details-chevron" style="font-size: 16px;">expand_more</span>
+</button>
+<div class="hidden mt-2.5 text-left bg-surface-container border border-outline-variant/50 rounded p-3.5 font-label text-xs text-on-surface-variant space-y-1.5" id="details-panel">
+<div class="flex justify-between">
+<span class="text-outline">PROTOCOLO</span>
+<span class="text-on-surface">WebRTC P2P (ICE)</span>
+</div>
+<div class="flex justify-between">
+<span class="text-outline">FALHA</span>
+<span class="text-secondary-dim">NAT restrito / Timeout 12s</span>
+</div>
+<div class="flex justify-between">
+<span class="text-outline">SALA</span>
+<span class="text-tertiary">lucas-7F3K</span>
+</div>
+</div>
+</div>
+<button class="chamfer-btn lime-glow bg-primary-container text-on-primary-container font-headline font-extrabold text-lg sm:text-xl uppercase tracking-wider px-12 py-4 transition-all duration-150 active:scale-95 hover:bg-primary-fixed focus:outline-none focus:ring-2 focus:ring-primary-container/60" id="retry-btn" type="button">
+        TENTAR DE NOVO
+      </button>
+<a class="mt-6 font-label text-xs uppercase tracking-widest text-tertiary hover:text-tertiary-fixed transition-colors duration-150 underline underline-offset-4 decoration-tertiary/40 hover:decoration-tertiary" href="#como-resolver">
+        COMO RESOLVER
+      </a>
+</div>
+</main>
+<script>
+    const detailsToggle = document.getElementById('details-toggle');
+    const detailsPanel = document.getElementById('details-panel');
+    const detailsChevron = document.getElementById('details-chevron');
+
+    detailsToggle.addEventListener('click', () => {
+      const isOpen = !detailsPanel.classList.contains('hidden');
+      detailsPanel.classList.toggle('hidden', isOpen);
+      detailsToggle.setAttribute('aria-expanded', String(!isOpen));
+      detailsChevron.style.transform = isOpen ? 'rotate(0deg)' : 'rotate(180deg)';
+    });
+
+    const retryBtn = document.getElementById('retry-btn');
+    retryBtn.addEventListener('click', () => {
+      retryBtn.textContent = 'CONECTANDO...';
+      retryBtn.disabled = true;
+      retryBtn.classList.add('opacity-80', 'cursor-wait');
+      setTimeout(() => {
+        retryBtn.textContent = 'TENTAR DE NOVO';
+        retryBtn.disabled = false;
+        retryBtn.classList.remove('opacity-80', 'cursor-wait');
+      }, 1500);
+    });
+  </script>
+</body></html>

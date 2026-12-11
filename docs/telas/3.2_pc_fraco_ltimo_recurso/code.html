@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="pt-BR"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>INSTSCREEN — Assistindo</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@500;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-dim": "#0e0e14",
+            "on-tertiary-container": "#004752",
+            "surface-container-lowest": "#000000",
+            "surface-container": "#191920",
+            "surface-container-highest": "#25252e",
+            "tertiary": "#62e5ff",
+            "tertiary-dim": "#00cbe7",
+            "on-tertiary-fixed": "#003139",
+            "surface-container-low": "#13131a",
+            "on-surface-variant": "#acaab2",
+            "secondary-dim": "#ff6a9d",
+            "on-primary-fixed-variant": "#506900",
+            "secondary-fixed-dim": "#ffadc3",
+            "error": "#ff7351",
+            "error-container": "#b92902",
+            "surface-container-high": "#1f1f27",
+            "outline-variant": "#48474e",
+            "on-tertiary-fixed-variant": "#00515d",
+            "on-secondary": "#470020",
+            "tertiary-container": "#00daf7",
+            "tertiary-fixed-dim": "#00cbe7",
+            "background": "#0e0e14",
+            "on-tertiary": "#00515d",
+            "surface": "#0e0e14",
+            "secondary-fixed": "#ffc1d0",
+            "surface-variant": "#25252e",
+            "primary-container": "#c5fe18",
+            "on-primary-fixed": "#384b00",
+            "primary-dim": "#b8ef00",
+            "on-secondary-fixed-variant": "#a10050",
+            "on-error": "#450900",
+            "inverse-primary": "#4e6700",
+            "on-surface": "#f3eff9",
+            "primary-fixed": "#c5fe18",
+            "on-primary-container": "#475f00",
+            "primary-fixed-dim": "#b8ef00",
+            "inverse-surface": "#fcf8ff",
+            "secondary-container": "#ba005d",
+            "tertiary-fixed": "#00daf7",
+            "on-secondary-container": "#fff5f6",
+            "surface-bright": "#2b2b35",
+            "on-primary": "#4e6700",
+            "error-dim": "#d53d18",
+            "outline": "#76747c",
+            "on-secondary-fixed": "#6c0034",
+            "on-background": "#f3eff9",
+            "on-error-container": "#ffd2c8",
+            "inverse-on-surface": "#55545c",
+            "primary": "#f3ffcd",
+            "surface-tint": "#f3ffcd",
+            "secondary": "#ff6a9d"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {},
+          "fontFamily": {
+            "headline": [
+              "Anybody"
+            ],
+            "display": [
+              "Anybody"
+            ],
+            "body": [
+              "Space Grotesk"
+            ],
+            "label": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {}
+        },
+      },
+    }
+  </script>
+<style>
+    .chamfer-card {
+      clip-path: polygon(
+        10px 0,
+        100% 0,
+        100% calc(100% - 10px),
+        calc(100% - 10px) 100%,
+        0 100%,
+        0 10px
+      );
+    }
+    .chamfer-chip {
+      clip-path: polygon(
+        6px 0,
+        100% 0,
+        100% calc(100% - 6px),
+        calc(100% - 6px) 100%,
+        0 100%,
+        0 6px
+      );
+    }
+    @keyframes countdown {
+      from { width: 100%; }
+      to { width: 0%; }
+    }
+    .toast-countdown {
+      animation: countdown 8s linear forwards;
+    }
+  </style>
+</head>
+<body class="bg-surface-dim text-on-surface font-body antialiased overflow-hidden select-none w-screen h-screen relative">
+<main class="relative w-full h-full overflow-hidden">
+<img class="w-full h-full object-cover object-center" data-alt="First-person shooter cyber-arena video game screenshot in ultra-wide perspective, featuring a futuristic neon-lit sci-fi combat arena with glowing cyan and hot magenta energy barriers, sleek metallic walkways, and holographic target markers. A high-tech tactical rifle is held in the foreground with subtle acid lime ammo HUD readouts. Dramatic volumetric lighting, crisp dark shadows, fast-paced arcade esports atmosphere." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDn37KdDQ5hgLupo97XE7Jv74Xz0kMdU_mzJNvslUsE98apTDXvZyMnmZ_Prf6-IrSo0_X-3_4BvpWTNuEw3NAyW097L0sHJ9TfqqejPkLlfzOgIzX3ApYJwkXJXZU6ZpX7A3WRMsPoooCR3OhUMISSCnY8oMGghi-C4xkhr6P2NUd21i8QMheW07sv-8C_AZurjCjLIZI4m2qAf6c5QlVb7NjXz6jvIzl8P1yvpTvlbk1DZ_UDUgux0mcI7FNpFQ8"/>
+<div class="absolute inset-0 bg-gradient-to-b from-surface-dim/55 via-transparent to-surface-dim/30 pointer-events-none"></div>
+<div class="absolute top-4 left-5 z-20 flex items-center gap-2.5 px-3.5 py-2 bg-surface-dim/85 backdrop-blur-md border border-secondary/70 chamfer-chip shadow-[0_0_16px_rgba(255,106,157,0.28)]">
+<span class="w-2.5 h-2.5 rounded-full bg-secondary animate-pulse shadow-[0_0_10px_rgba(255,106,157,0.9)]"></span>
+<span class="font-label text-xs font-bold tracking-wider uppercase text-on-surface">
+        AO VIVO <span class="text-secondary mx-1">·</span> LUCAS
+      </span>
+</div>
+<div class="absolute top-4 right-5 z-20 flex items-center gap-2 px-3.5 py-2 bg-surface-dim/85 backdrop-blur-md border border-tertiary/50 chamfer-chip shadow-[0_0_14px_rgba(98,229,255,0.2)]">
+<span class="font-label text-xs font-bold tracking-wider uppercase text-tertiary">
+        720p30 <span class="text-outline-variant mx-1">·</span> 98 ms
+      </span>
+</div>
+<div class="absolute top-4 left-1/2 -translate-x-1/2 z-30 w-full max-w-[460px] px-4" id="low-pc-toast">
+<div class="relative bg-surface-dim/85 backdrop-blur-md border border-tertiary/80 chamfer-card shadow-[0_0_24px_rgba(98,229,255,0.25)] overflow-hidden">
+<div class="flex items-start gap-3.5 px-4 pt-3.5 pb-4">
+<div class="mt-0.5 flex-shrink-0 w-9 h-9 flex items-center justify-center bg-tertiary/15 border border-tertiary/50 chamfer-chip shadow-[0_0_14px_rgba(98,229,255,0.4)]">
+<span class="material-symbols-outlined text-tertiary text-[20px]" data-icon="speed" style="font-variation-settings: 'FILL' 1;">speed</span>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2">
+<h2 class="font-label text-xs font-bold tracking-widest uppercase text-tertiary">
+                MODO LEVE ATIVADO
+              </h2>
+</div>
+<p class="mt-1 text-sm leading-snug text-on-surface font-body">
+              Seu PC estava sofrendo, então caímos para 720p30 para não travar.
+            </p>
+<div class="mt-2.5 flex items-center gap-4">
+<button class="font-label text-xs font-bold tracking-wider uppercase text-primary-container hover:text-primary transition-colors cursor-pointer" onclick="dismissToast()" type="button">
+                OK
+              </button>
+<button class="font-label text-xs font-medium tracking-wider uppercase text-on-surface-variant hover:text-on-surface transition-colors cursor-pointer" onclick="dismissToast()" type="button">
+                VOLTAR PARA 1080p60
+              </button>
+</div>
+</div>
+</div>
+<div class="w-full h-[3px] bg-surface-container-highest">
+<div class="h-full bg-tertiary shadow-[0_0_8px_rgba(98,229,255,0.8)] toast-countdown"></div>
+</div>
+</div>
+</div>
+</main>
+<script>
+    function dismissToast() {
+      const toast = document.getElementById('low-pc-toast');
+      if (toast) {
+        toast.style.transition = 'opacity 180ms ease, transform 180ms ease';
+        toast.style.opacity = '0';
+        toast.style.transform = 'translate(-50%, -8px)';
+        setTimeout(() => toast.remove(), 200);
+      }
+    }
+    setTimeout(dismissToast, 8000);
+  </script>
+</body></html>

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Worker DeepSeek do plano v10 (gerado pela skill novo-projeto)
+  "model": "opencode-go/deepseek-v4.1-flash",
+  // Esforço de raciocínio max por padrão. A raiz não guarda o #variant, então ele vai no agente build
+  "agents": {
+    "build": { "model": "opencode-go/deepseek-v4.1-flash#max" }
+  },
+  // Compacta a conversa do worker com ~20% da janela ocupada (~200k no DeepSeek), para tarefa longa não reenviar 400k+ a cada chamada
+  "compaction": { "buffer": "80%" },
+  // OpenCode 2.x: lista de regras {action, resource, effect}; a última regra que casa vence
+  "permissions": [
+    { "action": "edit", "resource": "*", "effect": "allow" },
+    { "action": "read", "resource": "*.env", "effect": "deny" },
+    { "action": "read", "resource": "**/*.env", "effect": "deny" },
+    { "action": "read", "resource": "**/.env.*", "effect": "deny" },
+    // .env.example é modelo sem segredo: o worker precisa ler para documentar variáveis
+    { "action": "read", "resource": "**/.env.example", "effect": "allow" },
+    { "action": "shell", "resource": "*", "effect": "deny" },
+    { "action": "shell", "resource": "just verify*", "effect": "allow" },
+    // workers do Orca reportam ao orquestrador (worker_done/ask) pelo CLI do Orca
+    { "action": "shell", "resource": "orca orchestration*", "effect": "allow" },
+    { "action": "shell", "resource": "git diff*", "effect": "allow" },
+    { "action": "shell", "resource": "git status*", "effect": "allow" },
+    { "action": "webfetch", "resource": "*", "effect": "deny" },
+    { "action": "websearch", "resource": "*", "effect": "deny" }
+  ],
+  "mcp": {
+    "servers": {
+      "hindsight": { "type": "remote", "url": "http://127.0.0.1:8888/mcp/eng-instscreen-reforged/" }
+    }
+  }
+}

@@ -1,0 +1,34 @@
+schema: spec-driven
+
+context: |
+  Language: pt-BR
+  All artifacts must be written in pt-BR.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+  Fluxo do plano v10: orquestrador, worker e revisor vêm da tabela "Modelos padrão"
+  do ~/eng-home/AGENTS.md (hoje Codex orquestra e delega a workers Pi pelo Orca ou `pi -p`),
+  com gates de build/testes e revisão de diff. Validador deste repositório: `just verify`.
+
+rules:
+  proposal:
+    - "Inclua no topo a linha exata `Orquestrador: <agente> · Revisor: <agente>`, com os agentes da tabela Modelos padrão do ~/eng-home/AGENTS.md (hoje `Orquestrador: Codex · Revisor: Gemini`), para tarefas de tela ou de lógica."
+    - Sempre declare o que está fora de escopo.
+    - Se a feature tiver tela, inclua a referência visual (link do Figma ou descrição das telas).
+  specs:
+    - Todo requisito tem pelo menos um cenário testável (WHEN/THEN) que vire teste automatizado.
+  design:
+    - Em repositório grande ou legado, comece com um mapa de contexto (arquivos, dependências, riscos) antes das decisões.
+  tasks:
+    - "Delegar por padrão: toda tarefa de código (produção, testes, fixtures, CI) é [opencode]. [codex]/[claude] só em tarefa de verificação (conferir cobertura, rodar a suíte completa, auditar), nunca de código."
+    - "Toda tarefa [opencode] cita ALVOS, VALIDADOR e REF, TESTES ou o esqueleto/cenários que o worker deve seguir. Decisões de arquitetura ou regra ambígua ficam escritas na tarefa ou no design.md, não reservam a tarefa ao orquestrador."
+    - "Área sensível (autenticação, dinheiro, integridade de dados): duas tarefas [opencode], uma que escreve os testes a partir dos cenários do spec e outra que implementa sem alterar esses testes."
+    - "Meta: 80% ou mais das tarefas [opencode]."
+    - "Por último, confira se a linha `Orquestrador:` do proposal.md bate com a tabela Modelos padrão do ~/eng-home/AGENTS.md e corrija se não bater. Termine o tasks.md com a linha `Próximo passo: sessão nova de <Orquestrador> neste worktree, pedindo: aplicar <change>.`"
+
+operations:
+  apply:
+    guidance:
+      - Use a skill orquestrar-deepseek (entrada pela skill tarefa).
+      - Registre cada delegação em .agents/orquestracao.log.
+  archive:
+    guidance:
+      - Antes de arquivar, faça 1 retain no Hindsight com o resumo da feature (até 2.500 caracteres).

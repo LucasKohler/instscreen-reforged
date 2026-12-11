@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="pt-BR"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Assistindo — ÁUDIO E QUALIDADE | INSTSCREEN</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@500;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary-container": "#fff5f6",
+            "on-secondary": "#470020",
+            "on-error": "#450900",
+            "primary": "#f3ffcd",
+            "background": "#0e0e14",
+            "on-primary-fixed": "#384b00",
+            "surface-tint": "#f3ffcd",
+            "outline": "#76747c",
+            "on-secondary-fixed-variant": "#a10050",
+            "surface-dim": "#0e0e14",
+            "secondary-fixed": "#ffc1d0",
+            "surface-container-low": "#13131a",
+            "surface": "#0e0e14",
+            "on-tertiary-fixed-variant": "#00515d",
+            "on-tertiary": "#00515d",
+            "primary-container": "#c5fe18",
+            "inverse-surface": "#fcf8ff",
+            "error-container": "#b92902",
+            "on-background": "#f3eff9",
+            "surface-container": "#191920",
+            "on-primary-fixed-variant": "#506900",
+            "tertiary-fixed-dim": "#00cbe7",
+            "primary-fixed": "#c5fe18",
+            "tertiary-dim": "#00cbe7",
+            "inverse-primary": "#4e6700",
+            "secondary-dim": "#ff6a9d",
+            "tertiary-container": "#00daf7",
+            "primary-dim": "#b8ef00",
+            "surface-container-highest": "#25252e",
+            "surface-container-lowest": "#000000",
+            "secondary": "#ff6a9d",
+            "secondary-container": "#ba005d",
+            "on-tertiary-fixed": "#003139",
+            "error": "#ff7351",
+            "tertiary": "#62e5ff",
+            "on-error-container": "#ffd2c8",
+            "on-secondary-fixed": "#6c0034",
+            "error-dim": "#d53d18",
+            "surface-variant": "#25252e",
+            "on-primary-container": "#475f00",
+            "on-tertiary-container": "#004752",
+            "surface-container-high": "#1f1f27",
+            "surface-bright": "#2b2b35",
+            "on-surface": "#f3eff9",
+            "on-surface-variant": "#acaab2",
+            "on-primary": "#4e6700",
+            "secondary-fixed-dim": "#ffadc3",
+            "tertiary-fixed": "#00daf7",
+            "primary-fixed-dim": "#b8ef00",
+            "outline-variant": "#48474e",
+            "inverse-on-surface": "#55545c"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {},
+          "fontFamily": {
+            "headline": [
+              "Anybody"
+            ],
+            "display": [
+              "Anybody"
+            ],
+            "body": [
+              "Space Grotesk"
+            ],
+            "label": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {}
+        },
+      },
+    }
+  </script>
+<style>
+    .hud-grid {
+      background-image:
+        linear-gradient(to right, rgba(72, 71, 78, 0.14) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(72, 71, 78, 0.14) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+    .chamfer-lg {
+      clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 14px 100%, 0 calc(100% - 14px));
+    }
+    .chamfer-sm {
+      clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+    }
+    .glow-lime {
+      box-shadow: 0 0 18px rgba(197, 254, 24, 0.35);
+    }
+    .glow-magenta {
+      box-shadow: 0 0 14px rgba(186, 0, 93, 0.45);
+    }
+    input[type="range"].hud-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      height: 6px;
+      border-radius: 2px;
+      outline: none;
+    }
+    input[type="range"].hud-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 14px;
+      height: 18px;
+      background: #c5fe18;
+      border: 1px solid #0e0e14;
+      border-radius: 2px;
+      cursor: pointer;
+      box-shadow: 0 0 8px rgba(197, 254, 24, 0.5);
+    }
+    input[type="range"].hud-slider.muted::-webkit-slider-thumb {
+      background: #76747c;
+      box-shadow: none;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary-container selection:text-on-primary-container h-screen w-screen overflow-hidden flex flex-col hud-grid">
+<!-- TopNavBar -->
+<header class="bg-surface dark:bg-surface docked full-width top-0 z-30 shadow-lg shadow-surface-container-lowest/60">
+<div class="flex justify-between items-center w-full px-6 py-3">
+<div class="flex items-center gap-4">
+<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface dark:text-on-surface">INSTSCREEN</span>
+<span class="hidden sm:inline-flex items-center gap-2 px-3 py-1 bg-surface-container-high border border-outline-variant rounded font-label text-xs uppercase tracking-wider text-tertiary">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+          SALA: VÁRIAS TRANSMISSÕES
+        </span>
+</div>
+<div class="flex items-center gap-5">
+<div class="flex items-center gap-2 px-3 py-1 bg-surface-container border border-primary-container/40 rounded">
+<span class="w-2 h-2 rounded-full bg-primary-container animate-pulse"></span>
+<span class="font-label text-xs font-bold uppercase tracking-wider text-primary-container dark:text-primary-container">ONLINE</span>
+</div>
+<button aria-label="Configurações" class="text-on-surface-variant dark:text-on-surface-variant hover:text-primary-container dark:hover:text-primary-container transition-colors duration-150 active:scale-95 flex items-center justify-center" type="button">
+<span class="material-symbols-outlined text-xl">settings</span>
+</button>
+</div>
+</div>
+</header>
+<!-- Main Workspace (Background Multi-Stream + Foreground HUD Panel) -->
+<main class="relative flex-1 flex overflow-hidden">
+<!-- Background Layer: Multi-stream layout (slightly dimmed) -->
+<div class="flex-1 flex flex-col p-4 gap-4 opacity-45 brightness-75 transition-all duration-200 select-none pointer-events-none">
+<div class="flex-1 grid grid-cols-12 gap-4 min-h-0">
+<!-- Left: Large Focused Game Stream (RAFA) -->
+<section class="col-span-12 lg:col-span-9 relative bg-surface-container-lowest border border-outline-variant rounded overflow-hidden flex flex-col">
+<img class="w-full h-full object-cover" data-alt="A high-energy competitive first-person shooter gameplay screen in a dark futuristic cyberpunk arena. Vibrant neon lime and electric cyan HUD elements, glowing weapon sights, and fast-paced motion blur dominate the frame. The lighting is moody and high-contrast against deep obsidian shadows, matching an arcade esports aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuBZjDbE-PqGsERsK-syLS-9gKGnIHlS00JY8so5poW8zL9CExOp4nxvo2ZP7M9JNUNnDibpvFVBNA7gNEbiUHmOlWI5tPFpPwqTGCMYzvRxAXybvaU9tkwDWGCt9VMu5PFxC1YCPKcxonep2NjcgBmOkm_53mwM9AaKvc3aivkpPC3vQtR74sVL3aATGdzEXg7PdJzQyclLZpA_WwrZktNknOxmAFJfc0ysssio8-V2RkuYzieETWL4bbGKjG1HF04"/>
+<!-- Top-left Streamer & Live Badges -->
+<div class="absolute top-3 left-3 flex items-center gap-2">
+<span class="px-2.5 py-1 bg-secondary-container text-on-secondary-container font-label text-xs font-bold uppercase tracking-wider rounded flex items-center gap-1.5 glow-magenta">
+<span class="w-2 h-2 rounded-full bg-on-secondary-container"></span>
+              AO VIVO
+            </span>
+<span class="px-2.5 py-1 bg-surface/90 border border-outline-variant font-headline text-xs font-extrabold uppercase tracking-tight text-on-surface rounded">
+              RAFA
+            </span>
+</div>
+<!-- Top-right Stats -->
+<div class="absolute top-3 right-3 px-2.5 py-1 bg-surface/90 border border-outline-variant rounded font-label text-xs uppercase tracking-wider text-tertiary">
+            1080P60 · 42 MS
+          </div>
+<!-- Bottom-right Webcam PiP -->
+<div class="absolute bottom-3 right-3 w-44 h-28 bg-surface-container border border-primary-container/60 rounded overflow-hidden shadow-xl">
+<img class="w-full h-full object-cover" data-alt="A young gamer wearing a sleek dark headset with subtle neon lime RGB accents, focused intensely on a monitor in a dimly lit room. Soft cyan and magenta ambient LED strips illuminate the background wall. The mood is competitive and authentic to a late-night P2P gaming session." src="https://lh3.googleusercontent.com/aida-public/AB6AXuBa7AYh9iLyLFiEkTuvdzKAi6G5Jh-nAPdKgUpWWdoTh5MqIUCdaRmuDzQFVZhurvdFmrgget8nF1u87i-2-NfAfzdDXXHfKW9k0iEj3uWIZJapSdEWvU4FXjhowJJCTRL1-OnjL9BSz8jQz-xhj-8ywsLzud2LHdeVkhB_4Jlh2bjclzIZiYhTxC1hQXOj81VZsz3syMe-_j8HJ4j19yqjxYMKzclEp-ZetS5SWSmLoEAEb9M_jfHGcXwWxdEZBV8"/>
+<span class="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 bg-surface/90 font-label text-[10px] uppercase tracking-wider text-on-surface rounded">RAFA · CAM</span>
+</div>
+</section>
+<!-- Right Column: Smaller Stream Thumbnails + Webcams Row -->
+<aside class="hidden lg:flex lg:col-span-3 flex-col gap-3 min-h-0">
+<!-- BIA Thumbnail -->
+<div class="relative flex-1 bg-surface-container border border-outline-variant rounded overflow-hidden">
+<img class="w-full h-full object-cover" data-alt="A vibrant third-person battle royale game screen showing a stylized neon-lit city skyline at night. Bright magenta and cyan particle effects burst across the screen, with crisp dark-mode HUD overlays. The visual style is loud, energetic, and tailored for an arcade gaming broadcast." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDaknRPDFXHD5-hE_ooMreeLXCDtkF6HWb359dxW2Q-SN0wdR8HyNjYAxiZXOkR_EJeRE76-DtBd0bg-pAcCNoan2gVfiWle3NKlrakdKd7eH02d1adaoX7YdUOs8iHM3c8A3_og-EqLJ_XAbkl5wR3-QLK2SxWDGPOyM_9uXUHmSsb4Yza84_uRphLK9soWjXIHKZkILm4f22a6c3q9YO8auCfsb3_VNwzTPULcKvqN44Oosl2UJJq1-uq_7KCk5A"/>
+<div class="absolute top-2 left-2 px-2 py-0.5 bg-surface/90 border border-outline-variant rounded font-headline text-xs font-bold uppercase text-on-surface">BIA</div>
+<div class="absolute bottom-2 right-2 px-1.5 py-0.5 bg-surface/90 rounded font-label text-[10px] text-on-surface-variant">720P30</div>
+</div>
+<!-- DUDA Thumbnail -->
+<div class="relative flex-1 bg-surface-container border border-outline-variant rounded overflow-hidden">
+<img class="w-full h-full object-cover" data-alt="A fast-paced arcade racing game screen featuring a sleek matte-black sports car drifting through a rain-slicked neon tunnel. Streaks of acid lime and hot pink light reflect off the wet asphalt, creating a high-contrast dark cyberpunk atmosphere." src="https://lh3.googleusercontent.com/aida-public/AB6AXuCNkhyK394G3Hz6s5RZV96oIBcLlv5TbmqBINMKovT_MFC09kt5inufLPjsZvlTSWBW-AlcMRrrFtuDCRt_GdDZMIxJilE5RCQ-UNSJhgr4yCIDgn2HGEJkL6VFmaerJ8FShm3hcM88uckWYlsSu8voMKT6ySXD77GXxMpzyUwQ5QtsIk_eMisNamEbvJL8j8uqwVA2noiZm2p-s2TSAyh9wPlu8WkWmWz5W7_t0uJ5ykWUmIepl0kFB6SKBb29Jzo"/>
+<div class="absolute top-2 left-2 px-2 py-0.5 bg-surface/90 border border-outline-variant rounded font-headline text-xs font-bold uppercase text-on-surface">DUDA</div>
+<div class="absolute bottom-2 right-2 px-1.5 py-0.5 bg-surface/90 rounded font-label text-[10px] text-on-surface-variant">720P30</div>
+</div>
+<!-- WEBCAMS Row -->
+<div class="bg-surface-container-low border border-outline-variant rounded p-2">
+<div class="font-label text-[10px] uppercase tracking-wider text-on-surface-variant mb-1.5">WEBCAMS</div>
+<div class="grid grid-cols-2 gap-2">
+<div class="relative h-16 bg-surface-container rounded overflow-hidden border border-outline-variant">
+<img class="w-full h-full object-cover" data-alt="A female gamer smiling slightly while wearing over-ear headphones in a dark room lit by soft cyan LEDs. The framing is a tight webcam shot with crisp dark-mode contrast and subtle neon highlights." src="https://lh3.googleusercontent.com/aida-public/AB6AXuBrI7fRBcTMClYA6WcYjH4a1OPxsgGjNIM0zS547eX7FyGZi5CubeK9Aucb64OzTg1AfKup6QKoy4EbczuwdPHTTRxA4lOmr13JLvjNCIbJTQ_Gk3vonn-qwx_9iKVWhW0q3ZiFfj4UiUNaQQQbxmIYa6xswEg949VCbOVUCvnAyio1gDzyW-ffM03wnPeX1sw4gdZO3fdnlkIcZSC0fotSEcVSWS0NAV2DgmhWoKJpqY3stG0YmQh3OAsRqkWcweg"/>
+<span class="absolute bottom-1 left-1 px-1 bg-surface/85 font-label text-[9px] text-on-surface rounded">BIA</span>
+</div>
+<div class="relative h-16 bg-surface-container rounded overflow-hidden border border-outline-variant">
+<img class="w-full h-full object-cover" data-alt="A gamer wearing glasses reflecting a bright monitor in a dark gaming setup with warm magenta rim lighting. Tight webcam portrait crop with a modern esports stream aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuC3TGLc3bOISoJggBx4D8LVV_5v5lpZK6s3WK1nXV4E5EbdvHjEZaFXV2GnmAI1scdKl4KCfFJIvYgw72FDkRmR3fqUZtK1Wo8tI-y7jUu7OFG5bbP80LSX1A0AjhJmaxM2CWGcXCh093SxXE11-MMzrQlRX2g2tRyJjLhYTt8jcEPWx10XxRanSQWbxLKHP-RfiSXGUo8mcAIEQQsDn4BDlYvmM7tBDIq_NeBw815OBMqViz1NxNoQcK_ppK-3RPY"/>
+<span class="absolute bottom-1 left-1 px-1 bg-surface/85 font-label text-[9px] text-on-surface rounded">DUDA</span>
+</div>
+</div>
+</div>
+</aside>
+</div>
+<!-- Bottom Control Bar -->
+<footer class="h-14 bg-surface-container-low border border-outline-variant rounded px-4 flex items-center justify-between">
+<div class="flex items-center gap-3">
+<span class="material-symbols-outlined text-on-surface-variant text-xl">volume_up</span>
+<div class="w-28 h-1.5 bg-surface-container-highest rounded overflow-hidden">
+<div class="w-4/5 h-full bg-primary-container"></div>
+</div>
+</div>
+<div class="flex items-center gap-3">
+<button class="px-4 py-1.5 bg-surface-container-high border border-outline-variant rounded font-label text-xs uppercase tracking-wider text-on-surface" type="button">
+            TRANSMITIR TAMBÉM
+          </button>
+<button class="px-4 py-1.5 bg-surface-container-high border border-outline-variant rounded font-label text-xs uppercase tracking-wider text-on-surface" type="button">
+            TELA CHEIA
+          </button>
+<button class="px-4 py-1.5 bg-secondary-container text-on-secondary-container rounded font-label text-xs font-bold uppercase tracking-wider" type="button">
+            SAIR
+          </button>
+</div>
+</footer>
+</div>
+<!-- Foreground: Floating HUD Panel "SOM E QUALIDADE" -->
+<aside aria-label="Som e Qualidade" class="absolute top-4 right-4 bottom-4 w-full max-w-[400px] z-20 flex flex-col">
+<div class="flex-1 bg-surface-container/95 backdrop-blur-md border border-outline-variant chamfer-lg shadow-2xl shadow-surface-container-lowest flex flex-col overflow-hidden">
+<!-- Panel Header -->
+<div class="flex items-center justify-between px-5 py-4 bg-surface-container-high border-b border-outline-variant">
+<div class="flex items-center gap-2.5">
+<span class="w-2 h-5 bg-primary-container"></span>
+<h1 class="font-headline text-lg font-extrabold uppercase tracking-tight text-on-surface">
+              SOM E QUALIDADE
+            </h1>
+</div>
+<button aria-label="Fechar painel" class="w-8 h-8 flex items-center justify-center rounded bg-surface-container border border-outline-variant text-on-surface-variant hover:text-primary-container hover:border-primary-container transition-colors duration-150 font-label text-lg leading-none" type="button">
+            ×
+          </button>
+</div>
+<!-- Panel Body -->
+<div class="flex-1 overflow-y-auto p-5 flex flex-col gap-6">
+<!-- 1. Volume Controls List -->
+<section class="flex flex-col gap-3">
+<div class="flex items-center justify-between">
+<span class="font-label text-xs uppercase tracking-wider text-on-surface-variant">VOLUME POR STREAMER</span>
+<span class="font-label text-[11px] uppercase tracking-wider text-tertiary">3 CANAIS</span>
+</div>
+<!-- RAFA -->
+<div class="p-3.5 bg-surface-container-low border border-primary-container/50 rounded flex flex-col gap-2.5">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2">
+<span class="font-headline text-sm font-extrabold uppercase tracking-tight text-on-surface">RAFA</span>
+<span class="px-2 py-0.5 bg-primary-container text-on-primary-container font-label text-[10px] font-bold uppercase tracking-wider rounded">
+                    EM FOCO · TOCANDO
+                  </span>
+</div>
+<span class="font-label text-xs font-bold text-primary-container" id="vol-label-rafa">85%</span>
+</div>
+<div class="flex items-center gap-3">
+<button aria-label="Silenciar Rafa" class="text-primary-container hover:opacity-80 transition-opacity flex items-center" data-mute="rafa" type="button">
+<span class="material-symbols-outlined text-xl">volume_up</span>
+</button>
+<input class="hud-slider flex-1 bg-surface-container-highest" id="slider-rafa" max="100" min="0" style="background: linear-gradient(to right, #c5fe18 85%, #25252e 85%);" type="range" value="85"/>
+</div>
+</div>
+<!-- BIA -->
+<div class="p-3.5 bg-surface-container-low border border-outline-variant rounded flex flex-col gap-2.5">
+<div class="flex items-center justify-between gap-2">
+<span class="font-headline text-sm font-extrabold uppercase tracking-tight text-on-surface">BIA</span>
+<span class="font-label text-xs text-on-surface-variant" id="vol-label-bia">60%</span>
+</div>
+<div class="flex items-center gap-3">
+<button aria-label="Silenciar Bia" class="text-on-surface-variant hover:text-primary-container transition-colors flex items-center" data-mute="bia" type="button">
+<span class="material-symbols-outlined text-xl">volume_up</span>
+</button>
+<input class="hud-slider flex-1 bg-surface-container-highest" id="slider-bia" max="100" min="0" style="background: linear-gradient(to right, #c5fe18 60%, #25252e 60%);" type="range" value="60"/>
+</div>
+</div>
+<!-- DUDA -->
+<div class="p-3.5 bg-surface-container-low border border-outline-variant rounded flex flex-col gap-2.5">
+<div class="flex items-center justify-between gap-2">
+<span class="font-headline text-sm font-extrabold uppercase tracking-tight text-on-surface-variant">DUDA</span>
+<span class="font-label text-xs text-outline" id="vol-label-duda">0% · MUDO</span>
+</div>
+<div class="flex items-center gap-3">
+<button aria-label="Ativar som de Duda" class="text-secondary hover:text-primary-container transition-colors flex items-center" data-mute="duda" type="button">
+<span class="material-symbols-outlined text-xl">volume_off</span>
+</button>
+<input class="hud-slider muted flex-1 bg-surface-container-highest" id="slider-duda" max="100" min="0" style="background: linear-gradient(to right, #76747c 0%, #25252e 0%);" type="range" value="0"/>
+</div>
+</div>
+</section>
+<!-- 2. QUALIDADE Section -->
+<section class="flex flex-col gap-2.5 pt-2 border-t border-outline-variant">
+<span class="font-label text-xs uppercase tracking-wider text-on-surface-variant">QUALIDADE</span>
+<div class="bg-surface-container-low border border-outline-variant rounded p-3.5 flex flex-col gap-2 font-label text-xs uppercase tracking-wider">
+<div class="flex items-center justify-between">
+<span class="text-on-surface-variant">TELA EM FOCO</span>
+<span class="text-on-surface font-bold">1080P60</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-on-surface-variant">MINIATURAS</span>
+<span class="text-on-surface">720P30</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-on-surface-variant">WEBCAMS</span>
+<span class="text-on-surface">360P30</span>
+</div>
+<div class="pt-2 mt-1 border-t border-outline-variant/60 flex items-center justify-between">
+<span class="text-primary-container font-bold">DECODIFICAÇÃO NA GPU · OK</span>
+<span class="w-2 h-2 rounded-full bg-primary-container"></span>
+</div>
+</div>
+</section>
+</div>
+<!-- 3. Warning Banner at Bottom -->
+<div class="p-4 pt-0">
+<div class="p-3.5 bg-primary-container/15 border border-primary-container chamfer-sm flex items-start gap-2.5">
+<span class="material-symbols-outlined text-primary-container text-lg shrink-0 mt-0.5">warning</span>
+<p class="font-label text-[11px] leading-relaxed uppercase tracking-wider text-primary-container font-bold">
+              PC NO LIMITE — MINIATURAS EM QUALIDADE MENOR PARA MANTER O FOCO EM 1080P60
+            </p>
+</div>
+</div>
+</div>
+</aside>
+</main>
+<script>
+    document.querySelectorAll('input[type="range"].hud-slider').forEach((slider) => {
+      const id = slider.id.replace('slider-', '');
+      const label = document.getElementById(`vol-label-${id}`);
+      const muteBtn = document.querySelector(`[data-mute="${id}"]`);
+      const icon = muteBtn.querySelector('.material-symbols-outlined');
+
+      const updateSlider = (val) => {
+        const num = Number(val);
+        if (num === 0) {
+          slider.classList.add('muted');
+          slider.style.background = `linear-gradient(to right, #76747c 0%, #25252e 0%)`;
+          icon.textContent = 'volume_off';
+          label.textContent = '0% · MUDO';
+        } else {
+          slider.classList.remove('muted');
+          slider.style.background = `linear-gradient(to right, #c5fe18 ${num}%, #25252e ${num}%)`;
+          icon.textContent = 'volume_up';
+          label.textContent = `${num}%`;
+        }
+      };
+
+      slider.addEventListener('input', (e) => updateSlider(e.target.value));
+
+      muteBtn.addEventListener('click', () => {
+        if (Number(slider.value) > 0) {
+          slider.dataset.prev = slider.value;
+          slider.value = 0;
+        } else {
+          slider.value = slider.dataset.prev || 60;
+        }
+        updateSlider(slider.value);
+      });
+    });
+  </script>
+</body></html>

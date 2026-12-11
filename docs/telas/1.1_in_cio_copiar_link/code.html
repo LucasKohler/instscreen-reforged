@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="pt-BR"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>INSTSCREEN — Início</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@400;500;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-fixed": "#003139",
+            "surface-variant": "#25252e",
+            "surface-container-high": "#1f1f27",
+            "on-error-container": "#ffd2c8",
+            "error": "#ff7351",
+            "surface-bright": "#2b2b35",
+            "surface": "#0e0e14",
+            "surface-container-highest": "#25252e",
+            "on-primary-fixed-variant": "#506900",
+            "surface-tint": "#f3ffcd",
+            "background": "#0e0e14",
+            "secondary-dim": "#ff6a9d",
+            "on-primary-fixed": "#384b00",
+            "secondary": "#ff6a9d",
+            "on-primary-container": "#475f00",
+            "surface-container-lowest": "#000000",
+            "tertiary": "#62e5ff",
+            "error-container": "#b92902",
+            "outline-variant": "#48474e",
+            "secondary-container": "#ba005d",
+            "primary-dim": "#b8ef00",
+            "primary": "#f3ffcd",
+            "surface-container-low": "#13131a",
+            "on-error": "#450900",
+            "outline": "#76747c",
+            "tertiary-fixed-dim": "#00cbe7",
+            "inverse-surface": "#fcf8ff",
+            "inverse-primary": "#4e6700",
+            "surface-container": "#191920",
+            "on-surface-variant": "#acaab2",
+            "primary-container": "#c5fe18",
+            "secondary-fixed-dim": "#ffadc3",
+            "secondary-fixed": "#ffc1d0",
+            "on-secondary-container": "#fff5f6",
+            "on-secondary-fixed": "#6c0034",
+            "on-tertiary-container": "#004752",
+            "tertiary-container": "#00daf7",
+            "surface-dim": "#0e0e14",
+            "on-surface": "#f3eff9",
+            "tertiary-dim": "#00cbe7",
+            "primary-fixed": "#c5fe18",
+            "on-secondary": "#470020",
+            "on-secondary-fixed-variant": "#a10050",
+            "error-dim": "#d53d18",
+            "on-tertiary-fixed-variant": "#00515d",
+            "tertiary-fixed": "#00daf7",
+            "on-tertiary": "#00515d",
+            "on-primary": "#4e6700",
+            "on-background": "#f3eff9",
+            "inverse-on-surface": "#55545c",
+            "primary-fixed-dim": "#b8ef00"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {},
+          "fontFamily": {
+            "headline": [
+              "Anybody"
+            ],
+            "display": [
+              "Anybody"
+            ],
+            "body": [
+              "Space Grotesk"
+            ],
+            "label": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {}
+        },
+      },
+    }
+  </script>
+<style>
+    .hud-grid-bg {
+      background-image:
+        linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+
+    .hud-scanlines {
+      background: repeating-linear-gradient(
+        to bottom,
+        transparent 0px,
+        transparent 2px,
+        rgba(0, 0, 0, 0.18) 3px,
+        rgba(0, 0, 0, 0.18) 4px
+      );
+    }
+
+    .chamfer-card {
+      clip-path: polygon(
+        14px 0%,
+        100% 0%,
+        100% calc(100% - 14px),
+        calc(100% - 14px) 100%,
+        0% 100%,
+        0% 14px
+      );
+    }
+
+    .chamfer-btn {
+      clip-path: polygon(
+        16px 0%,
+        100% 0%,
+        100% calc(100% - 16px),
+        calc(100% - 16px) 100%,
+        0% 100%,
+        0% 16px
+      );
+    }
+
+    .chamfer-btn-sm {
+      clip-path: polygon(
+        10px 0%,
+        100% 0%,
+        100% calc(100% - 10px),
+        calc(100% - 10px) 100%,
+        0% 100%,
+        0% 10px
+      );
+    }
+
+    .lime-glow {
+      box-shadow: 0 0 28px rgba(197, 254, 24, 0.35), 0 0 8px rgba(197, 254, 24, 0.25);
+    }
+
+    .lime-glow:hover {
+      box-shadow: 0 0 38px rgba(197, 254, 24, 0.5), 0 0 12px rgba(197, 254, 24, 0.35);
+    }
+
+    .status-glow {
+      box-shadow: 0 0 12px rgba(197, 254, 24, 0.28);
+    }
+
+    .cyan-glow {
+      box-shadow: 0 0 18px rgba(0, 218, 247, 0.25);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary-container selection:text-on-primary-container overflow-hidden">
+<div class="relative w-full h-screen min-h-[760px] flex flex-col justify-between hud-grid-bg">
+<div class="pointer-events-none absolute inset-0 hud-scanlines opacity-50"></div>
+<!-- Ambient Corner Accents -->
+<div class="pointer-events-none absolute top-0 left-1/2 -translate-x-1/2 w-[560px] h-[220px] bg-primary-container/5 blur-[110px] rounded-full"></div>
+<div class="pointer-events-none absolute bottom-0 right-1/4 w-[380px] h-[180px] bg-tertiary-container/5 blur-[100px] rounded-full"></div>
+<!-- TopNavBar -->
+<header class="relative z-10 bg-surface dark:bg-surface docked full-width top-0 shadow-none">
+<div class="flex justify-between items-center w-full px-6 py-3">
+<div class="flex items-center gap-3">
+<span class="w-2 h-5 bg-primary-container inline-block"></span>
+<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface dark:text-on-surface">
+            INSTSCREEN
+          </span>
+</div>
+<div class="flex items-center gap-4">
+<div class="inline-flex items-center gap-2 px-3 py-1 rounded bg-primary-container/10 border border-primary-container/40 status-glow">
+<span class="w-2 h-2 rounded-full bg-primary-container animate-pulse"></span>
+<span class="font-label text-xs font-bold uppercase tracking-wider text-primary-container dark:text-primary-container">
+              ONLINE
+            </span>
+</div>
+<button aria-label="Configurações" class="p-2 rounded text-on-surface-variant dark:text-on-surface-variant hover:text-primary-container dark:hover:text-primary-container transition-colors duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[22px] leading-none block">settings</span>
+</button>
+</div>
+</div>
+</header>
+<!-- Main Centered HUD Canvas -->
+<main class="relative z-10 flex-1 flex flex-col items-center justify-center px-6 py-8">
+<div class="w-full max-w-2xl flex flex-col items-center text-center">
+<!-- Hero Headline -->
+<h1 class="font-headline font-extrabold uppercase tracking-tight text-4xl sm:text-5xl text-on-surface leading-none mb-3">
+          SUA SALA ESTÁ PRONTA
+        </h1>
+<p class="font-body text-base sm:text-lg text-on-surface-variant max-w-lg mb-9">
+          Mande o link no grupo. Quem clicar entra direto.
+        </p>
+<!-- Big HUD Card -->
+<div class="w-full mb-2">
+<div class="relative bg-surface-container-high border border-outline-variant/60 p-[1px] chamfer-card">
+<div class="bg-surface-container px-6 py-5 sm:px-7 sm:py-6 chamfer-card flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+<div class="text-left min-w-0">
+<div class="font-label text-[11px] font-bold uppercase tracking-[0.2em] text-on-surface-variant mb-1.5">
+                  LINK DA SALA
+                </div>
+<div class="font-label text-base sm:text-lg font-medium text-on-surface truncate select-all" id="room-link">
+                  instscreen://sala/lucas-7F3K
+                </div>
+</div>
+<button class="chamfer-btn-sm shrink-0 inline-flex items-center justify-center gap-2 px-5 py-3 bg-tertiary-container text-on-tertiary-container font-label text-xs font-bold uppercase tracking-wider cyan-glow hover:bg-tertiary transition-all duration-150 active:scale-95" id="copy-btn" type="button">
+<span class="material-symbols-outlined text-[18px] leading-none" id="copy-icon">content_copy</span>
+<span id="copy-label">COPIAR LINK</span>
+</button>
+</div>
+</div>
+</div>
+<p class="font-body text-xs text-on-surface-variant/80 mb-10">
+          O link é fixo — vale para sempre.
+        </p>
+<!-- Giant Primary Action -->
+<div class="flex flex-col items-center">
+<button class="chamfer-btn inline-flex items-center justify-center gap-3.5 px-12 py-5 bg-primary-container text-on-primary-container font-headline font-extrabold text-xl sm:text-2xl uppercase tracking-tight lime-glow hover:bg-primary transition-all duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[28px] leading-none" style="font-variation-settings: 'FILL' 1;">sensors</span>
+<span>TRANSMITIR</span>
+</button>
+<span class="mt-3.5 font-body text-xs text-on-surface-variant">
+            Você escolhe a tela no próximo passo
+          </span>
+</div>
+</div>
+</main>
+<!-- Bottom-left HUD Strip -->
+<footer class="relative z-10 w-full px-6 py-4 flex items-center justify-between">
+<div class="inline-flex items-center gap-2.5 font-label text-xs uppercase tracking-widest text-on-surface-variant">
+<span class="w-1.5 h-1.5 bg-tertiary-container inline-block"></span>
+<span>0 ASSISTINDO · REDE OK · P2P DIRETO</span>
+</div>
+</footer>
+</div>
+<script>
+    const copyBtn = document.getElementById("copy-btn");
+    const copyLabel = document.getElementById("copy-label");
+    const copyIcon = document.getElementById("copy-icon");
+    const roomLink = document.getElementById("room-link").textContent.trim();
+
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(roomLink);
+      } catch (_) {}
+      copyLabel.textContent = "COPIADO!";
+      copyIcon.textContent = "check";
+      setTimeout(() => {
+        copyLabel.textContent = "COPIAR LINK";
+        copyIcon.textContent = "content_copy";
+      }, 1800);
+    });
+  </script>
+</body></html>

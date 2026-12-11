@@ -1,0 +1,2 @@
+# log append-only: merge junta as linhas dos dois lados
+.agents/orquestracao.log merge=union

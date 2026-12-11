@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="pt-BR"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>INSTSCREEN — Escolher o que transmitir</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@400;500;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary-fixed": "#6c0034",
+            "on-secondary": "#470020",
+            "error": "#ff7351",
+            "on-error": "#450900",
+            "on-primary-container": "#475f00",
+            "on-surface": "#f3eff9",
+            "outline": "#76747c",
+            "error-dim": "#d53d18",
+            "background": "#0e0e14",
+            "surface-variant": "#25252e",
+            "secondary-dim": "#ff6a9d",
+            "on-secondary-container": "#fff5f6",
+            "surface-container-low": "#13131a",
+            "on-background": "#f3eff9",
+            "on-primary": "#4e6700",
+            "on-secondary-fixed-variant": "#a10050",
+            "primary-container": "#c5fe18",
+            "primary": "#f3ffcd",
+            "inverse-on-surface": "#55545c",
+            "primary-fixed-dim": "#b8ef00",
+            "tertiary-fixed": "#00daf7",
+            "outline-variant": "#48474e",
+            "on-tertiary-fixed": "#003139",
+            "on-primary-fixed-variant": "#506900",
+            "tertiary-fixed-dim": "#00cbe7",
+            "on-primary-fixed": "#384b00",
+            "surface-bright": "#2b2b35",
+            "inverse-surface": "#fcf8ff",
+            "on-tertiary-container": "#004752",
+            "tertiary-dim": "#00cbe7",
+            "tertiary-container": "#00daf7",
+            "inverse-primary": "#4e6700",
+            "on-tertiary-fixed-variant": "#00515d",
+            "surface-container-highest": "#25252e",
+            "surface-container-high": "#1f1f27",
+            "on-tertiary": "#00515d",
+            "surface-dim": "#0e0e14",
+            "surface-container-lowest": "#000000",
+            "on-surface-variant": "#acaab2",
+            "surface-container": "#191920",
+            "primary-fixed": "#c5fe18",
+            "secondary-fixed-dim": "#ffadc3",
+            "secondary": "#ff6a9d",
+            "secondary-container": "#ba005d",
+            "error-container": "#b92902",
+            "primary-dim": "#b8ef00",
+            "surface-tint": "#f3ffcd",
+            "secondary-fixed": "#ffc1d0",
+            "surface": "#0e0e14",
+            "tertiary": "#62e5ff",
+            "on-error-container": "#ffd2c8"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {},
+          "fontFamily": {
+            "headline": [
+              "Anybody"
+            ],
+            "display": [
+              "Anybody"
+            ],
+            "body": [
+              "Space Grotesk"
+            ],
+            "label": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {}
+        },
+      },
+    }
+  </script>
+<style>
+    .hud-grid-bg {
+      background-image:
+        linear-gradient(to right, rgba(72, 71, 78, 0.14) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(72, 71, 78, 0.14) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+    .chamfer-card {
+      clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 14px 100%, 0 calc(100% - 14px));
+    }
+    .chamfer-btn {
+      clip-path: polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 16px 100%, 0 calc(100% - 16px));
+    }
+    .chamfer-sm {
+      clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+    }
+    .lime-glow {
+      box-shadow: 0 0 24px rgba(197, 254, 24, 0.32);
+    }
+    .lime-glow-sm {
+      box-shadow: 0 0 14px rgba(197, 254, 24, 0.25);
+    }
+  </style>
+</head>
+<body class="bg-background text-on-background font-body min-h-screen flex flex-col hud-grid-bg selection:bg-primary-container selection:text-on-primary-fixed">
+<!-- Slim Top Bar -->
+<header class="bg-surface dark:bg-surface w-full px-6 py-3 flex justify-between items-center sticky top-0 z-30">
+<div class="flex items-center gap-6">
+<button class="font-label text-xs uppercase tracking-wider text-on-surface-variant hover:text-primary-container transition-colors duration-150 active:scale-95 flex items-center gap-1.5" type="button">
+<span>←</span>
+<span>VOLTAR</span>
+</button>
+<div class="flex items-center gap-2.5">
+<span class="w-1 h-5 bg-primary-container inline-block"></span>
+<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface">INSTSCREEN</span>
+</div>
+</div>
+<div class="flex items-center gap-4">
+<span class="font-label text-xs uppercase tracking-wider text-on-surface-variant">PASSO 2/2</span>
+<div class="flex items-center gap-2 px-3 py-1 bg-surface-container-high border border-primary-container/40 rounded-full">
+<span class="w-2 h-2 rounded-full bg-primary-container animate-pulse"></span>
+<span class="font-label text-xs font-bold uppercase tracking-wider text-primary-container">ONLINE</span>
+</div>
+</div>
+</header>
+<!-- Main Content Area -->
+<main class="flex-1 w-full max-w-7xl mx-auto px-6 py-8 flex flex-col justify-between gap-8">
+<!-- Header & Segmented Control -->
+<div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+<div>
+<h1 class="font-headline text-3xl sm:text-4xl font-black uppercase tracking-tight text-on-surface">
+          O QUE VOCÊ VAI MOSTRAR?
+        </h1>
+</div>
+<!-- Segmented HUD Control Tabs -->
+<div class="inline-flex bg-surface-container p-1 border border-outline-variant chamfer-sm self-start sm:self-auto" role="tablist">
+<button class="tab-btn px-5 py-1.5 font-label text-xs font-bold uppercase tracking-wider bg-primary-container text-on-primary-fixed chamfer-sm transition-all duration-150" data-tab="telas" type="button">
+          TELAS
+        </button>
+<button class="tab-btn px-5 py-1.5 font-label text-xs font-bold uppercase tracking-wider text-on-surface-variant hover:text-on-surface transition-all duration-150" data-tab="janelas" type="button">
+          JANELAS
+        </button>
+</div>
+</div>
+<!-- Two-Column Main Grid -->
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+<!-- Left Column: Monitors & Windows -->
+<div class="lg:col-span-8 flex flex-col gap-8">
+<!-- Monitors Grid (2 Large Cards) -->
+<section class="grid grid-cols-1 md:grid-cols-2 gap-5" id="monitors-section">
+<!-- Card 1: Selected -->
+<button class="source-card group text-left relative bg-surface-container-high border-2 border-primary-container chamfer-card p-3 transition-all duration-150 lime-glow-sm" data-source="monitor-1" type="button">
+<div class="relative aspect-video w-full overflow-hidden bg-surface-container-lowest mb-3">
+<img class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" data-alt="A dark, stylized PC gaming desktop screen running a competitive first-person shooter game in a neon-lit arena, featuring a minimal HUD overlay with acid lime and electric cyan accents, crisp high-contrast dark mode interface, sharp geometric shapes, and futuristic cyberpunk esports atmosphere." src="https://lh3.googleusercontent.com/aida-public/AB6AXuCmeYkec2-YZW8R0lOSR3e1_4OOA79RWg9mZLBl6J0Wp4QvWDgZuzLBzKJiV2uVtZsNknaEPNncH-6pcxJuPHZllMW6CuPul382V4d8k9Pp2lpJkF_XkdyW8j6uHH1XTvn15Rh94TO0EV-sykcic6rjlYDOaG3n6twvuE0wO7Bwvbhfxv2alpM2LJiN07POcPvPON3WqFCZc8mwbJuMxEhaEz-xKYnPjqXbR_gXZxQWtnuhtkoxXFupTwRatTjYVWM"/>
+<div class="check-badge absolute top-2.5 right-2.5 w-7 h-7 bg-primary-container text-on-primary-fixed flex items-center justify-center chamfer-sm">
+<span class="material-symbols-outlined text-lg font-bold" style="font-variation-settings: 'FILL' 1;">check</span>
+</div>
+<div class="absolute bottom-2 left-2 px-2 py-0.5 bg-surface-container-lowest/85 border border-outline-variant font-label text-[10px] uppercase tracking-wider text-tertiary">
+                PRINCIPAL
+              </div>
+</div>
+<div class="flex items-center justify-between px-1">
+<span class="font-label text-xs font-bold uppercase tracking-wider text-primary-container">MONITOR 1 · 2560×1440</span>
+<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">144HZ</span>
+</div>
+</button>
+<!-- Card 2: Unselected -->
+<button class="source-card group text-left relative bg-surface-container border border-outline-variant hover:border-primary-container/60 chamfer-card p-3 transition-all duration-150" data-source="monitor-2" type="button">
+<div class="relative aspect-video w-full overflow-hidden bg-surface-container-lowest mb-3">
+<img class="w-full h-full object-cover opacity-80 group-hover:opacity-100 group-hover:scale-105 transition-all duration-300" data-alt="A secondary dark-mode desktop monitor displaying a sleek dark system dashboard, browser tabs, and audio mixer meters in deep charcoal and near-black tones with subtle electric cyan highlights, clean minimalist gamer workstation aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuBUTRmzgrK_5kO-glBZ94Rb81Cf9isAej4zN2PikaCM22LO8nUWEL9wIVvKQfAM87aLQO4cYoCCX6EbDuKSC-DFcwBrckQMHLBLUmeRT2SmzaNzFbsIRO9kAS6D9PhQzgwgND-p5F0f6docGyugVFdPm-wW8RMoDziq9RLH7HIGP95cVDMBUv6Ns2B_GlV6-qGB5ZvNyqIGq6ZkdEQt4In55389VPurEoQgtaWZJEZcDdan15d9CCJTVC_8uVYc5_U"/>
+<div class="check-badge hidden absolute top-2.5 right-2.5 w-7 h-7 bg-primary-container text-on-primary-fixed flex items-center justify-center chamfer-sm">
+<span class="material-symbols-outlined text-lg font-bold" style="font-variation-settings: 'FILL' 1;">check</span>
+</div>
+</div>
+<div class="flex items-center justify-between px-1">
+<span class="font-label text-xs font-bold uppercase tracking-wider text-on-surface">MONITOR 2 · 1920×1080</span>
+<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">60HZ</span>
+</div>
+</button>
+</section>
+<!-- Windows Row (3 Compact Cards) -->
+<section class="flex flex-col gap-3" id="windows-section">
+<div class="flex items-center justify-between">
+<span class="font-label text-xs uppercase tracking-wider text-on-surface-variant">JANELAS ABERTAS</span>
+<span class="font-label text-[11px] uppercase tracking-wider text-tertiary">3 DETECTADAS</span>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+<!-- Window 1: Counter-Strike 2 -->
+<button class="source-card group text-left bg-surface-container border border-outline-variant hover:border-primary-container/60 chamfer-card p-2.5 transition-all duration-150" data-source="win-cs2" type="button">
+<div class="relative aspect-video w-full overflow-hidden bg-surface-container-lowest mb-2">
+<img class="w-full h-full object-cover opacity-85 group-hover:opacity-100 transition-opacity" data-alt="An intense tactical first-person shooter game screen showing a dark industrial map with neon lime crosshair, weapon HUD in the corner, and dramatic volumetric lighting in deep slate and cyan tones." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDboSSNeOZpHtL7mzjnHeTXjMPanFmIh7qtXXbd50uOoWgdN0FLOYWpo7-xvuHCoexdt9gGq8hkcAb7ixSw3wyJ7QVaY06G0TnJCV9UG7ma2x9IfnaLUxzoFcajt8SpZkYFUZ49Qh93qEuLcRszifnXXaQ-uJC-vN2XfizD5dihAKxHgHsQW7Z8mmpdEk4TUX1fkdxeRR79vTMna-WMhjgbfU7uLw9YkdCimt5-BIuHTlX4Ev5oWo_fq6Aj3TkZWSc"/>
+<div class="check-badge hidden absolute top-2 right-2 w-6 h-6 bg-primary-container text-on-primary-fixed flex items-center justify-center chamfer-sm">
+<span class="material-symbols-outlined text-sm font-bold" style="font-variation-settings: 'FILL' 1;">check</span>
+</div>
+</div>
+<div class="flex items-center gap-2 px-0.5">
+<span class="material-symbols-outlined text-sm text-primary-container">sports_esports</span>
+<span class="font-body text-sm font-semibold text-on-surface truncate">Counter-Strike 2</span>
+</div>
+</button>
+<!-- Window 2: Chrome -->
+<button class="source-card group text-left bg-surface-container border border-outline-variant hover:border-primary-container/60 chamfer-card p-2.5 transition-all duration-150" data-source="win-chrome" type="button">
+<div class="relative aspect-video w-full overflow-hidden bg-surface-container-lowest mb-2">
+<img class="w-full h-full object-cover opacity-85 group-hover:opacity-100 transition-opacity" data-alt="A dark mode web browser window displaying a modern video streaming and esports tournament bracket page with near-black background, sharp grid cards, and subtle electric cyan UI accents." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDMC5N5ap9UD0zaUA72MI-pUMKMZ3Nf-unlw85mz8dE84D7ptmexzppFdCWDwNkQMdh-htx5ilcbctbH9bn-s9vjcvZHqKP5PNuXSJBulaUwKptv1Wd2HVcE_3AFPSXB51mpHhZlATKxsBFKRYbv9KFXOu3PW0I6C4DpUxmO_yUCGko18sl5DnZ5thUxtVaw6JuZibgFNZJrE4w0B-Fg0bszS2OP-GIZfzbaCLbNOIV3IotoUtHHOzttMCAAmCCoXc"/>
+<div class="check-badge hidden absolute top-2 right-2 w-6 h-6 bg-primary-container text-on-primary-fixed flex items-center justify-center chamfer-sm">
+<span class="material-symbols-outlined text-sm font-bold" style="font-variation-settings: 'FILL' 1;">check</span>
+</div>
+</div>
+<div class="flex items-center gap-2 px-0.5">
+<span class="material-symbols-outlined text-sm text-tertiary">public</span>
+<span class="font-body text-sm font-semibold text-on-surface truncate">Chrome</span>
+</div>
+</button>
+<!-- Window 3: OBS -->
+<button class="source-card group text-left bg-surface-container border border-outline-variant hover:border-primary-container/60 chamfer-card p-2.5 transition-all duration-150" data-source="win-obs" type="button">
+<div class="relative aspect-video w-full overflow-hidden bg-surface-container-lowest mb-2">
+<img class="w-full h-full object-cover opacity-85 group-hover:opacity-100 transition-opacity" data-alt="A dark broadcast studio software interface with scene preview canvas, audio level bars in neon lime and magenta, and compact control docks on a deep charcoal background." src="https://lh3.googleusercontent.com/aida-public/AB6AXuD0B-rgEkBZQ-cGVGwFWlUs_Fj0vEB4ghGLGz00aNrJbRKIupID3RHA7x5UH9tz3sx6RFp-1MrMocQBxSFukPaOObsgHyR3huuGGpKD3Snz_MUgHeFCQxlmpxj7FNKvlFxtVmPSOxJBBhpyzhHfBgWukltTc-wgi9RTtiMyfL50Kg9L6AdYrnOIMScTG4tx6bcZhYro_t9iIhBC9jtFZuPkbeIizSwr8SzSHipT8aqW5KBPnE6I9561m-ywje_VBQY"/>
+<div class="check-badge hidden absolute top-2 right-2 w-6 h-6 bg-primary-container text-on-primary-fixed flex items-center justify-center chamfer-sm">
+<span class="material-symbols-outlined text-sm font-bold" style="font-variation-settings: 'FILL' 1;">check</span>
+</div>
+</div>
+<div class="flex items-center gap-2 px-0.5">
+<span class="material-symbols-outlined text-sm text-secondary">videocam</span>
+<span class="font-body text-sm font-semibold text-on-surface truncate">OBS</span>
+</div>
+</button>
+</div>
+</section>
+</div>
+<!-- Right Column: Webcam Panel -->
+<aside class="lg:col-span-4 bg-surface-container border border-outline-variant chamfer-card p-4 flex flex-col gap-4">
+<!-- Webcam Header + Large Toggle -->
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-lg text-on-surface-variant" id="webcam-header-icon">videocam_off</span>
+<span class="font-headline text-lg font-extrabold uppercase tracking-tight text-on-surface">WEBCAM</span>
+</div>
+<div class="flex items-center gap-2.5">
+<span class="font-label text-[11px] font-bold uppercase tracking-wider text-on-surface-variant" id="webcam-state-label">OFF</span>
+<button aria-checked="false" class="relative inline-flex h-8 w-14 shrink-0 cursor-pointer items-center bg-surface-container-highest border border-outline-variant p-1 transition-colors duration-200 chamfer-sm" id="webcam-toggle" role="switch" type="button">
+<span class="sr-only">LIGAR/DESLIGAR WEBCAM</span>
+<span class="inline-block h-5 w-5 transform bg-on-surface-variant transition-transform duration-200 translate-x-0" id="webcam-knob"></span>
+</button>
+</div>
+</div>
+<!-- 16:9 Live Camera Preview (Off by default) -->
+<div class="relative aspect-video w-full overflow-hidden bg-surface-container-lowest border border-outline-variant/60 flex flex-col items-center justify-center gap-2" id="webcam-preview">
+<div class="flex flex-col items-center gap-1.5 text-on-surface-variant" id="webcam-off-state">
+<span class="material-symbols-outlined text-3xl text-outline">videocam_off</span>
+<span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant">CÂMERA DESLIGADA</span>
+</div>
+<div class="hidden flex-col items-center gap-1.5 text-primary-container" id="webcam-on-state">
+<span class="material-symbols-outlined text-3xl text-primary-container animate-pulse">videocam</span>
+<span class="font-label text-[11px] uppercase tracking-wider text-primary-container">PRÉVIA AO VIVO</span>
+</div>
+<div class="hidden absolute top-2 left-2 px-2 py-0.5 bg-surface-container-lowest/90 border border-primary-container/50 font-label text-[10px] uppercase tracking-wider text-primary-container" id="webcam-live-badge">
+            CAM ON
+          </div>
+</div>
+<!-- Camera Device Selector -->
+<div class="flex flex-col gap-1.5">
+<label class="font-label text-[10px] uppercase tracking-wider text-on-surface-variant" for="webcam-select">DISPOSITIVO DE VÍDEO</label>
+<div class="relative">
+<select class="w-full appearance-none bg-surface-container-high border border-outline-variant focus:border-primary-container focus:ring-0 text-on-surface font-body text-sm px-3 py-2.5 pr-9 chamfer-sm cursor-pointer transition-colors" id="webcam-select">
+<option value="logitech-c920">Logitech C920 HD Pro</option>
+<option value="obs-virtual">OBS Virtual Camera</option>
+<option value="integrated">Webcam Integrada</option>
+</select>
+<span class="material-symbols-outlined text-on-surface-variant text-lg pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2">expand_more</span>
+</div>
+</div>
+<!-- Mono Spec Label -->
+<div class="pt-1 border-t border-outline-variant/40 flex items-center justify-between">
+<span class="font-label text-[11px] uppercase tracking-wider text-tertiary">ATÉ 1080P · CAMADA BAIXA 360P30</span>
+</div>
+</aside>
+</div>
+<!-- Bottom Controls: Audio Toggle & Primary Action -->
+<footer class="pt-4 border-t border-outline-variant/50 flex flex-col gap-4">
+<div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
+<!-- Toggle Row -->
+<div class="flex items-center gap-4">
+<button aria-checked="true" class="relative inline-flex h-7 w-13 shrink-0 cursor-pointer items-center bg-primary-container p-1 transition-colors duration-200 chamfer-sm" id="audio-toggle" role="switch" type="button">
+<span class="sr-only">ÁUDIO DO PC</span>
+<span class="inline-block h-5 w-5 transform bg-on-primary-fixed transition-transform duration-200 translate-x-6" id="audio-knob"></span>
+</button>
+<div class="flex flex-col">
+<div class="flex items-center gap-2">
+<span class="font-label text-xs font-bold uppercase tracking-wider text-on-surface">ÁUDIO DO PC</span>
+<span class="font-label text-[10px] font-bold uppercase tracking-wider text-primary-container" id="audio-state-label">ON</span>
+</div>
+<span class="font-body text-xs text-on-surface-variant">Seus amigos ouvem o som do jogo</span>
+<div class="flex items-center gap-2 mt-1"><span class="font-label text-[10px] uppercase tracking-wider text-on-surface-variant">SEM: DISCORD, ZOOM</span><button type="button" class="font-label text-[10px] uppercase tracking-wider text-tertiary hover:underline cursor-pointer">Escolher apps</button></div><div class="mt-2 flex items-center gap-2 px-2.5 py-1.5 bg-amber-500/10 border border-amber-400/40 chamfer-sm"><span class="material-symbols-outlined text-sm text-amber-400 shrink-0">warning</span><span class="font-body text-xs text-amber-200">O Teams está tocando som e vai aparecer na transmissão</span><button type="button" class="ml-1 px-2 py-0.5 bg-surface-container-high border border-amber-400/50 hover:border-amber-400 text-amber-300 font-label text-[10px] font-bold uppercase tracking-wider chamfer-sm transition-colors shrink-0">EXCLUIR</button></div>
+</div>
+</div>
+<!-- Bottom Right Footer Action -->
+<div class="flex flex-col items-end gap-2 self-end sm:self-auto">
+<div class="flex items-center gap-4">
+<span class="font-label text-xs uppercase tracking-wider text-tertiary">1080P60 · CAMADA BAIXA 720P30</span>
+<button class="bg-primary-container text-on-primary-fixed font-headline text-base sm:text-lg font-extrabold uppercase tracking-tight px-8 py-4 chamfer-btn lime-glow hover:bg-primary-fixed-dim active:scale-95 transition-all duration-150 flex items-center gap-2.5" type="button">
+<span>ENTRAR AO VIVO</span>
+<span class="material-symbols-outlined text-xl font-bold">arrow_forward</span>
+</button>
+</div>
+<p class="font-body text-xs text-on-surface-variant text-right">
+            Outras pessoas da sala também podem transmitir ao mesmo tempo.
+          </p>
+</div>
+</div>
+</footer>
+</main>
+<script>
+    // Source card selection logic
+    const sourceCards = document.querySelectorAll('.source-card');
+    sourceCards.forEach(card => {
+      card.addEventListener('click', () => {
+        sourceCards.forEach(c => {
+          c.classList.remove('border-2', 'border-primary-container', 'bg-surface-container-high', 'lime-glow-sm');
+          c.classList.add('border', 'border-outline-variant', 'bg-surface-container');
+          const badge = c.querySelector('.check-badge');
+          if (badge) badge.classList.add('hidden');
+        });
+        card.classList.remove('border', 'border-outline-variant', 'bg-surface-container');
+        card.classList.add('border-2', 'border-primary-container', 'bg-surface-container-high', 'lime-glow-sm');
+        const activeBadge = card.querySelector('.check-badge');
+        if (activeBadge) activeBadge.classList.remove('hidden');
+      });
+    });
+
+    // Tab switching logic
+    const tabBtns = document.querySelectorAll('.tab-btn');
+    tabBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        tabBtns.forEach(b => {
+          b.classList.remove('bg-primary-container', 'text-on-primary-fixed', 'chamfer-sm');
+          b.classList.add('text-on-surface-variant');
+        });
+        btn.classList.remove('text-on-surface-variant');
+        btn.classList.add('bg-primary-container', 'text-on-primary-fixed', 'chamfer-sm');
+      });
+    });
+
+    // Audio toggle logic
+    const audioToggle = document.getElementById('audio-toggle');
+    const audioKnob = document.getElementById('audio-knob');
+    const audioLabel = document.getElementById('audio-state-label');
+    let audioOn = true;
+
+    audioToggle.addEventListener('click', () => {
+      audioOn = !audioOn;
+      audioToggle.setAttribute('aria-checked', audioOn);
+      if (audioOn) {
+        audioToggle.classList.remove('bg-surface-container-highest');
+        audioToggle.classList.add('bg-primary-container');
+        audioKnob.classList.remove('translate-x-0', 'bg-on-surface-variant');
+        audioKnob.classList.add('translate-x-6', 'bg-on-primary-fixed');
+        audioLabel.textContent = 'ON';
+        audioLabel.classList.remove('text-on-surface-variant');
+        audioLabel.classList.add('text-primary-container');
+      } else {
+        audioToggle.classList.remove('bg-primary-container');
+        audioToggle.classList.add('bg-surface-container-highest');
+        audioKnob.classList.remove('translate-x-6', 'bg-on-primary-fixed');
+        audioKnob.classList.add('translate-x-0', 'bg-on-surface-variant');
+        audioLabel.textContent = 'OFF';
+        audioLabel.classList.remove('text-primary-container');
+        audioLabel.classList.add('text-on-surface-variant');
+      }
+    });
+
+    // Webcam toggle logic
+    const webcamToggle = document.getElementById('webcam-toggle');
+    const webcamKnob = document.getElementById('webcam-knob');
+    const webcamLabel = document.getElementById('webcam-state-label');
+    const webcamHeaderIcon = document.getElementById('webcam-header-icon');
+    const webcamOffState = document.getElementById('webcam-off-state');
+    const webcamOnState = document.getElementById('webcam-on-state');
+    const webcamLiveBadge = document.getElementById('webcam-live-badge');
+    const webcamPreview = document.getElementById('webcam-preview');
+    let webcamOn = false;
+
+    webcamToggle.addEventListener('click', () => {
+      webcamOn = !webcamOn;
+      webcamToggle.setAttribute('aria-checked', webcamOn);
+      if (webcamOn) {
+        webcamToggle.classList.remove('bg-surface-container-highest', 'border-outline-variant');
+        webcamToggle.classList.add('bg-primary-container', 'border-primary-container');
+        webcamKnob.classList.remove('translate-x-0', 'bg-on-surface-variant');
+        webcamKnob.classList.add('translate-x-6', 'bg-on-primary-fixed');
+        webcamLabel.textContent = 'ON';
+        webcamLabel.classList.remove('text-on-surface-variant');
+        webcamLabel.classList.add('text-primary-container');
+        webcamHeaderIcon.textContent = 'videocam';
+        webcamHeaderIcon.classList.remove('text-on-surface-variant');
+        webcamHeaderIcon.classList.add('text-primary-container');
+        webcamOffState.classList.add('hidden');
+        webcamOnState.classList.remove('hidden');
+        webcamOnState.classList.add('flex');
+        webcamLiveBadge.classList.remove('hidden');
+        webcamPreview.classList.remove('border-outline-variant/60');
+        webcamPreview.classList.add('border-primary-container/60');
+      } else {
+        webcamToggle.classList.remove('bg-primary-container', 'border-primary-container');
+        webcamToggle.classList.add('bg-surface-container-highest', 'border-outline-variant');
+        webcamKnob.classList.remove('translate-x-6', 'bg-on-primary-fixed');
+        webcamKnob.classList.add('translate-x-0', 'bg-on-surface-variant');
+        webcamLabel.textContent = 'OFF';
+        webcamLabel.classList.remove('text-primary-container');
+        webcamLabel.classList.add('text-on-surface-variant');
+        webcamHeaderIcon.textContent = 'videocam_off';
+        webcamHeaderIcon.classList.remove('text-primary-container');
+        webcamHeaderIcon.classList.add('text-on-surface-variant');
+        webcamOffState.classList.remove('hidden');
+        webcamOnState.classList.add('hidden');
+        webcamOnState.classList.remove('flex');
+        webcamLiveBadge.classList.add('hidden');
+        webcamPreview.classList.remove('border-primary-container/60');
+        webcamPreview.classList.add('border-outline-variant/60');
+      }
+    });
+  </script>
+</body></html>

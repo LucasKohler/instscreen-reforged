@@ -1,0 +1,6 @@
+# Teto de contexto das sessões do Orca (fica no repo para não valer em outros chats)
+model_auto_compact_token_limit = 160000
+
+# Hindsight: bank deste repositório (eng-<repo>)
+[mcp_servers.hindsight]
+url = "http://127.0.0.1:8888/mcp/eng-instscreen-reforged/"

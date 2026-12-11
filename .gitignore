@@ -3,3 +3,5 @@ bench/results/*.png
 bench/results/*.log
 bench/results/kick_pid.txt
 /target
+.env
+.env.*
