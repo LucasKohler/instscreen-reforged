@@ -451,6 +451,21 @@ fn ctl_main(_args: &[String]) -> Result<()> {
     std::process::exit(1);
 }
 
+/// GUI-subsystem exe: reattach to the terminal for CLI output, unless stdout is already
+/// redirected (pipes/files) — attaching would hide them.
+fn attach_terminal() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::*;
+        let redirected = GetStdHandle(STD_OUTPUT_HANDLE)
+            .map(|h| !h.is_invalid() && !h.0.is_null())
+            .unwrap_or(false);
+        if !redirected {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let mut raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(i) = raw_args.iter().position(|a| a == "--wait-pid") {
@@ -462,6 +477,13 @@ fn main() -> Result<()> {
         }
     }
     let args = Args(raw_args);
+    // `--license` prints the bundled MIT text (carried in the single-file exe) and exits,
+    // before any app initialization.
+    if args.flag("--license") {
+        attach_terminal();
+        print!("{}", include_str!("../LICENSE"));
+        return Ok(());
+    }
     if args.0.first().map(|s| s.as_str()) == Some("loadgen") {
         #[cfg(windows)]
         unsafe {
@@ -506,18 +528,7 @@ fn main() -> Result<()> {
         return app::run(link);
     }
     init_com();
-    // GUI-subsystem exe: reattach to the terminal for CLI commands, unless our std handles are
-    // already redirected (pipes/files) — attaching would hide them.
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::System::Console::*;
-        let redirected = GetStdHandle(STD_OUTPUT_HANDLE)
-            .map(|h| !h.is_invalid() && !h.0.is_null())
-            .unwrap_or(false);
-        if !redirected {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-        }
-    }
+    attach_terminal();
     match args.0.first().map(|s| s.as_str()) {
         Some("bench") => bench(&args),
         Some("serve") => serve(&args),
@@ -557,7 +568,7 @@ fn main() -> Result<()> {
                  instscreen serve [--monitor N | --window TITULO] [--height 1080] [--fps 60] [--kbps 6000] [--port 8787] [--private] [--no-audio | --audio-system | --audio-app EXE] [--no-internet] [--seconds N]\n\
                  instscreen watch <link> | watch-test <link> [--name NOME] [--seconds N]\n\
                  instscreen bench [--seconds 30] [--out f.h264] [--stats-csv f.csv] | loadgen [--seconds 30]\n\
-                 instscreen list | upload-test | relay-test <link>"
+                 instscreen list | upload-test | relay-test <link> | --license"
             );
             Ok(())
         }

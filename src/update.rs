@@ -10,11 +10,11 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-const LATEST: &str = "https://api.github.com/repos/eduardotai/instscreen/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/LucasKohler/instscreen-reforged/releases/latest";
 const ASSET: &str = "instscreen.exe";
 pub(crate) const MAX_EXE: usize = 64 * 1024 * 1024;
 #[cfg(target_os = "linux")]
-const RELEASES_PAGE: &str = "https://github.com/eduardotai/instscreen/releases";
+const RELEASES_PAGE: &str = "https://github.com/LucasKohler/instscreen-reforged/releases";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -288,7 +288,7 @@ pub(crate) fn newer(json: &Value, current: &str) -> Option<Release> {
         .iter()
         .find(|a| a["name"] == ASSET)?;
     let url = asset["browser_download_url"].as_str()?;
-    if !url.starts_with("https://github.com/eduardotai/instscreen/releases/download/") {
+    if !url.starts_with("https://github.com/LucasKohler/instscreen-reforged/releases/download/") {
         return None; // only our own release files
     }
     let size = usize::try_from(asset["size"].as_u64()?).ok()?;
@@ -502,7 +502,7 @@ mod tests {
                  "digest": "sha256:ABCD"}
             ]})
         };
-        let ok = "https://github.com/eduardotai/instscreen/releases/download/v0.5.0/instscreen.exe";
+        let ok = "https://github.com/LucasKohler/instscreen-reforged/releases/download/v0.5.0/instscreen.exe";
         let r = newer(&j("v0.5.0", ok), "0.4.1").unwrap();
         assert_eq!(
             (r.version.as_str(), r.size, r.sha256.as_str()),

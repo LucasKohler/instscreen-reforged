@@ -3,13 +3,13 @@
 pkgname=instscreen
 pkgver=0.10.1
 pkgrel=1
-pkgdesc='Screen, audio and voice sharing between friends over P2P WebRTC (native Linux/Wayland build)'
+pkgdesc='Screen and audio sharing between friends over P2P WebRTC (native Linux/Wayland build)'
 arch=('x86_64')
-url='https://github.com/eduardotai/instscreen'
+url='https://github.com/LucasKohler/instscreen-reforged'
 license=('MIT')
 # Runtime libraries:
-# - pipewire: audio (playback, mic, loopback, per-app capture) and the screencast stream
-# - gstreamer + gst-plugins-{base,good,bad-libs}: capture/encode/clip pipelines (v4l2src, qtdemux,
+# - pipewire: audio (playback, loopback, per-app capture) and the screencast stream
+# - gstreamer + gst-plugins-{base,good,bad-libs}: capture/encode/decode pipelines (v4l2src, qtdemux,
 #   mp4mux, h264parse); gst-plugin-va: vah264enc/vah264dec; gst-plugin-pipewire: pipewiresrc
 # - libva: VA-API hardware encode/decode
 # - wayland, libxkbcommon: windowing (eframe/winit, wayland + x11 features)
@@ -37,7 +37,7 @@ makedepends=(cargo clang git pkgconf)
 optdepends=(
   'hyprland: Hyprland integration (monitor discovery, Smart Game Share, binds)'
   'xdg-desktop-portal-hyprland: screen capture and global shortcuts on Hyprland'
-  'gst-libav: extra codecs for playing/saving clips (avdec_h264, other AAC/H.264 variants)'
+  'gst-libav: extra codecs (avdec_h264, other AAC/H.264 variants)'
   'libva-utils: vainfo, to diagnose VA-API hardware acceleration'
 )
 source=("git+$url.git#tag=v$pkgver")
@@ -60,9 +60,8 @@ check() {
   cd "$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  # GPU/portal tests are #[ignore]d. `voice::tests::social_end_to_end` opens a real UDP host on
-  # a fixed port and needs a usable network interface, which a clean chroot may not provide.
-  cargo test --frozen --release -- --skip social_end_to_end
+  # GPU/portal tests are #[ignore]d.
+  cargo test --frozen --release
 }
 
 package() {

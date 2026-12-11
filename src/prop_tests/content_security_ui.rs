@@ -128,7 +128,7 @@ proptest! {
         prop_assert!(!allowed_github_host(""));
 
         let cur = format!("{cur_a}.{cur_b}.{cur_c}");
-        let valid_url = format!("https://github.com/eduardotai/instscreen/releases/download/v{a}.{b}.{c}/instscreen.exe");
+        let valid_url = format!("https://github.com/LucasKohler/instscreen-reforged/releases/download/v{a}.{b}.{c}/instscreen.exe");
         let rel_json = json!({
             "tag_name": format!("v{a}.{b}.{c}"),
             "assets": [{
@@ -146,7 +146,7 @@ proptest! {
             "tag_name": "v99.0.0",
             "assets": [{
                 "name": "instscreen.exe",
-                "browser_download_url": "https://github.com/eduardotai/instscreen/releases/download/v99.0.0/instscreen.exe",
+                "browser_download_url": "https://github.com/LucasKohler/instscreen-reforged/releases/download/v99.0.0/instscreen.exe",
                 "size": 1024,
             }]
         });
@@ -157,7 +157,7 @@ proptest! {
             "tag_name": "v99.0.0",
             "assets": [{
                 "name": "instscreen.exe",
-                "browser_download_url": "https://github.com/attacker/instscreen/releases/download/v99.0.0/instscreen.exe",
+                "browser_download_url": "https://github.com/attacker/instscreen-reforged/releases/download/v99.0.0/instscreen.exe",
                 "size": 1024,
                 "digest": format!("sha256:{hex_digest}"),
             }]
