@@ -40,7 +40,7 @@ optdepends=(
   'gst-libav: extra codecs (avdec_h264, other AAC/H.264 variants)'
   'libva-utils: vainfo, to diagnose VA-API hardware acceleration'
 )
-source=("git+$url.git#tag=v$pkgver")
+source=("${pkgname}::git+$url.git#tag=v$pkgver")
 sha256sums=('SKIP')
 
 prepare() {
