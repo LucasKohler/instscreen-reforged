@@ -1,4 +1,4 @@
-//! "Transmitir" tab: ready view (source, audio, quality, capture/replay) and live control room.
+//! "Transmitir" tab: ready view (source, audio, quality, capture) and live control room.
 
 use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, vec2};
 use std::sync::Arc;
@@ -349,8 +349,8 @@ impl App {
         }
     }
 
-    /// Capture & Instant Replay options (separated from video bitrate/quality).
-    pub(super) fn capture_and_replay(&mut self, ui: &mut egui::Ui) {
+    /// Capture options (separated from video bitrate/quality).
+    pub(super) fn capture_options(&mut self, ui: &mut egui::Ui) {
         if ui
             .checkbox(&mut self.cfg.cursor, "Mostrar cursor do mouse")
             .on_hover_text("Desative se quiser ocultar a seta do mouse ao transmitir")
@@ -358,25 +358,6 @@ impl App {
         {
             self.cfg.save();
         }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Replay (MP4)").size(13.0));
-            let mut rsel = match self.cfg.replay_secs {
-                0 => 0,
-                1..=45 => 1,
-                46..=90 => 2,
-                _ => 3,
-            };
-            let prev_r = rsel;
-            segmented(ui, &["Desligado", "30 s", "60 s", "120 s"], &mut rsel);
-            if rsel != prev_r {
-                self.cfg.replay_secs = [0, 30, 60, 120][rsel];
-                self.cfg.save();
-            }
-        })
-        .response
-        .on_hover_text(
-            "Guarda os últimos segundos já codificados na RAM (0% de custo extra na GPU). Salve com Ctrl+Shift+R.",
-        );
     }
 
     /// Public (anyone with the link) or private (we accept each one), and who is knocking.
@@ -521,9 +502,7 @@ impl App {
                             "cai sozinha se a rede de alguém não aguentar",
                             |ui| self.quality(ui),
                         );
-                        section(ui, "Captura e Replay", "sem peso extra no jogo", |ui| {
-                            self.capture_and_replay(ui)
-                        });
+                        section(ui, "Captura", "", |ui| self.capture_options(ui));
                     });
             });
         egui::Frame::new()
@@ -741,22 +720,6 @@ impl App {
                         };
                         if danger(ui, label, 44.0).clicked() {
                             do_stop = true;
-                        }
-                        if let Some(secs) = self
-                            .sessions
-                            .get(self.cur)
-                            .and_then(|s| s.replay.as_ref().map(|r| r.buffered_secs()))
-                        {
-                            let clip_lbl = format!("\u{E786}  Clipe ({:.0}s)", secs);
-                            if ghost(ui, &clip_lbl, 44.0)
-                                .on_hover_text(
-                                    "Salvar os últimos segundos em MP4 (Ctrl+Shift+R · zero peso no jogo)",
-                                )
-                                .clicked()
-                            {
-                                let ctx = ui.ctx().clone();
-                                self.save_replay(&ctx);
-                            }
                         }
                     });
                 });

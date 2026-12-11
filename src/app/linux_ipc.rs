@@ -89,25 +89,23 @@ fn cmd_for(c: CtlCommand) -> Option<Cmd> {
     Some(match c {
         CtlCommand::ToggleLive => Cmd::Toggle,
         CtlCommand::GameShare => Cmd::SmartShare,
-        CtlCommand::Replay => Cmd::SaveReplay,
         CtlCommand::ToggleMute => Cmd::ToggleMute,
         CtlCommand::ToggleDeafen => Cmd::ToggleDeaf,
         CtlCommand::Show => Cmd::Show,
         CtlCommand::Quit => Cmd::Quit,
         CtlCommand::Watch(link) => Cmd::Watch(link),
-        // PTT is applied by the sender thread; status is answered from the snapshot.
-        CtlCommand::PttDown | CtlCommand::PttUp | CtlCommand::Status => return None,
+        // Status is answered from the snapshot by the ctl thread itself.
+        CtlCommand::Status => return None,
     })
 }
 
-/// Index into `App::hotkey_status` for a portal shortcut id: [live, game, mute, deafen, replay].
+/// Index into `App::hotkey_status` for a portal shortcut id: [live, game, mute, deafen].
 fn hotkey_slot(id: &str) -> Option<usize> {
     Some(match id {
         "toggle-live" => 0,
         "game-share" => 1,
         "toggle-mute" => 2,
         "toggle-deafen" => 3,
-        "replay" => 4,
         _ => return None,
     })
 }
@@ -133,7 +131,7 @@ impl App {
                         }
                     }
                     PortalEvent::ShortcutsBound(list) => {
-                        let mut st = [false; 5];
+                        let mut st = [false; 4];
                         for (id, _) in &list {
                             if let Some(i) = hotkey_slot(id) {
                                 st[i] = true;
@@ -145,7 +143,7 @@ impl App {
                         l.triggers = list;
                     }
                     PortalEvent::ShortcutsUnavailable(why) => {
-                        self.hotkey_status = [false; 5];
+                        self.hotkey_status = [false; 4];
                         self.hotkey_ok = false;
                         l.unavailable = Some(why);
                     }

@@ -71,13 +71,8 @@ pub struct AppConfig {
     pub dm_ok: Vec<String>,
     /// Capture mouse cursor on screen shares.
     pub cursor: bool,
-    /// Zero-cost Instant Replay buffer in seconds (0 = disabled).
-    pub replay_secs: u32,
     /// Voice noise gate RMS threshold (0.0 = always open; ~0.008 = clean default).
     pub vad_threshold: f32,
-    /// Push-to-Talk mode + Win32 virtual key code (default 'V' = 0x56).
-    pub ptt_mode: bool,
-    pub ptt_vk: u32,
     /// Microphone input gain (0.0..=3.0).
     pub mic_gain: f32,
     /// Bookmarked Squad Rooms: (display name, invite code).
@@ -128,10 +123,7 @@ impl Default for AppConfig {
             dm_requests: false,
             dm_ok: vec![],
             cursor: true,
-            replay_secs: 30,
             vad_threshold: 0.008,
-            ptt_mode: false,
-            ptt_vk: 0x56, // 'V'
             mic_gain: 1.0,
             saved_servers: vec![],
             follow_omarchy_theme: cfg!(target_os = "linux"),
@@ -234,7 +226,6 @@ impl AppConfig {
             c.http_port.min(65520)
         };
         c.custom_kbps = c.custom_kbps.min(50_000);
-        c.replay_secs = c.replay_secs.min(120);
         c.vad_threshold = if c.vad_threshold.is_finite() {
             c.vad_threshold.clamp(0.0, 0.25)
         } else {
@@ -245,9 +236,6 @@ impl AppConfig {
         } else {
             1.0
         };
-        if c.ptt_vk == 0 {
-            c.ptt_vk = 0x56;
-        }
         c.saved_servers.truncate(16);
         c.gains.values_mut().for_each(|g| {
             *g = if g.is_finite() {
@@ -308,6 +296,25 @@ mod tests {
         // A config written before the field existed gets the platform default.
         let old = AppConfig::parse(r#"{"preset":1}"#).unwrap();
         assert_eq!(old.follow_omarchy_theme, cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn old_replay_and_ptt_keys_are_ignored() {
+        // Configs written before the removal still carry these keys; serde ignores the unknown
+        // fields, so the valid settings around them must survive untouched.
+        let c = AppConfig::parse(
+            r#"{"preset":1,"cursor":false,"max_viewers":3,"vad_threshold":0.02,"mic_gain":1.5,"replay_secs":60,"ptt_mode":true,"ptt_vk":86}"#,
+        )
+        .unwrap();
+        assert_eq!(c.preset, 1);
+        assert!(!c.cursor);
+        assert_eq!(c.max_viewers, 3);
+        assert!((c.vad_threshold - 0.02).abs() < f32::EPSILON);
+        assert!((c.mic_gain - 1.5).abs() < f32::EPSILON);
+        let saved = serde_json::to_value(&c).unwrap();
+        assert!(saved.get("replay_secs").is_none());
+        assert!(saved.get("ptt_mode").is_none());
+        assert!(saved.get("ptt_vk").is_none());
     }
 
     #[test]

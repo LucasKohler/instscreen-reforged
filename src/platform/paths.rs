@@ -1,8 +1,8 @@
 //! Per-user directories. Always absolute-ish and never `Option`: if the OS offers no location the
 //! fallback is `<temp>/instscreen`, so persistence never silently turns into a no-op.
 //!
-//! Windows keeps the historical layout (`%APPDATA%\instScreen`, `%LOCALAPPDATA%\instScreen`,
-//! `%USERPROFILE%\Videos\instScreen`); Linux follows XDG (`~/.config/instscreen`, ...).
+//! Windows uses `%APPDATA%\instScreen` and `%LOCALAPPDATA%\instScreen`.
+//! Linux follows XDG (`~/.config/instscreen`, ...).
 
 use std::path::PathBuf;
 
@@ -32,14 +32,6 @@ pub fn cache_dir() -> PathBuf {
         .unwrap_or_else(fallback)
 }
 
-/// Default folder for saved clips.
-#[cfg(windows)]
-pub fn video_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map(|u| PathBuf::from(u).join("Videos").join("instScreen"))
-        .unwrap_or_else(|| config_dir().join("clips"))
-}
-
 #[cfg(target_os = "linux")]
 pub fn config_dir() -> PathBuf {
     dirs::config_dir()
@@ -61,14 +53,6 @@ pub fn cache_dir() -> PathBuf {
         .unwrap_or_else(fallback)
 }
 
-#[cfg(target_os = "linux")]
-pub fn video_dir() -> PathBuf {
-    dirs::video_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join("Videos")))
-        .map(|d| d.join("instScreen"))
-        .unwrap_or_else(fallback)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -77,7 +61,6 @@ mod tests {
             ("config", super::config_dir()),
             ("data", super::data_dir()),
             ("cache", super::cache_dir()),
-            ("video", super::video_dir()),
         ] {
             assert!(d.is_absolute(), "{name}: {}", d.display());
             assert!(d.components().count() > 1, "{name}");

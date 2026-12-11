@@ -28,7 +28,7 @@ Documentação interna do projeto: [PRD.md](PRD.md) (requisitos e decisões) e [
 - **Amigos assistem pelo navegador** (só o link) ou **pelo app** (aba Assistir). Mesmo link, mesmo protocolo.
 - **Áudio do sistema sem a voz do Discord**, só os apps que você marcar, ou nenhum. WASAPI loopback → Opus.
 - **Servidor próprio** (aba Servidor): canais de texto e de voz no PC de um dos amigos, cifrado de ponta a ponta, voz em pacotes de 10 ms, transmissão de tela dentro da chamada, importação de canais e histórico do Discord.
-- **Atalhos globais:** `Ctrl+Shift+L` inicia/para a transmissão; `Ctrl+Shift+G` pega o jogo em foco e o áudio dele; `Ctrl+Shift+R` salva o Instant Replay (buffer dos últimos N segundos já encoded, sem re-encode); `Ctrl+Shift+M` / `Ctrl+Shift+D` mutam / ensurdecem na chamada.
+- **Atalhos globais:** `Ctrl+Shift+L` inicia ou para a transmissão. `Ctrl+Shift+G` captura o jogo em foco e seu áudio. `Ctrl+Shift+M` e `Ctrl+Shift+D` controlam o microfone e a escuta na chamada.
 - Um único `.exe`, sem instalador. Atualização opcional pelo GitHub Releases (SHA-256 conferido no download).
 
 ## Usar
@@ -138,7 +138,7 @@ Há um build nativo para Linux (Wayland, testado no Omarchy com Hyprland): captu
 
 - **Instalar:** `makepkg -si` em `packaging/arch`, ou `cargo build --release` + `just install-desktop`. `just doctor` confere as dependências.
 - **Abrir:** pelo launcher ou `uwsm app -- instscreen`. Aberto direto de um terminal, os atalhos globais do portal não casam com o `instscreen` do Hyprland.
-- **Atalhos:** `bind = CTRL SHIFT, L, exec, instscreen ctl toggle-live` (e `game-share`, `replay`, `toggle-mute`, `toggle-deafen`, `ptt-down`/`ptt-up`), ou o portal GlobalShortcuts.
+- **Atalhos:** `bind = CTRL SHIFT, L, exec, instscreen ctl toggle-live` (e `game-share`, `toggle-mute`, `toggle-deafen`), ou o portal GlobalShortcuts.
 - **Dados:** `~/.config/instscreen/`; socket de controle em `$XDG_RUNTIME_DIR/instscreen.sock`.
 
 Guia completo (atalhos, regras de janela, áudio, aceleração e solução de problemas): [docs/linux.md](docs/linux.md).

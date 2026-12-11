@@ -1,7 +1,7 @@
 //! "Configurações" top-level tab: centralizes global user preferences in four clear sub-tabs:
 //! 1. Perfil & Privacidade
 //! 2. Áudio & Voz
-//! 3. Transmissão & Replay
+//! 3. Transmissão
 //! 4. Atalhos & Rede
 
 use eframe::egui::{self, Margin, Rect, RichText, Sense, Stroke, vec2};
@@ -32,7 +32,7 @@ impl App {
                 let items = [
                     (SettingsTab::Profile, "\u{E77B}", "Perfil e privacidade"),
                     (SettingsTab::Audio, "\u{E767}", "Áudio e voz"),
-                    (SettingsTab::Stream, I_BROADCAST, "Transmissão e replay"),
+                    (SettingsTab::Stream, I_BROADCAST, "Transmissão"),
                     (SettingsTab::ShortcutsNet, "\u{E774}", "Atalhos e rede"),
                 ];
                 for (sub, glyph, label) in items {
@@ -289,100 +289,48 @@ impl App {
             }
         });
 
-        if ui
-            .checkbox(&mut self.cfg.ptt_mode, "Apertar para falar (Push-to-Talk)")
-            .on_hover_text("Funciona mesmo dentro de jogos em tela cheia")
-            .changed()
-        {
-            proc_changed = true;
-            self.cfg.save();
-        }
-        if self.cfg.ptt_mode {
-            #[cfg(target_os = "linux")]
-            ui.label(muted(
-                "Sem captura de tecla no Wayland: use o atalho ptt (portal) ou bind/bindr com instscreen ctl ptt-down/ptt-up (veja Atalhos e rede).",
-                12.5,
-            ));
-            #[cfg(windows)]
-            {
-                const PTT_KEYS: [(u32, &str); 6] = [
-                    (0x56, "V"),
-                    (0xA4, "Alt Esquerdo"),
-                    (0x14, "Caps Lock"),
-                    (0x05, "Mouse 4 (lateral)"),
-                    (0x06, "Mouse 5 (lateral)"),
-                    (0xC0, "' / ~"),
-                ];
-                let cur_lbl = PTT_KEYS
-                    .iter()
-                    .find(|(vk, _)| *vk == self.cfg.ptt_vk)
-                    .map(|(_, l)| *l)
-                    .unwrap_or("V");
-                ui.horizontal(|ui| {
-                    ui.label(muted("Tecla PTT", 13.0));
-                    egui::ComboBox::from_id_salt("settings-ptt-key")
-                        .selected_text(cur_lbl)
-                        .show_ui(ui, |ui| {
-                            for (vk, lbl) in PTT_KEYS {
-                                if ui.selectable_value(&mut self.cfg.ptt_vk, vk, lbl).changed() {
-                                    proc_changed = true;
-                                    self.cfg.save();
-                                }
-                            }
-                        });
-                });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Corte de ruído (gate)").size(13.5));
+            let mut gate = self.cfg.vad_threshold * 1000.0;
+            let r = ui
+                .add(egui::Slider::new(&mut gate, 0.0..=60.0).fixed_decimals(0))
+                .on_hover_text(
+                    "0 = microfone sempre aberto. Valores entre 6 e 18 cortam ruído de fundo e economizam banda.",
+                );
+            if r.changed() {
+                self.cfg.vad_threshold = gate / 1000.0;
+                proc_changed = true;
             }
+            if r.drag_stopped() {
+                self.cfg.save();
+            }
+        });
+        if let Some(v) = &self.voice {
+            let level = (v.mic_level() * 1000.0 / 60.0).clamp(0.0, 1.0);
+            let thr = (self.cfg.vad_threshold * 1000.0 / 60.0).clamp(0.0, 1.0);
+            let (bar, _) =
+                ui.allocate_exact_size(vec2(ui.available_width().min(480.0), 12.0), Sense::hover());
+            ui.painter().rect_filled(bar, 3, input());
+            let fill_col = if level >= thr { ok() } else { dim() };
+            ui.painter().rect_filled(
+                Rect::from_min_size(bar.min, vec2(bar.width() * level, bar.height())),
+                3,
+                fill_col,
+            );
+            if thr > 0.0 {
+                let x = bar.left() + bar.width() * thr;
+                ui.painter()
+                    .vline(x, bar.y_range(), Stroke::new(2.0, acc()));
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
         } else {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Corte de ruído (gate)").size(13.5));
-                let mut gate = self.cfg.vad_threshold * 1000.0;
-                let r = ui
-                    .add(egui::Slider::new(&mut gate, 0.0..=60.0).fixed_decimals(0))
-                    .on_hover_text(
-                        "0 = microfone sempre aberto. Valores entre 6 e 18 cortam ruído de fundo e economizam banda.",
-                    );
-                if r.changed() {
-                    self.cfg.vad_threshold = gate / 1000.0;
-                    proc_changed = true;
-                }
-                if r.drag_stopped() {
-                    self.cfg.save();
-                }
-            });
-            if let Some(v) = &self.voice {
-                let level = (v.mic_level() * 1000.0 / 60.0).clamp(0.0, 1.0);
-                let thr = (self.cfg.vad_threshold * 1000.0 / 60.0).clamp(0.0, 1.0);
-                let (bar, _) = ui.allocate_exact_size(
-                    vec2(ui.available_width().min(480.0), 12.0),
-                    Sense::hover(),
-                );
-                ui.painter().rect_filled(bar, 3, input());
-                let fill_col = if level >= thr { ok() } else { dim() };
-                ui.painter().rect_filled(
-                    Rect::from_min_size(bar.min, vec2(bar.width() * level, bar.height())),
-                    3,
-                    fill_col,
-                );
-                if thr > 0.0 {
-                    let x = bar.left() + bar.width() * thr;
-                    ui.painter()
-                        .vline(x, bar.y_range(), Stroke::new(2.0, acc()));
-                }
-                ui.ctx().request_repaint_after(Duration::from_millis(40));
-            } else {
-                ui.label(muted(
-                    "Entre num canal de voz para ver o medidor do microfone ao vivo.",
-                    12.0,
-                ));
-            }
+            ui.label(muted(
+                "Entre num canal de voz para ver o medidor do microfone ao vivo.",
+                12.0,
+            ));
         }
         if proc_changed && let Some(v) = &self.voice {
-            v.set_audio_processing(
-                self.cfg.vad_threshold,
-                self.cfg.ptt_mode,
-                self.cfg.ptt_vk,
-                self.cfg.mic_gain,
-            );
+            v.set_audio_processing(self.cfg.vad_threshold, self.cfg.mic_gain);
         }
 
         ui.separator();
@@ -464,7 +412,7 @@ impl App {
     }
 
     fn settings_stream(&mut self, ui: &mut egui::Ui) {
-        ui.label(dt("Transmissão e replay", 22.0));
+        ui.label(dt("Transmissão", 22.0));
         ui.label(muted(
             "Padrões usados ao iniciar uma transmissão pela aba Transmitir, na chamada ou por atalho.",
             13.0,
@@ -499,8 +447,8 @@ impl App {
         }
 
         ui.separator();
-        ui.label(sb("Captura e Replay (MP4)", 14.0));
-        self.capture_and_replay(ui);
+        ui.label(sb("Captura", 14.0));
+        self.capture_options(ui);
     }
 
     /// Linux: Hyprland bind lines for the `instscreen ctl` subcommands, with a copy button.
@@ -508,18 +456,12 @@ impl App {
     fn hyprland_binds(&mut self, ui: &mut egui::Ui) {
         const LUA_BINDS: &str = "o.bind(\"CTRL + SHIFT + L\", \"instScreen: transmissão\", \"instscreen ctl toggle-live\")\n\
 o.bind(\"CTRL + SHIFT + G\", \"instScreen: jogo em foco\", \"instscreen ctl game-share\")\n\
-o.bind(\"CTRL + SHIFT + R\", \"instScreen: Instant Replay\", \"instscreen ctl replay\")\n\
 o.bind(\"CTRL + SHIFT + M\", \"instScreen: mutar\", \"instscreen ctl toggle-mute\")\n\
-o.bind(\"CTRL + SHIFT + D\", \"instScreen: ensurdecer\", \"instscreen ctl toggle-deafen\")\n\
-o.bind_hold(\"F13\", \"instScreen: falar\", \"instscreen ctl ptt-down\",\n\
-            \"instScreen: parar de falar\", \"instscreen ctl ptt-up\")";
+o.bind(\"CTRL + SHIFT + D\", \"instScreen: ensurdecer\", \"instscreen ctl toggle-deafen\")";
         const CONF_BINDS: &str = "bind = CTRL SHIFT, L, exec, instscreen ctl toggle-live\n\
 bind = CTRL SHIFT, G, exec, instscreen ctl game-share\n\
-bind = CTRL SHIFT, R, exec, instscreen ctl replay\n\
 bind = CTRL SHIFT, M, exec, instscreen ctl toggle-mute\n\
-bind = CTRL SHIFT, D, exec, instscreen ctl toggle-deafen\n\
-bind  = , F13, exec, instscreen ctl ptt-down\n\
-bindr = , F13, exec, instscreen ctl ptt-up";
+bind = CTRL SHIFT, D, exec, instscreen ctl toggle-deafen";
         static IS_LUA_HYPR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let is_lua = *IS_LUA_HYPR.get_or_init(|| {
             dirs::config_dir().is_some_and(|c| {
@@ -536,7 +478,7 @@ bindr = , F13, exec, instscreen ctl ptt-up";
             (
                 CONF_BINDS,
                 "Cole em ~/.config/hypr/bindings.conf. Alternativa: o portal GlobalShortcuts do desktop.",
-                "Via portal: bind = CTRL SHIFT, L, global, instscreen:toggle-live (ids: toggle-live, game-share, replay, toggle-mute, toggle-deafen, ptt).",
+                "Via portal: bind = CTRL SHIFT, L, global, instscreen:toggle-live (ids: toggle-live, game-share, toggle-mute, toggle-deafen).",
             )
         };
         ui.separator();
@@ -605,11 +547,6 @@ bindr = , F13, exec, instscreen ctl ptt-up";
                 "Ctrl + Shift + D",
                 "Ensurdecer no Servidor",
                 self.hotkey_status[3],
-            ),
-            (
-                "Ctrl + Shift + R",
-                "Salvar Instant Replay em MP4",
-                self.hotkey_status[4],
             ),
         ];
         egui::Frame::new()

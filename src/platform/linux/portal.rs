@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Shortcut ids; they double as `instscreen ctl` command names (except `ptt`).
-const SHORTCUTS: [(&str, &str, Option<&str>); 6] = [
+/// Shortcut ids; they double as `instscreen ctl` command names.
+const SHORTCUTS: [(&str, &str, Option<&str>); 4] = [
     (
         "toggle-live",
         "Iniciar ou parar transmissão",
@@ -32,11 +32,6 @@ const SHORTCUTS: [(&str, &str, Option<&str>); 6] = [
         Some("CTRL+SHIFT+G"),
     ),
     (
-        "replay",
-        "Salvar Instant Replay em MP4",
-        Some("CTRL+SHIFT+R"),
-    ),
-    (
         "toggle-mute",
         "Mutar ou ligar o microfone",
         Some("CTRL+SHIFT+M"),
@@ -46,7 +41,6 @@ const SHORTCUTS: [(&str, &str, Option<&str>); 6] = [
         "Ensurdecer ou ouvir novamente",
         Some("CTRL+SHIFT+D"),
     ),
-    ("ptt", "Apertar para falar", None),
 ];
 
 #[derive(Debug)]
@@ -132,11 +126,6 @@ async fn pick_file(title: &str) -> Option<PathBuf> {
         .and_then(|u| super::fileuri::file_uri_to_path(u.as_str()))
 }
 
-enum Edge {
-    Down(String),
-    Up(String),
-}
-
 async fn shortcuts_task(events: Sender<PortalEvent>, repaint: Arc<dyn Fn() + Send + Sync>) {
     let send = |ev: PortalEvent| {
         let _ = events.send(ev);
@@ -160,12 +149,7 @@ async fn shortcuts_session(send: &dyn Fn(PortalEvent)) -> Result<(), String> {
         .receive_activated()
         .await
         .map_err(|e| err("receive_activated", e))?
-        .map(|a| Edge::Down(a.shortcut_id().to_string()));
-    let deactivated = proxy
-        .receive_deactivated()
-        .await
-        .map_err(|e| err("receive_deactivated", e))?
-        .map(|d| Edge::Up(d.shortcut_id().to_string()));
+        .map(|a| a.shortcut_id().to_string());
     let shortcuts: Vec<NewShortcut> = SHORTCUTS
         .iter()
         .map(|(id, desc, trigger)| NewShortcut::new(*id, *desc).preferred_trigger(*trigger))
@@ -183,15 +167,9 @@ async fn shortcuts_session(send: &dyn Fn(PortalEvent)) -> Result<(), String> {
             .map(|s| (s.id().to_string(), s.trigger_description().to_string()))
             .collect(),
     ));
-    let mut stream = Box::pin(futures_lite::stream::or(activated, deactivated));
-    while let Some(edge) = stream.next().await {
-        match edge {
-            Edge::Down(id) if id == "ptt" => crate::voice::PTT_HELD.store(true, Ordering::Relaxed),
-            Edge::Up(id) if id == "ptt" => crate::voice::PTT_HELD.store(false, Ordering::Relaxed),
-            Edge::Down(id) => send(PortalEvent::ShortcutActivated(id)),
-            // Only `ptt` cares about releases, and it is handled above.
-            Edge::Up(_) => {}
-        }
+    let mut stream = Box::pin(activated);
+    while let Some(id) = stream.next().await {
+        send(PortalEvent::ShortcutActivated(id));
     }
     let _ = session.close().await;
     Err("o portal encerrou a sessão de atalhos".into())

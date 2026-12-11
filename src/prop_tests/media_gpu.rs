@@ -1,4 +1,4 @@
-//! Property tests for GPU, video, capture, encoder, replay, audio, playback, clip, webcam,
+//! Property tests for GPU, video, capture, encoder, audio, playback, clip, webcam,
 //! thumbnail, clipboard image, sounds, and stats bug fixes.
 
 use eframe::egui;
@@ -17,7 +17,6 @@ use crate::community::Channel;
 use crate::encoder;
 use crate::gpu::{fit_size, letterbox_rect};
 use crate::playback::{PER_MS, STREAM, Src, VOICE, cap_virtual_catchup, mix, mix_active, trim};
-use crate::replay::ReplayBuffer;
 use crate::sounds::{Sound, Watcher, pcm_48k_stereo, wav};
 use crate::stats::{MAX_ENCODE_SAMPLES, Stats, percentile};
 #[cfg(windows)]
@@ -244,24 +243,6 @@ proptest! {
             prop_assert_eq!(*ty, orig[0] & 0x1f);
             prop_assert_eq!(*nal, orig.as_slice());
         }
-    }
-
-    // -------------------------------------------------------------------------
-    // Commit 33404fc: Instant Replay ring buffer bounds duration/bytes & rejects invalid MP4 saves
-    // -------------------------------------------------------------------------
-    #[test]
-    fn prop_replay_buffer_bounds_duration_and_handles_missing_keyframe(
-        secs in 0u32..200,
-        frame_sizes in prop::collection::vec((16usize..256, any::<bool>()), 1..60),
-    ) {
-        let rb = ReplayBuffer::new(secs, 1280, 720, 60);
-        let mut ts = 0i64;
-        for (sz, kf) in frame_sizes {
-            ts += 500_000; // 50 ms per frame
-            rb.push(Arc::from(vec![0x65u8; sz]), ts, kf);
-        }
-        let clamped_max = secs.clamp(5, 120) as f32;
-        prop_assert!(rb.buffered_secs() <= clamped_max + 0.5);
     }
 
     // -------------------------------------------------------------------------

@@ -259,10 +259,8 @@ proptest! {
         upload_mbps in -100.0f64..50_000.0,
         http_port in any::<u16>(),
         custom_kbps in any::<u32>(),
-        replay_secs in 0u32..500,
         vad_threshold in -1.0f64..5.0,
         mic_gain in -1.0f64..10.0,
-        ptt_vk in any::<u32>(),
         status in prop_oneof![Just("on"), Just("idle"), Just("dnd"), Just("inv"), Just("BOGUS"), Just("")],
         auth in "[a-zA-Z0-9]{16,32}",
         raw_fuzz in "\\PC{0,120}",
@@ -278,10 +276,8 @@ proptest! {
             "upload_mbps": upload_mbps,
             "http_port": http_port,
             "custom_kbps": custom_kbps,
-            "replay_secs": replay_secs,
             "vad_threshold": vad_threshold,
             "mic_gain": mic_gain,
-            "ptt_vk": ptt_vk,
             "status": status,
             "auth": auth,
             "brokers": ["", "   "],
@@ -301,10 +297,8 @@ proptest! {
         prop_assert!(c.upload_mbps.is_finite() && (0.0..=10_000.0).contains(&c.upload_mbps));
         prop_assert!((1024..=65520).contains(&c.http_port));
         prop_assert!(c.custom_kbps <= 50_000);
-        prop_assert!(c.replay_secs <= 120);
         prop_assert!(c.vad_threshold.is_finite() && (0.0..=0.25).contains(&c.vad_threshold));
         prop_assert!(c.mic_gain.is_finite() && (0.0..=3.0).contains(&c.mic_gain));
-        prop_assert_ne!(c.ptt_vk, 0);
         prop_assert!(matches!(c.status.as_str(), "on" | "idle" | "dnd" | "inv"));
         prop_assert!(!c.brokers.is_empty());
         prop_assert!(c.brokers.iter().all(|b| !b.trim().is_empty()));

@@ -58,7 +58,6 @@ enum Cmd {
     SmartShare,
     ToggleMute,
     ToggleDeaf,
-    SaveReplay,
     Show,
     Quit,
     /// `instscreen ctl watch <link>` / a second launch with a link (Linux single instance).
@@ -174,8 +173,8 @@ pub struct App {
     #[cfg(windows)]
     _hotkeys: Option<GlobalHotKeyManager>,
     pub(super) hotkey_ok: bool,
-    /// Per-hotkey registration status: [L (live), G (game), M (mute), D (deafen), R (replay)].
-    pub(super) hotkey_status: [bool; 5],
+    /// Per-hotkey registration status: [L (live), G (game), M (mute), D (deafen)].
+    pub(super) hotkey_status: [bool; 4],
     quitting: bool,
     pub(super) measuring: Option<Receiver<Result<f32, String>>>,
     pub(super) copied: Option<(String, Instant)>,
@@ -206,8 +205,6 @@ pub struct App {
     pub(super) pip: bool,
     pub(super) show_stats: bool,
     pub(super) last_move: Instant,
-    /// Background Instant Replay save notification.
-    replay_msg: Arc<Mutex<Option<String>>>,
     // voice rooms
     pub(super) voice: Option<Voice>,
     voice_host: Option<VoiceHost>,
@@ -536,7 +533,7 @@ impl App {
             }
         }));
 
-        // Global hotkeys (D10 + Squad Room voice + Smart Game Share + Instant Replay).
+        // Global hotkeys (D10 + Squad Room voice + Smart Game Share).
         // Windows only for now: `global-hotkey` is X11-only on Linux (Wave 1: GlobalShortcuts portal).
         let (t4, c4) = (tx.clone(), ctx.clone());
         #[cfg(windows)]
@@ -546,7 +543,6 @@ impl App {
             let hk_game = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyG);
             let hk_mute = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
             let hk_deaf = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
-            let hk_clip = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
             let manager = GlobalHotKeyManager::new().ok();
             let hotkey_status = manager
                 .as_ref()
@@ -556,17 +552,10 @@ impl App {
                         m.register(hk_game).is_ok(),
                         m.register(hk_mute).is_ok(),
                         m.register(hk_deaf).is_ok(),
-                        m.register(hk_clip).is_ok(),
                     ]
                 })
-                .unwrap_or([false; 5]);
-            let ids_hk = (
-                hk_live.id(),
-                hk_game.id(),
-                hk_mute.id(),
-                hk_deaf.id(),
-                hk_clip.id(),
-            );
+                .unwrap_or([false; 4]);
+            let ids_hk = (hk_live.id(), hk_game.id(), hk_mute.id(), hk_deaf.id());
             GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
                 if e.state != HotKeyState::Pressed {
                     return;
@@ -579,8 +568,6 @@ impl App {
                     Cmd::ToggleMute
                 } else if e.id == ids_hk.3 {
                     Cmd::ToggleDeaf
-                } else if e.id == ids_hk.4 {
-                    Cmd::SaveReplay
                 } else {
                     return;
                 };
@@ -590,7 +577,7 @@ impl App {
             (manager, hotkey_status)
         };
         #[cfg(not(windows))]
-        let hotkey_status = [false; 5];
+        let hotkey_status = [false; 4];
         let hotkey_ok = hotkey_status[0];
 
         let is_server_link = watch_link.as_deref().is_some_and(is_server_link);
@@ -672,7 +659,6 @@ impl App {
             pip: false,
             show_stats: false,
             last_move: Instant::now(),
-            replay_msg: Arc::default(),
             voice: None,
             voice_host: None,
             community: None,
@@ -959,7 +945,6 @@ impl App {
             }),
             stats_csv: std::env::var("INSTSCREEN_STATS_CSV").ok(),
             cursor: self.cfg.cursor,
-            replay_secs: self.cfg.replay_secs,
         };
         self.cfg.save();
         match Session::start(gpu, cfg) {
@@ -1047,37 +1032,6 @@ impl App {
                 Instant::now(),
             ));
         }
-    }
-
-    /// Saves the last N seconds of the active stream to an `.mp4` file (zero extra encode cost).
-    pub(super) fn save_replay(&mut self, ctx: &egui::Context) {
-        let Some(rb) = self.sessions.get(self.cur).and_then(|s| s.replay.clone()) else {
-            self.toasts.push((
-                "Ative o Replay (30s ou 60s) em Captura e Replay para salvar clipes.".into(),
-                Instant::now(),
-            ));
-            return;
-        };
-        let slot = self.replay_msg.clone();
-        let ctx = ctx.clone();
-        std::thread::Builder::new()
-            .name("instscreen-replay-save".into())
-            .spawn(move || {
-                let path = crate::replay::clip_output_path();
-                let msg = match rb.save_mp4(&path) {
-                    Ok((p, secs)) => format!(
-                        "Clipe de {:.0}s salvo em {}",
-                        secs,
-                        p.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| p.display().to_string())
-                    ),
-                    Err(e) => format!("Não deu para salvar o clipe: {e}"),
-                };
-                *slot.lock().unwrap() = Some(msg);
-                ctx.request_repaint();
-            })
-            .ok();
     }
 
     pub(super) fn toggle_mute(&mut self) {
@@ -1354,12 +1308,7 @@ impl App {
                 if std::path::Path::new(&self.cfg.avatar).is_file() {
                     v.set_avatar(self.cfg.avatar.clone().into());
                 }
-                v.set_audio_processing(
-                    self.cfg.vad_threshold,
-                    self.cfg.ptt_mode,
-                    self.cfg.ptt_vk,
-                    self.cfg.mic_gain,
-                );
+                v.set_audio_processing(self.cfg.vad_threshold, self.cfg.mic_gain);
                 self.voice = Some(v);
                 self.server_code = code.to_string();
                 self.error = None;
@@ -1670,7 +1619,6 @@ impl App {
             }
             Cmd::ToggleMute => self.toggle_mute(),
             Cmd::ToggleDeaf => self.toggle_deaf(),
-            Cmd::SaveReplay => self.save_replay(ctx),
             Cmd::Show => self.set_window_visible(ctx, true),
             Cmd::Quit => {
                 self.quitting = true;
@@ -1726,9 +1674,6 @@ impl eframe::App for App {
         }
         #[cfg(target_os = "linux")]
         self.poll_linux(ctx);
-        if let Some(msg) = self.replay_msg.lock().unwrap().take() {
-            self.toasts.push((msg, Instant::now()));
-        }
         if let Some(i) = self.sessions.iter().position(|s| s.is_stopped()) {
             self.error = self.sessions[i]
                 .end_reason

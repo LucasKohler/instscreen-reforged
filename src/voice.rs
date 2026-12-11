@@ -406,9 +406,6 @@ struct Shared {
     smuted: AtomicBool,
     /// Noise gate RMS threshold (f32 bits; 0.0 = always open). Cuts idle voice bandwidth by ~80%.
     vad_threshold: AtomicU32,
-    /// Push-to-talk mode + Win32 virtual key code (e.g. VK_LMENU=0xA4, VK_XBUTTON1=0x05, 'V'=0x56).
-    ptt_mode: AtomicBool,
-    ptt_vk: AtomicU32,
     /// Microphone input gain (f32 bits, 0.0..=3.0).
     input_gain: AtomicU32,
     /// Latest measured mic RMS (f32 bits) for the live UI level meter.
@@ -491,8 +488,6 @@ impl Voice {
             in_vc: AtomicBool::new(false),
             smuted: AtomicBool::new(false),
             vad_threshold: AtomicU32::new(0.0f32.to_bits()),
-            ptt_mode: AtomicBool::new(false),
-            ptt_vk: AtomicU32::new(0x56), // 'V'
             input_gain: AtomicU32::new(1.0f32.to_bits()),
             mic_level: AtomicU32::new(0.0f32.to_bits()),
             stop: Arc::default(),
@@ -561,13 +556,11 @@ impl Voice {
         self.volume.store(v.clamp(0.0, 1.0).to_bits(), Relaxed);
     }
 
-    /// Configures voice gate (VAD RMS threshold; 0 = off), Push-to-Talk, and microphone gain.
-    pub fn set_audio_processing(&self, vad_threshold: f32, ptt_mode: bool, ptt_vk: u32, gain: f32) {
+    /// Configures voice gate (VAD RMS threshold; 0 = off) and microphone gain.
+    pub fn set_audio_processing(&self, vad_threshold: f32, gain: f32) {
         self.sh
             .vad_threshold
             .store(vad_threshold.clamp(0.0, 0.25).to_bits(), Relaxed);
-        self.sh.ptt_mode.store(ptt_mode, Relaxed);
-        self.sh.ptt_vk.store(ptt_vk, Relaxed);
         self.sh
             .input_gain
             .store(gain.clamp(0.0, 3.0).to_bits(), Relaxed);
@@ -1703,31 +1696,8 @@ fn encoder() -> Result<rusty_opus::OpusEncoder> {
     Ok(e)
 }
 
-/// Push-to-talk state on Linux: set by `instscreen ctl ptt-down|ptt-up` and by the portal `ptt`
-/// shortcut (there is no key polling on Wayland).
-#[cfg(target_os = "linux")]
-pub(crate) static PTT_HELD: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(target_os = "linux")]
-fn ptt_key_down(_vk: u32) -> bool {
-    PTT_HELD.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(windows)]
-fn ptt_key_down(vk: u32) -> bool {
-    if vk == 0 {
-        return false;
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetAsyncKeyState(vkey: i32) -> i16;
-    }
-    unsafe { (GetAsyncKeyState(vk as i32) as u16) & 0x8000 != 0 }
-}
-
-/// Encodes 10 ms frames from `pcm` with gain, noise gate (VAD + 300 ms hangover), and optional
-/// Push-to-Talk. Skips encoding and network sends during silence (cuts host upload ~70–90%).
+/// Encodes 10 ms frames from `pcm` with gain and noise gate (VAD + 300 ms hangover).
+/// Skips encoding and network sends during silence (cuts host upload ~70–90%).
 struct Sender {
     enc: rusty_opus::OpusEncoder,
     packet: Vec<u8>,
@@ -1756,34 +1726,20 @@ impl Sender {
         let level = rms(pcm);
         sh.mic_level.store(level.to_bits(), Relaxed);
 
-        let ptt_on = sh.ptt_mode.load(Relaxed);
-        let gate_open = if ptt_on {
-            let down = ptt_key_down(sh.ptt_vk.load(Relaxed));
-            if down {
-                self.hangover = 15; // 150 ms release tail after releasing PTT key
-                true
-            } else if self.hangover > 0 {
-                self.hangover -= 1;
-                true
-            } else {
-                false
-            }
+        let thr = f32::from_bits(sh.vad_threshold.load(Relaxed));
+        let gate_open = if thr <= 0.0 {
+            true
+        } else if level >= thr {
+            self.hangover = 30; // 300 ms smooth hangover so word endings never clip
+            true
+        } else if self.hangover > 0 {
+            self.hangover -= 1;
+            true
         } else {
-            let thr = f32::from_bits(sh.vad_threshold.load(Relaxed));
-            if thr <= 0.0 {
-                true
-            } else if level >= thr {
-                self.hangover = 30; // 300 ms smooth hangover so word endings never clip
-                true
-            } else if self.hangover > 0 {
-                self.hangover -= 1;
-                true
-            } else {
-                false
-            }
+            false
         };
 
-        let speaking = in_vc && !muted && gate_open && (ptt_on || level > SPEAKING_RMS);
+        let speaking = in_vc && !muted && gate_open && level > SPEAKING_RMS;
         if speaking != self.was_speaking {
             self.was_speaking = speaking;
             let mut s = sh.state.lock().unwrap();

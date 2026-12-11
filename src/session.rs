@@ -25,8 +25,6 @@ pub struct SessionConfig {
     pub relay: Option<crate::signal::RelayConfig>,
     pub stats_csv: Option<String>,
     pub cursor: bool,
-    /// Instant Replay ring buffer length in seconds (0 = disabled).
-    pub replay_secs: u32,
 }
 
 pub struct Room {
@@ -80,8 +78,6 @@ pub struct Session {
     /// The preview decoder needs a keyframe (just turned on, or it lost a frame).
     preview_kf: Arc<AtomicBool>,
     preview_tx: PreviewTx,
-    /// Zero-cost Instant Replay ring buffer of already-encoded H.264 frames.
-    pub replay: Option<crate::replay::ReplayBuffer>,
     _timer: crate::prio::HighResTimer,
 }
 
@@ -108,13 +104,8 @@ impl Session {
         );
         let preview_tx: PreviewTx = Arc::new(Mutex::new(None));
         let (on, kf, ptx_slot) = (preview_on.clone(), preview_kf.clone(), preview_tx.clone());
-        let replay_slot: Arc<OnceLock<crate::replay::ReplayBuffer>> = Arc::new(OnceLock::new());
-        let replay_cb = replay_slot.clone();
         let pipeline = VideoPipeline::start(gpu, &cfg.source, cfg.preset, cfg.cursor, move |f| {
             h2.send_video(f.data.clone(), f.capture_time, f.keyframe);
-            if let Some(rb) = replay_cb.get() {
-                rb.push(f.data.clone(), f.capture_time, f.keyframe);
-            }
             if on.load(Relaxed)
                 && let Ok(mut guard) = ptx_slot.lock()
                 && let Some(ptx) = guard.as_ref()
@@ -136,16 +127,6 @@ impl Session {
         let (encoder_backend, encoder_soft) =
             (pipeline.encoder.backend(), pipeline.encoder.soft_flag());
         let out_size = (pipeline.out_w, pipeline.out_h);
-        let replay = (cfg.replay_secs > 0).then(|| {
-            let rb = crate::replay::ReplayBuffer::new(
-                cfg.replay_secs,
-                pipeline.out_w,
-                pipeline.out_h,
-                cfg.preset.fps,
-            );
-            let _ = replay_slot.set(rb.clone());
-            rb
-        });
 
         let audio = match crate::audio::AudioCapture::start(cfg.audio.clone(), hub.clone()) {
             Ok(a) => a,
@@ -296,7 +277,6 @@ impl Session {
             preview_on,
             preview_kf,
             preview_tx,
-            replay,
             _timer: timer,
         })
     }
@@ -398,7 +378,6 @@ mod tests {
             relay: None,
             stats_csv: None,
             cursor: false,
-            replay_secs: 0,
         };
         let session = Session::start(gpu, cfg).expect("test session");
         let _pipeline_guard = session.pipeline.lock().unwrap();

@@ -13,7 +13,7 @@ pub struct EncoderConfig {
 
 pub struct EncodedFrame {
     /// Annex-B H.264 access unit (start codes), SPS/PPS included on keyframes.
-    /// Shared across WebRTC peers, replay buffer, and self-preview with zero extra copies.
+    /// Shared across WebRTC peers and self-preview with zero extra copies.
     pub data: Arc<[u8]>,
     /// Capture timestamp, 100 ns units (same clock as WGC SystemRelativeTime / QPC).
     pub capture_time: i64,
