@@ -1,0 +1,34 @@
+2026-12-11 | 1.1 extração de utilitários | pendente | não rodou (aguardando worker_done) | delegação iniciada no Run run_45f0e80a4712 | 1 | pi ctx_b7f44da726f4 | Codex
+2026-12-11 | 1.1 extração de utilitários | rejeitada | não rodou (cobertura obrigatória faltante no diff) | faltou recuperação de config inválida e rejeição de hash no fluxo real | 1 | pi ctx_b7f44da726f4 | Codex
+2026-12-11 | 1.1 extração de utilitários | pendente | não rodou (aguardando worker_done) | correção delegada no mesmo Run run_45f0e80a4712 | 2 | pi ctx_db81cb5ac3ab | Codex
+2026-12-11 | 1.1 extração de utilitários | rejeitada | falhou | E0369 no teste de recuperação de config e lint no inicializador de defaults | 2 | pi ctx_db81cb5ac3ab | Codex
+2026-12-11 | 1.1 ajuste pontual no teste de config | assumida | ok (just verify e just clippy-windows) | correção pequena | 2 | - | Codex
+2026-12-11 | 1.1 extração de utilitários | aceita | ok (just verify e just clippy-windows) | - | 2 | pi ctx_db81cb5ac3ab | Codex
+2026-12-11 | 1.2 remover PTT e replay | pendente | não rodou (aguardando worker_done) | delegada no Run run_45f0e80a4712 | 1 | pi ctx_dc6c07f43a7e | Codex
+2026-12-11 | 1.2 remover PTT e replay | rejeitada | falhou | video_dir ficou sem consumidores e ambos os gates acusaram dead_code | 1 | pi ctx_dc6c07f43a7e | Codex
+2026-12-11 | 1.2 retirar arquivo vazio, atalhos no README e função video_dir | assumida | ok (just verify e just clippy-windows) | correção pequena e restrição de remoção no shell do worker | 1 | - | Codex
+2026-12-11 | 1.2 remover PTT e replay | aceita | ok (just verify e just clippy-windows) | - | 1 | pi ctx_dc6c07f43a7e | Codex
+2026-12-11 | 2.1 remover superfícies nativas descontinuadas | pendente | não rodou (aguardando worker_done) | delegada no Run run_45f0e80a4712 | 1 | pi ctx_0302db5d8825 | Codex
+2026-12-11 | 2.1 remover superfícies nativas descontinuadas | rejeitada | falhou (Clippy Linux e Windows) | imports e código órfãos, visibilidade de stream_name, reset dos atalhos e teste com helper retirado | 1 | pi ctx_0302db5d8825 | Codex
+2026-12-11 | 2.1 integrar remoções, atualizar lockfile e ajustar resíduos de compilação | assumida | ok (just verify e just clippy-windows) | sem acesso ao Cargo, just e remoção de arquivos no shell do worker; correções locais indicadas pelos gates | 1 | - | Codex
+2026-12-11 | 2.1 remover superfícies nativas descontinuadas | aceita | ok (209 Rust, 9 web, GTK guard e Clippy Windows) | - | 1 | pi ctx_0302db5d8825 | Codex
+2026-12-11 | 2.2 retirar fluxos de navegador e publicação Pages | pendente | não rodou (aguardando worker_done) | delegada no Run run_45f0e80a4712 | 1 | pi ctx_6e1939e91000 | Codex
+2026-12-11 | 2.2 retirar fluxos de navegador e publicação Pages | rejeitada | falhou (Clippy Linux e Windows) | import sem uso após remoção da URL do viewer | 1 | pi ctx_6e1939e91000 | Codex
+2026-12-11 | 2.2 excluir arquivos vazios, formatar e corrigir import | assumida | ok (just verify e just clippy-windows) | correção pequena e restrições do shell do worker | 1 | - | Codex
+2026-12-11 | 2.2 retirar fluxos de navegador e publicação Pages | aceita | ok (205 Rust, GTK guard, Clippy Windows, sessão nativa e Pages desativado) | - | 1 | pi ctx_6e1939e91000 | Codex
+2026-12-11 | 2.3 apontar distribuição e atualizador para o fork | pendente | não rodou (aguardando worker_done) | delegada no Run run_45f0e80a4712 | 1 | pi ctx_835c2d8276e1 | Codex
+2026-12-11 | 2.3 apontar distribuição e atualizador para o fork | rejeitada | revisão de docs e licença | documentação descrevia superfícies removidas e EXE avulso não incluía aviso MIT | 1 | pi ctx_835c2d8276e1 | Codex
+2026-12-11 | 2.3 corrigir documentação e incluir licença no EXE avulso | pendente | não rodou (aguardando worker_done) | correção no mesmo worktree | 2 | pi ctx_3277fe2ded25 | Codex
+2026-12-11 | 2.3 apontar distribuição e atualizador para o fork | aceita | ok (just verify, just clippy-windows e comparação do aviso MIT Linux) | - | 2 | pi ctx_3277fe2ded25 | Codex
+2026-12-11 | 3.1 aceite nativo Windows e PipeWire Linux | parcial | ok (tela e webcam reais no Windows, Opus WASAPI e PipeWire) | Linux sem portal desktop utilizável ou webcam física no ambiente de teste | 1 | - | Codex
+2026-12-11 | revisão cruzada etapa-0-cortes | pendente | gates aprovados no Bootstrap | rodada 1, 384d02b...5beab20 no Run run_45f0e80a4712 | 1 | agy gemini-4-neon high ctx_c8ba6bb0ac5f e ctx_04d8e68ea7d9 | Codex
+2026-12-11 | revisão cruzada caminho nativo | revisão | ok (just verify e just clippy-windows antes da revisão) | achado alto confirmado, corrigir seleção de loopback | 1 | agy ctx_c8ba6bb0ac5f | Codex
+2026-12-11 | correção de áudio após revisão | pendente | não rodou (aguardando worker_done) | delegada no Run run_45f0e80a4712 | 1 | pi ctx_5d2341c3e5ff | Codex
+2026-12-11 | revisão cruzada distribuição | revisão | ok (just verify e just clippy-windows antes da revisão) | dois achados confirmados no empacotamento Linux | 1 | agy ctx_04d8e68ea7d9 | Codex
+2026-12-11 | correção de empacotamento após revisão | pendente | não rodou (aguardando worker_done) | delegada no Run run_45f0e80a4712 | 1 | pi ctx_9e93390dee34 | Codex
+2026-12-11 | correção de áudio após revisão | aceita | ok (just verify e just clippy-windows) | - | 1 | pi ctx_5d2341c3e5ff | Codex
+2026-12-11 | correção de empacotamento após revisão | aceita | ok (just verify, just clippy-windows e makepkg extração local) | - | 1 | pi ctx_9e93390dee34 | Codex
+2026-12-11 | revisão cruzada etapa-0-cortes | pendente | ok (dois gates antes da revisão) | rodada 2, 5beab20..a05771c | 2 | agy gemini-4-neon high ctx_6a80bd3f4c86 e ctx_99b97dad23c0 | Codex
+2026-12-11 | revisão cruzada caminho nativo | revisão | ok (dois gates antes da revisão) | achado de áudio corrigido, nenhum achado na rodada 2 | 2 | agy ctx_6a80bd3f4c86 | Codex
+2026-12-11 | revisão cruzada distribuição | revisão | ok (dois gates antes da revisão) | dois achados corrigidos, nenhum achado na rodada 2 | 2 | agy ctx_99b97dad23c0 | Codex
+2026-12-11 | 3.1 aceite nativo | aceita | ok (tela, webcam e Opus no Windows) | aceite presencial Linux dispensado por Lucas para tarefas deste tipo | 1 | task_c56669302149 | Codex
