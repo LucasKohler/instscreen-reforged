@@ -542,14 +542,6 @@ impl App {
             Ok(a) => a,
             Err(e) => return self.error = Some(e),
         };
-        // Always exclude our own app: viewers must not hear our own playback echoed back.
-        let audio = match audio {
-            AudioMode::System | AudioMode::SystemExcept { .. } => AudioMode::SystemExcept {
-                pid: std::process::id(),
-                name: "instScreen".into(),
-            },
-            a => a,
-        };
         let cfg = SessionConfig {
             source: source.clone(),
             preset: self.preset(),
