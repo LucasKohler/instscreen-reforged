@@ -115,6 +115,10 @@ pub struct WatchStats {
     pub rtt_ms: Option<u32>,
     pub route: String,
     pub freezes: u32,
+    /// Watch start -> first frame delivered to the slot (2.3 measurement).
+    pub entry_latency: Option<Duration>,
+    /// Post-video drop -> next frame delivered (2.3 measurement).
+    pub resume_latency: Option<Duration>,
 }
 
 /// A running watch. Drop it to leave.
@@ -126,6 +130,8 @@ pub struct Watch {
     /// 0..1 as f32 bits.
     pub volume: Arc<AtomicU32>,
     presence_state: Arc<Mutex<Option<crate::relay::RoomDecision>>>,
+    tracker: Arc<Mutex<crate::stats::FrameLatencyTracker>>,
+    internet: bool,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -141,12 +147,17 @@ impl Watch {
         repaint: Repaint,
     ) -> Result<Self> {
         let link = parse_link(link)?;
+        let internet = matches!(link, Link::Internet { .. });
+        let tracker = Arc::new(Mutex::new(crate::stats::FrameLatencyTracker::new()));
+        tracker.lock().unwrap().started(Instant::now());
         let mut w = Self {
             phase: Arc::new(Mutex::new(Phase::Connecting("Preparando conexão…".into()))),
             frame: Arc::default(),
             stats: Arc::default(),
             volume: Arc::new(AtomicU32::new(volume.to_bits())),
             presence_state: Arc::new(Mutex::new(None)),
+            tracker: tracker.clone(),
+            internet,
             stop: Arc::default(),
             thread: None,
         };
@@ -156,6 +167,7 @@ impl Watch {
             stats: w.stats.clone(),
             volume: w.volume.clone(),
             presence_state: w.presence_state.clone(),
+            tracker,
             stop: w.stop.clone(),
             repaint,
         };
@@ -171,8 +183,17 @@ impl Watch {
         self.phase.lock().unwrap().clone()
     }
 
-    // Latest presence classification recorded by the watch loop at the
-    // reconnection point (1.4 retry/wait consumes it; 1.3 does not act on it).
+    pub fn is_internet(&self) -> bool {
+        self.internet
+    }
+
+    /// True once a decoded frame has reached the slot (first-image stamped).
+    pub fn has_delivered_frame(&self) -> bool {
+        self.tracker.lock().unwrap().has_delivered()
+    }
+
+    // Latest presence classification recorded by the watch loop; the Internet
+    // retry step consumes the per-attempt decision returned by `session`.
     #[allow(dead_code)]
     pub(crate) fn presence_decision(&self) -> Option<crate::relay::RoomDecision> {
         *self.presence_state.lock().unwrap()
@@ -198,6 +219,7 @@ struct Ctx {
     stats: Arc<Mutex<WatchStats>>,
     volume: Arc<AtomicU32>,
     presence_state: Arc<Mutex<Option<crate::relay::RoomDecision>>>,
+    tracker: Arc<Mutex<crate::stats::FrameLatencyTracker>>,
     stop: Arc<AtomicBool>,
     repaint: Repaint,
 }
@@ -279,10 +301,72 @@ pub(crate) fn step_watch_retry(
     RetryStep::Retry(*retries)
 }
 
+/// Internet fixed-room policy: wait indefinitely until a first frame is
+/// delivered, then reconnect without a retry cap. The bool in `res` is
+/// "a frame was delivered to the slot this attempt", not ICE-connected;
+/// retained/attempt hints never confirm on their own, so `_decision` does
+/// not change the outcome. Refusal is terminal, cancellation stops.
+pub(crate) fn step_watch_internet_retry(
+    res: std::result::Result<(), (End, bool)>,
+    _decision: crate::relay::RoomDecision,
+    ever_delivered: &mut bool,
+    retries: &mut u64,
+) -> RetryStep {
+    match res {
+        Ok(()) | Err((End::Stopped, _)) => return RetryStep::Stop,
+        Err((End::Wait(msg), delivered)) => {
+            if delivered {
+                *ever_delivered = true;
+                *retries = 0;
+            }
+            return RetryStep::Wait(msg);
+        }
+        Err((End::Refused(msg), _)) => return RetryStep::End(End::Refused(msg)),
+        Err((_, delivered)) => {
+            if delivered {
+                *ever_delivered = true;
+                *retries = 0;
+            }
+        }
+    }
+    if *ever_delivered {
+        *retries = retries.saturating_add(1);
+        return RetryStep::Retry(*retries);
+    }
+    RetryStep::Wait("Aguardando quem transmite…".into())
+}
+
+/// Saturating reconnect backoff: retry 0 counts as the 1st (2s, doubling to 30s).
+pub(crate) fn internet_reconnect_delay(retries: u64) -> Duration {
+    let exp = retries.saturating_sub(1).min(4);
+    Duration::from_secs((2u64 << exp).min(30))
+}
+
+/// Delivers a decoded frame to the slot: stamps the latency tracker and marks
+/// Live — except over a terminal Ended phase, which a late frame from the
+/// decode thread must never overwrite.
+pub(crate) fn note_frame_delivered(
+    frame: &Arc<Mutex<Option<Nv12>>>,
+    phase: &Arc<Mutex<Phase>>,
+    tracker: &Arc<Mutex<crate::stats::FrameLatencyTracker>>,
+    decoded: Nv12,
+    now: Instant,
+) {
+    *frame.lock().unwrap() = Some(decoded);
+    tracker.lock().unwrap().frame_delivered(now);
+    let mut phase = phase.lock().unwrap();
+    if !matches!(*phase, Phase::Ended { .. }) {
+        *phase = Phase::Live;
+    }
+}
+
 fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
-    // Network blip: reconnect by ourselves a few times before showing the end screen (CP6).
+    // LAN: a network blip reconnects a few times before the end screen (CP6).
+    // Internet: waiting/reconnecting is unbounded (see step_watch_internet_retry).
     let mut retries = 0u64;
     let mut ever_live = false;
+    let mut ever_delivered = false;
+    let mut retries_internet = 0u64;
     // One gate per watch: every session begins a fresh attempt on it and
     // feeds it from all brokers plus flowing media, across retries.
     let presence_gate = match link {
@@ -291,10 +375,49 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
     };
     loop {
         let (res, decision) = session(ctx, link, name, brokers, presence_gate.clone());
-        if let Some(decision) = decision {
-            // Recorded where 1.4 retry/wait will consume it, right before the
-            // existing retry step below; the step itself is unchanged in 1.3.
-            *ctx.presence_state.lock().unwrap() = Some(decision);
+        if let Some(d) = decision {
+            *ctx.presence_state.lock().unwrap() = Some(d);
+        }
+        if matches!(link, Link::Internet { .. }) {
+            let step = step_watch_internet_retry(
+                res,
+                decision.unwrap_or(crate::relay::RoomDecision::Waiting),
+                &mut ever_delivered,
+                &mut retries_internet,
+            );
+            match step {
+                RetryStep::Stop => return,
+                RetryStep::Wait(msg) => {
+                    ctx.set(Phase::Connecting(msg));
+                    // Pre-video waits probe on the fixed cadence. An authenticated
+                    // wait answered after video (owner online, port holding) keeps
+                    // its message but joins the growing post-video backoff instead
+                    // of polling every 3 s forever; the tracker keeps the first drop.
+                    let delay = if ever_delivered {
+                        retries_internet = retries_internet.saturating_add(1);
+                        ctx.tracker.lock().unwrap().disconnected(Instant::now());
+                        internet_reconnect_delay(retries_internet)
+                    } else {
+                        Duration::from_secs(3)
+                    };
+                    if !pause(ctx, delay) {
+                        return;
+                    }
+                }
+                RetryStep::End(end) => return ctx.set(end_phase(end, link)),
+                RetryStep::Retry(n) => {
+                    let delay = internet_reconnect_delay(n);
+                    ctx.tracker.lock().unwrap().disconnected(Instant::now());
+                    ctx.set(Phase::Connecting(format!(
+                        "Conexão caiu. Reconectando em {}s…",
+                        delay.as_secs()
+                    )));
+                    if !pause(ctx, delay) {
+                        return;
+                    }
+                }
+            }
+            continue;
         }
         match step_watch_retry(res, &mut ever_live, &mut retries) {
             RetryStep::Stop => return,
@@ -359,6 +482,7 @@ pub(crate) fn signal(
     body: serde_json::Value,
     brokers: &[String],
     gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
+    stop: &Arc<AtomicBool>,
 ) -> Result<(
     serde_json::Value,
     Option<Arc<Mutex<crate::relay::PresenceGate>>>,
@@ -374,6 +498,20 @@ pub(crate) fn signal(
                 gate.unwrap_or_else(|| Arc::new(Mutex::new(crate::relay::PresenceGate::new())));
             gate.lock().unwrap().begin_attempt(&vid);
             let cancel = Arc::new(AtomicBool::new(false));
+            // Forward the viewer's own stop into the shared broker cancel:
+            // closing the watch aborts signaling, not just the winner's losers.
+            {
+                let (fwd_cancel, fwd_stop) = (cancel.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !fwd_cancel.load(Relaxed) {
+                        if fwd_stop.load(Relaxed) {
+                            fwd_cancel.store(true, Relaxed);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            }
             let (tx, rx) = channel();
             for b in brokers {
                 let (tx, b, room, token, body, vid, gate_thread, cancel) = (
@@ -411,6 +549,7 @@ pub(crate) fn signal(
                     Err(e) => last = e,
                 }
             }
+            cancel.store(true, Relaxed);
             Err(last)
         }
     }
@@ -450,9 +589,9 @@ fn http_post(addr: &str, path: &str, body: &str) -> Result<serde_json::Value> {
     Ok(serde_json::from_str(json)?)
 }
 
-/// One connection attempt (Err carries (why, was it live)) plus the presence
-/// classification it produced (`None` on LAN), computed from the shared gate
-/// after signaling/media so `watch_loop` can record it for 1.4.
+/// One connection attempt (Err carries why + "was live": ICE-connected on LAN,
+/// a frame delivered to the slot on Internet) plus the presence classification
+/// it produced (`None` on LAN), computed from the shared gate after signaling/media.
 fn session(
     ctx: &Ctx,
     link: &Link,
@@ -506,7 +645,16 @@ fn session_inner(
         Link::Lan { token, .. } | Link::Internet { token, .. } => token,
     };
     let body = serde_json::json!({ "sdp": offer, "name": name, "t": token });
-    let (res, gate) = signal(link, body, brokers, gate).map_err(sig)?;
+    let (res, gate) = match signal(link, body, brokers, gate, &ctx.stop) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(if ctx.stop.load(Relaxed) {
+                (End::Stopped, false)
+            } else {
+                sig(e)
+            });
+        }
+    };
     if let Some(w) = res["wait"].as_str() {
         return Err((End::Wait(w.chars().take(80).collect()), false));
     }
@@ -523,7 +671,17 @@ fn session_inner(
         return Err((End::Stopped, false));
     }
     ctx.set(Phase::Connecting("Abrindo conexão direta…".into()));
-    run(ctx, rtc, sockets, vmid, amid, local_v6, remote_v6, gate)
+    run(
+        ctx,
+        rtc,
+        sockets,
+        vmid,
+        amid,
+        local_v6,
+        remote_v6,
+        matches!(link, Link::Internet { .. }),
+        gate,
+    )
 }
 
 fn note_gate_media(gate: &Option<Arc<Mutex<crate::relay::PresenceGate>>>, last: &mut Instant) {
@@ -546,6 +704,8 @@ fn run(
     amid: Mid,
     local_v6: bool,
     remote_v6: bool,
+    // Internet: Live and the returned bool come from a delivered frame, not ICE.
+    internet: bool,
     gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
 ) -> std::result::Result<(), (End, bool)> {
     let sockets: Vec<Arc<UdpSocket>> = sockets.into_iter().map(Arc::new).collect();
@@ -560,16 +720,54 @@ fn run(
     // Decode off the network thread; a full queue (2 frames ≈ 33 ms) drops the frame and asks for a keyframe.
     let need_kf = Arc::new(AtomicBool::new(false));
     let (vtx, vrx) = sync_channel::<Arc<[u8]>>(2);
+    // Set by the decode thread when a frame reaches the slot this attempt;
+    // reads back after the join below, so queued frames drained during the
+    // join still count as delivered here.
+    let frame_delivered_flag = Arc::new(AtomicBool::new(false));
+    // Last frame handed to the slot this attempt (stall watchdog below).
+    let last_frame_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let decoder = {
-        let (frame, stats, repaint, need_kf) = (
+        let (frame, phase, stats, stats2, tracker, stop, repaint, need_kf, flag, last_frame) = (
             ctx.frame.clone(),
+            ctx.phase.clone(),
             ctx.stats.clone(),
+            ctx.stats.clone(),
+            ctx.tracker.clone(),
+            ctx.stop.clone(),
             ctx.repaint.clone(),
             need_kf.clone(),
+            frame_delivered_flag.clone(),
+            last_frame_at.clone(),
         );
         std::thread::Builder::new()
             .name("instscreen-decode".into())
-            .spawn(move || decode_loop(vrx, frame, stats, repaint, need_kf))
+            .spawn(move || {
+                decode_loop_inner(vrx, stats, repaint, need_kf, move |f| {
+                    // A late queued frame after Cancel must not resurrect the
+                    // watch: no slot write, no tracker stamp, no Live.
+                    if stop.load(Relaxed) {
+                        return;
+                    }
+                    let now = Instant::now();
+                    if internet {
+                        note_frame_delivered(&frame, &phase, &tracker, f, now);
+                        flag.store(true, Relaxed);
+                    } else {
+                        *frame.lock().unwrap() = Some(f);
+                        tracker.lock().unwrap().frame_delivered(now);
+                    }
+                    let (entry, resume) = {
+                        let t = tracker.lock().unwrap();
+                        (t.entry_latency(), t.resume_latency())
+                    };
+                    {
+                        let mut st = stats2.lock().unwrap();
+                        st.entry_latency = entry;
+                        st.resume_latency = resume;
+                    }
+                    *last_frame.lock().unwrap() = Some(now);
+                })
+            })
             .map_err(|e| (End::Signal(e.to_string()), false))?
     };
     let audio = Playback::start(ctx.volume.clone(), crate::playback::STREAM)
@@ -593,6 +791,7 @@ fn run(
         ));
     }
     let mut connected = false;
+    let mut connected_at: Option<Instant> = None;
     let mut disconnected_at: Option<Instant> = None;
     let mut decoder_dead = false;
     let mut last_kf = Instant::now() - Duration::from_secs(10);
@@ -629,9 +828,15 @@ fn run(
                 }
                 Output::Event(e) => match e {
                     Event::Connected => {
+                        if !connected {
+                            connected_at = Some(Instant::now());
+                        }
                         connected = true;
                         disconnected_at = None;
-                        ctx.set(Phase::Live);
+                        // LAN goes Live on ICE; Internet only on a delivered frame.
+                        if !internet {
+                            ctx.set(Phase::Live);
+                        }
                     }
                     Event::MediaData(d) if d.mid == vmid => {
                         note_gate_media(&gate, &mut last_gate_media);
@@ -722,6 +927,18 @@ fn run(
                 },
                 false,
             ));
+        }
+        // Stall watchdog (Internet only; LAN keeps its legacy path): ICE can stay
+        // connected while no frame reaches the slot — host frozen sending, or the
+        // decode thread dead (decoder_dead stops the handoff). A static screen
+        // resends every 200 ms, so 10 s without a delivered frame is a drop even
+        // though ICE never disconnected; ending the session respawns the decoder
+        // and re-enters the wait/retry policy, which stamps resume on delivery.
+        if internet && connected {
+            let idle_since = (*last_frame_at.lock().unwrap()).or(connected_at);
+            if idle_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+                break Err((End::Dropped, connected));
+            }
         }
         if connected
             && !decoder_dead
@@ -815,7 +1032,17 @@ fn run(
     };
     drop(vtx);
     let _ = decoder.join();
-    result
+    match result {
+        Ok(()) => Ok(()),
+        Err((e, _)) => Err((
+            e,
+            if internet {
+                frame_delivered_flag.load(Relaxed)
+            } else {
+                connected
+            },
+        )),
+    }
 }
 
 pub fn decode_loop(
@@ -824,6 +1051,18 @@ pub fn decode_loop(
     stats: Arc<Mutex<WatchStats>>,
     repaint: Repaint,
     need_kf: Arc<AtomicBool>,
+) {
+    decode_loop_inner(rx, stats, repaint, need_kf, move |f| {
+        *frame.lock().unwrap() = Some(f);
+    });
+}
+
+fn decode_loop_inner(
+    rx: std::sync::mpsc::Receiver<Arc<[u8]>>,
+    stats: Arc<Mutex<WatchStats>>,
+    repaint: Repaint,
+    need_kf: Arc<AtomicBool>,
+    mut deliver: impl FnMut(Nv12),
 ) {
     #[cfg(windows)]
     let _com = crate::audio::ComGuard::init();
@@ -853,7 +1092,7 @@ pub fn decode_loop(
             seen_any = true;
             last_frame = now;
             n += 1;
-            *frame.lock().unwrap() = Some(f);
+            deliver(f);
             repaint();
         });
         if r.is_err() {
@@ -999,5 +1238,544 @@ mod tests {
         assert!(msg(false, true).contains("Seu PC/roteador está sem IPv6"));
         assert!(msg(true, false).contains("Quem transmite está sem IPv6"));
         assert!(msg(false, false).contains("Nenhum dos dois lados tem IPv6"));
+    }
+
+    // ---- Sala fixa Internet: esperar/recuperar (objetivo 1.4, testes primeiro) ----
+    // Nenhum código de produção neste bloco (step_watch_retry e os demais
+    // testes ficam intactos). O seam mínimo esperado da implementação, que
+    // watch_loop consumirá no lugar de presence_state apenas registrar, é:
+    //
+    //   pub(crate) fn step_watch_internet_retry(
+    //       res: std::result::Result<(), (End, bool)>,
+    //       decision: crate::relay::RoomDecision,
+    //       ever_delivered: &mut bool,
+    //       retries: &mut u64,
+    //   ) -> RetryStep;
+    //   pub(crate) fn internet_reconnect_delay(retries: u64) -> Duration;
+    //   pub(crate) fn note_frame_delivered(
+    //       frame: &Arc<Mutex<Option<Nv12>>>,
+    //       phase: &Arc<Mutex<Phase>>,
+    //       tracker: &Arc<Mutex<crate::stats::FrameLatencyTracker>>,
+    //       decoded: Nv12,
+    //       now: Instant,
+    //   );
+    //
+    // Semântica fixada: em `res`, o bool desta função é "quadro entregue ao
+    // viewer nesta tentativa" (entrega do decode_loop em note_frame_delivered),
+    // NÃO o ICE Connected que alimenta step_watch_retry na LAN; session/run
+    // precisam evidenciar esse bool para links Internet. Ok/Stopped param
+    // (cancelar encerra sem nova tentativa); Refused é terminal; Wait(msg)
+    // volta a esperar com a mensagem. Erros restantes: havendo entrega
+    // (ever_delivered), Retry(n) sem limite enquanto aberto, qualquer que
+    // seja a decisão da vez; sem nenhum quadro entregue, toda falha
+    // transitória (Signal/Ice/Dropped) volta Wait com qualquer decisão —
+    // Waiting/Attempt (ausência, retido Online/Live) ou Live, inclusive logo
+    // após a resposta válida que permitiu conectar: outra tentativa
+    // cancelável, retries intacto e métrica de entrada vazia, nunca End.
+    // Uma nova entrega zera retries e marca
+    // ever_delivered, inclusive no ramo Wait. note_frame_delivered grava o
+    // slot, carimba o tracker e marca Phase::Live: status e métrica nascem
+    // da entrega ao slot; o ICE Connected de run() não marca mais Live.
+    // internet_reconnect_delay é
+    // saturating: 2s dobrando até o teto de 30s (retry 0 vale como o 1º).
+    // watch_loop na Internet usa este passo, pausa Retry com esse delay (sem
+    // "/3"), carimba disconnected() no tracker ao cair após entrega e nunca
+    // limpa o slot do último quadro; na LAN, segue só com step_watch_retry.
+    // Link::Internet continua sem distinguir sala fixa de efêmera (parser e
+    // formatos intactos) e app/watch.rs não ganha teste: pintar o último
+    // quadro sob o Connecting exige egui Ui/display, fica para a validação
+    // visual da etapa 2.3. Ctx ganha o campo tracker do seam acima; o
+    // fixture ctx_1_4 deste bloco o inicializa na implementação (uma linha).
+
+    fn notice_1_4(
+        instance: &str,
+        revision: u64,
+        kind: crate::relay::PresenceKind,
+    ) -> crate::relay::PresenceNotice {
+        crate::relay::PresenceNotice {
+            instance: instance.into(),
+            connection: 1,
+            revision,
+            kind,
+            expires_at: 2_000,
+        }
+    }
+
+    fn frame_1_4(w: u32, h: u32) -> Nv12 {
+        Nv12 {
+            w,
+            h,
+            stride: w,
+            rows: h,
+            data: vec![0; 8],
+            pool: None,
+        }
+    }
+
+    fn ctx_1_4(stopped: bool) -> Ctx {
+        Ctx {
+            phase: Arc::new(Mutex::new(Phase::Connecting(String::new()))),
+            frame: Arc::default(),
+            stats: Arc::default(),
+            volume: Arc::new(AtomicU32::new(0)),
+            presence_state: Arc::new(Mutex::new(None)),
+            tracker: Arc::new(Mutex::new(crate::stats::FrameLatencyTracker::new())),
+            stop: Arc::new(AtomicBool::new(stopped)),
+            repaint: Arc::new(|| {}),
+        }
+    }
+
+    // Falha transitória sem quadro entregue: sempre outra espera cancelável,
+    // sem consumir o contador pós-vídeo nem marcar entrega.
+    fn wait_without_frame_1_4(
+        res: std::result::Result<(), (End, bool)>,
+        decision: crate::relay::RoomDecision,
+    ) {
+        let mut ever_delivered = false;
+        let mut retries = 0u64;
+        let step = step_watch_internet_retry(res, decision, &mut ever_delivered, &mut retries);
+        assert!(matches!(step, RetryStep::Wait(_)), "{step:?}");
+        assert!(!ever_delivered);
+        assert_eq!(retries, 0);
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn slot_and_tracker_1_4(
+        t0: Instant,
+    ) -> (
+        Arc<Mutex<Option<Nv12>>>,
+        Arc<Mutex<Phase>>,
+        Arc<Mutex<crate::stats::FrameLatencyTracker>>,
+    ) {
+        let tracker = Arc::new(Mutex::new(crate::stats::FrameLatencyTracker::new()));
+        tracker.lock().unwrap().started(t0);
+        (
+            Arc::default(),
+            Arc::new(Mutex::new(Phase::Connecting("conectando".into()))),
+            tracker,
+        )
+    }
+
+    fn deliver_1_4(
+        frame: &Arc<Mutex<Option<Nv12>>>,
+        phase: &Arc<Mutex<Phase>>,
+        tracker: &Arc<Mutex<crate::stats::FrameLatencyTracker>>,
+        w: u32,
+        h: u32,
+        at: Instant,
+    ) {
+        note_frame_delivered(frame, phase, tracker, frame_1_4(w, h), at);
+    }
+
+    fn slot_size_1_4(frame: &Arc<Mutex<Option<Nv12>>>) -> Option<(u32, u32)> {
+        frame.lock().unwrap().as_ref().map(|f| (f.w, f.h))
+    }
+
+    #[test]
+    fn internet_absence_and_retained_hints_wait_without_video_or_end() {
+        use crate::relay::{PresenceGate, PresenceKind, RoomDecision};
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        // Convite entrado antes de qualquer transmissão e sem presença:
+        // sinalização sem resposta ou queda antes da imagem só renovam a
+        // espera, quantas vezes for.
+        assert_eq!(gate.decision(1_000), RoomDecision::Waiting);
+        for _ in 0..4 {
+            wait_without_frame_1_4(
+                Err((End::Signal("sem resposta".into()), false)),
+                gate.decision(1_000),
+            );
+        }
+        wait_without_frame_1_4(Err((End::Dropped, false)), gate.decision(1_000));
+        // App do dono aberto e ocioso: retido Online mantém a espera.
+        gate.note_retained(
+            "broker-a",
+            &notice_1_4("instancia-a", 1, PresenceKind::Online),
+            1_000,
+        );
+        assert_eq!(gate.decision(1_000), RoomDecision::Waiting);
+        wait_without_frame_1_4(Err((End::Dropped, false)), gate.decision(1_000));
+        // Retido Live só orienta a tentativa: não confirma, não produz vídeo
+        // e não encerra a espera quando a sinalização não responde.
+        gate.note_retained(
+            "broker-a",
+            &notice_1_4("instancia-a", 2, PresenceKind::Live),
+            1_000,
+        );
+        assert_eq!(gate.decision(1_000), RoomDecision::Attempt);
+        wait_without_frame_1_4(
+            Err((End::Signal("sem resposta".into()), false)),
+            gate.decision(1_000),
+        );
+        wait_without_frame_1_4(Err((End::Dropped, false)), gate.decision(1_000));
+    }
+
+    #[test]
+    fn internet_only_valid_response_unlocks_connect_attempt() {
+        use crate::relay::{PresenceGate, PresenceKind, RoomDecision};
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            "broker-a",
+            &notice_1_4("instancia-a", 1, PresenceKind::Live),
+            1_000,
+        );
+        assert_eq!(gate.decision(1_000), RoomDecision::Attempt);
+        // Resposta autenticada de outra tentativa não confirma esta.
+        gate.note_response(
+            "broker-a",
+            "attempt-antiga",
+            &notice_1_4("instancia-a", 2, PresenceKind::Live),
+            1_000,
+        );
+        assert_eq!(gate.decision(1_000), RoomDecision::Attempt);
+        // Resposta válida da tentativa corrente confirma: a sessão pode
+        // conectar (resposta -> accept_answer -> run/ICE).
+        gate.note_response(
+            "broker-a",
+            "attempt-1",
+            &notice_1_4("instancia-a", 2, PresenceKind::Live),
+            1_000,
+        );
+        assert_eq!(gate.decision(1_000), RoomDecision::Live);
+        // Connect permitido pela resposta válida, mas ainda sem nenhum quadro
+        // entregue: falha transitória de ICE, sinalização ou queda programa
+        // outra tentativa cancelável (Wait), nunca End — o espectador segue
+        // na sala e volta a assistir sozinho quando a imagem chegar.
+        for res in [
+            Err((
+                End::Ice {
+                    local_v6: true,
+                    remote_v6: false,
+                },
+                false,
+            )),
+            Err((End::Signal("sem resposta".into()), false)),
+            Err((End::Dropped, false)),
+        ] {
+            wait_without_frame_1_4(res, RoomDecision::Live);
+        }
+        // O mesmo erro ICE sem resposta válida também continua em espera.
+        wait_without_frame_1_4(
+            Err((
+                End::Ice {
+                    local_v6: true,
+                    remote_v6: false,
+                },
+                false,
+            )),
+            RoomDecision::Waiting,
+        );
+    }
+
+    #[test]
+    fn internet_first_image_is_first_frame_delivered_not_ice_or_packet() {
+        let t0 = Instant::now();
+        let (frame, phase, tracker) = slot_and_tracker_1_4(t0);
+        // ICE connected / primeiro pacote H.264 passam por run() sem chamar
+        // note_frame_delivered: nem slot, nem status Live, nem métrica nascem
+        // deles. E a falha transitória de ICE antes da imagem só agenda outra
+        // tentativa (Wait, sem consumir retries), nunca encerra a sala.
+        wait_without_frame_1_4(
+            Err((
+                End::Ice {
+                    local_v6: false,
+                    remote_v6: false,
+                },
+                false,
+            )),
+            crate::relay::RoomDecision::Live,
+        );
+        assert!(matches!(*phase.lock().unwrap(), Phase::Connecting(_)));
+        assert!(frame.lock().unwrap().is_none());
+        assert_eq!(tracker.lock().unwrap().entry_latency(), None);
+        assert!(!tracker.lock().unwrap().has_delivered());
+        // A primeira imagem é o primeiro quadro do decode_loop entregue ao
+        // slot do viewer: só aí nascem status Live e latência de entrada, e
+        // o segundo quadro não move essa latência.
+        deliver_1_4(
+            &frame,
+            &phase,
+            &tracker,
+            640,
+            360,
+            t0 + Duration::from_millis(1_200),
+        );
+        assert_eq!(slot_size_1_4(&frame), Some((640, 360)));
+        assert_eq!(*phase.lock().unwrap(), Phase::Live);
+        assert_eq!(
+            tracker.lock().unwrap().entry_latency(),
+            Some(Duration::from_millis(1_200))
+        );
+        deliver_1_4(
+            &frame,
+            &phase,
+            &tracker,
+            640,
+            360,
+            t0 + Duration::from_millis(1_250),
+        );
+        assert_eq!(
+            tracker.lock().unwrap().entry_latency(),
+            Some(Duration::from_millis(1_200))
+        );
+    }
+
+    #[test]
+    fn internet_drop_after_delivered_frame_keeps_last_and_retries_unbounded() {
+        use crate::relay::RoomDecision;
+        let t0 = Instant::now();
+        let (frame, phase, tracker) = slot_and_tracker_1_4(t0);
+        deliver_1_4(
+            &frame,
+            &phase,
+            &tracker,
+            640,
+            360,
+            t0 + Duration::from_millis(800),
+        );
+        let mut ever_delivered = false;
+        let mut retries = 0u64;
+        assert_eq!(
+            step_watch_internet_retry(
+                Err((End::Dropped, true)),
+                RoomDecision::Live,
+                &mut ever_delivered,
+                &mut retries,
+            ),
+            RetryStep::Retry(1)
+        );
+        assert!(ever_delivered);
+        // Dono fora ou tentativa frustrada: a decisão volta a Waiting/Attempt
+        // (prova e mídia expiraram), mas o loop segue sozinho, sem teto de
+        // tentativas, e o slot continua com o último quadro entregue.
+        for n in 2..=12u64 {
+            let decision = if n % 2 == 0 {
+                RoomDecision::Waiting
+            } else {
+                RoomDecision::Attempt
+            };
+            assert_eq!(
+                step_watch_internet_retry(
+                    Err((End::Signal("sem resposta".into()), false)),
+                    decision,
+                    &mut ever_delivered,
+                    &mut retries,
+                ),
+                RetryStep::Retry(n)
+            );
+            assert_eq!(
+                slot_size_1_4(&frame),
+                Some((640, 360)),
+                "último quadro retido durante a reconexão"
+            );
+        }
+        assert_eq!(retries, 12);
+    }
+
+    #[test]
+    fn internet_new_owner_session_same_invite_resumes_without_user_input() {
+        use crate::relay::RoomDecision;
+        let t0 = Instant::now();
+        let (frame, phase, tracker) = slot_and_tracker_1_4(t0);
+        deliver_1_4(
+            &frame,
+            &phase,
+            &tracker,
+            640,
+            360,
+            t0 + Duration::from_millis(500),
+        );
+        let mut ever_delivered = false;
+        let mut retries = 0u64;
+        assert_eq!(
+            step_watch_internet_retry(
+                Err((End::Dropped, true)),
+                RoomDecision::Live,
+                &mut ever_delivered,
+                &mut retries,
+            ),
+            RetryStep::Retry(1)
+        );
+        tracker
+            .lock()
+            .unwrap()
+            .disconnected(t0 + Duration::from_secs(5));
+        // Sessão do dono caiu: nova sinalização sem resposta não encerra.
+        assert_eq!(
+            step_watch_internet_retry(
+                Err((End::Signal("sem resposta".into()), false)),
+                RoomDecision::Waiting,
+                &mut ever_delivered,
+                &mut retries,
+            ),
+            RetryStep::Retry(2)
+        );
+        // Nova sessão do dono com o mesmo convite: o loop aberto entrega o
+        // próximo quadro sem o usuário reentrar o link. A retomada é medida
+        // a partir da queda; a latência de entrada fica a original.
+        deliver_1_4(
+            &frame,
+            &phase,
+            &tracker,
+            800,
+            450,
+            t0 + Duration::from_secs(9),
+        );
+        assert_eq!(slot_size_1_4(&frame), Some((800, 450)));
+        {
+            let tracker = tracker.lock().unwrap();
+            assert_eq!(tracker.entry_latency(), Some(Duration::from_millis(500)));
+            assert_eq!(tracker.resume_latency(), Some(Duration::from_secs(4)));
+        }
+        // Entregar de novo zera o backoff para a próxima queda.
+        assert_eq!(
+            step_watch_internet_retry(
+                Err((End::Dropped, true)),
+                RoomDecision::Live,
+                &mut ever_delivered,
+                &mut retries,
+            ),
+            RetryStep::Retry(1)
+        );
+    }
+
+    #[test]
+    fn internet_explicit_refusal_is_terminal_and_cancellation_stops() {
+        use crate::relay::RoomDecision;
+        // Recusa explícita do dono é terminal em qualquer estado.
+        for decision in [
+            RoomDecision::Waiting,
+            RoomDecision::Attempt,
+            RoomDecision::Live,
+        ] {
+            let mut ever_delivered = true;
+            let mut retries = 4u64;
+            assert_eq!(
+                step_watch_internet_retry(
+                    Err((End::Refused("recusado pelo dono".into()), true)),
+                    decision,
+                    &mut ever_delivered,
+                    &mut retries,
+                ),
+                RetryStep::End(End::Refused("recusado pelo dono".into()))
+            );
+        }
+        // Cancelar (Drop/Parar) encerra sem nova tentativa, entregue ou não.
+        for (decision, delivered) in [(RoomDecision::Waiting, false), (RoomDecision::Live, true)] {
+            let mut ever_delivered = delivered;
+            let mut retries = 0u64;
+            assert_eq!(
+                step_watch_internet_retry(
+                    Err((End::Stopped, delivered)),
+                    decision,
+                    &mut ever_delivered,
+                    &mut retries,
+                ),
+                RetryStep::Stop
+            );
+            assert_eq!(
+                step_watch_internet_retry(Ok(()), decision, &mut ever_delivered, &mut retries,),
+                RetryStep::Stop
+            );
+        }
+        // Wait explícito do anfitrião segue esperando, com a mensagem dele;
+        // uma entrega nesta tentativa vale para as próximas quedas.
+        let mut ever_delivered = false;
+        let mut retries = 3u64;
+        assert_eq!(
+            step_watch_internet_retry(
+                Err((End::Wait("aguardando o dono".into()), true)),
+                RoomDecision::Waiting,
+                &mut ever_delivered,
+                &mut retries,
+            ),
+            RetryStep::Wait("aguardando o dono".into())
+        );
+        assert!(ever_delivered);
+        assert_eq!(retries, 0);
+        // O pause que o loop usa entre tentativas não dorme com o viewer
+        // fechado: stop já marcado retorna na primeira checagem.
+        assert!(!pause(&ctx_1_4(true), Duration::from_secs(3_600)));
+        assert!(pause(&ctx_1_4(false), Duration::ZERO));
+    }
+
+    #[test]
+    fn internet_reconnect_backoff_grows_to_a_cap() {
+        assert_eq!(internet_reconnect_delay(0), internet_reconnect_delay(1));
+        assert_eq!(internet_reconnect_delay(1), Duration::from_secs(2));
+        assert_eq!(internet_reconnect_delay(2), Duration::from_secs(4));
+        assert_eq!(internet_reconnect_delay(3), Duration::from_secs(8));
+        assert_eq!(internet_reconnect_delay(4), Duration::from_secs(16));
+        assert_eq!(internet_reconnect_delay(5), Duration::from_secs(30));
+        // Teto saturating: contagem alta não estoura nem passa do limite.
+        assert_eq!(internet_reconnect_delay(1_024), Duration::from_secs(30));
+        let mut previous = internet_reconnect_delay(1);
+        for n in 2..=64u64 {
+            let delay = internet_reconnect_delay(n);
+            assert!(delay >= previous && delay <= Duration::from_secs(30));
+            previous = delay;
+        }
+    }
+
+    #[test]
+    fn lan_retry_policy_stays_the_bounded_one() {
+        // Nunca ficou ao vivo: terminal imediato, como antes.
+        let (mut ever_live, mut retries) = (false, 0u64);
+        assert_eq!(
+            step_watch_retry(
+                Err((End::Signal("x".into()), false)),
+                &mut ever_live,
+                &mut retries,
+            ),
+            RetryStep::End(End::Signal("x".into()))
+        );
+        assert_eq!(
+            step_watch_retry(Err((End::Dropped, false)), &mut ever_live, &mut retries),
+            RetryStep::End(End::Dropped)
+        );
+        // Ao vivo e caiu: no máximo 3 retries, depois o fim com diagnóstico.
+        let (mut ever_live, mut retries) = (false, 0u64);
+        assert_eq!(
+            step_watch_retry(Err((End::Dropped, true)), &mut ever_live, &mut retries),
+            RetryStep::Retry(1)
+        );
+        assert!(ever_live);
+        for n in 2..=3u64 {
+            assert_eq!(
+                step_watch_retry(Err((End::Dropped, false)), &mut ever_live, &mut retries,),
+                RetryStep::Retry(n)
+            );
+        }
+        assert_eq!(
+            step_watch_retry(Err((End::Dropped, false)), &mut ever_live, &mut retries),
+            RetryStep::End(End::Dropped)
+        );
+        // Ramos terminais/espera inalterados.
+        let (mut ever_live, mut retries) = (true, 2u64);
+        assert_eq!(
+            step_watch_retry(
+                Err((End::Refused("r".into()), true)),
+                &mut ever_live,
+                &mut retries,
+            ),
+            RetryStep::End(End::Refused("r".into()))
+        );
+        assert_eq!(
+            step_watch_retry(Err((End::Stopped, true)), &mut ever_live, &mut retries,),
+            RetryStep::Stop
+        );
+        assert_eq!(
+            step_watch_retry(Ok(()), &mut ever_live, &mut retries),
+            RetryStep::Stop
+        );
+        assert_eq!(
+            step_watch_retry(
+                Err((End::Wait("w".into()), false)),
+                &mut ever_live,
+                &mut retries,
+            ),
+            RetryStep::Wait("w".into())
+        );
     }
 }

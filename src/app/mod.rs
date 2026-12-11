@@ -111,6 +111,18 @@ pub(super) struct Stream {
     pub muted: bool,
 }
 
+/// Keeps the player (and fullscreen) up: while Live, and also while an
+/// Internet watch that already delivered a frame sits in Connecting over
+/// its last picture waiting/reconnecting. Pre-video and LAN Connecting
+/// keep the legacy routing to the watch page.
+fn watch_in_player(watch: &Watch) -> bool {
+    match watch.phase() {
+        Phase::Live => true,
+        Phase::Connecting(_) => watch.is_internet() && watch.has_delivered_frame(),
+        Phase::Ended { .. } => false,
+    }
+}
+
 /// Fixed-room owner presence of this GUI: it holds the room lease and the
 /// single publisher for the persisted pair, announcing `Online` while the
 /// app is open without a capture and `Live` only while a capture handler is
@@ -1536,8 +1548,8 @@ impl eframe::App for App {
             }
             self.measuring = None;
         }
-        let any_live_watch = self.watches.iter().any(|s| s.watch.phase() == Phase::Live);
-        if self.fullscreen && !any_live_watch {
+        let any_player_watch = self.watches.iter().any(|s| watch_in_player(&s.watch));
+        if self.fullscreen && !any_player_watch {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -1552,8 +1564,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let any_live = self.watches.iter().any(|s| s.watch.phase() == Phase::Live);
-        if !(any_live && self.fullscreen) {
+        let any_player = self.watches.iter().any(|s| watch_in_player(&s.watch));
+        if !(any_player && self.fullscreen) {
             egui::Panel::top("top")
                 .resizable(false)
                 .exact_size(54.0)
@@ -1571,8 +1583,9 @@ impl eframe::App for App {
                 .show(ui, |ui| self.top_bar(ui));
         }
         // In Assistir: keep the player open whenever 2+ screens are open (even if one is
-        // connecting/ended) or 1 screen is live. In Servidor: full screen shows only the player.
-        let in_player = self.tab == Tab::Watch && (self.watches.len() >= 2 || any_live);
+        // connecting/ended), 1 screen is live, or 1 Internet screen delivered a frame and
+        // is reconnecting. In Servidor: full screen shows only the player.
+        let in_player = self.tab == Tab::Watch && (self.watches.len() >= 2 || any_player);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()

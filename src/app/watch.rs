@@ -124,6 +124,10 @@ fn grid_cell_rect(area: Rect, plan: GridPlan, n: usize, idx: usize, gap: f32) ->
     Rect::from_min_size(pos2(x, y), vec2(plan.cell_w, plan.cell_h))
 }
 
+fn fmt_latency(v: Option<Duration>) -> String {
+    v.map_or_else(|| "—".into(), |d| format!("{} ms", d.as_millis()))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CellMode {
     Single,
@@ -377,6 +381,23 @@ impl App {
         let top = area.top() + ((area.height() - 56.0 - h) / 2.0).max(0.0);
         let mon = Rect::from_min_size(pos2(area.center().x - w / 2.0, top), vec2(w, h));
         screen(ui, mon, Stroke::new(1.0, line()));
+        // Waiting/reconnecting after a drop: keep the last picture under the
+        // spinner + Cancelar overlay instead of going black.
+        if matches!(phase, Some(Phase::Connecting(_)))
+            && let Some(s) = self.focused()
+        {
+            let st = s.watch.stats.lock().unwrap().clone();
+            if st.w > 0 {
+                let inner = mon.shrink(1.0);
+                s.view.paint(
+                    ui,
+                    crate::video::fit(inner, st.w, st.h),
+                    s.watch.frame.clone(),
+                );
+                ui.painter()
+                    .rect_filled(inner, 6, Color32::from_black_alpha(110));
+            }
+        }
         let form_w = (w - 64.0).min(560.0);
         let connecting = matches!(phase, Some(Phase::Connecting(_)));
         let est = if connecting { 170.0 } else { 250.0 };
@@ -989,9 +1010,13 @@ impl App {
         );
         let hovered = ui.rect_contains_pointer(rect);
 
-        if phase == Phase::Live {
+        if phase == Phase::Live || (matches!(phase, Phase::Connecting(_)) && st.w > 0) {
             let inner = if framed { rect.shrink(1.0) } else { rect };
             view.paint(ui, crate::video::fit(inner, st.w, st.h), frame_slot);
+            if phase != Phase::Live {
+                ui.painter()
+                    .rect_filled(inner, rounding, Color32::from_black_alpha(110));
+            }
         }
 
         // State overlays (connecting, ended, waiting for first frame, GL error).
@@ -1018,6 +1043,12 @@ impl App {
                             )
                             .truncate(),
                         );
+                        if !compact {
+                            ui.add_space(8.0);
+                            if ghost(ui, "Cancelar", 30.0).clicked() {
+                                actions.push(StreamAction::Close(i));
+                            }
+                        }
                     });
                 });
             }
@@ -1171,13 +1202,15 @@ impl App {
                         .show(&mut top, |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{}×{} · {:.0} fps\n{:.1} Mbps · H.264\nrtt {} · travadas {}",
+                                    "{}×{} · {:.0} fps\n{:.1} Mbps · H.264\nrtt {} · travadas {}\nprimeira imagem {} · retomada {}",
                                     st.w,
                                     st.h,
                                     st.fps,
                                     st.kbps as f32 / 1000.0,
                                     st.rtt_ms.map(|r| format!("{r} ms")).unwrap_or("?".into()),
-                                    st.freezes
+                                    st.freezes,
+                                    fmt_latency(st.entry_latency),
+                                    fmt_latency(st.resume_latency)
                                 ))
                                 .monospace()
                                 .size(12.0),
@@ -1328,12 +1361,14 @@ impl App {
                         .show(&mut st_ui, |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{}×{} · {:.0} fps · {:.1} Mbps · rtt {}",
+                                    "{}×{} · {:.0} fps · {:.1} Mbps · rtt {} · 1ª imagem {} · retomada {}",
                                     st.w,
                                     st.h,
                                     st.fps,
                                     st.kbps as f32 / 1000.0,
                                     st.rtt_ms.map(|r| format!("{r} ms")).unwrap_or("?".into()),
+                                    fmt_latency(st.entry_latency),
+                                    fmt_latency(st.resume_latency)
                                 ))
                                 .monospace()
                                 .size(11.0)

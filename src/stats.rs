@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows::Win32::Foundation::FILETIME;
 #[cfg(windows)]
@@ -220,13 +220,177 @@ impl Sampler {
     }
 }
 
+/// First-image and resume latencies for a watch: stamped only when a decoded
+/// frame is delivered to the viewer slot, never on ICE or first packet.
+pub(crate) struct FrameLatencyTracker {
+    start: Option<Instant>,
+    entry: Option<Duration>,
+    resume_from: Option<Instant>,
+    resume: Option<Duration>,
+    delivered: bool,
+}
+
+impl FrameLatencyTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            start: None,
+            entry: None,
+            resume_from: None,
+            resume: None,
+            delivered: false,
+        }
+    }
+
+    pub(crate) fn started(&mut self, at: Instant) {
+        self.start = Some(at);
+    }
+
+    pub(crate) fn frame_delivered(&mut self, at: Instant) {
+        if !self.delivered {
+            self.delivered = true;
+            if let Some(start) = self.start {
+                self.entry = Some(at.saturating_duration_since(start));
+            }
+        }
+        if let Some(from) = self.resume_from.take() {
+            self.resume = Some(at.saturating_duration_since(from));
+        }
+    }
+
+    pub(crate) fn disconnected(&mut self, at: Instant) {
+        if self.delivered && self.resume_from.is_none() {
+            self.resume_from = Some(at);
+        }
+    }
+
+    pub(crate) fn entry_latency(&self) -> Option<Duration> {
+        self.entry
+    }
+
+    pub(crate) fn resume_latency(&self) -> Option<Duration> {
+        self.resume
+    }
+
+    pub(crate) fn has_delivered(&self) -> bool {
+        self.delivered
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     #[test]
     fn pct() {
         let mut v = vec![5.0, 1.0, 3.0, 2.0, 4.0];
         assert_eq!(super::percentile(&mut v, 0.5), 3.0);
         assert_eq!(super::percentile(&mut v, 0.99), 5.0);
         assert_eq!(super::percentile(&mut [], 0.5), 0.0);
+    }
+
+    // ---- Primeira imagem e retomada (objetivo 1.4, testes primeiro) ----
+    // Nenhum código de produção neste bloco (pct fica intacto). O seam
+    // mínimo esperado da implementação, dono único no Ctx do viewer
+    // (Arc<Mutex<FrameLatencyTracker>>, com started() em Watch::start,
+    // frame_delivered() apenas na entrega do decode_loop e disconnected()
+    // no watch_loop ao consumir a queda após uma entrega), é:
+    //
+    //   pub(crate) struct FrameLatencyTracker { /* privado */ }
+    //   impl FrameLatencyTracker {
+    //       pub(crate) fn new() -> Self;
+    //       pub(crate) fn started(&mut self, at: Instant);
+    //       pub(crate) fn frame_delivered(&mut self, at: Instant);
+    //       pub(crate) fn disconnected(&mut self, at: Instant);
+    //       pub(crate) fn entry_latency(&self) -> Option<Duration>;
+    //       pub(crate) fn resume_latency(&self) -> Option<Duration>;
+    //       pub(crate) fn has_delivered(&self) -> bool;
+    //   }
+    //
+    // Semântica fixada: não há método para ICE Connected nem para o primeiro
+    // pacote H.264 — só frame_delivered completa a latência de entrada
+    // (started -> primeiro entregue, uma única vez). disconnected() antes da
+    // primeira entrega não arma retomada; disconnected() repetido sem quadro
+    // entre elas não move o relógio (vale a primeira queda). A retomada
+    // (queda -> próximo entregue) é métrica separada e não sobrescreve a de
+    // entrada; entrega sem started deixa entry_latency None, mas resume.
+    // A validação nativa da etapa 2.3 medirá assim: carimbo de entrada na
+    // abertura do Watch pelo convite (antes do dono transmitir), primeira
+    // imagem no frame_delivered que tira o slot de None, depois parada e
+    // reinício da sessão do dono com o mesmo convite sem reentrada do
+    // usuário — retomada do disconnected() da queda até o frame_delivered
+    // da nova sessão, lendo entry_latency()/resume_latency() do tracker.
+
+    #[test]
+    fn entry_latency_completes_once_on_first_delivered_frame() {
+        let t0 = Instant::now();
+        let at = |millis: u64| t0 + Duration::from_millis(millis);
+        let mut tracker = super::FrameLatencyTracker::new();
+        assert_eq!(tracker.entry_latency(), None);
+        assert_eq!(tracker.resume_latency(), None);
+        assert!(!tracker.has_delivered());
+        tracker.started(at(0));
+        // ICE conectado e primeiro pacote H.264 já passaram neste ponto;
+        // sem frame_delivered, a primeira imagem ainda não foi medida.
+        assert_eq!(tracker.entry_latency(), None);
+        tracker.frame_delivered(at(900));
+        assert_eq!(tracker.entry_latency(), Some(Duration::from_millis(900)));
+        assert!(tracker.has_delivered());
+        tracker.frame_delivered(at(950));
+        assert_eq!(
+            tracker.entry_latency(),
+            Some(Duration::from_millis(900)),
+            "latência de entrada é a do primeiro quadro, não do último"
+        );
+    }
+
+    #[test]
+    fn resume_latency_is_distinct_from_entry_and_keeps_first_drop() {
+        let t0 = Instant::now();
+        let at = |millis: u64| t0 + Duration::from_millis(millis);
+        let mut tracker = super::FrameLatencyTracker::new();
+        tracker.started(at(0));
+        tracker.frame_delivered(at(1_000));
+        assert_eq!(tracker.entry_latency(), Some(Duration::from_secs(1)));
+        tracker.disconnected(at(10_000));
+        assert_eq!(tracker.resume_latency(), None);
+        assert_eq!(tracker.entry_latency(), Some(Duration::from_secs(1)));
+        tracker.frame_delivered(at(14_500));
+        assert_eq!(tracker.resume_latency(), Some(Duration::from_millis(4_500)));
+        assert_eq!(tracker.entry_latency(), Some(Duration::from_secs(1)));
+        // Quadro comum seguinte não move a retomada já medida.
+        tracker.frame_delivered(at(16_000));
+        assert_eq!(tracker.resume_latency(), Some(Duration::from_millis(4_500)));
+        // Nova queda seguida de tentativa frustrada (outro disconnected sem
+        // quadro no meio): a retomada começa na primeira queda.
+        tracker.disconnected(at(20_000));
+        tracker.disconnected(at(23_000));
+        tracker.frame_delivered(at(24_000));
+        assert_eq!(tracker.resume_latency(), Some(Duration::from_secs(4)));
+        assert_eq!(tracker.entry_latency(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn disconnect_before_first_frame_does_not_arm_resume() {
+        let t0 = Instant::now();
+        let at = |millis: u64| t0 + Duration::from_millis(millis);
+        let mut tracker = super::FrameLatencyTracker::new();
+        tracker.started(at(0));
+        // Falha de ICE antes de qualquer imagem não é uma "queda" de vídeo.
+        tracker.disconnected(at(2_000));
+        tracker.frame_delivered(at(5_000));
+        assert_eq!(tracker.entry_latency(), Some(Duration::from_secs(5)));
+        assert_eq!(tracker.resume_latency(), None);
+        tracker.disconnected(at(9_000));
+        tracker.frame_delivered(at(10_000));
+        assert_eq!(tracker.resume_latency(), Some(Duration::from_secs(1)));
+        // Entrega sem started (produção sempre chama started em Watch::start):
+        // entrada fica desconhecida, mas a retomada continua mensurável.
+        let mut tracker = super::FrameLatencyTracker::new();
+        tracker.frame_delivered(at(100));
+        assert_eq!(tracker.entry_latency(), None);
+        assert!(tracker.has_delivered());
+        tracker.disconnected(at(300));
+        tracker.frame_delivered(at(800));
+        assert_eq!(tracker.resume_latency(), Some(Duration::from_millis(500)));
     }
 }
