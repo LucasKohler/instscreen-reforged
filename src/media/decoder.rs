@@ -224,11 +224,15 @@ impl DecMetricsTracker {
 
     /// The accelerated engine was refused (at init or mid-stream) and the software engine
     /// is in effect from now on. The caller returns an error for the current access unit
-    /// so the viewer asks for a fresh IDR on the software path.
+    /// so the viewer asks for a fresh IDR on the software path. Retained transfer
+    /// samples are cleared: they were measured on the previous engine (e.g. a VA-API
+    /// download) and must not leak into the software backend's percentiles. Lifetime
+    /// counters (frames per class, fallbacks, attempted) are kept.
     pub fn note_fallback(&mut self, software: DecBackend) {
         self.backend = software;
         self.accelerated_proven = false;
         self.fallbacks = self.fallbacks.saturating_add(1);
+        self.samples.clear();
     }
 
     pub fn snapshot(&self) -> DecMetricsSnapshot {
@@ -433,6 +437,40 @@ mod tests {
         let s = t.snapshot();
         assert_eq!(s.samples, MAX_TRANSFER_SAMPLES);
         assert_eq!(s.copy_p95, us(100));
+        assert_eq!(s.download_p95, Duration::ZERO);
+    }
+
+    #[test]
+    fn fallback_clears_transfer_samples_but_keeps_counters() {
+        // Janela de transferencia do backend anterior nao pode vazar para o
+        // snapshot do software: amostras limpam, contadores ficam.
+        let mut t = DecMetricsTracker::new(DecBackend::Vaapi, Some(DecBackend::Vaapi));
+        for _ in 0..20 {
+            t.note_frame(
+                true,
+                TransferTimings {
+                    download: us(3500),
+                    plane_copy: us(100),
+                },
+            );
+        }
+        assert_eq!(t.snapshot().download_p95, us(3500));
+        t.note_fallback(DecBackend::OpenH264);
+        let s = t.snapshot();
+        assert_eq!(s.backend, DecBackend::OpenH264);
+        assert_eq!(s.samples, 0);
+        assert_eq!(s.download_p95, Duration::ZERO);
+        assert_eq!(s.copy_p95, Duration::ZERO);
+        assert_eq!(s.transfer_p95, Duration::ZERO);
+        assert_eq!(
+            (s.frames, s.accelerated_frames, s.software_frames),
+            (20, 20, 0)
+        );
+        assert_eq!(s.fallbacks, 1);
+        assert_eq!(s.attempted, Some(DecBackend::Vaapi));
+        t.note_frame(false, TransferTimings::default());
+        let s = t.snapshot();
+        assert_eq!((s.frames, s.software_frames), (21, 1));
         assert_eq!(s.download_p95, Duration::ZERO);
     }
 

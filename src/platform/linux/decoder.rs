@@ -476,17 +476,25 @@ impl VaDecoder {
     }
 }
 
-/// VA sample -> NV12 in a pooled buffer, with the transfer split measured: making the
-/// frame CPU-readable (the caps filter keeps no DMABuf feature, so GStreamer downloads
-/// the VA surface into system memory here — that mapping/download is the `download`
-/// part) versus the strided plane copy into the pooled buffer (`plane_copy`).
+/// VA sample -> NV12 in a pooled buffer, timed as reported to `TransferTimings`.
+///
+/// What `download` measures here is ONLY the appsink-side map that makes the
+/// frame CPU-readable (`VideoFrameRef::from_buffer_ref_readable` on system
+/// memory): the caps filter keeps no `memory:VAMemory`/DMABuf feature, so
+/// `vah264dec` already downloaded the VA surface into system RAM inside the
+/// pipeline before the sample reached the appsink. That GPU->RAM download is
+/// not isolated by this timing and cannot be isolated without changing the
+/// pipeline (VA-memory caps plus a separate, timed download element) — for
+/// VA-API, `download_p95` therefore reads as map cost after an internal
+/// download, not as the download cost itself. `plane_copy` is the strided
+/// plane copy into the pooled buffer.
 fn sample_to_nv12(sample: &gst::Sample, pool: &Nv12Pool) -> Result<(Nv12, TransferTimings)> {
-    let download_started = Instant::now();
     let buf = sample
         .buffer()
         .ok_or_else(|| anyhow!("amostra sem buffer"))?;
     let caps = sample.caps().ok_or_else(|| anyhow!("amostra sem caps"))?;
     let info = gst_video::VideoInfo::from_caps(caps)?;
+    let map_started = Instant::now();
     let vf = gst_video::VideoFrameRef::from_buffer_ref_readable(buf, &info)
         .map_err(|e| anyhow!("quadro não legível pela CPU: {e}"))?;
     let strides = vf.plane_stride();
@@ -497,7 +505,8 @@ fn sample_to_nv12(sample: &gst::Sample, pool: &Nv12Pool) -> Result<(Nv12, Transf
     let y = vf.plane_data(0).map_err(|e| anyhow!("plano Y: {e}"))?;
     let uv = vf.plane_data(1).map_err(|e| anyhow!("plano UV: {e}"))?;
     let (w, h) = (info.width() as usize, info.height() as usize);
-    let download = download_started.elapsed();
+    // Appsink-side map only (see fn doc), reported in the shared `download` field.
+    let download = map_started.elapsed();
     let copy_started = Instant::now();
     let mut data = take_buf(pool);
     let (stride, rows) = copy_nv12_planes(y, ys, uv, uvs, w, h, &mut data)?;

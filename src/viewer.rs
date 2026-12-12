@@ -749,11 +749,12 @@ fn run(
     crate::rtc::spawn_udp_readers(&sockets, move |d, s, t| tx.send((d, s, t)).is_ok())
         .map_err(|e| (End::Signal(format!("{e:#}")), false))?;
 
-    // Decode off the network thread; a full queue (2 frames ≈ 33 ms) drops the frame and asks for a keyframe.
+    // Decode off the network thread; a full channel drops the AU and asks for a keyframe.
+    // Capacity matches the timed buffer's item bound (see VIDEO_CHANNEL_CAPACITY).
     let need_kf = Arc::new(AtomicBool::new(false));
     // (access unit, media-timeline ms): the decode thread spaces releases by
     // the media clock, not by arrival (see TimedBuffer).
-    let (vtx, vrx) = sync_channel::<(Arc<[u8]>, Option<i64>)>(2);
+    let (vtx, vrx) = sync_channel::<(Arc<[u8]>, Option<i64>)>(VIDEO_CHANNEL_CAPACITY);
     // Set by the decode thread when a frame reaches the slot this attempt;
     // reads back after the join below, so queued frames drained during the
     // join still count as delivered here.
@@ -1094,6 +1095,13 @@ fn run(
 /// both capped, and the local preview path passes a zero delay instead.
 pub(crate) const VIEWER_BUFFER_DELAY: Duration = Duration::from_millis(40);
 const VIEWER_BUFFER_MAX_AUS: usize = 8;
+/// Capacity of the bounded channel between the network thread and the decode
+/// thread. It must be at least [`VIEWER_BUFFER_MAX_AUS`]: the reordering
+/// release in str0m can hand several access units to `poll_output` in one
+/// cycle (e.g. a NACKed packet arriving), and while the decoder is busy with
+/// one AU (an IDR can take many frame times) nothing drains the channel — a
+/// smaller capacity would drop AUs before the timed buffer ever sees them.
+const VIDEO_CHANNEL_CAPACITY: usize = VIEWER_BUFFER_MAX_AUS;
 const VIEWER_BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Unwraps the RTP timeline of an incoming video feed into a monotonic
@@ -1133,17 +1141,25 @@ impl MediaCursor {
 /// so access units that arrive together (or jittered) still come out spaced
 /// as recorded -- shifting every arrival by the same delay would keep the
 /// jitter intact. Release times are clamped non-decreasing in queue order
-/// (a late AU never overtakes the spacing of the ones ahead), and once the
-/// queue drains the next AU re-anchors with a fresh cushion (heartbeat gaps,
-/// reconnects). Without a media time (local preview) the release stays
+/// (a late AU never overtakes the spacing of the ones ahead). The anchor
+/// survives a drained queue, so an AU delayed by the network releases at its
+/// media due time instead of waiting out a fresh cushion; only a media jump
+/// far ahead of the receiver clock re-anchors. The cushion is also
+/// drift-bounded (see `push`): when media elapsed since the anchor outruns
+/// wall elapsed past the delay with the queue near the cap, the anchor
+/// resets at the current AU instead of letting a faster sender clock grow
+/// the queue to the cap and start rejecting fresh AUs.
+/// Without a media time (local preview) the release stays
 /// `arrival + delay`. Only the front release time needs checking.
 struct TimedBuffer<T> {
-    queue: std::collections::VecDeque<(Instant, usize, T)>,
+    queue: std::collections::VecDeque<(Instant, usize, Option<i64>, T)>,
     buffered_bytes: usize,
     max_aus: usize,
     max_bytes: usize,
     delay: Duration,
-    anchor: Option<(i64, Instant)>,
+    /// `(media_ms, due, arrival)` of the AU that anchored the schedule; the
+    /// arrival stamps the wall-clock baseline for the drift check in `push`.
+    anchor: Option<(i64, Instant, Instant)>,
     last_due: Option<Instant>,
 }
 
@@ -1175,26 +1191,73 @@ impl<T> TimedBuffer<T> {
         {
             return false;
         }
+        fn shift(base_media: i64, base_due: Instant, m: i64, now: Instant) -> Instant {
+            let delta = m - base_media;
+            let shifted = if delta >= 0 {
+                base_due.checked_add(Duration::from_millis(delta as u64))
+            } else {
+                base_due.checked_sub(Duration::from_millis(delta.unsigned_abs()))
+            };
+            shifted.unwrap_or(now)
+        }
         let mut due = match media_ms {
             Some(m) => {
                 if self.queue.is_empty() {
-                    self.anchor = Some((m, now + self.delay));
-                    self.last_due = None;
-                }
-                let (base_media, base_due) = match self.anchor {
-                    Some(a) => a,
-                    None => {
-                        self.anchor = Some((m, now + self.delay));
-                        (m, now + self.delay)
+                    // Keep the anchor across a drained queue: an AU delayed by
+                    // the network is already due on the media timeline and must
+                    // not wait out a fresh cushion. Only a due time far ahead
+                    // of the receiver clock (media jump: restart, pause end)
+                    // re-anchors with a fresh cushion.
+                    match self.anchor {
+                        Some((base_media, base_due, _)) => {
+                            let cand = shift(base_media, base_due, m, now);
+                            if cand > now + self.delay {
+                                self.anchor = Some((m, now + self.delay, now));
+                                now + self.delay
+                            } else {
+                                if cand <= now {
+                                    // Late AU: release now and reset the
+                                    // drift baseline at this AU.
+                                    self.anchor = Some((m, cand, now));
+                                }
+                                cand
+                            }
+                        }
+                        None => {
+                            self.anchor = Some((m, now + self.delay, now));
+                            now + self.delay
+                        }
                     }
-                };
-                let delta = m - base_media;
-                let shifted = if delta >= 0 {
-                    base_due.checked_add(Duration::from_millis(delta as u64))
                 } else {
-                    base_due.checked_sub(Duration::from_millis(delta.unsigned_abs()))
-                };
-                shifted.unwrap_or(now)
+                    let (base_media, base_due, base_arrival) = match self.anchor {
+                        Some(a) => a,
+                        None => {
+                            self.anchor = Some((m, now + self.delay, now));
+                            (m, now + self.delay, now)
+                        }
+                    };
+                    // Clock-drift bound: media elapsed since the anchor minus
+                    // wall elapsed since the anchor's arrival is the drift the
+                    // sender clock accumulated against this receiver. When it
+                    // passes the delay while the queue is already near the cap,
+                    // re-anchor at this AU (queued items keep their dues; the
+                    // last_due clamp below holds this one to the back of the
+                    // queue, and the cushion returns to `delay` as they drain)
+                    // instead of growing to the cap and rejecting fresh AUs,
+                    // an IDR included. A pure arrival burst also counts up to
+                    // its media span, but the reordering bursts the viewer
+                    // actually gets (<=5 AUs) never bring the queue near the
+                    // cap, so the len condition keeps them spaced as recorded.
+                    let media_elapsed = Duration::from_millis((m - base_media).max(0) as u64);
+                    let wall_elapsed = now.saturating_duration_since(base_arrival);
+                    let drift = media_elapsed.saturating_sub(wall_elapsed);
+                    if drift > self.delay && self.queue.len() + 2 >= self.max_aus {
+                        self.anchor = Some((m, now + self.delay, now));
+                        now + self.delay
+                    } else {
+                        shift(base_media, base_due, m, now)
+                    }
+                }
             }
             None => now + self.delay,
         };
@@ -1202,14 +1265,14 @@ impl<T> TimedBuffer<T> {
             due = due.max(last);
         }
         self.last_due = Some(due);
-        self.queue.push_back((due, size, item));
+        self.queue.push_back((due, size, media_ms, item));
         self.buffered_bytes += size;
         true
     }
 
     /// The oldest item if its release time has come.
     fn pop_due(&mut self, now: Instant) -> Option<T> {
-        if self.queue.front().is_some_and(|(due, _, _)| *due <= now) {
+        if self.queue.front().is_some_and(|(due, _, _, _)| *due <= now) {
             self.pop_oldest()
         } else {
             None
@@ -1218,7 +1281,7 @@ impl<T> TimedBuffer<T> {
 
     /// The oldest item regardless of its release time (disconnect flush).
     fn pop_oldest(&mut self) -> Option<T> {
-        let (_, size, item) = self.queue.pop_front()?;
+        let (_, size, _, item) = self.queue.pop_front()?;
         self.buffered_bytes -= size;
         Some(item)
     }
@@ -1232,7 +1295,7 @@ impl<T> TimedBuffer<T> {
     fn wait_until_due(&self, now: Instant) -> Duration {
         self.queue
             .front()
-            .map(|(due, _, _)| due.saturating_duration_since(now))
+            .map(|(due, _, _, _)| due.saturating_duration_since(now))
             .unwrap_or(Duration::from_secs(3600))
     }
 }
@@ -2123,6 +2186,86 @@ mod tests {
             !by_bytes.push(t0, 4u32, 11, None),
             "um quadro sozinho maior que o teto"
         );
+    }
+
+    #[test]
+    fn video_channel_absorbs_reordering_burst_without_drop() {
+        // Reproducao do achado: com reordering de video, um pacote perdido que
+        // volta via NACK libera varios AUs no mesmo ciclo de poll_output, e
+        // enquanto o decode executa um IDR lento ninguem drena o canal. Uma
+        // rajada de 5 AUs nao pode ser descartada antes do TimedBuffer.
+        let (tx, _rx) = sync_channel::<(Arc<[u8]>, Option<i64>)>(VIDEO_CHANNEL_CAPACITY);
+        for i in 0..5u8 {
+            assert!(
+                tx.try_send((Arc::from(vec![i]), Some(i64::from(i) * 17)))
+                    .is_ok(),
+                "AU {i} da rajada descartado pelo canal"
+            );
+        }
+    }
+
+    #[test]
+    fn video_channel_stays_bounded_and_signals_loss_when_full() {
+        // O teto de itens continua sendo o do buffer cronometrado, e o
+        // overflow segue sinalizando perda (Full -> need_kf no chamador).
+        let (tx, rx) = sync_channel::<(Arc<[u8]>, Option<i64>)>(VIDEO_CHANNEL_CAPACITY);
+        for _ in 0..VIDEO_CHANNEL_CAPACITY {
+            assert!(tx.try_send((Arc::from(vec![0u8]), None)).is_ok());
+        }
+        assert!(matches!(
+            tx.try_send((Arc::from(vec![0u8]), None)),
+            Err(TrySendError::Full(_))
+        ));
+        let mut count = 0usize;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        assert!(
+            count >= VIEWER_BUFFER_MAX_AUS,
+            "canal aceita so {count} AUs"
+        );
+    }
+
+    #[test]
+    fn viewer_buffer_media_clock_drift_does_not_grow_cushion_to_cap() {
+        // Relogio controlado: chegada estavel de 60 fps no relogio do receptor,
+        // relogio de midia do transmissor 200 ppm mais rapido (1500,3 ticks de
+        // 90 kHz por quadro). Em 10 min a deriva acumula ~120 ms: sem correcao
+        // a fila cresce ate o teto de 8 AUs e passa a rejeitar AUs novos
+        // (inclusive um IDR), mantendo os antigos parados.
+        let t0 = Instant::now();
+        let mut cursor = MediaCursor::default();
+        let mut b = TimedBuffer::new(Duration::from_millis(40));
+        let mut max_cushion = Duration::ZERO;
+        for i in 0..36_000u64 {
+            let arrival = t0 + Duration::from_nanos(i * 1_000_000_000 / 60);
+            let ticks = (i * 15_003 + 5) / 10;
+            let media = cursor.stamp(ticks, 90_000);
+            assert!(
+                b.push(arrival, i as u32, 1, Some(media)),
+                "AU {i} rejeitado"
+            );
+            max_cushion = max_cushion.max(b.wait_until_due(arrival));
+            while b.pop_due(arrival).is_some() {}
+        }
+        assert!(
+            max_cushion <= Duration::from_millis(100),
+            "colchao cresceu para {max_cushion:?} por deriva de relogio"
+        );
+    }
+
+    #[test]
+    fn viewer_buffer_late_au_after_gap_releases_without_fresh_cushion() {
+        // Fila vazia nao pode descartar a ancora: um AU que atrasou na rede
+        // (midia +17 ms, chegada em t=100) venceu em t=57 pela timeline; se a
+        // fila reancora cega, ele fica mais 40 ms inteiros na fila.
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut b = TimedBuffer::with_limits(Duration::from_millis(40), 8, 1024);
+        assert!(b.push(at(0), 1u32, 1, Some(0)));
+        assert_eq!(b.pop_due(at(40)), Some(1));
+        assert!(b.push(at(100), 2u32, 1, Some(17)));
+        assert_eq!(b.pop_due(at(100)), Some(2));
     }
 
     #[test]

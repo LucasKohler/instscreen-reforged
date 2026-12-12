@@ -396,6 +396,18 @@ struct VaEngine {
     last_pts: u64,
     pushed: u64,
     first_push: Option<Instant>,
+    fps: u32,
+}
+
+/// True when `enc` declares property `name` mutable in PLAYING
+/// (`GST_PARAM_MUTABLE_PLAYING` from gstparam.h: `1 << (G_PARAM_USER_SHIFT + 1)`
+/// with `G_PARAM_USER_SHIFT == 8`). Read from the live ParamSpec so older
+/// element variants without the declaration are never written in PLAYING.
+fn property_mutable_in_playing(enc: &gst::Element, name: &str) -> bool {
+    use gstreamer::glib::prelude::*;
+    const GST_PARAM_MUTABLE_PLAYING: u32 = 1 << 9;
+    enc.find_property(name)
+        .is_some_and(|spec| spec.flags().bits() & GST_PARAM_MUTABLE_PLAYING != 0)
 }
 
 impl VaEngine {
@@ -504,6 +516,7 @@ impl VaEngine {
             last_pts: 0,
             pushed: 0,
             first_push: None,
+            fps: cfg.fps.max(1),
         };
         // On any error below `this` is dropped, which sets the pipeline to Null.
         this.pipeline
@@ -538,15 +551,21 @@ impl VaEngine {
 
     fn set_bitrate(&self, bps: u32) {
         // `bitrate` is a guint in kbps and mutable in PLAYING on both va encoders.
-        // `cpb-size` is deliberately not rewritten here: it is fixed at
-        // initialization (launch string / pre-PLAYING) at two frames of the
-        // initial rate, and a property change in PLAYING is not assumed safe.
-        // Whether `vah264enc` accepts a `cpb-size` change in PLAYING is
-        // unverified (needs a VA GPU; the smoke tests are ignored without
-        // one), so after a rate change the CPB stays at the initial sizing:
-        // looser than 2 frames at a lower rate, tighter at a higher one.
         if self.enc.find_property("bitrate").is_some() {
             self.enc.set_property("bitrate", (bps / 1000).max(1));
+        }
+        // Keep the VBV at two frames of the NEW rate. Upstream current
+        // `vah264enc` declares `cpb-size` with `GST_PARAM_MUTABLE_PLAYING`
+        // and its setter requests a reconfigure, so a PLAYING-time write is
+        // taken on the next reconfigure with no pipeline recreate. Older
+        // variants may lack the flag; check it at runtime and skip the write
+        // there, leaving the initial two-frame sizing in effect (looser at
+        // a lower rate, tighter at a higher one).
+        if property_mutable_in_playing(&self.enc, "cpb-size") {
+            self.enc.set_property(
+                "cpb-size",
+                va_vbv_buffer_kbit((bps / 1000).max(1), self.fps),
+            );
         }
     }
 
