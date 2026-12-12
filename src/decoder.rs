@@ -8,6 +8,13 @@
 //!   MFT demonstrably handed back a D3D11 texture — never on init or selection alone.
 //! - Software: the same MFT with no D3D11 manager, decoding straight into memory buffers.
 //!
+//! Both engines honor the stream-info flags: an input sample is only reused when
+//! `MFT_INPUT_STREAM_DOES_NOT_ADDREF` says the MFT will not retain it (otherwise a
+//! fresh sample per AU), and output samples are client-supplied unless
+//! `MFT_OUTPUT_STREAM_PROVIDES_SAMPLES` says the MFT allocates them itself
+//! (`CAN_PROVIDE_SAMPLES` alone keeps the client path). The DXVA staging size is
+//! derived from `RowPitch` times the verified staging height, never `DepthPitch`.
+//!
 //! If DXVA is refused at init, or its output stops being a DXGI surface mid-stream, the
 //! decoder falls back to the software engine for good and returns an error for the access
 //! unit in hand, so the caller goes back to asking for an IDR (cancellation semantics of
@@ -39,6 +46,78 @@ struct OutFormat {
     stride: u32,
     rows: u32,
     out_size: u32,
+    /// `dwFlags` from `GetInputStreamInfo` (`MFT_INPUT_STREAM_INFO`, raw bits).
+    in_flags: u32,
+    /// `dwFlags` from `GetOutputStreamInfo` (`MFT_OUTPUT_STREAM_INFO`, raw bits).
+    out_flags: u32,
+}
+
+impl OutFormat {
+    /// True only when the MFT promises not to retain input samples
+    /// (`MFT_INPUT_STREAM_DOES_NOT_ADDREF`): the one case where rewriting the
+    /// cached input sample after `ProcessInput` returns is contract-safe.
+    fn input_may_reuse(&self) -> bool {
+        input_may_reuse_sample(self.in_flags)
+    }
+
+    /// True when the MFT allocates output samples itself
+    /// (`MFT_OUTPUT_STREAM_PROVIDES_SAMPLES`); the client must pass none and
+    /// must not build a surface pool the MFT will never write into.
+    fn output_provides_samples(&self) -> bool {
+        output_provides_samples(self.out_flags)
+    }
+
+    /// Inverse of `output_provides_samples`. `CAN_PROVIDE_SAMPLES` alone does
+    /// not appear here: it merely permits the MFT to provide samples, so the
+    /// client-supplied sample/pool path stays in effect.
+    fn client_supplies_output(&self) -> bool {
+        !self.output_provides_samples()
+    }
+}
+
+/// `MFT_INPUT_STREAM_DOES_NOT_ADDREF` is the documented signal that an input
+/// sample may be reused once `ProcessInput` returns. Its absence (including
+/// an unknown flag word, read as 0) means the MFT may retain the sample, so
+/// the next access unit needs a fresh one — in both engines.
+fn input_may_reuse_sample(in_flags: u32) -> bool {
+    in_flags & (MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32) != 0
+}
+
+/// `MFT_OUTPUT_STREAM_PROVIDES_SAMPLES`: the MFT allocates output samples.
+fn output_provides_samples(out_flags: u32) -> bool {
+    out_flags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0
+}
+
+/// Byte length of one mapped NV12 staging texture, derived only from the
+/// mapping's `RowPitch` and the verified staging dimensions (`coded_w` /
+/// `coded_h`): `pitch` must cover the coded width, the coded height must be
+/// even, and every multiplication is checked. `DepthPitch` is deliberately
+/// not consulted — for a 2D texture it does not bound the mapped buffer, so
+/// comparing the derived size against it would reject valid mappings (and
+/// trusting a large one would license overreads). Safe only where the caller
+/// retains the NV12 type and this geometry: here the staging texture is
+/// created at the verified source dimensions and re-described before its
+/// height is trusted (see `DxvaDecoder::copy_surface`).
+fn staging_nv12_len(pitch: usize, coded_w: u32, coded_h: u32) -> Result<usize> {
+    if coded_w == 0 || coded_h == 0 {
+        bail!("DXVA: staging NV12 sem geometria codificada válida");
+    }
+    if !coded_h.is_multiple_of(2) {
+        bail!("DXVA: altura codificada ímpar {coded_h} em textura NV12");
+    }
+    if pitch < coded_w as usize {
+        bail!("DXVA: RowPitch {pitch} menor que a largura codificada {coded_w}");
+    }
+    let eff_h = coded_h as usize;
+    let y_len = pitch
+        .checked_mul(eff_h)
+        .ok_or_else(|| anyhow!("DXVA: pitch x altura NV12 transbordou"))?;
+    let uv_len = pitch
+        .checked_mul(eff_h / 2)
+        .ok_or_else(|| anyhow!("DXVA: pitch x altura UV transbordou"))?;
+    y_len
+        .checked_add(uv_len)
+        .ok_or_else(|| anyhow!("DXVA: tamanho NV12 derivado transbordou"))
 }
 
 /// Finds the NV12 output type, selects it, and reads back the resulting geometry.
@@ -86,7 +165,19 @@ fn select_output(mft: &IMFTransform) -> Result<OutFormat> {
             if w == 0 || h == 0 || coded_w == 0 || coded_h == 0 {
                 return Err(anyhow!("decoder sem geometria NV12 válida"));
             }
-            let out_size = mft.GetOutputStreamInfo(0).map(|i| i.cbSize).unwrap_or(0);
+            let out_info = mft.GetOutputStreamInfo(0).ok();
+            let out_size = out_info.as_ref().map(|i| i.cbSize).unwrap_or(0);
+            let out_flags = out_info.as_ref().map(|i| i.dwFlags).unwrap_or(0);
+            // Unknown input flags read as 0, which the helpers treat as
+            // "may retain" (fresh sample) — the safe direction. The output
+            // flag word comes from the same query as `cbSize` above; 0 keeps
+            // the client-supplied sample path this code has always used.
+            let mut in_info = MFT_INPUT_STREAM_INFO::default();
+            let in_flags = if mft.GetInputStreamInfo(0, &mut in_info).is_ok() {
+                in_info.dwFlags
+            } else {
+                0
+            };
             return Ok(OutFormat {
                 w,
                 h,
@@ -95,6 +186,8 @@ fn select_output(mft: &IMFTransform) -> Result<OutFormat> {
                 stride: if stride == 0 { coded_w } else { stride },
                 rows,
                 out_size,
+                in_flags,
+                out_flags,
             });
         }
         unreachable!()
@@ -222,15 +315,21 @@ fn set_input_h264(mft: &IMFTransform) -> Result<()> {
     }
 }
 
-/// Fills the cached input sample with one AU (growing the cache when needed) and returns
-/// it ready for `ProcessInput`. Shared by both engines; the accept/drain dance around
-/// `ProcessInput` stays in each engine, where the draining differs.
+/// Fills an input sample with one AU and returns it ready for `ProcessInput`.
+/// The accept/drain dance around `ProcessInput` stays in each engine, where
+/// the draining differs. With `may_reuse` false (the MFT may retain samples:
+/// no `MFT_INPUT_STREAM_DOES_NOT_ADDREF`) a fresh sample is allocated per AU
+/// and never cached, so rewriting it can never corrupt a retained slice.
 fn fill_input_sample(
     cache: &mut Option<(IMFSample, IMFMediaBuffer, u32)>,
     au: &[u8],
+    may_reuse: bool,
 ) -> Result<IMFSample> {
     unsafe {
         let need = (au.len() as u32).max(1);
+        if !may_reuse {
+            *cache = None;
+        }
         let (sample, buf) = match cache {
             Some((s, b, cap)) if *cap >= need => (s.clone(), b.clone()),
             _ => {
@@ -238,7 +337,9 @@ fn fill_input_sample(
                 let b = MFCreateMemoryBuffer(cap)?;
                 let s = MFCreateSample()?;
                 s.AddBuffer(&b)?;
-                *cache = Some((s.clone(), b.clone(), cap));
+                if may_reuse {
+                    *cache = Some((s.clone(), b.clone(), cap));
+                }
                 (s, b)
             }
         };
@@ -276,6 +377,10 @@ impl SoftDecoder {
             low_latency(&mft);
             set_input_h264(&mft)?;
             let fmt = select_output(&mft)?;
+            eprintln!(
+                "[decoder] MF software: flags MFT entrada=0x{:x} saida=0x{:x}",
+                fmt.in_flags, fmt.out_flags
+            );
             let mut d = Self {
                 mft,
                 in_sample: None,
@@ -306,7 +411,8 @@ impl SoftDecoder {
         on_frame: &mut impl FnMut(Nv12),
     ) -> Result<()> {
         unsafe {
-            let sample = fill_input_sample(&mut self.in_sample, au)?;
+            let may_reuse = self.fmt.input_may_reuse();
+            let sample = fill_input_sample(&mut self.in_sample, au, may_reuse)?;
             if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
                 if e.code() != MF_E_NOTACCEPTING {
                     return Err(e.into());
@@ -326,28 +432,39 @@ impl SoftDecoder {
     ) -> Result<()> {
         loop {
             unsafe {
-                let want = self.fmt.out_size.max(1);
-                let (sample, buf) = match &self.out_sample {
-                    Some((s, b, cap)) if *cap >= want => (s.clone(), b.clone()),
-                    _ => {
-                        let b = MFCreateMemoryBuffer(want)?;
-                        let s = MFCreateSample()?;
-                        s.AddBuffer(&b)?;
-                        self.out_sample = Some((s.clone(), b.clone(), want));
-                        (s, b)
-                    }
+                // PROVIDES_SAMPLES: the MFT allocates the output sample, so
+                // pass none and read back the returned one. Anything else
+                // (including CAN_PROVIDE_SAMPLES alone) keeps the cached
+                // client-supplied buffer below.
+                let mut supplied_buf = None;
+                let supplied = if self.fmt.client_supplies_output() {
+                    let want = self.fmt.out_size.max(1);
+                    let (s, b) = match &self.out_sample {
+                        Some((s, b, cap)) if *cap >= want => (s.clone(), b.clone()),
+                        _ => {
+                            let b = MFCreateMemoryBuffer(want)?;
+                            let s = MFCreateSample()?;
+                            s.AddBuffer(&b)?;
+                            self.out_sample = Some((s.clone(), b.clone(), want));
+                            (s, b)
+                        }
+                    };
+                    b.SetCurrentLength(0)?;
+                    supplied_buf = Some(b);
+                    Some(s)
+                } else {
+                    None
                 };
-                buf.SetCurrentLength(0)?;
                 let mut out = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
-                    pSample: std::mem::ManuallyDrop::new(Some(sample)),
+                    pSample: std::mem::ManuallyDrop::new(supplied),
                     ..Default::default()
                 }];
                 let mut status = 0u32;
                 let r = self.mft.ProcessOutput(0, &mut out, &mut status);
                 let [o] = out;
                 drop(std::mem::ManuallyDrop::into_inner(o.pEvents));
-                drop(std::mem::ManuallyDrop::into_inner(o.pSample));
+                let returned = std::mem::ManuallyDrop::into_inner(o.pSample);
                 match r {
                     Ok(()) => {}
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
@@ -360,9 +477,20 @@ impl SoftDecoder {
                 if self.fmt.w == 0 || self.fmt.h == 0 || self.fmt.rows == 0 {
                     continue;
                 }
+                // The returned sample is authoritative: under PROVIDES_SAMPLES
+                // it is the only sample there is; otherwise it is the one just
+                // filled (or its replacement).
+                let returned_buf = match &returned {
+                    Some(s) => s.GetBufferByIndex(0).ok(),
+                    None => None,
+                };
+                let read_buf = match returned_buf.or(supplied_buf) {
+                    Some(b) => b,
+                    None => return Err(anyhow!("decoder: ProcessOutput sem amostra")),
+                };
                 let mut p = std::ptr::null_mut();
                 let mut len = 0u32;
-                buf.Lock(&mut p, None, Some(&mut len))?;
+                read_buf.Lock(&mut p, None, Some(&mut len))?;
                 let need = (self.fmt.stride as usize) * (self.fmt.rows as usize) * 3 / 2;
                 let mut plane_copy = Duration::ZERO;
                 let frame = if !p.is_null() && need > 0 && len as usize >= need {
@@ -386,7 +514,7 @@ impl SoftDecoder {
                 } else {
                     None
                 };
-                buf.Unlock()?;
+                read_buf.Unlock()?;
                 if let Some(f) = frame {
                     metrics.note_frame(
                         false,
@@ -474,6 +602,10 @@ impl DxvaDecoder {
                 .context("decoder recusou o manager D3D11 (DXVA)")?;
             set_input_h264(&mft)?;
             let fmt = select_output(&mft)?;
+            eprintln!(
+                "[decoder] DXVA flags MFT entrada=0x{:x} saida=0x{:x}",
+                fmt.in_flags, fmt.out_flags
+            );
             let mut d = Self {
                 mft,
                 in_sample: None,
@@ -595,7 +727,12 @@ impl DxvaDecoder {
         metrics: &mut DecMetricsTracker,
         on_frame: &mut impl FnMut(Nv12),
     ) -> DxvaOutcome {
-        let sample = match fill_input_sample(&mut self.in_sample, au) {
+        // Fresh per AU when the MFT may retain input samples (no
+        // DOES_NOT_ADDREF); the cached sample is only rewritten when reuse
+        // is contract-safe. Retrying below re-presents this same, still
+        // unaccepted sample unchanged.
+        let may_reuse = self.fmt.input_may_reuse();
+        let sample = match fill_input_sample(&mut self.in_sample, au, may_reuse) {
             Ok(s) => s,
             Err(e) => return DxvaOutcome::Err(e),
         };
@@ -627,14 +764,24 @@ impl DxvaDecoder {
             // One output attempt. Every refusal below abandons DXVA (GiveUp): a driver
             // that stops handing back DXGI surfaces would otherwise have its software
             // pictures misreported as accelerated.
-            let sample = match self.next_surface() {
-                Ok(s) => s,
-                Err(e) => return give_up(anyhow!("DXVA: pool de superfícies de saída: {e:#}")),
+            // PROVIDES_SAMPLES: the MFT allocates outputs, so pass none and
+            // do not even create the pool — its BIND_DECODER textures would
+            // only add a creation surface the driver can refuse (and the MFT
+            // would never write into them). CAN_PROVIDE_SAMPLES keeps the pool.
+            let supplied = if self.fmt.client_supplies_output() {
+                match self.next_surface() {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        return give_up(anyhow!("DXVA: pool de superfícies de saída: {e:#}"));
+                    }
+                }
+            } else {
+                None
             };
             let (returned, result) = unsafe {
                 let mut out = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
-                    pSample: std::mem::ManuallyDrop::new(Some(sample)),
+                    pSample: std::mem::ManuallyDrop::new(supplied),
                     ..Default::default()
                 }];
                 let mut status = 0u32;
@@ -745,6 +892,26 @@ impl DxvaDecoder {
         // GPU->RAM transfer; the CPU plane copy below is measured apart from it.
         let download_started = Instant::now();
         let staging = self.staging_for(desc_w, desc_h).map_err(give_up)?;
+        // The height trusted below is this staging texture's own, re-read
+        // from its descriptor — not the source surface's word for it.
+        let (stage_w, stage_h) = unsafe {
+            let mut sdesc = D3D11_TEXTURE2D_DESC::default();
+            staging.GetDesc(&mut sdesc);
+            if sdesc.Format != DXGI_FORMAT_NV12
+                || sdesc.Width == 0
+                || sdesc.Height == 0
+                || sdesc.MipLevels == 0
+                || sdesc.ArraySize == 0
+            {
+                return Err(give_up(anyhow!("DXVA: staging de saída não é NV12")));
+            }
+            (sdesc.Width, sdesc.Height)
+        };
+        if (stage_w, stage_h) != (desc_w, desc_h) {
+            return Err(give_up(anyhow!(
+                "DXVA: staging {stage_w}x{stage_h} difere da superfície {desc_w}x{desc_h}"
+            )));
+        }
         let staging_res: ID3D11Resource = staging
             .cast()
             .map_err(|e| give_up(anyhow!("DXVA: staging não é recurso: {e}")))?;
@@ -779,37 +946,21 @@ impl DxvaDecoder {
             return Err(give_up(anyhow!("DXVA: Map do staging falhou: {e}")));
         }
         let download = download_started.elapsed();
-        let (pitch, depth) = (mapped.RowPitch as usize, mapped.DepthPitch as usize);
+        let pitch = mapped.RowPitch as usize;
         // Plane copy: the CPU copy of the visible crop out of the mapped staging rows.
         // Timed here, inside the mapping, and returned alongside the picture so the
         // recorded split stays honest (download above excluded this work).
-        // The mapped size is derived, never trusted from DepthPitch: the NV12 plane
-        // sizes come from RowPitch times the effective coded height (mip 0, even),
-        // with checked arithmetic, and DepthPitch only has to cover that derivation.
+        // The mapped size is derived, never trusted from DepthPitch: for a
+        // Texture2D that field does not bound the mapped buffer. The NV12
+        // plane sizes come from RowPitch times the verified staging height
+        // (mip 0, even), with checked arithmetic in `staging_nv12_len`.
         // All of this runs inside the closure so every failure path still Unmaps below.
         let copied = (|| -> Result<(Nv12, Duration)> {
             let data_ptr = mapped.pData as *mut u8;
-            if data_ptr.is_null() || pitch == 0 || depth == 0 {
+            if data_ptr.is_null() {
                 bail!("DXVA: staging mapeado inválido");
             }
-            if desc_h % 2 != 0 {
-                bail!("DXVA: altura codificada ímpar {desc_h} em textura NV12");
-            }
-            let eff_h = desc_h as usize;
-            let y_len = pitch
-                .checked_mul(eff_h)
-                .ok_or_else(|| anyhow!("DXVA: pitch x altura NV12 transbordou"))?;
-            let uv_len = pitch
-                .checked_mul(eff_h / 2)
-                .ok_or_else(|| anyhow!("DXVA: pitch x altura UV transbordou"))?;
-            let total = y_len
-                .checked_add(uv_len)
-                .ok_or_else(|| anyhow!("DXVA: tamanho NV12 derivado transbordou"))?;
-            if depth < total {
-                bail!(
-                    "DXVA: DepthPitch {depth} menor que o NV12 derivado {total} (pitch {pitch}, altura codificada {eff_h})"
-                );
-            }
+            let total = staging_nv12_len(pitch, stage_w, stage_h)?;
             let slice = unsafe { std::slice::from_raw_parts(data_ptr, total) };
             let mut data = pool
                 .lock()
@@ -820,7 +971,7 @@ impl DxvaDecoder {
             let (stride, rows) = copy_nv12_staging(
                 slice,
                 pitch,
-                desc_h as usize,
+                stage_h as usize,
                 self.fmt.w as usize,
                 self.fmt.h as usize,
                 &mut data,
@@ -866,6 +1017,56 @@ impl Drop for DxvaDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Focal MFT-contract tests (no GPU/COM needed): the scenarios the old
+    /// cache-and-supply-always code got wrong — an MFT that retains input
+    /// samples, one that provides its own outputs, and a Texture2D mapping
+    /// whose `DepthPitch` does not bound the buffer.
+    #[test]
+    fn input_sample_reuse_requires_does_not_addref() {
+        let does_not_addref = MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32;
+        let other_flags = (MFT_INPUT_STREAM_WHOLE_SAMPLES.0
+            | MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER.0
+            | MFT_INPUT_STREAM_FIXED_SAMPLE_SIZE.0) as u32;
+        assert!(!input_may_reuse_sample(0));
+        assert!(!input_may_reuse_sample(other_flags));
+        assert!(input_may_reuse_sample(does_not_addref));
+        assert!(input_may_reuse_sample(does_not_addref | other_flags));
+    }
+
+    #[test]
+    fn output_provides_samples_gates_client_pool_can_provide_does_not() {
+        let provides = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32;
+        let can_provide = MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32;
+        // The client pool/sample path is the negation of this flag
+        // (`OutFormat::client_supplies_output`): it stays for plain and
+        // CAN_PROVIDE-only streams, and only PROVIDES_SAMPLES drops it.
+        assert!(!output_provides_samples(0));
+        assert!(!output_provides_samples(can_provide));
+        assert!(output_provides_samples(provides));
+        assert!(output_provides_samples(provides | can_provide));
+    }
+
+    #[test]
+    fn staging_nv12_len_comes_from_rowpitch_and_verified_height() {
+        // DepthPitch is not an input to this derivation: a Texture2D mapping
+        // with DepthPitch 0 (or below the plane total) must not reject the
+        // verified staging texture whose pitch and height are given here.
+        assert_eq!(
+            staging_nv12_len(2048, 1920, 1080).unwrap(),
+            2048 * 1080 * 3 / 2
+        );
+        assert_eq!(staging_nv12_len(1920, 1920, 1080).unwrap(), 1920 * 1620);
+    }
+
+    #[test]
+    fn staging_nv12_len_rejects_untrusted_geometry() {
+        assert!(staging_nv12_len(1919, 1920, 1080).is_err()); // pitch < coded width
+        assert!(staging_nv12_len(1920, 1920, 1081).is_err()); // odd coded height
+        assert!(staging_nv12_len(1920, 0, 1080).is_err());
+        assert!(staging_nv12_len(1920, 1920, 0).is_err());
+        assert!(staging_nv12_len(usize::MAX, 1920, 1080).is_err()); // overflow
+    }
 
     #[test]
     fn forced_software_backends_report_mf_software() {
@@ -1000,13 +1201,15 @@ mod tests {
                 })?;
             let pitch = mapped.RowPitch as usize;
             let rows_total = h as usize + (h as usize) / 2;
-            let need = pitch.saturating_mul(rows_total);
             let data_ptr = mapped.pData as *mut u8;
-            if data_ptr.is_null() || pitch == 0 || need > mapped.DepthPitch as usize {
+            // DepthPitch does not bound a Texture2D mapping; the staging
+            // texture created above is w x h NV12, so pitch must cover its
+            // width and the rows written below stay within
+            // pitch * rows_total of that verified texture.
+            if data_ptr.is_null() || pitch < w as usize {
                 gpu.context.Unmap(&stage, 0);
                 return Err(FixtureError::Broken(format!(
-                    "Map WRITE invalido: pitch {pitch}, DepthPitch {}, necessario {need}",
-                    mapped.DepthPitch
+                    "Map WRITE invalido: pitch {pitch}, largura {w}"
                 )));
             }
             for row in 0..rows_total {
