@@ -1257,6 +1257,78 @@ fn sps_pt_choice(
     pick_transportable_pt_for_sps(rtc, mid, sps_plid).map(|pt| (pt, sps_plid))
 }
 
+/// Per-peer SPS/PT state across AUs. `AwaitingSps` (nothing observed
+/// yet) is deliberately distinct from `Incompatible` (an SPS was
+/// observed but no negotiated packetization-mode-1 PT -- legacy entry
+/// included -- can transport it): the latter drops AUs without a PT
+/// and silences this peer's recovery asks, so an incompatible IDR
+/// cannot be re-requested forever. Observation continues in both
+/// non-`Ready` states, so a later compatible SPS (e.g. after a
+/// mid-stream profile change) resumes sending on its freshly picked
+/// PT -- never on a stale lock, never rewritten.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum SpsPtState {
+    #[default]
+    AwaitingSps,
+    Ready {
+        pt: Pt,
+        sps_plid: u32,
+    },
+    Incompatible {
+        sps_plid: u32,
+    },
+}
+
+impl SpsPtState {
+    fn locked(self) -> Option<(Pt, u32)> {
+        match self {
+            Self::Ready { pt, sps_plid } => Some((pt, sps_plid)),
+            Self::AwaitingSps | Self::Incompatible { .. } => None,
+        }
+    }
+
+    fn is_awaiting(self) -> bool {
+        matches!(self, Self::AwaitingSps)
+    }
+
+    fn is_incompatible(self) -> bool {
+        matches!(self, Self::Incompatible { .. })
+    }
+
+    /// Whether this peer may make a recovery ask (PLI/FIR or
+    /// congestion `needs_kf`, queue-full marks included): only an
+    /// observed incompatible SPS silences it. `AwaitingSps` (SPS
+    /// still unknown) stays askable, preserving the initial IDR and
+    /// normal awaiting recovery; the coalesced initial request is
+    /// not gated here (it is one-shot and serves the whole cohort).
+    fn can_request_recovery(self) -> bool {
+        !self.is_incompatible()
+    }
+
+    /// Observe one AU through `sps_pt_choice` (reusing its scoring):
+    /// returns true only on a state change, which is also the peer
+    /// loop's log gate -- repeated identical incompatible SPSs change
+    /// nothing and so do not re-log. While `Ready`, only keyframe AUs
+    /// are observed (a STREAM_CHANGE surfaces on the next IDR); while
+    /// awaiting/incompatible every AU is, so a future SPS is never
+    /// missed. An AU without SPS changes nothing.
+    fn observe_au(&mut self, rtc: &mut Rtc, mid: Mid, au: &[u8], keyframe: bool) -> bool {
+        if matches!(self, Self::Ready { .. }) && !keyframe {
+            return false;
+        }
+        let Some(sps_plid) = sps_profile_level_id(au) else {
+            return false;
+        };
+        let next = match sps_pt_choice(rtc, mid, self.locked(), au) {
+            Some((pt, sps_plid)) => Self::Ready { pt, sps_plid },
+            None => Self::Incompatible { sps_plid },
+        };
+        let changed = next != *self;
+        *self = next;
+        changed
+    }
+}
+
 /// Brief-upgrade access from a peer thread: the `Arc` lives only inside
 /// this helper (never retained past the call, so dropping the session
 /// still closes the hub under live threads), and the caller fires
@@ -1286,7 +1358,7 @@ fn run_peer(
         .filter_map(|s| s.local_addr().ok().map(|a| (a, s)))
         .collect();
     let mut video_mid: Option<Mid> = None;
-    let mut video_locked: Option<(Pt, u32)> = None;
+    let mut video_sps = SpsPtState::AwaitingSps;
     let mut video_negotiable = false;
     let mut audio: Option<(Mid, Pt)> = None;
     let mut connected = false;
@@ -1358,8 +1430,13 @@ fn run_peer(
                         // letting it emit the cohort's IDR early and
                         // re-lock the gate. The encoder's `IdrGate`
                         // remains the global one-IDR-per-second authority.
+                        // An observed incompatible SPS silences this
+                        // peer: its PLI/FIR cannot yield a transportable
+                        // IDR while the profile stays incompatible.
                         let now_ms = started.elapsed().as_millis() as u64;
-                        if recovery.try_fire(now_ms, sent_keyframe || initial == Initial::Done) {
+                        let eligible = video_sps.can_request_recovery()
+                            && (sent_keyframe || initial == Initial::Done);
+                        if recovery.try_fire(now_ms, eligible) {
                             on_keyframe();
                         }
                     }
@@ -1447,8 +1524,12 @@ fn run_peer(
         // genuinely lost IDR re-raises `needs_kf` and fires once the
         // window passes.
         if connected && needs_kf.swap(false, Relaxed) {
+            // The mark is consumed either way: while incompatible it
+            // (queue-full marks included) is discarded, not fired.
             let now_ms = started.elapsed().as_millis() as u64;
-            if recovery.try_fire(now_ms, sent_keyframe || initial == Initial::Done) {
+            let eligible =
+                video_sps.can_request_recovery() && (sent_keyframe || initial == Initial::Done);
+            if recovery.try_fire(now_ms, eligible) {
                 on_keyframe();
             }
         }
@@ -1512,37 +1593,40 @@ fn run_peer(
                         // on the next IDR). Re-picking only switches among
                         // already-negotiated PTs: no renegotiation, no SPS
                         // rewriting; an incompatible SPS drops the AU.
+                        // `observe_au` keeps AwaitingSps distinct from
+                        // an observed incompatible SPS and reports only
+                        // changes, so identical incompatible SPSs do not
+                        // re-log (or re-arm recovery) here.
                         if connected
                             && let Some(mid) = video_mid
-                            && (video_locked.is_none() || keyframe)
+                            && video_sps.observe_au(&mut rtc, mid, &data, keyframe)
                         {
-                            let sps_plid_now = sps_profile_level_id(&data);
-                            let chosen = sps_pt_choice(&mut rtc, mid, video_locked, &data);
-                            if chosen != video_locked
-                                || (chosen.is_none() && sps_plid_now.is_some())
-                            {
-                                match chosen {
-                                    Some((pt, sps_plid)) => {
-                                        let plid = pt_profile_level_id(&mut rtc, mid, pt);
+                            match video_sps.locked() {
+                                Some((pt, sps_plid)) => {
+                                    let plid = pt_profile_level_id(&mut rtc, mid, pt);
+                                    eprintln!(
+                                        "[rtc] PT H.264 pelo SPS profile-level-id={sps_plid:06x} pt-profile-level-id={} pt={pt:?} (sem renegociar nem reescrever SPS)",
+                                        plid.map(|v| format!("{v:06x}"))
+                                            .unwrap_or_else(|| "desconhecido".to_string())
+                                    );
+                                }
+                                None => {
+                                    if let SpsPtState::Incompatible { sps_plid: pl } = video_sps {
                                         eprintln!(
-                                            "[rtc] PT H.264 pelo SPS profile-level-id={sps_plid:06x} pt-profile-level-id={} pt={pt:?} (sem renegociar nem reescrever SPS)",
-                                            plid.map(|v| format!("{v:06x}"))
-                                                .unwrap_or_else(|| "desconhecido".to_string())
+                                            "[rtc] SPS profile-level-id={pl:06x} sem payload H.264 mode 1 compatível nem legado 64001f negociado; AU descartada sem reescrever SPS"
                                         );
                                     }
-                                    None => {
-                                        if let Some(pl) = sps_plid_now {
-                                            eprintln!(
-                                                "[rtc] SPS profile-level-id={pl:06x} sem payload H.264 mode 1 compatível nem legado 64001f negociado; AU descartada sem reescrever SPS"
-                                            );
-                                        }
-                                    }
+                                    // Silence this peer: drop any
+                                    // recovery mark already queued
+                                    // (e.g. from a full queue);
+                                    // later marks are consumed
+                                    // without firing above.
+                                    needs_kf.store(false, Relaxed);
                                 }
-                                video_locked = chosen;
                             }
                         }
                         if let (true, Some(mid), Some((pt, _))) =
-                            (connected, video_mid, video_locked)
+                            (connected, video_mid, video_sps.locked())
                         {
                             // Guard against SendQueue bufferbloat: str0m's SendQueue is unbounded,
                             // so if unsent packets exceed 100 ms or 180 KB, shed inter-frames and
@@ -1580,10 +1664,13 @@ fn run_peer(
                                     recovery.anchor(started.elapsed().as_millis() as u64);
                                 }
                             }
-                        } else if connected && video_mid.is_some() {
+                        } else if connected && video_mid.is_some() && video_sps.is_awaiting() {
                             // No SPS-bearing AU yet (the first SDP preceded
                             // the first frames): pre-IDR frames are
                             // undecodable for this peer anyway; ask for IDR.
+                            // With an incompatible SPS observed instead,
+                            // this branch stays silent: asking again would
+                            // only re-emit an equally incompatible IDR.
                             needs_kf.store(true, Relaxed);
                         }
                     }
@@ -2479,6 +2566,63 @@ mod tests {
             pt_profile_level_id(&mut host, mid, locked.0),
             Some(LEGACY_HIGH_64001F)
         );
+    }
+
+    #[test]
+    fn incompatible_sps_silences_recovery_until_compatible_sps_over_real_sdp() {
+        // Only a Constrained High entry negotiated (no Main, no
+        // legacy): a Main SPS is incompatible, a Constrained SPS is
+        // the compatible resume point.
+        let (mut host, mid) = negotiated_pair(&[(102, 103, true, 0x640c2a)], None);
+        let au_compatible = [0, 0, 0, 1, 0x67, 0x64, 0x0c, 0x2a, 0xaa];
+        let au_main = [0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x28, 0xaa];
+        let au_p_frame = [0, 0, 0, 1, 0x41, 0x9a];
+
+        let mut state = SpsPtState::AwaitingSps;
+        let mut recovery = RecoveryThrottle::default();
+        // Awaiting SPS (still unknown): asking is allowed -- the
+        // initial IDR is what discovers the SPS -- and recovery is
+        // not silenced by the SPS state.
+        assert!(state.is_awaiting());
+        assert!(state.can_request_recovery());
+        assert!(recovery.try_fire(1_000, state.can_request_recovery()));
+        // Compatible Constrained SPS: Ready on its negotiated PT.
+        assert!(state.observe_au(&mut host, mid, &au_compatible, true));
+        let (first_pt, first_plid) = state.locked().expect("compatible SPS locks PT");
+        assert_eq!(first_plid, 0x640c2a);
+        assert_eq!(
+            pt_profile_level_id(&mut host, mid, first_pt),
+            Some(0x640c2a)
+        );
+        // Mid-stream profile change to Main: incompatible now. The
+        // old PT is not kept as a fallback (`locked()` None is what
+        // makes the peer-loop write branch drop the AU), and recovery
+        // stays silenced even after the window from 1_000 has passed.
+        assert!(state.observe_au(&mut host, mid, &au_main, true));
+        assert_eq!(state, SpsPtState::Incompatible { sps_plid: 0x4d4028 });
+        assert_eq!(state.locked(), None, "sem PT antigo reutilizado");
+        assert!(!state.can_request_recovery());
+        assert!(!recovery.try_fire(1_601, state.can_request_recovery()));
+        // Identical incompatible SPS again: no state change (the peer
+        // loop logs only on change, so this is the log-dedupe gate).
+        assert!(!state.observe_au(&mut host, mid, &au_main, true));
+        // P-frame under the incompatible profile: still no PT (the AU
+        // is discarded by the write branch), still silenced.
+        assert!(!state.observe_au(&mut host, mid, &au_p_frame, false));
+        assert_eq!(state.locked(), None);
+        assert!(!recovery.try_fire(1_700, state.can_request_recovery()));
+        // A compatible SPS arrives later (observation never stopped):
+        // sending resumes on the freshly picked PT -- the same
+        // negotiated entry, picked again, not a stale lock -- and
+        // recovery fires again. At 1_801 the silenced asks at
+        // 1_601/1_700 must not have anchored the throttle, or this
+        // would still be inside their 500 ms window.
+        assert!(state.observe_au(&mut host, mid, &au_compatible, true));
+        let (resumed_pt, resumed_plid) = state.locked().expect("resume on the new SPS");
+        assert_eq!(resumed_pt, first_pt);
+        assert_eq!(resumed_plid, 0x640c2a);
+        assert!(state.can_request_recovery());
+        assert!(recovery.try_fire(1_801, state.can_request_recovery()));
     }
 
     #[test]
