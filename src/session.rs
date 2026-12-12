@@ -44,13 +44,31 @@ pub struct Room {
     pub token: String,
 }
 
+/// Generator contract for a persisted room: lengths and alphabet shared
+/// by `Room::generate` and `random_id`, so validation of a persisted pair
+/// reuses exactly what the generator can emit (never a second copy).
+pub(crate) const ROOM_ID_LEN: usize = 10;
+pub(crate) const ROOM_TOKEN_LEN: usize = 22;
+const ROOM_ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
 impl Room {
     /// Fresh pair from the existing generator: 10-char id, 22-char token.
     pub fn generate() -> Self {
         Self {
-            id: random_id(10),
-            token: random_id(22),
+            id: random_id(ROOM_ID_LEN),
+            token: random_id(ROOM_TOKEN_LEN),
         }
+    }
+
+    /// True only for a pair `Room::generate` could have emitted: exact id
+    /// and token lengths, every char in the generator alphabet. A persisted
+    /// room is only ever written by the generator, so anything else is
+    /// malformed and must be dropped whole at config ingestion.
+    pub(crate) fn has_generated_shape(&self) -> bool {
+        self.id.len() == ROOM_ID_LEN
+            && self.token.len() == ROOM_TOKEN_LEN
+            && self.id.bytes().all(|b| ROOM_ALPHABET.contains(&b))
+            && self.token.bytes().all(|b| ROOM_ALPHABET.contains(&b))
     }
 }
 
@@ -66,9 +84,8 @@ impl std::fmt::Debug for Room {
 }
 
 pub fn random_id(n: usize) -> String {
-    const A: &[u8] = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     (0..n)
-        .map(|_| A[rand::random_range(0..A.len())] as char)
+        .map(|_| ROOM_ALPHABET[rand::random_range(0..ROOM_ALPHABET.len())] as char)
         .collect()
 }
 

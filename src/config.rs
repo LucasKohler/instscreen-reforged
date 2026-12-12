@@ -52,8 +52,29 @@ pub struct AppConfig {
     /// Linux: restore token of the last "one window" pick. Unused on Windows.
     pub screencast_window_token: Option<String>,
     /// Fixed room (id + token as one indivisible pair); `None` until one is
-    /// created. Absent in configs written before the field existed.
+    /// created. Absent in configs written before the field existed. A
+    /// malformed pair (mistyped, missing a half, or not generator-shaped)
+    /// also deserializes as `None`, never as an error, so the readable
+    /// preferences around it survive.
+    #[serde(default, deserialize_with = "deserialize_persisted_room")]
     pub room: Option<crate::session::Room>,
+}
+
+/// Deserializer for `AppConfig::room` only: capture just this field as a
+/// `Value` and keep it only when it is a complete generator-shaped pair.
+/// Anything else (null, a string or other wrong type, a missing or
+/// mistyped half, a wrong length or alphabet) becomes `None` instead of
+/// failing the whole config, so readable preferences survive. Absence is
+/// handled by the field's `serde(default)`. A syntax error in the JSON
+/// stream itself still propagates as a parse error.
+fn deserialize_persisted_room<'de, D>(d: D) -> Result<Option<crate::session::Room>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<crate::session::Room>(value)
+        .ok()
+        .filter(crate::session::Room::has_generated_shape))
 }
 
 /// RAII handle owning the local fixed-room lease for one profile.
@@ -682,13 +703,24 @@ mod tests {
 
     #[test]
     fn room_pair_survives_load_save_cycle_in_temp_file() {
-        // Synthetic fixture only: the indivisible room pair plus the settings
-        // around it must come back together after load -> save -> inspect.
+        // The indivisible room pair plus the settings around it must come
+        // back together after load -> save -> inspect. The fixture pair is
+        // drawn from the real generator: only generator-shaped pairs are
+        // legitimate persisted rooms (see the malformed-room regressions
+        // below), so a hand-typed short or hyphenated pair must not be used
+        // here as if it were valid.
         let dir = temp_config_dir("room-fixture");
         let p = dir.join("config.json");
+        let fixture = crate::session::Room::generate();
         std::fs::write(
             &p,
-            r#"{"preset":1,"cursor":false,"viewer_name":"sala-sintetica","room":{"id":"sala-sintetica","token":"token-sintetico"}}"#,
+            serde_json::json!({
+                "preset": 1,
+                "cursor": false,
+                "viewer_name": "sala-sintetica",
+                "room": {"id": fixture.id.as_str(), "token": fixture.token.as_str()},
+            })
+            .to_string(),
         )
         .unwrap();
 
@@ -696,7 +728,7 @@ mod tests {
         assert_eq!(loaded.preset, 1);
         assert!(!loaded.cursor);
         assert_eq!(loaded.viewer_name, "sala-sintetica");
-        let pair = serde_json::json!({"id": "sala-sintetica", "token": "token-sintetico"});
+        let pair = serde_json::json!({"id": fixture.id.as_str(), "token": fixture.token.as_str()});
         let serialized = serde_json::to_value(&loaded).unwrap();
         assert_eq!(serialized["room"], pair, "load must keep the room pair");
 
@@ -1132,5 +1164,356 @@ mod tests {
         assert_eq!(next.room, rotated);
         drop(next);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Persisted-room validation regressions (tests first) ---
+    //
+    // A persisted room is only ever written by Room::generate (10-char id,
+    // 22-char token, generator alphabet). parse_with_migration must drop a
+    // malformed pair whole (never one half), keep the readable preferences
+    // around it, and leave acquisition to mint a fresh valid pair. Dropping
+    // at parse is what stops the malformed pair from becoming an emitted
+    // invite (RelayConfig::link) or signaling material (topics, keys, and
+    // admission derived from its token) anywhere downstream. This is
+    // host-side only: viewer::parse_link accepting legacy external links
+    // (short room/token spellings) is an independent contract and must not
+    // be tightened along with it.
+
+    fn persisted_room_json(id: &str, token: &str) -> String {
+        serde_json::json!({
+            "preset": 1,
+            "cursor": false,
+            "viewer_name": "sala-sintetica",
+            "max_viewers": 3,
+            "room": {"id": id, "token": token},
+        })
+        .to_string()
+    }
+
+    fn assert_synthetic_prefs(cfg: &AppConfig) {
+        assert_eq!(cfg.preset, 1);
+        assert!(!cfg.cursor);
+        assert_eq!(cfg.viewer_name, "sala-sintetica");
+        assert_eq!(cfg.max_viewers, 3);
+    }
+
+    fn with_first(s: &str, c: char) -> String {
+        // Generated ids/tokens are ASCII, so byte index 1 is a char boundary.
+        format!("{c}{}", &s[1..])
+    }
+
+    #[test]
+    fn malformed_persisted_room_is_dropped_but_readable_preferences_survive() {
+        let valid = crate::session::Room::generate();
+        assert_generated_room_shape(&valid);
+        let cases: Vec<(&str, String, String)> = vec![
+            // Empty halves: the pair is indivisible, so either half empty
+            // (or both) invalidates the whole room.
+            ("empty id", String::new(), valid.token.clone()),
+            ("empty token", valid.id.clone(), String::new()),
+            ("empty id and token", String::new(), String::new()),
+            // Characters that break or ambiguify the canonical invite
+            // (`instscreen://sala/<id>#t=<token>`): viewer::parse_link
+            // rejects or truncates every one of these spellings.
+            (
+                "id with slash",
+                with_first(&valid.id, '/'),
+                valid.token.clone(),
+            ),
+            (
+                "id with question mark",
+                with_first(&valid.id, '?'),
+                valid.token.clone(),
+            ),
+            (
+                "id with hash",
+                with_first(&valid.id, '#'),
+                valid.token.clone(),
+            ),
+            (
+                "id with whitespace",
+                with_first(&valid.id, ' '),
+                valid.token.clone(),
+            ),
+            (
+                "id with control",
+                with_first(&valid.id, '\n'),
+                valid.token.clone(),
+            ),
+            (
+                "token with hash",
+                valid.id.clone(),
+                with_first(&valid.token, '#'),
+            ),
+            (
+                "token with ampersand",
+                valid.id.clone(),
+                with_first(&valid.token, '&'),
+            ),
+            (
+                "token with whitespace",
+                valid.id.clone(),
+                with_first(&valid.token, ' '),
+            ),
+            (
+                "token with control",
+                valid.id.clone(),
+                with_first(&valid.token, '\n'),
+            ),
+            // Outside the generator contract for a persisted format, even
+            // when the spelling would still parse as an external link:
+            // wrong lengths, and right-length strings using characters the
+            // generator alphabet never emits (`0` and `-` here).
+            ("short id", "abc".to_string(), valid.token.clone()),
+            ("long id", format!("{}a", valid.id), valid.token.clone()),
+            (
+                "id outside generator alphabet",
+                with_first(&valid.id, '0'),
+                valid.token.clone(),
+            ),
+            (
+                "id hyphen outside generator alphabet",
+                with_first(&valid.id, '-'),
+                valid.token.clone(),
+            ),
+            (
+                "short token",
+                valid.id.clone(),
+                "token-sintetico".to_string(),
+            ),
+            ("long token", valid.id.clone(), format!("{}a", valid.token)),
+            (
+                "token char outside generator alphabet",
+                valid.id.clone(),
+                with_first(&valid.token, '0'),
+            ),
+            (
+                "token hyphen outside generator alphabet",
+                valid.id.clone(),
+                with_first(&valid.token, '-'),
+            ),
+        ];
+        for (label, id, token) in cases {
+            let json = persisted_room_json(&id, &token);
+            let (cfg, _migrated) =
+                AppConfig::parse_with_migration(&json).expect("readable config must parse");
+            assert_synthetic_prefs(&cfg);
+            assert!(
+                cfg.room.is_none(),
+                "{label}: malformed persisted room must be dropped whole"
+            );
+            assert!(
+                serde_json::to_value(&cfg).unwrap()["room"].is_null(),
+                "{label}: dropped room must not be re-serialized as a pair"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_persisted_room_never_becomes_invite_or_signaling_material() {
+        let valid = crate::session::Room::generate();
+        let cases: Vec<(&str, crate::session::Room)> = vec![
+            (
+                "empty token",
+                crate::session::Room {
+                    id: valid.id.clone(),
+                    token: String::new(),
+                },
+            ),
+            (
+                "invite-incompatible id",
+                crate::session::Room {
+                    id: with_first(&valid.id, '/'),
+                    token: valid.token.clone(),
+                },
+            ),
+            (
+                "token outside generator contract",
+                crate::session::Room {
+                    id: valid.id.clone(),
+                    token: "token-sintetico".to_string(),
+                },
+            ),
+            (
+                "token char outside generator alphabet",
+                crate::session::Room {
+                    id: valid.id.clone(),
+                    token: with_first(&valid.token, '0'),
+                },
+            ),
+        ];
+        for (label, malformed) in cases {
+            let dir = temp_config_dir("malformed-room-share");
+            let p = dir.join("config.json");
+            std::fs::write(&p, persisted_room_json(&malformed.id, &malformed.token)).unwrap();
+
+            let mut cfg = AppConfig::load_from(&p);
+            assert_synthetic_prefs(&cfg);
+            assert!(
+                cfg.room.is_none(),
+                "{label}: malformed pair must not survive load"
+            );
+
+            // Asking to share mints and persists a fresh generator pair
+            // instead of reusing, emitting, or signaling with the bad one.
+            let acquisition = cfg.acquire_room_for_share_at(&p).unwrap();
+            assert!(acquisition.is_fixed(), "{label}: free lease must be taken");
+            assert_generated_room_shape(&acquisition.room);
+            assert!(
+                acquisition.room != malformed,
+                "{label}: share must not reuse the malformed pair"
+            );
+            assert_eq!(cfg.room, Some(acquisition.room.clone()));
+
+            let link = crate::relay::RelayConfig::default().link(&acquisition.room);
+            match crate::viewer::parse_link(&link) {
+                Ok(crate::viewer::Link::Internet { room, token }) => {
+                    assert_eq!(room, acquisition.room.id);
+                    assert!(
+                        crate::signal::token_eq(&token, &acquisition.room.token),
+                        "{label}: emitted invite must carry the generated pair intact"
+                    );
+                }
+                _ => panic!("{label}: emitted invite must parse as a canonical link"),
+            }
+
+            // Signaling admission is held by the generated token only: the
+            // malformed token is not a credential for the new room.
+            {
+                let hub = crate::rtc::Hub::new(4000, 0, 5, std::sync::Arc::new(|| {}));
+                let ask = |presented: &str| {
+                    let body = serde_json::json!({
+                        "sdp": "v=0",
+                        "name": "Convidado",
+                        "t": presented,
+                    })
+                    .to_string();
+                    crate::signal::handle_offer(
+                        &hub,
+                        &acquisition.room.token,
+                        &body,
+                        crate::rtc::OfferRoute::Mqtt,
+                    )
+                };
+                let (code, resp) = ask(&malformed.token);
+                assert_eq!(code, 403, "{label}: malformed token must be denied: {resp}");
+                let (code, resp) = ask(&acquisition.room.token);
+                assert_eq!(
+                    code, 409,
+                    "{label}: generated token must pass admission: {resp}"
+                );
+            }
+            let generated = acquisition.room.clone();
+            drop(acquisition);
+
+            assert_eq!(
+                AppConfig::load_from(&p).room,
+                Some(generated.clone()),
+                "{label}: generated pair must be persisted"
+            );
+            let mut reloaded = AppConfig::load_from(&p);
+            let again = reloaded.acquire_room_for_share_at(&p).unwrap();
+            assert!(again.is_fixed(), "{label}: released lease must be retaken");
+            assert_eq!(again.room, generated);
+            drop(again);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn valid_persisted_room_is_preserved_across_loads_and_shares() {
+        let valid = crate::session::Room::generate();
+        assert_generated_room_shape(&valid);
+        let dir = temp_config_dir("valid-room-preserved");
+        let p = dir.join("config.json");
+        std::fs::write(&p, persisted_room_json(&valid.id, &valid.token)).unwrap();
+
+        let mut cfg = AppConfig::load_from(&p);
+        assert_synthetic_prefs(&cfg);
+        assert_eq!(cfg.room, Some(valid.clone()));
+
+        let first = cfg.acquire_room_for_share_at(&p).unwrap();
+        assert!(first.is_fixed());
+        assert_eq!(first.room, valid);
+        let first_link = crate::relay::RelayConfig::default().link(&first.room);
+        drop(first);
+
+        let mut reloaded = AppConfig::load_from(&p);
+        assert_eq!(reloaded.room, Some(valid.clone()));
+        let second = reloaded.acquire_room_for_share_at(&p).unwrap();
+        assert!(second.is_fixed());
+        assert_eq!(second.room, valid);
+        assert_eq!(
+            crate::relay::RelayConfig::default().link(&second.room),
+            first_link,
+            "valid persisted room must emit the same invite on every share"
+        );
+        drop(second);
+
+        // A plain save from a loaded instance keeps the valid pair too.
+        let mut saving = AppConfig::load_from(&p);
+        saving.viewer_name = "preferencia-sintetica".into();
+        saving.save_to(&p);
+        let after_save = AppConfig::load_from(&p);
+        assert_eq!(after_save.room, Some(valid.clone()));
+        assert_eq!(after_save.viewer_name, "preferencia-sintetica");
+
+        // Independent migration contract: tightening what the host persists
+        // must not tighten what the viewer accepts from external senders.
+        // Legacy spellings with short room/token still parse as Internet.
+        for legacy in [
+            "instscreen://#s=room1&t=tok",
+            "https://instscreen.com.br/#s=room1&t=tok",
+        ] {
+            match crate::viewer::parse_link(legacy) {
+                Ok(crate::viewer::Link::Internet { room, token }) => {
+                    assert_eq!(room, "room1");
+                    assert_eq!(token, "tok");
+                }
+                _ => panic!("legacy external viewer link must still parse: {legacy}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_room_absent_or_structurally_malformed_is_none_with_preferences() {
+        let valid = crate::session::Room::generate();
+        let absent = serde_json::json!({
+            "preset": 1,
+            "cursor": false,
+            "viewer_name": "sala-sintetica",
+            "max_viewers": 3,
+        });
+        let mut null_room = absent.clone();
+        null_room["room"] = serde_json::Value::Null;
+        let mut string_room = absent.clone();
+        string_room["room"] = serde_json::json!("sala-sintetica");
+        let mut missing_token = absent.clone();
+        missing_token["room"] = serde_json::json!({"id": valid.id.as_str()});
+        let mut missing_id = absent.clone();
+        missing_id["room"] = serde_json::json!({"token": valid.token.as_str()});
+        let mut bad_id = absent.clone();
+        bad_id["room"] = serde_json::json!({"id": 123, "token": valid.token.as_str()});
+        let mut bad_token = absent.clone();
+        bad_token["room"] = serde_json::json!({"id": valid.id.as_str(), "token": 123});
+        let cases = [
+            ("absent", absent),
+            ("null", null_room),
+            ("string", string_room),
+            ("missing token", missing_token),
+            ("missing id", missing_id),
+            ("id wrong type", bad_id),
+            ("token wrong type", bad_token),
+        ];
+        for (label, value) in cases {
+            let (cfg, _migrated) = AppConfig::parse_with_migration(&value.to_string())
+                .expect("readable config must parse");
+            assert_synthetic_prefs(&cfg);
+            assert!(
+                cfg.room.is_none(),
+                "{label}: absent or malformed room must be None"
+            );
+        }
     }
 }
