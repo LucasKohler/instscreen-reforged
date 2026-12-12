@@ -167,6 +167,26 @@ struct Peer {
 /// Callbacks from peers back into the session (keyframe requests).
 pub type KeyframeFn = Arc<dyn Fn() + Send + Sync>;
 
+/// How an offer reached the host (answerer) or was generated (native viewer):
+/// the route alone selects the ICE gathering policy, never the SDP or token.
+/// LAN HTTP is same-network, so server-reflexive candidates can only add the
+/// ~1.5 s STUN wait (2.3); MQTT may cross networks/NAT, so reflexive
+/// gathering stays on there when eligible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfferRoute {
+    /// Offer posted to the host's HTTP LAN endpoint (`POST /offer`).
+    LanHttp,
+    /// Offer carried by the MQTT brokers (fixed room or ephemeral invite).
+    Mqtt,
+}
+
+impl OfferRoute {
+    /// Whether this route attempts STUN to learn server-reflexive candidates.
+    pub(crate) fn collects_reflexive_candidates(self) -> bool {
+        matches!(self, OfferRoute::Mqtt)
+    }
+}
+
 pub struct Hub {
     peers: Mutex<Vec<Peer>>,
     /// Lock-free peer count so 60 fps video and 50 Hz audio skip locking/allocating with 0 viewers.
@@ -395,7 +415,14 @@ impl Hub {
     }
 
     /// Takes a browser SDP offer (JSON `{type, sdp}`), returns the answer JSON. Spawns the peer.
-    pub fn accept_offer(self: &Arc<Self>, offer_json: &str, name: &str) -> Result<String> {
+    /// `route` is how the offer arrived (HTTP LAN vs MQTT brokers) and selects
+    /// reflexive gathering for the answer (see `OfferRoute`).
+    pub fn accept_offer(
+        self: &Arc<Self>,
+        offer_json: &str,
+        name: &str,
+        route: OfferRoute,
+    ) -> Result<String> {
         let clean = clean_name(name);
         if has_name(&self.banned.lock().unwrap(), &clean) {
             bail!("Quem transmite removeu ou recusou você nesta transmissão.");
@@ -426,7 +453,7 @@ impl Hub {
         add_h264_high_4_2(&mut rtc_cfg);
         let mut rtc = rtc_cfg.build(Instant::now());
 
-        let sockets = gather_candidates(&mut rtc)?;
+        let sockets = gather_candidates(&mut rtc, route)?;
         let answer = rtc
             .sdp_api()
             .accept_offer(offer)
@@ -501,27 +528,53 @@ impl Hub {
     }
 }
 
-/// Binds one socket per usable interface and adds host + server-reflexive candidates to `rtc`.
+/// Binds one socket per usable interface and adds host candidates (plus
+/// server-reflexive ones when `route` collects them) to `rtc`.
 /// Shared by the host (answerer) and the native viewer (offerer).
-pub fn gather_candidates(rtc: &mut Rtc) -> Result<Vec<UdpSocket>> {
+pub fn gather_candidates(rtc: &mut Rtc, route: OfferRoute) -> Result<Vec<UdpSocket>> {
     let sockets = bind_sockets()?;
-    // STUN all usable sockets in parallel (returns on first reply; max 1500 ms).
-    // IPv4 learns the NAT/CGNAT mapping; IPv6 discovers NAT66/NPTv6 mappings if present.
-    let srflx: Vec<Option<SocketAddr>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = sockets
-            .iter()
-            .map(|s| {
-                sc.spawn(move || {
-                    let local = s.local_addr().ok()?;
-                    if local.is_ipv4() && !is_private_or_cgnat(local.ip()).0 {
-                        return None;
-                    }
-                    crate::stun::public_addr(s, Duration::from_millis(1500)).filter(|p| *p != local)
+    add_local_candidates(rtc, &sockets, route, &|sock, timeout| {
+        crate::stun::public_addr(sock, timeout)
+    })?;
+    Ok(sockets)
+}
+
+/// Adds a host candidate for every socket and, only on routes that collect
+/// reflexive candidates (`OfferRoute::collects_reflexive_candidates`), a
+/// server-reflexive one from `lookup`. The lookup is injected so tests can
+/// count attempts deterministically instead of depending on a public STUN
+/// server answering. STUN runs on all usable sockets in parallel (returns
+/// on first reply; max 1500 ms) with the pre-2.3 eligibility rule intact:
+/// IPv4 learns the NAT/CGNAT mapping, IPv6 discovers NAT66/NPTv6 mappings,
+/// and an already-public IPv4 address skips the lookup.
+fn add_local_candidates<F>(
+    rtc: &mut Rtc,
+    sockets: &[UdpSocket],
+    route: OfferRoute,
+    lookup: &F,
+) -> Result<()>
+where
+    F: Fn(&UdpSocket, Duration) -> Option<SocketAddr> + Sync,
+{
+    let srflx: Vec<Option<SocketAddr>> = if route.collects_reflexive_candidates() {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = sockets
+                .iter()
+                .map(|s| {
+                    sc.spawn(move || {
+                        let local = s.local_addr().ok()?;
+                        if local.is_ipv4() && !is_private_or_cgnat(local.ip()).0 {
+                            return None;
+                        }
+                        lookup(s, Duration::from_millis(1500)).filter(|p| *p != local)
+                    })
                 })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().ok().flatten()).collect()
-    });
+                .collect();
+            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+        })
+    } else {
+        vec![None; sockets.len()]
+    };
     for (s, public) in sockets.iter().zip(srflx) {
         let local = s.local_addr()?;
         if let Ok(c) = Candidate::host(local, "udp") {
@@ -533,7 +586,7 @@ pub fn gather_candidates(rtc: &mut Rtc) -> Result<Vec<UdpSocket>> {
             rtc.add_local_candidate(c);
         }
     }
-    Ok(sockets)
+    Ok(())
 }
 
 /// One reader thread per socket; `on_packet(data, source, dest)` returning false stops it.
@@ -1220,6 +1273,69 @@ mod tests {
         assert_eq!(clean_name("a\u{7}b"), "ab");
         assert_eq!(clean_name(&"x".repeat(50)).len(), 24);
     }
+    /// Regression (2.3 LAN/STUN): the route that carried the offer decides
+    /// whether reflexive gathering is even attempted. LAN HTTP is same-
+    /// network, so its offer/answer must use host candidates only and never
+    /// pay the ~1.5 s STUN wait; MQTT may cross networks, so it must still
+    /// attempt the lookup per eligible socket. The lookup is injected and
+    /// counted, so the attempt itself is observed deterministically -- no
+    /// public STUN server, no timing threshold, no real interface needed
+    /// (loopback sockets stand in for the bound per-interface ones).
+    #[test]
+    fn lan_http_skips_stun_attempt_but_mqtt_collects_reflexive() {
+        // One loopback socket per family that this host can bind; loopback
+        // counts as private, so every socket is STUN-eligible on MQTT.
+        let mut sockets = vec![UdpSocket::bind(("127.0.0.1", 0)).unwrap()];
+        if let Ok(s6) = UdpSocket::bind(("::1", 0)) {
+            sockets.push(s6);
+        }
+        let n_sockets = sockets.len();
+        for (route, expect_attempts, expect_srflx) in [
+            (OfferRoute::LanHttp, 0usize, false),
+            (OfferRoute::Mqtt, n_sockets, true),
+        ] {
+            let calls = AtomicUsize::new(0);
+            let lookup = |s: &UdpSocket, _timeout: Duration| {
+                calls.fetch_add(1, Relaxed);
+                // Synthetic public mapping (TEST-NET ranges): the family
+                // follows the socket, exactly like a STUN answer would.
+                let local = s.local_addr().ok()?;
+                Some(if local.is_ipv6() {
+                    "[2001:db8::1]:54321".parse().ok()?
+                } else {
+                    "203.0.113.9:54321".parse().ok()?
+                })
+            };
+            let mut rtc = RtcConfig::new()
+                .clear_codecs()
+                .enable_h264(true)
+                .build(Instant::now());
+            add_local_candidates(&mut rtc, &sockets, route, &lookup).unwrap();
+            assert_eq!(
+                calls.load(Relaxed),
+                expect_attempts,
+                "{route:?}: STUN attempts"
+            );
+            let mut api = rtc.sdp_api();
+            api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            let (offer, _pending) = api.apply().expect("offer");
+            let sdp = serde_json::to_string(&offer).unwrap();
+            // Local (host) collection is preserved on both routes.
+            assert!(
+                sdp.contains("typ host") && sdp.contains("127.0.0.1"),
+                "{route:?}: host candidate missing: {sdp}"
+            );
+            assert_eq!(
+                sdp.contains("typ srflx"),
+                expect_srflx,
+                "{route:?}: reflexive candidate presence: {sdp}"
+            );
+            if expect_srflx {
+                assert!(sdp.contains("203.0.113.9"), "{route:?}: {sdp}");
+            }
+        }
+    }
+
     #[test]
     fn udp_tune_and_qpc_monotonic() {
         let s = UdpSocket::bind(("127.0.0.1", 0)).unwrap();

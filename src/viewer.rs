@@ -99,6 +99,17 @@ pub fn parse_link(s: &str) -> Result<Link> {
     Ok(Link::Lan { addr, token })
 }
 
+/// Gathering route for the offer this link generates: a LAN HTTP link is
+/// same-network (host candidates only, no STUN wait); an Internet link goes
+/// through the MQTT brokers and may cross networks, so it keeps reflexive
+/// gathering (`crate::rtc::OfferRoute`).
+fn offer_route(link: &Link) -> crate::rtc::OfferRoute {
+    match link {
+        Link::Lan { .. } => crate::rtc::OfferRoute::LanHttp,
+        Link::Internet { .. } => crate::rtc::OfferRoute::Mqtt,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
     Connecting(String),
@@ -653,7 +664,7 @@ fn session_inner(
     // Offer the High 4.2 the host encoders emit (its answer keeps 64002a).
     crate::rtc::add_h264_high_4_2(&mut rtc_cfg);
     let mut rtc = rtc_cfg.build(Instant::now());
-    let sockets = crate::rtc::gather_candidates(&mut rtc).map_err(sig)?;
+    let sockets = crate::rtc::gather_candidates(&mut rtc, offer_route(link)).map_err(sig)?;
     let local_v6 = sockets
         .iter()
         .any(|s| s.local_addr().is_ok_and(|a| a.is_ipv6()));
@@ -1428,6 +1439,30 @@ mod tests {
                 token: "tok".into()
             }
         );
+    }
+
+    #[test]
+    fn link_route_selects_lan_http_vs_mqtt_gathering() {
+        // The link that generates the offer selects the gathering route: LAN
+        // HTTP skips STUN (2.3), MQTT (fixed room or ephemeral invite, any
+        // accepted link spelling) keeps reflexive collection. Together with
+        // rtc::tests::lan_http_skips_stun_attempt_but_mqtt_collects_reflexive
+        // this pins both ends of the LAN path and the untouched MQTT path.
+        assert_eq!(
+            offer_route(&parse_link(" http://192.168.0.5:8787/#t=abc ").unwrap()),
+            crate::rtc::OfferRoute::LanHttp
+        );
+        for spelling in [
+            "instscreen://sala/room1#t=tok",
+            "instscreen://#s=room1&t=tok",
+            "https://instscreen.com.br/#s=room1&t=tok",
+        ] {
+            assert_eq!(
+                offer_route(&parse_link(spelling).unwrap()),
+                crate::rtc::OfferRoute::Mqtt,
+                "{spelling}"
+            );
+        }
     }
 
     #[test]

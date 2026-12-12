@@ -498,7 +498,8 @@ proptest! {
         let hub = std::sync::Arc::new(Hub::new(6000, 4, 0, std::sync::Arc::new(|| {})));
         // Valid JSON shape with wrong token -> strictly 403.
         let req_json = serde_json::json!({ "t": sent_token, "sdp": "v=0", "name": "Alice" }).to_string();
-        let (code, resp) = crate::signal::handle_offer(&hub, &real_token, &req_json);
+        let (code, resp) =
+            crate::signal::handle_offer(&hub, &real_token, &req_json, crate::rtc::OfferRoute::Mqtt);
         if sent_token != real_token {
             prop_assert_eq!(code, 403);
         } else {
@@ -507,7 +508,12 @@ proptest! {
         prop_assert!(serde_json::from_str::<serde_json::Value>(&resp).is_ok());
 
         // Arbitrary fuzzed body never panics and returns valid JSON.
-        let (fcode, fresp) = crate::signal::handle_offer(&hub, &real_token, &fuzz_body);
+        let (fcode, fresp) = crate::signal::handle_offer(
+            &hub,
+            &real_token,
+            &fuzz_body,
+            crate::rtc::OfferRoute::Mqtt,
+        );
         prop_assert!(fcode >= 400);
         prop_assert!(serde_json::from_str::<serde_json::Value>(&fresp).is_ok());
     }

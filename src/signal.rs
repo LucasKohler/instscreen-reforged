@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::rtc::Hub;
+use crate::rtc::{Hub, OfferRoute};
 
 pub use crate::relay::{Relay, RelayConfig};
 
@@ -37,7 +37,10 @@ pub fn token_eq(a: &str, b: &str) -> bool {
 }
 
 /// Handles one signaling request (shared by HTTP and relay). Returns (status, json).
-pub fn handle_offer(hub: &Arc<Hub>, token: &str, body: &str) -> (u16, String) {
+/// `route` is the transport that delivered this request (HTTP LAN vs MQTT
+/// brokers), passed explicitly by the caller: it selects reflexive gathering
+/// for the answer and is never inferred from the SDP or token.
+pub fn handle_offer(hub: &Arc<Hub>, token: &str, body: &str, route: OfferRoute) -> (u16, String) {
     let req: OfferReq = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(_) => return (400, r#"{"error":"pedido inválido"}"#.into()),
@@ -52,7 +55,7 @@ pub fn handle_offer(hub: &Arc<Hub>, token: &str, body: &str) -> (u16, String) {
     if let Some(wait) = hub.knock(&req.name) {
         return (200, serde_json::json!({ "wait": wait }).to_string());
     }
-    match hub.accept_offer(&req.sdp.to_string(), &req.name) {
+    match hub.accept_offer(&req.sdp.to_string(), &req.name, route) {
         Ok(answer) => (200, format!(r#"{{"answer":{answer}}}"#)),
         Err(e) => (
             409,
@@ -118,7 +121,8 @@ impl HttpServer {
                                     {
                                         (400, "{}".into(), "application/json")
                                     } else {
-                                        let (s, b) = handle_offer(&hub, &token, &body);
+                                        let (s, b) =
+                                            handle_offer(&hub, &token, &body, OfferRoute::LanHttp);
                                         (s, b, "application/json")
                                     }
                                 }
@@ -186,7 +190,8 @@ mod tests {
         let ask = |name: &str| {
             let body =
                 serde_json::json!({ "sdp": {"type":"offer","sdp":"x"}, "name": name, "t": "tok" });
-            let (_, r) = super::handle_offer(&hub, "tok", &body.to_string());
+            let (_, r) =
+                super::handle_offer(&hub, "tok", &body.to_string(), super::OfferRoute::Mqtt);
             serde_json::from_str::<serde_json::Value>(&r).unwrap()
         };
         // Public: straight to the offer (this junk one fails there, not at the door).

@@ -872,7 +872,14 @@ impl App {
                 );
                 let handler = via_owner.then(|| {
                     let (hub, token) = (s.hub.clone(), s.room.token.clone());
-                    Arc::new(move |body: &str| crate::signal::handle_offer(&hub, &token, body))
+                    Arc::new(move |body: &str| {
+                        crate::signal::handle_offer(
+                            &hub,
+                            &token,
+                            body,
+                            crate::rtc::OfferRoute::Mqtt,
+                        )
+                    })
                 });
                 s.hub.set_private(self.cfg.private_stream);
                 self.hist.clear();

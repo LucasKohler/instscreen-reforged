@@ -210,7 +210,9 @@ impl Session {
             Some(rc) if owner_connected.is_some() => (None, Some(rc.link(&room))),
             Some(rc) => match crate::signal::Relay::start(rc.clone(), &room, {
                 let (hub, token) = (hub.clone(), room.token.clone());
-                Arc::new(move |body: &str| crate::signal::handle_offer(&hub, &token, body))
+                Arc::new(move |body: &str| {
+                    crate::signal::handle_offer(&hub, &token, body, crate::rtc::OfferRoute::Mqtt)
+                })
             }) {
                 Ok(r) => (Some(r), Some(rc.link(&room))),
                 Err(e) => {
@@ -537,7 +539,12 @@ mod room_rotation_tests {
         let hub = crate::rtc::Hub::new(4000, 0, 5, Arc::new(|| {}));
         let ask = |t: &str| {
             let body = serde_json::json!({ "sdp": "v=0", "name": "Convidado", "t": t }).to_string();
-            crate::signal::handle_offer(&hub, "token-novo-sintetico", &body)
+            crate::signal::handle_offer(
+                &hub,
+                "token-novo-sintetico",
+                &body,
+                crate::rtc::OfferRoute::Mqtt,
+            )
         };
         let (code, resp) = ask("token-anterior-sintetico");
         assert_eq!(code, 403, "previous token must be denied: {resp}");

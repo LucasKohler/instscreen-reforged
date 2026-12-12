@@ -867,7 +867,7 @@ mod tests {
                 "t": presented,
             })
             .to_string();
-            crate::signal::handle_offer(&hub, &rotated.token, &body)
+            crate::signal::handle_offer(&hub, &rotated.token, &body, crate::rtc::OfferRoute::Mqtt)
         };
         let (code, resp) = ask(&original.token);
         assert_eq!(code, 403, "previous token must be denied: {resp}");
@@ -1059,7 +1059,7 @@ mod tests {
                 "t": presented,
             })
             .to_string();
-            crate::signal::handle_offer(&hub, &rotated.token, &body)
+            crate::signal::handle_offer(&hub, &rotated.token, &body, crate::rtc::OfferRoute::Mqtt)
         };
         let (code, resp) = ask(&old.token);
         assert_eq!(code, 403, "previous token must be denied: {resp}");
