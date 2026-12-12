@@ -1,0 +1,18 @@
+# Tasks
+
+Cada grupo cabe em um lote de até cinco tarefas. As decisões em aberto ficam no [proposal.md](proposal.md#perguntas-em-aberto) e precisam ser resolvidas antes das tarefas que delas dependem.
+
+Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e `just clippy-windows`, API pública igual nos gêmeos Windows/Linux e Linux sem GTK/libappindicator. `[worker]` indica o worker da tabela vigente. Os validadores de cenário seguem a [spec](specs/adaptacao-por-espectador/spec.md).
+
+## 1. Duas camadas e controle por peer
+
+- [ ] 1.1 [worker] ALVOS — `encoder.rs`, `pipeline.rs`, `session.rs`, `media/` e gêmeos. Derivar 1080p60 e 720p30 da mesma captura e oferecer fallback em software de 720p30 quando faltar encoder de GPU. Verificar resoluções/fps e estado consumido pela tela 1.2. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [ ] 1.2 [worker] ALVOS — `rtc.rs`, `signal.rs`, `session.rs` e `viewer.rs`. Ativar estimativa TWCC, pacer e NACK/RTX; selecionar a camada por peer e trocar no quadro-chave preservando dedupe e descarte por peer. Testar queda de banda isolada. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [ ] 1.3 [worker] ALVOS — `rtc.rs`, `session.rs` e `stats.rs`. Aplicar orçamento de ~70% do upload e colocar novo peer em 720p30 quando só houver capacidade para a baixa. Testar que sessões existentes mantêm a camada. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [ ] 1.4 [worker] ALVOS — `viewer.rs`, `stats.rs` e decoders gêmeos. Medir tempo de decode, pedir baixa acima do orçamento aproximado de 14 ms/quadro e recuperar com folga/histerese acordadas. Testar com carga e sem oscilar. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+
+## 2. Aceite de rede e hardware
+
+- [ ] 2.1 [codex] ALVOS — Sessão nativa Windows e Linux. Exercitar banda reduzida para um espectador e PC fraco; registrar 1080p60 dos demais, 720p30 nos casos definidos e perfil software sem encoder de GPU. VALIDADOR — Cenários de integração do spec e evidências dos resultados.
+
+Próximo passo: sessão nova de Codex neste worktree, pedindo: aplicar etapa-2-mini-sfu.

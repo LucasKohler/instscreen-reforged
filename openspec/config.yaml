@@ -18,10 +18,10 @@ rules:
   design:
     - Em repositório grande ou legado, comece com um mapa de contexto (arquivos, dependências, riscos) antes das decisões.
   tasks:
-    - "Delegar por padrão: toda tarefa de código (produção, testes, fixtures, CI) é [opencode]. [codex]/[claude] só em tarefa de verificação (conferir cobertura, rodar a suíte completa, auditar), nunca de código."
-    - "Toda tarefa [opencode] cita ALVOS, VALIDADOR e REF, TESTES ou o esqueleto/cenários que o worker deve seguir. Decisões de arquitetura ou regra ambígua ficam escritas na tarefa ou no design.md, não reservam a tarefa ao orquestrador."
-    - "Área sensível (autenticação, dinheiro, integridade de dados): duas tarefas [opencode], uma que escreve os testes a partir dos cenários do spec e outra que implementa sem alterar esses testes."
-    - "Meta: 80% ou mais das tarefas [opencode]."
+    - "Delegar por padrão: toda tarefa de código (produção, testes, fixtures, CI) é [worker]. [codex]/[claude] só em tarefa de verificação (conferir cobertura, rodar a suíte completa, auditar), nunca de código."
+    - "Toda tarefa [worker] cita ALVOS, VALIDADOR e REF, TESTES ou o esqueleto/cenários que o worker deve seguir. Decisões de arquitetura ou regra ambígua ficam escritas na tarefa ou no design.md, não reservam a tarefa ao orquestrador."
+    - "Área sensível (autenticação, dinheiro, integridade de dados): duas tarefas [worker], uma que escreve os testes a partir dos cenários do spec e outra que implementa sem alterar esses testes."
+    - "Meta: 80% ou mais das tarefas [worker]."
     - "Por último, confira se a linha `Orquestrador:` do proposal.md bate com a tabela Modelos padrão do ~/eng-home/AGENTS.md e corrija se não bater. Termine o tasks.md com a linha `Próximo passo: sessão nova de <Orquestrador> neste worktree, pedindo: aplicar <change>.`"
 
 operations:
