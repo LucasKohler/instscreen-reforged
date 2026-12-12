@@ -391,6 +391,10 @@ impl SoftDecoder {
                     metrics.note_frame(
                         false,
                         TransferTimings {
+                            // Software decodes straight into a memory buffer: no
+                            // separate download is timed, so this zero is a
+                            // placeholder (the snapshot labels it Unavailable
+                            // from the MfSoftware backend), not a free transfer.
                             download: Duration::ZERO,
                             plane_copy,
                         },
@@ -879,6 +883,8 @@ mod tests {
             assert!(!snap.accelerated_proven);
             assert!(!snap.is_accelerated(), "software is never GPU");
             assert!(snap.backend.is_software());
+            // No picture yet: no download measured, origin unavailable.
+            assert_eq!(snap.download_origin, DownloadOrigin::Unavailable);
         }
     }
 
@@ -1135,7 +1141,7 @@ mod tests {
         let snap = dec.metrics();
         eprintln!(
             "[dxva-smoke] backend={} attempted={:?} proven={} frames={} accel={} sw={} \
-             fallbacks={} download_p95={:?} copy_p95={:?} transfer_p95={:?} sizes={:?}",
+             fallbacks={} download_origin={:?} download_p95={:?} copy_p95={:?} transfer_p95={:?} sizes={:?}",
             snap.backend.display_name(),
             snap.attempted,
             snap.accelerated_proven,
@@ -1143,6 +1149,7 @@ mod tests {
             snap.accelerated_frames,
             snap.software_frames,
             snap.fallbacks,
+            snap.download_origin,
             snap.download_p95,
             snap.copy_p95,
             snap.transfer_p95,
@@ -1160,6 +1167,9 @@ mod tests {
                 snap.fallbacks >= 1,
                 "tentativa DXVA terminou em software sem fallback registrado"
             );
+            // Software samples carry no timed download; the retained zero must
+            // not be read as a measured GPU->RAM transfer of any backend.
+            assert_eq!(snap.download_origin, DownloadOrigin::Unavailable);
         } else {
             assert!(
                 snap.accelerated_proven,
@@ -1167,6 +1177,8 @@ mod tests {
             );
             assert!(snap.is_accelerated());
             assert!(snap.accelerated_frames > 0);
+            // DXVA downloads really are the staging GPU->RAM leg.
+            assert_eq!(snap.download_origin, DownloadOrigin::GpuToRam);
         }
     }
 }

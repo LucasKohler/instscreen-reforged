@@ -143,13 +143,44 @@ pub fn select_backend(
     }
 }
 
+/// What the `download` component of a transfer sample actually timed. The three
+/// production paths measure three different things under the same field name, and
+/// the snapshot labels which one the retained window holds (see
+/// [`DecMetricsSnapshot::download_origin`]):
+///
+/// - [`DownloadOrigin::GpuToRam`]: DXVA only. The `CopySubresourceRegion` from the
+///   GPU surface into a staging texture plus the synchronizing `Map` — the real
+///   GPU->RAM download cost.
+/// - [`DownloadOrigin::RamMapAfterInternalDownload`]: VA-API only. The appsink-side
+///   map (`VideoFrameRef::from_buffer_ref_readable`) of a sample the GStreamer
+///   pipeline already downloaded into system RAM. This does **not** measure the
+///   GPU->RAM download, which happened unmeasured inside the pipeline.
+/// - [`DownloadOrigin::Unavailable`]: software engines decode straight into system
+///   memory, so no separate download exists to time; the same label marks an
+///   empty retained window (no samples yet, or right after a fallback cleared
+///   them). A zero download p95 under this origin means "nothing timed", never
+///   "download proven free".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DownloadOrigin {
+    /// GPU surface copied to a staging texture and mapped (DXVA).
+    GpuToRam,
+    /// Appsink map of a frame already in RAM after the pipeline's internal
+    /// download (VA-API); the GPU->RAM leg is not isolated by this timing.
+    RamMapAfterInternalDownload,
+    /// No separate download timed (software paths, or no retained samples).
+    #[default]
+    Unavailable,
+}
+
 /// How one delivered picture got into system memory, split so the costs stay separable
 /// (2.3 measures them apart; nothing here pre-aggregates them away):
 ///
-/// - `download`: making the decoded surface readable by the CPU — the VA-API/GStreamer
-///   download behind `VideoFrameRef::from_buffer_ref_readable`, or on DXVA the
-///   `CopySubresourceRegion` into the staging texture plus the `Map`. Zero for engines
-///   that decode straight into system memory.
+/// - `download`: making the decoded surface readable by the CPU — on DXVA the
+///   staging `CopySubresourceRegion` plus `Map` (a real GPU->RAM transfer), on
+///   VA-API the appsink RAM map of a sample the pipeline already downloaded
+///   (not the GPU->RAM leg). [`DecMetricsSnapshot`] labels which of the two the
+///   retained window measured via [`DownloadOrigin`]; software feeds a
+///   placeholder zero here, which the snapshot labels `Unavailable`.
 /// - `plane_copy`: the CPU-side copy/interleave of the visible planes into the pooled
 ///   NV12 buffer (respecting stride and crop).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -252,6 +283,7 @@ impl DecMetricsTracker {
             software_frames: self.software_frames,
             fallbacks: self.fallbacks,
             samples: self.samples.len(),
+            download_origin: retained_download_origin(self.backend, &self.samples),
             download_p95: crate::stats::percentile_duration(&downloads, 0.95),
             copy_p95: crate::stats::percentile_duration(&copies, 0.95),
             transfer_p95: crate::stats::percentile_duration(&totals, 0.95),
@@ -275,9 +307,34 @@ pub struct DecMetricsSnapshot {
     pub fallbacks: u32,
     /// Transfer samples currently retained (≤ [`MAX_TRANSFER_SAMPLES`]).
     pub samples: usize,
+    /// What `download_p95` (and the download leg of `transfer_p95`) actually
+    /// timed in the retained window. [`DownloadOrigin::Unavailable`] with a zero
+    /// `download_p95` means no download was timed (software path or empty
+    /// window) — never a proven-free GPU->RAM transfer.
+    pub download_origin: DownloadOrigin,
     pub download_p95: Duration,
     pub copy_p95: Duration,
     pub transfer_p95: Duration,
+}
+
+/// Origin of the retained window, derived from the backend in effect: a tracker
+/// belongs to one decoder, every `note_frame` site is fed by that decoder's
+/// current engine, and `note_fallback` clears the window when the engine
+/// changes — so retained samples always describe the current backend. An empty
+/// window (no picture yet, or just after a fallback) reports `Unavailable`:
+/// nothing was timed, whatever the backend will eventually measure.
+fn retained_download_origin(
+    backend: DecBackend,
+    samples: &VecDeque<TransferSample>,
+) -> DownloadOrigin {
+    if samples.is_empty() {
+        return DownloadOrigin::Unavailable;
+    }
+    match backend {
+        DecBackend::Dxva => DownloadOrigin::GpuToRam,
+        DecBackend::Vaapi => DownloadOrigin::RamMapAfterInternalDownload,
+        DecBackend::OpenH264 | DecBackend::MfSoftware => DownloadOrigin::Unavailable,
+    }
 }
 
 impl DecMetricsSnapshot {
@@ -408,6 +465,10 @@ mod tests {
         assert_eq!(s.copy_p95, us(125));
         assert_eq!(s.transfer_p95, us(375));
         assert!(s.download_p95 > Duration::ZERO);
+        assert_eq!(
+            s.download_origin,
+            DownloadOrigin::RamMapAfterInternalDownload
+        );
     }
 
     #[test]
@@ -455,10 +516,17 @@ mod tests {
             );
         }
         assert_eq!(t.snapshot().download_p95, us(3500));
+        assert_eq!(
+            t.snapshot().download_origin,
+            DownloadOrigin::RamMapAfterInternalDownload
+        );
         t.note_fallback(DecBackend::OpenH264);
         let s = t.snapshot();
         assert_eq!(s.backend, DecBackend::OpenH264);
         assert_eq!(s.samples, 0);
+        // Zero com a janela limpa e "nada medido" (origem indisponivel), nao
+        // download gratuito herdado do caminho VA-API.
+        assert_eq!(s.download_origin, DownloadOrigin::Unavailable);
         assert_eq!(s.download_p95, Duration::ZERO);
         assert_eq!(s.copy_p95, Duration::ZERO);
         assert_eq!(s.transfer_p95, Duration::ZERO);
@@ -472,6 +540,77 @@ mod tests {
         let s = t.snapshot();
         assert_eq!((s.frames, s.software_frames), (21, 1));
         assert_eq!(s.download_p95, Duration::ZERO);
+        // A amostra de software nao herda a origem RAM-map do backend anterior.
+        assert_eq!(s.download_origin, DownloadOrigin::Unavailable);
+        assert_eq!(s.samples, 1);
+    }
+
+    #[test]
+    fn download_origin_follows_the_effective_backend() {
+        // A origem deriva do backend efetivo com amostras retidas: cada
+        // note_frame de producao e alimentado pelo motor que o backend nomeia
+        // e o fallback limpa a janela, entao o rotulo segue o caminho medido.
+        // DXVA: download e a copia staging GPU->RAM + Map.
+        let mut dxva = DecMetricsTracker::new(DecBackend::Dxva, Some(DecBackend::Dxva));
+        // Sem quadros nao ha medicao retida: zero nao prova download gratuito.
+        let s = dxva.snapshot();
+        assert_eq!(s.samples, 0);
+        assert_eq!(s.download_origin, DownloadOrigin::Unavailable);
+        for _ in 0..20 {
+            dxva.note_frame(
+                true,
+                TransferTimings {
+                    download: us(900),
+                    plane_copy: us(100),
+                },
+            );
+        }
+        let s = dxva.snapshot();
+        assert_eq!(s.download_origin, DownloadOrigin::GpuToRam);
+        assert_eq!(s.download_p95, us(900));
+        assert_eq!(s.copy_p95, us(100));
+        assert_eq!(s.transfer_p95, us(1000));
+        // VA-API: o tempo e o map de RAM do appsink; a perna GPU->RAM nao e
+        // isolada, e a origem diz isso em vez de deixar o tempo livre.
+        let mut va = DecMetricsTracker::new(DecBackend::Vaapi, Some(DecBackend::Vaapi));
+        assert_eq!(va.snapshot().download_origin, DownloadOrigin::Unavailable);
+        for _ in 0..20 {
+            va.note_frame(
+                true,
+                TransferTimings {
+                    download: us(40),
+                    plane_copy: us(200),
+                },
+            );
+        }
+        let s = va.snapshot();
+        assert_eq!(
+            s.download_origin,
+            DownloadOrigin::RamMapAfterInternalDownload
+        );
+        assert_eq!(s.download_p95, us(40));
+        assert_eq!(s.transfer_p95, us(240));
+        // Software (os dois motores): sem download separado; o zero e
+        // placeholder rotulado como indisponivel, e copy/transfer seguem
+        // medidos a parte.
+        for backend in [DecBackend::OpenH264, DecBackend::MfSoftware] {
+            let mut sw = DecMetricsTracker::new(backend, None);
+            for _ in 0..20 {
+                sw.note_frame(
+                    false,
+                    TransferTimings {
+                        download: Duration::ZERO,
+                        plane_copy: us(300),
+                    },
+                );
+            }
+            let s = sw.snapshot();
+            assert_eq!(s.backend, backend);
+            assert_eq!(s.download_origin, DownloadOrigin::Unavailable);
+            assert_eq!(s.download_p95, Duration::ZERO);
+            assert_eq!(s.copy_p95, us(300));
+            assert_eq!(s.transfer_p95, us(300));
+        }
     }
 
     #[test]
@@ -480,6 +619,7 @@ mod tests {
         let s = t.snapshot();
         assert_eq!(s.frames, 0);
         assert_eq!(s.samples, 0);
+        assert_eq!(s.download_origin, DownloadOrigin::Unavailable);
         assert_eq!(s.copy_p95, Duration::ZERO);
         assert!(!s.is_accelerated());
         assert!(s.backend.is_software());

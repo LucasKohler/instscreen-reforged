@@ -192,7 +192,9 @@ impl Decoder {
 }
 
 /// openh264 picture -> NV12 in a pooled buffer. The conversion is pure CPU plane work:
-/// download is zero and the timed `i420_to_nv12` run is counted as plane copy.
+/// no separate download is timed (the snapshot derives `Unavailable` from the
+/// OpenH264 backend, so the zero `download` field is a placeholder rather than
+/// a measured free transfer) and the timed `i420_to_nv12` run is plane copy.
 fn soft_to_nv12(pool: &Nv12Pool, pic: &impl YUVSource) -> Result<(Nv12, TransferTimings)> {
     let (w, h) = pic.dimensions();
     let (ys, us, vs) = pic.strides();
@@ -486,8 +488,10 @@ impl VaDecoder {
 /// not isolated by this timing and cannot be isolated without changing the
 /// pipeline (VA-memory caps plus a separate, timed download element) — for
 /// VA-API, `download_p95` therefore reads as map cost after an internal
-/// download, not as the download cost itself. `plane_copy` is the strided
-/// plane copy into the pooled buffer.
+/// download, not as the download cost itself; the snapshot derives the
+/// `RamMapAfterInternalDownload` origin from the Vaapi backend so no consumer
+/// can read it as `GpuToRam`. `plane_copy` is the strided plane copy into the
+/// pooled buffer.
 fn sample_to_nv12(sample: &gst::Sample, pool: &Nv12Pool) -> Result<(Nv12, TransferTimings)> {
     let buf = sample
         .buffer()
@@ -665,6 +669,12 @@ mod tests {
             dec.decode(&au, |f| frames.push(f)).unwrap();
         }
         assert!(!frames.is_empty());
+        // Software frames time no download: the zero p95 is labelled unavailable,
+        // never a measured (free) GPU->RAM transfer.
+        let snap = dec.metrics();
+        assert_eq!(snap.download_origin, DownloadOrigin::Unavailable);
+        assert_eq!(snap.download_p95, Duration::ZERO);
+        assert!(snap.software_frames > 0);
         for f in &frames {
             assert_eq!((f.w, f.h), (64, 48));
             assert_eq!(f.data.len(), (f.stride * f.rows * 3 / 2) as usize);
@@ -706,6 +716,11 @@ mod tests {
         let dec = Decoder::with_override(DecOverride::Software).unwrap();
         assert_eq!(dec.backend(), DecBackend::OpenH264);
         assert_eq!(dec.metrics().attempted, None);
+        assert_eq!(
+            dec.metrics().download_origin,
+            DownloadOrigin::Unavailable,
+            "no picture yet: no download measured"
+        );
     }
 
     #[test]

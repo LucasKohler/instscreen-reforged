@@ -137,6 +137,12 @@ pub struct WatchStats {
     pub decoder_accelerated: bool,
     /// Recent transfer costs (2.2 accounting, 2.3 measures p95 properly): download/
     /// mapping, CPU plane copy and their total, at full `Duration` resolution.
+    /// Read `decode_download_p95` together with `decode_download_origin`: DXVA
+    /// times a real GPU->RAM staging copy, VA-API times an appsink RAM map after
+    /// the pipeline's internal (unmeasured) GPU->RAM download, and software
+    /// times no download at all — there the zero is an unavailable placeholder,
+    /// not proof of a free transfer.
+    pub decode_download_origin: crate::media::decoder::DownloadOrigin,
     pub decode_download_p95: Duration,
     pub decode_copy_p95: Duration,
     pub decode_transfer_p95: Duration,
@@ -1421,6 +1427,7 @@ fn note_decoder_snapshot(
     st.decoder_software_frames = snap.software_frames;
     st.decoder_fallbacks = snap.fallbacks;
     st.decoder_samples = snap.samples;
+    st.decode_download_origin = snap.download_origin;
     st.decode_download_p95 = snap.download_p95;
     st.decode_copy_p95 = snap.copy_p95;
     st.decode_transfer_p95 = snap.transfer_p95;
@@ -1566,6 +1573,46 @@ mod tests {
         assert!(parse_link("instscreen://#s=&t=k").is_err());
         assert!(parse_link("https://x/#s=&t=k").is_err());
         assert!(parse_link("http://192.168.0.5:8787\r\n/#t=abc").is_err());
+    }
+
+    #[test]
+    fn note_decoder_snapshot_carries_download_origin_to_watch_stats() {
+        use crate::media::decoder::{
+            DecBackend, DecMetricsTracker, DownloadOrigin, TransferTimings,
+        };
+        // VA-API seam: `download_p95` is the appsink RAM map, and the origin must
+        // reach `WatchStats` beside it so the consumer cannot read it as GPU->RAM.
+        let mut t = DecMetricsTracker::new(DecBackend::Vaapi, Some(DecBackend::Vaapi));
+        for _ in 0..20 {
+            t.note_frame(
+                true,
+                TransferTimings {
+                    download: Duration::from_micros(40),
+                    plane_copy: Duration::from_micros(200),
+                },
+            );
+        }
+        let stats = Arc::new(Mutex::new(WatchStats::default()));
+        note_decoder_snapshot(&stats, t.snapshot(), None);
+        {
+            let st = stats.lock().unwrap();
+            assert_eq!(
+                st.decode_download_origin,
+                DownloadOrigin::RamMapAfterInternalDownload
+            );
+            assert_eq!(st.decode_download_p95, Duration::from_micros(40));
+            assert_eq!(st.decode_copy_p95, Duration::from_micros(200));
+            assert_eq!(st.decode_transfer_p95, Duration::from_micros(240));
+        }
+        // Fallback: software samples must not inherit the VA-API origin; their
+        // zero download is labelled unavailable, not a free transfer.
+        t.note_fallback(DecBackend::OpenH264);
+        t.note_frame(false, TransferTimings::default());
+        note_decoder_snapshot(&stats, t.snapshot(), None);
+        let st = stats.lock().unwrap();
+        assert_eq!(st.decode_download_origin, DownloadOrigin::Unavailable);
+        assert_eq!(st.decode_download_p95, Duration::ZERO);
+        assert_eq!(st.decoder_samples, 1);
     }
 
     #[test]
