@@ -309,6 +309,124 @@ unsafe fn mf_enumerated_h264_profiles(mft: &IMFTransform, out_id: u32) -> Vec<u3
     profiles
 }
 
+/// `(index, MF_MT_MPEG2_PROFILE)` for every enumerated H.264 output type,
+/// including profile 0 (partial/generic types, ranked last). Unlike
+/// `mf_enumerated_h264_profiles` (diagnostic only), the index is kept so
+/// the stream-change renegotiation can fetch the MFT-provided type
+/// object back for its enumerated fallback candidates. Best effort.
+unsafe fn mf_enumerated_h264_types(mft: &IMFTransform, out_id: u32) -> Vec<(u32, u32)> {
+    let mut types = Vec::new();
+    unsafe {
+        for i in 0..32u32 {
+            let Ok(t) = mft.GetOutputAvailableType(out_id, i) else {
+                break;
+            };
+            if t.GetGUID(&MF_MT_SUBTYPE).ok() != Some(MFVideoFormat_H264) {
+                continue;
+            }
+            types.push((i, t.GetUINT32(&MF_MT_MPEG2_PROFILE).unwrap_or(0)));
+        }
+    }
+    types
+}
+
+/// Fully built H.264 output type for one profile attempt: every attribute
+/// `init_one` sets on its output type (major/subtype, avg bitrate, frame
+/// size/rate, interlace, matrix, range, profile, optional level), so a
+/// renegotiation attempt asks the MFT for exactly the complete type shape
+/// the SDK contract expects and init already proved acceptable.
+fn mf_full_h264_output_type(
+    cfg: &EncoderConfig,
+    profile: u32,
+    level: Option<u32>,
+) -> windows::core::Result<IMFMediaType> {
+    unsafe {
+        let fps = cfg.fps.max(1);
+        let frame_size = ((cfg.width as u64) << 32) | cfg.height as u64;
+        let frame_rate = ((fps as u64) << 32) | 1;
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        t.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate)?;
+        t.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
+        t.SetUINT64(&MF_MT_FRAME_RATE, frame_rate)?;
+        t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+        t.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+        if let Some(level) = level {
+            t.SetUINT32(&MF_MT_MPEG2_LEVEL, level)?;
+        }
+        Ok(t)
+    }
+}
+
+/// One candidate for renegotiating the output type after
+/// `MF_E_TRANSFORM_STREAM_CHANGE`: a fully constructed type (the same
+/// attribute set `init_one` builds) or an MFT-enumerated type object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MfRenegCandidate {
+    Full { profile: u32, level: Option<u32> },
+    Enumerated { index: u32, profile: u32 },
+}
+
+/// Candidate order for stream-change renegotiation, best first (pure
+/// ordering, unit-tested without a driver): the full attempts in the
+/// same defensive order as init (`mf_profile_attempts`: Constrained
+/// High 257/42 first when the mode fits level 4.2, then 257 without an
+/// explicit level, plain High...) come first, and only then the
+/// MFT-enumerated types, best profile rank first (ties by enumeration
+/// index). A partial enumeration that lists only Main (77), as on the
+/// RTX bench, therefore never pre-empts a full 257 attempt: Main is a
+/// last resort, tried only after every full attempt was refused, so a
+/// downgrade is a logged decision and never the silent pick of the
+/// first/best enumerated type. This ordering is a simulation of the
+/// attempt sequence; whether a real driver accepts a candidate is
+/// proven only by the logged `SetOutputType` HRESULT in
+/// `renegotiate_output` and the SPS bytes of the first AU afterwards.
+fn mf_stream_change_candidates(
+    level_4_2: bool,
+    enumerated: &[(u32, u32)],
+) -> Vec<MfRenegCandidate> {
+    let mut enumerated = enumerated.to_vec();
+    enumerated.sort_by(|&(i1, p1), &(i2, p2)| {
+        mf_h264_profile_rank(p2)
+            .cmp(&mf_h264_profile_rank(p1))
+            .then_with(|| i1.cmp(&i2))
+    });
+    let mut candidates: Vec<MfRenegCandidate> = mf_profile_attempts(level_4_2)
+        .into_iter()
+        .map(|(profile, level)| MfRenegCandidate::Full { profile, level })
+        .collect();
+    candidates.extend(
+        enumerated
+            .into_iter()
+            .map(|(index, profile)| MfRenegCandidate::Enumerated { index, profile }),
+    );
+    candidates
+}
+
+/// Tries `candidates` in order through `try_one`, returning the 0-based
+/// index of the first accepted candidate, or the last error on
+/// exhaustion (`None` only for an empty candidate list). The
+/// orchestration itself is pure and fakeable in tests; with a real MFT
+/// `try_one` is one `SetOutputType` attempt and its error is the
+/// HRESULT of that attempt, so exhaustion surfaces the final refusal
+/// instead of being silently dropped.
+fn mf_first_accepted<E>(
+    candidates: &[MfRenegCandidate],
+    mut try_one: impl FnMut(&MfRenegCandidate) -> Result<(), E>,
+) -> Result<usize, Option<E>> {
+    let mut last_err = None;
+    for (idx, candidate) in candidates.iter().enumerate() {
+        match try_one(candidate) {
+            Ok(()) => return Ok(idx),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err)
+}
+
 impl Mft {
     fn new(device: &ID3D11Device, cfg: EncoderConfig) -> Result<Self> {
         unsafe {
@@ -454,15 +572,6 @@ impl Mft {
             let frame_size = ((cfg.width as u64) << 32) | cfg.height as u64;
             let frame_rate = ((fps as u64) << 32) | 1;
 
-            let out_t = MFCreateMediaType()?;
-            out_t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out_t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            out_t.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate)?;
-            out_t.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
-            out_t.SetUINT64(&MF_MT_FRAME_RATE, frame_rate)?;
-            out_t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            out_t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-            out_t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
             // Try UCConstrainedHigh (257) at level 42 first (CABAC, no
             // B-frames via DefaultBPictureCount=0 above; MF levels are
             // level_idc*10, modes above 4.2 leave the level to the
@@ -476,26 +585,21 @@ impl Mft {
             let mut accepted: Option<(u32, Option<u32>)> = None;
             let mut last_err: Option<windows::core::Error> = None;
             for (idx, &(profile, level)) in attempts.iter().enumerate() {
-                let built =
-                    out_t
-                        .SetUINT32(&MF_MT_MPEG2_PROFILE, profile)
-                        .and_then(|()| match level {
-                            Some(level) => out_t.SetUINT32(&MF_MT_MPEG2_LEVEL, level),
-                            None => {
-                                let _ = out_t.DeleteItem(&MF_MT_MPEG2_LEVEL);
-                                Ok(())
-                            }
-                        });
-                if let Err(e) = built {
-                    eprintln!(
-                        "[encoder] {name}: perfil MF tentativa {}/{} profile={profile} level={level:?} enumerados={enumerated:?} construcao=ERR HRESULT={} ({e})",
-                        idx + 1,
-                        total,
-                        mf_hresult(&e)
-                    );
-                    last_err = Some(e);
-                    continue;
-                }
+                // Fresh complete type per attempt, built by the same
+                // constructor the stream-change renegotiation reuses.
+                let out_t = match mf_full_h264_output_type(&cfg, profile, level) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!(
+                            "[encoder] {name}: perfil MF tentativa {}/{} profile={profile} level={level:?} enumerados={enumerated:?} construcao=ERR HRESULT={} ({e})",
+                            idx + 1,
+                            total,
+                            mf_hresult(&e)
+                        );
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
                 match mft.SetOutputType(out_id, &out_t, 0) {
                     Ok(()) => {
                         eprintln!(
@@ -567,10 +671,78 @@ impl Mft {
         }
     }
 
+    /// Renegotiates the output type after `MF_E_TRANSFORM_STREAM_CHANGE`,
+    /// mirroring the defensive profile order of `init_one` and reusing
+    /// its complete-type constructor (`mf_full_h264_output_type`): fully
+    /// built types first (257/42 when level 4.2 fits, then 257, then
+    /// plain High; see `mf_stream_change_candidates`), each a real
+    /// `SetOutputType` logged with its HRESULT, and only after all of
+    /// those were refused the MFT-enumerated types (best rank first). An
+    /// enumeration listing only Main (77) thus cannot silently downgrade
+    /// the stream: Main is attempted last, after logged 257/100 refusals.
+    /// Exhaustion is an explicit error, not a silent stall: when no
+    /// candidate is accepted this returns `Err` carrying the last
+    /// attempt's HRESULT (every attempt already logged), and the caller
+    /// propagates it with `?` so the encoder stops loudly instead of
+    /// waiting for a HaveOutput the MFT may never send while it still
+    /// awaits an output type.
+    fn renegotiate_output(&self, cfg: &EncoderConfig) -> Result<()> {
+        let enumerated = unsafe { mf_enumerated_h264_types(&self.mft, self.out_id) };
+        let fps = cfg.fps.max(1);
+        let candidates =
+            mf_stream_change_candidates(level_4_2_fits(cfg.width, cfg.height, fps), &enumerated);
+        let total = candidates.len();
+        let mut attempt_no = 0usize;
+        let accepted = mf_first_accepted(&candidates, |candidate| -> windows::core::Result<()> {
+            attempt_no += 1;
+            let attempt = || -> windows::core::Result<()> {
+                unsafe {
+                    match *candidate {
+                        MfRenegCandidate::Full { profile, level } => {
+                            let t = mf_full_h264_output_type(cfg, profile, level)?;
+                            self.mft.SetOutputType(self.out_id, &t, 0)
+                        }
+                        MfRenegCandidate::Enumerated { index, .. } => {
+                            let t = self.mft.GetOutputAvailableType(self.out_id, index)?;
+                            self.mft.SetOutputType(self.out_id, &t, 0)
+                        }
+                    }
+                }
+            };
+            let result = attempt();
+            match &result {
+                Ok(()) => {
+                    eprintln!(
+                        "[encoder] renegociacao MF aceita tentativa {attempt_no}/{total} candidato={candidate:?} enumerados={enumerated:?} SetOutputType=OK HRESULT=0x00000000"
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[encoder] renegociacao MF tentativa {attempt_no}/{total} candidato={candidate:?} enumerados={enumerated:?} SetOutputType=ERR HRESULT={} ({e})",
+                        mf_hresult(e)
+                    );
+                }
+            }
+            result
+        });
+        match accepted {
+            Ok(_) => Ok(()),
+            Err(last_err) => {
+                eprintln!(
+                    "[encoder] renegociacao MF falhou: nenhum candidato aceito enumerados={enumerated:?}"
+                );
+                Err(last_err.map_or_else(
+                    || anyhow!("renegociacao MF sem candidatos de saida"),
+                    |e| anyhow!(e).context("renegociacao MF: nenhum SetOutputType aceito"),
+                ))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
-        cfg: EncoderConfig,
+        mut cfg: EncoderConfig,
         rx: Receiver<EncMsg>,
         queued: &AtomicUsize,
         pending: Arc<Mutex<Pending>>,
@@ -607,7 +779,8 @@ impl Mft {
         };
 
         let feed_ready =
-            |need: &mut u32,
+            |cfg: &mut EncoderConfig,
+             need: &mut u32,
              ready_frames: &mut VecDeque<(Arc<SendCom<ID3D11Texture2D>>, i64)>,
              in_flight: &mut VecDeque<(i64, Instant, Arc<SendCom<ID3D11Texture2D>>)>,
              submitted_any: &mut bool,
@@ -626,6 +799,7 @@ impl Mft {
                         if let Some(c) = &self.codec
                             && let Some(b) = p.bitrate
                         {
+                            cfg.bitrate = b;
                             set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(b));
                             set_codec(
                                 c,
@@ -678,6 +852,7 @@ impl Mft {
 
             if !draining {
                 feed_ready(
+                    &mut cfg,
                     &mut need,
                     &mut ready_frames,
                     &mut in_flight,
@@ -732,40 +907,20 @@ impl Mft {
                         let sample = std::mem::ManuallyDrop::into_inner(o.pSample);
                         if let Err(e) = r {
                             if e.code() == MF_E_TRANSFORM_STREAM_CHANGE {
-                                // Encoder renegotiated; pick an H.264 output type (preferring
-                                // UCConstrainedHigh over plain High, then the first
-                                // offered) and drop cached SPS/PPS. Init already proved
-                                // what the MFT accepts (see `perfil MF tentativa`); here
-                                // only enumerated types exist to choose from.
+                                // Encoder renegotiated; drop cached SPS/PPS and
+                                // renegotiate in init's defensive order (full
+                                // 257/42 first, enumerated types only after
+                                // logged refusals -- never a silent downgrade
+                                // to the first enumerated type, which on this
+                                // RTX lists only Main). If no candidate is
+                                // accepted, `renegotiate_output` returns Err
+                                // (every attempt logged) and we propagate it:
+                                // explicit failure instead of stalling on a
+                                // HaveOutput that may never come while the
+                                // MFT still awaits an output type.
                                 seq_header = None;
                                 sps_logged = false;
-                                unsafe {
-                                    let mut best: Option<(u8, u32, u32)> = None;
-                                    for i in 0..32u32 {
-                                        let Ok(t) = self.mft.GetOutputAvailableType(self.out_id, i)
-                                        else {
-                                            break;
-                                        };
-                                        if t.GetGUID(&MF_MT_SUBTYPE).ok()
-                                            != Some(MFVideoFormat_H264)
-                                        {
-                                            continue;
-                                        }
-                                        let profile =
-                                            t.GetUINT32(&MF_MT_MPEG2_PROFILE).unwrap_or(0);
-                                        let rank = mf_h264_profile_rank(profile);
-                                        if best.is_none_or(|(b, _, _)| rank > b) {
-                                            best = Some((rank, i, profile));
-                                        }
-                                    }
-                                    if let Some((_, i, profile)) = best {
-                                        let t = self.mft.GetOutputAvailableType(self.out_id, i)?;
-                                        self.mft.SetOutputType(self.out_id, &t, 0)?;
-                                        eprintln!(
-                                            "[encoder] perfil MF renegociado profile={profile}"
-                                        );
-                                    }
-                                }
+                                self.renegotiate_output(&cfg)?;
                                 continue;
                             }
                             return Err(e.into());
@@ -898,5 +1053,111 @@ mod tests {
         // Above 4.2 the driver picks the level: no explicit level anywhere,
         // but 257 is still tried before plain High.
         assert_eq!(mf_profile_attempts(false), vec![(UC, None), (HIGH, None)]);
+    }
+
+    /// Stream-change renegotiation with a *simulated* partial enumeration
+    /// (fake data, no driver): the RTX bench enumerated only Main (77)
+    /// yet accepted 257 at init. The candidate list must still try the
+    /// full Constrained High 257/42 type first and treat the enumerated
+    /// Main as a last resort -- picking the best/first enumerated type
+    /// (the old renegotiation branch) silently downgraded to Main. This
+    /// proves the attempt *order* and the 257/42 preservation only;
+    /// acceptance by a real driver is proven solely by the logged
+    /// `SetOutputType` HRESULT in `renegotiate_output` and by the SPS
+    /// of the first AU emitted afterwards, never by this test.
+    #[test]
+    fn mf_stream_change_partial_enumeration_keeps_constrained_high_first() {
+        let full = |profile, level| MfRenegCandidate::Full { profile, level };
+        let enumerated = |index, profile| MfRenegCandidate::Enumerated { index, profile };
+        assert_eq!(UC, 257);
+        assert_eq!(
+            mf_stream_change_candidates(true, &[(0, 77)]),
+            vec![
+                full(UC, Some(42)),
+                full(UC, None),
+                full(HIGH, Some(42)),
+                full(HIGH, None),
+                enumerated(0, 77),
+            ]
+        );
+    }
+
+    #[test]
+    fn mf_stream_change_enumerated_fallback_ranks_by_profile_then_index() {
+        let candidates =
+            mf_stream_change_candidates(false, &[(5, HIGH), (2, 77), (9, UC), (1, 66), (3, HIGH)]);
+        // Above 4.2 the full attempts carry no explicit level, but 257 is
+        // still first, before any enumerated fallback.
+        assert!(matches!(
+            candidates[0],
+            MfRenegCandidate::Full {
+                profile: UC,
+                level: None
+            }
+        ));
+        let enumerated: Vec<(u32, u32)> = candidates
+            .iter()
+            .filter_map(|c| match c {
+                MfRenegCandidate::Enumerated { index, profile } => Some((*index, *profile)),
+                MfRenegCandidate::Full { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            enumerated,
+            vec![(9, UC), (3, HIGH), (5, HIGH), (1, 66), (2, 77)]
+        );
+    }
+
+    #[test]
+    fn mf_stream_change_without_enumeration_tries_only_full_types() {
+        let full = |profile, level| MfRenegCandidate::Full { profile, level };
+        assert_eq!(
+            mf_stream_change_candidates(true, &[]),
+            vec![
+                full(UC, Some(42)),
+                full(UC, None),
+                full(HIGH, Some(42)),
+                full(HIGH, None)
+            ]
+        );
+        assert_eq!(
+            mf_stream_change_candidates(false, &[]),
+            vec![full(UC, None), full(HIGH, None)]
+        );
+    }
+
+    /// Exhaustion/acceptance of the renegotiation *orchestration* (no
+    /// driver): `mf_first_accepted` must try every candidate in
+    /// `mf_stream_change_candidates` order, surface the last error when
+    /// all are refused (which `renegotiate_output` turns into its
+    /// explicit `Err` -- never a silently ignored `false`), and accept
+    /// the enumerated Main only after every full attempt was refused.
+    /// A fake closure proves this sequencing only; real acceptance is
+    /// still the logged `SetOutputType` HRESULT against the actual MFT.
+    #[test]
+    fn mf_stream_change_exhaustion_returns_last_error_after_trying_all() {
+        let candidates = mf_stream_change_candidates(true, &[(0, 77)]);
+        let mut tried: Vec<MfRenegCandidate> = Vec::new();
+        let result = mf_first_accepted(&candidates, |c| {
+            tried.push(*c);
+            Err::<(), u32>(0x8000_4001)
+        });
+        assert_eq!(result, Err(Some(0x8000_4001)));
+        assert_eq!(tried, candidates);
+    }
+
+    #[test]
+    fn mf_stream_change_fake_accepts_enumerated_main_only_last() {
+        let candidates = mf_stream_change_candidates(true, &[(0, 77)]);
+        let mut tried: Vec<MfRenegCandidate> = Vec::new();
+        let result = mf_first_accepted(&candidates, |c| {
+            tried.push(*c);
+            match *c {
+                MfRenegCandidate::Enumerated { profile: 77, .. } => Ok(()),
+                _ => Err::<(), u32>(1),
+            }
+        });
+        assert_eq!(result, Ok(candidates.len() - 1));
+        assert_eq!(tried, candidates);
     }
 }

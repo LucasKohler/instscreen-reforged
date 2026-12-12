@@ -17,7 +17,7 @@ use str0m::media::{MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
-use crate::media::h264::parse_sps_profile;
+use crate::media::h264::{SpsProfile, classify_sps_profile, parse_sps_profile, profile_level_id};
 
 /// Minimum per-viewer bitrate; below this a new viewer is refused (CP4, M4.7).
 pub const MIN_KBPS: u32 = 1500;
@@ -219,7 +219,9 @@ fn initial_video_ready(connected: bool, has_negotiable_video_pt: bool) -> bool {
 /// this unchanged. Caller-supplied monotonic ms (synthetic in tests).
 #[derive(Debug, Default)]
 struct InitialIdrCoalescer {
-    /// Admitted peers not yet ready: the ones a ready peer may wait for.
+    /// Admitted peers of the current cohort generation not yet ready.
+    /// Cleared when a cohort fires: leftovers of the expired cohort must
+    /// not block the next cohort (see `fire_cohort`).
     waiting: Vec<u64>,
     /// Ready peers whose initial request is coalesced in the open cohort.
     pending: Vec<u64>,
@@ -285,6 +287,16 @@ impl InitialIdrCoalescer {
 
     /// Closes the cohort: every pending peer is served by the single fire
     /// the caller is about to send through the encoder's IDR gate.
+    ///
+    /// Peers still `waiting` when the cohort fires are leftovers of this
+    /// expired cohort generation (e.g. a dead peer that never got ICE):
+    /// they are forgotten as blockers so the NEXT cohort of ready peers
+    /// is released at once instead of paying another full deferral cap
+    /// behind a peer that already missed its cohort. Forgetting is not
+    /// `done`: a leftover that becomes ready later is unknown to
+    /// `request` and so fires (or joins the then-open) cohort with its
+    /// own initial IDR, exactly like a fresh admission. This changes
+    /// only coalescing, never the ICE timeout or slot reservation.
     fn fire_cohort(&mut self) -> Initial {
         for id in self.pending.drain(..) {
             if !self.done.contains(&id) {
@@ -292,7 +304,59 @@ impl InitialIdrCoalescer {
             }
         }
         self.deadline_ms = None;
+        self.waiting.clear();
         Initial::Fire
+    }
+}
+
+/// Window after a keyframe ask is anchored during which a peer-local
+/// recovery ask (PLI/FIR or congestion `needs_kf`) is suppressed.
+const RECOVERY_SUPPRESS_MS: u64 = 500;
+
+/// Recovery-ask suppression synchronized with cohort fulfillment.
+///
+/// The encoder's `IdrGate` stays the sole authority limiting emitted
+/// IDRs (one per second per layer); this throttle only stops THIS peer
+/// loop from asking twice for the IDR a cohort already produced. It is
+/// anchored (`anchor`) when the cohort is served -- this peer learns
+/// `Done`, by firing itself or via a mate -- and when a keyframe AU is
+/// actually written to this peer, so an in-flight P-frame (processed
+/// before the queued IDR) or a PLI generated before the IDR reached
+/// the peer cannot trigger a second request right after the transition
+/// to `Done`. Eligibility is the delivery split the call sites already
+/// applied (`sent_keyframe || initial == Done`): an undelivered peer
+/// still in its cohort is initial-class and never eligible here.
+/// After the window a still-unmet ask fires normally, so a genuinely
+/// lost cohort IDR is retried and real post-delivery recovery is
+/// preserved. Caller-supplied monotonic ms (synthetic in tests).
+#[derive(Debug, Default)]
+struct RecoveryThrottle {
+    last_anchor_ms: Option<u64>,
+}
+
+impl RecoveryThrottle {
+    fn due(&self, now_ms: u64, eligible: bool) -> bool {
+        eligible
+            && self
+                .last_anchor_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) > RECOVERY_SUPPRESS_MS)
+    }
+
+    /// Fire one recovery ask now if eligible and outside the window;
+    /// firing re-anchors the window. Ineligible asks never anchor.
+    fn try_fire(&mut self, now_ms: u64, eligible: bool) -> bool {
+        if self.due(now_ms, eligible) {
+            self.last_anchor_ms = Some(now_ms);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Restart the suppression window at cohort fulfillment (served
+    /// transition or actual keyframe delivery to this peer).
+    fn anchor(&mut self, now_ms: u64) {
+        self.last_anchor_ms = Some(now_ms);
     }
 }
 
@@ -1014,64 +1078,68 @@ pub fn qpc_now_100ns() -> i64 {
     crate::platform::clock::now_100ns()
 }
 
-/// Preference used only when no SPS has been observed (audio picks
-/// ignore it; video picks pass the observed SPS byte). SDP negotiation
-/// precedes the first encoded frame, so at `MediaAdded` time neither
-/// platform nor static config proves what the encoder will emit.
-const DEFAULT_PREFERRED_CONSTRAINTS: u32 = if cfg!(target_os = "linux") {
-    0x0c
-} else {
-    0x00
-};
+/// Defined legacy fallback (str0m's default High 3.1): only for a
+/// High/Constrained High SPS, and only as this exact entry.
+const LEGACY_HIGH_64001F: u32 = 0x64001f;
 
-/// Constraint byte of the SPS in an access unit, if it carries one.
+/// Full `profile-level-id` (`profile_idc | constraints | level_idc`)
+/// packed from the SPS actually carried by this AU, if it carries one.
 /// Read-only: the AU is sent exactly as encoded, never rewritten to
 /// fit a profile label.
-fn sps_constraint_byte(au: &[u8]) -> Option<u32> {
-    parse_sps_profile(au).map(|(_, c, _)| u32::from(c))
+fn sps_profile_level_id(au: &[u8]) -> Option<u32> {
+    parse_sps_profile(au).map(|(p, c, l)| profile_level_id(p, c, l))
 }
 
-/// Scores an H.264 payload format for the stream we actually encode,
-/// preferring the constraint pattern of the observed SPS
-/// (`preferred_constraints`: `0x0c` for `640c2a`, `0x00` for `64002a`).
-/// Packetization-mode 1 dominates everything else (mode 0 cannot carry
-/// our fragmented AUs). Within mode 1 the High family dominates every
-/// other profile at any level -- a Baseline/Main decoder cannot decode
-/// our CABAC High stream, so level 4.2 must never let one tie or beat a
-/// High entry (agy ranking finding); level is only a tie-break inside
-/// the family, below the observed-pattern bonus.
-fn h264_pt_score(
+/// Score for transporting the emitted SPS (`sps_plid`, full triple)
+/// on one negotiated payload; `None` = cannot transport. Mode 1 is
+/// required (mode 0 cannot FU-A-fragment our AUs) and the candidate
+/// profile must be known. Tiers, each dominating the level bonus
+/// (exact level, then higher, then lower):
+/// - 100: candidate profile-level-id identical to the SPS.
+/// - 80: same profile_idc AND same class ([`classify_sps_profile`]),
+///   so `644c2a` is Constrained High and prefers `640c2a`; a plain
+///   High SPS on a Constrained candidate (or vice versa, legacy
+///   aside) scores `None` -- class must be coherent.
+/// - 40: legacy `64001f`, only for a High/Constrained High SPS.
+///
+/// Everything else is incompatible: drop the AU, never relabel it.
+fn h264_transportable_score(
+    sps_plid: u32,
     packetization_mode_1: bool,
-    profile_level_id: Option<u32>,
-    preferred_constraints: u32,
-) -> i32 {
-    let mut score = 0;
-    if packetization_mode_1 {
-        score += 32;
+    candidate_plid: Option<u32>,
+) -> Option<i32> {
+    if !packetization_mode_1 {
+        return None;
     }
-    if let Some(pl) = profile_level_id {
-        // profile-level-id: profile | constraints | level (100 = High, 42 = 4.2).
-        let profile = pl >> 16;
-        let constraints = (pl >> 8) & 0xff;
-        if profile == 0x64 && (constraints == 0x00 || constraints == 0x0c) {
-            score += 12;
-            if constraints == preferred_constraints {
-                score += 2;
-            }
-        } else if profile == 0x64 {
-            score += 8;
-        } else if profile == 0x4d {
-            score += 4;
-        } else if profile == 0x42 && constraints & 0x40 != 0 {
-            score += 3;
-        } else if profile == 0x42 {
-            score += 2;
-        }
-        if pl & 0xff == 0x2a {
-            score += 1;
-        }
-    }
-    score
+    let candidate_plid = candidate_plid?;
+    let sps_profile = sps_plid >> 16;
+    let sps_class =
+        classify_sps_profile((sps_profile & 0xff) as u8, ((sps_plid >> 8) & 0xff) as u8);
+    let cand_profile = candidate_plid >> 16;
+    let cand_class = classify_sps_profile(
+        (cand_profile & 0xff) as u8,
+        ((candidate_plid >> 8) & 0xff) as u8,
+    );
+    let tier = if candidate_plid == sps_plid {
+        100
+    } else if cand_profile == sps_profile && cand_class == sps_class {
+        80
+    } else if candidate_plid == LEGACY_HIGH_64001F
+        && matches!(sps_class, SpsProfile::High | SpsProfile::ConstrainedHigh)
+    {
+        40
+    } else {
+        return None;
+    };
+    let (sps_level, cand_level) = (sps_plid & 0xff, candidate_plid & 0xff);
+    let level_bonus = if cand_level == sps_level {
+        10
+    } else if cand_level > sps_level {
+        5
+    } else {
+        2
+    };
+    Some(tier + level_bonus)
 }
 
 /// Adds packetization-mode=1 High at level 4.2 on top of str0m's default H264
@@ -1101,28 +1169,52 @@ pub(crate) fn add_h264_high_4_2(cfg: &mut RtcConfig) {
     codecs.add_h264(126.into(), Some(113.into()), true, 0x640c2a);
 }
 
-pub(crate) fn pick_pt(
-    rtc: &mut Rtc,
-    mid: Mid,
-    codec: Codec,
-    preferred_constraints: u32,
-) -> Option<Pt> {
+/// First negotiated payload of a non-H.264 codec (Opus). H.264 is
+/// deliberately NOT picked here: without an SPS there is no honest
+/// profile preference (SDP precedes the first frame), and with one the
+/// transportable choice is `pick_transportable_pt_for_sps`.
+pub(crate) fn pick_pt(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
+    let w = rtc.writer(mid)?;
+    w.payload_params()
+        .find(|p| p.spec().codec == codec)
+        .map(|p| p.pt())
+}
+
+/// Initial negotiability WITHOUT any SPS: a packetization-mode-1 H.264
+/// payload was negotiated. Existence only, for cohort readiness --
+/// this never selects the sending PT (mode 0 counts as not negotiable
+/// because it cannot fragment our AUs; see
+/// `h264_transportable_score`).
+fn has_negotiable_h264_pt(rtc: &mut Rtc, mid: Mid) -> bool {
+    let Some(w) = rtc.writer(mid) else {
+        return false;
+    };
+    w.payload_params().any(|p| {
+        let s = p.spec();
+        s.codec == Codec::H264 && s.format.packetization_mode == Some(1)
+    })
+}
+
+/// The effectively transportable payload for an observed SPS: the
+/// best-scoring negotiated packetization-mode-1 entry (see
+/// `h264_transportable_score`), or `None` when none is compatible
+/// (the defined legacy entry included) -- callers must then drop the
+/// AU unrewritten, never relabel it.
+fn pick_transportable_pt_for_sps(rtc: &mut Rtc, mid: Mid, sps_plid: u32) -> Option<Pt> {
     let w = rtc.writer(mid)?;
     let mut best: Option<(i32, Pt)> = None;
     for p in w.payload_params() {
         let s = p.spec();
-        if s.codec != codec {
+        if s.codec != Codec::H264 {
             continue;
         }
-        let mut score = 0;
-        if codec == Codec::H264 {
-            // Our stream is High profile without B-frames (level 4.2 when it fits).
-            score += h264_pt_score(
-                s.format.packetization_mode == Some(1),
-                s.format.profile_level_id,
-                preferred_constraints,
-            );
-        }
+        let Some(score) = h264_transportable_score(
+            sps_plid,
+            s.format.packetization_mode == Some(1),
+            s.format.profile_level_id,
+        ) else {
+            continue;
+        };
         if best.map(|(b, _)| score > b).unwrap_or(true) {
             best = Some((score, p.pt()));
         }
@@ -1138,27 +1230,31 @@ fn pt_profile_level_id(rtc: &mut Rtc, mid: Mid, pt: Pt) -> Option<u32> {
         .and_then(|p| p.spec().format.profile_level_id)
 }
 
-/// PT for sending, derived from the SPS actually carried by this AU:
-/// `640c2a` picks the Constrained High entry, plain-High `64002a` picks
-/// the plain entry, and an AU without SPS keeps the current choice.
-/// Re-picking only ever switches among already-negotiated PTs (a peer
-/// that negotiated a single/legacy entry keeps that one, best-effort);
-/// the AU itself is sent as encoded, never rewritten.
+/// PT for sending, derived from the FULL SPS carried by this AU
+/// (profile, constraints, level): `640c2a` picks the Constrained High
+/// entry, plain-High `64002a` picks the plain entry, a Main SPS picks
+/// a negotiated Main entry -- never a High one. An AU without SPS
+/// keeps the current choice. Re-picking only ever switches among
+/// already-negotiated PTs; when no negotiated payload can transport
+/// the observed SPS (defined legacy `64001f` included), the choice is
+/// `None` -- an explicit incompatible-profile drop. The previously
+/// locked PT is NOT kept as a fallback in that case, and the AU itself
+/// is sent exactly as encoded, never rewritten to fit a label.
+/// The lock stores the full SPS profile-level-id, not its constraint
+/// byte alone.
 fn sps_pt_choice(
     rtc: &mut Rtc,
     mid: Mid,
     locked: Option<(Pt, u32)>,
     au: &[u8],
 ) -> Option<(Pt, u32)> {
-    let Some(c) = sps_constraint_byte(au) else {
+    let Some(sps_plid) = sps_profile_level_id(au) else {
         return locked;
     };
-    if locked.is_some_and(|(_, pref)| pref == c) {
+    if locked.is_some_and(|(_, locked_plid)| locked_plid == sps_plid) {
         return locked;
     }
-    pick_pt(rtc, mid, Codec::H264, c)
-        .map(|pt| (pt, c))
-        .or(locked)
+    pick_transportable_pt_for_sps(rtc, mid, sps_plid).map(|pt| (pt, sps_plid))
 }
 
 /// Brief-upgrade access from a peer thread: the `Arc` lives only inside
@@ -1200,7 +1296,10 @@ fn run_peer(
     // True once a keyframe AU was actually written to this peer: splits
     // initial-class requests (coalesced) from delivered-peer recovery.
     let mut sent_keyframe = false;
-    let mut last_kf = Instant::now() - Duration::from_secs(10);
+    // Recovery-ask suppression anchored at cohort fulfillment
+    // (see `RecoveryThrottle`); replaces the stale `last_kf` clock
+    // that was never restarted when the cohort fired.
+    let mut recovery = RecoveryThrottle::default();
     let mut sent_bytes = 0u64;
     let mut sent_mark = (Instant::now(), 0u64);
     let started = Instant::now();
@@ -1233,39 +1332,34 @@ fn run_peer(
                             // `Msg::Video`; both High patterns are already in
                             // the negotiated answer, so no renegotiation.
                             video_mid = Some(m.mid);
-                            // Existence only (cohort readiness): some H.264
-                            // PT negotiated. The chosen PT stays deferred
-                            // until the first SPS-bearing AU (`sps_pt_choice`),
-                            // so readiness never waits on the SPS/IDR itself.
-                            video_negotiable = pick_pt(
-                                &mut rtc,
-                                m.mid,
-                                Codec::H264,
-                                DEFAULT_PREFERRED_CONSTRAINTS,
-                            )
-                            .is_some();
+                            // Existence only (cohort readiness): some
+                            // packetization-mode-1 H.264 PT negotiated.
+                            // The sending PT is NOT chosen here: that
+                            // choice waits for the first SPS-bearing AU
+                            // (`sps_pt_choice`), so readiness never
+                            // waits on the SPS/IDR itself, and no
+                            // platform/default preference is guessed.
+                            video_negotiable = has_negotiable_h264_pt(&mut rtc, m.mid);
                         } else {
-                            audio = pick_pt(
-                                &mut rtc,
-                                m.mid,
-                                Codec::Opus,
-                                DEFAULT_PREFERRED_CONSTRAINTS,
-                            )
-                            .map(|pt| (m.mid, pt));
+                            audio = pick_pt(&mut rtc, m.mid, Codec::Opus).map(|pt| (m.mid, pt));
                         }
                     }
                     Event::KeyframeRequest(_) => {
-                        // PLI/FIR recovery, split by delivery: a peer that
-                        // already received a keyframe -- or whose initial
-                        // already fired but the AU still never landed --
-                        // asks at once, as before. A peer still waiting for
-                        // its first frame is initial-class: the post-drain
-                        // step below coalesces it instead of letting it
-                        // emit the cohort's IDR early and re-lock the gate.
-                        if (sent_keyframe || initial == Initial::Done)
-                            && last_kf.elapsed() > Duration::from_millis(500)
-                        {
-                            last_kf = Instant::now();
+                        // PLI/FIR, split by delivery: a peer that already
+                        // received a keyframe, or whose cohort already
+                        // fired (`Done`), is recovery-eligible -- but the
+                        // throttle is anchored at that cohort fulfillment
+                        // (and at the keyframe delivery itself), so a PLI
+                        // generated before the cohort IDR reached this
+                        // peer cannot ask for a second IDR right after
+                        // the transition to `Done`. A peer still waiting
+                        // for its first frame is initial-class: the
+                        // post-drain step below coalesces it instead of
+                        // letting it emit the cohort's IDR early and
+                        // re-lock the gate. The encoder's `IdrGate`
+                        // remains the global one-IDR-per-second authority.
+                        let now_ms = started.elapsed().as_millis() as u64;
+                        if recovery.try_fire(now_ms, sent_keyframe || initial == Initial::Done) {
                             on_keyframe();
                         }
                     }
@@ -1324,26 +1418,39 @@ fn run_peer(
             }
         }
         if initial != Initial::Done && initial_video_ready(connected, video_negotiable) {
+            // Anchor recovery suppression at the cohort-served
+            // transition, whichever peer fired it: `Fire` (this peer
+            // sends the single request) and `Done` (a mate fired it;
+            // learned here on the next poll) both mean the cohort IDR
+            // is already on its way to this peer.
+            let now_ms = started.elapsed().as_millis() as u64;
             match weak_initial_request(&hub, peer_id) {
                 Initial::Fire => {
                     initial = Initial::Done;
+                    recovery.anchor(now_ms);
                     on_keyframe();
                 }
                 Initial::Pending => initial = Initial::Pending,
-                Initial::Done => initial = Initial::Done,
+                Initial::Done => {
+                    initial = Initial::Done;
+                    recovery.anchor(now_ms);
+                }
                 // The coalescer never returns these; keep the local state.
                 Initial::Idle | Initial::NoVideo => {}
             }
         }
-        // Congestion recovery: same delivery split as PLI above (delivered
-        // asks at once; undelivered is initial-class, re-asked above).
-        if connected
-            && needs_kf.swap(false, Relaxed)
-            && (sent_keyframe || initial == Initial::Done)
-            && last_kf.elapsed() > Duration::from_millis(500)
-        {
-            last_kf = Instant::now();
-            on_keyframe();
+        // Congestion recovery: same delivery split and anchored
+        // suppression as PLI above. In-flight P-frames processed
+        // before the queued cohort IDR set `needs_kf` right after the
+        // `Done` transition; the anchor (not this flag) decides, so
+        // they cannot prompt a second IDR. Frames keep arriving, so a
+        // genuinely lost IDR re-raises `needs_kf` and fires once the
+        // window passes.
+        if connected && needs_kf.swap(false, Relaxed) {
+            let now_ms = started.elapsed().as_millis() as u64;
+            if recovery.try_fire(now_ms, sent_keyframe || initial == Initial::Done) {
+                on_keyframe();
+            }
         }
         let now = Instant::now();
         if now >= timeout {
@@ -1395,27 +1502,41 @@ fn run_peer(
                     }
                     Msg::Video(data, t, keyframe) => {
                         queued_video.fetch_sub(1, Relaxed);
-                        // Capture the SPS before choosing (or re-choosing)
-                        // the PT: only the emitted bytes prove `640c2a` vs
-                        // `64002a` -- never the platform, a static config,
-                        // or the accepted MF type. Parse until locked, then
-                        // only on keyframes (SPS lives on IDR AUs; a
-                        // STREAM_CHANGE surfaces on the next IDR).
-                        // Re-picking only switches among already-negotiated
-                        // PTs: no renegotiation, no SPS rewriting.
+                        // Capture the FULL SPS before choosing (or
+                        // re-choosing) the PT: only the emitted bytes
+                        // prove profile/constraints/level (`640c2a` vs
+                        // `64002a` vs a real Main, ...) -- never the
+                        // platform, a static config, or the accepted MF
+                        // type. Parse until locked, then only on keyframes
+                        // (SPS lives on IDR AUs; a STREAM_CHANGE surfaces
+                        // on the next IDR). Re-picking only switches among
+                        // already-negotiated PTs: no renegotiation, no SPS
+                        // rewriting; an incompatible SPS drops the AU.
                         if connected
                             && let Some(mid) = video_mid
                             && (video_locked.is_none() || keyframe)
                         {
+                            let sps_plid_now = sps_profile_level_id(&data);
                             let chosen = sps_pt_choice(&mut rtc, mid, video_locked, &data);
-                            if chosen != video_locked {
-                                if let Some((pt, pref)) = chosen {
-                                    let plid = pt_profile_level_id(&mut rtc, mid, pt);
-                                    eprintln!(
-                                        "[rtc] PT H.264 pelo SPS constraints={pref:#04x} profile-level-id={} pt={pt:?} (sem renegociar nem reescrever SPS)",
-                                        plid.map(|v| format!("{v:06x}"))
-                                            .unwrap_or_else(|| "desconhecido".to_string())
-                                    );
+                            if chosen != video_locked
+                                || (chosen.is_none() && sps_plid_now.is_some())
+                            {
+                                match chosen {
+                                    Some((pt, sps_plid)) => {
+                                        let plid = pt_profile_level_id(&mut rtc, mid, pt);
+                                        eprintln!(
+                                            "[rtc] PT H.264 pelo SPS profile-level-id={sps_plid:06x} pt-profile-level-id={} pt={pt:?} (sem renegociar nem reescrever SPS)",
+                                            plid.map(|v| format!("{v:06x}"))
+                                                .unwrap_or_else(|| "desconhecido".to_string())
+                                        );
+                                    }
+                                    None => {
+                                        if let Some(pl) = sps_plid_now {
+                                            eprintln!(
+                                                "[rtc] SPS profile-level-id={pl:06x} sem payload H.264 mode 1 compatível nem legado 64001f negociado; AU descartada sem reescrever SPS"
+                                            );
+                                        }
+                                    }
                                 }
                                 video_locked = chosen;
                             }
@@ -1452,6 +1573,11 @@ fn run_peer(
                                 )?;
                                 if keyframe {
                                     sent_keyframe = true;
+                                    // Cohort fulfillment delivered to
+                                    // this peer: anchor suppression so a
+                                    // stale PLI generated before this IDR
+                                    // arrived cannot ask for a second one.
+                                    recovery.anchor(started.elapsed().as_millis() as u64);
                                 }
                             }
                         } else if connected && video_mid.is_some() {
@@ -1549,35 +1675,101 @@ mod tests {
         assert_eq!(target_kbps(6000, &[None], 10_000_000, 1), 6000); // no u32 overflow on huge upload
     }
     #[test]
-    fn h264_pt_follows_observed_sps_and_high_family_dominates() {
-        let score = |pm1: bool, pl: u32, pref: u32| h264_pt_score(pm1, Some(pl), pref);
-        // The preferred pattern follows the observed SPS byte, either way:
-        // Constrained High emitted (640c2a) and plain-High fallback (64002a).
-        assert!(score(true, 0x64_0c_2a, 0x0c) > score(true, 0x64_00_2a, 0x0c));
-        assert!(score(true, 0x64_00_2a, 0x00) > score(true, 0x64_0c_2a, 0x00));
-        // Level is only a tie-break inside the same pattern.
-        assert!(score(true, 0x64_0c_2a, 0x0c) > score(true, 0x64_0c_28, 0x0c));
-        // agy ranking finding: Baseline/Main at 4.2 never beat High at any
-        // level, pattern, or observed preference (a decoder that cannot
-        // decode our CABAC High stream must not win by iteration order).
-        for pref in [0x00, 0x0c] {
-            assert!(score(true, 0x42_e0_2a, pref) < score(true, 0x64_00_1f, pref));
-            assert!(score(true, 0x42_e0_2a, pref) < score(true, 0x64_0c_1f, pref));
-            assert!(score(true, 0x4d_40_2a, pref) < score(true, 0x64_00_1f, pref));
-            assert!(score(true, 0x4d_00_2a, pref) < score(true, 0x64_0c_28, pref));
-        }
-        // Packetization-mode 1 dominates mode 0 even for Baseline.
-        assert!(score(true, 0x42_e0_2a, 0x0c) > score(false, 0x64_00_2a, 0x00));
-        assert_eq!(h264_pt_score(false, None, 0x0c), 0);
+    fn transportable_score_uses_full_sps_classification() {
+        let score = |sps: u32, pm1: bool, cand: u32| h264_transportable_score(sps, pm1, Some(cand));
+        let both = |sps: u32, a: u32, b: u32| (score(sps, true, a), score(sps, true, b));
+        // Class must be coherent: plain High and Constrained High
+        // never transport each other's SPS (exact class aside, the
+        // only cross-class path is legacy 64001f, below).
+        let (exact, plain) = both(0x64_0c_2a, 0x64_0c_2a, 0x64_00_2a);
+        assert!(
+            exact.is_some() && plain.is_none(),
+            "640c2a SPS: {exact:?} vs {plain:?}"
+        );
+        let (exact, constrained) = both(0x64_00_2a, 0x64_00_2a, 0x64_0c_2a);
+        assert!(
+            exact.is_some() && constrained.is_none(),
+            "High plano so com Constrained: {exact:?} vs {constrained:?}"
+        );
+        // 644c2a (the 0x0c bits plus 0x40) is Constrained High: it
+        // prefers 640c2a, plain 64002a is incoherent, and an exact
+        // 644c2a entry beats both.
+        let (c640c, c6400) = both(0x64_4c_2a, 0x64_0c_2a, 0x64_00_2a);
+        assert!(
+            c640c.is_some() && c6400.is_none(),
+            "644c2a SPS: {c640c:?} vs {c6400:?}"
+        );
+        let (c644c, _) = both(0x64_4c_2a, 0x64_4c_2a, 0x64_0c_2a);
+        assert!(
+            c644c > c640c,
+            "644c2a exact vs 640c2a: {c644c:?} vs {c640c:?}"
+        );
+        // Level only breaks ties inside a tier: exact level, then a
+        // higher level, then a lower one.
+        let (hi, lo) = both(0x64_0c_2a, 0x64_0c_2a, 0x64_0c_28);
+        assert!(hi > lo, "level tie-break: {hi:?} vs {lo:?}");
+        let (above, below) = both(0x64_0c_28, 0x64_0c_2a, 0x64_0c_1f);
+        assert!(
+            above > below,
+            "higher level beats lower: {above:?} vs {below:?}"
+        );
+        // A real Main SPS (4d4028) transports only as Main: never a
+        // High entry, and the legacy fallback does not apply to it.
+        let main_sps = 0x4d_40_28;
+        let main = score(main_sps, true, 0x4d_40_1f);
+        assert!(main.is_some(), "Main candidate must transport Main SPS");
+        assert_eq!(
+            score(main_sps, true, 0x64_00_2a),
+            None,
+            "64002a is not Main"
+        );
+        assert_eq!(
+            score(main_sps, true, 0x64_0c_2a),
+            None,
+            "640c2a is not Main"
+        );
+        assert_eq!(
+            score(main_sps, true, LEGACY_HIGH_64001F),
+            None,
+            "Main so com legado: legado nao vale para Main"
+        );
+        // Legacy preserved only for High/Constrained High SPS: below
+        // a class-coherent entry for Constrained, class-coherent
+        // itself for plain High.
+        assert!(score(0x64_00_2a, true, LEGACY_HIGH_64001F).is_some());
+        let legacy_high = score(0x64_0c_2a, true, LEGACY_HIGH_64001F);
+        let same_class = score(0x64_0c_2a, true, 0x64_0c_28);
+        assert!(
+            same_class > legacy_high && legacy_high.is_some(),
+            "640c28 vs legado: {same_class:?} vs {legacy_high:?}"
+        );
+        // Constrained Baseline is its own class, not Main/Baseline.
+        let (cb, b) = both(0x42_e0_1f, 0x42_e0_1f, 0x42_00_1f);
+        assert!(cb.is_some() && b.is_none(), "42e01f SPS: {cb:?} vs {b:?}");
+        assert_eq!(score(0x42_e0_1f, true, 0x4d_40_2a), None);
+        // Packetization-mode 0 (no FU-A for our fragmented AUs) is
+        // never transportable, even on an exact or legacy match, and
+        // neither is an entry without a profile-level-id.
+        assert_eq!(score(0x64_0c_2a, false, 0x64_0c_2a), None);
+        assert_eq!(score(main_sps, false, 0x4d_40_28), None);
+        assert_eq!(score(0x64_0c_2a, false, LEGACY_HIGH_64001F), None);
+        assert_eq!(h264_transportable_score(0x64_0c_2a, true, None), None);
     }
 
     #[test]
-    fn sps_constraint_byte_reads_emitted_pattern() {
-        let au = |c: u8| [0, 0, 0, 1, 0x67, 0x64, c, 0x2a, 0xaa];
-        assert_eq!(sps_constraint_byte(&au(0x0c)), Some(0x0c), "640c2a");
-        assert_eq!(sps_constraint_byte(&au(0x00)), Some(0x00), "64002a");
-        assert_eq!(sps_constraint_byte(&[0, 0, 0, 1, 0x65, 1, 2]), None);
-        assert_eq!(sps_constraint_byte(&[]), None);
+    fn sps_profile_level_id_reads_full_triple() {
+        let au = |p: u8, c: u8, l: u8| [0, 0, 0, 1, 0x67, p, c, l, 0xaa];
+        assert_eq!(sps_profile_level_id(&au(0x64, 0x4c, 0x2a)), Some(0x644c2a));
+        assert_eq!(sps_profile_level_id(&au(0x64, 0x0c, 0x2a)), Some(0x640c2a));
+        assert_eq!(sps_profile_level_id(&au(0x64, 0x00, 0x2a)), Some(0x64002a));
+        assert_eq!(
+            sps_profile_level_id(&au(0x4d, 0x40, 0x28)),
+            Some(0x4d4028),
+            "Main real"
+        );
+        assert_eq!(sps_profile_level_id(&[0, 0, 0, 1, 0x65, 1, 2]), None);
+        assert_eq!(sps_profile_level_id(&[0, 0, 0, 1, 0x67, 0x64, 0x0c]), None);
+        assert_eq!(sps_profile_level_id(&[]), None);
     }
 
     /// Production negotiation path: viewer config (session_inner's codec
@@ -1818,6 +2010,56 @@ mod tests {
     }
 
     #[test]
+    fn expired_cohort_releases_next_cohort_despite_dead_peer_and_late_peer_fires() {
+        let mut c = InitialIdrCoalescer::default();
+        // Peer 1 is admitted but never becomes ready (dead, no ICE):
+        // within its own cohort generation it legitimately blocks.
+        c.admitted(1);
+        c.admitted(2);
+        assert_eq!(c.request(2, 1_000), Initial::Pending);
+        // A joiner during the open cohort does not extend the anchored
+        // cap: the window still expires at 1_000 + 250.
+        c.admitted(3);
+        assert_eq!(c.request(3, 1_200), Initial::Pending);
+        assert_eq!(
+            c.request(2, 1_249),
+            Initial::Pending,
+            "teto ainda não venceu"
+        );
+        assert_eq!(c.request(2, 1_250), Initial::Fire, "coorte expira no teto");
+        assert_eq!(c.request(3, 1_251), Initial::Done);
+        // The NEXT cohort is released early even though peer 1 (from
+        // the expired cohort) still has no ICE: new peers 4 and 5 wait
+        // only for each other, never another full cap behind peer 1.
+        c.admitted(4);
+        c.admitted(5);
+        assert_eq!(c.request(4, 1_300), Initial::Pending);
+        assert_eq!(
+            c.request(4, 1_305),
+            Initial::Pending,
+            "burst repetido é idempotente"
+        );
+        assert_eq!(
+            c.request(5, 1_310),
+            Initial::Fire,
+            "liberação cedo, sem teto novo"
+        );
+        assert_eq!(c.request(4, 1_320), Initial::Done);
+        assert_eq!(c.request(5, 1_320), Initial::Done);
+        // Peer 1 becomes ready late: forgotten as a blocker, not done,
+        // so it can still request (and get) its own initial IDR.
+        assert_eq!(c.request(1, 2_000), Initial::Fire);
+        assert_eq!(c.request(1, 2_001), Initial::Done);
+        // A late peer can also join a still-open next cohort and be
+        // served by its single fire.
+        c.admitted(7);
+        c.admitted(8);
+        assert_eq!(c.request(8, 3_000), Initial::Pending);
+        assert_eq!(c.request(7, 3_100), Initial::Fire);
+        assert_eq!(c.request(8, 3_101), Initial::Done);
+    }
+
+    #[test]
     fn peer_gone_unblocks_cohort_and_reconnect_gets_a_fresh_initial() {
         let mut c = InitialIdrCoalescer::default();
         c.admitted(1);
@@ -1932,6 +2174,52 @@ mod tests {
         assert_eq!(weak_initial_request(&weak, 1), Initial::Done);
     }
 
+    #[test]
+    fn recovery_suppressed_after_cohort_done_until_window_then_real_recovery_fires() {
+        assert_eq!(RECOVERY_SUPPRESS_MS, 500, "janela de supressão local fixa");
+        let mut r = RecoveryThrottle::default();
+        // Initial-class (not delivered, cohort not yet served) is never
+        // eligible here and never anchors the window.
+        assert!(!r.try_fire(9_999, false));
+        // Cohort fires at 1_000: the transition to Done anchors.
+        r.anchor(1_000);
+        // Initial PLI right after Done, IDR not yet delivered: no
+        // second IDR ask.
+        assert!(
+            !r.try_fire(1_100, true),
+            "PLI inicial logo após Done suprimido"
+        );
+        // The cohort IDR is delivered to this peer at 1_400: delivery
+        // re-anchors, synchronized with fulfillment.
+        r.anchor(1_400);
+        // In-flight P-frame / stale PLI at exactly +500 from delivery
+        // is still suppressed (the pre-existing `> 500 ms` boundary).
+        assert!(!r.try_fire(1_900, true));
+        // Real posterior recovery: a PLI after the window fires once.
+        assert!(
+            r.try_fire(1_901, true),
+            "recuperação real posterior preservada"
+        );
+        assert!(!r.try_fire(2_000, true), "burst seguinte suprimido");
+        assert!(
+            r.try_fire(2_402, true),
+            "501 ms após o pedido anterior dispara de novo"
+        );
+    }
+
+    #[test]
+    fn recovery_retries_a_lost_cohort_idr_after_the_window() {
+        let mut r = RecoveryThrottle::default();
+        r.anchor(1_000); // cohort served (Done), but the IDR never lands
+        assert!(!r.try_fire(1_100, true));
+        assert!(!r.try_fire(1_500, true), "fronteira > 500 ms");
+        assert!(
+            r.try_fire(1_501, true),
+            "IDR perdido: nova tentativa após a janela"
+        );
+        assert!(!r.try_fire(1_600, true));
+    }
+
     // ---- PT pelo SPS emitido, sobre SDP/writer reais ----
 
     /// Host `Rtc` after accepting a real offer, with the video `Mid`
@@ -1967,6 +2255,63 @@ mod tests {
         (host, mid)
     }
 
+    /// Real SDP negotiation with synthetic peer entries
+    /// (`(pt, rtx_pt, packetization_mode_1, profile_level_id)`): the
+    /// peer offers exactly these H.264 formats, the host answers with
+    /// its production config unless `host_entries` replaces it.
+    fn negotiated_pair(
+        peer_entries: &[(u8, u8, bool, u32)],
+        host_entries: Option<&[(u8, u8, bool, u32)]>,
+    ) -> (Rtc, Mid) {
+        let mut peer_cfg = RtcConfig::new().clear_codecs();
+        for &(pt, rtx, pm1, plid) in peer_entries {
+            peer_cfg
+                .codec_config()
+                .add_h264(pt.into(), Some(rtx.into()), pm1, plid);
+        }
+        let mut peer = peer_cfg.build(Instant::now());
+        let mut papi = peer.sdp_api();
+        let mid = papi.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, _pending) = papi.apply().expect("peer offer");
+        let mut host_cfg = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            .enable_bwe(None);
+        add_h264_high_4_2(&mut host_cfg);
+        if let Some(entries) = host_entries {
+            host_cfg = RtcConfig::new().clear_codecs().enable_opus(true, false);
+            for &(pt, rtx, pm1, plid) in entries {
+                host_cfg
+                    .codec_config()
+                    .add_h264(pt.into(), Some(rtx.into()), pm1, plid);
+            }
+        }
+        let mut host = host_cfg.build(Instant::now());
+        host.sdp_api().accept_offer(offer).expect("host answer");
+        assert!(host.writer(mid).is_some(), "writer for negotiated mid");
+        (host, mid)
+    }
+
+    /// Negotiated H.264 writer entries as `(pt, packetization_mode_1,
+    /// profile_level_id)` -- the exact inputs of the transportable
+    /// pick, read from the real writer.
+    fn negotiated_h264_candidates(rtc: &mut Rtc, mid: Mid) -> Vec<(Pt, bool, Option<u32>)> {
+        rtc.writer(mid)
+            .expect("writer")
+            .payload_params()
+            .filter(|p| p.spec().codec == Codec::H264)
+            .map(|p| {
+                let s = p.spec();
+                (
+                    p.pt(),
+                    s.format.packetization_mode == Some(1),
+                    s.format.profile_level_id,
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn sender_pt_follows_emitted_sps_over_real_sdp() {
         let au = |c: u8| [0, 0, 0, 1, 0x67, 0x64, c, 0x2a, 0xaa];
@@ -1977,17 +2322,27 @@ mod tests {
             sps_pt_choice(&mut host, mid, None, &[0, 0, 0, 1, 0x65, 0x88, 0x84]),
             None
         );
-        // Constrained High emitted: only the 640c2a entry matches.
+        // Constrained High emitted: only the 640c2a entry matches. The
+        // lock stores the FULL SPS profile-level-id, not just constraints.
         let locked = sps_pt_choice(&mut host, mid, None, &au(0x0c)).expect("640c choice");
-        assert_eq!(locked.1, 0x0c);
+        assert_eq!(locked.1, 0x640c2a);
         assert_eq!(
             pt_profile_level_id(&mut host, mid, locked.0),
             Some(0x640c2a)
         );
+        // Equivalent Constrained High bits (644c2a) still prefer the
+        // 640c2a entry over plain 64002a.
+        let locked = sps_pt_choice(&mut host, mid, Some(locked), &au(0x4c)).expect("644c choice");
+        assert_eq!(locked.1, 0x644c2a);
+        assert_eq!(
+            pt_profile_level_id(&mut host, mid, locked.0),
+            Some(0x640c2a),
+            "644c2a deve preferir 640c2a"
+        );
         // Plain-High fallback emitted (e.g. 257 refused, or a later IDR /
         // STREAM_CHANGE switches pattern): only the 64002a entry matches.
         let locked = sps_pt_choice(&mut host, mid, Some(locked), &au(0x00)).expect("6400 choice");
-        assert_eq!(locked.1, 0x00);
+        assert_eq!(locked.1, 0x64002a);
         assert_eq!(
             pt_profile_level_id(&mut host, mid, locked.0),
             Some(0x64002a)
@@ -2006,9 +2361,163 @@ mod tests {
         // proof the peer decodes the 4.2 SPS; compatibility stays open.
         let (mut host, mid) = negotiated_host(false);
         let locked = sps_pt_choice(&mut host, mid, None, &au(0x0c)).expect("legacy choice");
+        assert_eq!(locked.1, 0x640c2a, "lock guarda o SPS observado");
         assert_eq!(
             pt_profile_level_id(&mut host, mid, locked.0),
-            Some(0x64001f)
+            Some(0x64001f),
+            "caminho legado definido preservado"
+        );
+    }
+
+    #[test]
+    fn main_sps_chooses_main_when_negotiated_never_high_over_real_sdp() {
+        // Real negotiated Main (mode 1) entry; no High was offered.
+        let (mut host, mid) = negotiated_pair(&[(96, 97, true, 0x4d402a)], None);
+        let candidates = negotiated_h264_candidates(&mut host, mid);
+        assert!(
+            candidates
+                .iter()
+                .any(|(_, pm1, pl)| *pm1 && pl.is_some_and(|v| v >> 16 == 0x4d)),
+            "Main mode 1 negociado esperado: {candidates:?}"
+        );
+        // Initial choice WITHOUT SPS is existence only (separate from
+        // the transportable pick below).
+        assert!(has_negotiable_h264_pt(&mut host, mid));
+        // A real Main SPS (4d4028) chooses the Main entry, full stop.
+        let au_main = [0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x28, 0xaa];
+        let locked = sps_pt_choice(&mut host, mid, None, &au_main).expect("Main choice");
+        assert_eq!(locked.1, 0x4d4028);
+        let chosen_plid = pt_profile_level_id(&mut host, mid, locked.0).expect("chosen plid");
+        assert_eq!(
+            chosen_plid >> 16,
+            0x4d,
+            "Main nunca sai rotulado High: {chosen_plid:06x}"
+        );
+        // A later High SPS cannot reuse the Main lock either: with no
+        // High (or legacy) entry negotiated the choice becomes None,
+        // never the previously locked foreign-profile PT.
+        let au_high = [0, 0, 0, 1, 0x67, 0x64, 0x0c, 0x2a, 0xaa];
+        assert_eq!(
+            sps_pt_choice(&mut host, mid, Some(locked), &au_high),
+            None,
+            "candidatos: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn incompatible_main_sps_over_high_only_is_dropped_not_relabelled() {
+        // Only a modern Constrained High entry negotiated: no Main,
+        // no legacy 64001f to fall back on.
+        let (mut host, mid) = negotiated_pair(&[(102, 103, true, 0x640c2a)], None);
+        let candidates = negotiated_h264_candidates(&mut host, mid);
+        assert!(
+            candidates
+                .iter()
+                .any(|(_, pm1, pl)| *pm1 && *pl == Some(0x640c2a)),
+            "640c2a negociado esperado: {candidates:?}"
+        );
+        assert!(
+            !candidates
+                .iter()
+                .any(|(_, _, pl)| *pl == Some(LEGACY_HIGH_64001F)),
+            "sem legado nesta fixture: {candidates:?}"
+        );
+        let au_main = [0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x28, 0xaa];
+        assert_eq!(
+            sps_pt_choice(&mut host, mid, None, &au_main),
+            None,
+            "SPS Main incompatível deve ser descartado, não rotulado High: {candidates:?}"
+        );
+        // Plain High SPS with only a Constrained candidate: incoherent
+        // class, dropped unrewritten (no same-profile fallback).
+        let au_plain = [0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0xaa];
+        assert_eq!(
+            sps_pt_choice(&mut host, mid, None, &au_plain),
+            None,
+            "High plano so com Constrained: {candidates:?}"
+        );
+        // Sanity: a Constrained High SPS transports on the same writer.
+        let au_high = [0, 0, 0, 1, 0x67, 0x64, 0x0c, 0x2a, 0xaa];
+        let locked = sps_pt_choice(&mut host, mid, None, &au_high).expect("High choice");
+        assert_eq!(
+            pt_profile_level_id(&mut host, mid, locked.0),
+            Some(0x640c2a)
+        );
+    }
+
+    #[test]
+    fn main_sps_with_only_legacy_entry_is_dropped_constrained_uses_legacy() {
+        // Only the legacy 64001f entry negotiated.
+        let (mut host, mid) = negotiated_pair(&[(102, 103, true, LEGACY_HIGH_64001F)], None);
+        let candidates = negotiated_h264_candidates(&mut host, mid);
+        assert!(
+            candidates
+                .iter()
+                .any(|(_, pm1, pl)| *pm1 && *pl == Some(LEGACY_HIGH_64001F)),
+            "legado negociado esperado: {candidates:?}"
+        );
+        // Main SPS: legacy does not apply outside High/Constrained.
+        let au_main = [0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x28, 0xaa];
+        assert_eq!(
+            sps_pt_choice(&mut host, mid, None, &au_main),
+            None,
+            "Main so com legado deve ser descartado: {candidates:?}"
+        );
+        // Constrained High SPS: the defined legacy path is preserved.
+        let au_constrained = [0, 0, 0, 1, 0x67, 0x64, 0x0c, 0x2a, 0xaa];
+        let locked =
+            sps_pt_choice(&mut host, mid, None, &au_constrained).expect("legacy p/ Constrained");
+        assert_eq!(
+            pt_profile_level_id(&mut host, mid, locked.0),
+            Some(LEGACY_HIGH_64001F)
+        );
+        // Plain High SPS also rides the legacy entry (class-coherent).
+        let au_plain = [0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0xaa];
+        let locked =
+            sps_pt_choice(&mut host, mid, Some(locked), &au_plain).expect("legacy p/ High");
+        assert_eq!(
+            pt_profile_level_id(&mut host, mid, locked.0),
+            Some(LEGACY_HIGH_64001F)
+        );
+    }
+
+    #[test]
+    fn mode0_payload_is_never_transportable_over_real_writer() {
+        // Host negotiates Main ONLY as packetization-mode 0, plus a
+        // mode-1 High entry. Fragmented AUs cannot use mode 0, and a
+        // Main SPS must not fall through to the High entry either.
+        let peer = [(96, 97, false, 0x4d402a), (102, 103, true, 0x640c2a)];
+        let host_entries = [(120, 121, false, 0x4d402a), (126, 113, true, 0x640c2a)];
+        let (mut host, mid) = negotiated_pair(&peer, Some(&host_entries));
+        let candidates = negotiated_h264_candidates(&mut host, mid);
+        assert!(
+            candidates
+                .iter()
+                .any(|(_, pm1, pl)| !*pm1 && pl.is_some_and(|v| v >> 16 == 0x4d)),
+            "Main mode 0 negociado esperado: {candidates:?}"
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|(_, pm1, pl)| *pm1 && *pl == Some(0x640c2a)),
+            "High mode 1 negociado esperado: {candidates:?}"
+        );
+        let au_main = [0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x28, 0xaa];
+        assert_eq!(
+            sps_pt_choice(&mut host, mid, None, &au_main),
+            None,
+            "mode 0 rejeitado e High não rotula Main: {candidates:?}"
+        );
+        // And without any mode-1 entry at all, initial negotiability
+        // (existence only) is false: mode 0 alone is not negotiable.
+        let (mut host0, mid0) = negotiated_pair(
+            &[(96, 97, false, 0x4d402a)],
+            Some(&[(120, 121, false, 0x4d402a)]),
+        );
+        assert!(
+            !has_negotiable_h264_pt(&mut host0, mid0),
+            "candidatos: {:?}",
+            negotiated_h264_candidates(&mut host0, mid0)
         );
     }
 }

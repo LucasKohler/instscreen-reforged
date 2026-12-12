@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{RecvTimeoutError, TrySendError, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -555,27 +555,47 @@ pub(crate) enum SignalFailure {
 }
 
 /// Drains per-broker results in arrival order. The first authenticated
-/// response wins — including one already queued when a Live-hint abort
-/// arrived first, so draining continues after a hint instead of returning
-/// at once (`on_live_hint` cancels the siblings so the drain ends promptly).
-/// With no response, a live-hint abort outranks every other error; otherwise
-/// the first error is reported and later cancellations cannot overwrite it.
-/// An empty fan-out (no broker configured) reports the historic message.
-fn collect_signal_results<I>(
-    results: I,
+/// response wins. After a Live-hint abort the wait is bounded independently
+/// of a sibling still connecting: `on_live_hint` fires at once (cancelling
+/// the siblings, the same flag the user's stop feeds), then only results
+/// already available are drained with `try_recv` — an authenticated response
+/// already queued still wins over the hint, but a sibling whose Sender has
+/// not sent yet (still in DNS/TCP/TLS `open`, before it can observe the
+/// cancellation) never blocks the return. With no response the live-hint
+/// abort outranks every other error; with no hint at all the historic
+/// behaviour is kept: drain until every broker reported, and the first
+/// error wins over later cancellations. An empty fan-out (no broker
+/// configured) reports the historic message.
+fn collect_signal_results(
+    results: Receiver<anyhow::Result<serde_json::Value>>,
     on_live_hint: impl Fn(),
-) -> std::result::Result<serde_json::Value, SignalFailure>
-where
-    I: IntoIterator<Item = anyhow::Result<serde_json::Value>>,
-{
+) -> std::result::Result<serde_json::Value, SignalFailure> {
     let mut first_err: Option<anyhow::Error> = None;
-    let mut live_hint = false;
-    for r in results {
+    loop {
+        let r = match results.recv() {
+            Ok(r) => r,
+            // Every broker thread has reported (or none was configured).
+            Err(_) => break,
+        };
         match r {
             Ok(v) => return Ok(v),
             Err(e) if crate::relay::is_live_hint_retry(&e) => {
-                live_hint = true;
                 on_live_hint();
+                // Bounded wait after the hint: prioritize an authenticated
+                // response already queued, without blocking on a slow
+                // sibling Sender. `Empty` (still connecting) and
+                // `Disconnected` both end the drain here.
+                loop {
+                    match results.try_recv() {
+                        Ok(Ok(v)) => return Ok(v),
+                        Ok(Err(e)) if crate::relay::is_live_hint_retry(&e) => {
+                            on_live_hint();
+                        }
+                        Ok(Err(_)) => {}
+                        Err(_) => break,
+                    }
+                }
+                return Err(SignalFailure::LiveHintRetry);
             }
             Err(e) => {
                 if first_err.is_none() {
@@ -584,13 +604,9 @@ where
             }
         }
     }
-    if live_hint {
-        Err(SignalFailure::LiveHintRetry)
-    } else {
-        Err(SignalFailure::Other(first_err.unwrap_or_else(|| {
-            anyhow!("nenhum servidor de sinalização configurado")
-        })))
-    }
+    Err(SignalFailure::Other(first_err.unwrap_or_else(|| {
+        anyhow!("nenhum servidor de sinalização configurado")
+    })))
 }
 
 /// Sends the offer body, returns the host's `res` JSON ({answer} or {error})
@@ -2255,32 +2271,30 @@ mod tests {
         let hinted = Cell::new(false);
         // A pista tipada não pode ser descartada pelos cancelamentos
         // concorrentes das threads irmãs (nem pelo último Err qualquer).
-        let out = collect_signal_results(
-            [
-                Err(anyhow!("cancelado")),
-                Err(crate::relay::live_hint_retry_error()),
-                Err(anyhow!("cancelado")),
-            ],
-            || hinted.set(true),
-        );
+        let (tx, rx) = channel();
+        tx.send(Err(anyhow!("cancelado"))).unwrap();
+        tx.send(Err(crate::relay::live_hint_retry_error())).unwrap();
+        tx.send(Err(anyhow!("cancelado"))).unwrap();
+        drop(tx);
+        let out = collect_signal_results(rx, || hinted.set(true));
         assert!(matches!(out, Err(SignalFailure::LiveHintRetry)));
         assert!(hinted.get(), "cancelamento prioritário disparado na pista");
         // Resposta autenticada já disponível vence mesmo chegando depois
         // do abort por pista: o fan-in drena em vez de retornar na pista.
-        let out = collect_signal_results(
-            [
-                Err(crate::relay::live_hint_retry_error()),
-                Ok(serde_json::json!({ "res": { "answer": {} } })),
-                Err(anyhow!("cancelado")),
-            ],
-            || {},
-        );
+        let (tx, rx) = channel();
+        tx.send(Err(crate::relay::live_hint_retry_error())).unwrap();
+        tx.send(Ok(serde_json::json!({ "res": { "answer": {} } })))
+            .unwrap();
+        tx.send(Err(anyhow!("cancelado"))).unwrap();
+        drop(tx);
+        let out = collect_signal_results(rx, || {});
         assert!(out.is_ok(), "resposta já disponível é aceita: {out:?}");
         // Sem pista, o primeiro erro dos brokers é o motivo reportado.
-        let out = collect_signal_results(
-            [Err(anyhow!("broker-a fora")), Err(anyhow!("cancelado"))],
-            || {},
-        );
+        let (tx, rx) = channel();
+        tx.send(Err(anyhow!("broker-a fora"))).unwrap();
+        tx.send(Err(anyhow!("cancelado"))).unwrap();
+        drop(tx);
+        let out = collect_signal_results(rx, || {});
         match out {
             Err(SignalFailure::Other(e)) => {
                 assert!(e.to_string().contains("broker-a"), "motivo: {e:#}");
@@ -2288,13 +2302,112 @@ mod tests {
             other => panic!("esperado Other do primeiro broker, obtido {other:?}"),
         }
         // Nenhum broker configurado: o motivo histórico é preservado.
-        let out = collect_signal_results(std::iter::empty(), || {});
+        let (tx, rx) = channel();
+        drop(tx);
+        let out = collect_signal_results(rx, || {});
         match out {
             Err(SignalFailure::Other(e)) => {
                 assert!(e.to_string().contains("nenhum servidor"), "motivo: {e:#}");
             }
             other => panic!("esperado Other padrão, obtido {other:?}"),
         }
+    }
+
+    // Irmão ainda conectando: segura o próprio Sender atrás de uma
+    // barreira (canal local, sem rede nem sleep) até o teste liberá-lo.
+    // Liberado, se o cancelamento já disparou, reporta como o broker real
+    // reporta depois de `Conn::open`: erro "cancelado" daquela thread.
+    // Roda o fan-in em thread própria e o observa com `recv_timeout`: o
+    // retorno é confrontado com uma janela limitada, nunca com a conexão
+    // do irmão. Nas duas vias (prompta ou timeout) a barreira é liberada
+    // e as threads são juntadas, para o caminho vermelho não pendurar.
+    // O `cancel` observado é o mesmo flag que em `signal` o callback da
+    // pista marca e que o stop do usuário alimenta: cancelar continua
+    // cancelando os irmãos.
+    fn collect_with_still_connecting_sibling(
+        queue_response: bool,
+    ) -> (
+        std::result::Result<serde_json::Value, SignalFailure>,
+        Arc<AtomicBool>,
+        bool,
+    ) {
+        use std::sync::Barrier;
+        let (tx, rx) = channel::<Result<serde_json::Value>>();
+        tx.send(Err(crate::relay::live_hint_retry_error())).unwrap();
+        if queue_response {
+            tx.send(Ok(serde_json::json!({ "res": { "answer": {} } })))
+                .unwrap();
+        }
+        let sibling_tx = tx.clone();
+        drop(tx);
+        let barrier = Arc::new(Barrier::new(2));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sibling = {
+            let barrier = barrier.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                if cancel.load(Relaxed) {
+                    let _ = sibling_tx.send(Err(anyhow!("cancelado")));
+                }
+            })
+        };
+        let (out_tx, out_rx) = channel();
+        let collector = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                let out = collect_signal_results(rx, move || cancel.store(true, Relaxed));
+                let _ = out_tx.send(out);
+            })
+        };
+        let received = out_rx.recv_timeout(Duration::from_secs(2));
+        let promptly = received.is_ok();
+        barrier.wait();
+        let _ = sibling.join();
+        let _ = collector.join();
+        let out = match received {
+            Ok(out) => out,
+            Err(_) => out_rx
+                .recv()
+                .expect("collector terminou sem reportar resultado"),
+        };
+        (out, cancel, promptly)
+    }
+
+    #[test]
+    fn signal_fan_in_live_hint_abort_returns_within_bounded_window_while_sibling_still_connecting()
+    {
+        let (out, cancel, promptly) = collect_with_still_connecting_sibling(false);
+        assert!(
+            cancel.load(Relaxed),
+            "abort por pista dispara o cancelamento dos irmãos"
+        );
+        assert!(
+            matches!(out, Err(SignalFailure::LiveHintRetry)),
+            "sem resposta, a pista tipada vence os cancelamentos: {out:?}"
+        );
+        assert!(
+            promptly,
+            "retorno em janela limitada sem esperar o irmão ainda conectando"
+        );
+    }
+
+    #[test]
+    fn signal_fan_in_live_hint_abort_keeps_already_available_response_while_sibling_still_connecting()
+     {
+        let (out, cancel, promptly) = collect_with_still_connecting_sibling(true);
+        assert!(
+            cancel.load(Relaxed),
+            "abort por pista dispara o cancelamento dos irmãos"
+        );
+        assert!(
+            promptly,
+            "retorno em janela limitada sem esperar o irmão ainda conectando"
+        );
+        assert_eq!(
+            out.expect("resposta já disponível não é descartada"),
+            serde_json::json!({ "res": { "answer": {} } })
+        );
     }
 
     // ---- 2.1: buffer nativo de 30-50 ms sobre a timeline de mídia ----

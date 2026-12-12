@@ -449,13 +449,6 @@ impl PresenceGate {
         }
     }
 
-    /// Whether any currently valid hint on any broker is `Online`.
-    fn has_current_online(&self, now: u64) -> bool {
-        self.hints
-            .values()
-            .any(|s| s.kind == PresenceKind::Online && now <= s.expires_at)
-    }
-
     /// The global ordering watermark only suppresses older hints while it is
     /// backed by a current hint or proof. Once the hint that raised it has
     /// expired (or been removed by its own connection's LWT) and no proof is
@@ -555,12 +548,21 @@ impl PresenceGate {
         // new instance must match the hint it actually replaced.
         if !below_best {
             if let Some(source) = self.hints.get_mut(broker) {
+                // Only a renewal of the same source (same order key and
+                // connection) extends the hint's deadline, and never shrinks
+                // it (idempotent duplicates, as with proofs). A superior
+                // source replacing this broker's hint — newer identity,
+                // revision, or connection — takes the new notice's own
+                // deadline wholesale, even when shorter than the old hint's.
+                let same_source = source.order_key == key && source.connection == notice.connection;
                 source.order_key = key.clone();
                 source.connection = notice.connection;
                 source.kind = notice.kind;
-                if notice.expires_at > source.expires_at {
-                    source.expires_at = notice.expires_at;
-                }
+                source.expires_at = if same_source {
+                    source.expires_at.max(notice.expires_at)
+                } else {
+                    notice.expires_at
+                };
             } else {
                 self.hints.insert(
                     broker.to_string(),
@@ -1732,13 +1734,15 @@ pub(crate) fn is_live_hint_retry(err: &anyhow::Error) -> bool {
 }
 
 /// Feeds one authenticated presence publish into the gate. Returns true when
-/// the publish newly makes a `Live` hint current during an active wait — an
-/// `Online`→`Live` transition, or a first live (non-retained-replay)
-/// announcement — so the caller can cut the current request short and retry
-/// promptly instead of ignoring the hint until the request expires. The
-/// retained replay delivered on subscribe at the start of a wait returns
-/// false (no retry storm on every attempt), as do renewals of the same
-/// revision and cross-broker duplicates of a hint already current. A hint
+/// a non-retained publish newly makes a `Live` hint current during an active
+/// wait, so the caller can cut the current request short and retry promptly
+/// instead of ignoring the hint until the request expires. A retained
+/// publish (RETAIN=1, e.g. the replay delivered on subscribe) never
+/// interrupts the current offer — not even an `Online`→`Live` transition
+/// over a currently known `Online` hint: it only updates the hint, so the
+/// authenticated response correlated to the current attempt remains who
+/// confirms. Renewals of the same revision and cross-broker duplicates of a
+/// hint already current likewise return false (no retry storm). A hint
 /// never confirms anything here: only the authenticated response proof does.
 fn feed_presence_publish(
     gate: &Arc<Mutex<PresenceGate>>,
@@ -1763,9 +1767,8 @@ fn feed_presence_publish(
         );
         false
     } else {
-        let had_online = gate.has_current_online(now);
         let became_live = gate.note_notice(broker, &notice, now, false);
-        became_live && (had_online || !retained)
+        became_live && !retained
     }
 }
 
@@ -2781,8 +2784,10 @@ mod tests {
             &gate, &key, BROKER_A, &topic, &payload, NOW, true,
         ));
         assert_eq!(gate.lock().unwrap().decision(NOW), RoomDecision::Attempt);
-        // Com Online corrente conhecido, o Live retido seguinte já é a
-        // transição Online -> Live e orienta a nova tentativa.
+        // Com Online corrente conhecido, o Live seguinte é a transição
+        // Online -> Live; mas, RETIDO (RETAIN=1), jamais interrompe a
+        // oferta corrente: só atualiza a dica para Attempt. Quem confirma
+        // é a resposta autenticada correlata à tentativa corrente.
         let gate = Arc::new(Mutex::new(PresenceGate::new()));
         gate.lock().unwrap().begin_attempt("attempt-1");
         let online = presence_notice("instancia-a", 1, 1, PresenceKind::Online);
@@ -2792,19 +2797,25 @@ mod tests {
         ));
         let live2 = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
         let payload = seal_presence_notice(&key, &topic, &live2, false);
-        assert!(feed_presence_publish(
-            &gate,
-            &key,
-            BROKER_A,
-            &topic,
-            &payload,
-            NOW + 1,
-            true,
-        ));
+        assert!(
+            !feed_presence_publish(&gate, &key, BROKER_A, &topic, &payload, NOW + 1, true,),
+            "Live retido nunca interrompe a oferta corrente, mesmo após Online"
+        );
         assert_eq!(
             gate.lock().unwrap().decision(NOW + 1),
             RoomDecision::Attempt,
-            "transição orienta sem confirmar"
+            "Live retido atualiza a dica sem confirmar nem interromper"
+        );
+        gate.lock().unwrap().note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 3, PresenceKind::Live),
+            NOW + 2,
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 2),
+            RoomDecision::Live,
+            "resposta autenticada correlata vence após o Live retido"
         );
         // Primeira publicação ao vivo da espera (sem dica anterior alguma):
         // não é replay retido, orienta a nova tentativa.
@@ -2814,6 +2825,93 @@ mod tests {
         assert!(feed_presence_publish(
             &gate, &key, BROKER_A, &topic, &payload, NOW, false,
         ));
+    }
+
+    #[test]
+    fn retained_live_after_online_from_other_broker_does_not_interrupt_but_response_wins() {
+        let token = "token-sintetico-replay-outro-broker";
+        let key = key_for(token);
+        let topic = topic_presence(token);
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        // Online retido chega por B e mantém a espera.
+        let online = presence_notice("instancia-a", 1, 1, PresenceKind::Online);
+        let payload = seal_presence_notice(&key, &topic, &online, false);
+        assert!(!feed_presence_publish(
+            &gate, &key, BROKER_B, &topic, &payload, NOW, true,
+        ));
+        assert_eq!(gate.lock().unwrap().decision(NOW), RoomDecision::Waiting);
+        // Live retido chega por A: atualiza a dica, mas jamais interrompe a
+        // oferta corrente só porque há um Online retido de outro broker.
+        let live = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        let payload = seal_presence_notice(&key, &topic, &live, false);
+        assert!(
+            !feed_presence_publish(&gate, &key, BROKER_A, &topic, &payload, NOW + 1, true,),
+            "Live retido (RETAIN=1) não interrompe por Online de outro broker"
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 1),
+            RoomDecision::Attempt,
+            "dica atualizada orienta a próxima tentativa sem confirmar"
+        );
+        // A resposta autenticada correlata à tentativa corrente é quem vence.
+        gate.lock().unwrap().note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 3, PresenceKind::Live),
+            NOW + 2,
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 2),
+            RoomDecision::Live,
+            "resposta autenticada correlata confirma"
+        );
+    }
+
+    #[test]
+    fn retained_live_after_online_from_previous_attempt_does_not_interrupt_current_offer() {
+        let token = "token-sintetico-replay-tentativa-anterior";
+        let key = key_for(token);
+        let topic = topic_presence(token);
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        // Online retido da tentativa anterior: a dica sobrevive à troca de
+        // tentativa (só provas são por tentativa), mas segue só Online.
+        let online = presence_notice("instancia-a", 1, 1, PresenceKind::Online);
+        let payload = seal_presence_notice(&key, &topic, &online, false);
+        assert!(!feed_presence_publish(
+            &gate, &key, BROKER_A, &topic, &payload, NOW, true,
+        ));
+        gate.lock().unwrap().begin_attempt("attempt-2");
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 1),
+            RoomDecision::Waiting,
+            "dica Online herdada da tentativa anterior mantém a espera"
+        );
+        // O replay retido do Live na nova tentativa não interrompe a oferta
+        // corrente por causa desse Online herdado.
+        let live = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        let payload = seal_presence_notice(&key, &topic, &live, false);
+        assert!(
+            !feed_presence_publish(&gate, &key, BROKER_A, &topic, &payload, NOW + 1, true,),
+            "Live retido não interrompe por Online de tentativa anterior"
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 1),
+            RoomDecision::Attempt
+        );
+        // Controle não retido preservado: a próxima transição Live não
+        // retida (revisão nova) interrompe a tentativa corrente.
+        let live3 = presence_notice("instancia-a", 1, 3, PresenceKind::Live);
+        let payload = seal_presence_notice(&key, &topic, &live3, false);
+        assert!(
+            feed_presence_publish(&gate, &key, BROKER_A, &topic, &payload, NOW + 2, false,),
+            "Live não retido segue interrompendo a oferta corrente"
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 2),
+            RoomDecision::Attempt
+        );
     }
 
     #[test]
@@ -2983,5 +3081,157 @@ mod tests {
         let hint_oldest2 = presence_notice(&oldest, 1, 2, PresenceKind::Live);
         gate.note_retained(BROKER_A, &hint_oldest2, NOW + 11);
         assert_eq!(gate.decision(NOW + 11), RoomDecision::Attempt);
+    }
+
+    // ---- Revisão agy (etapa 1.8): prazo da dica substituída por fonte superior ----
+    // Ao trocar a dica de um broker por identidade/conexão/revisão superior,
+    // o prazo é o do aviso novo, mesmo menor que o da dica antiga; só a
+    // renovação da mesma fonte (mesma tupla) estende o prazo por max().
+
+    #[test]
+    fn superior_connection_hint_with_shorter_expiry_expires_by_its_own_deadline() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        // Dica longa na conexão 1 (prazo padrão do helper: NOW + 1_000).
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Mesma identidade/revisão, conexão superior (2) com prazo menor:
+        // a dica substituída expira pelo prazo da nova conexão, não pelo
+        // prazo maior herdado da conexão anterior.
+        let mut superior = presence_notice("instancia-a", 2, 5, PresenceKind::Live);
+        superior.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &superior, NOW);
+        assert_eq!(gate.decision(NOW + 10), RoomDecision::Attempt);
+        // Isolamento de LWT intacto: o Will da conexão antiga e o de outro
+        // broker não derrubam a dica da conexão superior.
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 5, NOW + 1);
+        assert_eq!(
+            gate.decision(NOW + 1),
+            RoomDecision::Attempt,
+            "LWT da conexão antiga não derruba a conexão superior"
+        );
+        gate.note_lwt(BROKER_B, "instancia-a", 2, 5, NOW + 1);
+        assert_eq!(
+            gate.decision(NOW + 1),
+            RoomDecision::Attempt,
+            "LWT de outro broker não derruba a dica de A"
+        );
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "conexão superior expira pelo próprio prazo menor"
+        );
+    }
+
+    #[test]
+    fn superior_revision_hint_with_shorter_expiry_expires_by_its_own_deadline() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Revisão superior da mesma fonte, com prazo menor que a dica antiga.
+        let mut superior = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        superior.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &superior, NOW);
+        assert_eq!(gate.decision(NOW + 10), RoomDecision::Attempt);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "revisão superior expira pelo próprio prazo menor"
+        );
+    }
+
+    #[test]
+    fn superior_identity_hint_with_shorter_expiry_expires_by_its_own_deadline() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let older = epoch_instance(100, 0xbbbb);
+        let newer = epoch_instance(200, 0xaaaa);
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice(&older, 1, 9, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Identidade superior (epoch maior), mesmo com revisão menor, com
+        // prazo menor que a dica da identidade antiga.
+        let mut superior = presence_notice(&newer, 1, 1, PresenceKind::Live);
+        superior.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &superior, NOW);
+        assert_eq!(gate.decision(NOW + 10), RoomDecision::Attempt);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "identidade superior expira pelo próprio prazo menor"
+        );
+    }
+
+    #[test]
+    fn same_source_renewal_extends_hint_expiry_idempotently() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let mut hint = presence_notice("instancia-a", 1, 1, PresenceKind::Live);
+        hint.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &hint, NOW);
+        assert_eq!(gate.decision(NOW + 10), RoomDecision::Attempt);
+        // Renovação da mesma fonte (mesma identidade/conexão/revisão)
+        // estende o prazo da dica além do original.
+        let mut renewal = hint.clone();
+        renewal.expires_at = NOW + 100;
+        gate.note_retained(BROKER_A, &renewal, NOW + 5);
+        // Duplicata tardia da mesma fonte com prazo menor não encolhe o
+        // prazo já estendido (extensão idempotente, como nas provas).
+        let mut duplicate = hint.clone();
+        duplicate.expires_at = NOW + 20;
+        gate.note_retained(BROKER_A, &duplicate, NOW + 6);
+        assert_eq!(
+            gate.decision(NOW + 50),
+            RoomDecision::Attempt,
+            "renovação estende e duplicata menor não encolhe"
+        );
+        assert_eq!(gate.decision(NOW + 100), RoomDecision::Attempt);
+        assert_eq!(
+            gate.decision(NOW + 101),
+            RoomDecision::Waiting,
+            "prazo estendido cumpre a própria expiração"
+        );
+    }
+
+    #[test]
+    fn current_proof_outranks_short_lived_superior_hint_until_proof_expires() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        // Prova correlata longa em B (revisão 5, prazo padrão NOW + 1_000).
+        let proof = presence_notice("instancia-a", 1, 5, PresenceKind::Live);
+        gate.note_response(BROKER_B, "attempt-1", &proof, NOW);
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        // Dica superior (revisão 6) em A, de prazo curto: entra como dica,
+        // mas não apaga a prova corrente de B.
+        let mut superior = presence_notice("instancia-a", 1, 6, PresenceKind::Live);
+        superior.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &superior, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "dica superior curta não derruba a prova corrente"
+        );
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Live,
+            "expirada a dica curta, a prova corrente ainda confirma"
+        );
+        assert_eq!(
+            gate.decision(NOW + 1_001),
+            RoomDecision::Waiting,
+            "expirada a prova e a dica, volta a aguardar"
+        );
     }
 }

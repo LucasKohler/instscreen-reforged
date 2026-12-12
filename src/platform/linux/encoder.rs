@@ -399,15 +399,31 @@ struct VaEngine {
     fps: u32,
 }
 
-/// True when `enc` declares property `name` mutable in PLAYING
-/// (`GST_PARAM_MUTABLE_PLAYING` from gstparam.h: `1 << (G_PARAM_USER_SHIFT + 1)`
-/// with `G_PARAM_USER_SHIFT == 8`). Read from the live ParamSpec so older
-/// element variants without the declaration are never written in PLAYING.
+/// Only the typed `gst::PARAM_FLAG_MUTABLE_PLAYING` bit counts: a
+/// property that is merely `gst::PARAM_FLAG_CONTROLLABLE` is not mutable
+/// in PLAYING, while one carrying only `MUTABLE_PLAYING` (no
+/// `CONTROLLABLE`) is -- that is the `cpb-size` case the VA encoders
+/// declare. Pure over the raw flag bits so the matrix is unit-tested
+/// without a GPU or a live element.
+fn mutable_in_playing_flags(flags: gst::glib::ParamFlags) -> bool {
+    flags.contains(gst::PARAM_FLAG_MUTABLE_PLAYING)
+}
+
+/// True when `enc` declares property `name` mutable in PLAYING. The bit
+/// is the typed root constant `gst::PARAM_FLAG_MUTABLE_PLAYING` of the
+/// pinned gstreamer 0.25 binding (generated from the Gst GIR,
+/// ultimately `GST_PARAM_MUTABLE_PLAYING` in `gst/gstparam.h`) -- not a
+/// hand-computed `1 << 9` derived from `G_PARAM_USER_SHIFT`, and not a
+/// `ParamFlags` bitflags type (the pinned binding exposes these root
+/// constants directly). Read from the live ParamSpec so older element
+/// variants without the declaration are never written in PLAYING, and a
+/// property that does not exist is never mutable (existence check
+/// preserved: `is_some_and` short-circuits on `find_property` returning
+/// `None`).
 fn property_mutable_in_playing(enc: &gst::Element, name: &str) -> bool {
     use gstreamer::glib::prelude::*;
-    const GST_PARAM_MUTABLE_PLAYING: u32 = 1 << 9;
     enc.find_property(name)
-        .is_some_and(|spec| spec.flags().bits() & GST_PARAM_MUTABLE_PLAYING != 0)
+        .is_some_and(|spec| mutable_in_playing_flags(spec.flags()))
 }
 
 impl VaEngine {
@@ -994,6 +1010,31 @@ mod tests {
     fn rejects_odd_sizes() {
         gst_init().expect("gst init");
         assert!(Encoder::start_with(Override::Software, cfg(321, 180, 1_000_000), |_| {}).is_err());
+    }
+
+    /// Flag matrix for the PLAYING-time `cpb-size` write, no GPU needed:
+    /// `PARAM_FLAG_CONTROLLABLE` alone must never be treated as mutable
+    /// in PLAYING, while `PARAM_FLAG_MUTABLE_PLAYING` alone must be. The
+    /// bits under test are the typed root constants
+    /// `gst::PARAM_FLAG_CONTROLLABLE` / `gst::PARAM_FLAG_MUTABLE_PLAYING`
+    /// of the pinned gstreamer 0.25 binding (source: the binding
+    /// generated from the Gst GIR / `GST_PARAM_MUTABLE_PLAYING` in
+    /// `gst/gstparam.h`), not a hand-computed `1 << 9` and not any
+    /// `ParamFlags` bitflags type.
+    #[test]
+    fn mutable_in_playing_flags_depends_only_on_gst_mutable_playing() {
+        let controllable_only = gst::PARAM_FLAG_CONTROLLABLE;
+        assert!(
+            !mutable_in_playing_flags(controllable_only),
+            "CONTROLLABLE alone is not mutable in PLAYING"
+        );
+        assert!(!mutable_in_playing_flags(gst::glib::ParamFlags::empty()));
+        let mutable_only = gst::PARAM_FLAG_MUTABLE_PLAYING;
+        assert!(
+            mutable_in_playing_flags(mutable_only),
+            "MUTABLE_PLAYING alone allows the cpb-size update in PLAYING"
+        );
+        assert!(mutable_in_playing_flags(mutable_only | controllable_only));
     }
 
     #[test]

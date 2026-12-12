@@ -67,7 +67,6 @@ pub fn is_constrained_high_4_2(profile: u8, constraints: u8, level: u8) -> bool 
 /// The SDP `profile-level-id` packed from an SPS triple:
 /// `profile_idc | constraint byte | level_idc` (e.g. `64002a` plain High
 /// 4.2 vs `640c2a` Constrained High 4.2 -- only the middle byte differs).
-#[cfg(any(windows, test))]
 pub fn profile_level_id(profile: u8, constraints: u8, level: u8) -> u32 {
     u32::from(profile) << 16 | u32::from(constraints) << 8 | u32::from(level)
 }
@@ -75,7 +74,6 @@ pub fn profile_level_id(profile: u8, constraints: u8, level: u8) -> u32 {
 /// SPS profile classification from the actual `profile_idc` + constraint
 /// byte, following RFC 6184 table 5 (the patterns str0m/WebRTC match on).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(windows, test))]
 pub enum SpsProfile {
     ConstrainedBaseline,
     Baseline,
@@ -106,7 +104,6 @@ impl SpsProfile {
 /// Classifies an SPS `(profile_idc, constraint byte)` pair. High with the
 /// `0x0c` constraint bits is [`SpsProfile::ConstrainedHigh`]; any other
 /// profile-100 SPS is plain [`SpsProfile::High`].
-#[cfg(any(windows, test))]
 pub fn classify_sps_profile(profile: u8, constraints: u8) -> SpsProfile {
     match profile {
         66 if is_constrained_baseline(profile, constraints) => SpsProfile::ConstrainedBaseline,
