@@ -1,6 +1,11 @@
-//! Portable decoded-picture types shared by every decoder backend.
+//! Portable decoded-picture types and backend reporting shared by every decoder backend.
+//!
+//! The per-OS twins (`src/decoder.rs`, `src/platform/linux/decoder.rs`) both re-export this
+//! module, so `crate::decoder::DecBackend` etc. resolve identically on Windows and Linux.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Recycled NV12 byte buffers (avoids ~185 MB/s heap churn at 1080p60).
 pub type Nv12Pool = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -29,5 +34,416 @@ impl Drop for Nv12 {
                 p.push(buf);
             }
         }
+    }
+}
+
+/// Which engine turns H.264 access units into pictures. Every variant exists on both
+/// platforms (the type is shared); each twin only ever *uses* its own pair — VA-API +
+/// OpenH264 on Linux, DXVA + Media Foundation software on Windows. Reporting a software
+/// output with an accelerated variant would be a lie, so the software variants are spelled
+/// out per platform instead of one generic "software" label.
+// Each twin only ever uses its own pair of variants, so the other platform's variants are
+// legitimately dead in any given production build (tests exercise the full repertoire).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecBackend {
+    /// GStreamer `vah264dec` (VA-API hardware decode, output downloaded to system memory).
+    Vaapi,
+    /// Media Foundation H.264 decoder driven through a D3D11 device manager (DXVA),
+    /// output surfaces copied to system memory through a staging texture.
+    Dxva,
+    /// The bundled Cisco OpenH264 (software, Linux fallback; the default off Windows).
+    #[cfg_attr(not(windows), default)]
+    OpenH264,
+    /// The Microsoft H.264 decoder MFT without a D3D11 manager (software, Windows fallback;
+    /// the default on Windows).
+    #[cfg_attr(windows, default)]
+    MfSoftware,
+}
+
+impl DecBackend {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            DecBackend::Vaapi => "VA-API H.264 (vah264dec)",
+            DecBackend::Dxva => "DXVA/D3D11 H.264 (Media Foundation)",
+            DecBackend::OpenH264 => "OpenH264 (software)",
+            DecBackend::MfSoftware => "Media Foundation (software)",
+        }
+    }
+
+    /// True only for hardware engines. A software output is never accelerated, whatever
+    /// engine object produced it.
+    pub fn is_accelerated(&self) -> bool {
+        matches!(self, DecBackend::Vaapi | DecBackend::Dxva)
+    }
+
+    /// Test-only classification helper (production reporting goes through `is_accelerated`
+    /// plus the snapshot counters).
+    #[cfg(test)]
+    pub fn is_software(&self) -> bool {
+        matches!(self, DecBackend::OpenH264 | DecBackend::MfSoftware)
+    }
+}
+
+/// `INSTSCREEN_DECODER` override. `Software` is the platform-neutral spelling; the named
+/// software variants select the platform's own software engine (see [`select_backend`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecOverride {
+    Auto,
+    Vaapi,
+    Dxva,
+    OpenH264,
+    MfSoftware,
+    Software,
+}
+
+impl DecOverride {
+    pub fn parse(v: Option<&str>) -> Self {
+        match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("openh264") => DecOverride::OpenH264,
+            Some("mfsoftware" | "mf") => DecOverride::MfSoftware,
+            Some("software" | "sw") => DecOverride::Software,
+            Some("vaapi" | "va") => DecOverride::Vaapi,
+            Some("dxva") => DecOverride::Dxva,
+            _ => DecOverride::Auto,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("INSTSCREEN_DECODER").ok().as_deref())
+    }
+}
+
+/// Picks the backend for one platform: `accel` is the accelerated engine the platform can
+/// offer (`Vaapi` on Linux, `Dxva` on Windows) when its probe succeeded, `software` is the
+/// platform's software engine (which is also what any forced accelerated engine that does
+/// not belong to this platform — or whose probe failed — resolves to).
+pub fn select_backend(
+    ov: DecOverride,
+    accel: Option<DecBackend>,
+    software: DecBackend,
+) -> DecBackend {
+    match ov {
+        DecOverride::Auto => accel.unwrap_or(software),
+        DecOverride::Software | DecOverride::OpenH264 | DecOverride::MfSoftware => software,
+        DecOverride::Vaapi => {
+            if accel == Some(DecBackend::Vaapi) {
+                DecBackend::Vaapi
+            } else {
+                software
+            }
+        }
+        DecOverride::Dxva => {
+            if accel == Some(DecBackend::Dxva) {
+                DecBackend::Dxva
+            } else {
+                software
+            }
+        }
+    }
+}
+
+/// How one delivered picture got into system memory, split so the costs stay separable
+/// (2.3 measures them apart; nothing here pre-aggregates them away):
+///
+/// - `download`: making the decoded surface readable by the CPU — the VA-API/GStreamer
+///   download behind `VideoFrameRef::from_buffer_ref_readable`, or on DXVA the
+///   `CopySubresourceRegion` into the staging texture plus the `Map`. Zero for engines
+///   that decode straight into system memory.
+/// - `plane_copy`: the CPU-side copy/interleave of the visible planes into the pooled
+///   NV12 buffer (respecting stride and crop).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferTimings {
+    pub download: Duration,
+    pub plane_copy: Duration,
+}
+
+/// Bound on retained transfer samples: at 60 fps this is a few seconds of history, and the
+/// memory cost is fixed regardless of run length or viewer count.
+pub const MAX_TRANSFER_SAMPLES: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct TransferSample {
+    download: Duration,
+    plane_copy: Duration,
+}
+
+/// Effective-backend and transfer accounting for one `Decoder`. Pure bookkeeping (no I/O):
+/// the twins feed it from their production sites, where the download/copy split is known,
+/// and the viewer polls [`DecMetricsTracker::snapshot`] to observe the result.
+///
+/// `backend` is the engine currently in effect; `accelerated_proven` only turns true once
+/// that engine has actually delivered an accelerated picture (a DXVA output verified as a
+/// D3D11 texture, a VA picture out of `vah264dec`) — initializing an accelerated engine is
+/// not proof, and a random-access-unit count never proves anything either.
+#[derive(Debug)]
+pub struct DecMetricsTracker {
+    backend: DecBackend,
+    attempted: Option<DecBackend>,
+    accelerated_proven: bool,
+    frames: u64,
+    accelerated_frames: u64,
+    software_frames: u64,
+    fallbacks: u32,
+    samples: VecDeque<TransferSample>,
+}
+
+impl DecMetricsTracker {
+    pub fn new(backend: DecBackend, attempted: Option<DecBackend>) -> Self {
+        Self {
+            backend,
+            attempted,
+            accelerated_proven: false,
+            frames: 0,
+            accelerated_frames: 0,
+            software_frames: 0,
+            fallbacks: 0,
+            samples: VecDeque::with_capacity(MAX_TRANSFER_SAMPLES),
+        }
+    }
+
+    /// Records one delivered picture. `accelerated_output` must be true only when the
+    /// picture demonstrably came out of the accelerated engine, never because the engine
+    /// was initialized or selected.
+    pub fn note_frame(&mut self, accelerated_output: bool, timings: TransferTimings) {
+        self.frames = self.frames.saturating_add(1);
+        if accelerated_output {
+            self.accelerated_frames = self.accelerated_frames.saturating_add(1);
+            self.accelerated_proven = true;
+        } else {
+            self.software_frames = self.software_frames.saturating_add(1);
+        }
+        if self.samples.len() >= MAX_TRANSFER_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(TransferSample {
+            download: timings.download,
+            plane_copy: timings.plane_copy,
+        });
+    }
+
+    /// The accelerated engine was refused (at init or mid-stream) and the software engine
+    /// is in effect from now on. The caller returns an error for the current access unit
+    /// so the viewer asks for a fresh IDR on the software path.
+    pub fn note_fallback(&mut self, software: DecBackend) {
+        self.backend = software;
+        self.accelerated_proven = false;
+        self.fallbacks = self.fallbacks.saturating_add(1);
+    }
+
+    pub fn snapshot(&self) -> DecMetricsSnapshot {
+        let downloads: Vec<Duration> = self.samples.iter().map(|s| s.download).collect();
+        let copies: Vec<Duration> = self.samples.iter().map(|s| s.plane_copy).collect();
+        let totals: Vec<Duration> = self
+            .samples
+            .iter()
+            .map(|s| s.download + s.plane_copy)
+            .collect();
+        DecMetricsSnapshot {
+            backend: self.backend,
+            attempted: self.attempted,
+            accelerated_proven: self.accelerated_proven,
+            frames: self.frames,
+            accelerated_frames: self.accelerated_frames,
+            software_frames: self.software_frames,
+            fallbacks: self.fallbacks,
+            samples: self.samples.len(),
+            download_p95: crate::stats::percentile_duration(&downloads, 0.95),
+            copy_p95: crate::stats::percentile_duration(&copies, 0.95),
+            transfer_p95: crate::stats::percentile_duration(&totals, 0.95),
+        }
+    }
+}
+
+/// Point-in-time view of a [`DecMetricsTracker`]. Durations keep full resolution —
+/// a 250 µs copy reports as 250 µs, never rounded down to "0 ms".
+#[derive(Clone, Copy, Debug)]
+pub struct DecMetricsSnapshot {
+    /// Backend in effect (engine label).
+    pub backend: DecBackend,
+    /// Accelerated backend that was attempted, if any (may differ after a fallback).
+    pub attempted: Option<DecBackend>,
+    /// The accelerated backend has demonstrably delivered a picture.
+    pub accelerated_proven: bool,
+    pub frames: u64,
+    pub accelerated_frames: u64,
+    pub software_frames: u64,
+    pub fallbacks: u32,
+    /// Transfer samples currently retained (≤ [`MAX_TRANSFER_SAMPLES`]).
+    pub samples: usize,
+    pub download_p95: Duration,
+    pub copy_p95: Duration,
+    pub transfer_p95: Duration,
+}
+
+impl DecMetricsSnapshot {
+    /// True only when an accelerated backend is in effect *and* has proven output.
+    pub fn is_accelerated(&self) -> bool {
+        self.backend.is_accelerated() && self.accelerated_proven
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn us(n: u64) -> Duration {
+        Duration::from_micros(n)
+    }
+
+    #[test]
+    fn override_parsing() {
+        use DecOverride as O;
+        assert_eq!(O::parse(None), O::Auto);
+        assert_eq!(O::parse(Some(" OpenH264 ")), O::OpenH264);
+        assert_eq!(O::parse(Some("vaapi")), O::Vaapi);
+        assert_eq!(O::parse(Some("dxva")), O::Dxva);
+        assert_eq!(O::parse(Some("mfsoftware")), O::MfSoftware);
+        assert_eq!(O::parse(Some("software")), O::Software);
+        assert_eq!(O::parse(Some("sw")), O::Software);
+        assert_eq!(O::parse(Some("nonsense")), O::Auto);
+    }
+
+    #[test]
+    fn backend_selection_per_platform() {
+        use DecBackend as B;
+        use DecOverride as O;
+        // Linux shape: accel = VA-API, software = OpenH264.
+        assert_eq!(
+            select_backend(O::Auto, Some(B::Vaapi), B::OpenH264),
+            B::Vaapi
+        );
+        assert_eq!(select_backend(O::Auto, None, B::OpenH264), B::OpenH264);
+        assert_eq!(
+            select_backend(O::Vaapi, Some(B::Vaapi), B::OpenH264),
+            B::Vaapi
+        );
+        assert_eq!(select_backend(O::Vaapi, None, B::OpenH264), B::OpenH264);
+        // Windows shape: accel = DXVA, software = MF.
+        assert_eq!(
+            select_backend(O::Auto, Some(B::Dxva), B::MfSoftware),
+            B::Dxva
+        );
+        assert_eq!(
+            select_backend(O::Dxva, Some(B::Dxva), B::MfSoftware),
+            B::Dxva
+        );
+        assert_eq!(select_backend(O::Dxva, None, B::MfSoftware), B::MfSoftware);
+        // The other platform's accelerated name never selects this platform's engine.
+        assert_eq!(
+            select_backend(O::Dxva, Some(B::Vaapi), B::OpenH264),
+            B::OpenH264
+        );
+        assert_eq!(
+            select_backend(O::Vaapi, Some(B::Dxva), B::MfSoftware),
+            B::MfSoftware
+        );
+        // Every software spelling resolves to the platform's own software backend.
+        for ov in [O::Software, O::OpenH264, O::MfSoftware] {
+            assert_eq!(select_backend(ov, Some(B::Vaapi), B::OpenH264), B::OpenH264);
+            assert_eq!(
+                select_backend(ov, Some(B::Dxva), B::MfSoftware),
+                B::MfSoftware
+            );
+        }
+    }
+
+    #[test]
+    fn accelerated_proof_requires_an_accelerated_picture() {
+        let mut t = DecMetricsTracker::new(DecBackend::Dxva, Some(DecBackend::Dxva));
+        let zero = TransferTimings::default();
+        // Initializing/selecting DXVA alone proves nothing.
+        let s = t.snapshot();
+        assert_eq!(s.backend, DecBackend::Dxva);
+        assert!(!s.accelerated_proven);
+        assert!(!s.is_accelerated());
+        // A software-classified picture must not prove acceleration either.
+        t.note_frame(false, zero);
+        let s = t.snapshot();
+        assert_eq!(
+            (s.frames, s.software_frames, s.accelerated_frames),
+            (1, 1, 0)
+        );
+        assert!(!s.is_accelerated());
+        // A verified accelerated picture proves it.
+        t.note_frame(true, zero);
+        let s = t.snapshot();
+        assert!(s.accelerated_proven && s.is_accelerated());
+        assert_eq!(
+            (s.frames, s.software_frames, s.accelerated_frames),
+            (2, 1, 1)
+        );
+        // Falling back to software revokes the accelerated claim for the current backend.
+        t.note_fallback(DecBackend::MfSoftware);
+        let s = t.snapshot();
+        assert_eq!(s.backend, DecBackend::MfSoftware);
+        assert_eq!(s.attempted, Some(DecBackend::Dxva));
+        assert!(!s.is_accelerated());
+        assert_eq!(s.fallbacks, 1);
+        // Historical accelerated frames stays counted; software keeps counting as software.
+        t.note_frame(false, zero);
+        let s = t.snapshot();
+        assert_eq!((s.accelerated_frames, s.software_frames), (1, 2));
+        assert!(!s.is_accelerated());
+    }
+
+    #[test]
+    fn sub_millisecond_timings_are_not_rounded_to_zero() {
+        let mut t = DecMetricsTracker::new(DecBackend::Vaapi, Some(DecBackend::Vaapi));
+        for _ in 0..20 {
+            t.note_frame(
+                true,
+                TransferTimings {
+                    download: us(250),
+                    plane_copy: us(125),
+                },
+            );
+        }
+        let s = t.snapshot();
+        assert_eq!(s.download_p95, us(250));
+        assert_eq!(s.copy_p95, us(125));
+        assert_eq!(s.transfer_p95, us(375));
+        assert!(s.download_p95 > Duration::ZERO);
+    }
+
+    #[test]
+    fn transfer_samples_are_bounded_and_percentiles_see_the_tail() {
+        let mut t = DecMetricsTracker::new(DecBackend::OpenH264, None);
+        // 1000 frames of 100 µs, then one 10 ms copy: the ring keeps only the last
+        // MAX_TRANSFER_SAMPLES samples, so the retained window stays bounded no matter
+        // how long the decoder runs.
+        for _ in 0..1000 {
+            t.note_frame(
+                false,
+                TransferTimings {
+                    download: Duration::ZERO,
+                    plane_copy: us(100),
+                },
+            );
+        }
+        assert_eq!(t.snapshot().samples, MAX_TRANSFER_SAMPLES);
+        assert_eq!(t.snapshot().frames, 1000);
+        t.note_frame(
+            false,
+            TransferTimings {
+                download: Duration::ZERO,
+                plane_copy: Duration::from_millis(10),
+            },
+        );
+        let s = t.snapshot();
+        assert_eq!(s.samples, MAX_TRANSFER_SAMPLES);
+        assert_eq!(s.copy_p95, us(100));
+        assert_eq!(s.download_p95, Duration::ZERO);
+    }
+
+    #[test]
+    fn empty_snapshot_is_zeroed_and_software_labelled() {
+        let t = DecMetricsTracker::new(DecBackend::OpenH264, None);
+        let s = t.snapshot();
+        assert_eq!(s.frames, 0);
+        assert_eq!(s.samples, 0);
+        assert_eq!(s.copy_p95, Duration::ZERO);
+        assert!(!s.is_accelerated());
+        assert!(s.backend.is_software());
     }
 }

@@ -119,6 +119,25 @@ pub struct WatchStats {
     pub entry_latency: Option<Duration>,
     /// Post-video drop -> next frame delivered (2.3 measurement).
     pub resume_latency: Option<Duration>,
+    /// Effective decoder backend label (`DecBackend::display_name`); empty until the
+    /// decode loop creates its decoder. Software labels stay software (2.2).
+    pub decoder_backend: String,
+    /// True only when an accelerated backend has demonstrably delivered a picture.
+    pub decoder_accelerated: bool,
+    /// Recent transfer costs (2.2 accounting, 2.3 measures p95 properly): download/
+    /// mapping, CPU plane copy and their total, at full `Duration` resolution.
+    pub decode_download_p95: Duration,
+    pub decode_copy_p95: Duration,
+    pub decode_transfer_p95: Duration,
+    /// Process CPU % over the last sampling second (whole-process, one core = 100%).
+    pub cpu_pct: f64,
+    /// Decoder accounting counters behind the backend label above (2.2 report seam).
+    pub decoder_attempted: String,
+    pub decoder_frames: u64,
+    pub decoder_accelerated_frames: u64,
+    pub decoder_software_frames: u64,
+    pub decoder_fallbacks: u32,
+    pub decoder_samples: usize,
 }
 
 /// A running watch. Drop it to leave.
@@ -1219,6 +1238,34 @@ pub fn decode_loop(
     });
 }
 
+/// 2.2 seam (kept separable from the loop on purpose): copies the decoder's effective
+/// backend + bounded transfer snapshot into `WatchStats`. Called once at decoder
+/// creation and on the existing one-second tick; no loop structure changes.
+fn note_decoder_snapshot(
+    stats: &Arc<Mutex<WatchStats>>,
+    snap: crate::media::decoder::DecMetricsSnapshot,
+    cpu_pct: Option<f64>,
+) {
+    let mut st = stats.lock().unwrap();
+    st.decoder_backend = snap.backend.display_name().to_string();
+    st.decoder_accelerated = snap.is_accelerated();
+    st.decoder_attempted = snap
+        .attempted
+        .map(|b| b.display_name().to_string())
+        .unwrap_or_default();
+    st.decoder_frames = snap.frames;
+    st.decoder_accelerated_frames = snap.accelerated_frames;
+    st.decoder_software_frames = snap.software_frames;
+    st.decoder_fallbacks = snap.fallbacks;
+    st.decoder_samples = snap.samples;
+    st.decode_download_p95 = snap.download_p95;
+    st.decode_copy_p95 = snap.copy_p95;
+    st.decode_transfer_p95 = snap.transfer_p95;
+    if let Some(cpu) = cpu_pct {
+        st.cpu_pct = cpu;
+    }
+}
+
 fn decode_loop_inner(
     rx: std::sync::mpsc::Receiver<(Arc<[u8]>, Option<i64>)>,
     stats: Arc<Mutex<WatchStats>>,
@@ -1233,6 +1280,8 @@ fn decode_loop_inner(
         Ok(d) => d,
         Err(e) => return eprintln!("[watch] decoder: {e:#}"),
     };
+    let mut cpu_meter = crate::stats::CpuMeter::new();
+    note_decoder_snapshot(&stats, dec.metrics(), None);
     let (mut n, mut mark, mut last_frame) = (0u32, Instant::now(), Instant::now());
     let mut seen_any = false;
     let mut last_size = (0u32, 0u32);
@@ -1287,7 +1336,10 @@ fn decode_loop_inner(
             }
             let elapsed = mark.elapsed();
             if elapsed >= Duration::from_secs(1) {
+                let snap = dec.metrics();
+                let cpu_pct = cpu_meter.sample();
                 stats.lock().unwrap().fps = n as f32 / elapsed.as_secs_f32();
+                note_decoder_snapshot(&stats, snap, Some(cpu_pct));
                 (n, mark) = (0, Instant::now());
             }
         }

@@ -70,6 +70,57 @@ pub fn percentile(v: &mut [f32], p: f32) -> f32 {
     v[i.min(v.len() - 1)]
 }
 
+/// Percentile of `Duration` samples at full resolution: a sub-millisecond copy
+/// (the common case for a plane copy) reports its real microseconds instead of
+/// being truncated to whole milliseconds and reading as 0 ms. Empty input is
+/// `Duration::ZERO` ("no samples yet"), callers that care check the sample count.
+pub(crate) fn percentile_duration(samples: &[Duration], p: f32) -> Duration {
+    if samples.is_empty() {
+        return Duration::ZERO;
+    }
+    let mut v: Vec<Duration> = samples.to_vec();
+    v.sort();
+    let p = p.clamp(0.0, 1.0);
+    let i = ((v.len() as f32 * p).ceil() as usize).saturating_sub(1);
+    v[i.min(v.len() - 1)]
+}
+
+/// Process CPU percentage between successive [`CpuMeter::sample`] calls (100% =
+/// one whole core). The viewer polls this once a second from its decode loop;
+/// the host `Sampler` keeps its own accounting for the CSV.
+pub(crate) struct CpuMeter {
+    last_t: Instant,
+    last_cpu: u64,
+    cores: f64,
+}
+
+impl CpuMeter {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_t: Instant::now(),
+            last_cpu: process_cpu_100ns(),
+            cores: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .max(1) as f64,
+        }
+    }
+
+    /// CPU % since the previous sample (the first sample measures since `new`).
+    pub(crate) fn sample(&mut self) -> f64 {
+        let now = Instant::now();
+        let cpu = process_cpu_100ns();
+        let dt = now.duration_since(self.last_t).as_secs_f64();
+        let pct = if dt > 0.0 {
+            cpu.saturating_sub(self.last_cpu) as f64 / 1e7 / dt / self.cores * 100.0
+        } else {
+            0.0
+        };
+        (self.last_t, self.last_cpu) = (now, cpu);
+        pct
+    }
+}
+
 #[cfg(windows)]
 fn filetime(f: FILETIME) -> u64 {
     ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
@@ -286,6 +337,40 @@ mod tests {
         assert_eq!(super::percentile(&mut v, 0.5), 3.0);
         assert_eq!(super::percentile(&mut v, 0.99), 5.0);
         assert_eq!(super::percentile(&mut [], 0.5), 0.0);
+    }
+
+    #[test]
+    fn duration_percentile_keeps_sub_millisecond_resolution() {
+        let samples: Vec<Duration> = (1..=100u64).map(Duration::from_micros).collect();
+        assert_eq!(
+            super::percentile_duration(&samples, 0.5),
+            Duration::from_micros(50)
+        );
+        assert_eq!(
+            super::percentile_duration(&samples, 0.95),
+            Duration::from_micros(95)
+        );
+        assert_eq!(
+            super::percentile_duration(&samples, 1.0),
+            Duration::from_micros(100)
+        );
+        // A flat 250 µs stream must not read as 0 ms at any percentile.
+        let flat = vec![Duration::from_micros(250); 8];
+        assert_eq!(
+            super::percentile_duration(&flat, 0.95),
+            Duration::from_micros(250)
+        );
+        assert!(super::percentile_duration(&flat, 0.95) > Duration::ZERO);
+        assert_eq!(super::percentile_duration(&[], 0.95), Duration::ZERO);
+    }
+
+    #[test]
+    fn cpu_meter_samples_are_finite() {
+        let mut meter = super::CpuMeter::new();
+        let first = meter.sample();
+        assert!(first.is_finite() && first >= 0.0);
+        let second = meter.sample();
+        assert!(second.is_finite() && second >= 0.0);
     }
 
     // ---- Primeira imagem e retomada (objetivo 1.4, testes primeiro) ----

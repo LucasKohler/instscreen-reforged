@@ -13,9 +13,10 @@
 pub(crate) use crate::media::decoder::*;
 
 use crate::gst::gst_init;
+use crate::media::decoder::{DecMetricsSnapshot, DecMetricsTracker, TransferTimings};
 use crate::media::vdec::{
     DecBackend, DecOverride, FailTracker, OutputWatch, VA_DECODE_LAUNCH, copy_nv12_planes, has_idr,
-    select_decoder,
+    select_backend,
 };
 use anyhow::{Result, anyhow};
 use gstreamer as gst;
@@ -46,6 +47,7 @@ enum Engine {
 pub struct Decoder {
     engine: Engine,
     pool: Nv12Pool,
+    metrics: DecMetricsTracker,
 }
 
 fn soft_decoder() -> Result<OhDecoder> {
@@ -67,28 +69,48 @@ impl Decoder {
     /// Like [`Decoder::new`] with an explicit backend override (tests, smoke runs).
     pub(crate) fn with_override(ov: DecOverride) -> Result<Self> {
         let pool: Nv12Pool = Arc::new(Mutex::new(Vec::with_capacity(4)));
-        let want = select_decoder(ov, ov != DecOverride::OpenH264 && has_va_decoder());
-        let engine = match want {
-            DecBackend::Vaapi => match VaDecoder::new() {
-                Ok(v) => Engine::Va(Box::new(v)),
-                Err(e) => {
-                    eprintln!("[decoder] vah264dec indisponível: {e:#}; usando OpenH264");
-                    Engine::Soft(soft_decoder()?)
-                }
-            },
-            DecBackend::OpenH264 => Engine::Soft(soft_decoder()?),
+        // Probe VA-API only when the override could actually select it (Auto/Vaapi):
+        // forcing software must not pay for (or fail on) the GStreamer factory lookup.
+        let accel = if matches!(ov, DecOverride::Auto | DecOverride::Vaapi) && has_va_decoder() {
+            Some(DecBackend::Vaapi)
+        } else {
+            None
         };
-        eprintln!(
-            "[decoder] {}",
-            match engine {
-                Engine::Va(_) => DecBackend::Vaapi,
-                Engine::Soft(_) => DecBackend::OpenH264,
+        let want = select_backend(ov, accel, DecBackend::OpenH264);
+        let mut attempted = None;
+        let mut fell_back = false;
+        let engine = match want {
+            DecBackend::Vaapi => {
+                attempted = Some(DecBackend::Vaapi);
+                match VaDecoder::new() {
+                    Ok(v) => Engine::Va(Box::new(v)),
+                    Err(e) => {
+                        eprintln!("[decoder] vah264dec indisponível: {e:#}; usando OpenH264");
+                        fell_back = true;
+                        Engine::Soft(soft_decoder()?)
+                    }
+                }
             }
-            .display_name()
-        );
-        Ok(Self { engine, pool })
+            _ => Engine::Soft(soft_decoder()?),
+        };
+        let current = match engine {
+            Engine::Va(_) => DecBackend::Vaapi,
+            Engine::Soft(_) => DecBackend::OpenH264,
+        };
+        eprintln!("[decoder] {}", current.display_name());
+        let mut metrics = DecMetricsTracker::new(current, attempted);
+        if fell_back {
+            metrics.note_fallback(DecBackend::OpenH264);
+        }
+        Ok(Self {
+            engine,
+            pool,
+            metrics,
+        })
     }
 
+    /// Backend in effect (engine label; see [`Decoder::metrics`] for proven output).
+    /// Test-only: production reporting reads the metrics snapshot.
     #[cfg(test)]
     pub(crate) fn backend(&self) -> DecBackend {
         match self.engine {
@@ -97,16 +119,23 @@ impl Decoder {
         }
     }
 
+    /// Effective backend plus bounded transfer accounting (download vs plane copy).
+    pub(crate) fn metrics(&self) -> DecMetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
     /// Feeds one access unit; calls `on_frame` for every picture that comes out. An `Err` means
     /// the stream is damaged or has not started at a keyframe: the caller should request one.
     pub fn decode(&mut self, au: &[u8], mut on_frame: impl FnMut(Nv12)) -> Result<()> {
         if let Engine::Va(va) = &mut self.engine {
-            match va.decode(au, &self.pool, &mut on_frame) {
+            match va.decode(au, &self.pool, &mut self.metrics, &mut on_frame) {
                 VaOutcome::Done => return Ok(()),
                 VaOutcome::Err(e) => return Err(e),
                 VaOutcome::GiveUp(e) => {
                     eprintln!("[decoder] vah264dec falhou repetidamente ({e:#}); usando OpenH264");
+                    self.metrics.note_fallback(DecBackend::OpenH264);
                     self.engine = Engine::Soft(soft_decoder()?);
+                    // Err makes the caller request an IDR the software decoder can start from.
                     return Err(e);
                 }
             }
@@ -130,11 +159,15 @@ impl Decoder {
                 .flush_remaining()
                 .map_err(|e| anyhow!("falha ao esvaziar o decodificador H.264: {e}"))?;
             for pic in &pics {
-                on_frame(soft_to_nv12(&self.pool, pic)?);
+                let (frame, timings) = soft_to_nv12(&self.pool, pic)?;
+                self.metrics.note_frame(false, timings);
+                on_frame(frame);
             }
             return Ok(());
         };
-        on_frame(soft_to_nv12(&self.pool, &pic)?);
+        let (frame, timings) = soft_to_nv12(&self.pool, &pic)?;
+        self.metrics.note_frame(false, timings);
+        on_frame(frame);
         Ok(())
     }
 
@@ -143,36 +176,47 @@ impl Decoder {
     #[cfg(test)]
     pub fn flush(&mut self, mut on_frame: impl FnMut(Nv12)) -> Result<()> {
         let oh = match &mut self.engine {
-            Engine::Va(va) => return va.flush(&self.pool, &mut on_frame),
+            Engine::Va(va) => return va.flush(&self.pool, &mut self.metrics, &mut on_frame),
             Engine::Soft(oh) => oh,
         };
         let pics = oh
             .flush_remaining()
             .map_err(|e| anyhow!("falha ao esvaziar o decodificador H.264: {e}"))?;
         for pic in &pics {
-            on_frame(soft_to_nv12(&self.pool, pic)?);
+            let (frame, timings) = soft_to_nv12(&self.pool, pic)?;
+            self.metrics.note_frame(false, timings);
+            on_frame(frame);
         }
         Ok(())
     }
 }
 
-/// openh264 picture -> NV12 in a pooled buffer.
-fn soft_to_nv12(pool: &Nv12Pool, pic: &impl YUVSource) -> Result<Nv12> {
+/// openh264 picture -> NV12 in a pooled buffer. The conversion is pure CPU plane work:
+/// download is zero and the timed `i420_to_nv12` run is counted as plane copy.
+fn soft_to_nv12(pool: &Nv12Pool, pic: &impl YUVSource) -> Result<(Nv12, TransferTimings)> {
     let (w, h) = pic.dimensions();
     let (ys, us, vs) = pic.strides();
     let mut data = take_buf(pool);
+    let started = Instant::now();
     let (stride, rows) = i420_to_nv12(w, h, pic.y(), ys, pic.u(), pic.v(), us.max(vs), &mut data);
+    let plane_copy = started.elapsed();
     if stride == 0 || rows == 0 {
         return Err(anyhow!("quadro H.264 com dimensões inválidas"));
     }
-    Ok(Nv12 {
-        w: w as u32,
-        h: h as u32,
-        stride: stride as u32,
-        rows: rows as u32,
-        data,
-        pool: Some(pool.clone()),
-    })
+    Ok((
+        Nv12 {
+            w: w as u32,
+            h: h as u32,
+            stride: stride as u32,
+            rows: rows as u32,
+            data,
+            pool: Some(pool.clone()),
+        },
+        TransferTimings {
+            download: Duration::ZERO,
+            plane_copy,
+        },
+    ))
 }
 
 fn take_buf(pool: &Nv12Pool) -> Vec<u8> {
@@ -311,7 +355,13 @@ impl VaDecoder {
         }
     }
 
-    fn decode(&mut self, au: &[u8], pool: &Nv12Pool, on_frame: &mut impl FnMut(Nv12)) -> VaOutcome {
+    fn decode(
+        &mut self,
+        au: &[u8],
+        pool: &Nv12Pool,
+        metrics: &mut DecMetricsTracker,
+        on_frame: &mut impl FnMut(Nv12),
+    ) -> VaOutcome {
         let idr = has_idr(au);
         if self.need_key && !idr {
             return VaOutcome::Err(anyhow!("aguardando quadro-chave H.264"));
@@ -357,8 +407,10 @@ impl VaDecoder {
         {
             wait = Duration::ZERO;
             match sample_to_nv12(&sample, pool) {
-                Ok(f) => {
+                Ok((f, timings)) => {
                     emitted += 1;
+                    // A picture out of vah264dec is proven accelerated output.
+                    metrics.note_frame(true, timings);
                     on_frame(f);
                 }
                 Err(e) => return self.failed(e),
@@ -385,7 +437,12 @@ impl VaDecoder {
     /// Ends the stream: EOS through the pipeline, delivering every picture still inside, bounded
     /// by [`VA_DRAIN_MAX`]. The pipeline is rebuilt on the next keyframe.
     #[cfg(test)]
-    fn flush(&mut self, pool: &Nv12Pool, on_frame: &mut impl FnMut(Nv12)) -> Result<()> {
+    fn flush(
+        &mut self,
+        pool: &Nv12Pool,
+        metrics: &mut DecMetricsTracker,
+        on_frame: &mut impl FnMut(Nv12),
+    ) -> Result<()> {
         if self.stale || self.need_key || self.watch.lag() == 0 {
             return Ok(());
         }
@@ -399,7 +456,11 @@ impl VaDecoder {
                 .sink
                 .try_pull_sample(gst::ClockTime::from_mseconds(50))
             {
-                Some(sample) => on_frame(sample_to_nv12(&sample, pool)?),
+                Some(sample) => {
+                    let (frame, timings) = sample_to_nv12(&sample, pool)?;
+                    metrics.note_frame(true, timings);
+                    on_frame(frame);
+                }
                 None => {
                     if self.pipe.sink.is_eos() || self.pipe.poll_error().is_some() {
                         break;
@@ -415,7 +476,12 @@ impl VaDecoder {
     }
 }
 
-fn sample_to_nv12(sample: &gst::Sample, pool: &Nv12Pool) -> Result<Nv12> {
+/// VA sample -> NV12 in a pooled buffer, with the transfer split measured: making the
+/// frame CPU-readable (the caps filter keeps no DMABuf feature, so GStreamer downloads
+/// the VA surface into system memory here — that mapping/download is the `download`
+/// part) versus the strided plane copy into the pooled buffer (`plane_copy`).
+fn sample_to_nv12(sample: &gst::Sample, pool: &Nv12Pool) -> Result<(Nv12, TransferTimings)> {
+    let download_started = Instant::now();
     let buf = sample
         .buffer()
         .ok_or_else(|| anyhow!("amostra sem buffer"))?;
@@ -431,16 +497,25 @@ fn sample_to_nv12(sample: &gst::Sample, pool: &Nv12Pool) -> Result<Nv12> {
     let y = vf.plane_data(0).map_err(|e| anyhow!("plano Y: {e}"))?;
     let uv = vf.plane_data(1).map_err(|e| anyhow!("plano UV: {e}"))?;
     let (w, h) = (info.width() as usize, info.height() as usize);
+    let download = download_started.elapsed();
+    let copy_started = Instant::now();
     let mut data = take_buf(pool);
     let (stride, rows) = copy_nv12_planes(y, ys, uv, uvs, w, h, &mut data)?;
-    Ok(Nv12 {
-        w: w as u32,
-        h: h as u32,
-        stride: stride as u32,
-        rows: rows as u32,
-        data,
-        pool: Some(pool.clone()),
-    })
+    let plane_copy = copy_started.elapsed();
+    Ok((
+        Nv12 {
+            w: w as u32,
+            h: h as u32,
+            stride: stride as u32,
+            rows: rows as u32,
+            data,
+            pool: Some(pool.clone()),
+        },
+        TransferTimings {
+            download,
+            plane_copy,
+        },
+    ))
 }
 
 /// Converts planar I420 into the NV12 layout the renderer expects: a Y plane of
@@ -611,6 +686,17 @@ mod tests {
     fn forced_software_backend_is_reported() {
         let dec = Decoder::with_override(DecOverride::OpenH264).unwrap();
         assert_eq!(dec.backend(), DecBackend::OpenH264);
+        // Software must never be reported as accelerated.
+        let snap = dec.metrics();
+        assert_eq!(snap.backend, DecBackend::OpenH264);
+        assert_eq!(snap.attempted, None);
+        assert!(!snap.accelerated_proven);
+        assert!(!snap.is_accelerated());
+        assert!(snap.backend.is_software());
+        // The generic spelling resolves to the same Linux software backend.
+        let dec = Decoder::with_override(DecOverride::Software).unwrap();
+        assert_eq!(dec.backend(), DecBackend::OpenH264);
+        assert_eq!(dec.metrics().attempted, None);
     }
 
     #[test]

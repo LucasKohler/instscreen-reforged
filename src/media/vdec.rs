@@ -1,58 +1,14 @@
-//! Pure pieces of the Linux video decoder: backend selection, the GStreamer launch string, the
-//! failure-streak state machine and the NV12 plane copy.
+//! Pure pieces shared by the video decoders: the GStreamer launch string, the
+//! failure-streak state machine, the silence watch and the NV12 plane/staging copies.
+//! Backend selection and reporting live in [`crate::media::decoder`] and are re-exported
+//! here so the historic `crate::media::vdec::DecBackend` paths keep resolving.
 
 use crate::media::encoder::nals;
 use anyhow::{Result, bail};
 use std::time::Duration;
 
-/// Which engine turns H.264 access units into pictures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecBackend {
-    /// GStreamer `vah264dec` (VA-API hardware decode, output downloaded to system memory).
-    Vaapi,
-    /// The bundled Cisco OpenH264 (software).
-    OpenH264,
-}
-
-impl DecBackend {
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            DecBackend::Vaapi => "VA-API H.264 (vah264dec)",
-            DecBackend::OpenH264 => "OpenH264 (software)",
-        }
-    }
-}
-
-/// `INSTSCREEN_DECODER` override.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecOverride {
-    Auto,
-    OpenH264,
-    Vaapi,
-}
-
-impl DecOverride {
-    pub fn parse(v: Option<&str>) -> Self {
-        match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("openh264" | "software" | "sw") => DecOverride::OpenH264,
-            Some("vaapi" | "va") => DecOverride::Vaapi,
-            _ => DecOverride::Auto,
-        }
-    }
-
-    pub fn from_env() -> Self {
-        Self::parse(std::env::var("INSTSCREEN_DECODER").ok().as_deref())
-    }
-}
-
-/// Picks the backend: an explicit `openh264` wins; otherwise VA when `vah264dec` exists.
-pub fn select_decoder(ov: DecOverride, has_vah264dec: bool) -> DecBackend {
-    match ov {
-        DecOverride::OpenH264 => DecBackend::OpenH264,
-        DecOverride::Vaapi | DecOverride::Auto if has_vah264dec => DecBackend::Vaapi,
-        DecOverride::Vaapi | DecOverride::Auto => DecBackend::OpenH264,
-    }
-}
+#[cfg(any(not(windows), test))]
+pub use crate::media::decoder::{DecBackend, DecOverride, select_backend};
 
 /// Decode pipeline for `vah264dec`. The raw-video caps filter has no memory feature, which keeps
 /// the output in system memory (the decoder downloads from VA surfaces itself).
@@ -201,6 +157,36 @@ pub fn copy_nv12_planes(
     Ok((stride, rows))
 }
 
+/// Copies the visible `w x h` crop out of a mapped NV12 staging texture: one contiguous
+/// mapping whose rows are `pitch` bytes apart, Y plane first (`pitch * coded_h` bytes),
+/// then the interleaved UV plane. This is the DXVA/D3D11 staging layout (and, with
+/// `pitch == stride`, the same split a GStreamer VA download presents plane-wise).
+/// `coded_h` is the texture's coded height, not the visible crop: the UV offset must be
+/// computed from the coded height or every chroma row shifts. Never reads past `mapped`:
+/// a mapping too short for the coded planes is an error, as is a pitch below the crop.
+/// Windows production uses it for the DXVA staging copy; Linux compiles it for tests only.
+#[cfg(any(windows, test))]
+pub fn copy_nv12_staging(
+    mapped: &[u8],
+    pitch: usize,
+    coded_h: usize,
+    w: usize,
+    h: usize,
+    out: &mut Vec<u8>,
+) -> Result<(usize, usize)> {
+    if coded_h == 0 || coded_h > (1 << 15) {
+        bail!("altura codificada inválida {coded_h}");
+    }
+    let uv_offset = pitch
+        .checked_mul(coded_h)
+        .ok_or_else(|| anyhow::anyhow!("pitch NV12 sem espaço para {pitch}x{coded_h}"))?;
+    if uv_offset > mapped.len() {
+        bail!("staging NV12 curto demais para {w}x{h}");
+    }
+    let (y, uv) = mapped.split_at(uv_offset);
+    copy_nv12_planes(y, pitch, uv, pitch, w, h, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,11 +206,26 @@ mod tests {
     #[test]
     fn backend_selection() {
         use DecOverride as O;
-        assert_eq!(select_decoder(O::Auto, true), DecBackend::Vaapi);
-        assert_eq!(select_decoder(O::Auto, false), DecBackend::OpenH264);
-        assert_eq!(select_decoder(O::Vaapi, true), DecBackend::Vaapi);
-        assert_eq!(select_decoder(O::Vaapi, false), DecBackend::OpenH264);
-        assert_eq!(select_decoder(O::OpenH264, true), DecBackend::OpenH264);
+        assert_eq!(
+            select_backend(O::Auto, Some(DecBackend::Vaapi), DecBackend::OpenH264),
+            DecBackend::Vaapi
+        );
+        assert_eq!(
+            select_backend(O::Auto, None, DecBackend::OpenH264),
+            DecBackend::OpenH264
+        );
+        assert_eq!(
+            select_backend(O::Vaapi, Some(DecBackend::Vaapi), DecBackend::OpenH264),
+            DecBackend::Vaapi
+        );
+        assert_eq!(
+            select_backend(O::Vaapi, None, DecBackend::OpenH264),
+            DecBackend::OpenH264
+        );
+        assert_eq!(
+            select_backend(O::OpenH264, Some(DecBackend::Vaapi), DecBackend::OpenH264),
+            DecBackend::OpenH264
+        );
     }
 
     #[test]
@@ -329,6 +330,34 @@ mod tests {
         let (s, r) = copy_nv12_planes(&y, 6, &uv, 8, 4, 2, &mut out).unwrap();
         assert_eq!((s, r), (4, 2));
         assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 11, 21]);
+    }
+
+    #[test]
+    fn staging_copy_respects_pitch_coded_height_and_crop() {
+        // Staging texture: pitch 8, coded height 4 (visible crop 4x2 at the top-left),
+        // so UV starts at byte 32 — not at the visible 4*2 = 8.
+        let mut mapped = vec![9u8; 8 * 4 * 3 / 2];
+        // Y rows (4 coded rows, 4 visible bytes each + padding).
+        for r in 0..4 {
+            for c in 0..4 {
+                mapped[r * 8 + c] = 10 + (r * 4 + c) as u8;
+            }
+        }
+        // UV rows start at 32: 2 coded UV rows at pitch 8.
+        for r in 0..2 {
+            for c in 0..4 {
+                mapped[32 + r * 8 + c] = 100 + (r * 4 + c) as u8;
+            }
+        }
+        let mut out = Vec::new();
+        let (s, r) = copy_nv12_staging(&mapped, 8, 4, 4, 2, &mut out).unwrap();
+        assert_eq!((s, r), (4, 2));
+        assert_eq!(out, [10, 11, 12, 13, 14, 15, 16, 17, 100, 101, 102, 103]);
+        // Short mappings and undersized pitches error instead of reading past the map.
+        assert!(copy_nv12_staging(&mapped[..20], 8, 4, 4, 2, &mut out).is_err());
+        assert!(copy_nv12_staging(&mapped, 8, 4, 4, 2, &mut out).is_ok());
+        assert!(copy_nv12_staging(&mapped, 2, 4, 4, 2, &mut out).is_err());
+        assert!(copy_nv12_staging(&mapped, 8, 0, 4, 2, &mut out).is_err());
     }
 
     #[test]
