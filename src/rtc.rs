@@ -8,7 +8,7 @@ use std::ops::Deref;
 use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use str0m::bwe::BweKind;
 use str0m::change::SdpOffer;
@@ -16,6 +16,8 @@ use str0m::format::Codec;
 use str0m::media::{MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
+
+use crate::media::h264::parse_sps_profile;
 
 /// Minimum per-viewer bitrate; below this a new viewer is refused (CP4, M4.7).
 pub const MIN_KBPS: u32 = 1500;
@@ -167,6 +169,133 @@ struct Peer {
 /// Callbacks from peers back into the session (keyframe requests).
 pub type KeyframeFn = Arc<dyn Fn() + Send + Sync>;
 
+/// Cap on how long the first ready peer of a near-simultaneous cohort waits
+/// for the remaining admitted peers to finish connecting, so one IDR serves
+/// the whole cohort instead of the first peer's IDR locking the encoder's
+/// 1 s gate against the rest (the ~1.1 s tail in r56/r57). Bounds ONLY the
+/// initial request, ONLY while a mate is still connecting (isolated peers
+/// pay nothing); anchored at the first deferral, never extended by joiners.
+/// Worst-case added latency: this cap, well under the 1 s gate it saves.
+pub(crate) const INITIAL_IDR_DEFERRAL_CAP_MS: u64 = 250;
+
+/// Single state for a peer's initial-keyframe lifecycle: returned by the
+/// coalescer and kept as the peer loop's local state (no parallel bools).
+/// `Idle`/`NoVideo` are local-loop states the coalescer never returns;
+/// `Done` also covers "hub gone" (cancel without firing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Initial {
+    /// Nothing asked yet.
+    Idle,
+    /// Asked; coalesced into the open cohort, waiting for mates or the cap.
+    Pending,
+    /// Forward one request to the encoder gate now (transient decision).
+    Fire,
+    /// Settled: fired by this peer or a mate, or the hub went away.
+    Done,
+    /// Connected without a negotiable video payload (local state only;
+    /// see the exclusion in `run_peer`).
+    NoVideo,
+}
+
+/// Real first-image readiness: ICE/DTLS connected (`Event::Connected`) AND
+/// a video section negotiated with some negotiable H.264 payload type.
+/// Existence only -- the PT actually chosen for sending is picked later
+/// from the emitted SPS (see `sps_pt_choice`), so readiness must not
+/// require a chosen PT or the cohort IDR (which produces that SPS)
+/// could never fire: no IDR<->PT cycle.
+fn initial_video_ready(connected: bool, has_negotiable_video_pt: bool) -> bool {
+    connected && has_negotiable_video_pt
+}
+
+/// Coalesces only the FIRST keyframe request of each admitted peer.
+/// The encoder's `IdrGate` stays the single limiter of emitted IDRs (at
+/// most one per second per layer, clocked by real emissions); this only
+/// decides WHEN the initial request is forwarded to `on_keyframe`: at once
+/// for an isolated peer, or once when the last connecting mate is ready /
+/// the cap expires. Initial-class asks (peer not yet delivered a keyframe)
+/// include its first PLI/FIR and congestion recovery -- forwarding those
+/// at once would emit the cohort IDR early and re-lock the gate; recovery
+/// of an already-delivered peer, the preview and the safety IDR bypass
+/// this unchanged. Caller-supplied monotonic ms (synthetic in tests).
+#[derive(Debug, Default)]
+struct InitialIdrCoalescer {
+    /// Admitted peers not yet ready: the ones a ready peer may wait for.
+    waiting: Vec<u64>,
+    /// Ready peers whose initial request is coalesced in the open cohort.
+    pending: Vec<u64>,
+    /// Peers whose initial request already fired (or was served by a mate).
+    done: Vec<u64>,
+    /// Cohort deadline (ms); `Some` only while a cohort is open.
+    deadline_ms: Option<u64>,
+}
+
+impl InitialIdrCoalescer {
+    /// A peer was admitted (registered with the hub, before its thread ran).
+    fn admitted(&mut self, id: u64) {
+        if !self.waiting.contains(&id) && !self.pending.contains(&id) && !self.done.contains(&id) {
+            self.waiting.push(id);
+        }
+    }
+
+    /// One ask from a really-ready peer (connected + negotiable video
+    /// payload): its first request, a re-ask while pending (peer-loop
+    /// poll, undelivered PLI/recovery) -- all the same transition. Fires
+    /// at once when nobody else is connecting; otherwise joins (or opens)
+    /// the cohort without moving its deadline, and fires when the last
+    /// mate is ready/gone or the cap expires, whichever comes first.
+    fn request(&mut self, id: u64, now_ms: u64) -> Initial {
+        if self.done.contains(&id) {
+            return Initial::Done;
+        }
+        self.waiting.retain(|p| *p != id);
+        if !self.pending.contains(&id) {
+            if self.deadline_ms.is_none() {
+                if self.waiting.is_empty() {
+                    self.done.push(id);
+                    return Initial::Fire;
+                }
+                self.deadline_ms = Some(now_ms.saturating_add(INITIAL_IDR_DEFERRAL_CAP_MS));
+            }
+            self.pending.push(id);
+        }
+        // Pending (new or re-ask): fire when the cohort is complete or the
+        // anchored cap expires, whichever comes first.
+        let due = self.deadline_ms.is_none_or(|deadline| now_ms >= deadline);
+        if due || self.waiting.is_empty() {
+            self.fire_cohort()
+        } else {
+            Initial::Pending
+        }
+    }
+
+    /// The peer is gone for coalescing purposes: thread exit (close, kick,
+    /// ICE failure), a failed admission after slot reservation (SDP, socket
+    /// or spawn error), or exclusion of a connected peer that negotiated
+    /// no video payload. It stops blocking its cohort, and a cohort left
+    /// with nobody pending is cancelled so a later peer never joins a
+    /// stale deadline.
+    fn gone(&mut self, id: u64) {
+        self.waiting.retain(|p| *p != id);
+        self.pending.retain(|p| *p != id);
+        self.done.retain(|p| *p != id);
+        if self.pending.is_empty() {
+            self.deadline_ms = None;
+        }
+    }
+
+    /// Closes the cohort: every pending peer is served by the single fire
+    /// the caller is about to send through the encoder's IDR gate.
+    fn fire_cohort(&mut self) -> Initial {
+        for id in self.pending.drain(..) {
+            if !self.done.contains(&id) {
+                self.done.push(id);
+            }
+        }
+        self.deadline_ms = None;
+        Initial::Fire
+    }
+}
+
 /// How an offer reached the host (answerer) or was generated (native viewer):
 /// the route alone selects the ICE gathering policy, never the SDP or token.
 /// LAN HTTP is same-network, so server-reflexive candidates can only add the
@@ -207,17 +336,32 @@ pub struct Hub {
     pub preset_kbps: Mutex<u32>,
     on_keyframe: KeyframeFn,
     qpc: QpcClock,
+    /// First-image cohort state (see [`InitialIdrCoalescer`]).
+    initial_idr: Mutex<InitialIdrCoalescer>,
+    created: Instant,
 }
 
 pub(crate) fn has_name(list: &[String], name: &str) -> bool {
     list.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
-struct JoinGuard<'a>(&'a AtomicUsize, bool);
+/// Slot reservation guard: releases the `joining` count, and (while the
+/// cohort registration is still armed) unregisters the peer from
+/// first-image coalescing. Armed at reservation; disarmed only when the
+/// peer thread actually spawns (its exit then owns the cleanup), so every
+/// early error return after reservation cancels both registrations.
+struct JoinGuard<'a> {
+    joining: &'a AtomicUsize,
+    armed: bool,
+    cohort: Option<(&'a Hub, u64)>,
+}
 impl Drop for JoinGuard<'_> {
     fn drop(&mut self) {
-        if self.1 {
-            self.0.fetch_sub(1, Relaxed);
+        if self.armed {
+            self.joining.fetch_sub(1, Relaxed);
+        }
+        if let Some((hub, id)) = self.cohort {
+            hub.initial_gone(id);
         }
     }
 }
@@ -243,6 +387,8 @@ impl Hub {
             preset_kbps: Mutex::new(preset_kbps),
             on_keyframe,
             qpc: QpcClock::new(),
+            initial_idr: Mutex::new(InitialIdrCoalescer::default()),
+            created: Instant::now(),
         })
     }
 
@@ -257,6 +403,40 @@ impl Hub {
 
     pub fn len(&self) -> usize {
         self.peer_count.load(Relaxed)
+    }
+
+    /// Registers an admitted peer as still-connecting for first-image
+    /// coalescing. Called at slot reservation in `accept_offer` -- before
+    /// SDP parsing, STUN gathering or any socket work, with no lock held
+    /// across the network -- so a peer that already holds a reserved slot
+    /// blocks its cohort from the start instead of only appearing here
+    /// after negotiation. Every path that drops the reservation without
+    /// a running thread (guard drop on error, spawn failure) must call
+    /// `initial_gone` for the same id; the thread exit path does too.
+    fn initial_admitted(&self, id: u64) {
+        self.initial_idr.lock().unwrap().admitted(id);
+    }
+
+    /// One initial-class ask from a really-ready peer (see the coalescer):
+    /// first request, pending re-ask, undelivered PLI/recovery -- one entry.
+    fn initial_request(&self, id: u64) -> Initial {
+        let now_ms = self.created.elapsed().as_millis() as u64;
+        self.initial_idr.lock().unwrap().request(id, now_ms)
+    }
+
+    /// The peer no longer blocks its cohort (exit, failed admission, or
+    /// connected without a negotiable video payload).
+    fn initial_gone(&self, id: u64) {
+        self.initial_idr.lock().unwrap().gone(id);
+    }
+
+    /// Time left until the open cohort's deferral cap expires, if any.
+    /// `run_peer` caps its `recv_timeout` by this so the cap fires on
+    /// time instead of overshooting by up to one extra 250 ms wake.
+    fn initial_deadline_wait(&self) -> Option<Duration> {
+        let deadline_ms = self.initial_idr.lock().unwrap().deadline_ms?;
+        let now_ms = self.created.elapsed().as_millis() as u64;
+        Some(Duration::from_millis(deadline_ms.saturating_sub(now_ms)))
     }
 
     /// Bitrate the encoder should use now (D6, D8).
@@ -428,7 +608,7 @@ impl Hub {
             bail!("Quem transmite removeu ou recusou você nesta transmissão.");
         }
         // Atomically reserve a slot before slow STUN gathering so concurrent offers cannot exceed max_peers.
-        let mut guard = {
+        let (mut guard, id) = {
             let peers = self.peers.lock().unwrap();
             let active = peers.len() + self.joining.load(Relaxed);
             if let Some(reason) = admission(
@@ -438,8 +618,19 @@ impl Hub {
             ) {
                 bail!(reason);
             }
+            // Reserve the slot and register the joiner before releasing
+            // admission to the next offer. The guard rolls back both.
+            let id = self.next_id.fetch_add(1, Relaxed);
+            self.initial_admitted(id);
             self.joining.fetch_add(1, Relaxed);
-            JoinGuard(&self.joining, true)
+            (
+                JoinGuard {
+                    joining: &self.joining,
+                    armed: true,
+                    cohort: Some((self, id)),
+                },
+                id,
+            )
         };
         let offer: SdpOffer = serde_json::from_str(offer_json).context("oferta SDP inválida")?;
         // No BWE: its pacer queues up to ~2 s when the encoder overshoots the estimate. We prefer loss to lag.
@@ -460,7 +651,6 @@ impl Hub {
             .map_err(|e| anyhow!("SDP: {e}"))?;
         let answer_json = serde_json::to_string(&answer)?;
 
-        let id = self.next_id.fetch_add(1, Relaxed);
         let info = Arc::new(Mutex::new(PeerInfo {
             id,
             name: clean,
@@ -486,10 +676,12 @@ impl Hub {
                 needs_kf: needs_kf.clone(),
             });
             self.peer_count.store(peers.len(), Relaxed);
-            guard.1 = false;
+            guard.armed = false;
+            guard.cohort = None;
             self.joining.fetch_sub(1, Relaxed);
         }
         let hub = Arc::downgrade(self);
+        let hub_peer = hub.clone();
         let info2 = info.clone();
         let kf = self.on_keyframe.clone();
         let qpc = self.qpc;
@@ -507,12 +699,15 @@ impl Hub {
                     qpc,
                     queued_video,
                     needs_kf,
+                    id,
+                    hub_peer,
                 ) {
                     eprintln!("[peer {id}] encerrado: {e:#}");
                 }
                 let i = info2.lock().unwrap().clone();
                 log_connection(i.connected, &i.route, started.elapsed());
                 if let Some(h) = hub.upgrade() {
+                    h.initial_gone(id);
                     let mut peers = h.peers.lock().unwrap();
                     peers.retain(|p| p.info.lock().unwrap().id != id);
                     h.peer_count.store(peers.len(), Relaxed);
@@ -522,6 +717,11 @@ impl Hub {
             let mut peers = self.peers.lock().unwrap();
             peers.retain(|p| p.info.lock().unwrap().id != id);
             self.peer_count.store(peers.len(), Relaxed);
+            // No thread ran to cancel the registration on exit: do it
+            // here (same cleanup as the thread-exit path), or the
+            // orphaned id would block every later cohort up to the cap.
+            drop(peers);
+            self.initial_gone(id);
             return Err(e.into());
         }
         Ok(answer_json)
@@ -814,35 +1014,61 @@ pub fn qpc_now_100ns() -> i64 {
     crate::platform::clock::now_100ns()
 }
 
-/// Scores an H.264 payload format for the stream we actually encode.
-/// Packetization-mode 1 dominates everything else: our sender fragments
-/// access units larger than the MTU, which mode 0 cannot carry, so a
-/// mode-1 Baseline must beat a mode-0 High (the old weights let mode 0 win).
-/// Within mode 1, High profile (100) at level 4.2 (42) wins, with a small
-/// bonus for the constraint byte our encoders actually emit (Linux SPS:
-/// 0x0c, the Constrained High pattern; Windows MF: 0x00). Both advertised
-/// entries are profile 100 -- the plan's operational Constrained High -- and
-/// a High decoder accepts either constraint pattern.
-fn h264_pt_score(packetization_mode_1: bool, profile_level_id: Option<u32>) -> i32 {
-    const PREFERRED_CONSTRAINTS: u32 = if cfg!(target_os = "linux") {
-        0x0c
-    } else {
-        0x00
-    };
+/// Preference used only when no SPS has been observed (audio picks
+/// ignore it; video picks pass the observed SPS byte). SDP negotiation
+/// precedes the first encoded frame, so at `MediaAdded` time neither
+/// platform nor static config proves what the encoder will emit.
+const DEFAULT_PREFERRED_CONSTRAINTS: u32 = if cfg!(target_os = "linux") {
+    0x0c
+} else {
+    0x00
+};
+
+/// Constraint byte of the SPS in an access unit, if it carries one.
+/// Read-only: the AU is sent exactly as encoded, never rewritten to
+/// fit a profile label.
+fn sps_constraint_byte(au: &[u8]) -> Option<u32> {
+    parse_sps_profile(au).map(|(_, c, _)| u32::from(c))
+}
+
+/// Scores an H.264 payload format for the stream we actually encode,
+/// preferring the constraint pattern of the observed SPS
+/// (`preferred_constraints`: `0x0c` for `640c2a`, `0x00` for `64002a`).
+/// Packetization-mode 1 dominates everything else (mode 0 cannot carry
+/// our fragmented AUs). Within mode 1 the High family dominates every
+/// other profile at any level -- a Baseline/Main decoder cannot decode
+/// our CABAC High stream, so level 4.2 must never let one tie or beat a
+/// High entry (agy ranking finding); level is only a tie-break inside
+/// the family, below the observed-pattern bonus.
+fn h264_pt_score(
+    packetization_mode_1: bool,
+    profile_level_id: Option<u32>,
+    preferred_constraints: u32,
+) -> i32 {
     let mut score = 0;
     if packetization_mode_1 {
-        score += 8;
+        score += 32;
     }
     if let Some(pl) = profile_level_id {
         // profile-level-id: profile | constraints | level (100 = High, 42 = 4.2).
-        if pl >> 16 == 0x64 {
-            score += 2;
-            if (pl >> 8) & 0xff == PREFERRED_CONSTRAINTS {
-                score += 1;
+        let profile = pl >> 16;
+        let constraints = (pl >> 8) & 0xff;
+        if profile == 0x64 && (constraints == 0x00 || constraints == 0x0c) {
+            score += 12;
+            if constraints == preferred_constraints {
+                score += 2;
             }
+        } else if profile == 0x64 {
+            score += 8;
+        } else if profile == 0x4d {
+            score += 4;
+        } else if profile == 0x42 && constraints & 0x40 != 0 {
+            score += 3;
+        } else if profile == 0x42 {
+            score += 2;
         }
         if pl & 0xff == 0x2a {
-            score += 2;
+            score += 1;
         }
     }
     score
@@ -856,11 +1082,15 @@ fn h264_pt_score(packetization_mode_1: bool, profile_level_id: Option<u32>) -> i
 /// Two entries, because str0m (following RFC 6184 table 5) treats the
 /// constraint byte as part of the profile: `64002a` is plain High (pattern
 /// 0x00) and `640c2a` is Constrained High (pattern 0x0c), and they only match
-/// peers offering the same profile. Our encoders all emit profile_idc 100
-/// without B-frames (the plan's operational Constrained High), but the SPS
-/// constraint byte varies by backend -- Linux OpenH264 emits 0x0c, Windows MF
-/// typically 0x00, VA is driver-dependent -- so both profiles are offered and
-/// `pick_pt` prefers the one this platform emits. str0m matches by profile,
+/// peers offering the same profile. The SPS constraint byte varies by
+/// backend and by fallback (MF 257 accepted or refused, VA driver,
+/// OpenH264), and SDP precedes the first frame, so both profiles are
+/// offered and the sender picks between the negotiated entries from
+/// the emitted SPS (see `Msg::Video` in `run_peer`), never from the
+/// platform or the requested MF type. Keeping both entries also
+/// preserves strict peers that offer only `640c..` and legacy peers
+/// (e.g. only `64001f`): they still negotiate an entry instead of
+/// failing. str0m matches by profile,
 /// penalizes level distance, and keeps the locally configured level in the
 /// answer: a native peer negotiates a 4.2 entry, a peer offering only 64001f
 /// still negotiates that entry (SDP success then is no proof the 4.2 SPS
@@ -871,7 +1101,12 @@ pub(crate) fn add_h264_high_4_2(cfg: &mut RtcConfig) {
     codecs.add_h264(126.into(), Some(113.into()), true, 0x640c2a);
 }
 
-pub(crate) fn pick_pt(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
+pub(crate) fn pick_pt(
+    rtc: &mut Rtc,
+    mid: Mid,
+    codec: Codec,
+    preferred_constraints: u32,
+) -> Option<Pt> {
     let w = rtc.writer(mid)?;
     let mut best: Option<(i32, Pt)> = None;
     for p in w.payload_params() {
@@ -885,6 +1120,7 @@ pub(crate) fn pick_pt(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
             score += h264_pt_score(
                 s.format.packetization_mode == Some(1),
                 s.format.profile_level_id,
+                preferred_constraints,
             );
         }
         if best.map(|(b, _)| score > b).unwrap_or(true) {
@@ -892,6 +1128,48 @@ pub(crate) fn pick_pt(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
         }
     }
     best.map(|(_, pt)| pt)
+}
+
+/// Negotiated `profile-level-id` of a chosen payload type (for logs/tests).
+fn pt_profile_level_id(rtc: &mut Rtc, mid: Mid, pt: Pt) -> Option<u32> {
+    let w = rtc.writer(mid)?;
+    w.payload_params()
+        .find(|p| p.pt() == pt)
+        .and_then(|p| p.spec().format.profile_level_id)
+}
+
+/// PT for sending, derived from the SPS actually carried by this AU:
+/// `640c2a` picks the Constrained High entry, plain-High `64002a` picks
+/// the plain entry, and an AU without SPS keeps the current choice.
+/// Re-picking only ever switches among already-negotiated PTs (a peer
+/// that negotiated a single/legacy entry keeps that one, best-effort);
+/// the AU itself is sent as encoded, never rewritten.
+fn sps_pt_choice(
+    rtc: &mut Rtc,
+    mid: Mid,
+    locked: Option<(Pt, u32)>,
+    au: &[u8],
+) -> Option<(Pt, u32)> {
+    let Some(c) = sps_constraint_byte(au) else {
+        return locked;
+    };
+    if locked.is_some_and(|(_, pref)| pref == c) {
+        return locked;
+    }
+    pick_pt(rtc, mid, Codec::H264, c)
+        .map(|pt| (pt, c))
+        .or(locked)
+}
+
+/// Brief-upgrade access from a peer thread: the `Arc` lives only inside
+/// this helper (never retained past the call, so dropping the session
+/// still closes the hub under live threads), and the caller fires
+/// `on_keyframe` only after it drops. Dropped hub answers `Done` (cancel).
+fn weak_initial_request(hub: &Weak<Hub>, id: u64) -> Initial {
+    match hub.upgrade() {
+        Some(h) => h.initial_request(id),
+        None => Initial::Done,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -904,16 +1182,24 @@ fn run_peer(
     qpc: QpcClock,
     queued_video: Arc<AtomicUsize>,
     needs_kf: Arc<AtomicBool>,
+    peer_id: u64,
+    hub: Weak<Hub>,
 ) -> Result<()> {
     let sock_map: Vec<(SocketAddr, Arc<UdpSocket>)> = sockets
         .into_iter()
         .filter_map(|s| s.local_addr().ok().map(|a| (a, s)))
         .collect();
-    let mut video: Option<(Mid, Pt)> = None;
+    let mut video_mid: Option<Mid> = None;
+    let mut video_locked: Option<(Pt, u32)> = None;
+    let mut video_negotiable = false;
     let mut audio: Option<(Mid, Pt)> = None;
     let mut connected = false;
     let mut awaiting_kf = false;
     let mut disconnected_at: Option<Instant> = None;
+    let mut initial = Initial::Idle;
+    // True once a keyframe AU was actually written to this peer: splits
+    // initial-class requests (coalesced) from delivered-peer recovery.
+    let mut sent_keyframe = false;
     let mut last_kf = Instant::now() - Duration::from_secs(10);
     let mut sent_bytes = 0u64;
     let mut sent_mark = (Instant::now(), 0u64);
@@ -935,17 +1221,50 @@ fn run_peer(
                         connected = true;
                         disconnected_at = None;
                         info.lock().unwrap().connected = true;
-                        on_keyframe();
+                        // No keyframe request here: the initial request is
+                        // coalesced after the output drain (see below), once
+                        // a negotiable video payload is also known.
                     }
                     Event::MediaAdded(m) => {
                         if m.kind == MediaKind::Video {
-                            video = pick_pt(&mut rtc, m.mid, Codec::H264).map(|pt| (m.mid, pt));
+                            // SDP precedes the first frame: no SPS is observable
+                            // yet, so only remember the mid. The PT is picked
+                            // lazily from the first SPS-bearing AU in
+                            // `Msg::Video`; both High patterns are already in
+                            // the negotiated answer, so no renegotiation.
+                            video_mid = Some(m.mid);
+                            // Existence only (cohort readiness): some H.264
+                            // PT negotiated. The chosen PT stays deferred
+                            // until the first SPS-bearing AU (`sps_pt_choice`),
+                            // so readiness never waits on the SPS/IDR itself.
+                            video_negotiable = pick_pt(
+                                &mut rtc,
+                                m.mid,
+                                Codec::H264,
+                                DEFAULT_PREFERRED_CONSTRAINTS,
+                            )
+                            .is_some();
                         } else {
-                            audio = pick_pt(&mut rtc, m.mid, Codec::Opus).map(|pt| (m.mid, pt));
+                            audio = pick_pt(
+                                &mut rtc,
+                                m.mid,
+                                Codec::Opus,
+                                DEFAULT_PREFERRED_CONSTRAINTS,
+                            )
+                            .map(|pt| (m.mid, pt));
                         }
                     }
                     Event::KeyframeRequest(_) => {
-                        if last_kf.elapsed() > Duration::from_millis(500) {
+                        // PLI/FIR recovery, split by delivery: a peer that
+                        // already received a keyframe -- or whose initial
+                        // already fired but the AU still never landed --
+                        // asks at once, as before. A peer still waiting for
+                        // its first frame is initial-class: the post-drain
+                        // step below coalesces it instead of letting it
+                        // emit the cohort's IDR early and re-lock the gate.
+                        if (sent_keyframe || initial == Initial::Done)
+                            && last_kf.elapsed() > Duration::from_millis(500)
+                        {
                             last_kf = Instant::now();
                             on_keyframe();
                         }
@@ -986,8 +1305,41 @@ fn run_peer(
         if disconnected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(4)) {
             bail!("conexão perdida");
         }
+        // Initial request, coalesced across the cohort (see the
+        // coalescer). Readiness is connected + negotiable video payload
+        // (existence only) -- never a chosen PT, which only the first
+        // SPS-bearing AU (this cohort's IDR) can determine. Re-asked
+        // every loop iteration; the `recv_timeout` below is capped by
+        // the cohort deadline so the cap expires on time.
+        // A peer connected without a negotiable video payload (fixed at
+        // SDP) can never become ready: exclude it once instead of
+        // letting it tax every later cohort the full cap. A late video
+        // `MediaAdded` still asks below as a fresh (unregistered) id, so
+        // exclusion can only cost this peer its blocking vote for one
+        // cohort, never its first image.
+        if connected && !video_negotiable && initial == Initial::Idle {
+            initial = Initial::NoVideo;
+            if let Some(h) = hub.upgrade() {
+                h.initial_gone(peer_id);
+            }
+        }
+        if initial != Initial::Done && initial_video_ready(connected, video_negotiable) {
+            match weak_initial_request(&hub, peer_id) {
+                Initial::Fire => {
+                    initial = Initial::Done;
+                    on_keyframe();
+                }
+                Initial::Pending => initial = Initial::Pending,
+                Initial::Done => initial = Initial::Done,
+                // The coalescer never returns these; keep the local state.
+                Initial::Idle | Initial::NoVideo => {}
+            }
+        }
+        // Congestion recovery: same delivery split as PLI above (delivered
+        // asks at once; undelivered is initial-class, re-asked above).
         if connected
             && needs_kf.swap(false, Relaxed)
+            && (sent_keyframe || initial == Initial::Done)
             && last_kf.elapsed() > Duration::from_millis(500)
         {
             last_kf = Instant::now();
@@ -1001,6 +1353,17 @@ fn run_peer(
         let wait = timeout
             .saturating_duration_since(now)
             .min(Duration::from_millis(250));
+        // Cap the wait by the cohort deadline too: with no traffic the
+        // next wake would otherwise overshoot the deferral cap by up to
+        // one extra 250 ms interval instead of expiring on time.
+        let wait = if initial == Initial::Pending {
+            match hub.upgrade().and_then(|h| h.initial_deadline_wait()) {
+                Some(deadline_wait) => wait.min(deadline_wait),
+                None => wait,
+            }
+        } else {
+            wait
+        };
         let first = match rx.recv_timeout(wait) {
             Ok(m) => Some(m),
             Err(RecvTimeoutError::Timeout) => None,
@@ -1032,7 +1395,34 @@ fn run_peer(
                     }
                     Msg::Video(data, t, keyframe) => {
                         queued_video.fetch_sub(1, Relaxed);
-                        if let (true, Some((mid, pt))) = (connected, video) {
+                        // Capture the SPS before choosing (or re-choosing)
+                        // the PT: only the emitted bytes prove `640c2a` vs
+                        // `64002a` -- never the platform, a static config,
+                        // or the accepted MF type. Parse until locked, then
+                        // only on keyframes (SPS lives on IDR AUs; a
+                        // STREAM_CHANGE surfaces on the next IDR).
+                        // Re-picking only switches among already-negotiated
+                        // PTs: no renegotiation, no SPS rewriting.
+                        if connected
+                            && let Some(mid) = video_mid
+                            && (video_locked.is_none() || keyframe)
+                        {
+                            let chosen = sps_pt_choice(&mut rtc, mid, video_locked, &data);
+                            if chosen != video_locked {
+                                if let Some((pt, pref)) = chosen {
+                                    let plid = pt_profile_level_id(&mut rtc, mid, pt);
+                                    eprintln!(
+                                        "[rtc] PT H.264 pelo SPS constraints={pref:#04x} profile-level-id={} pt={pt:?} (sem renegociar nem reescrever SPS)",
+                                        plid.map(|v| format!("{v:06x}"))
+                                            .unwrap_or_else(|| "desconhecido".to_string())
+                                    );
+                                }
+                                video_locked = chosen;
+                            }
+                        }
+                        if let (true, Some(mid), Some((pt, _))) =
+                            (connected, video_mid, video_locked)
+                        {
                             // Guard against SendQueue bufferbloat: str0m's SendQueue is unbounded,
                             // so if unsent packets exceed 100 ms or 180 KB, shed inter-frames and
                             // wait for a fresh keyframe once the queue drains.
@@ -1060,7 +1450,15 @@ fn run_peer(
                                     rtp,
                                     data,
                                 )?;
+                                if keyframe {
+                                    sent_keyframe = true;
+                                }
                             }
+                        } else if connected && video_mid.is_some() {
+                            // No SPS-bearing AU yet (the first SDP preceded
+                            // the first frames): pre-IDR frames are
+                            // undecodable for this peer anyway; ask for IDR.
+                            needs_kf.store(true, Relaxed);
                         }
                     }
                     Msg::Audio(data, rtp_time) => {
@@ -1151,28 +1549,35 @@ mod tests {
         assert_eq!(target_kbps(6000, &[None], 10_000_000, 1), 6000); // no u32 overflow on huge upload
     }
     #[test]
-    fn h264_pt_prefers_constrained_high_4_2() {
-        // profile-level-id: perfil | constraints | nível (42 = 4.2).
-        let high_4_2 = h264_pt_score(true, Some(0x64_00_2a));
-        let constrained_4_2 = h264_pt_score(true, Some(0x64_0c_2a));
-        let high_4_0 = h264_pt_score(true, Some(0x64_00_28));
-        let baseline_pm1 = h264_pt_score(true, Some(0x42_e0_1f));
-        let high_pm0 = h264_pt_score(false, Some(0x64_00_2a));
-        // Packetization-mode 1 domina: sem ele não fragmentamos AUs grandes,
-        // então Baseline mode 1 vence High mode 0 (regressão coberta aqui).
-        assert!(
-            baseline_pm1 > high_pm0,
-            "mode 1 vence perfil superior em mode 0"
-        );
-        assert!(high_4_2 > high_4_0);
-        assert!(high_4_2 > baseline_pm1 && constrained_4_2 > baseline_pm1);
-        assert!(high_4_0 > h264_pt_score(false, Some(0x42_e0_1f)));
-        // Desempate pelos constraints que esta plataforma emite no SPS.
-        #[cfg(target_os = "linux")]
-        assert!(constrained_4_2 > high_4_2, "Linux emite constraints 0x0c");
-        #[cfg(not(target_os = "linux"))]
-        assert!(high_4_2 > constrained_4_2, "Windows emite constraints 0x00");
-        assert_eq!(h264_pt_score(false, None), 0);
+    fn h264_pt_follows_observed_sps_and_high_family_dominates() {
+        let score = |pm1: bool, pl: u32, pref: u32| h264_pt_score(pm1, Some(pl), pref);
+        // The preferred pattern follows the observed SPS byte, either way:
+        // Constrained High emitted (640c2a) and plain-High fallback (64002a).
+        assert!(score(true, 0x64_0c_2a, 0x0c) > score(true, 0x64_00_2a, 0x0c));
+        assert!(score(true, 0x64_00_2a, 0x00) > score(true, 0x64_0c_2a, 0x00));
+        // Level is only a tie-break inside the same pattern.
+        assert!(score(true, 0x64_0c_2a, 0x0c) > score(true, 0x64_0c_28, 0x0c));
+        // agy ranking finding: Baseline/Main at 4.2 never beat High at any
+        // level, pattern, or observed preference (a decoder that cannot
+        // decode our CABAC High stream must not win by iteration order).
+        for pref in [0x00, 0x0c] {
+            assert!(score(true, 0x42_e0_2a, pref) < score(true, 0x64_00_1f, pref));
+            assert!(score(true, 0x42_e0_2a, pref) < score(true, 0x64_0c_1f, pref));
+            assert!(score(true, 0x4d_40_2a, pref) < score(true, 0x64_00_1f, pref));
+            assert!(score(true, 0x4d_00_2a, pref) < score(true, 0x64_0c_28, pref));
+        }
+        // Packetization-mode 1 dominates mode 0 even for Baseline.
+        assert!(score(true, 0x42_e0_2a, 0x0c) > score(false, 0x64_00_2a, 0x00));
+        assert_eq!(h264_pt_score(false, None, 0x0c), 0);
+    }
+
+    #[test]
+    fn sps_constraint_byte_reads_emitted_pattern() {
+        let au = |c: u8| [0, 0, 0, 1, 0x67, 0x64, c, 0x2a, 0xaa];
+        assert_eq!(sps_constraint_byte(&au(0x0c)), Some(0x0c), "640c2a");
+        assert_eq!(sps_constraint_byte(&au(0x00)), Some(0x00), "64002a");
+        assert_eq!(sps_constraint_byte(&[0, 0, 0, 1, 0x65, 1, 2]), None);
+        assert_eq!(sps_constraint_byte(&[]), None);
     }
 
     /// Production negotiation path: viewer config (session_inner's codec
@@ -1343,5 +1748,267 @@ mod tests {
         let t0 = qpc_now_100ns();
         let t1 = qpc_now_100ns();
         assert!(t1 >= t0, "QPC moved backward: {t0} -> {t1}");
+    }
+
+    // ---- Primeira imagem da coorte (pedido inicial coalescido) ----
+    // Relógio sintético em ms; o `IdrGate` do encoder segue sendo a única
+    // autoridade de emissão (<=1 IDR/s por camada) -- estes testes cobrem só
+    // QUANDO o pedido inicial de cada peer é encaminhado a ele. PLI/FIR e
+    // recuperação por congestionamento de peer que ainda não recebeu um
+    // keyframe são classe-inicial e coalescem junto; peer já entregue
+    // mantém o bypass imediato anterior, assim como preview e o IDR
+    // periódico de segurança. Prontidão = conectado + PT H.264 negociável
+    // (existência), nunca o PT escolhido: escolhê-lo exige o SPS do IDR
+    // que a própria coorte vai disparar.
+
+    #[test]
+    fn initial_readiness_requires_connected_and_negotiable_video_pt() {
+        assert!(!initial_video_ready(false, false));
+        assert!(!initial_video_ready(true, false));
+        assert!(!initial_video_ready(false, true));
+        assert!(initial_video_ready(true, true));
+    }
+
+    #[test]
+    fn isolated_peer_fires_initial_immediately_without_deferral() {
+        let mut c = InitialIdrCoalescer::default();
+        c.admitted(1);
+        assert_eq!(c.request(1, 1_000), Initial::Fire);
+        assert_eq!(c.request(1, 1_001), Initial::Done);
+        assert_eq!(c.request(1, 1_002), Initial::Done);
+    }
+
+    #[test]
+    fn near_simultaneous_cohort_fires_once_when_last_peer_ready() {
+        let mut c = InitialIdrCoalescer::default();
+        for id in [1u64, 2, 3] {
+            c.admitted(id);
+        }
+        let mut fires = 0u32;
+        assert_eq!(c.request(1, 1_000), Initial::Pending);
+        assert_eq!(c.request(1, 1_080), Initial::Pending);
+        assert_eq!(c.request(2, 1_080), Initial::Pending);
+        if c.request(3, 1_150) == Initial::Fire {
+            fires += 1;
+        }
+        assert_eq!(fires, 1);
+        assert_eq!(c.request(1, 1_160), Initial::Done);
+        assert_eq!(c.request(2, 1_160), Initial::Done);
+        assert_eq!(c.request(1, 1_170), Initial::Done);
+    }
+
+    #[test]
+    fn cohort_deadline_caps_deferral_and_is_never_extended_by_joiners() {
+        assert_eq!(
+            INITIAL_IDR_DEFERRAL_CAP_MS, 250,
+            "orçamento de latência fixo"
+        );
+        let mut c = InitialIdrCoalescer::default();
+        for id in [1u64, 2, 3, 4] {
+            c.admitted(id);
+        }
+        assert_eq!(c.request(1, 0), Initial::Pending);
+        assert_eq!(c.request(2, 200), Initial::Pending);
+        assert_eq!(c.request(3, 249), Initial::Pending);
+        assert_eq!(c.request(1, 249), Initial::Pending, "teto ainda não venceu");
+        assert_eq!(c.request(1, 250), Initial::Fire);
+        assert_eq!(c.request(2, 251), Initial::Done);
+        assert_eq!(c.request(3, 251), Initial::Done);
+        assert_eq!(c.request(4, 1_300), Initial::Fire);
+    }
+
+    #[test]
+    fn peer_gone_unblocks_cohort_and_reconnect_gets_a_fresh_initial() {
+        let mut c = InitialIdrCoalescer::default();
+        c.admitted(1);
+        c.admitted(2);
+        assert_eq!(c.request(1, 1_000), Initial::Pending);
+        c.gone(2);
+        assert_eq!(c.request(1, 1_060), Initial::Fire);
+        c.admitted(3);
+        assert_eq!(c.request(3, 2_000), Initial::Fire);
+        c.gone(1);
+        c.gone(3);
+    }
+
+    #[test]
+    fn peer_gone_cancels_cohort_left_without_pending_peers() {
+        let mut c = InitialIdrCoalescer::default();
+        c.admitted(1);
+        c.admitted(2);
+        assert_eq!(c.request(1, 0), Initial::Pending);
+        c.gone(1);
+        assert_eq!(c.request(2, 10), Initial::Fire);
+    }
+
+    #[test]
+    fn new_admission_during_open_cohort_blocks_until_ready_or_cap() {
+        let mut c = InitialIdrCoalescer::default();
+        c.admitted(1);
+        c.admitted(2);
+        assert_eq!(c.request(1, 1_000), Initial::Pending);
+        c.gone(2);
+        c.admitted(3);
+        assert_eq!(c.request(1, 1_100), Initial::Pending);
+        assert_eq!(c.request(3, 1_200), Initial::Fire);
+        assert_eq!(c.request(1, 1_210), Initial::Done);
+    }
+
+    #[test]
+    fn initial_ready_burst_is_idempotent_and_fires_once() {
+        let mut c = InitialIdrCoalescer::default();
+        c.admitted(1);
+        c.admitted(2);
+        for t in [0u64, 10, 20, 30] {
+            assert_eq!(c.request(1, t), Initial::Pending);
+        }
+        assert_eq!(c.pending, vec![1], "um único pedido pendente por peer");
+        assert_eq!(c.request(2, 40), Initial::Fire);
+        assert_eq!(c.request(2, 50), Initial::Done);
+        assert_eq!(c.request(1, 50), Initial::Done);
+    }
+
+    #[test]
+    fn spawn_failure_cleanup_cancels_the_registration() {
+        let hub = Hub::new(4_000, 0, 5, Arc::new(|| {}));
+        hub.initial_admitted(99);
+        hub.initial_gone(99);
+        hub.initial_admitted(1);
+        assert_eq!(hub.initial_request(1), Initial::Fire);
+    }
+
+    #[test]
+    fn slot_reserved_before_sdp_blocks_the_first_ready_peer() {
+        // `accept_offer` registra o id na reserva da vaga (antes de parse
+        // de SDP/REDE): um ingressante só reservado já bloqueia a coorte.
+        let hub = Hub::new(4_000, 0, 5, Arc::new(|| {}));
+        hub.initial_admitted(1); // reservado, SDP ainda em andamento
+        hub.initial_admitted(2);
+        assert_eq!(hub.initial_request(2), Initial::Pending);
+        // Erro de SDP/network do reservado: o guard cancela o registro e
+        // o peer pronto dispara sem esperar o teto.
+        hub.initial_gone(1);
+        assert_eq!(hub.initial_request(2), Initial::Fire);
+    }
+
+    #[test]
+    fn initial_deadline_wait_counts_down_and_clears_on_fire() {
+        let hub = Hub::new(4_000, 0, 5, Arc::new(|| {}));
+        hub.initial_admitted(1);
+        hub.initial_admitted(2);
+        assert_eq!(hub.initial_request(1), Initial::Pending);
+        let wait = hub.initial_deadline_wait().expect("cohort open");
+        assert!(
+            wait <= Duration::from_millis(INITIAL_IDR_DEFERRAL_CAP_MS),
+            "wait {wait:?} exceeds the cap"
+        );
+        hub.initial_gone(2);
+        assert_eq!(hub.initial_request(1), Initial::Fire);
+        assert_eq!(hub.initial_deadline_wait(), None);
+    }
+
+    #[test]
+    fn connected_peer_without_video_payload_stops_blocking() {
+        let mut c = InitialIdrCoalescer::default();
+        c.admitted(1);
+        c.admitted(2);
+        assert_eq!(c.request(1, 0), Initial::Pending);
+        c.gone(2);
+        assert_eq!(c.request(1, 10), Initial::Fire);
+        assert_eq!(c.request(2, 20), Initial::Fire);
+    }
+
+    #[test]
+    fn hub_initial_coalescer_and_weak_close_release_the_hub() {
+        let hub = Hub::new(4_000, 0, 5, Arc::new(|| {}));
+        let weak = Arc::downgrade(&hub);
+        hub.initial_admitted(1);
+        hub.initial_admitted(2);
+        assert_eq!(hub.initial_request(1), Initial::Pending);
+        hub.initial_gone(2);
+        assert_eq!(hub.initial_request(1), Initial::Fire);
+        drop(hub);
+        assert!(weak.upgrade().is_none(), "Weak não pode reter o Hub");
+        assert_eq!(weak_initial_request(&weak, 1), Initial::Done);
+    }
+
+    // ---- PT pelo SPS emitido, sobre SDP/writer reais ----
+
+    /// Host `Rtc` after accepting a real offer, with the video `Mid`
+    /// returned by the offerer's `add_media` (the same mid the host
+    /// session keys its media by). The `MediaAdded` *event* is not used:
+    /// str0m only polls it once media can flow (`ready_for_srtp`, i.e.
+    /// after a real ICE/DTLS handshake), but `apply_offer` creates the
+    /// session media and its negotiated remote PTs synchronously, so
+    /// the real writer and its `payload_params` are available right
+    /// after `accept_offer` -- which is all `pick_pt` reads.
+    fn negotiated_host(native_both: bool) -> (Rtc, Mid) {
+        let mut peer_cfg = RtcConfig::new().clear_codecs().enable_h264(true);
+        if native_both {
+            peer_cfg = peer_cfg.enable_opus(true, false);
+            add_h264_high_4_2(&mut peer_cfg);
+        }
+        let mut peer = peer_cfg.build(Instant::now());
+        let mut papi = peer.sdp_api();
+        let mid = papi.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, _pending) = papi.apply().expect("peer offer");
+        let mut host_cfg = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            .enable_bwe(None);
+        add_h264_high_4_2(&mut host_cfg);
+        let mut host = host_cfg.build(Instant::now());
+        host.sdp_api().accept_offer(offer).expect("host answer");
+        assert!(
+            host.writer(mid).is_some(),
+            "writer must exist for the negotiated mid right after accept_offer"
+        );
+        (host, mid)
+    }
+
+    #[test]
+    fn sender_pt_follows_emitted_sps_over_real_sdp() {
+        let au = |c: u8| [0, 0, 0, 1, 0x67, 0x64, c, 0x2a, 0xaa];
+        let (mut host, mid) = negotiated_host(true);
+        // No SPS in the first frame: no PT can be chosen yet (`run_peer`
+        // drops it and asks for IDR instead of guessing from the SDP).
+        assert_eq!(
+            sps_pt_choice(&mut host, mid, None, &[0, 0, 0, 1, 0x65, 0x88, 0x84]),
+            None
+        );
+        // Constrained High emitted: only the 640c2a entry matches.
+        let locked = sps_pt_choice(&mut host, mid, None, &au(0x0c)).expect("640c choice");
+        assert_eq!(locked.1, 0x0c);
+        assert_eq!(
+            pt_profile_level_id(&mut host, mid, locked.0),
+            Some(0x640c2a)
+        );
+        // Plain-High fallback emitted (e.g. 257 refused, or a later IDR /
+        // STREAM_CHANGE switches pattern): only the 64002a entry matches.
+        let locked = sps_pt_choice(&mut host, mid, Some(locked), &au(0x00)).expect("6400 choice");
+        assert_eq!(locked.1, 0x00);
+        assert_eq!(
+            pt_profile_level_id(&mut host, mid, locked.0),
+            Some(0x64002a)
+        );
+        // Same SPS again keeps the choice; no SPS keeps it too.
+        assert_eq!(
+            sps_pt_choice(&mut host, mid, Some(locked), &au(0x00)),
+            Some(locked)
+        );
+        assert_eq!(
+            sps_pt_choice(&mut host, mid, Some(locked), &[0, 0, 0, 1, 0x41, 0x9a]),
+            Some(locked)
+        );
+        // Legacy peer (only 64001f negotiated): best-effort keeps the sole
+        // negotiated PT whatever the SPS says. SDP success here is NOT
+        // proof the peer decodes the 4.2 SPS; compatibility stays open.
+        let (mut host, mid) = negotiated_host(false);
+        let locked = sps_pt_choice(&mut host, mid, None, &au(0x0c)).expect("legacy choice");
+        assert_eq!(
+            pt_profile_level_id(&mut host, mid, locked.0),
+            Some(0x64001f)
+        );
     }
 }

@@ -9,7 +9,8 @@ pub mod encoder;
 #[cfg(target_os = "linux")]
 pub mod frames;
 pub mod gpu;
-#[cfg(target_os = "linux")]
+// Pure SPS inspection: used by the Linux encoders and by the Windows MF
+// encoder's first-AU classification log, so it compiles on both targets.
 pub mod h264;
 pub mod pipeline;
 pub mod playback;

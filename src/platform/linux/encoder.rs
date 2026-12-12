@@ -657,12 +657,15 @@ impl SoftEngine {
         }
     }
 
-    /// High-profile (Constrained High in operation: no B-frames) screen-content encoder.
-    /// The bundled OpenH264 API exposes target and maximum bitrate, but no
-    /// configurable VBV depth. This fallback uses rate control and frame skipping. The
-    /// level stays automatic (the library picks the smallest level the mode
-    /// requires, 4.2 at 1080p60 -- verified by
-    /// `openh264_1080p60_sps_is_high_level_4_2`).
+    /// Screen-content encoder requesting `Profile::High` (no B-frames),
+    /// asserted from the emitted SPS by the tests below; the AU is sent
+    /// as encoded (never rewritten) and the sender derives its PT from
+    /// those SPS bytes. The bundled OpenH264 API exposes target and
+    /// maximum bitrate, but no configurable VBV depth (the spec
+    /// exception for this fallback); it uses rate control and frame
+    /// skipping. The level stays automatic (the library picks the
+    /// smallest level the mode requires, 4.2 at 1080p60 -- verified by
+    /// `openh264_1080p60_sps_is_constrained_high_4_2`).
     /// `intra_frame_period` stays 0
     /// ("auto" = only the first IDR), so further IDRs happen on demand only. Frame skipping must
     /// stay on: OpenH264 cannot enforce the target bitrate without it (a skipped frame yields no
@@ -776,7 +779,9 @@ impl SoftEngine {
 mod tests {
     use super::*;
     use crate::decoder::Decoder;
-    use crate::media::h264::{is_high_profile, parse_sps_profile};
+    use crate::media::h264::{
+        is_constrained_high, is_constrained_high_4_2, is_high_profile, parse_sps_profile,
+    };
     use crate::platform::clock::now_100ns;
     use std::sync::mpsc;
 
@@ -852,7 +857,11 @@ mod tests {
             if i == 0 {
                 assert!(f.keyframe, "first frame must be an IDR");
                 let (p, c, l) = parse_sps_profile(&f.data).expect("SPS in first AU");
-                assert_eq!(p, 100, "High profile_idc (Constrained High sem B-frames)");
+                assert_eq!(p, 100, "High profile_idc");
+                assert!(
+                    is_constrained_high(p, c),
+                    "OpenH264 SPS constraints {c:#04x} level {l}: esperado Constrained High (0x0c)"
+                );
                 eprintln!(
                     "openh264 SPS constraints {c:#04x} level {l} high={}",
                     is_high_profile(p, c)
@@ -874,7 +883,7 @@ mod tests {
     /// escolhe o menor nível que o modo exige. A 1080p60 isso é o 4.2 -- o SPS
     /// emitido pelo caminho de produção (SoftEngine) tem que dizer isso.
     #[test]
-    fn openh264_1080p60_sps_is_high_level_4_2() {
+    fn openh264_1080p60_sps_is_constrained_high_4_2() {
         let (enc, rx) = start_soft(1920, 1080, 9_000_000);
         assert_eq!(enc.backend(), Backend::OpenH264);
         enc.push(synth(1920, 1080, 0), BASE);
@@ -884,6 +893,10 @@ mod tests {
         assert_eq!(p, 100, "High profile_idc");
         assert!(is_high_profile(p, c));
         assert_eq!(l, 42, "level_idc 4.2 at 1080p60 (constraints {c:#04x})");
+        assert!(
+            is_constrained_high_4_2(p, c, l),
+            "OpenH264 SPS não é Constrained High 4.2 (constraints {c:#04x})"
+        );
     }
 
     #[test]

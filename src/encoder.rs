@@ -20,6 +20,9 @@ use windows::core::{GUID, Interface};
 
 use crate::audio::ComGuard;
 use crate::gpu::SendCom;
+use crate::media::h264::{
+    classify_sps_profile, is_constrained_high_4_2, parse_sps_profile, profile_level_id,
+};
 
 /// RAII wrapper for `MFStartup`/`MFShutdown`.
 pub(crate) struct MfGuard;
@@ -239,6 +242,73 @@ pub(crate) fn set_codec(codec: &ICodecAPI, key: &GUID, v: VARIANT) {
     }
 }
 
+/// Preference between `MF_MT_MPEG2_PROFILE` values an MFT advertises.
+/// `eAVEncH264VProfile_UCConstrainedHigh` (257) is the Constrained High
+/// the spec asks for (its SPS should carry the `0x0c` constraint bits,
+/// `640c2a`); plain `eAVEncH264VProfile_High` (100) is the fallback every
+/// HW encoder accepts but emits `64002a`. Anything else ranks last.
+fn mf_h264_profile_rank(profile: u32) -> u8 {
+    if profile == eAVEncH264VProfile_UCConstrainedHigh.0 as u32 {
+        2
+    } else if profile == eAVEncH264VProfile_High.0 as u32 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Output-type attempts for encoder init, best first, as
+/// `(MF_MT_MPEG2_PROFILE, MF_MT_MPEG2_LEVEL)` pairs (`42` only when the mode
+/// fits level 4.2). Constrained High (257) at 42 is always tried first
+/// with a real `SetOutputType`, regardless of enumeration (diagnostic
+/// only: the R2 bench enumerated `[77]` yet accepted 257) and of
+/// CodecAPI (never consulted for the profile). Each attempt's HRESULT
+/// is logged in `init_one`; plain High is the honest fallback.
+fn mf_profile_attempts(level_4_2: bool) -> Vec<(u32, Option<u32>)> {
+    let uc = eAVEncH264VProfile_UCConstrainedHigh.0 as u32;
+    let high = eAVEncH264VProfile_High.0 as u32;
+    let level = level_4_2.then_some(42);
+    let mut attempts = vec![(uc, level)];
+    if level.is_some() {
+        attempts.push((uc, None));
+    }
+    attempts.push((high, level));
+    if level.is_some() {
+        attempts.push((high, None));
+    }
+    attempts
+}
+
+/// `0x%08x` rendering of a `windows::core::Error` HRESULT, for the
+/// per-attempt bench log (the raw code, not just the message text).
+fn mf_hresult(e: &windows::core::Error) -> String {
+    format!("0x{:08x}", e.code().0 as u32)
+}
+
+/// Non-zero `MF_MT_MPEG2_PROFILE` values among the MFT's enumerated H.264
+/// output types. Best effort and diagnostic only: logged next to every
+/// attempt so the bench can show 257 was tried despite the enumeration,
+/// but never used to gate `mf_profile_attempts` (R2). Zero entries are
+/// partial/generic types that say nothing about supported profiles.
+unsafe fn mf_enumerated_h264_profiles(mft: &IMFTransform, out_id: u32) -> Vec<u32> {
+    let mut profiles = Vec::new();
+    unsafe {
+        for i in 0..32u32 {
+            let Ok(t) = mft.GetOutputAvailableType(out_id, i) else {
+                break;
+            };
+            if t.GetGUID(&MF_MT_SUBTYPE).ok() != Some(MFVideoFormat_H264) {
+                continue;
+            }
+            let profile = t.GetUINT32(&MF_MT_MPEG2_PROFILE).unwrap_or(0);
+            if profile != 0 {
+                profiles.push(profile);
+            }
+        }
+    }
+    profiles
+}
+
 impl Mft {
     fn new(device: &ID3D11Device, cfg: EncoderConfig) -> Result<Self> {
         unsafe {
@@ -391,18 +461,71 @@ impl Mft {
             out_t.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
             out_t.SetUINT64(&MF_MT_FRAME_RATE, frame_rate)?;
             out_t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            // Constrained High in operation: High profile (CABAC), no B-frames
-            // (DefaultBPictureCount=0 above), level 4.2 when the mode fits it.
-            // MF level values are level_idc*10; modes above 4.2 (1440p60+) leave
-            // the level unset so the driver picks the level they require.
-            out_t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
-            if level_4_2_fits(cfg.width, cfg.height, fps) {
-                out_t.SetUINT32(&MF_MT_MPEG2_LEVEL, 42)?;
-            }
             out_t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
             out_t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
-            mft.SetOutputType(out_id, &out_t, 0)
-                .context("SetOutputType H.264")?;
+            // Try UCConstrainedHigh (257) at level 42 first (CABAC, no
+            // B-frames via DefaultBPictureCount=0 above; MF levels are
+            // level_idc*10, modes above 4.2 leave the level to the
+            // driver). Every attempt is a real `SetOutputType` logged
+            // with its HRESULT; acceptance alone does not prove the SPS
+            // (see the first-AU classification in `run`). No SPS
+            // rewriting: a refused 257 falls back to plain High as-is.
+            let enumerated = mf_enumerated_h264_profiles(mft, out_id);
+            let attempts = mf_profile_attempts(level_4_2_fits(cfg.width, cfg.height, fps));
+            let total = attempts.len();
+            let mut accepted: Option<(u32, Option<u32>)> = None;
+            let mut last_err: Option<windows::core::Error> = None;
+            for (idx, &(profile, level)) in attempts.iter().enumerate() {
+                let built =
+                    out_t
+                        .SetUINT32(&MF_MT_MPEG2_PROFILE, profile)
+                        .and_then(|()| match level {
+                            Some(level) => out_t.SetUINT32(&MF_MT_MPEG2_LEVEL, level),
+                            None => {
+                                let _ = out_t.DeleteItem(&MF_MT_MPEG2_LEVEL);
+                                Ok(())
+                            }
+                        });
+                if let Err(e) = built {
+                    eprintln!(
+                        "[encoder] {name}: perfil MF tentativa {}/{} profile={profile} level={level:?} enumerados={enumerated:?} construcao=ERR HRESULT={} ({e})",
+                        idx + 1,
+                        total,
+                        mf_hresult(&e)
+                    );
+                    last_err = Some(e);
+                    continue;
+                }
+                match mft.SetOutputType(out_id, &out_t, 0) {
+                    Ok(()) => {
+                        eprintln!(
+                            "[encoder] {name}: perfil MF tentativa {}/{} profile={profile} level={level:?} enumerados={enumerated:?} SetOutputType=OK HRESULT=0x00000000",
+                            idx + 1,
+                            total
+                        );
+                        accepted = Some((profile, level));
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[encoder] {name}: perfil MF tentativa {}/{} profile={profile} level={level:?} enumerados={enumerated:?} SetOutputType=ERR HRESULT={} ({e})",
+                            idx + 1,
+                            total,
+                            mf_hresult(&e)
+                        );
+                        last_err = Some(e);
+                    }
+                }
+            }
+            let (accepted_profile, accepted_level) = accepted.ok_or_else(|| {
+                last_err.map_or_else(
+                    || anyhow!("SetOutputType H.264 recusado por todos os perfis"),
+                    |e| anyhow!(e).context("SetOutputType H.264"),
+                )
+            })?;
+            eprintln!(
+                "[encoder] {name}: perfil MF aceito profile={accepted_profile} level={accepted_level:?} enumerados={enumerated:?} (SPS real no primeiro AU)"
+            );
 
             let in_t = MFCreateMediaType()?;
             in_t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -464,6 +587,7 @@ impl Mft {
         let mut drain_deadline: Option<Instant> = None;
         let mut submitted_any = false;
         let mut seq_header: Option<Vec<u8>> = None;
+        let mut sps_logged = false;
         let mut need = 0u32;
         // One gate per encoder/layer: every force_keyframe caller (all viewers'
         // PLI/FIR, the local preview) coalesces here; safety comes from the
@@ -609,11 +733,14 @@ impl Mft {
                         if let Err(e) = r {
                             if e.code() == MF_E_TRANSFORM_STREAM_CHANGE {
                                 // Encoder renegotiated; pick an H.264 output type (preferring
-                                // the High profile we configured) and drop cached SPS/PPS.
+                                // UCConstrainedHigh over plain High, then the first
+                                // offered) and drop cached SPS/PPS. Init already proved
+                                // what the MFT accepts (see `perfil MF tentativa`); here
+                                // only enumerated types exist to choose from.
                                 seq_header = None;
+                                sps_logged = false;
                                 unsafe {
-                                    let mut chosen: Option<u32> = None;
-                                    let mut first_h264: Option<u32> = None;
+                                    let mut best: Option<(u8, u32, u32)> = None;
                                     for i in 0..32u32 {
                                         let Ok(t) = self.mft.GetOutputAvailableType(self.out_id, i)
                                         else {
@@ -624,19 +751,19 @@ impl Mft {
                                         {
                                             continue;
                                         }
-                                        if first_h264.is_none() {
-                                            first_h264 = Some(i);
-                                        }
-                                        if t.GetUINT32(&MF_MT_MPEG2_PROFILE).unwrap_or(0)
-                                            == eAVEncH264VProfile_High.0 as u32
-                                        {
-                                            chosen = Some(i);
-                                            break;
+                                        let profile =
+                                            t.GetUINT32(&MF_MT_MPEG2_PROFILE).unwrap_or(0);
+                                        let rank = mf_h264_profile_rank(profile);
+                                        if best.is_none_or(|(b, _, _)| rank > b) {
+                                            best = Some((rank, i, profile));
                                         }
                                     }
-                                    if let Some(i) = chosen.or(first_h264) {
+                                    if let Some((_, i, profile)) = best {
                                         let t = self.mft.GetOutputAvailableType(self.out_id, i)?;
                                         self.mft.SetOutputType(self.out_id, &t, 0)?;
+                                        eprintln!(
+                                            "[encoder] perfil MF renegociado profile={profile}"
+                                        );
                                     }
                                 }
                                 continue;
@@ -675,6 +802,25 @@ impl Mft {
                             buf.Unlock()?;
                             (data, ts, key)
                         };
+                        // First SPS-bearing AU: classify the bytes the
+                        // driver actually emitted, not the profile that
+                        // was requested above (accepting UCConstrainedHigh
+                        // does not prove the SPS carries the 0x0c bits, and
+                        // a 257 refusal + High fallback must stay visible
+                        // as plain High `64002a`).
+                        if !sps_logged && let Some((p, c, l)) = parse_sps_profile(&data) {
+                            sps_logged = true;
+                            eprintln!(
+                                "[encoder] primeiro AU: SPS {:06x} perfil {p} (constraints {c:#04x}, nível {l}) — {}{}",
+                                profile_level_id(p, c, l),
+                                classify_sps_profile(p, c).label(),
+                                if is_constrained_high_4_2(p, c, l) {
+                                    " — Constrained High 4.2 (spec)"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
                         let encode_ms = in_flight
                             .iter()
                             .position(|(t, _, _)| *t == ts)
@@ -717,5 +863,40 @@ impl Drop for Mft {
                 let _ = s.Shutdown();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UC: u32 = eAVEncH264VProfile_UCConstrainedHigh.0 as u32;
+    const HIGH: u32 = eAVEncH264VProfile_High.0 as u32;
+
+    #[test]
+    fn mf_profile_rank_prefers_constrained_high_over_plain_high() {
+        assert_eq!(UC, 257);
+        assert_eq!(HIGH, 100);
+        assert!(mf_h264_profile_rank(UC) > mf_h264_profile_rank(HIGH));
+        assert!(mf_h264_profile_rank(HIGH) > mf_h264_profile_rank(66));
+        assert_eq!(mf_h264_profile_rank(0), 0);
+    }
+
+    /// R2 regression (R1 bench, RTX 4070 Ti): enumeration returned only
+    /// `[77]`, R1 skipped 257 entirely, yet the also-unlisted 100 was
+    /// accepted. The attempt list therefore takes no enumeration input:
+    /// 257/42 is always first and `init_one` proves it with a real
+    /// `SetOutputType` (logging each attempt's HRESULT), falling back to
+    /// plain High only after a logged refusal.
+    #[test]
+    fn mf_attempts_always_try_257_level_42_first() {
+        assert_eq!(
+            mf_profile_attempts(true),
+            vec![(UC, Some(42)), (UC, None), (HIGH, Some(42)), (HIGH, None)]
+        );
+        assert_eq!(mf_profile_attempts(true)[0], (257, Some(42)));
+        // Above 4.2 the driver picks the level: no explicit level anywhere,
+        // but 257 is still tried before plain High.
+        assert_eq!(mf_profile_attempts(false), vec![(UC, None), (HIGH, None)]);
     }
 }

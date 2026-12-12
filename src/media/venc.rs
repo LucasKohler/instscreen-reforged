@@ -177,9 +177,13 @@ pub fn va_vbv_buffer_kbit(bitrate_kbps: u32, fps: u32) -> u32 {
 /// (`b-frames`, `ref-frames`, `cabac`, `key-int-max`, `aud`) are fixed here. The low-power
 /// encoder has no B-frames, so `b-frames` is only set for `vah264enc`.
 ///
-/// Profile is High (Constrained High in operation: CABAC on, no B-frames) at
+/// Profile requested in the caps is High (CABAC on, no B-frames) at
 /// explicit level 4.2 when the mode fits it (`level_4_2`); modes above 4.2
 /// leave the level to the driver, which picks the level they require.
+/// VA-API offers no Constrained High profile to request, so the SPS
+/// constraint byte (`0x0c` vs `0x00`) is driver-dependent: it is never
+/// rewritten or masked, and the sender picks its PT from the emitted
+/// SPS bytes (see `rtc.rs`), not from this request.
 /// IDR cadence is not fixed here beyond the maximum `key-int-max`: the
 /// encoder-side IDR gate owns on-demand and safety (~10 s) keyframes.
 pub fn va_launch_string(element: &str, kbps: u32, fps: u32, level_4_2: bool) -> String {
