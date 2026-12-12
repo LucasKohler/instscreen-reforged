@@ -361,8 +361,9 @@ impl PresenceGate {
         self.proofs.clear();
     }
 
+    #[cfg(test)]
     pub(crate) fn note_retained(&mut self, broker: &str, notice: &PresenceNotice, now: u64) {
-        self.note_notice(broker, notice, now, false);
+        let _ = self.note_notice(broker, notice, now, false);
     }
 
     pub(crate) fn note_lwt(
@@ -448,16 +449,52 @@ impl PresenceGate {
         }
     }
 
-    fn note_notice(&mut self, broker: &str, notice: &PresenceNotice, now: u64, confirmed: bool) {
-        if now > notice.expires_at {
+    /// Whether any currently valid hint on any broker is `Online`.
+    fn has_current_online(&self, now: u64) -> bool {
+        self.hints
+            .values()
+            .any(|s| s.kind == PresenceKind::Online && now <= s.expires_at)
+    }
+
+    /// The global ordering watermark only suppresses older hints while it is
+    /// backed by a current hint or proof. Once the hint that raised it has
+    /// expired (or been removed by its own connection's LWT) and no proof is
+    /// still valid, the watermark lapses so a later instance — even one whose
+    /// start epoch is lower — can be considered on its own renewed notices.
+    /// Within-instance revision monotonicity and LWT tombstones are untouched.
+    fn expire_watermark(&mut self, now: u64) {
+        let Some(best) = self.best.clone() else {
             return;
+        };
+        let hint_current = self
+            .hints
+            .values()
+            .any(|s| s.order_key == best && now <= s.expires_at);
+        let proof_current = self.proofs.values().any(|p| now <= p.expires_at);
+        if !hint_current && !proof_current {
+            self.best = None;
+        }
+    }
+
+    /// Applies one notice; returns true when it newly installed a current
+    /// `Live` hint (its order key was not already a current Live hint on any
+    /// broker), so renewals and cross-broker duplicates return false.
+    fn note_notice(
+        &mut self,
+        broker: &str,
+        notice: &PresenceNotice,
+        now: u64,
+        confirmed: bool,
+    ) -> bool {
+        if now > notice.expires_at {
+            return false;
         }
         let gen_key = (broker.to_string(), notice.instance.clone());
         if self
             .dead
             .contains(&(gen_key.0.clone(), gen_key.1.clone(), notice.connection))
         {
-            return;
+            return false;
         }
         // Connection generations are monotonic per (broker, instance): a delayed
         // announcement from an earlier generation can neither reassociate a
@@ -467,7 +504,7 @@ impl PresenceGate {
             .get(&gen_key)
             .is_some_and(|&g| notice.connection < g)
         {
-            return;
+            return false;
         }
         let key = presence_order_key(notice);
         // Revisions are monotonic within one instance: a delayed notice from
@@ -478,18 +515,25 @@ impl PresenceGate {
             .get(&notice.instance)
             .is_some_and(|&r| notice.revision < r)
         {
-            return;
+            return false;
         }
+        // A fresh Live order key that no current hint carries yet is new
+        // information for the active wait; a renewal of the same key is not.
+        let had_live_key = self
+            .hints
+            .values()
+            .any(|s| s.order_key == key && s.kind == PresenceKind::Live && now <= s.expires_at);
+        self.expire_watermark(now);
         // Hints obey the global ordering watermark (a newer instance retires
         // older hints). A corroborated response does not: a fresh response
         // from another instance confirms even below that watermark, while
         // the same-instance check above still bars stale responses.
         let below_best = self.best.as_ref().is_some_and(|best| key < *best);
         if below_best && !confirmed {
-            return;
+            return false;
         }
         if confirmed && self.proofs.get(broker).is_some_and(|p| p.order_key > key) {
-            return;
+            return false;
         }
         if !below_best && self.best.as_ref() != Some(&key) {
             self.best = Some(key.clone());
@@ -505,9 +549,13 @@ impl PresenceGate {
         }
         // Update this broker's hint (renewals extend only the hint), unless
         // this is a below-watermark proof, which must not displace the
-        // hint ordering established by the retained announcements.
+        // hint ordering established by the retained announcements. The order
+        // key follows the notice: after the watermark lapses, this broker's
+        // hint may still carry a retired instance's key, and an LWT for the
+        // new instance must match the hint it actually replaced.
         if !below_best {
             if let Some(source) = self.hints.get_mut(broker) {
+                source.order_key = key.clone();
                 source.connection = notice.connection;
                 source.kind = notice.kind;
                 if notice.expires_at > source.expires_at {
@@ -544,6 +592,7 @@ impl PresenceGate {
                 },
             );
         }
+        !below_best && notice.kind == PresenceKind::Live && !had_live_key
     }
 
     fn prune_dead_before(&mut self, broker: &str, instance: &str, connection: u64) {
@@ -730,6 +779,8 @@ pub(crate) mod simulated_broker {
         retained: Mutex<BTreeMap<String, Vec<u8>>>,
         // Shutdown clones of every accepted socket, closed on Drop.
         clients: Mutex<Vec<TcpStream>>,
+        // One outbound queue per accepted socket, fed by `publish` tests.
+        outbound: Mutex<Vec<Sender<Vec<u8>>>>,
         registered_wills: Mutex<Vec<(String, Vec<u8>, bool)>>,
         connects: AtomicUsize,
         disconnects: AtomicUsize,
@@ -845,7 +896,7 @@ pub(crate) mod simulated_broker {
         }
     }
 
-    fn client_thread(state: Arc<BrokerState>, stream: TcpStream) {
+    fn client_thread(state: Arc<BrokerState>, stream: TcpStream, outbound: Receiver<Vec<u8>>) {
         // The accept loop polls a nonblocking listener; accepted sockets
         // inherit that mode on Windows, which would make every later read
         // fail with WouldBlock. The broker session itself blocks.
@@ -856,10 +907,18 @@ pub(crate) mod simulated_broker {
         let Ok(mut ws) = tungstenite::accept_hdr(stream, echo_mqtt_subprotocol) else {
             return;
         };
+        // Short read timeout so queued test publishes are flushed between
+        // reads; partial frames survive WouldBlock exactly as on the client.
+        let _ = ws
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(50)));
         let mut will: Option<(String, Vec<u8>, bool)> = None;
         let mut graceful = false;
         let mut buf = Vec::new();
         'read: loop {
+            while let Ok(bytes) = outbound.try_recv() {
+                let _ = ws.send(Message::binary(bytes));
+            }
             match ws.read() {
                 Ok(Message::Binary(bytes)) => {
                     buf.extend_from_slice(&bytes);
@@ -875,6 +934,11 @@ pub(crate) mod simulated_broker {
                 }
                 Ok(Message::Pong(_)) => {}
                 Ok(_) => continue,
+                Err(tungstenite::Error::Io(e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    continue;
+                }
                 Err(_) => break,
             }
         }
@@ -891,6 +955,7 @@ pub(crate) mod simulated_broker {
                 recorded: Mutex::new(Vec::new()),
                 retained: Mutex::new(BTreeMap::new()),
                 clients: Mutex::new(Vec::new()),
+                outbound: Mutex::new(Vec::new()),
                 registered_wills: Mutex::new(Vec::new()),
                 connects: AtomicUsize::new(0),
                 disconnects: AtomicUsize::new(0),
@@ -904,7 +969,9 @@ pub(crate) mod simulated_broker {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let s = thread_state.clone();
-                            std::thread::spawn(move || client_thread(s, stream));
+                            let (out_tx, out_rx) = channel();
+                            s.outbound.lock().unwrap().push(out_tx);
+                            std::thread::spawn(move || client_thread(s, stream, out_rx));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -923,6 +990,29 @@ pub(crate) mod simulated_broker {
 
         pub(crate) fn url(&self) -> String {
             self.url.clone()
+        }
+
+        /// Test-only fan-out: queue one PUBLISH packet to every connected
+        /// client with the given RETAIN flag (subscriptions are not tracked;
+        /// the integrated tests use a single viewer client). A retained
+        /// publish also updates the retained store echoed by `retained`.
+        pub(crate) fn publish(&self, topic: &str, payload: &[u8], retain: bool) {
+            if retain {
+                let mut retained = self.state.retained.lock().unwrap();
+                if payload.is_empty() {
+                    retained.remove(topic);
+                } else {
+                    retained.insert(topic.to_string(), payload.to_vec());
+                }
+            }
+            let packet = if retain {
+                mqtt_publish_retained(topic, payload)
+            } else {
+                mqtt_publish(topic, payload)
+            };
+            for tx in self.state.outbound.lock().unwrap().iter() {
+                let _ = tx.send(packet.clone());
+            }
         }
 
         pub(crate) fn recorded(&self) -> Vec<RecordedPublish> {
@@ -1614,6 +1704,42 @@ pub fn new_viewer_id() -> (String, u64) {
     )
 }
 
+/// Typed abort reason for `viewer_request_with_gate`: a Live hint became
+/// current during the active wait, so this offer (sent before the host went
+/// live) will not be answered. Callers downcast it with
+/// `is_live_hint_retry` instead of losing the motive in a generic error:
+/// fan-in must outrank sibling cancellations with it, and the watch loop
+/// retries promptly (once per new clue) rather than on the normal wait /
+/// reconnect-backoff cadence. Renewals, timeouts and cancellations keep
+/// their ordinary anyhow errors and policy.
+#[derive(Debug)]
+pub(crate) struct LiveHintRetry;
+
+impl std::fmt::Display for LiveHintRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "presença ao vivo durante a espera; nova tentativa")
+    }
+}
+
+impl std::error::Error for LiveHintRetry {}
+
+pub(crate) fn live_hint_retry_error() -> anyhow::Error {
+    anyhow::Error::new(LiveHintRetry)
+}
+
+pub(crate) fn is_live_hint_retry(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<LiveHintRetry>().is_some()
+}
+
+/// Feeds one authenticated presence publish into the gate. Returns true when
+/// the publish newly makes a `Live` hint current during an active wait — an
+/// `Online`→`Live` transition, or a first live (non-retained-replay)
+/// announcement — so the caller can cut the current request short and retry
+/// promptly instead of ignoring the hint until the request expires. The
+/// retained replay delivered on subscribe at the start of a wait returns
+/// false (no retry storm on every attempt), as do renewals of the same
+/// revision and cross-broker duplicates of a hint already current. A hint
+/// never confirms anything here: only the authenticated response proof does.
 fn feed_presence_publish(
     gate: &Arc<Mutex<PresenceGate>>,
     key: &[u8; 32],
@@ -1621,9 +1747,10 @@ fn feed_presence_publish(
     topic: &str,
     payload: &[u8],
     now: u64,
-) {
+    retained: bool,
+) -> bool {
     let Some((notice, will, offline)) = open_presence_notice(key, topic, payload) else {
-        return;
+        return false;
     };
     let mut gate = gate.lock().unwrap();
     if will || offline {
@@ -1634,8 +1761,11 @@ fn feed_presence_publish(
             notice.revision,
             now,
         );
+        false
     } else {
-        gate.note_retained(broker, &notice, now);
+        let had_online = gate.has_current_online(now);
+        let became_live = gate.note_notice(broker, &notice, now, false);
+        became_live && (had_online || !retained)
     }
 }
 
@@ -1720,7 +1850,28 @@ pub(crate) fn viewer_request_with_gate(
             && let Some((pub_topic, p)) = mqtt_parse_publish(flags, &body)
         {
             if presence_topics.contains(&pub_topic) {
-                feed_presence_publish(&gate, &key, url, &pub_topic, &p, now_secs());
+                // A Live hint newly current during this active wait (the host
+                // went live after this offer was sent, so this offer will not
+                // be answered) cuts the request short: cancelling makes the
+                // sibling broker threads bail at once, and the watch loop's
+                // next attempt — with a fresh viewer id, still deduplicated
+                // across brokers — promptly gets the authenticated response.
+                // Renewals/duplicates return false, so no offer storm.
+                let prompt_retry = feed_presence_publish(
+                    &gate,
+                    &key,
+                    url,
+                    &pub_topic,
+                    &p,
+                    now_secs(),
+                    flags & 0x01 != 0,
+                );
+                if prompt_retry {
+                    if let Some(c) = cancel {
+                        c.store(true, Relaxed);
+                    }
+                    return Err(live_hint_retry_error());
+                }
                 continue;
             }
             let plain = if pub_topic == t_v2_v {
@@ -2528,5 +2679,309 @@ mod tests {
         // Wrapper atual preservado: PUBLISH sem retain (QoS 0).
         let plain = mqtt_publish("presenca/topico", b"payload-retido");
         assert_eq!(plain[0], 0x30, "mqtt_publish atual não ganha retain");
+    }
+
+    // ---- Revisão agy (etapa 1.6): Live durante a espera e expiração do watermark ----
+
+    fn epoch_instance(epoch: u64, seed: u64) -> String {
+        format!("{epoch:020}-{seed:016x}")
+    }
+
+    #[test]
+    fn live_transition_during_wait_prompts_once_renewal_duplicate_and_lwt_do_not() {
+        let token = "token-sintetico-live";
+        let key = key_for(token);
+        let topic = topic_presence(token);
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        let feed = |broker: &str, notice: &PresenceNotice, now: u64, retained: bool, will: bool| {
+            let payload = seal_presence_notice(&key, &topic, notice, will);
+            feed_presence_publish(&gate, &key, broker, &topic, &payload, now, retained)
+        };
+        // Retido Online no início da espera: sem nova tentativa, aguarda.
+        let online = presence_notice("instancia-a", 1, 1, PresenceKind::Online);
+        assert!(!feed(BROKER_A, &online, NOW, true, false));
+        assert_eq!(gate.lock().unwrap().decision(NOW), RoomDecision::Waiting);
+        // Transição Online -> Live durante a janela ativa: orienta a nova
+        // tentativa já (antes só valia ao expirar a request), mas a dica
+        // autenticada não confirma ao vivo sozinha.
+        let live = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        assert!(feed(BROKER_A, &live, NOW + 1, false, false));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 1),
+            RoomDecision::Attempt,
+            "dica ao vivo orienta a tentativa sem confirmar"
+        );
+        // Renovação da mesma revisão (expiry maior) não dispara outra oferta.
+        let mut renewal = live.clone();
+        renewal.expires_at = NOW + 2_000;
+        assert!(!feed(BROKER_A, &renewal, NOW + 2, false, false));
+        // Duplicata cross-broker da mesma dica já corrente também não dispara;
+        // a nova tentativa continua com o mesmo (vid, ts) deduplicado.
+        assert!(!feed(BROKER_B, &live, NOW + 3, false, false));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 3),
+            RoomDecision::Attempt
+        );
+        // Payload adulterado nem abre: não alimenta o gate nem dispara.
+        let mut tampered = seal_presence_notice(
+            &key,
+            &topic,
+            &presence_notice("instancia-a", 1, 3, PresenceKind::Live),
+            false,
+        );
+        *tampered.last_mut().unwrap() ^= 0x80;
+        assert!(!feed_presence_publish(
+            &gate,
+            &key,
+            BROKER_A,
+            &topic,
+            &tampered,
+            NOW + 4,
+            false,
+        ));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 4),
+            RoomDecision::Attempt
+        );
+        // LWT isolado: conexão errada e broker errado não derrubam a dica;
+        // só o LWT da própria conexão em cada broker remove a sua.
+        let wrong_conn = presence_notice("instancia-a", 99, 2, PresenceKind::Live);
+        assert!(!feed(BROKER_A, &wrong_conn, NOW + 5, false, true));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 5),
+            RoomDecision::Attempt
+        );
+        let will_a = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        assert!(!feed(BROKER_A, &will_a, NOW + 6, false, true));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 6),
+            RoomDecision::Attempt,
+            "LWT de A não remove a dica de B"
+        );
+        assert!(!feed(BROKER_B, &will_a, NOW + 7, false, true));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 7),
+            RoomDecision::Waiting
+        );
+    }
+
+    #[test]
+    fn retained_live_replay_does_not_prompt_but_online_transition_or_live_publish_does() {
+        let token = "token-sintetico-replay";
+        let key = key_for(token);
+        let topic = topic_presence(token);
+        // Replay retido da subscrição no início da espera: a request corrente
+        // segue até a resposta autenticada, sem ciclo extra de ofertas.
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        let live1 = presence_notice("instancia-a", 1, 1, PresenceKind::Live);
+        let payload = seal_presence_notice(&key, &topic, &live1, false);
+        assert!(!feed_presence_publish(
+            &gate, &key, BROKER_A, &topic, &payload, NOW, true,
+        ));
+        assert_eq!(gate.lock().unwrap().decision(NOW), RoomDecision::Attempt);
+        // Com Online corrente conhecido, o Live retido seguinte já é a
+        // transição Online -> Live e orienta a nova tentativa.
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        let online = presence_notice("instancia-a", 1, 1, PresenceKind::Online);
+        let payload = seal_presence_notice(&key, &topic, &online, false);
+        assert!(!feed_presence_publish(
+            &gate, &key, BROKER_A, &topic, &payload, NOW, true,
+        ));
+        let live2 = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        let payload = seal_presence_notice(&key, &topic, &live2, false);
+        assert!(feed_presence_publish(
+            &gate,
+            &key,
+            BROKER_A,
+            &topic,
+            &payload,
+            NOW + 1,
+            true,
+        ));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 1),
+            RoomDecision::Attempt,
+            "transição orienta sem confirmar"
+        );
+        // Primeira publicação ao vivo da espera (sem dica anterior alguma):
+        // não é replay retido, orienta a nova tentativa.
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        let payload = seal_presence_notice(&key, &topic, &live1, false);
+        assert!(feed_presence_publish(
+            &gate, &key, BROKER_A, &topic, &payload, NOW, false,
+        ));
+    }
+
+    #[test]
+    fn live_publish_during_active_request_aborts_promptly_with_typed_retry() {
+        use simulated_broker::SimulatedBroker;
+        // Broker MQTT sintético em loopback: a request do espectador está
+        // ativa (oferta enviada, sem resposta) quando o dono publica Online
+        // e em seguida Live; o abort tipado chega na hora, não no timeout.
+        let broker = SimulatedBroker::start();
+        let token = "token-sintetico-integrado";
+        let room = "sala-sintetica";
+        let key = key_for(token);
+        let presence_topic = topic_presence(token);
+        let (vid, ts) = new_viewer_id();
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt(&vid);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (url, gate_thread, cancel_thread) = (broker.url(), gate.clone(), cancel.clone());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let res = viewer_request_with_gate(
+                &url,
+                room,
+                token,
+                &vid,
+                ts,
+                serde_json::json!({ "sdp": "oferta-sintetica" }),
+                Duration::from_secs(10),
+                Some(&cancel_thread),
+                gate_thread,
+            );
+            let _ = tx.send(res);
+        });
+        let host_topic = topic_host_v2(token, utc_day(ts));
+        broker.wait_for("oferta do espectador", |b| {
+            b.recorded().iter().any(|p| p.topic == host_topic)
+        });
+        let live_notice = |kind: PresenceKind, revision: u64| PresenceNotice {
+            instance: "instancia-integrada".to_string(),
+            connection: 1,
+            revision,
+            kind,
+            expires_at: now_secs().saturating_add(PRESENCE_TTL_SECS),
+        };
+        broker.publish(
+            &presence_topic,
+            &seal_presence_notice(
+                &key,
+                &presence_topic,
+                &live_notice(PresenceKind::Online, 1),
+                false,
+            ),
+            false,
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        broker.publish(
+            &presence_topic,
+            &seal_presence_notice(
+                &key,
+                &presence_topic,
+                &live_notice(PresenceKind::Live, 2),
+                false,
+            ),
+            false,
+        );
+        // Timeout de 10s da request: o abort tipado chega bem antes disso.
+        let res = rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("abort deve chegar na janela ativa, não no timeout");
+        let err = res.expect_err("publicação ao vivo não é resposta autenticada");
+        assert!(
+            is_live_hint_retry(&err),
+            "motivo propagado tipado, obtido: {err:#}"
+        );
+        assert!(cancel.load(Relaxed), "cancel das threads irmãs marcado");
+        assert_eq!(
+            gate.lock().unwrap().decision(now_secs()),
+            RoomDecision::Attempt,
+            "dica ao vivo orienta a nova tentativa sem confirmar"
+        );
+    }
+
+    #[test]
+    fn watermark_lapses_after_hint_expires_so_smaller_epoch_instance_counts() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let newer = epoch_instance(200, 0xaaaa);
+        let older = epoch_instance(100, 0xbbbb);
+        let mut hint_newer = presence_notice(&newer, 1, 1, PresenceKind::Live);
+        hint_newer.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &hint_newer, NOW);
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Enquanto a dica mais nova está corrente, o aviso da instância de
+        // epoch menor continua suprimido pelo watermark.
+        let hint_older1 = presence_notice(&older, 1, 1, PresenceKind::Live);
+        gate.note_retained(BROKER_A, &hint_older1, NOW + 5);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "dica suprimida enquanto corrente não sobrevive à expiração da outra"
+        );
+        // Expirada a dica anterior, a instância nova de epoch menor volta a
+        // ser considerada pelas suas próprias publicações renovadas.
+        let hint_older2 = presence_notice(&older, 1, 2, PresenceKind::Live);
+        gate.note_retained(BROKER_A, &hint_older2, NOW + 11);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Attempt,
+            "epoch menor conta após expirar a dica do watermark"
+        );
+        // Monotonicidade dentro da instância segue valendo após a queda do
+        // watermark: revisão atrasada dela não reaplica estado.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice(&older, 1, 1, PresenceKind::Online),
+            NOW + 12,
+        );
+        assert_eq!(gate.decision(NOW + 12), RoomDecision::Attempt);
+        // LWT remove somente a sua conexão: a errada nada derruba, a nova
+        // geração substitui a antiga e só o LWT dela encerra a dica.
+        gate.note_lwt(BROKER_A, &older, 99, 2, NOW + 12);
+        assert_eq!(gate.decision(NOW + 12), RoomDecision::Attempt);
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice(&older, 2, 3, PresenceKind::Live),
+            NOW + 13,
+        );
+        assert_eq!(gate.decision(NOW + 13), RoomDecision::Attempt);
+        gate.note_lwt(BROKER_A, &older, 1, 3, NOW + 14);
+        assert_eq!(
+            gate.decision(NOW + 14),
+            RoomDecision::Attempt,
+            "LWT da geração antiga não derruba a nova"
+        );
+        gate.note_lwt(BROKER_A, &older, 2, 3, NOW + 15);
+        assert_eq!(gate.decision(NOW + 15), RoomDecision::Waiting);
+    }
+
+    #[test]
+    fn current_proof_keeps_watermark_suppression_after_hint_expires() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let newer = epoch_instance(200, 0xaaaa);
+        let older = epoch_instance(100, 0xbbbb);
+        let oldest = epoch_instance(50, 0xcccc);
+        let mut hint_newer = presence_notice(&newer, 1, 1, PresenceKind::Live);
+        hint_newer.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &hint_newer, NOW);
+        // Resposta autenticada correlata de epoch menor confirma (prova) e
+        // não desloca a dica; a prova corrente mantém o watermark vivo.
+        let proof = presence_notice(&older, 1, 1, PresenceKind::Live);
+        gate.note_response(BROKER_B, "attempt-1", &proof, NOW + 1);
+        assert_eq!(gate.decision(NOW + 1), RoomDecision::Live);
+        // Expirada a dica mais nova, a dica da instância mais antiga ainda é
+        // suprimida enquanto a prova estiver corrente.
+        let hint_oldest1 = presence_notice(&oldest, 1, 1, PresenceKind::Live);
+        gate.note_retained(BROKER_A, &hint_oldest1, NOW + 11);
+        assert_eq!(gate.decision(NOW + 11), RoomDecision::Live);
+        // Caindo só a prova da sua conexão, a supressão cai junto: se a dica
+        // antiga tivesse entrado, restaria Attempt em vez de Waiting.
+        gate.note_lwt(BROKER_B, &older, 1, 1, NOW + 11);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "sem prova nem dica correntes, o watermark não suprime mais"
+        );
+        let hint_oldest2 = presence_notice(&oldest, 1, 2, PresenceKind::Live);
+        gate.note_retained(BROKER_A, &hint_oldest2, NOW + 11);
+        assert_eq!(gate.decision(NOW + 11), RoomDecision::Attempt);
     }
 }

@@ -272,6 +272,11 @@ pub(crate) enum End {
         local_v6: bool,
         remote_v6: bool,
     },
+    /// Signaling was cut short because an authenticated Live hint became
+    /// current mid-request (`relay::LiveHintRetry`): retry promptly, once
+    /// per new clue, instead of the fixed wait / reconnect backoff. Only
+    /// the Internet presence path produces it; never a terminal end state.
+    LiveHint,
     Dropped,
     Stopped,
 }
@@ -305,6 +310,10 @@ pub(crate) enum RetryStep {
     Wait(String),
     End(End),
     Retry(u64),
+    /// A Live hint newly current during the aborted attempt: start the
+    /// next attempt at once (no pause, no backoff increment). The gate
+    /// only prompts on a genuinely new clue, so this cannot storm.
+    PromptRetry,
 }
 
 pub(crate) fn step_watch_retry(
@@ -352,6 +361,9 @@ pub(crate) fn step_watch_internet_retry(
             return RetryStep::Wait(msg);
         }
         Err((End::Refused(msg), _)) => return RetryStep::End(End::Refused(msg)),
+        // Prompt retry neither consumes nor resets the backoff counter:
+        // the next ordinary failure resumes the normal cadence from here.
+        Err((End::LiveHint, _)) => return RetryStep::PromptRetry,
         Err((_, delivered)) => {
             if delivered {
                 *ever_delivered = true;
@@ -435,6 +447,18 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
                     }
                 }
                 RetryStep::End(end) => return ctx.set(end_phase(end, link)),
+                RetryStep::PromptRetry => {
+                    // New Live clue mid-request: the next attempt starts now,
+                    // not after the fixed 3 s wait nor the post-video backoff
+                    // (up to 30 s). Cancellation still wins over the prompt.
+                    if ever_delivered {
+                        ctx.tracker.lock().unwrap().disconnected(Instant::now());
+                    }
+                    if ctx.stop.load(Relaxed) {
+                        return;
+                    }
+                    ctx.set(Phase::Connecting("Aguardando quem transmite…".into()));
+                }
                 RetryStep::Retry(n) => {
                     let delay = internet_reconnect_delay(n);
                     ctx.tracker.lock().unwrap().disconnected(Instant::now());
@@ -458,6 +482,14 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
                 }
             }
             RetryStep::End(end) => return ctx.set(end_phase(end, link)),
+            // Unreachable on LAN (no presence gate); keep the fixed cadence
+            // defensively rather than ever spinning without a pause.
+            RetryStep::PromptRetry => {
+                ctx.set(Phase::Connecting("Aguardando quem transmite…".into()));
+                if !pause(ctx, Duration::from_secs(3)) {
+                    return;
+                }
+            }
             RetryStep::Retry(n) => {
                 ctx.set(Phase::Connecting(format!(
                     "Conexão caiu. Reconectando ({n}/3)…"
@@ -473,6 +505,9 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
 pub(crate) fn end_phase(e: End, link: &Link) -> Phase {
     let (title, text) = match e {
         End::Refused(t) | End::Wait(t) => ("Não deu para entrar".into(), t),
+        // Unreachable on the Internet path (PromptRetry intercepts it);
+        // defensive wording only, should it ever reach a terminal screen.
+        End::LiveHint => ("Não deu para entrar".into(), "Aguardando quem transmite…".into()),
         End::Signal(detail) => (
             "Não foi possível falar com quem transmite".into(),
             match link {
@@ -503,10 +538,61 @@ pub(crate) fn end_phase(e: End, link: &Link) -> Phase {
     Phase::Ended { title, text }
 }
 
+/// Why signaling failed across all brokers, kept typed so the motive is not
+/// lost between `signal`, `session_inner` and `watch_loop`: a Live hint that
+/// became current mid-request must outrank the sibling cancellations it
+/// caused, while any other failure keeps the first broker's error.
+#[derive(Debug)]
+pub(crate) enum SignalFailure {
+    LiveHintRetry,
+    Other(anyhow::Error),
+}
+
+/// Drains per-broker results in arrival order. The first authenticated
+/// response wins — including one already queued when a Live-hint abort
+/// arrived first, so draining continues after a hint instead of returning
+/// at once (`on_live_hint` cancels the siblings so the drain ends promptly).
+/// With no response, a live-hint abort outranks every other error; otherwise
+/// the first error is reported and later cancellations cannot overwrite it.
+/// An empty fan-out (no broker configured) reports the historic message.
+fn collect_signal_results<I>(
+    results: I,
+    on_live_hint: impl Fn(),
+) -> std::result::Result<serde_json::Value, SignalFailure>
+where
+    I: IntoIterator<Item = anyhow::Result<serde_json::Value>>,
+{
+    let mut first_err: Option<anyhow::Error> = None;
+    let mut live_hint = false;
+    for r in results {
+        match r {
+            Ok(v) => return Ok(v),
+            Err(e) if crate::relay::is_live_hint_retry(&e) => {
+                live_hint = true;
+                on_live_hint();
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if live_hint {
+        Err(SignalFailure::LiveHintRetry)
+    } else {
+        Err(SignalFailure::Other(first_err.unwrap_or_else(|| {
+            anyhow!("nenhum servidor de sinalização configurado")
+        })))
+    }
+}
+
 /// Sends the offer body, returns the host's `res` JSON ({answer} or {error})
 /// plus the presence gate for Internet links (`None` on LAN, which is
 /// untouched). The gate is begun with this attempt's fresh viewer id and fed
 /// by every broker thread; `session`/`run` keep feeding it with real media.
+/// A mid-request Live hint aborts every broker at once and returns the typed
+/// `relay::LiveHintRetry` error for the prompt-retry policy upstream.
 pub(crate) fn signal(
     link: &Link,
     body: serde_json::Value,
@@ -569,18 +655,16 @@ pub(crate) fn signal(
                 });
             }
             drop(tx);
-            let mut last = anyhow!("nenhum servidor de sinalização configurado");
-            for r in rx {
-                match r {
-                    Ok(v) => {
-                        cancel.store(true, Relaxed);
-                        return Ok((v["res"].clone(), Some(gate)));
-                    }
-                    Err(e) => last = e,
-                }
-            }
+            let hint_cancel = cancel.clone();
+            let collected = collect_signal_results(rx, move || {
+                hint_cancel.store(true, Relaxed);
+            });
             cancel.store(true, Relaxed);
-            Err(last)
+            match collected {
+                Ok(v) => Ok((v["res"].clone(), Some(gate))),
+                Err(SignalFailure::LiveHintRetry) => Err(crate::relay::live_hint_retry_error()),
+                Err(SignalFailure::Other(e)) => Err(e),
+            }
         }
     }
 }
@@ -680,8 +764,13 @@ fn session_inner(
     let (res, gate) = match signal(link, body, brokers, gate, &ctx.stop) {
         Ok(v) => v,
         Err(e) => {
+            // Cancellation outranks the prompt: closing the watch while a
+            // Live hint lands must stop, not retry. The typed hint motive
+            // otherwise survives as End::LiveHint for the prompt policy.
             return Err(if ctx.stop.load(Relaxed) {
                 (End::Stopped, false)
+            } else if crate::relay::is_live_hint_retry(&e) {
+                (End::LiveHint, false)
             } else {
                 sig(e)
             });
@@ -2053,6 +2142,111 @@ mod tests {
             let delay = internet_reconnect_delay(n);
             assert!(delay >= previous && delay <= Duration::from_secs(30));
             previous = delay;
+        }
+    }
+
+    #[test]
+    fn live_hint_prompts_immediately_without_consuming_backoff_or_ever_delivered() {
+        use crate::relay::RoomDecision;
+        // Antes do primeiro vídeo e depois dele, com qualquer contagem de
+        // backoff: a pista nova ao vivo retenta já, sem gastar nem zerar
+        // o contador e sem mexer no ever_delivered.
+        for (delivered, retries0) in [(false, 0u64), (false, 5), (true, 7)] {
+            let mut ever_delivered = delivered;
+            let mut retries = retries0;
+            assert_eq!(
+                step_watch_internet_retry(
+                    Err((End::LiveHint, false)),
+                    RoomDecision::Attempt,
+                    &mut ever_delivered,
+                    &mut retries,
+                ),
+                RetryStep::PromptRetry,
+                "pista ao vivo durante a request não espera 3s nem o backoff de até 30s"
+            );
+            assert_eq!(ever_delivered, delivered);
+            assert_eq!(retries, retries0, "prompt não consome o backoff");
+        }
+        // Renovação/timeout seguem na política normal: antes do vídeo,
+        // espera fixa; depois dele, o backoff a partir da contagem atual.
+        let mut ever_delivered = false;
+        let mut retries = 5u64;
+        assert_eq!(
+            step_watch_internet_retry(
+                Err((End::Signal("sem resposta".into()), false)),
+                RoomDecision::Waiting,
+                &mut ever_delivered,
+                &mut retries,
+            ),
+            RetryStep::Wait("Aguardando quem transmite…".into())
+        );
+        let mut ever_delivered = true;
+        let mut retries = 7u64;
+        assert_eq!(
+            step_watch_internet_retry(
+                Err((End::Signal("sem resposta".into()), false)),
+                RoomDecision::Waiting,
+                &mut ever_delivered,
+                &mut retries,
+            ),
+            RetryStep::Retry(8),
+            "timeout comum depois da pista volta ao backoff de onde parou"
+        );
+        // LAN nunca produz LiveHint, mas o passo LAN trata qualquer End
+        // não-Wait/Refused pelo caminho de sempre (sem PromptRetry).
+        let mut ever_live = false;
+        let mut retries = 0u64;
+        assert_eq!(
+            step_watch_retry(Err((End::LiveHint, false)), &mut ever_live, &mut retries),
+            RetryStep::End(End::LiveHint)
+        );
+    }
+
+    #[test]
+    fn signal_fan_in_live_hint_outranks_cancellations_but_available_response_wins() {
+        use std::cell::Cell;
+        let hinted = Cell::new(false);
+        // A pista tipada não pode ser descartada pelos cancelamentos
+        // concorrentes das threads irmãs (nem pelo último Err qualquer).
+        let out = collect_signal_results(
+            [
+                Err(anyhow!("cancelado")),
+                Err(crate::relay::live_hint_retry_error()),
+                Err(anyhow!("cancelado")),
+            ],
+            || hinted.set(true),
+        );
+        assert!(matches!(out, Err(SignalFailure::LiveHintRetry)));
+        assert!(hinted.get(), "cancelamento prioritário disparado na pista");
+        // Resposta autenticada já disponível vence mesmo chegando depois
+        // do abort por pista: o fan-in drena em vez de retornar na pista.
+        let out = collect_signal_results(
+            [
+                Err(crate::relay::live_hint_retry_error()),
+                Ok(serde_json::json!({ "res": { "answer": {} } })),
+                Err(anyhow!("cancelado")),
+            ],
+            || {},
+        );
+        assert!(out.is_ok(), "resposta já disponível é aceita: {out:?}");
+        // Sem pista, o primeiro erro dos brokers é o motivo reportado.
+        let out = collect_signal_results(
+            [Err(anyhow!("broker-a fora")), Err(anyhow!("cancelado"))],
+            || {},
+        );
+        match out {
+            Err(SignalFailure::Other(e)) => {
+                assert!(e.to_string().contains("broker-a"), "motivo: {e:#}");
+            }
+            other => panic!("esperado Other do primeiro broker, obtido {other:?}"),
+        }
+        // Nenhum broker configurado: o motivo histórico é preservado.
+        let out = collect_signal_results(std::iter::empty(), || {});
+        match out {
+            Err(SignalFailure::Other(e)) => {
+                assert!(e.to_string().contains("nenhum servidor"), "motivo: {e:#}");
+            }
+            other => panic!("esperado Other padrão, obtido {other:?}"),
         }
     }
 
