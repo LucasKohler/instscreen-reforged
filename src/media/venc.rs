@@ -177,11 +177,16 @@ pub fn va_vbv_buffer_kbit(bitrate_kbps: u32, fps: u32) -> u32 {
 /// (`b-frames`, `ref-frames`, `cabac`, `key-int-max`, `aud`) are fixed here. The low-power
 /// encoder has no B-frames, so `b-frames` is only set for `vah264enc`.
 ///
-/// `scale` is `(input_w, input_h, output_w, output_h, input_is_va_memory)` for
-/// a layer fed capture-sized frames: caps with the *input* size (and memory
-/// kind / framerate) constrain what the scaler receives, and caps with the
-/// *output* (`cfg`) size constrain what it hands the encoder — the scaled
-/// layer must never be encoded at the capture size.
+/// `scale` is `(input_w, input_h, output_w, output_h, use_vapostproc)` for
+/// a layer fed capture-sized frames: caps with the *output* (`cfg`) size
+/// constrain what the scaler hands the encoder — the scaled layer must
+/// never be encoded at the capture size. On the `vapostproc` path there
+/// is deliberately no input capsfilter: the appsrc's dynamic caps (set
+/// from the real `Frame` in `VaEngine::push`) negotiate at `vapostproc`,
+/// so a capture that degraded to system memory while the VA encoder is
+/// still active is not vetoed by a rigid `memory:VAMemory` input filter
+/// (`vapostproc` accepts either memory kind). The `videoscale` path
+/// keeps its system-memory input caps.
 ///
 /// Profile requested in the caps is High (CABAC on, no B-frames) at
 /// explicit level 4.2 when the mode fits it (`level_4_2`); modes above 4.2
@@ -214,15 +219,19 @@ pub fn va_launch_string(
     };
     let level = if level_4_2 { "level=(string)4.2," } else { "" };
     // Optional input scale-down (the low layer fed with capture-sized
-    // frames): `vapostproc` keeps VA memory on the GPU, `videoscale` is
-    // the system-memory twin. The caps before the scaler carry the input
-    // size (with the memory kind and framerate); the caps after it carry
-    // the layer's own output size. Absent when input already matches the
-    // encoder size.
+    // frames): `vapostproc` is the VA scaler and `videoscale` its
+    // system-memory twin. On the `vapostproc` path there are no caps
+    // before the scaler — the appsrc's dynamic caps negotiate there, so
+    // either VA memory or a capture degraded to system memory is
+    // accepted, and only the caps after it (NV12 VA memory at the
+    // layer's own output size) constrain the segment. On the
+    // `videoscale` path the caps before the scaler carry the input size
+    // in system memory. Absent when input already matches the encoder
+    // size.
     let fps = fps.max(1);
     let scale_seg = match scale {
-        Some((iw, ih, ow, oh, true)) => format!(
-            "video/x-raw(memory:VAMemory),format=NV12,width={iw},height={ih},framerate={fps}/1 ! vapostproc add-borders=true ! video/x-raw(memory:VAMemory),format=NV12,width={ow},height={oh},framerate={fps}/1 ! "
+        Some((_, _, ow, oh, true)) => format!(
+            "vapostproc add-borders=true ! video/x-raw(memory:VAMemory),format=NV12,width={ow},height={oh},framerate={fps}/1 ! "
         ),
         Some((iw, ih, ow, oh, false)) => format!(
             "video/x-raw,format=NV12,width={iw},height={ih},framerate={fps}/1 ! videoscale add-borders=true ! video/x-raw,format=NV12,width={ow},height={oh},framerate={fps}/1 ! "
@@ -780,9 +789,10 @@ mod tests {
     #[test]
     fn launch_string_with_input_scale_down() {
         // Baixa (cfg 1280x720@30) alimentada com quadros da captura 1920x1080:
-        // caps de entrada 1920x1080 antes do escalador, caps de saída
-        // 1280x720 entre o escalador e o encoder VA — nunca o tamanho da
-        // captura codificado como se fosse a camada.
+        // caps de saída 1280x720 entre o escalador e o encoder VA — nunca o
+        // tamanho da captura codificado como se fosse a camada. Na via
+        // videoscale os caps de entrada fixam 1920x1080 em memória de
+        // sistema; na via vapostproc não há capsfilter de entrada (abaixo).
         let sys = va_launch_string(
             "vah264enc",
             2500,
@@ -801,11 +811,19 @@ mod tests {
             true,
             Some((1920, 1080, 1280, 720, true)),
         );
+        // Via VA: nenhum capsfilter de entrada — os caps dinâmicos do
+        // appsrc (memória do Frame real, VA ou sistema degradado) chegam
+        // ao vapostproc sem veto; o único VAMemory é o caps de saída
+        // 1280x720@30 da camada baixa.
         assert!(
-            va.contains("video/x-raw(memory:VAMemory),format=NV12,width=1920,height=1080,framerate=30/1 ! vapostproc add-borders=true ! video/x-raw(memory:VAMemory),format=NV12,width=1280,height=720,framerate=30/1 ! vah264enc"),
+            va.contains("appsrc name=src is-live=true format=time block=false ! vapostproc add-borders=true ! video/x-raw(memory:VAMemory),format=NV12,width=1280,height=720,framerate=30/1 ! vah264enc"),
             "{va}"
         );
-        assert_eq!(va.matches("memory:VAMemory").count(), 2, "{va}");
+        assert_eq!(va.matches("memory:VAMemory").count(), 1, "{va}");
+        assert!(
+            !va.contains("memory:VAMemory),format=NV12,width=1920,height=1080"),
+            "filtro rígido de entrada vetaria memória de sistema: {va}"
+        );
         let none = va_launch_string("vah264enc", 2500, 30, true, None);
         assert!(
             !none.contains("videoscale") && !none.contains("vapostproc"),
