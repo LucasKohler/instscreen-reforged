@@ -264,6 +264,13 @@ impl Decoder {
         self.metrics.snapshot()
     }
 
+    /// Newest valid decode-cost sample as `(seq, cost)` (see
+    /// `DecMetricsTracker::latest_decode_sample`); twin of the Linux
+    /// decoder's method, identical API.
+    pub(crate) fn latest_decode_sample(&self) -> Option<(u64, Duration)> {
+        self.metrics.latest_decode_sample()
+    }
+
     /// Feeds one access unit; calls `on_frame` for every picture that comes out. An `Err`
     /// means the stream is damaged, has not started at a keyframe, or the accelerated
     /// engine was just abandoned for software: the caller should request an IDR.
@@ -461,7 +468,15 @@ impl SoftDecoder {
                     ..Default::default()
                 }];
                 let mut status = 0u32;
+                // Decode segment for this iteration (1.4): the elapsed
+                // `ProcessOutput` call. It becomes a decode sample only
+                // if this call actually yields a picture below —
+                // NEED_MORE_INPUT/STREAM_CHANGE/error iterations and
+                // sample-less successes produce none. Input filling and
+                // `ProcessInput` are outside it, as is the plane copy.
+                let output_started = Instant::now();
                 let r = self.mft.ProcessOutput(0, &mut out, &mut status);
+                let decode_segment = output_started.elapsed();
                 let [o] = out;
                 drop(std::mem::ManuallyDrop::into_inner(o.pEvents));
                 let returned = std::mem::ManuallyDrop::into_inner(o.pSample);
@@ -527,6 +542,7 @@ impl SoftDecoder {
                             plane_copy,
                         },
                     );
+                    metrics.note_decode_sample(decode_segment);
                     on_frame(f);
                 }
             }
@@ -778,17 +794,28 @@ impl DxvaDecoder {
             } else {
                 None
             };
-            let (returned, result) = unsafe {
+            let (returned, result, decode_segment) = unsafe {
                 let mut out = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
                     pSample: std::mem::ManuallyDrop::new(supplied),
                     ..Default::default()
                 }];
                 let mut status = 0u32;
+                // Decode segment for this iteration (1.4): the elapsed
+                // `ProcessOutput` call, charged only when the sample it
+                // produced survives verification/copy below and is
+                // delivered. GPU completion surfacing at the staging
+                // `Map` stays in the download leg, not here.
+                let output_started = Instant::now();
                 let r = self.mft.ProcessOutput(0, &mut out, &mut status);
+                let decode_segment = output_started.elapsed();
                 let [o] = out;
                 drop(std::mem::ManuallyDrop::into_inner(o.pEvents));
-                (std::mem::ManuallyDrop::into_inner(o.pSample), r)
+                (
+                    std::mem::ManuallyDrop::into_inner(o.pSample),
+                    r,
+                    decode_segment,
+                )
             };
             match result {
                 Ok(()) => {}
@@ -806,7 +833,7 @@ impl DxvaDecoder {
             let Some(sample) = returned else {
                 return give_up(anyhow!("DXVA: ProcessOutput sem amostra"));
             };
-            match self.copy_surface(&sample, pool, metrics, on_frame) {
+            match self.copy_surface(&sample, decode_segment, pool, metrics, on_frame) {
                 Ok(()) => {}
                 Err(o) => return o,
             }
@@ -826,6 +853,7 @@ impl DxvaDecoder {
     fn copy_surface(
         &mut self,
         sample: &IMFSample,
+        decode_segment: Duration,
         pool: &Nv12Pool,
         metrics: &mut DecMetricsTracker,
         on_frame: &mut impl FnMut(Nv12),
@@ -1000,6 +1028,7 @@ impl DxvaDecoder {
                 plane_copy,
             },
         );
+        metrics.note_decode_sample(decode_segment);
         on_frame(frame);
         Ok(())
     }
@@ -1086,6 +1115,9 @@ mod tests {
             assert!(snap.backend.is_software());
             // No picture yet: no download measured, origin unavailable.
             assert_eq!(snap.download_origin, DownloadOrigin::Unavailable);
+            assert_eq!(snap.decode_origin, DecodeCostOrigin::Unavailable);
+            assert_eq!(snap.decode_samples, 0);
+            assert_eq!(snap.decode_latest, None);
         }
     }
 
@@ -1364,6 +1396,12 @@ mod tests {
         assert_eq!(sizes.last(), Some(&(256, 144)), "format change not decoded");
         assert_eq!(snap.attempted, Some(DecBackend::Dxva));
         assert_eq!(snap.frames as usize, sizes.len());
+        // Every delivered picture on either MFT engine carries its
+        // `ProcessOutput` decode segment (retained window is not full
+        // for this fixture's handful of frames).
+        assert_eq!(snap.decode_origin, DecodeCostOrigin::MftProcessOutput);
+        assert_eq!(snap.decode_samples, sizes.len());
+        assert!(snap.decode_latest.is_some());
         if snap.backend.is_software() {
             assert!(!snap.is_accelerated(), "software must not claim GPU");
             assert!(!snap.accelerated_proven);

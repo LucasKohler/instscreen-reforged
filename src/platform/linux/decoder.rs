@@ -124,6 +124,13 @@ impl Decoder {
         self.metrics.snapshot()
     }
 
+    /// Newest valid decode-cost sample as `(seq, cost)` (see
+    /// `DecMetricsTracker::latest_decode_sample`); twin of the Windows
+    /// decoder's method, identical API.
+    pub(crate) fn latest_decode_sample(&self) -> Option<(u64, Duration)> {
+        self.metrics.latest_decode_sample()
+    }
+
     /// Feeds one access unit; calls `on_frame` for every picture that comes out. An `Err` means
     /// the stream is damaged or has not started at a keyframe: the caller should request one.
     pub fn decode(&mut self, au: &[u8], mut on_frame: impl FnMut(Nv12)) -> Result<()> {
@@ -143,9 +150,16 @@ impl Decoder {
         let Engine::Soft(oh) = &mut self.engine else {
             return Ok(());
         };
+        // Decode segment (1.4): the elapsed synchronous decode call,
+        // charged below only to a picture this call actually releases
+        // (before the i420->NV12 conversion and delivery). When the
+        // call returns no picture, the segment grows to include the
+        // `flush_remaining` drain that releases the held picture.
+        let decode_started = Instant::now();
         let pic = oh
             .decode(au)
             .map_err(|e| anyhow!("falha ao decodificar H.264: {e}"))?;
+        let decode_segment = decode_started.elapsed();
         let Some(pic) = pic else {
             // With `NoFlush`, OpenH264 holds a picture back when the SPS
             // signals reorder buffering (the High-profile SPS does; the old
@@ -158,15 +172,24 @@ impl Decoder {
             let pics = oh
                 .flush_remaining()
                 .map_err(|e| anyhow!("falha ao esvaziar o decodificador H.264: {e}"))?;
-            for pic in &pics {
+            // The whole releasing call (decode attempt + flush drain)
+            // is charged to the first picture it released; any further
+            // drained pictures get no sample (their segments are not
+            // isolatable from this call).
+            let release_segment = decode_started.elapsed();
+            for (i, pic) in pics.iter().enumerate() {
                 let (frame, timings) = soft_to_nv12(&self.pool, pic)?;
                 self.metrics.note_frame(false, timings);
+                if i == 0 {
+                    self.metrics.note_decode_sample(release_segment);
+                }
                 on_frame(frame);
             }
             return Ok(());
         };
         let (frame, timings) = soft_to_nv12(&self.pool, &pic)?;
         self.metrics.note_frame(false, timings);
+        self.metrics.note_decode_sample(decode_segment);
         on_frame(frame);
         Ok(())
     }
@@ -391,6 +414,11 @@ impl VaDecoder {
             b.set_pts(gst::ClockTime::from_nseconds(self.pts));
         }
         self.pts += 16_666_667;
+        // Decode-cost segment start (1.4): `push_buffer` of this AU.
+        // The segment (see `DecodeCostOrigin::VaPushToOutput`) is only
+        // charged when the pull below actually returns a picture, and
+        // only to the first picture this push released.
+        let push_started = Instant::now();
         if let Err(e) = self.pipe.src.push_buffer(buffer) {
             return self.failed(anyhow!("push_buffer: {e:?}"));
         }
@@ -408,11 +436,18 @@ impl VaDecoder {
             .try_pull_sample(gst::ClockTime::from_nseconds(wait.as_nanos() as u64))
         {
             wait = Duration::ZERO;
+            // Captured before `sample_to_nv12` so the appsink map/plane
+            // copy (transfer) stays outside the decode segment.
+            let since_push = push_started.elapsed();
+            let first_released = emitted == 0;
             match sample_to_nv12(&sample, pool) {
                 Ok((f, timings)) => {
                     emitted += 1;
                     // A picture out of vah264dec is proven accelerated output.
                     metrics.note_frame(true, timings);
+                    if first_released {
+                        metrics.note_decode_sample(since_push);
+                    }
                     on_frame(f);
                 }
                 Err(e) => return self.failed(e),
@@ -461,6 +496,9 @@ impl VaDecoder {
                 Some(sample) => {
                     let (frame, timings) = sample_to_nv12(&sample, pool)?;
                     metrics.note_frame(true, timings);
+                    // No decode sample: `flush` drains pictures the
+                    // pipeline already holds back, so timing the drain
+                    // would charge another AU's work to this call.
                     on_frame(frame);
                 }
                 None => {
@@ -675,6 +713,10 @@ mod tests {
         assert_eq!(snap.download_origin, DownloadOrigin::Unavailable);
         assert_eq!(snap.download_p95, Duration::ZERO);
         assert!(snap.software_frames > 0);
+        // Released pictures carry releasing-call decode segments.
+        assert_eq!(snap.decode_origin, DecodeCostOrigin::SyncDecodeCall);
+        assert!(snap.decode_samples > 0 && snap.decode_samples <= snap.frames as usize);
+        assert!(snap.decode_latest.is_some());
         for f in &frames {
             assert_eq!((f.w, f.h), (64, 48));
             assert_eq!(f.data.len(), (f.stride * f.rows * 3 / 2) as usize);

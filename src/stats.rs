@@ -299,6 +299,138 @@ impl Sampler {
     }
 }
 
+/// Decode-cost sample strictly above this (`>`, equality does not count)
+/// is evidence of sustained decode pressure.
+pub(crate) const DECODE_COST_HIGH: Duration = Duration::from_millis(14);
+/// Decode-cost sample strictly below this (`<`, equality does not count)
+/// is evidence of recovery headroom.
+pub(crate) const DECODE_COST_LOW: Duration = Duration::from_millis(11);
+/// How long samples must stay strictly above [`DECODE_COST_HIGH`] before
+/// decode pressure activates.
+pub(crate) const DECODE_PRESSURE_SUSTAIN: Duration = Duration::from_secs(2);
+/// How long samples must stay strictly below [`DECODE_COST_LOW`] before
+/// active decode pressure clears.
+pub(crate) const DECODE_RECOVERY_SUSTAIN: Duration = Duration::from_secs(10);
+/// A valid decode sample older than this proves nothing: both sustain
+/// windows reset. Decode samples arrive per delivered picture (tens of
+/// ms apart even for a static screen resending every ~200 ms), so 1 s
+/// without a valid sample is a genuine evidence gap, not a slow frame.
+pub(crate) const DECODE_SAMPLE_MAX_AGE: Duration = Duration::from_secs(1);
+
+/// Sustained decode-pressure state for one watch session (1.4).
+///
+/// Fed one valid decode-cost sample per delivered picture (see
+/// `DecMetricsTracker::note_decode_sample` for what a sample timed; the
+/// caller supplies the observation instant), it activates only after
+/// [`DECODE_PRESSURE_SUSTAIN`] of samples strictly above
+/// [`DECODE_COST_HIGH`] and clears only after [`DECODE_RECOVERY_SUSTAIN`]
+/// of samples strictly below [`DECODE_COST_LOW`] — strict inequalities,
+/// so equality (14 ms / 11 ms) and anything in the neutral band between
+/// them breaks both windows instead of counting toward either. A sample
+/// arriving after a >[`DECODE_SAMPLE_MAX_AGE`] gap (and each `tick` past
+/// that age) resets both windows before evaluating, so a sustain can
+/// never complete on evidence nobody measured in between; an active
+/// pressure, however, is retained across gaps and absences — stale
+/// silence neither activates nor clears it, only fresh below-threshold
+/// samples clear it. `on_sample(None, ..)` (a delivered picture without
+/// a valid decode segment) counts for nothing and refreshes nothing.
+/// Transitions are edge returns: `Some(true)` once on activation,
+/// `Some(false)` once on clearing, `None` otherwise. `reset` is the
+/// session boundary: a new session starts inactive with empty windows
+/// and must re-earn activation.
+#[derive(Debug, Default)]
+pub(crate) struct DecodePressureTracker {
+    pressure_active: bool,
+    above_since: Option<Instant>,
+    below_since: Option<Instant>,
+    last_valid_at: Option<Instant>,
+    last_cost: Option<Duration>,
+}
+
+impl DecodePressureTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.pressure_active
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // asserted by the tracker tests
+    pub(crate) fn last_cost(&self) -> Option<Duration> {
+        self.last_cost
+    }
+
+    /// Session reset: inactive again, every window and freshness stamp
+    /// forgotten. Production sessions get a fresh tracker per decode
+    /// loop; this is the explicit boundary for any reused tracker.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reset(&mut self) {
+        self.pressure_active = false;
+        self.above_since = None;
+        self.below_since = None;
+        self.last_valid_at = None;
+        self.last_cost = None;
+    }
+
+    fn expire_stale(&mut self, at: Instant) {
+        if self
+            .last_valid_at
+            .is_some_and(|t| at.saturating_duration_since(t) > DECODE_SAMPLE_MAX_AGE)
+        {
+            self.above_since = None;
+            self.below_since = None;
+        }
+    }
+
+    /// Periodic expiry check: a gap with no arriving sample resets both
+    /// sustain windows. Never toggles `pressure_active` by itself.
+    pub(crate) fn tick(&mut self, at: Instant) {
+        self.expire_stale(at);
+    }
+
+    /// One observed sample (`None` = picture without a valid decode
+    /// segment: ignored entirely). Returns the new state on a transition.
+    pub(crate) fn on_sample(&mut self, cost: Option<Duration>, at: Instant) -> Option<bool> {
+        let cost = cost?;
+        // A gap since the last valid sample restarts both windows before
+        // this sample is judged (the sample itself may start a new one).
+        self.expire_stale(at);
+        self.last_valid_at = Some(at);
+        self.last_cost = Some(cost);
+        if cost > DECODE_COST_HIGH {
+            self.below_since = None;
+            if self.pressure_active {
+                return None;
+            }
+            let since = *self.above_since.get_or_insert(at);
+            if at.saturating_duration_since(since) >= DECODE_PRESSURE_SUSTAIN {
+                self.pressure_active = true;
+                self.above_since = None;
+                return Some(true);
+            }
+            return None;
+        }
+        if cost < DECODE_COST_LOW {
+            self.above_since = None;
+            if !self.pressure_active {
+                return None;
+            }
+            let since = *self.below_since.get_or_insert(at);
+            if at.saturating_duration_since(since) >= DECODE_RECOVERY_SUSTAIN {
+                self.pressure_active = false;
+                self.below_since = None;
+                return Some(false);
+            }
+            return None;
+        }
+        // Neutral band, equality included: sustained means continuous.
+        self.above_since = None;
+        self.below_since = None;
+        None
+    }
+}
+
 /// First-image and resume latencies for a watch: stamped only when a decoded
 /// frame is delivered to the viewer slot, never on ICE or first packet.
 pub(crate) struct FrameLatencyTracker {
@@ -574,5 +706,248 @@ mod tests {
         tracker.disconnected(at(300));
         tracker.frame_delivered(at(800));
         assert_eq!(tracker.resume_latency(), Some(Duration::from_millis(500)));
+    }
+
+    // ---- Pressão de decode sustentada (1.4): relógio sintético ----
+    // >14 ms por 2 s ativa; <11 ms por 10 s limpa. Igualdade não conta
+    // para nenhum lado; lacuna/ausência zera as janelas sem alternar o
+    // estado; reset de sessão rearma do zero.
+
+    fn pressure_tracker_1_4() -> (super::DecodePressureTracker, Instant) {
+        (super::DecodePressureTracker::new(), Instant::now())
+    }
+
+    fn above_ms() -> Duration {
+        Duration::from_millis(15)
+    }
+
+    fn below_ms() -> Duration {
+        Duration::from_millis(10)
+    }
+
+    /// Alimenta amostras a cada 100 ms de `from_ms` até `to_ms` (inclusivo).
+    fn feed_1_4(
+        t: &mut super::DecodePressureTracker,
+        t0: Instant,
+        cost: Duration,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Option<bool> {
+        let mut edge = None;
+        let mut ms = from_ms;
+        while ms <= to_ms {
+            edge = t.on_sample(Some(cost), t0 + Duration::from_millis(ms));
+            ms += 100;
+        }
+        edge
+    }
+
+    #[test]
+    fn decode_pressure_activates_only_after_2s_strictly_above_14ms() {
+        let (mut t, t0) = pressure_tracker_1_4();
+        assert!(!t.active());
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 0, 1_900), None);
+        assert!(!t.active(), "1,9 s acima ainda não ativa");
+        assert_eq!(
+            t.on_sample(Some(above_ms()), t0 + Duration::from_millis(1_999)),
+            None
+        );
+        assert!(!t.active());
+        assert_eq!(
+            t.on_sample(Some(above_ms()), t0 + Duration::from_secs(2)),
+            Some(true),
+            "exatamente 2 s de amostras acima ativa na borda"
+        );
+        assert!(t.active());
+        // Sem nova borda enquanto a pressão continua.
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 2_100, 3_000), None);
+        assert!(t.active());
+        assert_eq!(t.last_cost(), Some(above_ms()));
+    }
+
+    #[test]
+    fn decode_pressure_equality_never_counts_on_either_side() {
+        let (mut t, t0) = pressure_tracker_1_4();
+        // Exatamente 14 ms para sempre: nunca ativa.
+        assert_eq!(
+            feed_1_4(&mut t, t0, Duration::from_millis(14), 0, 5_000),
+            None
+        );
+        assert!(!t.active());
+        // Uma amostra em 14 ms no meio quebra a janela "acima" em curso.
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 5_100, 6_000), None);
+        assert_eq!(
+            t.on_sample(
+                Some(Duration::from_millis(14)),
+                t0 + Duration::from_millis(6_100)
+            ),
+            None
+        );
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 6_200, 8_100), None);
+        assert!(!t.active(), "a igualdade zerou a janela: só 1,9 s novos");
+        assert_eq!(
+            t.on_sample(Some(above_ms()), t0 + Duration::from_millis(8_200)),
+            Some(true)
+        );
+        // Recuperação: exatamente 11 ms não conta como "abaixo" e quebra
+        // a janela de recuperação em curso.
+        assert_eq!(feed_1_4(&mut t, t0, below_ms(), 8_300, 13_300), None);
+        assert_eq!(
+            t.on_sample(
+                Some(Duration::from_millis(11)),
+                t0 + Duration::from_millis(13_400)
+            ),
+            None
+        );
+        assert_eq!(feed_1_4(&mut t, t0, below_ms(), 13_500, 23_400), None);
+        assert!(t.active(), "9,9 s novos após a igualdade ainda não limpam");
+        assert_eq!(
+            t.on_sample(Some(below_ms()), t0 + Duration::from_millis(23_500)),
+            Some(false),
+            "10 s estritos abaixo de 11 ms limpam na borda"
+        );
+        assert!(!t.active());
+    }
+
+    #[test]
+    fn decode_pressure_clears_only_after_10s_strictly_below_11ms() {
+        let (mut t, t0) = pressure_tracker_1_4();
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 0, 2_000), Some(true));
+        assert!(t.active());
+        // Faixa neutra (11..=14) não limpa nem avança a recuperação.
+        assert_eq!(
+            feed_1_4(&mut t, t0, Duration::from_millis(12), 2_100, 4_000),
+            None
+        );
+        assert!(t.active());
+        assert_eq!(feed_1_4(&mut t, t0, below_ms(), 4_100, 14_000), None);
+        assert!(t.active(), "9,9 s abaixo ainda não limpam");
+        assert_eq!(
+            t.on_sample(Some(below_ms()), t0 + Duration::from_millis(14_100)),
+            Some(false),
+            "10 s estritos abaixo limpam exatamente na borda"
+        );
+        assert!(!t.active());
+        // Depois de limpa, abaixo de novo não gera borda.
+        assert_eq!(feed_1_4(&mut t, t0, below_ms(), 14_200, 15_000), None);
+    }
+
+    #[test]
+    fn decode_pressure_oscillation_around_thresholds_restarts_windows() {
+        let (mut t, t0) = pressure_tracker_1_4();
+        // Acima, neutro, acima: a neutra zera a janela — oscilar em torno
+        // de 14/11 ms nunca sustenta 2 s contínuos.
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 0, 1_500), None);
+        assert_eq!(
+            t.on_sample(
+                Some(Duration::from_millis(12)),
+                t0 + Duration::from_millis(1_600)
+            ),
+            None
+        );
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 1_700, 3_600), None);
+        assert!(!t.active(), "só 1,9 s contínuos após a oscilação");
+        assert_eq!(
+            t.on_sample(Some(above_ms()), t0 + Duration::from_millis(3_700)),
+            Some(true)
+        );
+        // Na recuperação, uma amostra alta no meio zera os 10 s abaixo.
+        assert_eq!(feed_1_4(&mut t, t0, below_ms(), 3_800, 8_800), None);
+        assert_eq!(
+            t.on_sample(Some(above_ms()), t0 + Duration::from_millis(8_900)),
+            None
+        );
+        assert_eq!(feed_1_4(&mut t, t0, below_ms(), 9_000, 18_900), None);
+        assert!(t.active(), "9,9 s novos após a nova alta não limpam");
+        assert_eq!(
+            t.on_sample(Some(below_ms()), t0 + Duration::from_millis(19_000)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn decode_pressure_gap_and_absence_reset_windows_but_keep_state() {
+        let (mut t, t0) = pressure_tracker_1_4();
+        // Ausência total de quadro/amostra: nada ativa, nada limpa.
+        t.tick(t0 + Duration::from_secs(60));
+        assert!(!t.active());
+        assert_eq!(t.on_sample(None, t0 + Duration::from_secs(60)), None);
+        assert!(!t.active());
+        assert_eq!(t.last_cost(), None, "amostra inválida não refresca nada");
+        // Lacuna > idade máxima entre amostras válidas: a janela recomeça
+        // na amostra nova, sem completar os 2 s sobre o buraco.
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 60_100, 61_000), None);
+        assert_eq!(
+            t.on_sample(Some(above_ms()), t0 + Duration::from_millis(62_500)),
+            None,
+            "lacuna de 1,5 s reiniciou a janela nesta amostra"
+        );
+        assert!(!t.active());
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 62_600, 64_400), None);
+        assert!(!t.active(), "1,9 s desde o reinício ainda não ativa");
+        assert_eq!(
+            t.on_sample(Some(above_ms()), t0 + Duration::from_millis(64_500)),
+            Some(true)
+        );
+        // Pressão ativa + ausência longa: continua ativa (silêncio não é
+        // prova de recuperação) e a janela de recuperação recomeça.
+        assert_eq!(feed_1_4(&mut t, t0, below_ms(), 64_600, 69_600), None);
+        t.tick(t0 + Duration::from_millis(75_000));
+        assert!(t.active(), "tick expirado não limpa a pressão");
+        assert_eq!(feed_1_4(&mut t, t0, below_ms(), 75_100, 85_000), None);
+        assert!(t.active(), "9,9 s de amostras novas não bastam");
+        assert_eq!(
+            t.on_sample(Some(below_ms()), t0 + Duration::from_millis(85_100)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn decode_pressure_tick_expiry_and_invalid_samples_do_not_progress() {
+        let (mut t, t0) = pressure_tracker_1_4();
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 0, 1_000), None);
+        // Quadro sem segmento válido no meio: ignorado (não conta, não
+        // quebra a continuidade por si só).
+        assert_eq!(t.on_sample(None, t0 + Duration::from_millis(1_100)), None);
+        assert_eq!(
+            t.on_sample(Some(above_ms()), t0 + Duration::from_millis(1_200)),
+            None
+        );
+        // Tick após >1 s sem amostra válida expira a janela em curso.
+        t.tick(t0 + Duration::from_millis(2_300));
+        assert!(!t.active());
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 2_400, 4_300), None);
+        assert!(!t.active(), "janela reiniciada pelo tick: 1,9 s não bastam");
+        assert_eq!(
+            t.on_sample(Some(above_ms()), t0 + Duration::from_millis(4_400)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn decode_pressure_reset_rearms_from_scratch() {
+        let (mut t, t0) = pressure_tracker_1_4();
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 0, 2_000), Some(true));
+        assert!(t.active());
+        t.reset();
+        assert!(!t.active(), "reset de sessão limpa a pressão na hora");
+        assert_eq!(t.last_cost(), None);
+        // Sessão nova precisa re-ganhar os 2 s completos.
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 2_100, 4_000), None);
+        assert!(!t.active());
+        assert_eq!(
+            t.on_sample(Some(above_ms()), t0 + Duration::from_millis(4_100)),
+            Some(true)
+        );
+        // Reset com janela em curso também a descarta.
+        let (mut t, t0) = pressure_tracker_1_4();
+        assert_eq!(feed_1_4(&mut t, t0, above_ms(), 0, 1_900), None);
+        t.reset();
+        assert_eq!(
+            t.on_sample(Some(above_ms()), t0 + Duration::from_millis(2_000)),
+            None,
+            "sem o reset, esta amostra completaria os 2 s"
+        );
+        assert!(!t.active());
     }
 }

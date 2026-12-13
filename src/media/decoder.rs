@@ -172,6 +172,49 @@ pub enum DownloadOrigin {
     Unavailable,
 }
 
+/// What a retained decode-cost sample actually timed. The three engine
+/// families cannot isolate the same segment, so the snapshot labels
+/// which boundary the retained decode window measured (see
+/// [`DecMetricsSnapshot::decode_origin`]):
+///
+/// - [`DecodeCostOrigin::MftProcessOutput`]: Windows MFT engines. The
+///   elapsed time of the synchronous `ProcessOutput` call that produced
+///   the picture. It excludes filling the input sample and `ProcessInput`
+///   queueing, the staging download and plane copy (transfer, timed
+///   apart), and delivery/render. It is the MFT call segment, not a pure
+///   hardware decode time: for DXVA any GPU completion that only surfaces
+///   at the staging `Map` is counted in the download leg, not here.
+/// - [`DecodeCostOrigin::VaPushToOutput`]: VA-API (`vah264dec`). From
+///   `push_buffer` of the access unit that released a picture until the
+///   appsink pulled that picture. It includes the in-pipeline hardware
+///   decode, the pipeline's internal download to system RAM, and waiting
+///   for output; it excludes the appsink map and plane copy (transfer)
+///   and delivery/render. A push that releases no picture creates no
+///   sample, and only the first picture released per push gets one (the
+///   rest were already buffered in the pipeline: timing their immediate
+///   pull would fabricate near-zero samples). Not pure hardware time.
+/// - [`DecodeCostOrigin::SyncDecodeCall`]: OpenH264. The elapsed time of
+///   the synchronous `decode` call (plus its `flush_remaining` drain when
+///   the call itself returns no picture) that released the picture,
+///   charged to the first picture that call released; further pictures
+///   drained by the same call get no sample. It excludes the I420->NV12
+///   conversion (plane copy) and delivery/render. A delayed picture is
+///   charged to the call that released it, not to its originating access
+///   unit, so read it as releasing-call cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecodeCostOrigin {
+    /// No valid decode sample retained (no picture yet, only pictures
+    /// without a valid decode segment, or right after a fallback).
+    #[default]
+    Unavailable,
+    /// Windows MFT `ProcessOutput` segment (DXVA and MF software).
+    MftProcessOutput,
+    /// VA-API push-to-first-output path (see the type docs).
+    VaPushToOutput,
+    /// OpenH264 synchronous decode (+flush) releasing call.
+    SyncDecodeCall,
+}
+
 /// How one delivered picture got into system memory, split so the costs stay separable
 /// (2.3 measures them apart; nothing here pre-aggregates them away):
 ///
@@ -217,6 +260,14 @@ pub struct DecMetricsTracker {
     software_frames: u64,
     fallbacks: u32,
     samples: VecDeque<TransferSample>,
+    /// Valid decode-cost samples (one per picture whose engine produced
+    /// an isolatable segment, see [`DecodeCostOrigin`]), kept apart from
+    /// the transfer samples above so neither pollutes the other.
+    decode_samples: VecDeque<Duration>,
+    /// Lifetime count of valid decode samples noted (monotonic across
+    /// ring eviction and engine fallback, so a poller can tell a fresh
+    /// sample from the previous one).
+    decode_seq: u64,
 }
 
 impl DecMetricsTracker {
@@ -230,6 +281,8 @@ impl DecMetricsTracker {
             software_frames: 0,
             fallbacks: 0,
             samples: VecDeque::with_capacity(MAX_TRANSFER_SAMPLES),
+            decode_samples: VecDeque::with_capacity(MAX_TRANSFER_SAMPLES),
+            decode_seq: 0,
         }
     }
 
@@ -253,6 +306,30 @@ impl DecMetricsTracker {
         });
     }
 
+    /// Records one valid decode-cost sample for a delivered picture: the
+    /// engine-family segment named by [`DecodeCostOrigin`], measured
+    /// before the picture is handed to the caller (so no slot, repaint or
+    /// presentation time is inside it). Pictures without an isolatable
+    /// segment simply never call this — no sample is fabricated for them
+    /// (a push/drain that produced no output, or an already-buffered
+    /// extra picture). Bounded exactly like the transfer window.
+    pub fn note_decode_sample(&mut self, cost: Duration) {
+        self.decode_seq = self.decode_seq.saturating_add(1);
+        if self.decode_samples.len() >= MAX_TRANSFER_SAMPLES {
+            self.decode_samples.pop_front();
+        }
+        self.decode_samples.push_back(cost);
+    }
+
+    /// The most recent valid decode sample as `(seq, cost)`, where `seq`
+    /// is the lifetime count from [`DecMetricsSnapshot::decode_seq`]: a
+    /// poller that already fed `seq` knows the retained latest is the one
+    /// it saw (or that the window was cleared by a fallback), and only a
+    /// changed `seq` is a new sample to feed onward.
+    pub(crate) fn latest_decode_sample(&self) -> Option<(u64, Duration)> {
+        self.decode_samples.back().map(|c| (self.decode_seq, *c))
+    }
+
     /// The accelerated engine was refused (at init or mid-stream) and the software engine
     /// is in effect from now on. The caller returns an error for the current access unit
     /// so the viewer asks for a fresh IDR on the software path. Retained transfer
@@ -264,6 +341,10 @@ impl DecMetricsTracker {
         self.accelerated_proven = false;
         self.fallbacks = self.fallbacks.saturating_add(1);
         self.samples.clear();
+        // Decode segments were measured on the previous engine too: they
+        // clear with the transfer window (the lifetime `decode_seq` keeps
+        // counting, so pollers never re-feed a pre-fallback sample).
+        self.decode_samples.clear();
     }
 
     pub fn snapshot(&self) -> DecMetricsSnapshot {
@@ -274,6 +355,7 @@ impl DecMetricsTracker {
             .iter()
             .map(|s| s.download + s.plane_copy)
             .collect();
+        let decode: Vec<Duration> = self.decode_samples.iter().copied().collect();
         DecMetricsSnapshot {
             backend: self.backend,
             attempted: self.attempted,
@@ -287,6 +369,11 @@ impl DecMetricsTracker {
             download_p95: crate::stats::percentile_duration(&downloads, 0.95),
             copy_p95: crate::stats::percentile_duration(&copies, 0.95),
             transfer_p95: crate::stats::percentile_duration(&totals, 0.95),
+            decode_origin: retained_decode_origin(self.backend, &self.decode_samples),
+            decode_p95: crate::stats::percentile_duration(&decode, 0.95),
+            decode_samples: self.decode_samples.len(),
+            decode_latest: self.decode_samples.back().copied(),
+            decode_seq: self.decode_seq,
         }
     }
 }
@@ -315,6 +402,24 @@ pub struct DecMetricsSnapshot {
     pub download_p95: Duration,
     pub copy_p95: Duration,
     pub transfer_p95: Duration,
+    /// What the retained decode samples actually timed
+    /// ([`DecodeCostOrigin`]); [`DecodeCostOrigin::Unavailable`] means no
+    /// valid decode segment was retained, so `decode_p95 == ZERO` there
+    /// is absence of measurement, never a proven-free decode.
+    pub decode_origin: DecodeCostOrigin,
+    /// p95 of the retained valid decode samples at full `Duration`
+    /// resolution, separate from the transfer percentiles above.
+    pub decode_p95: Duration,
+    /// Valid decode samples currently retained (≤ [`MAX_TRANSFER_SAMPLES`]);
+    /// may lag `samples` (transfer) when some pictures had no isolatable
+    /// decode segment.
+    pub decode_samples: usize,
+    /// Most recent valid decode sample in the retained window.
+    pub decode_latest: Option<Duration>,
+    /// Lifetime valid decode samples noted (see
+    /// [`DecMetricsTracker::latest_decode_sample`]).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub decode_seq: u64,
 }
 
 /// Origin of the retained window, derived from the backend in effect: a tracker
@@ -334,6 +439,22 @@ fn retained_download_origin(
         DecBackend::Dxva => DownloadOrigin::GpuToRam,
         DecBackend::Vaapi => DownloadOrigin::RamMapAfterInternalDownload,
         DecBackend::OpenH264 | DecBackend::MfSoftware => DownloadOrigin::Unavailable,
+    }
+}
+
+/// Origin of the retained decode window, derived from the backend in
+/// effect like [`retained_download_origin`]: every `note_decode_sample`
+/// site is fed by that decoder's current engine and `note_fallback`
+/// clears the window on an engine change, so retained samples always
+/// describe the current backend. An empty window reports `Unavailable`.
+fn retained_decode_origin(backend: DecBackend, samples: &VecDeque<Duration>) -> DecodeCostOrigin {
+    if samples.is_empty() {
+        return DecodeCostOrigin::Unavailable;
+    }
+    match backend {
+        DecBackend::Dxva | DecBackend::MfSoftware => DecodeCostOrigin::MftProcessOutput,
+        DecBackend::Vaapi => DecodeCostOrigin::VaPushToOutput,
+        DecBackend::OpenH264 => DecodeCostOrigin::SyncDecodeCall,
     }
 }
 
@@ -623,5 +744,101 @@ mod tests {
         assert_eq!(s.copy_p95, Duration::ZERO);
         assert!(!s.is_accelerated());
         assert!(s.backend.is_software());
+    }
+
+    #[test]
+    fn decode_samples_are_separate_from_transfer_samples() {
+        // Amostras de decode e de transferência contam em janelas separadas:
+        // um quadro só com transferência não cria amostra de decode, e um
+        // custo de decode alto não infla o p95 de transferência (nem o
+        // contrário). Resolução de Duration: sub-ms não vira zero.
+        let mut t = DecMetricsTracker::new(DecBackend::MfSoftware, None);
+        for _ in 0..20 {
+            t.note_frame(
+                false,
+                TransferTimings {
+                    download: Duration::ZERO,
+                    plane_copy: us(300),
+                },
+            );
+        }
+        let s = t.snapshot();
+        assert_eq!(s.samples, 20);
+        assert_eq!(s.decode_samples, 0);
+        assert_eq!(s.decode_latest, None);
+        assert_eq!(s.decode_p95, Duration::ZERO);
+        assert_eq!(s.decode_origin, DecodeCostOrigin::Unavailable);
+        assert_eq!(s.decode_seq, 0);
+        assert_eq!(t.latest_decode_sample(), None);
+        for _ in 0..20 {
+            t.note_decode_sample(Duration::from_millis(15));
+        }
+        let s = t.snapshot();
+        assert_eq!(s.decode_samples, 20);
+        assert_eq!(s.decode_p95, Duration::from_millis(15));
+        assert_eq!(s.decode_latest, Some(Duration::from_millis(15)));
+        assert_eq!(s.decode_origin, DecodeCostOrigin::MftProcessOutput);
+        assert_eq!(s.decode_seq, 20);
+        assert_eq!(
+            t.latest_decode_sample(),
+            Some((20, Duration::from_millis(15)))
+        );
+        // Transferência segue só com os seus 300 µs: a amostra de decode
+        // de 15 ms não vazou para copy/transfer.
+        assert_eq!(s.copy_p95, us(300));
+        assert_eq!(s.transfer_p95, us(300));
+        assert_eq!(s.samples, 20, "janela de transferência intacta");
+    }
+
+    #[test]
+    fn decode_origin_follows_the_effective_backend() {
+        // A origem deriva do backend efetivo com amostras retidas, como a
+        // do download: cada família de motor rotula a fronteira que mediu.
+        for (backend, origin) in [
+            (DecBackend::Dxva, DecodeCostOrigin::MftProcessOutput),
+            (DecBackend::MfSoftware, DecodeCostOrigin::MftProcessOutput),
+            (DecBackend::Vaapi, DecodeCostOrigin::VaPushToOutput),
+            (DecBackend::OpenH264, DecodeCostOrigin::SyncDecodeCall),
+        ] {
+            let mut t = DecMetricsTracker::new(backend, None);
+            assert_eq!(t.snapshot().decode_origin, DecodeCostOrigin::Unavailable);
+            t.note_decode_sample(us(250));
+            let s = t.snapshot();
+            assert_eq!(s.decode_origin, origin, "{backend:?}");
+            assert_eq!(s.decode_p95, us(250), "250 µs não vira 0 ms");
+            assert!(s.decode_p95 > Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn decode_samples_are_bounded_and_fallback_clears_them() {
+        let mut t = DecMetricsTracker::new(DecBackend::Vaapi, Some(DecBackend::Vaapi));
+        for _ in 0..1000 {
+            t.note_decode_sample(us(100));
+        }
+        let s = t.snapshot();
+        assert_eq!(s.decode_samples, MAX_TRANSFER_SAMPLES);
+        assert_eq!(s.decode_seq, 1000);
+        t.note_decode_sample(Duration::from_millis(20));
+        let s = t.snapshot();
+        assert_eq!(s.decode_latest, Some(Duration::from_millis(20)));
+        assert_eq!(s.decode_seq, 1001);
+        // Fallback: a janela do motor anterior limpa (inclusive decode),
+        // mas o seq de vida continua monotônico para o polling não
+        // re-alimentar a última amostra pré-fallback como se fosse nova.
+        t.note_fallback(DecBackend::OpenH264);
+        let s = t.snapshot();
+        assert_eq!(s.decode_samples, 0);
+        assert_eq!(s.decode_latest, None);
+        assert_eq!(s.decode_origin, DecodeCostOrigin::Unavailable);
+        assert_eq!(s.decode_p95, Duration::ZERO);
+        assert_eq!(s.decode_seq, 1001);
+        assert_eq!(t.latest_decode_sample(), None);
+        t.note_decode_sample(Duration::from_millis(5));
+        assert_eq!(
+            t.latest_decode_sample(),
+            Some((1002, Duration::from_millis(5)))
+        );
+        assert_eq!(t.snapshot().decode_origin, DecodeCostOrigin::SyncDecodeCall);
     }
 }

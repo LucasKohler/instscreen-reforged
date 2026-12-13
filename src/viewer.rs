@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use str0m::change::SdpAnswer;
+use str0m::channel::ChannelId;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, RtcConfig};
@@ -146,6 +147,19 @@ pub struct WatchStats {
     pub decode_download_p95: Duration,
     pub decode_copy_p95: Duration,
     pub decode_transfer_p95: Duration,
+    /// Recent valid decode-cost samples (1.4), separate from the transfer
+    /// costs above: `decode_origin` labels the engine segment that was
+    /// timed (see `DecodeCostOrigin` — e.g. VA-API times push-to-output,
+    /// not pure hardware decode), and `Unavailable` with a zero p95 means
+    /// no valid sample was retained, never a free decode.
+    pub decode_origin: crate::media::decoder::DecodeCostOrigin,
+    pub decode_p95: Duration,
+    pub decode_samples: usize,
+    pub decode_latest: Option<Duration>,
+    /// Sustained decode pressure right now (>14 ms/quadro por 2 s, só
+    /// limpa após 10 s <11 ms): while true the host is asked — over the
+    /// control channel, this peer only — to send the low layer.
+    pub decode_pressure: bool,
     /// Process CPU % over the last sampling second (whole-process, one core = 100%).
     pub cpu_pct: f64,
     /// Decoder accounting counters behind the backend label above (2.2 report seam).
@@ -388,6 +402,78 @@ pub(crate) fn step_watch_internet_retry(
 pub(crate) fn internet_reconnect_delay(retries: u64) -> Duration {
     let exp = retries.saturating_sub(1).min(4);
     Duration::from_secs((2u64 << exp).min(30))
+}
+
+/// One pending pressure signal outbound: a monotonic per-session
+/// sequence number plus its wire text, handed to the network thread
+/// only when the channel is open. Regenerating `pending()` before a
+/// successful `mark_sent` yields the same sequence (a failed/full
+/// write retries the identical message), and marking an already-
+/// superseded output is a no-op.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PressureOut {
+    pub(crate) seq: u64,
+    pub(crate) active: bool,
+    pub(crate) text: String,
+}
+
+/// Decode-pressure signal state shared between the decode thread
+/// (producer: offers tracker edges) and the network thread (consumer:
+/// sends each edge once over the control channel). `desired` is the
+/// last tracker state offered this session, `sent` the last one the
+/// channel accepted; an edge offered while the channel is still
+/// opening is retained and sent on `ChannelOpen`. Repeated offers of
+/// the same state are idempotent (nothing new becomes pending).
+#[derive(Debug)]
+pub(crate) struct PressureSink {
+    session: String,
+    desired: Option<bool>,
+    sent: Option<bool>,
+    next_seq: u64,
+}
+
+impl PressureSink {
+    pub(crate) fn new(session: String) -> Self {
+        Self {
+            session,
+            desired: None,
+            sent: None,
+            next_seq: 1,
+        }
+    }
+
+    pub(crate) fn offer(&mut self, active: bool) {
+        self.desired = Some(active);
+    }
+
+    pub(crate) fn pending(&self) -> Option<PressureOut> {
+        let active = self.desired?;
+        if self.sent == Some(active) {
+            return None;
+        }
+        Some(PressureOut {
+            seq: self.next_seq,
+            active,
+            text: crate::rtc::format_decode_pressure(&self.session, self.next_seq, active),
+        })
+    }
+
+    pub(crate) fn mark_sent(&mut self, out: &PressureOut) {
+        if out.seq == self.next_seq {
+            self.sent = Some(out.active);
+            self.next_seq = self.next_seq.saturating_add(1);
+        }
+    }
+}
+
+/// The session's pressure channel: its id in the offer the viewer made
+/// plus the sink the decode thread offers tracker edges into. Created
+/// fresh per `run` session (new channel id binding, new session token,
+/// empty sink), so signals can never leak across sessions or peers.
+/// The local preview path (`decode_loop`) has no link at all.
+pub(crate) struct PressureLink {
+    cid: ChannelId,
+    sink: Arc<Mutex<PressureSink>>,
 }
 
 /// Delivers a decoded frame to the slot: stamps the latency tracker and marks
@@ -789,6 +875,16 @@ fn session_inner(
     let mut api = rtc.sdp_api();
     let vmid = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
     let amid = api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+    // Optional control channel (1.4): viewer -> host decode-pressure
+    // signals for this peer only. A host that never opens it (pre-1.4
+    // builds ignore the application section) changes nothing about the
+    // media negotiation or the watch.
+    let pressure_link = PressureLink {
+        cid: api.add_channel(crate::rtc::DECODE_PRESSURE_CHANNEL_LABEL.into()),
+        sink: Arc::new(Mutex::new(PressureSink::new(
+            crate::relay::new_viewer_id().0,
+        ))),
+    };
     let (offer, pending) = api.apply().ok_or_else(|| sig(anyhow!("oferta vazia")))?;
     ctx.set(Phase::Connecting("Falando com quem transmite…".into()));
     let token = match link {
@@ -836,6 +932,7 @@ fn session_inner(
         remote_v6,
         matches!(link, Link::Internet { .. }),
         gate,
+        pressure_link,
     )
 }
 
@@ -862,6 +959,7 @@ fn run(
     // Internet: Live and the returned bool come from a delivered frame, not ICE.
     internet: bool,
     gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
+    pressure_link: PressureLink,
 ) -> std::result::Result<(), (End, bool)> {
     let sockets: Vec<Arc<UdpSocket>> = sockets.into_iter().map(Arc::new).collect();
     let sock_map: Vec<(SocketAddr, Arc<UdpSocket>)> = sockets
@@ -884,8 +982,21 @@ fn run(
     let frame_delivered_flag = Arc::new(AtomicBool::new(false));
     // Last frame handed to the slot this attempt (stall watchdog below).
     let last_frame_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let mut pressure_open = false;
     let decoder = {
-        let (frame, phase, stats, stats2, tracker, stop, repaint, need_kf, flag, last_frame) = (
+        let (
+            frame,
+            phase,
+            stats,
+            stats2,
+            tracker,
+            stop,
+            repaint,
+            need_kf,
+            flag,
+            last_frame,
+            pressure_sink,
+        ) = (
             ctx.frame.clone(),
             ctx.phase.clone(),
             ctx.stats.clone(),
@@ -896,6 +1007,7 @@ fn run(
             need_kf.clone(),
             frame_delivered_flag.clone(),
             last_frame_at.clone(),
+            pressure_link.sink.clone(),
         );
         std::thread::Builder::new()
             .name("instscreen-decode".into())
@@ -906,6 +1018,7 @@ fn run(
                     repaint,
                     need_kf,
                     VIEWER_BUFFER_DELAY,
+                    Some(pressure_sink),
                     move |f| {
                         // A late queued frame after Cancel must not resurrect the
                         // watch: no slot write, no tracker stamp, no Live.
@@ -1056,10 +1169,37 @@ fn run(
                     ) => {
                         disconnected_at = None;
                     }
+                    Event::ChannelOpen(id, label)
+                        if id == pressure_link.cid
+                            && label == crate::rtc::DECODE_PRESSURE_CHANNEL_LABEL =>
+                    {
+                        pressure_open = true;
+                    }
+                    Event::ChannelClose(id) if id == pressure_link.cid => {
+                        pressure_open = false;
+                    }
                     _ => {}
                 },
             }
         };
+        // Decode-pressure signaling (1.4): send the decode thread's latest
+        // tracker edge once the control channel is open. The sink lock is
+        // only held to snapshot/mark the tiny message, never across the
+        // channel write; a refused write leaves the same message pending
+        // for the next pass. No channel (unsupported host) means the
+        // watch proceeds exactly as before, ungated.
+        if pressure_open {
+            let out = pressure_link.sink.lock().unwrap().pending();
+            if let Some(out) = out {
+                let accepted = match rtc.channel(pressure_link.cid) {
+                    Some(mut ch) => ch.write(false, out.text.as_bytes()).unwrap_or(false),
+                    None => false,
+                };
+                if accepted {
+                    pressure_link.sink.lock().unwrap().mark_sent(&out);
+                }
+            }
+        }
         let Some(timeout) = timeout else {
             break Err((
                 if connected {
@@ -1430,9 +1570,19 @@ pub fn decode_loop(
     repaint: Repaint,
     need_kf: Arc<AtomicBool>,
 ) {
-    decode_loop_inner(rx, stats, repaint, need_kf, Duration::ZERO, move |f| {
-        *frame.lock().unwrap() = Some(f);
-    });
+    // Local preview: same measuring loop, but no pressure link — a
+    // preview has no remote host to signal and never controls anything.
+    decode_loop_inner(
+        rx,
+        stats,
+        repaint,
+        need_kf,
+        Duration::ZERO,
+        None,
+        move |f| {
+            *frame.lock().unwrap() = Some(f);
+        },
+    );
 }
 
 /// 2.2 seam (kept separable from the loop on purpose): copies the decoder's effective
@@ -1459,6 +1609,10 @@ fn note_decoder_snapshot(
     st.decode_download_p95 = snap.download_p95;
     st.decode_copy_p95 = snap.copy_p95;
     st.decode_transfer_p95 = snap.transfer_p95;
+    st.decode_origin = snap.decode_origin;
+    st.decode_p95 = snap.decode_p95;
+    st.decode_samples = snap.decode_samples;
+    st.decode_latest = snap.decode_latest;
     if let Some(cpu) = cpu_pct {
         st.cpu_pct = cpu;
     }
@@ -1470,6 +1624,10 @@ fn decode_loop_inner(
     repaint: Repaint,
     need_kf: Arc<AtomicBool>,
     buffer_delay: Duration,
+    // `Some` only on the remote-watch path: tracker edges are offered to
+    // the network thread for the control channel. `None` (local preview)
+    // measures and reports locally, signals nothing.
+    pressure: Option<Arc<Mutex<PressureSink>>>,
     mut deliver: impl FnMut(Nv12),
 ) {
     #[cfg(windows)]
@@ -1480,6 +1638,12 @@ fn decode_loop_inner(
     };
     let mut cpu_meter = crate::stats::CpuMeter::new();
     note_decoder_snapshot(&stats, dec.metrics(), None);
+    // Fresh tracker (and fresh stats flag) per call = per session: a new
+    // watch session re-earns pressure from zero instead of inheriting
+    // the previous session's gate.
+    let mut pressure_tracker = crate::stats::DecodePressureTracker::new();
+    let mut seen_decode_seq = 0u64;
+    stats.lock().unwrap().decode_pressure = false;
     let (mut n, mut mark, mut last_frame) = (0u32, Instant::now(), Instant::now());
     let mut seen_any = false;
     let mut last_size = (0u32, 0u32);
@@ -1493,6 +1657,7 @@ fn decode_loop_inner(
     let mut buffer = TimedBuffer::new(buffer_delay);
     let mut input_open = true;
     while input_open || !buffer.is_empty() {
+        pressure_tracker.tick(Instant::now());
         match rx.recv_timeout(buffer.wait_until_due(Instant::now())) {
             Ok((au, media_ms)) => {
                 let size = au.len();
@@ -1532,16 +1697,41 @@ fn decode_loop_inner(
             if r.is_err() {
                 need_kf.store(true, Relaxed);
             }
+            // Feed the newest valid decode sample, if this call produced
+            // one: the sample *value* was measured inside the engine,
+            // before `on_frame` (no jitter-buffer wait, slot write,
+            // repaint or presentation inside it, and no sample at all
+            // when the call delivered no picture or its picture had no
+            // isolatable segment); the tracker timestamp is this loop's
+            // observation time, which only spaces the sustain windows.
+            // A changed `decode_seq` is what marks the sample as new
+            // (a fallback clears the retained window without rewinding
+            // the sequence, so stale samples are never re-fed).
+            if let Some((seq, cost)) = dec.latest_decode_sample()
+                && seq != seen_decode_seq
+            {
+                seen_decode_seq = seq;
+                if let Some(active) = pressure_tracker.on_sample(Some(cost), Instant::now()) {
+                    stats.lock().unwrap().decode_pressure = active;
+                    if let Some(sink) = &pressure {
+                        sink.lock().unwrap().offer(active);
+                    }
+                }
+            }
             let elapsed = mark.elapsed();
             if elapsed >= Duration::from_secs(1) {
                 let snap = dec.metrics();
                 let cpu_pct = cpu_meter.sample();
                 stats.lock().unwrap().fps = n as f32 / elapsed.as_secs_f32();
                 note_decoder_snapshot(&stats, snap, Some(cpu_pct));
+                stats.lock().unwrap().decode_pressure = pressure_tracker.active();
                 (n, mark) = (0, Instant::now());
             }
         }
     }
+    // Session over: no live pressure to report (the tracker and sink die
+    // with this call; a new session starts both fresh).
+    stats.lock().unwrap().decode_pressure = false;
 }
 
 #[cfg(test)]
@@ -1641,6 +1831,89 @@ mod tests {
         assert_eq!(st.decode_download_origin, DownloadOrigin::Unavailable);
         assert_eq!(st.decode_download_p95, Duration::ZERO);
         assert_eq!(st.decoder_samples, 1);
+    }
+
+    #[test]
+    fn note_decoder_snapshot_carries_decode_cost_separate_from_transfer() {
+        use crate::media::decoder::{
+            DecBackend, DecMetricsTracker, DecodeCostOrigin, TransferTimings,
+        };
+        let mut t = DecMetricsTracker::new(DecBackend::Vaapi, Some(DecBackend::Vaapi));
+        for _ in 0..20 {
+            t.note_frame(
+                true,
+                TransferTimings {
+                    download: Duration::from_micros(40),
+                    plane_copy: Duration::from_micros(200),
+                },
+            );
+            t.note_decode_sample(Duration::from_millis(15));
+        }
+        let stats = Arc::new(Mutex::new(WatchStats::default()));
+        note_decoder_snapshot(&stats, t.snapshot(), None);
+        {
+            let st = stats.lock().unwrap();
+            // Decode separado da transferência: 15 ms de decode não
+            // infla download/copy/transfer (40/200/240 µs intactos).
+            assert_eq!(st.decode_origin, DecodeCostOrigin::VaPushToOutput);
+            assert_eq!(st.decode_p95, Duration::from_millis(15));
+            assert_eq!(st.decode_samples, 20);
+            assert_eq!(st.decode_latest, Some(Duration::from_millis(15)));
+            assert_eq!(st.decode_download_p95, Duration::from_micros(40));
+            assert_eq!(st.decode_copy_p95, Duration::from_micros(200));
+            assert_eq!(st.decode_transfer_p95, Duration::from_micros(240));
+            assert!(!st.decode_pressure);
+        }
+        // Quadro só com transferência (sem segmento de decode válido)
+        // não cria nem move a amostra de decode exposta.
+        t.note_frame(
+            true,
+            TransferTimings {
+                download: Duration::from_micros(40),
+                plane_copy: Duration::from_micros(200),
+            },
+        );
+        note_decoder_snapshot(&stats, t.snapshot(), None);
+        let st = stats.lock().unwrap();
+        assert_eq!(st.decode_samples, 20);
+        assert_eq!(st.decode_latest, Some(Duration::from_millis(15)));
+        assert_eq!(st.decoder_frames, 21);
+    }
+
+    #[test]
+    fn pressure_sink_is_idempotent_limited_and_sequence_bounded() {
+        let mut sink = PressureSink::new("0123456789ab".into());
+        assert_eq!(sink.pending(), None, "nada oferecido, nada pendente");
+        // Borda oferecida antes do canal abrir fica retida para o envio.
+        sink.offer(true);
+        let on = sink.pending().expect("borda retida");
+        assert_eq!(
+            on,
+            PressureOut {
+                seq: 1,
+                active: true,
+                text: "idp1 0123456789ab 1 on".into(),
+            }
+        );
+        // Re-gerar antes do envio produz a mesma mensagem (retry seguro).
+        assert_eq!(sink.pending(), Some(on.clone()));
+        sink.mark_sent(&on);
+        assert_eq!(sink.pending(), None);
+        // Ofertar o mesmo estado de novo é no-op (idempotente).
+        sink.offer(true);
+        assert_eq!(sink.pending(), None);
+        // Transição contrária vira a próxima mensagem, com seq seguinte.
+        sink.offer(false);
+        let off = sink.pending().expect("recuperação pendente");
+        assert_eq!((off.seq, off.active), (2, false));
+        assert_eq!(off.text, "idp1 0123456789ab 2 off");
+        // Marcar uma saída já superada (duplicata tardia) não avança nada.
+        sink.mark_sent(&on);
+        assert_eq!(sink.pending(), Some(off.clone()));
+        sink.mark_sent(&off);
+        assert_eq!(sink.pending(), None);
+        sink.mark_sent(&off);
+        assert_eq!(sink.pending(), None, "marcação duplicada é no-op");
     }
 
     #[test]
