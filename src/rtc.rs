@@ -307,9 +307,13 @@ fn other_layer(layer: Layer) -> Layer {
 /// new layer (see `InitialIdrCoalescer::retargeted`). The hub uses
 /// it to decide who owes the new layer's IDR ask: an in-progress
 /// cohort migrates and the peer loop's next ask follows the new
-/// layer's cohort window, while a consumed cohort will never be
-/// re-asked by that loop (its local state is already `Done`), so
-/// the hub owes a direct gate request instead.
+/// layer's cohort window (`Migrated` always waits for that window,
+/// whatever caused the retarget), while a consumed cohort will
+/// never be re-asked by that loop (its local state is already
+/// `Done`), so the hub owes a direct gate request instead -- as it
+/// does for `Unknown`, where a served peer absent from the
+/// coalescer may likewise never re-ask and the hub assumes the
+/// reacquisition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RetargetOutcome {
     /// Cohort still in progress (waiting/pending, no initial IDR
@@ -1805,9 +1809,12 @@ impl Hub {
     /// holds the selector guard across `set_rates` + the coalescer
     /// migration) therefore serializes either entirely before this
     /// read -- the ask registers on the NEW layer -- or entirely
-    /// after it -- the ask registers on the old layer and the hub's
-    /// forced-retarget migration + direct IDR request for the new
-    /// layer (fired after its locks drop) is what serves this peer.
+    /// after it -- the ask registers on the old layer; a retarget
+    /// landing afterwards then either migrates that in-progress
+    /// registration (the loop's next ask follows the new layer's
+    /// cohort window) or, when the cohort was already consumed,
+    /// owes the new layer's direct IDR request (fired after its
+    /// locks drop).
     /// There is no interleaving where the loop registers a stale
     /// layer after the migration has already moved the registration.
     /// Both guards drop when this returns; the caller fires any
@@ -2135,15 +2142,27 @@ impl Hub {
             };
             let target = {
                 let mut sel = p.layer_sel.lock().unwrap();
-                let decode_retarget = sel.decode_pressure
-                    && sel.current == Layer::High
-                    && sel.pending == Some(Layer::High)
-                    && rates.contains(Layer::High);
                 sel.set_rates(rates).filter(|&target| {
                     let outcome = self.initial_idr.lock().unwrap().retargeted(id, target);
-                    // A pending initial decode retarget follows its new cohort.
-                    // A consumed cohort cannot re-ask, so the hub owes the IDR.
-                    !(decode_retarget && outcome == RetargetOutcome::Migrated)
+                    // `Migrated` waits for the destination cohort's
+                    // eligible moment whatever caused the retarget
+                    // (fallback, decode pressure, rate change): the
+                    // registration moved to `waiting` there and the
+                    // peer loop -- still initial-class, not `Done` --
+                    // re-asks with the new effective layer once it is
+                    // really ready, so firing here would spend the
+                    // destination encoder gate's 1 s window (pre-ICE,
+                    // or ahead of still-connecting mates) and lock
+                    // the cohort's own IDR out. The coalescer outcome,
+                    // not a selector snapshot, decides: a selector
+                    // whose initial `pending` was already consumed by
+                    // an AU routed before `Connected` (and discarded
+                    // by the peer thread) still migrates here.
+                    // `Consumed` cannot re-ask (loop already `Done`)
+                    // and `Unknown` may be a served peer absent from
+                    // the coalescer that likewise never re-asks, so
+                    // for both the hub owes the direct IDR.
+                    outcome != RetargetOutcome::Migrated
                 })
             };
             if let Some(target) = target
@@ -3713,8 +3732,10 @@ fn run_peer(
             // detaches the new registration and leaves `Done` with
             // no request for the layer actually being received.
             // If the retarget instead lands after this registration,
-            // the hub's forced-retarget path owns the new layer's
-            // direct IDR request (see `apply_rates_to_registered`).
+            // its outcome decides (see `apply_rates_to_registered`):
+            // a migrated in-progress cohort is re-asked on the new
+            // layer next pass, a consumed one gets the hub's direct
+            // request for the new layer.
             // Both locks drop when the helper returns, before any
             // `request_layer` callback below.
             let (layer, ask) = weak_initial_request_effective(&hub, peer_id, &layer_sel);
@@ -4657,12 +4678,13 @@ mod tests {
         hub.initial_admitted(2, Layer::High); // mate ainda conectando na alta
         // Fallback remove a alta: o hub retrata o seletor para a baixa
         // e migra o registro pendente do peer 1 na mesma fronteira,
-        // assumindo o pedido direto da baixa.
+        // sem pedido direto -- quem pede a baixa é o pedido elegível
+        // do loop abaixo, na janela da coorte dela.
         hub.set_available_layers(&[(Layer::Low, 2_500)]);
         assert_eq!(
             lo_kf.load(Relaxed),
-            1,
-            "hub pediu o IDR da baixa no retarget"
+            0,
+            "retarget migrado não gasta o gate da baixa no ato"
         );
         assert_eq!(hi_kf.load(Relaxed), 0, "nenhum pedido direto da alta");
         // O pedido do peer loop (atômico leitura+registro) sai na
@@ -4749,6 +4771,91 @@ mod tests {
         hub.initial_admitted(2, Layer::Low);
         assert_eq!(hub.initial_request(2, Layer::Low), Initial::Fire);
         assert_eq!(hub.initial_request(1, Layer::Low), Initial::Fire);
+    }
+
+    /// Fallback para Low-only com os dois peers ainda negociando
+    /// ICE (admitidos na alta, nenhum pedido inicial elegível): a
+    /// migração pré-ICE para qualquer causa -- aqui, a camada
+    /// sumindo -- só move o registro para `waiting` na baixa.
+    /// Nenhum pedido vai ao gate nesse ato (gastaria a janela de
+    /// 1 s do encoder antes de qualquer peer poder receber); quem
+    /// pede a baixa é a coorte dela, no momento elegível de cada
+    /// peer, sem esperar esse gate.
+    #[test]
+    fn pre_ice_fallback_to_low_only_waits_for_destination_cohort() {
+        let hub = Hub::new(9_000, 20_000, 5, Arc::new(|| {}));
+        let seen: Arc<Mutex<Vec<Layer>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        hub.set_on_keyframe_layer(Arc::new(move |l: Layer| seen_cb.lock().unwrap().push(l)));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let (rx1, q1, _kf1, info1) = fake_peer(
+            &hub,
+            1,
+            LayerSelector::new_on(both_rates(), Layer::High),
+            false,
+            None,
+        );
+        let (rx2, q2, _kf2, info2) = fake_peer(
+            &hub,
+            2,
+            LayerSelector::new_on(both_rates(), Layer::High),
+            false,
+            None,
+        );
+        hub.initial_admitted(1, Layer::High);
+        hub.initial_admitted(2, Layer::High);
+        // Ainda pré-ICE: registrados como connecting, sem requisição
+        // inicial nem consumo do gate.
+        assert!(seen.lock().unwrap().is_empty());
+        {
+            let c = hub.initial_idr.lock().unwrap();
+            assert!(c.cohort_ref(Layer::High).contains(1));
+            assert!(c.cohort_ref(Layer::High).contains(2));
+        }
+        let sel1 = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        let sel2 = hub.peers.lock().unwrap()[1].layer_sel.clone();
+        // Fallback no meio da negociação: só a baixa resta.
+        hub.set_available_layers(&[(Layer::Low, 2_500)]);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "migração pré-ICE não consome o gate da baixa"
+        );
+        {
+            let c = hub.initial_idr.lock().unwrap();
+            assert!(c.cohort_ref(Layer::Low).contains(1));
+            assert!(c.cohort_ref(Layer::Low).contains(2));
+            assert!(!c.cohort_ref(Layer::High).contains(1));
+            assert!(!c.cohort_ref(Layer::High).contains(2));
+        }
+        for sel in [&sel1, &sel2] {
+            let s = sel.lock().unwrap();
+            assert_eq!(s.effective(), Layer::Low);
+            assert_eq!(s.pending, Some(Layer::Low));
+        }
+        // Momento elegível (conectado + PT negociável, como no loop):
+        // o primeiro coalesce na baixa e o segundo dispara a coorte
+        // dela já -- sem esperar janela de gate gasta antes do ICE.
+        assert_eq!(hub.initial_request(1, Layer::Low), Initial::Pending);
+        assert_eq!(hub.initial_request(2, Layer::Low), Initial::Fire);
+        assert_eq!(hub.initial_request(1, Layer::Low), Initial::Done);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "o retarget não pediu nada; quem dispara é o Fire da coorte"
+        );
+        // Rota isolada: alta e P da baixa barrados; o decodificável
+        // da baixa abre os dois peers.
+        hub.send_video_layer(au_bytes(71, true), 100, true, Layer::High, 0);
+        hub.send_video_layer(au_bytes(72, false), 100, false, Layer::Low, 0);
+        assert!(drain_video(&rx1).is_empty());
+        assert!(drain_video(&rx2).is_empty());
+        q1.store(0, Relaxed);
+        q2.store(0, Relaxed);
+        let lo_dec = au_bytes(73, true);
+        hub.send_video_layer(lo_dec.clone(), 100, true, Layer::Low, 0);
+        assert_eq!(drain_video(&rx1), vec![lo_dec.to_vec()]);
+        assert_eq!(drain_video(&rx2), vec![lo_dec.to_vec()]);
+        assert_eq!(info1.lock().unwrap().layer.as_deref(), Some("baixa"));
+        assert_eq!(info2.lock().unwrap().layer.as_deref(), Some("baixa"));
     }
 
     /// R1-1: peers admitted CONCURRENTLY on different layers (1.3:
@@ -7991,6 +8098,93 @@ mod tests {
         let lo_dec = au_bytes(53, true);
         hub.send_video_layer(lo_dec.clone(), 100, true, Layer::Low, 0);
         assert_eq!(drain_video(&rx), vec![lo_dec.to_vec()]);
+    }
+
+    /// Variação pré-ICE do circuito acima: o hub roteia um AU
+    /// decodificável da alta ANTES de `Connected` -- o `commit_admit`
+    /// limpa o `pending` inicial do seletor, mas a thread do peer
+    /// descartaria esse AU (nunca vira `sent_keyframe`) e nenhum
+    /// pedido inicial elegível aconteceu, então a coorte NÃO foi
+    /// consumida. Pressão de decode posterior (gate retido sem
+    /// baixa) e o aparecimento da baixa via `set_rates` têm de
+    /// seguir a classificação do coalescer (`Migrated`), não o
+    /// snapshot do seletor já sem `pending` High: migração só, sem
+    /// pedido direto da baixa.
+    #[test]
+    fn decode_low_after_pre_ice_high_au_consumed_selector_pending_still_migrates_cohort() {
+        let hub = Hub::new(9_000, 20_000, 5, Arc::new(|| {}));
+        let seen: Arc<Mutex<Vec<Layer>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        hub.set_on_keyframe_layer(Arc::new(move |l: Layer| seen_cb.lock().unwrap().push(l)));
+        let high_only_rates = LayerRates {
+            high_kbps: Some(9_000),
+            low_kbps: None,
+        };
+        hub.set_available_layers(&[(Layer::High, 9_000)]);
+        let (rx, q, _kf, info) = fake_peer(
+            &hub,
+            1,
+            LayerSelector::new_on(high_only_rates, Layer::High),
+            false,
+            None,
+        );
+        hub.initial_admitted(1, Layer::High);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        // High enfileirado antes do ICE limpa o pending do seletor,
+        // mas a coorte segue intacta: nenhum pedido elegível houve.
+        let hi_dec = au_bytes(61, true);
+        hub.send_video_layer(hi_dec.clone(), 100, true, Layer::High, 0);
+        assert_eq!(
+            drain_video(&rx),
+            vec![hi_dec.to_vec()],
+            "hub enfileirou o AU pré-ICE (a thread o descartaria sem Connected)"
+        );
+        q.store(0, Relaxed); // a thread baixa a fila ao receber, mesmo descartando
+        {
+            let s = sel.lock().unwrap();
+            assert_eq!((s.current(), s.pending), (Layer::High, None));
+        }
+        {
+            let c = hub.initial_idr.lock().unwrap();
+            assert!(
+                c.cohort_ref(Layer::High).contains(1),
+                "coorte não consumida: só `waiting`, nenhum pedido feito"
+            );
+        }
+        // Pressão de decode posterior, sem baixa codificada: gate
+        // retido; quando a baixa aparece, o retarget é do `set_rates`.
+        assert_eq!(sel.lock().unwrap().set_decode_pressure(true), None);
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "Migrated manda: nenhum pedido direto da baixa no retarget"
+        );
+        {
+            let c = hub.initial_idr.lock().unwrap();
+            assert!(c.cohort_ref(Layer::Low).contains(1));
+            assert!(!c.cohort_ref(Layer::High).contains(1));
+        }
+        {
+            let s = sel.lock().unwrap();
+            assert_eq!(s.effective(), Layer::Low);
+            assert_eq!(s.pending, Some(Layer::Low));
+        }
+        // Momento elegível na coorte de destino: peer sozinho dispara já.
+        assert_eq!(hub.initial_request(1, Layer::Low), Initial::Fire);
+        assert!(seen.lock().unwrap().is_empty());
+        // Alta e P da baixa barrados; só o decodificável da baixa abre.
+        hub.send_video_layer(au_bytes(62, true), 100, true, Layer::High, 0);
+        hub.send_video_layer(au_bytes(63, false), 100, false, Layer::Low, 0);
+        assert!(drain_video(&rx).is_empty(), "alta e P da baixa barrados");
+        q.store(0, Relaxed);
+        let lo_dec = au_bytes(64, true);
+        hub.send_video_layer(lo_dec.clone(), 100, true, Layer::Low, 0);
+        assert_eq!(drain_video(&rx), vec![lo_dec.to_vec()]);
+        assert_eq!(info.lock().unwrap().layer.as_deref(), Some("baixa"));
+        q.store(0, Relaxed);
+        let lo_p = au_bytes(65, false);
+        hub.send_video_layer(lo_p.clone(), 100, false, Layer::Low, 0);
+        assert_eq!(drain_video(&rx), vec![lo_p.to_vec()]);
     }
 
     /// A alta sobe entre a prova TWCC e a autorização: a prova foi
