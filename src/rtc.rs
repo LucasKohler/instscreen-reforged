@@ -355,11 +355,17 @@ impl RecoveryThrottle {
                 .is_none_or(|t| now_ms.saturating_sub(t) > RECOVERY_SUPPRESS_MS)
     }
 
-    /// Fire one recovery ask now if eligible and outside the window;
-    /// firing re-anchors the window. Ineligible asks never anchor.
-    fn try_fire(&mut self, now_ms: u64, eligible: bool) -> bool {
-        if self.due(now_ms, eligible) {
-            self.last_anchor_ms = Some(now_ms);
+    /// Fire one recovery ask now if eligible and outside the window.
+    /// The window re-anchors ONLY when the ask was actually forwarded
+    /// (`request` returned true): a swallowed ask (no encoder gate
+    /// recorded it) must not re-anchor and postpone the real retry
+    /// by another window. Ineligible asks never fire nor anchor.
+    fn try_fire(&mut self, now_ms: u64, eligible: bool, request: &mut dyn FnMut() -> bool) -> bool {
+        if !self.due(now_ms, eligible) {
+            return false;
+        }
+        if request() {
+            self.anchor(now_ms);
             true
         } else {
             false
@@ -382,13 +388,14 @@ pub(crate) const LAYER_UP_SUSTAIN_MS: u64 = 10_000;
 /// Required headroom over the high layer's bitrate to promote: 25% folga.
 pub(crate) const LAYER_HEADROOM_PCT: u64 = 125;
 /// A BWE sample older than this is expired: it proves neither congestion
-/// nor headroom, so both sustain windows reset (str0m reports a held
-/// estimate at least every ~3 s with smoothing off, hence the margin).
+/// nor headroom, so both sustain windows reset. `EstimateSmoother` in
+/// str0m 0.26.0 does NOT re-emit a held estimate (it emits on change or
+/// a deviation over 5% only), so freshness is NOT renewed by estimate events
+/// alone: it is renewed either by a fresh measurable TWCC update or by
+/// recent-feedback evidence from `Event::PeerStats` (see
+/// `LayerSelector::on_peer_stats_feedback`). 5 s leaves several missed
+/// 1 s stats/feedback rounds of margin; a longer silence expires.
 pub(crate) const LAYER_SAMPLE_MAX_AGE_MS: u64 = 5_000;
-/// Per-layer IDR-request dedupe window in the hub (mirrors the encoder
-/// IdrGate's one-IDR-per-second-per-layer authority: requests inside the
-/// window coalesce into the gate's pending force).
-pub(crate) const LAYER_IDR_DEDUPE_MS: u64 = 1_000;
 
 /// Bitrates (kbps) of the layers actually being encoded, by tag.
 /// `None` means that encoder does not exist in this session (honest
@@ -419,23 +426,23 @@ impl LayerRates {
         self.kbps(layer).is_some()
     }
 
-    /// `(minimum, desired)` handed to str0m's BWE (`set_bitrate`):
-    /// sustain at least the low rate, and probe towards 125% of the
-    /// high rate -- the approved promotion goal itself. Probing only
-    /// up to the high rate could never *measure* the 25% headroom a
-    /// promotion requires: the estimator would have to overshoot its
-    /// own target by luck. Raising `desired` above the current
-    /// estimate is also what triggers str0m allocation probes
-    /// (bwe/api.rs), so the headroom a low peer is promoted on is
-    /// measured by this peer's own probing, never assumed.
-    fn bwe_min_desired(self) -> Option<(u32, u32)> {
-        let desired = match self.high_kbps {
-            Some(high) => (u64::from(high) * LAYER_HEADROOM_PCT).div_ceil(100),
-            None => u64::from(self.low_kbps?),
-        };
-        let minimum = self.low_kbps.or(self.high_kbps)?;
-        let desired = desired.min(u32::MAX as u64) as u32;
-        Some((minimum.max(1).min(desired.max(1)), desired.max(1)))
+    /// Effective bitrate (kbps) a new peer's BWE/pacer starts from:
+    /// the high layer's rate when it exists, else the low (software
+    /// fallback) rate, else the preset. Never the preset when a real
+    /// encoded layer is known -- a software-only session must not
+    /// start probing/pacing at the 1080p60 preset rate.
+    fn effective_kbps(self, preset_kbps: u32) -> u32 {
+        self.high_kbps
+            .or(self.low_kbps)
+            .unwrap_or(preset_kbps)
+            .max(1)
+    }
+
+    /// 125% of the high rate, rounded up (the promotion goal).
+    fn headroom_kbps(high_kbps: u32) -> u32 {
+        (u64::from(high_kbps) * LAYER_HEADROOM_PCT)
+            .div_ceil(100)
+            .min(u64::from(u32::MAX)) as u32
     }
 }
 
@@ -470,6 +477,21 @@ impl LayerRates {
 ///   this sender's probing headroom, so it never feeds promotion
 ///   (or demotion) here. It still updates the displayed BWE in
 ///   `run_peer`, but the selector ignores it.
+/// - A held estimate stays evidence while feedback is demonstrably
+///   recent: str0m 0.26.0's `EstimateSmoother` does not re-emit an
+///   unchanged estimate, so `Event::PeerStats` (1 s cadence, see
+///   `host_rtc_config`) renews freshness when its
+///   `egress_loss_fraction` is `Some`. That field is
+///   `TwccSendRegister::loss(1 s)`: it filters to packets with a
+///   recv_report inside the last second, so `Some` -- including
+///   exactly 0.0 loss -- proves TWCC feedback arrived for recently
+///   sent packets, while `None` proves nothing and renews nothing.
+///   The estimate it renews is the one already *measured* through
+///   the TWCC path above (`last_estimate_kbps`); `PeerStats.bwe_tx`
+///   (the retained `last_estimate`, preset before any feedback) and
+///   the retained RTT are never used as evidence. Feedback with no
+///   measured estimate on record (preset/REMB/activation edge only)
+///   renews nothing -- vacuous renewal is impossible here.
 ///
 /// A producer change under the same layer tag is handled the same
 /// way at routing time (see `admit`): only a decodable AU of the
@@ -492,7 +514,12 @@ struct LayerSelector {
     current_producer: Option<u64>,
     below_since: Option<u64>,
     headroom_since: Option<u64>,
-    last_sample_ms: Option<u64>,
+    /// Last moment evidence was fresh: a measurable TWCC update, or
+    /// recent-feedback renewal (`on_peer_stats_feedback`) paired with
+    /// the already-measured estimate. Tick expiry clears it together
+    /// with the estimate, so feedback alone can never resurrect a
+    /// sample a tick already expired.
+    last_evidence_ms: Option<u64>,
     last_estimate_kbps: Option<u32>,
     /// TWCC *capability* state, mirroring str0m's own
     /// `bwe_last_event` can_probe flag: true once a `can_probe: true`
@@ -508,12 +535,14 @@ struct LayerSelector {
     /// or every event separated by a tick would be discarded as an
     /// edge and no window could ever start.
     twcc_capable: bool,
-    /// Hub overflow gate: the hub dropped an AU this peer was
-    /// entitled to because its local queue was full. AUs already
-    /// queued ahead of the loss stay queued in order, but no new AU
-    /// passes (`would_admit`) until a decodable AU of the effective
-    /// layer is actually enqueued (`commit_admit` clears this);
-    /// freeing queue space alone does not reopen the gate.
+    /// Recovery gate: the hub dropped an AU this peer was entitled
+    /// to because its local queue was full, or a pending switch was
+    /// cancelled back to the current layer after its tail frames
+    /// were dropped (see `set_rates`). AUs already queued ahead of
+    /// the loss stay queued in order, but no new AU passes
+    /// (`would_admit`) until a decodable AU of the effective layer
+    /// is actually enqueued (`commit_admit` clears this); freeing
+    /// queue space alone does not reopen the gate.
     awaiting_decodable: bool,
 }
 
@@ -530,7 +559,7 @@ impl LayerSelector {
             current_producer: None,
             below_since: None,
             headroom_since: None,
-            last_sample_ms: None,
+            last_evidence_ms: None,
             last_estimate_kbps: None,
             twcc_capable: false,
             awaiting_decodable: false,
@@ -548,13 +577,43 @@ impl LayerSelector {
         self.pending.unwrap_or(self.current)
     }
 
-    fn rates(&self) -> LayerRates {
-        self.rates
+    fn sample_fresh(&self, now_ms: u64) -> bool {
+        self.last_evidence_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) <= LAYER_SAMPLE_MAX_AGE_MS)
     }
 
-    fn sample_fresh(&self, now_ms: u64) -> bool {
-        self.last_sample_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) <= LAYER_SAMPLE_MAX_AGE_MS)
+    /// `(minimum, desired)` handed to str0m's BWE (`set_bitrate`):
+    /// minimum is ALWAYS zero -- no layer-proportional padding floor.
+    /// str0m's pacer otherwise pads sustained traffic up to
+    /// `min(minimum, estimate)` per peer whenever media is active
+    /// (in a static screen: pure upload waste, worst in single-layer
+    /// sessions). With zero minimum only str0m's automatic 50 kbit/s
+    /// target remains (NAT/RTX keepalive), and pacing at
+    /// `1.1 x estimate` is untouched.
+    ///
+    /// Desired tracks the effective layer so allocation probing
+    /// re-activates on demotion: on High it is the high rate; once
+    /// the peer is effectively on Low (switch begun) it rises to
+    /// 125% of high -- the approved promotion goal. That rise is
+    /// what `ProbeControl::maybe_allocation` requires (desired must
+    /// exceed the previously consumed desired; identical updates
+    /// never probe, lowerings only re-baseline). Raising desired
+    /// only at this transition (never held at 125% from the start)
+    /// is what makes the probe fire when Low enters use instead of
+    /// waiting for ALR/stagnant timers. Single-layer sessions probe
+    /// only to their sole rate: nothing above it to discover.
+    fn bwe_range(&self) -> Option<(u32, u32)> {
+        let desired = match self.effective() {
+            Layer::Low => match self.rates.high_kbps {
+                Some(high) => LayerRates::headroom_kbps(high),
+                None => self.rates.low_kbps?,
+            },
+            Layer::High => match self.rates.high_kbps {
+                Some(high) => high,
+                None => self.rates.low_kbps?,
+            },
+        };
+        Some((0, desired.max(1)))
     }
 
     /// Drop all sample evidence: both sustain windows and the sample
@@ -564,7 +623,7 @@ impl LayerSelector {
     fn invalidate_samples(&mut self) {
         self.below_since = None;
         self.headroom_since = None;
-        self.last_sample_ms = None;
+        self.last_evidence_ms = None;
         self.last_estimate_kbps = None;
     }
 
@@ -572,7 +631,7 @@ impl LayerSelector {
     /// `can_probe: true` update, already past the activation edge.
     /// Returns the switch target when this sample completes a sustain
     /// window. Expiry is applied *before* the new sample overwrites
-    /// `last_sample_ms`: a sample arriving after a >5 s gap with no
+    /// `last_evidence_ms`: a sample arriving after a >5 s gap with no
     /// intervening `tick` (and no `can_probe: false` edge) restarts
     /// both windows instead of completing them on data nobody
     /// measured in between.
@@ -581,7 +640,7 @@ impl LayerSelector {
             self.below_since = None;
             self.headroom_since = None;
         }
-        self.last_sample_ms = Some(now_ms);
+        self.last_evidence_ms = Some(now_ms);
         self.last_estimate_kbps = Some(estimate_kbps);
         self.evaluate(now_ms)
     }
@@ -619,6 +678,39 @@ impl LayerSelector {
             } => self.on_twcc((estimate.as_u64() / 1000) as u32, *can_probe, now_ms),
             _ => None,
         }
+    }
+
+    /// Recent-feedback renewal from `Event::PeerStats` (`run_peer`
+    /// feeds every stats event here with only its
+    /// `egress_loss_fraction`): `Some` (including 0.0) proves TWCC
+    /// feedback for packets sent in the last second
+    /// (`TwccSendRegister::loss` filters `recv_report.is_some()`
+    /// inside the window), so the already-measured estimate stays
+    /// fresh and its sustain window keeps counting through
+    /// `EstimateSmoother` silence -- the estimate was measured when
+    /// its TWCC event arrived, and feedback demonstrably continues.
+    /// `None` renews nothing (tick expiry then owns invalidation).
+    /// No measured estimate on record (preset, REMB, activation edge
+    /// alone) or probing lost (`can_probe: false`): renews nothing,
+    /// so retained `bwe_tx`/RTT can never fabricate a sample. A gap
+    /// with no intervening tick restarts both windows at this
+    /// renewal instead of crediting the silent interval; a gap a
+    /// tick already expired cleared the estimate, so nothing renews.
+    fn on_peer_stats_feedback(
+        &mut self,
+        egress_loss_fraction: Option<f32>,
+        now_ms: u64,
+    ) -> Option<Layer> {
+        if egress_loss_fraction.is_none() || !self.twcc_capable {
+            return None;
+        }
+        self.last_estimate_kbps?;
+        if !self.sample_fresh(now_ms) {
+            self.below_since = None;
+            self.headroom_since = None;
+        }
+        self.last_evidence_ms = Some(now_ms);
+        self.evaluate(now_ms)
     }
 
     /// Periodic expiry check (peer loop): a sample that went stale
@@ -701,9 +793,16 @@ impl LayerSelector {
 
     /// Encoded layers changed (session start, runtime encoder fallback):
     /// adopt the new rates, retargeting an in-flight switch whose layer
-    /// vanished (cancelled when the current layer still exists, forced
-    /// to the sole/preferred layer otherwise). Returns the target an
-    /// IDR must be requested for, when one is owed.
+    /// vanished. When the current layer still exists the switch is
+    /// CANCELLED back to it -- but recovery is only complete at the
+    /// next decodable AU (IDR+SPS/PPS) of that layer: while the switch
+    /// was pending, `would_admit` dropped the current layer's tail
+    /// frames, breaking the receiver's reference chain, so the
+    /// overflow gate (`awaiting_decodable`) is armed and an IDR is
+    /// owed (`Some(current)`). P-frames must not resume on the mere
+    /// cancellation. Otherwise the switch is forced to the
+    /// sole/preferred layer. Returns the target an IDR must be
+    /// requested for, when one is owed.
     ///
     /// A layer update alone neither creates nor clears a producer
     /// gate: when the effective layer still exists this returns with
@@ -712,8 +811,8 @@ impl LayerSelector {
     /// `observe_producer`) survives the control loop's ~1 s-later
     /// `set_available_layers`. Producer identity is not part of the
     /// rates, and cancelling a switch here keeps `current_producer`:
-    /// the peer is still decoding that producer's chain, and the
-    /// next AU of a different producer is gated at routing time.
+    /// once the decodable recovery AU lands, the next AU of a
+    /// different producer is gated at routing time as usual.
     fn set_rates(&mut self, rates: LayerRates) -> Option<Layer> {
         self.rates = rates;
         if self.rates.contains(self.effective()) {
@@ -724,7 +823,10 @@ impl LayerSelector {
         self.pending_producer = None;
         if self.rates.contains(self.current) {
             self.pending = None;
-            return None;
+            // The dropped tail frames broke the chain: stay closed
+            // until a decodable AU of the current layer is routed.
+            self.awaiting_decodable = true;
+            return Some(self.current);
         }
         let target = self.rates.preferred();
         self.pending = Some(target);
@@ -808,7 +910,10 @@ impl LayerSelector {
     fn commit_admit(&mut self, layer: Layer, producer: u64, decodable: bool) -> Option<Layer> {
         // Only an actually-enqueued decodable AU reopens the hub
         // overflow gate (callers commit only after a successful
-        // enqueue; a queue-full drop never reaches here).
+        // enqueue; a queue-full drop never reaches here). Remember
+        // whether recovery was owed so the caller can re-publish the
+        // effectively routed layer once this AU lands.
+        let was_awaiting = self.awaiting_decodable;
         if decodable {
             self.awaiting_decodable = false;
         }
@@ -825,6 +930,11 @@ impl LayerSelector {
         }
         if self.pending.is_none() && layer == self.current && producer != 0 {
             self.current_producer = Some(producer);
+        }
+        if was_awaiting && decodable && layer == self.current {
+            // Recovery AU enqueued: the effectively routed layer is
+            // (again) `current` -- publish it now, at routing time.
+            return Some(layer);
         }
         None
     }
@@ -910,10 +1020,12 @@ pub struct Hub {
     /// Layers actually being encoded `(layer, kbps)`, set by the session
     /// from the pipeline's encoder state and refreshed on runtime
     /// fallback. Peers admitted before/without it get the preset-derived
-    /// default from `Hub::new`.
+    /// default from `Hub::new`. Lock order: `peers` before `layers`
+    /// (peer registration and layer updates are serialized on `peers`,
+    /// so a peer registering during STUN/SDP always snapshots the
+    /// layers its insertion is atomic with -- see `insert_peer` and
+    /// `set_available_layers`).
     layers: Mutex<Vec<(Layer, u32)>>,
-    /// Last IDR request forwarded per layer (dedupe across peers).
-    idr_dedupe: Mutex<std::collections::HashMap<Layer, u64>>,
     qpc: QpcClock,
     /// First-image cohort state (see [`InitialIdrCoalescer`]).
     initial_idr: Mutex<InitialIdrCoalescer>,
@@ -978,7 +1090,6 @@ impl Hub {
                 }
                 v
             }),
-            idr_dedupe: Mutex::new(std::collections::HashMap::new()),
             qpc: QpcClock::new(),
             initial_idr: Mutex::new(InitialIdrCoalescer::default()),
             created: Instant::now(),
@@ -1035,14 +1146,48 @@ impl Hub {
     /// Rates of the layers actually being encoded, for new peers'
     /// selectors and the BWE `set_bitrate` range.
     fn layer_rates(&self) -> LayerRates {
+        Self::rates_from_slice(&self.layers.lock().unwrap())
+    }
+
+    fn rates_from_slice(layers: &[(Layer, u32)]) -> LayerRates {
         let mut rates = LayerRates::default();
-        for (layer, kbps) in self.layers.lock().unwrap().iter() {
+        for (layer, kbps) in layers {
             match layer {
                 Layer::High => rates.high_kbps = Some(*kbps),
                 Layer::Low => rates.low_kbps = Some(*kbps),
             }
         }
         rates
+    }
+
+    /// Register a peer atomically with the layers snapshot: under the
+    /// `peers` lock (the same lock `set_available_layers` serializes
+    /// on), snapshot the currently encoded layers and retarget the
+    /// peer's selector onto them before pushing it. A layers change
+    /// landing between `accept_offer`'s build-time snapshot (before
+    /// STUN/SDP) and this insertion therefore can never leave the new
+    /// peer pending on a vanished layer with no recovery: it is
+    /// inserted already on a layer that exists (or its forced
+    /// retarget is returned so the caller asks for that layer's IDR).
+    /// Also publishes the selector's effective layer as the peer's
+    /// displayed layer. Lock order inside: peers -> layers ->
+    /// layer_sel -> info, the hub-wide order. Returns the retarget an
+    /// IDR is owed for (if the snapshot moved the selector) and the
+    /// effective bitrate of that same snapshot, for resetting the new
+    /// peer's initial BWE estimate atomically with registration.
+    fn insert_peer(&self, peer: Peer) -> (Option<Layer>, u32) {
+        let mut peers = self.peers.lock().unwrap();
+        let rates = Self::rates_from_slice(&self.layers.lock().unwrap());
+        let effective_kbps = rates.effective_kbps(*self.preset_kbps.lock().unwrap());
+        let retarget = {
+            let mut sel = peer.layer_sel.lock().unwrap();
+            let retarget = sel.set_rates(rates);
+            peer.info.lock().unwrap().layer = Some(sel.effective().name().into());
+            retarget
+        };
+        peers.push(peer);
+        self.peer_count.store(peers.len(), Relaxed);
+        (retarget, effective_kbps)
     }
 
     /// The session reports the layers the pipeline is really encoding
@@ -1054,25 +1199,29 @@ impl Hub {
         if layers.is_empty() {
             return;
         }
-        let mut rates = LayerRates::default();
-        for (layer, kbps) in layers {
-            match layer {
-                Layer::High => rates.high_kbps = Some(*kbps),
-                Layer::Low => rates.low_kbps = Some(*kbps),
+        let rates = Self::rates_from_slice(layers);
+        // Serialize with peer registration on the `peers` lock: update
+        // the layers snapshot and apply it to every registered peer
+        // while holding it, so a peer inserting concurrently either
+        // lands before this update (and is retargeted here) or after
+        // it (and snapshots the new layers in `insert_peer`). No
+        // interleaving can strand a peer on a vanished layer. IDR
+        // asks are collected (deduped per layer) and fired after the
+        // locks drop, outside `peers`/`layers`/`layer_sel`.
+        let mut targets: Vec<Layer> = Vec::new();
+        {
+            let peers = self.peers.lock().unwrap();
+            *self.layers.lock().unwrap() = layers.to_vec();
+            for p in peers.iter() {
+                if let Some(target) = p.layer_sel.lock().unwrap().set_rates(rates)
+                    && !targets.contains(&target)
+                {
+                    targets.push(target);
+                }
             }
         }
-        *self.layers.lock().unwrap() = layers.to_vec();
-        let selectors: Vec<Arc<Mutex<LayerSelector>>> = self
-            .peers
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|p| p.layer_sel.clone())
-            .collect();
-        for sel in selectors {
-            if let Some(target) = sel.lock().unwrap().set_rates(rates) {
-                self.request_layer_keyframe(target);
-            }
+        for target in targets {
+            self.request_layer_keyframe(target);
         }
     }
 
@@ -1083,22 +1232,19 @@ impl Hub {
         *self.on_keyframe_layer.lock().unwrap() = Some(cb);
     }
 
-    /// Ask the encoder for an IDR of `layer`, deduplicated across peers
-    /// for `LAYER_IDR_DEDUPE_MS` (the encoder's per-layer IdrGate remains
-    /// the emission authority; suppressed repeats coalesce into its
-    /// pending force). Returns whether this call forwarded the request.
+    /// Ask the encoder for an IDR of `layer`. Every ask is forwarded:
+    /// the encoder's per-layer `IdrGate` is the sole coalescing point
+    /// (a request only sets its pending force, and emission is capped
+    /// at one IDR per second per layer clocked by real emissions), so
+    /// a second peer's ask after an IDR was already emitted must reach
+    /// the gate -- swallowing it here would leave that peer without a
+    /// guaranteed future IDR and delay its first decodable frame.
+    /// Requests the gate already accounts for (pending force or
+    /// in-flight force) coalesce there into that one future IDR.
+    /// Returns whether the request was handed to the encoder callback
+    /// (always, today; kept so callers only re-anchor recovery
+    /// suppression on asks that actually reached the gate).
     pub fn request_layer_keyframe(&self, layer: Layer) -> bool {
-        let now_ms = self.created.elapsed().as_millis() as u64;
-        {
-            let mut seen = self.idr_dedupe.lock().unwrap();
-            if seen
-                .get(&layer)
-                .is_some_and(|last| now_ms.saturating_sub(*last) < LAYER_IDR_DEDUPE_MS)
-            {
-                return false;
-            }
-            seen.insert(layer, now_ms);
-        }
         if let Some(cb) = self.on_keyframe_layer.lock().unwrap().clone() {
             cb(layer);
         } else {
@@ -1366,10 +1512,13 @@ impl Hub {
         };
         let offer: SdpOffer = serde_json::from_str(offer_json).context("oferta SDP inválida")?;
         // BWE/TWCC + pacer on (see `host_rtc_config`): the initial
-        // estimate is the preferred layer's rate; per-peer estimates
+        // estimate is the effective encoded layer's rate (high, else
+        // the software-fallback low, else the preset -- never the
+        // preset over a known sole low layer); per-peer estimates
         // drive layer selection in `run_peer`, never the global rate.
+        let preset_kbps = *self.preset_kbps.lock().unwrap();
         let rates = self.layer_rates();
-        let initial_kbps = rates.high_kbps.unwrap_or(*self.preset_kbps.lock().unwrap());
+        let initial_kbps = rates.effective_kbps(preset_kbps);
         let mut rtc = host_rtc_config(initial_kbps).build(Instant::now());
 
         let sockets = gather_candidates(&mut rtc, route)?;
@@ -1396,20 +1545,31 @@ impl Hub {
                 tx.send(Msg::Packet { data, source, dest }).is_ok()
             })?;
         }
-        // Register the peer before spawning so fast exit cleanup can never miss it.
+        // Register the peer before spawning so fast exit cleanup can
+        // never miss it. `insert_peer` snapshots the layers atomically
+        // with registration (serialized with `set_available_layers` on
+        // the `peers` lock), so a fallback landing during STUN/SDP
+        // retargets this peer instead of stranding it on a vanished
+        // layer. If the snapshot also moved the effective rate, reset
+        // the (not yet connected) BWE estimator to it: the build-time
+        // initial estimate must not survive a layers change.
+        let (retarget, fresh_kbps) = self.insert_peer(Peer {
+            tx,
+            info: info.clone(),
+            queued_video: queued_video.clone(),
+            needs_kf: needs_kf.clone(),
+            layer_sel: layer_sel.clone(),
+        });
         {
-            let mut peers = self.peers.lock().unwrap();
-            peers.push(Peer {
-                tx,
-                info: info.clone(),
-                queued_video: queued_video.clone(),
-                needs_kf: needs_kf.clone(),
-                layer_sel: layer_sel.clone(),
-            });
-            self.peer_count.store(peers.len(), Relaxed);
             guard.armed = false;
             guard.cohort = None;
             self.joining.fetch_sub(1, Relaxed);
+        }
+        if fresh_kbps != initial_kbps {
+            rtc.bwe().reset(Bitrate::kbps(u64::from(fresh_kbps)));
+        }
+        if let Some(target) = retarget {
+            self.request_layer_keyframe(target);
         }
         let hub = Arc::downgrade(self);
         let hub_peer = hub.clone();
@@ -2016,6 +2176,20 @@ impl SpsPtState {
     }
 }
 
+/// Whether a `PeerStats` event demonstrates recent TWCC feedback.
+/// In str0m 0.26.0 `egress_loss_fraction` is
+/// `TwccSendRegister::loss(1 s, now)`, which counts only packets
+/// with a recv_report whose send time is inside the last second:
+/// `Some` (including exactly 0.0) proves feedback arrived for
+/// recently sent packets; `None` renews nothing. `bwe_tx` is the
+/// retained `last_estimate` (the configured preset before any
+/// feedback) and `rtt` is retained from the most recently reported
+/// packet -- neither demonstrates feedback, so neither is evidence.
+/// Stats arrive on the 1 s interval set in `host_rtc_config`.
+pub(crate) fn peer_stats_shows_recent_feedback(s: &str0m::stats::PeerStats) -> bool {
+    s.egress_loss_fraction.is_some()
+}
+
 /// Brief-upgrade access from a peer thread: the `Arc` lives only inside
 /// this helper (never retained past the call, so dropping the session
 /// still closes the hub under live threads), and the caller fires
@@ -2041,13 +2215,17 @@ fn run_peer(
     hub: Weak<Hub>,
     layer_sel: Arc<Mutex<LayerSelector>>,
 ) -> Result<()> {
-    // Per-layer IDR ask (deduped in the hub), falling back to the legacy
-    // all-layers callback when the hub is already gone.
+    // Per-layer IDR ask (forwarded by the hub to the encoder's
+    // IdrGate, the sole limiter/coalescer), falling back to the
+    // legacy all-layers callback when the hub is already gone.
+    // Returns whether the ask reached the encoder gate, so recovery
+    // suppression only re-anchors on forwarded asks.
     let request_layer = |layer: Layer| match hub.upgrade() {
-        Some(h) => {
-            h.request_layer_keyframe(layer);
+        Some(h) => h.request_layer_keyframe(layer),
+        None => {
+            on_keyframe();
+            true
         }
-        None => on_keyframe(),
     };
     let mut applied_bwe_range: Option<(u32, u32)> = None;
     let sock_map: Vec<(SocketAddr, Arc<UdpSocket>)> = sockets
@@ -2133,11 +2311,12 @@ fn run_peer(
                         let now_ms = started.elapsed().as_millis() as u64;
                         let eligible = video_sps.can_request_recovery()
                             && (sent_keyframe || initial == Initial::Done);
-                        if recovery.try_fire(now_ms, eligible) {
-                            // PLI/FIR asks for the layer this peer is
-                            // actually receiving (or switching to).
-                            request_layer(layer_sel.lock().unwrap().effective());
-                        }
+                        // PLI/FIR asks for the layer this peer is
+                        // actually receiving (or switching to); the
+                        // throttle re-anchors only if forwarded.
+                        recovery.try_fire(now_ms, eligible, &mut || {
+                            request_layer(layer_sel.lock().unwrap().effective())
+                        });
                     }
                     Event::EgressBitrateEstimate(kind) => {
                         // Every egress estimate is shown as this peer's
@@ -2161,22 +2340,49 @@ fn run_peer(
                         }
                         let now_ms = started.elapsed().as_millis() as u64;
                         if let Some(target) = layer_sel.lock().unwrap().on_bwe_kind(&kind, now_ms) {
-                            info.lock().unwrap().layer = Some(target.name().into());
+                            // Displayed layer is NOT set here: it is
+                            // published by the hub when the target's
+                            // decodable AU is actually routed
+                            // (`commit_admit`), never optimistically
+                            // at switch begin (a cancelled switch
+                            // would strand the label on the target).
                             request_layer(target);
                         }
                     }
                     Event::PeerStats(s) => {
-                        let mut i = info.lock().unwrap();
-                        if let Some(pair) = &s.selected_candidate_pair {
-                            if let Some(rtt) = pair.current_round_trip_time {
+                        // Recent-feedback evidence for a held TWCC
+                        // estimate lives here, not in the estimate
+                        // events: `egress_loss_fraction` is `Some`
+                        // only when TWCC reported packets sent in the
+                        // last second (see `peer_stats_shows_recent_feedback`).
+                        // `bwe_tx` (retained estimate, preset before
+                        // any feedback) and the retained RTT prove
+                        // nothing and are never fed to the selector.
+                        let feedback = peer_stats_shows_recent_feedback(&s);
+                        let loss_fraction = s.egress_loss_fraction;
+                        {
+                            let mut i = info.lock().unwrap();
+                            if let Some(pair) = &s.selected_candidate_pair {
+                                if let Some(rtt) = pair.current_round_trip_time {
+                                    i.rtt_ms = Some(rtt.as_millis() as u32);
+                                }
+                                i.route = route_label(pair.local.addr, pair.remote.addr);
+                            }
+                            if let Some(rtt) = s.rtt {
                                 i.rtt_ms = Some(rtt.as_millis() as u32);
                             }
-                            i.route = route_label(pair.local.addr, pair.remote.addr);
+                            i.loss_pct = s.egress_loss_fraction.map(|f| f * 100.0);
                         }
-                        if let Some(rtt) = s.rtt {
-                            i.rtt_ms = Some(rtt.as_millis() as u32);
+                        if feedback {
+                            let now_ms = started.elapsed().as_millis() as u64;
+                            if let Some(target) = layer_sel
+                                .lock()
+                                .unwrap()
+                                .on_peer_stats_feedback(loss_fraction, now_ms)
+                            {
+                                request_layer(target);
+                            }
                         }
-                        i.loss_pct = s.egress_loss_fraction.map(|f| f * 100.0);
                     }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                         disconnected_at.get_or_insert_with(Instant::now);
@@ -2250,30 +2456,35 @@ fn run_peer(
             let now_ms = started.elapsed().as_millis() as u64;
             let eligible =
                 video_sps.can_request_recovery() && (sent_keyframe || initial == Initial::Done);
-            if recovery.try_fire(now_ms, eligible) {
-                request_layer(layer_sel.lock().unwrap().effective());
-            }
+            recovery.try_fire(now_ms, eligible, &mut || {
+                request_layer(layer_sel.lock().unwrap().effective())
+            });
         }
         // Layer-policy upkeep on the peer-loop cadence: expire stale
         // BWE samples (resetting both sustain windows) and keep str0m's
-        // BWE probing range current -- minimum = low rate, desired =
-        // 125% of the high rate (the approved promotion goal), so
-        // while this peer rides the low layer the estimator keeps
-        // probing to the level a promotion must measure, and the
-        // promotion is earned by measured headroom, never assumed.
-        // Applied only on change.
+        // BWE range current (see `LayerSelector::bwe_range`): minimum
+        // zero (no sustained padding floor), desired = high rate on
+        // High and 125% of high once effectively on Low -- that rise
+        // is what triggers str0m allocation probes when Low enters
+        // use, so promotion headroom is measured by this peer's own
+        // probing, never assumed. Both the tick's switch (if any) and
+        // the range change it implies are applied this pass: `tick`
+        // begins the switch first, then the range is read from the
+        // new effective layer. `set_bitrate` is called only on change
+        // (identical updates never probe in str0m anyway).
         {
             let now_ms = started.elapsed().as_millis() as u64;
             let mut sel = layer_sel.lock().unwrap();
-            if let Some(target) = sel.tick(now_ms) {
-                drop(sel);
-                info.lock().unwrap().layer = Some(target.name().into());
+            let target = sel.tick(now_ms);
+            let range = sel.bwe_range();
+            drop(sel);
+            if let Some(target) = target {
                 request_layer(target);
-            } else if let Some(range) = sel.rates().bwe_min_desired()
+            }
+            if let Some(range) = range
                 && applied_bwe_range != Some(range)
             {
                 applied_bwe_range = Some(range);
-                drop(sel);
                 rtc.bwe().set_bitrate(
                     Bitrate::kbps(u64::from(range.0)),
                     Bitrate::kbps(u64::from(range.1)),
@@ -3014,13 +3225,13 @@ mod tests {
         let mut r = RecoveryThrottle::default();
         // Initial-class (not delivered, cohort not yet served) is never
         // eligible here and never anchors the window.
-        assert!(!r.try_fire(9_999, false));
+        assert!(!r.try_fire(9_999, false, &mut || true));
         // Cohort fires at 1_000: the transition to Done anchors.
         r.anchor(1_000);
         // Initial PLI right after Done, IDR not yet delivered: no
         // second IDR ask.
         assert!(
-            !r.try_fire(1_100, true),
+            !r.try_fire(1_100, true, &mut || true),
             "PLI inicial logo após Done suprimido"
         );
         // The cohort IDR is delivered to this peer at 1_400: delivery
@@ -3028,30 +3239,55 @@ mod tests {
         r.anchor(1_400);
         // In-flight P-frame / stale PLI at exactly +500 from delivery
         // is still suppressed (the pre-existing `> 500 ms` boundary).
-        assert!(!r.try_fire(1_900, true));
+        assert!(!r.try_fire(1_900, true, &mut || true));
         // Real posterior recovery: a PLI after the window fires once.
         assert!(
-            r.try_fire(1_901, true),
+            r.try_fire(1_901, true, &mut || true),
             "recuperação real posterior preservada"
         );
-        assert!(!r.try_fire(2_000, true), "burst seguinte suprimido");
         assert!(
-            r.try_fire(2_402, true),
+            !r.try_fire(2_000, true, &mut || true),
+            "burst seguinte suprimido"
+        );
+        assert!(
+            r.try_fire(2_402, true, &mut || true),
             "501 ms após o pedido anterior dispara de novo"
         );
+    }
+
+    /// Um pedido de recuperação que NÃO foi encaminhado ao gate do
+    /// encoder não pode re-ancorar a supressão: fazê-lo adiaria a
+    /// nova tentativa real por outra janela inteira (o defeito de
+    /// re-ancoragem em vão do dedupe antigo).
+    #[test]
+    fn recovery_unforwarded_ask_does_not_anchor() {
+        let mut r = RecoveryThrottle::default();
+        assert!(
+            !r.try_fire(1_000, true, &mut || false),
+            "pedido não encaminhado não dispara"
+        );
+        assert!(
+            r.try_fire(1_001, true, &mut || true),
+            "1 ms depois, ainda devido: nada foi ancorado"
+        );
+        assert!(
+            !r.try_fire(1_501, true, &mut || true),
+            "ancorado só pelo pedido encaminhado (+500 ms suprime)"
+        );
+        assert!(r.try_fire(1_502, true, &mut || true));
     }
 
     #[test]
     fn recovery_retries_a_lost_cohort_idr_after_the_window() {
         let mut r = RecoveryThrottle::default();
         r.anchor(1_000); // cohort served (Done), but the IDR never lands
-        assert!(!r.try_fire(1_100, true));
-        assert!(!r.try_fire(1_500, true), "fronteira > 500 ms");
+        assert!(!r.try_fire(1_100, true, &mut || true));
+        assert!(!r.try_fire(1_500, true, &mut || true), "fronteira > 500 ms");
         assert!(
-            r.try_fire(1_501, true),
+            r.try_fire(1_501, true, &mut || true),
             "IDR perdido: nova tentativa após a janela"
         );
-        assert!(!r.try_fire(1_600, true));
+        assert!(!r.try_fire(1_600, true, &mut || true));
     }
 
     // ---- PT pelo SPS emitido, sobre SDP/writer reais ----
@@ -3326,7 +3562,7 @@ mod tests {
         // not silenced by the SPS state.
         assert!(state.is_awaiting());
         assert!(state.can_request_recovery());
-        assert!(recovery.try_fire(1_000, state.can_request_recovery()));
+        assert!(recovery.try_fire(1_000, state.can_request_recovery(), &mut || true));
         // Compatible Constrained SPS: Ready on its negotiated PT.
         assert!(state.observe_au(&mut host, mid, &au_compatible, true));
         let (first_pt, first_plid) = state.locked().expect("compatible SPS locks PT");
@@ -3343,7 +3579,7 @@ mod tests {
         assert_eq!(state, SpsPtState::Incompatible { sps_plid: 0x4d4028 });
         assert_eq!(state.locked(), None, "sem PT antigo reutilizado");
         assert!(!state.can_request_recovery());
-        assert!(!recovery.try_fire(1_601, state.can_request_recovery()));
+        assert!(!recovery.try_fire(1_601, state.can_request_recovery(), &mut || true));
         // Identical incompatible SPS again: no state change (the peer
         // loop logs only on change, so this is the log-dedupe gate).
         assert!(!state.observe_au(&mut host, mid, &au_main, true));
@@ -3351,7 +3587,7 @@ mod tests {
         // is discarded by the write branch), still silenced.
         assert!(!state.observe_au(&mut host, mid, &au_p_frame, false));
         assert_eq!(state.locked(), None);
-        assert!(!recovery.try_fire(1_700, state.can_request_recovery()));
+        assert!(!recovery.try_fire(1_700, state.can_request_recovery(), &mut || true));
         // A compatible SPS arrives later (observation never stopped):
         // sending resumes on the freshly picked PT -- the same
         // negotiated entry, picked again, not a stale lock -- and
@@ -3363,7 +3599,7 @@ mod tests {
         assert_eq!(resumed_pt, first_pt);
         assert_eq!(resumed_plid, 0x640c2a);
         assert!(state.can_request_recovery());
-        assert!(recovery.try_fire(1_801, state.can_request_recovery()));
+        assert!(recovery.try_fire(1_801, state.can_request_recovery(), &mut || true));
     }
 
     #[test]
@@ -3475,6 +3711,24 @@ mod tests {
             );
         }
         twcc_step(s, kbps, true, now_ms)
+    }
+
+    /// One real-path `Event::PeerStats` as `run_peer` drives it: only
+    /// `egress_loss_fraction` reaches the selector (and only when
+    /// `Some`, via `peer_stats_shows_recent_feedback`), then the
+    /// peer-loop `tick` at the same clock. `None` loss renews nothing.
+    fn stats_step(
+        s: &mut LayerSelector,
+        egress_loss_fraction: Option<f32>,
+        now_ms: u64,
+    ) -> Option<Layer> {
+        let from_feedback = s.on_peer_stats_feedback(egress_loss_fraction, now_ms);
+        let from_tick = s.tick(now_ms);
+        assert!(
+            from_feedback.is_none() || from_tick.is_none(),
+            "feedback e tick não disparam juntos em {now_ms} ms"
+        );
+        from_feedback.or(from_tick)
     }
 
     /// Regressão do caminho real: `run_peer` roda `tick` logo
@@ -3793,28 +4047,291 @@ mod tests {
         );
     }
 
+    /// Achado R1-1: o `EstimateSmoother` do str0m 0.26.0 silencia
+    /// com a estimativa estável, então nenhuma janela de 10 s/2 s pode
+    /// depender de eventos repetidos de estimativa. O caminho real
+    /// (`run_peer`) renova a frescura pela evidência de feedback de
+    /// `PeerStats` a cada ~1 s (`egress_loss_fraction = Some`, inclusive
+    /// 0.0): a estimativa já medida via TWCC sustenta a janela até
+    /// completá-la sem UM evento novo de estimativa.
     #[test]
-    fn layer_bwe_probe_target_measures_the_125pct_goal() {
-        // O objetivo de sondagem (`set_bitrate` desired) é a meta
-        // aprovada de subida: 125% da alta, não a alta em si.
-        assert_eq!(both_rates().bwe_min_desired(), Some((2_500, 11_250)));
+    fn layer_held_estimate_sustained_by_recent_feedback_without_new_estimates() {
+        // Subida: mensurável em 1_000 abre a janela; daí em diante só
+        // PeerStats com feedback (Some(0.0) = feedback sem perda) e
+        // ticks -- promoção exatamente 10 s após a mensurável.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(twcc_step(&mut s, 12_000, true, 0), None, "borda");
+        assert_eq!(
+            twcc_step(&mut s, 12_000, true, 1_000),
+            None,
+            "única mensurável: janela abre"
+        );
+        for t in (2_000..11_000).step_by(1_000) {
+            assert_eq!(stats_step(&mut s, Some(0.0), t), None, "feedback em {t}");
+            assert_eq!(s.effective(), Layer::Low);
+        }
+        assert_eq!(
+            stats_step(&mut s, Some(0.0), 11_000),
+            Some(Layer::High),
+            "10 s da mensurável só renovados por feedback recente"
+        );
+        // Queda pelo mesmo caminho: mensurável abaixo em 1_000, depois
+        // só feedback -- descida 2 s depois dela.
+        let mut s = selector_on(Layer::High, both_rates());
+        assert_eq!(twcc_step(&mut s, 8_000, true, 0), None, "borda");
+        assert_eq!(twcc_step(&mut s, 8_000, true, 1_000), None);
+        assert_eq!(stats_step(&mut s, Some(0.25), 2_000), None);
+        assert_eq!(
+            stats_step(&mut s, Some(0.0), 2_999),
+            None,
+            "ainda sem sustentar 2 s"
+        );
+        assert_eq!(
+            stats_step(&mut s, Some(0.0), 3_000),
+            Some(Layer::Low),
+            "2 s da mensurável sustentados por feedback"
+        );
+    }
+
+    /// Sem feedback recente nada renova: `PeerStats` com
+    /// `egress_loss_fraction = None` (nenhum pacote reportado na
+    /// janela de 1 s) não estende a amostra, o tick expira a janela e
+    /// um feedback que volta DEPOIS da expiração não a ressuscita -- a
+    /// estimativa foi descartada e feedback sozinho não cria amostra
+    /// (sem renovação no vazio). Nova mensurável recomeça do zero.
+    #[test]
+    fn layer_feedback_gap_expires_and_resumed_feedback_cannot_resurrect() {
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(twcc_step(&mut s, 12_000, true, 0), None, "borda");
+        assert_eq!(twcc_step(&mut s, 12_000, true, 1_000), None, "janela abre");
+        for t in (2_000..=6_000).step_by(1_000) {
+            assert_eq!(stats_step(&mut s, None, t), None, "sem feedback em {t}");
+        }
+        assert_eq!(s.tick(6_001), None, "evidência expirada (>5 s)");
+        assert!(s.twcc_capable, "expiração não desliga a capacidade");
+        // Feedback volta, mas a estimativa medida foi descartada pelo
+        // tick: 20 s de feedback sem mensurável nova não promovem.
+        for t in (7_000..=27_000).step_by(1_000) {
+            assert_eq!(
+                stats_step(&mut s, Some(0.0), t),
+                None,
+                "feedback sem mensurável em {t} não ressuscita"
+            );
+            assert_eq!(s.effective(), Layer::Low);
+        }
+        // Nova mensurável (capacidade nunca caiu): janela nova completa
+        // só com 10 s renovados por feedback.
+        assert_eq!(twcc_step(&mut s, 12_000, true, 28_000), None);
+        for t in (29_000..38_000).step_by(1_000) {
+            assert_eq!(stats_step(&mut s, Some(0.0), t), None, "feedback em {t}");
+        }
+        assert_eq!(
+            stats_step(&mut s, Some(0.0), 38_000),
+            Some(Layer::High),
+            "10 s da nova mensurável"
+        );
+    }
+
+    /// Preset, REMB, borda `can_probe: true` e RTT/`bwe_tx` retidos nunca
+    /// são estimativa medida: feedback recente sem uma mensurável TWCC
+    /// prévia não abre janela nenhuma. E `can_probe: false` invalida na
+    /// hora mesmo com feedback depois -- reconexão exige borda + nova
+    /// mensurável, e só então o feedback sustenta a janela.
+    #[test]
+    fn layer_feedback_without_measured_estimate_never_promotes() {
+        // Só a borda (estimativa retida/inicial do str0m) + feedback:
+        // nenhuma amostra medida, nenhuma promoção.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(twcc_step(&mut s, 99_999, true, 0), None, "borda");
+        for t in (1_000..=20_000).step_by(1_000) {
+            assert_eq!(stats_step(&mut s, Some(0.0), t), None, "feedback em {t}");
+            assert_eq!(s.effective(), Layer::Low);
+        }
+        // Só REMB alto + feedback: o receptor acha que há folga, mas
+        // sondagem local alguma foi provada.
+        fn remb(kbps: u64) -> BweKind {
+            BweKind::Remb {
+                estimate: Bitrate::kbps(kbps),
+                mid: Mid::from("0"),
+            }
+        }
+        let mut s = selector_on(Layer::Low, both_rates());
+        for t in (0..=20_000).step_by(2_000) {
+            assert_eq!(bwe_step(&mut s, &remb(99_999), t), None, "REMB em {t}");
+            assert_eq!(stats_step(&mut s, Some(0.0), t), None, "feedback em {t}");
+            assert_eq!(s.effective(), Layer::Low);
+        }
+        // Reconexão: can_probe:false zera; feedback com capacidade
+        // desligada/inválida não renova; a borda de retorno tampouco.
+        // Só a mensurável seguinte abre janela (sustentada por feedback).
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(twcc_step(&mut s, 12_000, true, 0), None, "borda");
+        assert_eq!(
+            twcc_step(&mut s, 12_000, true, 1_000),
+            None,
+            "mensurável: janela abre"
+        );
+        assert_eq!(twcc_step(&mut s, 12_000, false, 2_000), None, "perda");
+        assert_eq!(
+            stats_step(&mut s, Some(0.0), 3_000),
+            None,
+            "feedback com probing perdido não renova"
+        );
+        assert_eq!(
+            twcc_step(&mut s, 99_999, true, 4_000),
+            None,
+            "borda de retorno"
+        );
+        assert_eq!(
+            stats_step(&mut s, Some(0.0), 5_000),
+            None,
+            "borda não é mensurável: feedback não cria amostra"
+        );
+        assert_eq!(twcc_step(&mut s, 12_000, true, 6_000), None, "nova janela");
+        for t in (7_000..16_000).step_by(1_000) {
+            assert_eq!(stats_step(&mut s, Some(0.0), t), None, "feedback em {t}");
+        }
+        assert_eq!(
+            stats_step(&mut s, Some(0.0), 16_000),
+            Some(Layer::High),
+            "10 s da mensurável pós-reconexão"
+        );
+    }
+
+    /// A evidência em si é apenas `egress_loss_fraction`: `bwe_tx`
+    /// (estimativa retida -- o preset antes de qualquer feedback) e o
+    /// RTT retido com `loss = None` NÃO demonstram feedback; `loss`
+    /// presente, inclusive exatamente 0.0, demonstra (pacotes enviados
+    /// na última janela de 1 s foram reportados).
+    #[test]
+    fn peer_stats_feedback_evidence_is_loss_presence_only() {
+        fn stats(loss: Option<f32>) -> str0m::stats::PeerStats {
+            str0m::stats::PeerStats {
+                peer_bytes_rx: 0,
+                peer_bytes_tx: 0,
+                bytes_rx: 0,
+                bytes_tx: 0,
+                timestamp: Instant::now(),
+                bwe_tx: Some(Bitrate::kbps(99_999)),
+                egress_loss_fraction: loss,
+                ingress_loss_fraction: None,
+                rtt: Some(Duration::from_millis(12)),
+                selected_candidate_pair: None,
+            }
+        }
+        assert!(
+            !peer_stats_shows_recent_feedback(&stats(None)),
+            "bwe_tx/RTT retidos sem loss presente não são evidência"
+        );
+        assert!(
+            peer_stats_shows_recent_feedback(&stats(Some(0.0))),
+            "zero perda com feedback reportado é evidência"
+        );
+        assert!(
+            peer_stats_shows_recent_feedback(&stats(Some(0.5))),
+            "perda reportada também é evidência de feedback"
+        );
+    }
+
+    #[test]
+    fn layer_bwe_range_no_padding_floor_and_allocation_rise_on_low() {
+        // Minimum is always zero: str0m pads up to `min(minimum,
+        // estimate)` whenever media is active, so any layer-
+        // proportional floor is sustained padding per peer (static
+        // screen). Only str0m's automatic 50 kbit/s target remains.
+        let mut s = selector_on(Layer::High, both_rates());
+        assert_eq!(
+            s.bwe_range(),
+            Some((0, 9_000)),
+            "na alta: sondar até a alta"
+        );
+        // Descer para a baixa ELEVA o desejado a 125% da alta: é essa
+        // elevação sobre o desejado consumido anterior que dispara a
+        // sondagem de alocação do str0m (`maybe_allocation` exige
+        // desired > prev_desired; updates idênticos nunca sondam).
+        assert_eq!(s.begin_switch(Layer::Low), Some(Layer::Low));
+        assert_eq!(
+            s.bwe_range(),
+            Some((0, 11_250)),
+            "baixa em uso: objetivo de 125% da alta"
+        );
+        assert!(s.admit(Layer::Low, 0, true));
+        assert_eq!(s.bwe_range(), Some((0, 11_250)));
+        // Promoção baixa o desejado (re-baseline sem sonda); nova
+        // descida torna a elevar -- a reativação repete a cada ciclo.
+        assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
+        assert_eq!(s.bwe_range(), Some((0, 9_000)));
+        assert!(s.admit(Layer::High, 0, true));
+        assert_eq!(s.begin_switch(Layer::Low), Some(Layer::Low));
+        assert_eq!(
+            s.bwe_range(),
+            Some((0, 11_250)),
+            "reativação na nova descida"
+        );
+        // Sessão de camada única: zero mínimo e sondagem só até a
+        // própria camada -- nada acima para descobrir, sem padding
+        // sustentado proporcional (nada de 125% em High-only).
         let high_only = LayerRates {
             high_kbps: Some(9_000),
             low_kbps: None,
         };
-        assert_eq!(high_only.bwe_min_desired(), Some((9_000, 11_250)));
+        assert_eq!(
+            selector_on(Layer::High, high_only).bwe_range(),
+            Some((0, 9_000))
+        );
         let low_only = LayerRates {
             high_kbps: None,
             low_kbps: Some(2_500),
         };
-        assert_eq!(low_only.bwe_min_desired(), Some((2_500, 2_500)));
-        assert_eq!(LayerRates::default().bwe_min_desired(), None);
+        assert_eq!(
+            selector_on(Layer::Low, low_only).bwe_range(),
+            Some((0, 2_500))
+        );
+        assert_eq!(LayerSelector::new(LayerRates::default()).bwe_range(), None);
         // Arredonda para cima: 9_001 kbps x 125% = 11_251,25 -> 11_252.
         let odd = LayerRates {
             high_kbps: Some(9_001),
             low_kbps: Some(2_500),
         };
-        assert_eq!(odd.bwe_min_desired(), Some((2_500, 11_252)));
+        assert_eq!(selector_on(Layer::Low, odd).bwe_range(), Some((0, 11_252)));
+    }
+
+    #[test]
+    fn layer_effective_kbps_prefers_encoded_layers_over_preset() {
+        // Fallback de software: sessão 1080p60 (preset 9_000) só-baixa
+        // de 2_500 -- o BWE inicial nunca parte do preset.
+        let low_only = LayerRates {
+            high_kbps: None,
+            low_kbps: Some(2_500),
+        };
+        assert_eq!(low_only.effective_kbps(9_000), 2_500);
+        assert_eq!(both_rates().effective_kbps(9_000), 9_000);
+        let high_only = LayerRates {
+            high_kbps: Some(9_000),
+            low_kbps: None,
+        };
+        assert_eq!(high_only.effective_kbps(2_500), 9_000);
+        assert_eq!(LayerRates::default().effective_kbps(9_000), 9_000);
+        assert_eq!(LayerRates::default().effective_kbps(0), 1, "nunca zero");
+    }
+
+    #[test]
+    fn host_bwe_initial_bitrate_uses_effective_low_in_software_fallback() {
+        // Sobre um `RtcConfig` real (o que `accept_offer` constrói):
+        // sessão só-baixa de software parte de 2_500 kbps, nunca dos
+        // 9_000 do preset 1080p60.
+        let low_only = LayerRates {
+            high_kbps: None,
+            low_kbps: Some(2_500),
+        };
+        assert_eq!(
+            host_rtc_config(low_only.effective_kbps(9_000)).bwe_initial_bitrate(),
+            Some(Bitrate::kbps(2_500))
+        );
+        assert_eq!(
+            host_rtc_config(both_rates().effective_kbps(9_000)).bwe_initial_bitrate(),
+            Some(Bitrate::kbps(9_000))
+        );
     }
 
     #[test]
@@ -4299,6 +4816,168 @@ mod tests {
         assert_eq!(drain_video(&rx_lo), vec![sub_dec2.to_vec()]);
     }
 
+    /// Achado R1-2 (TOCTOU): `accept_offer` monta o seletor com o
+    /// snapshot de camadas lido ANTES do STUN/SDP; uma troca de
+    /// disponibilidade nesse intervalo não pode deixar o peer novo
+    /// pendente numa camada extinta (tela preta). `insert_peer`
+    /// snapshot as camadas sob o mesmo lock `peers` que serializa
+    /// `set_available_layers`, retratando o peer já na inserção.
+    #[test]
+    fn hub_insert_peer_snapshots_layers_changed_during_join() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        let seen: Arc<Mutex<Vec<Layer>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        hub.set_on_keyframe_layer(Arc::new(move |l: Layer| {
+            seen2.lock().unwrap().push(l);
+        }));
+        // Seletor montado no início do accept_offer (antes do STUN):
+        // [High, Low], pendente na alta.
+        let (tx, rx) = channel();
+        let info = Arc::new(Mutex::new(PeerInfo {
+            id: 9,
+            layer: Some("alta".into()),
+            ..Default::default()
+        }));
+        let peer = Peer {
+            tx,
+            info: info.clone(),
+            queued_video: Arc::new(AtomicUsize::new(0)),
+            needs_kf: Arc::new(AtomicBool::new(false)),
+            layer_sel: Arc::new(Mutex::new(LayerSelector::new(both_rates()))),
+        };
+        // Durante a negociação, a alta some (fallback para software).
+        hub.set_available_layers(&[(Layer::Low, 2_500)]);
+        assert!(seen.lock().unwrap().is_empty(), "sem peers, nada a pedir");
+        // A inserção retargeta na hora: camada efetiva baixa, label
+        // publicado, e o retarget devolvido para o IDR da baixa.
+        assert_eq!(hub.insert_peer(peer), (Some(Layer::Low), 2_500));
+        assert_eq!(info.lock().unwrap().layer.as_deref(), Some("baixa"));
+        {
+            let peers = hub.peers.lock().unwrap();
+            assert_eq!(
+                peers[0].layer_sel.lock().unwrap().effective(),
+                Layer::Low,
+                "inserido já na camada existente"
+            );
+        }
+        // Sem tela preta: alta extinta não chega, P da baixa não passa
+        // antes do IDR, e o decodificável da baixa abre o fluxo.
+        hub.send_video_layer(au_bytes(61, true), 100, true, Layer::High, 0);
+        hub.send_video_layer(au_bytes(62, false), 100, false, Layer::Low, 0);
+        assert!(drain_video(&rx).is_empty());
+        let lo_dec = au_bytes(63, true);
+        hub.send_video_layer(lo_dec.clone(), 100, true, Layer::Low, 0);
+        assert_eq!(
+            drain_video(&rx),
+            vec![lo_dec.to_vec()],
+            "peer novo flui na baixa desde a inserção"
+        );
+    }
+
+    /// Achado R1-3: troca High->Low pendente (cauda da alta já
+    /// descartada, cadeia de referência quebrada) e a baixa some
+    /// (`set_available_layers` só-alta). O cancelamento NÃO pode
+    /// reabrir o fluxo no P-frame seguinte: exige IDR novo da alta
+    /// (pedido ao encoder), só um AU decodificável (IDR+SPS/PPS)
+    /// reabre, e o label publicado volta a ser "alta" nesse momento
+    /// de roteamento -- não antes.
+    #[test]
+    fn hub_cancelled_switch_recovers_current_only_at_decodable_au() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        let seen: Arc<Mutex<Vec<Layer>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        hub.set_on_keyframe_layer(Arc::new(move |l: Layer| {
+            seen2.lock().unwrap().push(l);
+        }));
+        let (rx, q, kf, info) =
+            fake_peer(&hub, 1, selector_on_producer(Layer::High, 1), true, None);
+        // Troca para a baixa começa: cauda+P da alta são descartados.
+        {
+            let peers = hub.peers.lock().unwrap();
+            assert_eq!(
+                peers[0].layer_sel.lock().unwrap().begin_switch(Layer::Low),
+                Some(Layer::Low)
+            );
+        }
+        info.lock().unwrap().layer = Some("baixa".into());
+        let hi_p = au_bytes(71, false);
+        hub.send_video_layer(hi_p.clone(), 100, false, Layer::High, 1);
+        assert!(drain_video(&rx).is_empty(), "pendente: cauda da alta cai");
+        // A baixa irmã falha sozinha: cancelamento com IDR da alta.
+        hub.set_available_layers(&[(Layer::High, 9_000)]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Layer::High],
+            "cancelamento deve pedir IDR da camada atual"
+        );
+        // P-frame da alta (mesma produtora) continua barrado: a
+        // referência dele nunca chegou ao decodificador.
+        hub.send_video_layer(hi_p.clone(), 200, false, Layer::High, 1);
+        assert!(
+            drain_video(&rx).is_empty(),
+            "P pós-cancelamento sem IDR não pode passar"
+        );
+        assert!(kf.load(Relaxed), "barreira marca reaquisição");
+        // IDR sem SPS/PPS tampouco reabre.
+        let bare_idr: Arc<[u8]> = Arc::from([0, 0, 0, 1, 0x65, 72].as_slice());
+        hub.send_video_layer(bare_idr, 300, true, Layer::High, 1);
+        assert!(drain_video(&rx).is_empty(), "headerless não reabre");
+        assert_eq!(
+            info.lock().unwrap().layer.as_deref(),
+            Some("baixa"),
+            "label só muda quando o AU decodificável é roteado"
+        );
+        // IDR+SPS/PPS da alta: reabre a cadeia e publica "alta".
+        q.store(0, Relaxed);
+        let hi_dec = au_bytes(73, true);
+        hub.send_video_layer(hi_dec.clone(), 400, true, Layer::High, 1);
+        assert_eq!(drain_video(&rx), vec![hi_dec.to_vec()]);
+        assert_eq!(info.lock().unwrap().layer.as_deref(), Some("alta"));
+        q.store(0, Relaxed);
+        hub.send_video_layer(hi_p.clone(), 500, false, Layer::High, 1);
+        assert_eq!(
+            drain_video(&rx),
+            vec![hi_p.to_vec()],
+            "cadeia recuperada: P seguinte flui"
+        );
+    }
+
+    /// Achado R1-5: dois pedidos de IDR da mesma camada separados por
+    /// uma emissão (< 1 s) -- o segundo (de outro peer) NÃO pode ser
+    /// engolido por um dedupe do hub antes do `IdrGate`: ele entra
+    /// como força pendente no gate e sai 1 s após a emissão anterior,
+    /// sem a espera extra do throttle de recuperação reancorado.
+    #[test]
+    fn hub_forwards_second_idr_request_after_emission_to_idr_gate() {
+        use crate::media::encoder::IdrGate;
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        let gate: Arc<Mutex<IdrGate>> = Arc::new(Mutex::new(IdrGate::new()));
+        let gate_cb = gate.clone();
+        hub.set_on_keyframe_layer(Arc::new(move |_layer: Layer| {
+            gate_cb.lock().unwrap().request();
+        }));
+        // Peer A pede em t=0; o encoder emite o IDR em t=40 ms.
+        assert!(hub.request_layer_keyframe(Layer::Low));
+        {
+            let mut g = gate.lock().unwrap();
+            assert!(g.poll(0), "primeira força aprovada");
+            g.note_emitted(40, true);
+        }
+        // Peer B pede a mesma camada em t=200 ms: encaminhado ao gate
+        // (o dedupe antigo retornava false aqui e o pedido se perdia).
+        assert!(
+            hub.request_layer_keyframe(Layer::Low),
+            "pedido pós-emissão deve alcançar o IdrGate"
+        );
+        let mut g = gate.lock().unwrap();
+        assert!(!g.poll(200), "janela de 1 s da emissão ainda fechada");
+        assert!(!g.poll(1_039));
+        assert!(
+            g.poll(1_040),
+            "força pendente do peer B sai 1 s após a emissão em t=40"
+        );
+    }
+
     #[test]
     fn hub_single_layer_fallback_forces_sole_output_and_dedupes_idr() {
         let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
@@ -4313,16 +4992,21 @@ mod tests {
             vec![Layer::Low],
             "IDR da camada única"
         );
-        // Dedupe por camada dentro da janela de 1 s.
+        // Sem dedupe no hub: todo pedido é encaminhado ao IdrGate do
+        // encoder (único ponto de coalescência/limite); repetido e
+        // outra camada passam.
         assert!(
-            !hub.request_layer_keyframe(Layer::Low),
-            "repetido suprimido"
+            hub.request_layer_keyframe(Layer::Low),
+            "repetido encaminhado ao gate"
         );
         assert!(
             hub.request_layer_keyframe(Layer::High),
             "outra camada passa"
         );
-        assert_eq!(*seen.lock().unwrap(), vec![Layer::Low, Layer::High]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Layer::Low, Layer::Low, Layer::High]
+        );
         // Saída única: alta decodificável nem chega; baixa só no AU alvo.
         hub.send_video_layer(au_bytes(21, true), 500, true, Layer::High, 0);
         hub.send_video_layer(au_bytes(22, false), 500, false, Layer::Low, 0);

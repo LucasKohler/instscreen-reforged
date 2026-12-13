@@ -7,7 +7,9 @@ use crate::relay::{
     Cipher, RelayConfig, mqtt_connect, mqtt_next, mqtt_parse_publish, mqtt_publish, mqtt_subscribe,
     new_viewer_id, topic_tag_v2, utc_day,
 };
-use crate::rtc::{self, Hub, admission, has_name, shed_video_frame, target_kbps};
+use crate::rtc::{
+    self, Hub, admission, has_name, peer_stats_shows_recent_feedback, shed_video_frame, target_kbps,
+};
 use crate::session::{Room, next_encoder_bitrate};
 use crate::stun;
 use crate::viewer::{
@@ -378,6 +380,33 @@ proptest! {
                 prop_assert!(!awaiting_kf);
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // R1-1 (1.2): evidência de feedback recente em PeerStats é apenas a
+    // presença de `egress_loss_fraction` (Some, inclusive 0.0). `bwe_tx`
+    // alto (estimativa retida/preset) e RTT retido, sem loss presente,
+    // nunca demonstram feedback -- a property varia os três campos.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn prop_peer_stats_feedback_evidence_is_loss_presence_only(
+        loss in proptest::option::of(0.0f32..=1.0),
+        bwe_kbps in 0u64..=1_000_000,
+        rtt_ms in proptest::option::of(0u64..=10_000),
+    ) {
+        let stats = str0m::stats::PeerStats {
+            peer_bytes_rx: 0,
+            peer_bytes_tx: 0,
+            bytes_rx: 0,
+            bytes_tx: 0,
+            timestamp: std::time::Instant::now(),
+            bwe_tx: Some(str0m::bwe::Bitrate::kbps(bwe_kbps)),
+            egress_loss_fraction: loss,
+            ingress_loss_fraction: None,
+            rtt: rtt_ms.map(std::time::Duration::from_millis),
+            selected_candidate_pair: None,
+        };
+        prop_assert_eq!(peer_stats_shows_recent_feedback(&stats), loss.is_some());
     }
 
     // -------------------------------------------------------------------------

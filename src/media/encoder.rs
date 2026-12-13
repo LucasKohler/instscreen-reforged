@@ -536,7 +536,12 @@ impl IdrGate {
     }
 
     /// One viewer/preview asking for a keyframe. Bursts coalesce: this only
-    /// marks a pending request, however many times it is called.
+    /// marks a pending request, however many times it is called. Callers
+    /// must forward EVERY ask here, even inside the 1 s window: this
+    /// pending flag is the coalescing point, and an ask forwarded after
+    /// the previous IDR was already emitted becomes the guaranteed
+    /// future IDR -- dropping it upstream (a hub-side dedupe) would
+    /// leave that requester with no IDR coming at all.
     pub fn request(&mut self) {
         self.pending = true;
     }
@@ -767,6 +772,22 @@ mod tests {
         g.request();
         assert!(!g.poll(2_099));
         assert!(g.poll(2_100));
+    }
+
+    #[test]
+    fn idr_second_request_after_emission_coalesces_into_pending_force() {
+        // Peer A pede em t=0 e o IDR sai em t=40 ms; peer B pede em
+        // t=200 ms (janela ainda fechada). O segundo pedido é anotado
+        // aqui e sai exatamente 1 s após a EMISSÃO -- não 1 s após o
+        // pedido, nem perdido para um dedupe a montante.
+        let mut g = IdrGate::new();
+        g.request();
+        assert!(g.poll(0), "primeira força aprovada");
+        g.note_emitted(40, true);
+        g.request();
+        assert!(!g.poll(200), "segundo pedido fica pendente na janela");
+        assert!(!g.poll(1_039));
+        assert!(g.poll(1_040), "1 s após a emissão em t=40");
     }
 
     #[test]
