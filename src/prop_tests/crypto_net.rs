@@ -3,12 +3,14 @@
 use proptest::prelude::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use crate::media::encoder::Layer;
 use crate::relay::{
     Cipher, RelayConfig, mqtt_connect, mqtt_next, mqtt_parse_publish, mqtt_publish, mqtt_subscribe,
     new_viewer_id, topic_tag_v2, utc_day,
 };
 use crate::rtc::{
-    self, Hub, admission, has_name, peer_stats_shows_recent_feedback, shed_video_frame, target_kbps,
+    self, Hub, LayerRates, admission, choose_layer, has_name, peer_stats_shows_recent_feedback,
+    shed_video_frame, target_kbps, upload_budget_kbps,
 };
 use crate::session::{Room, next_encoder_bitrate};
 use crate::stun;
@@ -279,37 +281,101 @@ proptest! {
     }
 
     // -------------------------------------------------------------------------
-    // Commit 73fa3d2: rtc::target_kbps & admission overflow / low-preset floor / monotonicity
+    // 1.3: rtc budget/target/admission -- 70% of known upload, summed
+    // layer rates, no equal division (contract changed from 73fa3d2).
     // -------------------------------------------------------------------------
     #[test]
-    fn prop_rtc_target_kbps_and_admission_invariants(
-        preset in 100u32..=50_000,
-        bwes in prop::collection::vec(prop::option::of(1u32..=100_000), 0..10),
-        extra_bwe in 1u32..=100_000,
+    fn prop_rtc_budget_target_and_admission_invariants(
+        ceiling in 100u32..=50_000,
         upload in any::<u32>(),
-        n in 0usize..=20,
+        high in prop::option::of(1u32..=50_000),
+        low in prop::option::of(1u32..=50_000),
+        used in 0u64..=200_000,
+        extra_used in 0u64..=200_000,
+        active in 0usize..=20,
         max in 1usize..=20,
     ) {
-        let floor = (rtc::MIN_KBPS / 2).min(preset);
-        let t = target_kbps(preset, &bwes, upload, n);
-        prop_assert!(t >= floor);
-        prop_assert!(t <= preset);
-
-        // Adding another BWE constraint never increases target_kbps.
-        let mut bwes2 = bwes.clone();
-        bwes2.push(Some(extra_bwe));
-        prop_assert!(target_kbps(preset, &bwes2, upload, n) <= t);
-
-        // Increasing viewer count n never increases target_kbps (when n > 0).
-        if n > 0 {
-            prop_assert!(target_kbps(preset, &bwes, upload, n + 1) <= t);
+        // Budget: exact 70% floor in u64, 0 only when upload unknown;
+        // never panics/overflows even at upload == u32::MAX.
+        let budget = upload_budget_kbps(upload);
+        if upload == 0 {
+            prop_assert_eq!(budget, 0);
+        } else {
+            prop_assert_eq!(budget, u64::from(upload) * 7 / 10);
         }
 
-        // admission never panics/overflows even at upload == u32::MAX.
-        let adm = admission(n, max, upload);
-        let expected_full = n >= max
-            || (upload > 0 && (upload as u64 * 7 / 10 / (n as u64 + 1)) < rtc::MIN_KBPS as u64);
-        prop_assert_eq!(adm.is_some(), expected_full);
+        // Target: nominal ceiling capped by the TOTAL budget (no /n),
+        // floored at min(MIN_KBPS/2, ceiling); unknown upload = ceiling.
+        let floor = (rtc::MIN_KBPS / 2).min(ceiling);
+        let t = target_kbps(ceiling, upload);
+        prop_assert!(t >= floor);
+        prop_assert!(t <= ceiling.max(floor));
+        if upload == 0 {
+            prop_assert_eq!(t, ceiling);
+        } else if (budget as u32) >= ceiling {
+            prop_assert_eq!(t, ceiling);
+        }
+
+        // Admission choice: only layers that really exist; known upload
+        // fits within the exact remaining budget (High preferred);
+        // unknown upload takes Low when available, else the sole layer.
+        let rates = LayerRates {
+            high_kbps: high,
+            low_kbps: low,
+        };
+        let choice = choose_layer(upload, used, rates);
+        match (upload, choice) {
+            (_, None) => {
+                if upload == 0 {
+                    prop_assert!(high.is_none() && low.is_none());
+                } else {
+                    // Refusal is exact: no available layer fits.
+                    for rate in [high, low].into_iter().flatten() {
+                        prop_assert!(u64::from(rate) > budget.saturating_sub(used));
+                    }
+                }
+            }
+            (_, Some(layer)) => {
+                let rate = rates.kbps(layer);
+                prop_assert!(rate.is_some());
+                if upload == 0 {
+                    prop_assert_eq!(
+                        layer,
+                        if low.is_some() { Layer::Low } else { Layer::High }
+                    );
+                } else {
+                    prop_assert!(used + u64::from(rate.unwrap()) <= budget);
+                    // High preference: Low is only chosen when High is
+                    // absent or does not fit the remaining budget.
+                    if layer == Layer::Low
+                        && let Some(h) = high
+                    {
+                        prop_assert!(u64::from(h) > budget.saturating_sub(used));
+                    }
+                }
+            }
+        }
+
+        // Monotonicity in accounted kbps: spending more never upgrades
+        // the choice (Low -> High) nor turns a refusal into admission.
+        let choice2 = choose_layer(upload, used.saturating_add(extra_used), rates);
+        if choice == Some(Layer::Low) {
+            prop_assert!(choice2 != Some(Layer::High));
+        }
+        if choice2 == Some(Layer::High) {
+            prop_assert_eq!(choice, Some(Layer::High));
+        }
+        if choice.is_none() && upload > 0 {
+            prop_assert_eq!(choice2, None);
+        }
+
+        // admission(): full-room gate first, budget refusal second.
+        let adm = admission(active, max, upload, used, rates);
+        if active >= max {
+            prop_assert!(adm.is_err());
+        } else {
+            prop_assert_eq!(adm.ok(), choice);
+        }
     }
 
     // -------------------------------------------------------------------------

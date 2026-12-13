@@ -8,7 +8,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 - [x] 1.1 [worker] ALVOS — `encoder.rs`, `pipeline.rs`, `session.rs`, `media/` e gêmeos. Derivar 1080p60 e 720p30 da mesma captura e oferecer fallback em software de 720p30 quando faltar encoder de GPU. Verificar resoluções/fps e estado consumido pela tela 1.2. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 - [x] 1.2 [worker] ALVOS — `rtc.rs`, `signal.rs`, `session.rs` e `viewer.rs`. Ativar estimativa TWCC, pacer e NACK/RTX; selecionar a camada por peer e trocar no quadro-chave preservando dedupe e descarte por peer. Testar queda de banda isolada. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
-- [ ] 1.3 [worker] ALVOS — `rtc.rs`, `session.rs` e `stats.rs`. Aplicar orçamento de ~70% do upload e colocar novo peer em 720p30 quando só houver capacidade para a baixa. Testar que sessões existentes mantêm a camada. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [x] 1.3 [worker] ALVOS — `rtc.rs`, `session.rs` e `stats.rs`. Aplicar orçamento de ~70% do upload e colocar novo peer em 720p30 quando só houver capacidade para a baixa. Testar que sessões existentes mantêm a camada. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 - [ ] 1.4 [worker] ALVOS — `viewer.rs`, `stats.rs` e decoders gêmeos. Medir tempo de decode, pedir baixa acima do orçamento aproximado de 14 ms/quadro e recuperar com folga/histerese acordadas. Testar com carga e sem oscilar. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 
 ## 2. Aceite de rede e hardware

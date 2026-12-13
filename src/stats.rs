@@ -36,6 +36,11 @@ pub struct Snapshot {
     pub ram_mb: f64,
     pub peers: usize,
     pub target_kbps: u32,
+    /// 70% of the known session upload (`0` = upload unknown).
+    pub upload_budget_kbps: u32,
+    /// kbps accounted against the budget at sample time: registered
+    /// peers at their layer rates plus in-flight offer reservations.
+    pub accounted_kbps: u32,
 }
 
 pub(crate) const MAX_ENCODE_SAMPLES: usize = 4096;
@@ -194,7 +199,7 @@ impl Sampler {
                 let mut f = File::create(p)?;
                 writeln!(
                     f,
-                    "t_s,fps_captured,fps_encoded,dropped_total,encode_ms_p50,encode_ms_p99,kbps,target_kbps,cpu_pct,ram_mb,peers"
+                    "t_s,fps_captured,fps_encoded,dropped_total,encode_ms_p50,encode_ms_p99,kbps,target_kbps,cpu_pct,ram_mb,peers,upload_budget_kbps,accounted_kbps"
                 )?;
                 Some(f)
             }
@@ -217,6 +222,21 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, s: &Stats, dropped: u64, peers: usize, target_kbps: u32) -> Snapshot {
+        self.sample_with_budget(s, dropped, peers, target_kbps, 0, 0)
+    }
+
+    /// [`Sampler::sample`] plus the hub's admission budget snapshot
+    /// (70% upload budget and accounted kbps); `sample` keeps the
+    /// bench/no-hub callers at zero budget.
+    pub fn sample_with_budget(
+        &mut self,
+        s: &Stats,
+        dropped: u64,
+        peers: usize,
+        target_kbps: u32,
+        upload_budget_kbps: u32,
+        accounted_kbps: u32,
+    ) -> Snapshot {
         let now = Instant::now();
         let dt = now.duration_since(self.last_t).as_secs_f64().max(1e-3);
         let cpu = process_cpu_100ns();
@@ -241,6 +261,8 @@ impl Sampler {
             ram_mb: ram_mb(),
             peers,
             target_kbps,
+            upload_budget_kbps,
+            accounted_kbps,
         };
         (
             self.last_t,
@@ -252,7 +274,7 @@ impl Sampler {
         if let Some(f) = &mut self.csv {
             let _ = writeln!(
                 f,
-                "{:.1},{:.1},{:.1},{},{:.2},{:.2},{:.0},{},{:.2},{:.1},{}",
+                "{:.1},{:.1},{:.1},{},{:.2},{:.2},{:.0},{},{:.2},{:.1},{},{},{}",
                 snap.t,
                 snap.fps_captured,
                 snap.fps_encoded,
@@ -263,7 +285,9 @@ impl Sampler {
                 snap.target_kbps,
                 snap.cpu_pct,
                 snap.ram_mb,
-                snap.peers
+                snap.peers,
+                snap.upload_budget_kbps,
+                snap.accounted_kbps
             );
         }
         *s.last.lock().unwrap() = snap.clone();
@@ -362,6 +386,21 @@ mod tests {
         );
         assert!(super::percentile_duration(&flat, 0.95) > Duration::ZERO);
         assert_eq!(super::percentile_duration(&[], 0.95), Duration::ZERO);
+    }
+
+    #[test]
+    fn sample_with_budget_carries_admission_budget_and_accounted() {
+        // Orçamento de admissão (70% do upload) e kbps contabilizados
+        // viajam no snapshot; o `sample` sem hub fica em zero.
+        let mut sampler = super::Sampler::new(None).unwrap();
+        let stats = super::Stats::default();
+        let snap = sampler.sample_with_budget(&stats, 0, 2, 9_000, 11_500, 11_500);
+        assert_eq!(snap.upload_budget_kbps, 11_500);
+        assert_eq!(snap.accounted_kbps, 11_500);
+        assert_eq!(snap.target_kbps, 9_000);
+        let plain = sampler.sample(&stats, 0, 0, 2_500);
+        assert_eq!(plain.upload_budget_kbps, 0);
+        assert_eq!(plain.accounted_kbps, 0);
     }
 
     #[test]

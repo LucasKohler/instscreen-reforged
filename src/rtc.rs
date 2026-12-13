@@ -21,7 +21,8 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig}
 
 use crate::media::h264::{SpsProfile, classify_sps_profile, parse_sps_profile, profile_level_id};
 
-/// Minimum per-viewer bitrate; below this a new viewer is refused (CP4, M4.7).
+/// Floor reference for the encoder target ceiling; admission itself
+/// refuses a viewer only when no available layer fits the budget.
 pub const MIN_KBPS: u32 = 1500;
 /// Cap queued video frames per peer (2 frames ≈ 33 ms at 60 fps) so latency never piles up.
 const MAX_QUEUED_VIDEO: usize = 2;
@@ -415,7 +416,7 @@ impl LayerRates {
         }
     }
 
-    fn kbps(self, layer: Layer) -> Option<u32> {
+    pub(crate) fn kbps(self, layer: Layer) -> Option<u32> {
         match layer {
             Layer::High => self.high_kbps,
             Layer::Low => self.low_kbps,
@@ -546,6 +547,14 @@ struct LayerSelector {
     /// is actually enqueued (`commit_admit` clears this); freeing
     /// queue space alone does not reopen the gate.
     awaiting_decodable: bool,
+    /// TWCC proof complete (10 s at >=125% of high): a promotion is
+    /// due but NOT begun. The hub may begin it (`begin_switch`) only
+    /// when the 70% upload budget also fits the increase, atomically
+    /// under the peers lock (see `Hub::try_promote`); until then this
+    /// peer stays on Low and keeps probing. Cleared when the proof
+    /// is lost (sample expiry/invalidation, estimate below headroom,
+    /// high layer gone) or when the switch begins.
+    promotion_ready: bool,
 }
 
 impl LayerSelector {
@@ -565,6 +574,61 @@ impl LayerSelector {
             last_estimate_kbps: None,
             twcc_capable: false,
             awaiting_decodable: false,
+            promotion_ready: false,
+        }
+    }
+
+    /// Selector starting on `layer` (admission choice): current and
+    /// pending are that layer, so the first AU admitted is its
+    /// decodable one. A layer that does not exist in `rates` falls
+    /// back to the preferred layer (admission only chooses layers
+    /// present in `rates`, so this is just belt-and-braces).
+    fn new_on(rates: LayerRates, layer: Layer) -> Self {
+        let mut s = Self::new(rates);
+        if rates.contains(layer) {
+            s.current = layer;
+            s.pending = Some(layer);
+        }
+        s
+    }
+
+    /// (Re)start this not-yet-streaming peer on `layer` at fresh
+    /// `rates`: the admission revalidation at insertion point. No AU
+    /// has been routed to this peer yet, so producer/evidence state
+    /// resets cleanly and the first decodable AU of `layer` opens
+    /// the stream.
+    fn set_initial_layer(&mut self, rates: LayerRates, layer: Layer) {
+        self.rates = rates;
+        self.current = layer;
+        self.pending = Some(layer);
+        self.pending_producer = None;
+        self.current_producer = None;
+        self.below_since = None;
+        self.headroom_since = None;
+        self.promotion_ready = false;
+        self.awaiting_decodable = false;
+    }
+
+    /// Bitrate (kbps) this peer contributes to the upload budget
+    /// right now: a pending promotion already counts the high rate
+    /// (the increase is reserved before the IDR is requested, so no
+    /// concurrent admission/promotion can spend it), while a pending
+    /// demotion keeps counting the layer still in use until the
+    /// drop is confirmed at its decodable AU. Encoding both layers
+    /// is not network traffic: only the layer routed to this one
+    /// receiver counts, once.
+    fn accounted_kbps(&self) -> u32 {
+        match self.pending {
+            Some(Layer::High) if self.current == Layer::Low => self
+                .rates
+                .kbps(Layer::High)
+                .or_else(|| self.rates.kbps(self.current))
+                .unwrap_or(0),
+            _ => self
+                .rates
+                .kbps(self.current)
+                .or_else(|| self.rates.kbps(self.effective()))
+                .unwrap_or(0),
         }
     }
 
@@ -655,6 +719,7 @@ impl LayerSelector {
     fn invalidate_samples(&mut self) {
         self.below_since = None;
         self.headroom_since = None;
+        self.promotion_ready = false;
         self.last_evidence_ms = None;
         self.last_estimate_kbps = None;
     }
@@ -671,6 +736,7 @@ impl LayerSelector {
         if !self.sample_fresh(now_ms) {
             self.below_since = None;
             self.headroom_since = None;
+            self.promotion_ready = false;
         }
         self.last_evidence_ms = Some(now_ms);
         self.last_estimate_kbps = Some(estimate_kbps);
@@ -781,6 +847,9 @@ impl LayerSelector {
 
     fn evaluate(&mut self, now_ms: u64) -> Option<Layer> {
         if self.pending.is_some() || !self.sample_fresh(now_ms) {
+            if !self.sample_fresh(now_ms) {
+                self.promotion_ready = false;
+            }
             return None;
         }
         let estimate = self.last_estimate_kbps?;
@@ -807,10 +876,20 @@ impl LayerSelector {
                 if u64::from(estimate) * 100 >= u64::from(high) * LAYER_HEADROOM_PCT {
                     let since = *self.headroom_since.get_or_insert(now_ms);
                     if now_ms.saturating_sub(since) >= LAYER_UP_SUSTAIN_MS {
-                        return self.begin_switch(Layer::High);
+                        // TWCC proof complete: mark the promotion due
+                        // (edge return, once) WITHOUT beginning it. The
+                        // hub begins the switch only when the upload
+                        // budget fits the increase (`Hub::try_promote`,
+                        // under the peers lock); until then the peer
+                        // stays on Low, keeps probing, and the tick
+                        // retries authorization whenever budget frees.
+                        let edge = !self.promotion_ready;
+                        self.promotion_ready = true;
+                        return edge.then_some(Layer::High);
                     }
                 } else {
                     self.headroom_since = None;
+                    self.promotion_ready = false;
                 }
                 None
             }
@@ -825,6 +904,7 @@ impl LayerSelector {
         self.pending_producer = None;
         self.below_since = None;
         self.headroom_since = None;
+        self.promotion_ready = false;
         Some(target)
     }
 
@@ -851,7 +931,32 @@ impl LayerSelector {
     /// once the decodable recovery AU lands, the next AU of a
     /// different producer is gated at routing time as usual.
     fn set_rates(&mut self, rates: LayerRates) -> Option<Layer> {
+        let previous_high = self.rates.high_kbps;
         self.rates = rates;
+        // A higher high rate raises the promotion threshold (125% of
+        // it): any headroom window/proof accumulated against the
+        // previous threshold no longer proves the new one -- clear
+        // `headroom_since`/`promotion_ready` BEFORE the early return
+        // below (this peer may sit on Low, whose effective layer
+        // still exists) and before a `try_promote` racing this update
+        // can authorize on the stale proof. The sample itself is
+        // retained (`last_estimate_kbps`/`last_evidence_ms`): the
+        // next evaluation can start a NEW window for the new
+        // threshold at that moment, without crediting the time
+        // already spent towards the old one. A decrease needs no
+        // invalidation (the old proof was stricter), and an unchanged
+        // rate (the control loop's repeated updates) clears nothing.
+        let high_increased = rates
+            .high_kbps
+            .is_some_and(|new| previous_high.is_none_or(|old| new > old));
+        if high_increased {
+            self.headroom_since = None;
+            self.promotion_ready = false;
+        }
+        if !self.rates.contains(Layer::High) {
+            // Without a high layer no promotion can be due.
+            self.promotion_ready = false;
+        }
         if self.rates.contains(self.effective()) {
             return None;
         }
@@ -1032,12 +1137,30 @@ impl OfferRoute {
     }
 }
 
+/// One in-flight admission's budget reservation: peer `id` is being
+/// negotiated (STUN/SDP) onto `layer` at `kbps`, counted against the
+/// 70% upload budget from reservation until the peer registers
+/// (conversion under the peers lock) or the reservation is released
+/// (negotiation failure, ejection at revalidation, spawn failure).
+#[derive(Clone, Copy, Debug)]
+struct Reservation {
+    id: u64,
+    layer: Layer,
+    kbps: u32,
+}
+
 pub struct Hub {
     peers: Mutex<Vec<Peer>>,
+    /// In-flight admissions (`accept_offer` between slot reservation
+    /// and registration). Lock order hub-wide: `peers` ->
+    /// `reservations` -> `layers` -> `layer_sel` -> `info`; the
+    /// reservations lock is only ever taken under `peers` (or alone
+    /// as a leaf on guard drop), so admission, insertion conversion
+    /// and promotion authorization serialize on `peers` and can
+    /// never double-count or overrun the budget.
+    reservations: Mutex<Vec<Reservation>>,
     /// Lock-free peer count so 60 fps video and 50 Hz audio skip locking/allocating with 0 viewers.
     peer_count: AtomicUsize,
-    /// In-flight `accept_offer` calls (closes admission TOCTOU race during STUN gathering).
-    joining: AtomicUsize,
     /// Names kicked this session: refused on (auto-)reconnect.
     banned: Mutex<Vec<String>>,
     /// Private: only names the streamer accepted get in; the others wait in `pending`.
@@ -1060,8 +1183,8 @@ pub struct Hub {
     /// default from `Hub::new`. Lock order: `peers` before `layers`
     /// (peer registration and layer updates are serialized on `peers`,
     /// so a peer registering during STUN/SDP always snapshots the
-    /// layers its insertion is atomic with -- see `insert_peer` and
-    /// `set_available_layers`).
+    /// layers its insertion is atomic with -- see
+    /// `insert_peer_reserved` and `set_available_layers`).
     layers: Mutex<Vec<(Layer, u32)>>,
     qpc: QpcClock,
     /// First-image cohort state (see [`InitialIdrCoalescer`]).
@@ -1073,20 +1196,29 @@ pub(crate) fn has_name(list: &[String], name: &str) -> bool {
     list.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
-/// Slot reservation guard: releases the `joining` count, and (while the
-/// cohort registration is still armed) unregisters the peer from
-/// first-image coalescing. Armed at reservation; disarmed only when the
-/// peer thread actually spawns (its exit then owns the cleanup), so every
-/// early error return after reservation cancels both registrations.
+/// Slot reservation guard: releases the budget reservation, and
+/// (while the cohort registration is still armed) unregisters the
+/// peer from first-image coalescing. Armed at reservation; disarmed
+/// only when the peer thread actually spawns (its exit then owns the
+/// cleanup), so every early error return after reservation cancels
+/// both registrations. In-flight slots need no separate counter:
+/// the reservation record itself is counted, under the peers lock,
+/// alongside the registered peers.
 struct JoinGuard<'a> {
-    joining: &'a AtomicUsize,
     armed: bool,
     cohort: Option<(&'a Hub, u64)>,
 }
 impl Drop for JoinGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.joining.fetch_sub(1, Relaxed);
+            // Release the budget reservation too: every early error
+            // after slot reservation (bad SDP, socket/spawn failure,
+            // refused revalidation at insertion) frees the slot, the
+            // cohort registration AND the accounted kbps. Idempotent:
+            // insertion conversion already removed it on success.
+            if let Some((hub, id)) = self.cohort {
+                hub.release_reservation(id);
+            }
         }
         if let Some((hub, id)) = self.cohort {
             hub.initial_gone(id);
@@ -1103,8 +1235,8 @@ impl Hub {
     ) -> Arc<Self> {
         Arc::new(Self {
             peers: Mutex::new(Vec::new()),
+            reservations: Mutex::new(Vec::new()),
             peer_count: AtomicUsize::new(0),
-            joining: AtomicUsize::new(0),
             banned: Mutex::new(Vec::new()),
             private: Default::default(),
             allowed: Mutex::new(Vec::new()),
@@ -1212,6 +1344,12 @@ impl Hub {
     /// IDR is owed for (if the snapshot moved the selector) and the
     /// effective bitrate of that same snapshot, for resetting the new
     /// peer's initial BWE estimate atomically with registration.
+    ///
+    /// Test-only: production insertion always goes through
+    /// `insert_peer_reserved` with the reservation `accept_offer`
+    /// took before negotiation, so an unreserved insertion can
+    /// never spend budget (or a slot) nobody accounted for.
+    #[cfg(test)]
     fn insert_peer(&self, peer: Peer) -> (Option<Layer>, u32) {
         let mut peers = self.peers.lock().unwrap();
         let rates = Self::rates_from_slice(&self.layers.lock().unwrap());
@@ -1225,6 +1363,154 @@ impl Hub {
         peers.push(peer);
         self.peer_count.store(peers.len(), Relaxed);
         (retarget, effective_kbps)
+    }
+
+    /// Release one in-flight admission's budget reservation (guard
+    /// drop on early negotiation failure). Idempotent: conversion at
+    /// insertion already removed it.
+    fn release_reservation(&self, id: u64) {
+        self.reservations.lock().unwrap().retain(|r| r.id != id);
+    }
+
+    /// Convert a reservation into a registered peer, revalidating
+    /// availability and budget against the CURRENT upload and layer
+    /// rates (both may have changed during STUN/SDP: upload updated
+    /// by config/meter, runtime fallback removing a layer). Under
+    /// the peers+reservations locks the reservation is removed and
+    /// the peer inserted in the same critical section, so concurrent
+    /// admissions/promotions see exactly one of them counted --
+    /// never both, never neither. When the reserved layer vanished
+    /// or no longer fits, the peer is admitted on the layer that
+    /// does fit now (retarget returned for its IDR); when not even
+    /// the smallest available layer fits (or the room filled/
+    /// shrank), insertion is refused and the reservation stays
+    /// released. Returns the retarget IDR owed (if the layer moved)
+    /// and the inserted layer's rate (for the BWE reset).
+    fn insert_peer_reserved(&self, peer: Peer, id: u64) -> Result<(Option<Layer>, u32), String> {
+        let mut peers = self.peers.lock().unwrap();
+        let mut reservations = self.reservations.lock().unwrap();
+        let Some(pos) = reservations.iter().position(|r| r.id == id) else {
+            // No reservation: refuse WITHOUT inserting -- the peer
+            // holds no reserved slot/budget, so registering it here
+            // would silently desync `peer_count`/accounted kbps
+            // from every admission decision. Production always
+            // arrives with the reservation taken in `accept_offer`.
+            return Err("Admissão sem reserva orçamentária recusada.".into());
+        };
+        let reserved = reservations.remove(pos);
+        let rates = Self::rates_from_slice(&self.layers.lock().unwrap());
+        let upload = *self.upload_kbps.lock().unwrap();
+        let max = *self.max_peers.lock().unwrap();
+        if peers.len() >= max {
+            return Err(format!("A sala está cheia ({max} viewers)."));
+        }
+        let used = accounted_total(&peers, &reservations);
+        let Some(chosen) = choose_layer(upload, used, rates) else {
+            return Err("O upload de quem transmite não comporta mais um viewer.".into());
+        };
+        let chosen_kbps = rates.kbps(chosen).unwrap_or(0);
+        let retarget = {
+            let mut sel = peer.layer_sel.lock().unwrap();
+            let before = sel.effective();
+            sel.set_initial_layer(rates, chosen);
+            peer.info.lock().unwrap().layer = Some(chosen.name().into());
+            (chosen != reserved.layer || before != chosen).then_some(chosen)
+        };
+        peers.push(peer);
+        self.peer_count.store(peers.len(), Relaxed);
+        Ok((retarget, chosen_kbps))
+    }
+
+    /// Authorize a TWCC-proven promotion (`promotion_ready`) against
+    /// the upload budget, atomically with admissions and other
+    /// promotions: everything runs under the `peers` lock, the same
+    /// serialization point as reservation/conversion and routing
+    /// commits, so two promotions (or a promotion and a new offer)
+    /// can never spend the same saldo. Lock order peers ->
+    /// reservations -> layer_sel matches every other path; the
+    /// selector lock is only taken after the budget locks, never
+    /// the reverse. On success the switch is begun BEFORE the
+    /// caller requests the IDR and the peer's accounted rate
+    /// becomes the high rate at once (reserved), until the decodable
+    /// AU confirms it. Unknown upload (`0`) never promotes: a
+    /// measured budget must fit the increase on top of the 1.2 TWCC
+    /// proof. Returns `Some(High)` when begun.
+    ///
+    /// `now_ms` supplies the selector's caller clock and is only
+    /// evaluated here, after every lock above is held: the proof is
+    /// revalidated (sample freshness + estimate still >= 125% of the
+    /// CURRENT high rate) at this atomic point, so a tick that read
+    /// `promotion_ready` earlier cannot authorize on a sample that
+    /// went stale -- or a threshold that rose (`set_rates` clears
+    /// the proof, and the threshold check catches anything it
+    /// missed) -- while this call waited on the peers lock. The
+    /// closure must be a leaf (a clock read, no hub locks).
+    fn try_promote(
+        &self,
+        peer_id: u64,
+        sel: &Arc<Mutex<LayerSelector>>,
+        now_ms: &dyn Fn() -> u64,
+    ) -> Option<Layer> {
+        let peers = self.peers.lock().unwrap();
+        let reservations = self.reservations.lock().unwrap();
+        let upload = *self.upload_kbps.lock().unwrap();
+        if upload == 0 {
+            return None;
+        }
+        let budget = upload_budget_kbps(upload);
+        // Accounted by everyone else (this peer's own current
+        // contribution is added under its selector lock below).
+        let mut others: u64 = reservations.iter().map(|r| u64::from(r.kbps)).sum();
+        let mut found = false;
+        for p in peers.iter() {
+            let is_target = {
+                let id = p.info.lock().unwrap().id;
+                id == peer_id && Arc::ptr_eq(&p.layer_sel, sel)
+            };
+            if is_target {
+                found = true;
+            } else {
+                others += u64::from(p.layer_sel.lock().unwrap().accounted_kbps());
+            }
+        }
+        if !found {
+            return None;
+        }
+        let mut sel = sel.lock().unwrap();
+        if !sel.promotion_ready || sel.pending.is_some() || sel.current != Layer::Low {
+            return None;
+        }
+        // Revalidate the proof under this lock, with the clock read
+        // only now: stale sample -> invalidate exactly like tick
+        // expiry; estimate below 125% of the current high (the rate
+        // rose after the proof) -> drop the window and the proof.
+        if !sel.sample_fresh(now_ms()) {
+            sel.invalidate_samples();
+            return None;
+        }
+        let high = sel.rates.high_kbps?;
+        let estimate = sel.last_estimate_kbps?;
+        if u64::from(estimate) * 100 < u64::from(high) * LAYER_HEADROOM_PCT {
+            sel.headroom_since = None;
+            sel.promotion_ready = false;
+            return None;
+        }
+        if others + u64::from(high) > budget {
+            return None;
+        }
+        sel.begin_switch(Layer::High)
+    }
+
+    /// `(budget_kbps, accounted_kbps)` for stats: the 70% budget
+    /// (`0` = unknown upload) and what is currently accounted
+    /// (registered peers + in-flight reservations).
+    pub(crate) fn budget_snapshot(&self) -> (u32, u32) {
+        let peers = self.peers.lock().unwrap();
+        let reservations = self.reservations.lock().unwrap();
+        let upload = *self.upload_kbps.lock().unwrap();
+        let budget = upload_budget_kbps(upload).min(u64::from(u32::MAX)) as u32;
+        let used = accounted_total(&peers, &reservations).min(u64::from(u32::MAX)) as u32;
+        (budget, used)
     }
 
     /// The session reports the layers the pipeline is really encoding
@@ -1241,7 +1527,7 @@ impl Hub {
         // the layers snapshot and apply it to every registered peer
         // while holding it, so a peer inserting concurrently either
         // lands before this update (and is retargeted here) or after
-        // it (and snapshots the new layers in `insert_peer`). No
+        // it (and snapshots the new layers in `insert_peer_reserved`). No
         // interleaving can strand a peer on a vanished layer. IDR
         // asks are collected (deduped per layer) and fired after the
         // locks drop, outside `peers`/`layers`/`layer_sel`.
@@ -1298,23 +1584,29 @@ impl Hub {
         true
     }
 
-    /// Bitrate the (high) encoder should use now (D6, D8).
+    /// Bitrate the (high) encoder should use now.
     ///
-    /// Per-viewer BWE deliberately does NOT feed this any more: the
-    /// slowest viewer's estimate must never drag the high layer's rate
-    /// down for everyone (1.2). Congestion now demotes only that peer
-    /// (see `LayerSelector` in `run_peer`); the global high rate is the
-    /// preset capped by the upload share alone. The free `target_kbps`
-    /// helper keeps its BWE-aware rule for its existing callers/tests;
-    /// this method passes it no estimates.
+    /// Per-viewer BWE deliberately does NOT feed this: the slowest
+    /// viewer's estimate must never drag the high layer's rate down
+    /// for everyone (1.2 demotes only that peer). Nor is the budget
+    /// divided equally among viewers any more (the pre-1.3 rule made
+    /// a viewer admitted on Low reduce the high peers' effective
+    /// rate): the ceiling is the nominal high layer rate (the
+    /// preset, which also lets the encoder recover after an upload
+    /// drop capped it), or the sole low layer's rate in a
+    /// single-layer session, capped by the TOTAL 70% upload budget.
+    /// Admission/promotion keep the summed layer rates within that
+    /// budget peer by peer (see `choose_layer`/`try_promote`), so
+    /// this global ceiling never needs a per-viewer share.
     pub fn target_kbps(&self) -> u32 {
-        let connected = self.peers().iter().filter(|p| p.connected).count();
-        target_kbps(
-            *self.preset_kbps.lock().unwrap(),
-            &[],
-            *self.upload_kbps.lock().unwrap(),
-            connected,
-        )
+        let preset = *self.preset_kbps.lock().unwrap();
+        let rates = self.layer_rates();
+        let ceiling = if rates.high_kbps.is_some() {
+            preset.max(1)
+        } else {
+            rates.effective_kbps(preset)
+        };
+        target_kbps(ceiling, *self.upload_kbps.lock().unwrap())
     }
 
     #[cfg(test)]
@@ -1530,29 +1822,47 @@ impl Hub {
         if has_name(&self.banned.lock().unwrap(), &clean) {
             bail!("Quem transmite removeu ou recusou você nesta transmissão.");
         }
-        // Atomically reserve a slot before slow STUN gathering so concurrent offers cannot exceed max_peers.
-        let (mut guard, id) = {
+        // Atomically reserve a slot AND its budget layer before slow
+        // STUN gathering, so concurrent offers cannot exceed
+        // max_peers or overspend the 70% upload budget. The choice
+        // accounts registered peers at their accounted rates plus
+        // every in-flight reservation, all under the peers lock.
+        let (mut guard, id, reserved_layer, _reserved_kbps) = {
             let peers = self.peers.lock().unwrap();
-            let active = peers.len() + self.joining.load(Relaxed);
-            if let Some(reason) = admission(
+            let mut reservations = self.reservations.lock().unwrap();
+            let rates = Self::rates_from_slice(&self.layers.lock().unwrap());
+            let active = peers.len() + reservations.len();
+            let used = accounted_total(&peers, &reservations);
+            let chosen = match admission(
                 active,
                 *self.max_peers.lock().unwrap(),
                 *self.upload_kbps.lock().unwrap(),
+                used,
+                rates,
             ) {
-                bail!(reason);
-            }
-            // Reserve the slot and register the joiner before releasing
-            // admission to the next offer. The guard rolls back both.
+                Ok(layer) => layer,
+                Err(reason) => bail!(reason),
+            };
+            let chosen_kbps = rates.kbps(chosen).unwrap_or(0);
+            // Reserve the slot and its kbps (the reservation record
+            // itself is the in-flight slot count) before releasing
+            // admission to the next offer. The guard rolls both
+            // back on any early error.
             let id = self.next_id.fetch_add(1, Relaxed);
+            reservations.push(Reservation {
+                id,
+                layer: chosen,
+                kbps: chosen_kbps,
+            });
             self.initial_admitted(id);
-            self.joining.fetch_add(1, Relaxed);
             (
                 JoinGuard {
-                    joining: &self.joining,
                     armed: true,
                     cohort: Some((self, id)),
                 },
                 id,
+                chosen,
+                chosen_kbps,
             )
         };
         let offer: SdpOffer = serde_json::from_str(offer_json).context("oferta SDP inválida")?;
@@ -1563,7 +1873,13 @@ impl Hub {
         // drive layer selection in `run_peer`, never the global rate.
         let preset_kbps = *self.preset_kbps.lock().unwrap();
         let rates = self.layer_rates();
-        let initial_kbps = rates.effective_kbps(preset_kbps);
+        // Start BWE/pacing at the RESERVED layer's rate: a peer
+        // admitted on Low must not probe from the high rate. If the
+        // layers moved since reservation, insertion revalidation
+        // resets the estimator to the inserted layer's rate.
+        let initial_kbps = rates
+            .kbps(reserved_layer)
+            .unwrap_or_else(|| rates.effective_kbps(preset_kbps));
         let mut rtc = host_rtc_config(initial_kbps).build(Instant::now());
 
         let sockets = gather_candidates(&mut rtc, route)?;
@@ -1573,11 +1889,11 @@ impl Hub {
             .map_err(|e| anyhow!("SDP: {e}"))?;
         let answer_json = serde_json::to_string(&answer)?;
 
-        let layer_sel = Arc::new(Mutex::new(LayerSelector::new(rates)));
+        let layer_sel = Arc::new(Mutex::new(LayerSelector::new_on(rates, reserved_layer)));
         let info = Arc::new(Mutex::new(PeerInfo {
             id,
             name: clean,
-            layer: Some(rates.preferred().name().into()),
+            layer: Some(reserved_layer.name().into()),
             ..Default::default()
         }));
         let queued_video = Arc::new(AtomicUsize::new(0));
@@ -1591,25 +1907,30 @@ impl Hub {
             })?;
         }
         // Register the peer before spawning so fast exit cleanup can
-        // never miss it. `insert_peer` snapshots the layers atomically
-        // with registration (serialized with `set_available_layers` on
-        // the `peers` lock), so a fallback landing during STUN/SDP
-        // retargets this peer instead of stranding it on a vanished
-        // layer. If the snapshot also moved the effective rate, reset
-        // the (not yet connected) BWE estimator to it: the build-time
-        // initial estimate must not survive a layers change.
-        let (retarget, fresh_kbps) = self.insert_peer(Peer {
-            tx,
-            info: info.clone(),
-            queued_video: queued_video.clone(),
-            needs_kf: needs_kf.clone(),
-            layer_sel: layer_sel.clone(),
-        });
-        {
-            guard.armed = false;
-            guard.cohort = None;
-            self.joining.fetch_sub(1, Relaxed);
-        }
+        // never miss it, converting the reservation atomically and
+        // revalidating layer availability + budget against the
+        // current upload/layers (a fallback or upload change during
+        // STUN/SDP retargets this peer onto a layer that exists and
+        // fits, or refuses it here -- the guard then releases the
+        // reservation and cohort registration). If the inserted
+        // layer's rate moved, reset the (not yet connected) BWE
+        // estimator to it: the build-time initial estimate must not
+        // survive a layers change.
+        let (retarget, fresh_kbps) = match self.insert_peer_reserved(
+            Peer {
+                tx,
+                info: info.clone(),
+                queued_video: queued_video.clone(),
+                needs_kf: needs_kf.clone(),
+                layer_sel: layer_sel.clone(),
+            },
+            id,
+        ) {
+            Ok(v) => v,
+            Err(reason) => bail!(reason),
+        };
+        guard.armed = false;
+        guard.cohort = None;
         if fresh_kbps != initial_kbps {
             rtc.bwe().reset(Bitrate::kbps(u64::from(fresh_kbps)));
         }
@@ -1814,28 +2135,97 @@ pub(crate) fn shed_video_frame(
     }
 }
 
-/// min(preset, worst connected peer's BWE, 70% of upload / N), never below min(MIN_KBPS/2, preset).
-pub fn target_kbps(preset: u32, bwes: &[Option<u32>], upload: u32, n: usize) -> u32 {
-    let floor = (MIN_KBPS / 2).min(preset);
-    let mut t = preset;
-    for b in bwes.iter().flatten() {
-        t = t.min((*b).max(floor));
+/// The 70% upload budget in kbps; `0` upload is unknown and has no
+/// known budget (`0` returned). Computed in u64: `u32::MAX * 7`
+/// cannot overflow, and the floor is applied once here so every
+/// consumer compares against the same exact budget.
+pub(crate) fn upload_budget_kbps(upload: u32) -> u64 {
+    if upload == 0 {
+        0
+    } else {
+        upload as u64 * 7 / 10
     }
-    if upload > 0 && n > 0 {
-        let cap = (upload as u64 * 7 / 10 / n as u64).min(u32::MAX as u64) as u32;
-        t = t.min(cap);
-    }
+}
+
+/// Encoder ceiling now: `ceiling` capped by the TOTAL 70% upload
+/// budget (never divided among viewers -- admission/promotion place
+/// each peer on a layer whose summed rates fit the budget, so a
+/// viewer admitted on Low must not drag the high layer's rate down),
+/// floored at `min(MIN_KBPS / 2, ceiling)`. Unknown upload (`0`)
+/// leaves the ceiling untouched.
+pub fn target_kbps(ceiling: u32, upload: u32) -> u32 {
+    let floor = (MIN_KBPS / 2).min(ceiling);
+    let cap = upload_budget_kbps(upload).min(u64::from(u32::MAX)) as u32;
+    let t = if upload > 0 {
+        ceiling.min(cap)
+    } else {
+        ceiling
+    };
     t.max(floor)
 }
 
-pub fn admission(n: usize, max: usize, upload: u32) -> Option<String> {
-    if n >= max {
-        return Some(format!("A sala está cheia ({max} viewers)."));
+/// Layer a new peer is admitted on, given the kbps already accounted
+/// (registered peers at their accounted layer rates plus in-flight
+/// reservations). Known upload: High when it fits the remaining
+/// budget exactly or better, else Low when it fits (existing peers
+/// keep their layer -- nothing is demoted or reduced to make room),
+/// else refused (`None`) when even the smallest available layer
+/// does not fit. Unknown upload (`0`): Low when a low layer really
+/// exists, otherwise the sole available layer (never a promised
+/// layer the session is not encoding). Availability is read from
+/// `rates`, so a single-layer (software fallback) session only ever
+/// admits onto that layer.
+pub(crate) fn choose_layer(upload: u32, used_kbps: u64, rates: LayerRates) -> Option<Layer> {
+    if upload == 0 {
+        return if rates.contains(Layer::Low) {
+            Some(Layer::Low)
+        } else if rates.contains(Layer::High) {
+            Some(Layer::High)
+        } else {
+            None
+        };
     }
-    if upload > 0 && (upload as u64 * 7 / 10 / (n as u64 + 1)) < MIN_KBPS as u64 {
-        return Some("O upload de quem transmite não comporta mais um viewer.".into());
+    let remaining = upload_budget_kbps(upload).saturating_sub(used_kbps);
+    for layer in [Layer::High, Layer::Low] {
+        if let Some(kbps) = rates.kbps(layer)
+            && u64::from(kbps) <= remaining
+        {
+            return Some(layer);
+        }
     }
     None
+}
+
+/// Admission gate for `accept_offer` (and its insertion-time
+/// revalidation): peer-count room first, then the budget layer
+/// choice. `Err` carries the refusal reason shown to the viewer.
+pub(crate) fn admission(
+    active: usize,
+    max: usize,
+    upload: u32,
+    used_kbps: u64,
+    rates: LayerRates,
+) -> Result<Layer, String> {
+    if active >= max {
+        return Err(format!("A sala está cheia ({max} viewers)."));
+    }
+    choose_layer(upload, used_kbps, rates)
+        .ok_or_else(|| "O upload de quem transmite não comporta mais um viewer.".to_string())
+}
+
+/// Total kbps accounted against the budget: every registered peer at
+/// its selector's accounted rate (pending promotion counts High,
+/// pending demotion still counts the layer in use -- see
+/// `LayerSelector::accounted_kbps`) plus every in-flight reservation.
+/// Callers hold the `peers` lock (and usually `reservations`), which
+/// serializes this against admission, insertion conversion and
+/// promotion authorization.
+fn accounted_total(peers: &[Peer], reservations: &[Reservation]) -> u64 {
+    peers
+        .iter()
+        .map(|p| u64::from(p.layer_sel.lock().unwrap().accounted_kbps()))
+        .sum::<u64>()
+        + reservations.iter().map(|r| u64::from(r.kbps)).sum::<u64>()
 }
 
 /// Local-only connection log for METRICS M2.1 (success rate in real use). No names, no IPs (N9).
@@ -2393,7 +2783,14 @@ fn run_peer(
                         // `layer_sel` guard drops at the `;`, before
                         // any `request_layer` callback below.
                         let target = layer_sel.lock().unwrap().on_bwe_kind(&kind, now_ms);
-                        if let Some(target) = target {
+                        // Only a demotion (switch already begun in
+                        // the selector) requests an IDR here. A
+                        // promotion target is only TWCC proof: the
+                        // tick block below asks the hub to authorize
+                        // it against the upload budget first.
+                        if let Some(target) = target
+                            && target == Layer::Low
+                        {
                             // Displayed layer is NOT set here: it is
                             // published by the hub when the target's
                             // decodable AU is actually routed
@@ -2436,7 +2833,9 @@ fn run_peer(
                                 .lock()
                                 .unwrap()
                                 .on_peer_stats_feedback(loss_fraction, now_ms);
-                            if let Some(target) = target {
+                            if let Some(target) = target
+                                && target == Layer::Low
+                            {
                                 request_layer(target);
                             }
                         }
@@ -2531,20 +2930,44 @@ fn run_peer(
         // never creates an allocation-probe edge and promotion
         // headroom is measured only by this peer's own probing (native
         // initial/exponential, periodic-ALR and stagnant clusters,
-        // gated by estimator cause), never assumed. The tick's switch
+        // gated by estimator cause), never assumed. The tick's demotion
         // (if any) is applied this pass after the selector lock drops;
-        // `set_bitrate` is called only on change (in str0m it
-        // re-baselines desired, and the range changes only when the
-        // encoded layers/rates do).
+        // a due promotion is begun only by the hub's budget gate below,
+        // then the range is read from the selector. `set_bitrate` is
+        // called only on change (in str0m it re-baselines desired, and
+        // the range changes only when the encoded layers/rates do).
         {
             let now_ms = started.elapsed().as_millis() as u64;
-            let mut sel = layer_sel.lock().unwrap();
-            let target = sel.tick(now_ms);
-            let range = sel.bwe_range();
-            drop(sel);
-            if let Some(target) = target {
-                request_layer(target);
+            let (target, promotion_ready) = {
+                let mut sel = layer_sel.lock().unwrap();
+                let target = sel.tick(now_ms);
+                let ready = sel.promotion_ready;
+                (target, ready)
+            };
+            if let Some(Layer::Low) = target {
+                request_layer(Layer::Low);
             }
+            // Promotion: TWCC proof alone never begins the switch.
+            // The hub reserves the increase against the 70% upload
+            // budget under the peers lock (atomically with new
+            // admissions and other promotions) and only then is the
+            // IDR requested. Denied (or unknown upload): stay on Low
+            // probing -- this tick retries on the next pass, so a
+            // peer leaving or upload rising promotes without any new
+            // TWCC edge. The selector lock is dropped before the hub
+            // locks, keeping the hub-wide lock order. The clock is
+            // handed over as a closure so `try_promote` revalidates
+            // freshness only after taking its locks -- a sample that
+            // went stale while waiting on the peers lock must not
+            // authorize (see `Hub::try_promote`).
+            let clock = || started.elapsed().as_millis() as u64;
+            if promotion_ready
+                && let Some(h) = hub.upgrade()
+                && h.try_promote(peer_id, &layer_sel, &clock) == Some(Layer::High)
+            {
+                request_layer(Layer::High);
+            }
+            let range = layer_sel.lock().unwrap().bwe_range();
             if let Some(range) = range
                 && applied_bwe_range != Some(range)
             {
@@ -2782,12 +3205,16 @@ mod tests {
 
     #[test]
     fn bitrate_rule() {
-        assert_eq!(target_kbps(6000, &[], 0, 0), 6000);
-        assert_eq!(target_kbps(6000, &[Some(9000), Some(3000)], 0, 2), 3000); // worst peer wins
-        assert_eq!(target_kbps(6000, &[None], 20000, 4), 3500); // 70% of 20 Mbps / 4
-        assert_eq!(target_kbps(6000, &[Some(100)], 0, 1), MIN_KBPS / 2); // floor
-        assert_eq!(target_kbps(400, &[Some(100)], 0, 1), 400); // custom preset below MIN_KBPS/2
-        assert_eq!(target_kbps(6000, &[None], 10_000_000, 1), 6000); // no u32 overflow on huge upload
+        // Teto global: nunca dividido por espectadores -- só o orçamento
+        // total de 70% do upload limita o teto nominal.
+        assert_eq!(target_kbps(6000, 0), 6000); // upload desconhecido: teto cheio
+        assert_eq!(target_kbps(6000, 20_000), 6000); // 14 Mbps de orçamento > teto
+        assert_eq!(target_kbps(6000, 8_000), 5_600); // 70% de 8 Mbps, exato
+        assert_eq!(target_kbps(6000, 1_000), MIN_KBPS / 2); // piso (orçamento 700 < 750)
+        assert_eq!(target_kbps(400, 100), 400); // teto customizado abaixo do piso cheio
+        assert_eq!(target_kbps(6000, 10_000_000), 6000); // sem overflow de u32
+        assert_eq!(upload_budget_kbps(0), 0);
+        assert_eq!(upload_budget_kbps(u32::MAX), u64::from(u32::MAX) * 7 / 10);
     }
     #[test]
     fn transportable_score_uses_full_sps_classification() {
@@ -2968,10 +3395,49 @@ mod tests {
 
     #[test]
     fn admission_rule() {
-        assert!(admission(5, 5, 0).is_some());
-        assert!(admission(2, 5, 0).is_none());
-        assert!(admission(3, 5, 8000).is_some()); // 5.6 Mbps / 4 = 1.4 < 1.5
-        assert!(admission(2, 5, 8000).is_none()); // 5.6 / 3 = 1.87
+        // Sala cheia primeiro, orçamento depois (taxas 9_000/2_500).
+        assert_eq!(
+            admission(5, 5, 0, 0, both_rates()),
+            Err("A sala está cheia (5 viewers).".to_string())
+        );
+        // Upload desconhecido: baixa dentro do limite de peers.
+        assert_eq!(admission(2, 5, 0, 0, both_rates()), Ok(Layer::Low));
+        // Conhecido com folga para a alta: alta.
+        assert_eq!(admission(0, 5, 20_000, 0, both_rates()), Ok(Layer::High));
+        // Restante só para a baixa (5_600: 9_000 não cabe, 2_500 cabe).
+        assert_eq!(admission(0, 5, 8_000, 0, both_rates()), Ok(Layer::Low));
+        // Restante abaixo da menor camada: recusa.
+        assert!(admission(0, 5, 3_000, 0, both_rates()).is_err()); // orçamento 2_100
+        // Limites exatos de 70%: orçamento = usado + taxa, sem folga.
+        assert_eq!(
+            choose_layer(16_429, 9_000, both_rates()),
+            Some(Layer::Low),
+            "orçamento 11_500 = 9_000 + 2_500 exato"
+        );
+        assert_eq!(
+            choose_layer(16_428, 9_000, both_rates()),
+            None,
+            "1 kbps abaixo"
+        );
+        assert_eq!(choose_layer(12_858, 0, both_rates()), Some(Layer::High)); // 12_858*7/10 = 9_000 exato
+        // Camada única: disponibilidade real, nunca camada inexistente.
+        let low_only = LayerRates {
+            high_kbps: None,
+            low_kbps: Some(2_500),
+        };
+        assert_eq!(
+            choose_layer(0, 999_999, low_only),
+            Some(Layer::Low),
+            "desconhecido: limite de peers, não de orçamento"
+        );
+        let high_only = LayerRates {
+            high_kbps: Some(9_000),
+            low_kbps: None,
+        };
+        assert_eq!(choose_layer(0, 0, high_only), Some(Layer::High));
+        assert_eq!(choose_layer(10_000, 0, high_only), None); // 7_000 < 9_000: sem baixa para cair
+        assert_eq!(choose_layer(3_571, 0, low_only), None); // orçamento 2_499 < 2_500
+        assert_eq!(choose_layer(3_572, 0, low_only), Some(Layer::Low)); // orçamento 2_500 exato
     }
     #[test]
     fn names() {
@@ -4630,6 +5096,48 @@ mod tests {
         (rx, queued_video, needs_kf, info)
     }
 
+    /// Unregistered peer for insertion tests (mirrors the Peer
+    /// `accept_offer` builds before `insert_peer_reserved`).
+    fn bare_peer(id: u64, sel: LayerSelector) -> (Peer, Receiver<Msg>, Arc<Mutex<PeerInfo>>) {
+        let (tx, rx) = channel();
+        let info = Arc::new(Mutex::new(PeerInfo {
+            id,
+            layer: Some(sel.effective().name().into()),
+            ..Default::default()
+        }));
+        (
+            Peer {
+                tx,
+                info: info.clone(),
+                queued_video: Arc::new(AtomicUsize::new(0)),
+                needs_kf: Arc::new(AtomicBool::new(false)),
+                layer_sel: Arc::new(Mutex::new(sel)),
+            },
+            rx,
+            info,
+        )
+    }
+
+    fn accounted(hub: &Hub) -> u32 {
+        hub.budget_snapshot().1
+    }
+
+    /// Drive a registered peer's selector to TWCC-ready (10 s at
+    /// >=125% of high) on the real measurable path.
+    fn make_promotion_ready(hub: &Hub, idx: usize) {
+        let sel_arc = hub.peers.lock().unwrap()[idx].layer_sel.clone();
+        let mut sel = sel_arc.lock().unwrap();
+        assert_eq!(measurable(&mut sel, 12_000, 0), None);
+        assert_eq!(measurable(&mut sel, 12_000, 5_000), None);
+        assert_eq!(measurable(&mut sel, 12_000, 10_000), Some(Layer::High));
+        assert!(sel.promotion_ready, "prova TWCC completa");
+        assert_eq!(
+            sel.effective(),
+            Layer::Low,
+            "prova não começa a troca sozinha"
+        );
+    }
+
     fn drain_video(rx: &Receiver<Msg>) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         while let Ok(msg) = rx.try_recv() {
@@ -5294,9 +5802,327 @@ mod tests {
         *hub.upload_kbps.lock().unwrap() = 10_000;
         assert_eq!(
             hub.target_kbps(),
-            3_500,
-            "só o teto de upload (70%/2) limita"
+            7_000,
+            "só o orçamento total de 70% do upload limita (sem dividir por 2)"
         );
+    }
+
+    // ---- 1.3: admissão pelo orçamento de 70% ----
+
+    /// Reserva em voo vira registro sem dupla contagem: durante o
+    /// STUN/SDP os kbps contam uma vez (reserva); na inserção passam
+    /// a contar uma vez (peer registrado). O novo na baixa não muda
+    /// camada, taxa contabilizada nem teto do encoder de quem já
+    /// está na alta.
+    #[test]
+    fn admission_reservation_conversion_counts_once_and_keeps_high_peer() {
+        let hub = Hub::new(9_000, 16_429, 5, Arc::new(|| {})); // orçamento 11_500 exato
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let (_rx_hi, _, _, info_hi) =
+            fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        assert_eq!(accounted(&hub), 9_000);
+        assert_eq!(hub.target_kbps(), 9_000);
+        // Reserva da oferta em voo: baixa (só ela cabe nos 2_500 restantes).
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 2,
+            layer: Layer::Low,
+            kbps: 2_500,
+        });
+        assert_eq!(
+            accounted(&hub),
+            11_500,
+            "reserva conta durante a negociação"
+        );
+        // Conversão na inserção: reserva sai, peer entra -- total igual.
+        let (peer, _rx_lo, info_lo) = bare_peer(2, LayerSelector::new_on(both_rates(), Layer::Low));
+        let (retarget, kbps) = hub.insert_peer_reserved(peer, 2).expect("converte");
+        assert_eq!(retarget, None);
+        assert_eq!(kbps, 2_500);
+        assert!(hub.reservations.lock().unwrap().is_empty());
+        assert_eq!(accounted(&hub), 11_500, "sem dupla contagem na conversão");
+        assert_eq!(hub.peers().len(), 2);
+        assert_eq!(info_lo.lock().unwrap().layer.as_deref(), Some("baixa"));
+        // Quem já estava na alta: mesma camada, mesma taxa, mesmo teto.
+        assert_eq!(info_hi.lock().unwrap().layer.as_deref(), Some("alta"));
+        {
+            let peers = hub.peers.lock().unwrap();
+            let sel = peers[0].layer_sel.lock().unwrap();
+            assert_eq!(sel.current(), Layer::High);
+            assert_eq!(sel.accounted_kbps(), 9_000);
+        }
+        assert_eq!(hub.target_kbps(), 9_000, "novo na baixa não reduz a alta");
+        assert_eq!(hub.budget_snapshot(), (11_500, 11_500));
+    }
+
+    /// Revalidação na inserção: o upload cai durante o STUN/SDP e a
+    /// menor camada não cabe mais -- inserção recusada, reserva
+    /// liberada, peer existente intacto (rollback completo).
+    #[test]
+    fn insert_revalidates_upload_drop_and_releases_reservation() {
+        let hub = Hub::new(9_000, 16_429, 5, Arc::new(|| {}));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 2,
+            layer: Layer::Low,
+            kbps: 2_500,
+        });
+        assert_eq!(accounted(&hub), 11_500);
+        // Upload medido cai para 10 Mbps (orçamento 7_000 < 9_000 + 2_500).
+        *hub.upload_kbps.lock().unwrap() = 10_000;
+        let (peer, _rx, _info) = bare_peer(2, LayerSelector::new_on(both_rates(), Layer::Low));
+        let err = hub.insert_peer_reserved(peer, 2).unwrap_err();
+        assert!(err.contains("não comporta"), "{err}");
+        assert_eq!(hub.peers().len(), 1, "inserção recusada não registra");
+        assert!(
+            hub.reservations.lock().unwrap().is_empty(),
+            "reserva liberada"
+        );
+        assert_eq!(accounted(&hub), 9_000, "saldo do peer da alta intacto");
+    }
+
+    /// Inserção sem reserva (caminho que `accept_offer` nunca toma):
+    /// recusada sem registrar -- `peer_count`, peers e kbps
+    /// contabilizados ficam exatamente como estavam.
+    #[test]
+    fn insert_peer_reserved_without_reservation_refuses_and_counts_nothing() {
+        let hub = Hub::new(9_000, 16_429, 5, Arc::new(|| {}));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        assert_eq!(hub.len(), 1);
+        assert_eq!(accounted(&hub), 9_000);
+        let (peer, _rx, _info) = bare_peer(99, LayerSelector::new_on(both_rates(), Layer::Low));
+        let err = hub.insert_peer_reserved(peer, 99).unwrap_err();
+        assert!(err.contains("reserva"), "{err}");
+        assert_eq!(hub.peers().len(), 1, "inserção sem reserva não registra");
+        assert_eq!(hub.len(), 1, "peer_count inalterado");
+        assert_eq!(accounted(&hub), 9_000, "orçamento inalterado");
+        assert!(hub.reservations.lock().unwrap().is_empty());
+    }
+
+    /// Fallback durante o SDP: a alta some entre a reserva e a
+    /// inserção; o peer entra na única camada existente (baixa de
+    /// software), com retarget para o IDR dela, e só o decodificável
+    /// da baixa abre o fluxo. Upload aqui é desconhecido além disso.
+    #[test]
+    fn insert_revalidates_fallback_during_negotiation() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 3,
+            layer: Layer::High,
+            kbps: 9_000,
+        });
+        hub.set_available_layers(&[(Layer::Low, 2_500)]); // runtime fallback no meio
+        let (peer, rx, info) = bare_peer(3, LayerSelector::new_on(both_rates(), Layer::High));
+        let (retarget, kbps) = hub.insert_peer_reserved(peer, 3).expect("entra na baixa");
+        assert_eq!(retarget, Some(Layer::Low));
+        assert_eq!(kbps, 2_500);
+        assert_eq!(info.lock().unwrap().layer.as_deref(), Some("baixa"));
+        assert_eq!(accounted(&hub), 2_500);
+        hub.send_video_layer(au_bytes(81, true), 100, true, Layer::High, 0);
+        hub.send_video_layer(au_bytes(82, false), 100, false, Layer::Low, 0);
+        assert!(drain_video(&rx).is_empty());
+        let lo_dec = au_bytes(83, true);
+        hub.send_video_layer(lo_dec.clone(), 100, true, Layer::Low, 0);
+        assert_eq!(drain_video(&rx), vec![lo_dec.to_vec()]);
+    }
+
+    /// Oferta que falha cedo (SDP inválido) libera vaga, coorte e
+    /// reserva orçamentária: nada fica contabilizado depois do erro.
+    #[test]
+    fn failed_offer_releases_slot_cohort_and_reservation() {
+        let hub = Hub::new(9_000, 20_000, 5, Arc::new(|| {}));
+        let err = hub
+            .accept_offer("not-json", "Convidado", OfferRoute::LanHttp)
+            .unwrap_err();
+        assert!(err.to_string().contains("SDP"), "{err}");
+        assert!(hub.reservations.lock().unwrap().is_empty());
+        assert!(hub.peers().is_empty());
+        assert_eq!(accounted(&hub), 0);
+    }
+
+    /// Promoção: prova TWCC sozinha nunca começa a troca. Com saldo
+    /// para um só, o primeiro reserva o aumento antes do IDR e o
+    /// segundo (e uma nova admissão) ficam barrados pelo mesmo
+    /// saldo; a saída de quem reservou libera e o segundo promove
+    /// sem nova prova; só o AU decodificável da alta confirma.
+    #[test]
+    fn promotion_gate_reserves_increase_and_competes_for_same_saldo() {
+        let hub = Hub::new(9_000, 16_429, 5, Arc::new(|| {})); // orçamento 11_500
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let (rx_a, q_a, _, info_a) =
+            fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let (rx_b, q_b, _, info_b) =
+            fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        let sel_a = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        let sel_b = hub.peers.lock().unwrap()[1].layer_sel.clone();
+        make_promotion_ready(&hub, 0);
+        make_promotion_ready(&hub, 1);
+        assert_eq!(accounted(&hub), 5_000);
+        // Primeiro: reserva o aumento (5_000 -> 11_500) já no gate.
+        assert_eq!(hub.try_promote(1, &sel_a, &|| 10_000), Some(Layer::High));
+        assert_eq!(accounted(&hub), 11_500, "aumento reservado antes do IDR");
+        // Mesmo saldo para o segundo e para uma nova oferta: barrados.
+        assert_eq!(hub.try_promote(2, &sel_b, &|| 10_000), None);
+        assert_eq!(
+            choose_layer(16_429, u64::from(accounted(&hub)), both_rates()),
+            None
+        );
+        assert_eq!(
+            sel_b.lock().unwrap().effective(),
+            Layer::Low,
+            "segundo segue na baixa sondando"
+        );
+        // A sai antes do IDR: a reserva é liberada pela remoção e o
+        // segundo promove com a prova TWCC que já tinha (sem borda nova).
+        {
+            let mut peers = hub.peers.lock().unwrap();
+            peers.retain(|p| p.info.lock().unwrap().id != 1);
+        }
+        assert_eq!(accounted(&hub), 2_500);
+        assert_eq!(hub.try_promote(2, &sel_b, &|| 10_000), Some(Layer::High));
+        assert_eq!(accounted(&hub), 9_000);
+        // Recuperação no AU decodificável: P da alta não passa nem
+        // completa; IDR+SPS/PPS da alta completa e publica "alta".
+        hub.send_video_layer(au_bytes(91, false), 100, false, Layer::High, 0);
+        assert!(
+            drain_video(&rx_b).is_empty(),
+            "P da alta pendente não passa"
+        );
+        assert_eq!(info_b.lock().unwrap().layer.as_deref(), Some("baixa"));
+        let hi_dec = au_bytes(92, true);
+        hub.send_video_layer(hi_dec.clone(), 100, true, Layer::High, 0);
+        assert_eq!(drain_video(&rx_b), vec![hi_dec.to_vec()]);
+        assert_eq!(info_b.lock().unwrap().layer.as_deref(), Some("alta"));
+        assert_eq!(accounted(&hub), 9_000);
+        let _ = (rx_a, q_a, q_b, info_a);
+    }
+
+    /// Upload desconhecido nunca promove -- mesmo com a prova TWCC
+    /// completa -- até haver orçamento medido que caiba a alta.
+    #[test]
+    fn promotion_requires_measured_budget_besides_twcc() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        make_promotion_ready(&hub, 0);
+        assert_eq!(
+            hub.try_promote(1, &sel, &|| 10_000),
+            None,
+            "sem medição, sem promoção"
+        );
+        assert_eq!(sel.lock().unwrap().effective(), Layer::Low);
+        // Medição chega e cabe: a mesma prova promove.
+        *hub.upload_kbps.lock().unwrap() = 20_000;
+        assert_eq!(hub.try_promote(1, &sel, &|| 10_000), Some(Layer::High));
+        assert_eq!(accounted(&hub), 9_000);
+    }
+
+    /// A alta sobe entre a prova TWCC e a autorização: a prova foi
+    /// calculada para o limiar anterior (125% de 9_000) e não vale
+    /// para o novo (125% de 16_000) -- nem o tempo já decorrido
+    /// conta para a janela nova, embora a amostra retida possa
+    /// começá-la. Orçamento folgado de propósito: a recusa é da
+    /// prova, não do saldo.
+    #[test]
+    fn promotion_proof_invalidated_when_high_rate_rises_before_authorization() {
+        let hub = Hub::new(9_000, 40_000, 5, Arc::new(|| {})); // orçamento 28_000
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        make_promotion_ready(&hub, 0); // 12_000 >= 125% de 9_000, prova em t=10_000
+        // Entre o tick que leu `promotion_ready` e a autorização, a
+        // taxa da alta sobe: nada disso pode promover.
+        hub.set_available_layers(&[(Layer::High, 16_000), (Layer::Low, 2_500)]);
+        assert!(
+            !sel.lock().unwrap().promotion_ready,
+            "prova do limiar anterior invalidada na troca de taxa"
+        );
+        assert_eq!(hub.try_promote(1, &sel, &|| 10_000), None);
+        assert_eq!(sel.lock().unwrap().effective(), Layer::Low);
+        assert_eq!(accounted(&hub), 2_500);
+        // A amostra retida inicia outra janela do zero para o novo
+        // limiar: 10 s inteiros de novo, sem crédito do tempo anterior.
+        {
+            let mut s = sel.lock().unwrap();
+            assert_eq!(measurable(&mut s, 21_000, 11_000), None);
+            assert_eq!(measurable(&mut s, 21_000, 16_000), None);
+            assert_eq!(
+                measurable(&mut s, 21_000, 20_999),
+                None,
+                "9_999 ms da janela nova não basta"
+            );
+            assert!(!s.promotion_ready);
+            assert_eq!(measurable(&mut s, 21_000, 21_000), Some(Layer::High));
+        }
+        assert_eq!(hub.try_promote(1, &sel, &|| 21_000), Some(Layer::High));
+        assert_eq!(accounted(&hub), 16_000);
+    }
+
+    /// Corrida tick -> autorização: o tick leu `promotion_ready`
+    /// com a amostra fresca, mas o lock de peers atrasou a
+    /// autorização para além da validade de 5 s. A revalidação no
+    /// ponto atômico (relógio lido sob os locks) nega e invalida.
+    #[test]
+    fn promotion_stale_sample_at_authorization_is_denied() {
+        let hub = Hub::new(9_000, 20_000, 5, Arc::new(|| {}));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        make_promotion_ready(&hub, 0); // última evidência em t=10_000
+        assert_eq!(
+            hub.try_promote(1, &sel, &|| 15_001),
+            None,
+            "amostra expirada na autorização não promove"
+        );
+        assert!(
+            !sel.lock().unwrap().promotion_ready,
+            "prova expirada é invalidada no ponto atômico"
+        );
+        assert_eq!(sel.lock().unwrap().effective(), Layer::Low);
+    }
+
+    /// Demotion conserva a contribuição da alta até a queda ser
+    /// confirmada num AU decodificável efetivamente enfileirado:
+    /// decodificável derrubado pela fila cheia não libera saldo.
+    #[test]
+    fn demotion_keeps_accounted_until_decodable_confirms() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let (rx, q, _, info) = fake_peer(&hub, 1, selector_on_producer(Layer::High, 1), true, None);
+        assert_eq!(accounted(&hub), 9_000);
+        {
+            let peers = hub.peers.lock().unwrap();
+            assert_eq!(
+                peers[0].layer_sel.lock().unwrap().begin_switch(Layer::Low),
+                Some(Layer::Low)
+            );
+        }
+        assert_eq!(
+            accounted(&hub),
+            9_000,
+            "queda pendente ainda conta a alta em uso"
+        );
+        q.store(MAX_QUEUED_VIDEO, Relaxed);
+        hub.send_video_layer(au_bytes(95, true), 100, true, Layer::Low, 1);
+        assert!(drain_video(&rx).is_empty());
+        assert_eq!(
+            accounted(&hub),
+            9_000,
+            "decodificável derrubado não confirma a queda"
+        );
+        q.store(0, Relaxed);
+        let lo_dec = au_bytes(96, true);
+        hub.send_video_layer(lo_dec.clone(), 200, true, Layer::Low, 1);
+        assert_eq!(drain_video(&rx), vec![lo_dec.to_vec()]);
+        assert_eq!(
+            accounted(&hub),
+            2_500,
+            "queda confirmada no AU decodificável"
+        );
+        assert_eq!(info.lock().unwrap().layer.as_deref(), Some("baixa"));
     }
 
     #[test]

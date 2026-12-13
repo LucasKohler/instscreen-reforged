@@ -406,7 +406,13 @@ impl Session {
                         if stopped.load(Relaxed) {
                             break;
                         }
+                        // Global encoder ceiling: nominal high rate capped
+                        // by the TOTAL 70% upload budget -- never divided
+                        // among viewers, so a peer admitted on Low cannot
+                        // reduce the high layer's effective rate (admission
+                        // and promotion enforce the budget by layer).
                         let target = hub.target_kbps();
+                        let (upload_budget_kbps, accounted_kbps) = hub.budget_snapshot();
                         let viewers = hub.len();
                         let (snap, source_closed) = {
                             let guard = pipeline.lock().unwrap();
@@ -481,7 +487,14 @@ impl Session {
                                 }
                             }
                             (
-                                sampler.sample(&p.stats, p.dropped(), viewers, current),
+                                sampler.sample_with_budget(
+                                    &p.stats,
+                                    p.dropped(),
+                                    viewers,
+                                    current,
+                                    upload_budget_kbps,
+                                    accounted_kbps,
+                                ),
                                 p.source_closed(),
                             )
                         };
@@ -704,8 +717,8 @@ mod room_rotation_tests {
 
     // Caminho real de configuração (sem GPU): preset -> Hub (capacidade) ->
     // alvo em kbps -> bps que o loop de controle manda ao encoder. Com
-    // capacidade de sobra o 1080p60 fica na faixa de 8-12 Mbps; com o upload
-    // dividido, o teto por espectador derruba abaixo dela (conforme capacidade).
+    // capacidade de sobra o 1080p60 fica na faixa de 8-12 Mbps; o teto global
+    // é 70% do upload no total (sem divisão por espectador).
     #[test]
     fn capacity_caps_1080p60_target_and_allows_9mbps_with_headroom() {
         let preset = |height: u32, fps: u32| {
@@ -723,11 +736,11 @@ mod room_rotation_tests {
             Some(p1080.kbps.saturating_mul(1000))
         );
         assert!((8_000_000..=12_000_000).contains(&(p1080.kbps * 1000)));
-        // Upload de 20 Mbps para 2 espectadores: teto de 70% / 2 = 7 Mbps.
-        assert_eq!(
-            crate::rtc::target_kbps(p1080.kbps, &[None, None], 20_000, 2),
-            7_000
-        );
+        // Sem divisão igualitária: o teto é 70% do upload no total
+        // (20 Mbps -> 14 Mbps, acima do preset; 10 Mbps -> 7 Mbps),
+        // nunca 70% dividido pelo número de espectadores.
+        assert_eq!(crate::rtc::target_kbps(p1080.kbps, 20_000), p1080.kbps);
+        assert_eq!(crate::rtc::target_kbps(p1080.kbps, 10_000), 7_000);
         // Modo menor não herda o piso de 8 Mbps do 1080p60.
         let p720 = preset(720, 30);
         assert_eq!(p720.kbps, 2500);
