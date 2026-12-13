@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Recycled NV12 byte buffers (avoids ~185 MB/s heap churn at 1080p60).
 pub type Nv12Pool = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -177,22 +177,63 @@ pub enum DownloadOrigin {
 /// which boundary the retained decode window measured (see
 /// [`DecMetricsSnapshot::decode_origin`]):
 ///
-/// - [`DecodeCostOrigin::MftProcessOutput`]: Windows MFT engines. The
-///   elapsed time of the synchronous `ProcessOutput` call that produced
-///   the picture. It excludes filling the input sample and `ProcessInput`
-///   queueing, the staging download and plane copy (transfer, timed
-///   apart), and delivery/render. It is the MFT call segment, not a pure
-///   hardware decode time: for DXVA any GPU completion that only surfaces
-///   at the staging `Map` is counted in the download leg, not here.
+/// - [`DecodeCostOrigin::MftProcessOutput`]: the Windows MF **software**
+///   engine. The elapsed synchronous `ProcessOutput` call that produced
+///   the picture, plus the immediately preceding `ProcessInput` queueing
+///   when that same call released the picture (an input segment whose
+///   drain released nothing is dropped, never charged to a later picture,
+///   and pictures released by a not-accepting drain belong to the previous
+///   AU, so they get no `ProcessInput` extra). Software decode runs on the
+///   CPU inside `ProcessOutput`, so completion is measured directly; input
+///   filling, the plane copy and delivery/render stay outside.
+/// - [`DecodeCostOrigin::DxvaGpuCompletion`]: the Windows **DXVA** engine.
+///   From the start of the `ProcessOutput` call until a per-frame D3D11
+///   event query — inserted in the GPU command stream right after
+///   `ProcessOutput` returns the surface, ahead of any staging readback —
+///   signals that the submitted decode work completed (see
+///   [`gpu_completion_decode_sample`]). `ProcessOutput` alone only proves
+///   submission (under GPU load it returns in ~0.5–2 ms while completion
+///   lands at 18–22 ms, surfacing at the staging `Map`), so it is never
+///   reported as a decode sample on this backend: a picture whose
+///   completion was not observed (no query, timeout, API error) gets no
+///   sample at all. The staging copy/`Map` and plane copy (transfer,
+///   timed apart) and delivery/render stay outside; with completion
+///   already observed, the download leg measures only copy+map.
+///   Certification note: this assumes the command-stream ordering above
+///   (event behind the MFT's submitted decode work on the same device);
+///   verify on real DXVA hardware (see the Windows decoder smoke test)
+///   that `decode_p95` rises under GPU load while submission stays fast.
 /// - [`DecodeCostOrigin::VaPushToOutput`]: VA-API (`vah264dec`). From
-///   `push_buffer` of the access unit that released a picture until the
-///   appsink pulled that picture. It includes the in-pipeline hardware
-///   decode, the pipeline's internal download to system RAM, and waiting
-///   for output; it excludes the appsink map and plane copy (transfer)
-///   and delivery/render. A push that releases no picture creates no
-///   sample, and only the first picture released per push gets one (the
-///   rest were already buffered in the pipeline: timing their immediate
-///   pull would fabricate near-zero samples). Not pure hardware time.
+///   `push_buffer` of the access unit the delivered picture **originated
+///   from** — matched by the exact synthetic PTS stamped on that push (see
+///   [`VaInFlight`]) — until the output buffer **reached the appsink**:
+///   a pad probe on the appsink sink pad stamps the arrival instant as the
+///   buffer passes that pad, before the appsink retains it in its queue,
+///   and the pull that later delivers the picture only hands the stamped
+///   observation to the tracker. It includes the in-pipeline hardware
+///   decode, the pipeline's internal download to system RAM (the current
+///   caps keep NV12 in system memory, so `vah264dec` already downloaded
+///   the VA surface inside the pipeline before the appsink pad — that
+///   GPU->RAM leg is inside this span, not isolated by it) and waiting
+///   for output (including pictures that emerge several pushes later or
+///   out of order); it excludes the time the finished sample then sat in
+///   the appsink queue while the pull thread was busy (copying the
+///   previous frame, running `on_frame`), the appsink map and plane copy
+///   (transfer, timed apart) and delivery/render. Stamping at pull time
+///   instead would charge that queue wait to decode and could activate
+///   sustained pressure from a ready output (ready at 3 ms, pulled at
+///   19 ms reads as 19 ms) — the arrival stamp keeps it at 3 ms. Every
+///   delivered picture with an exactly matched, unambiguous PTS **and an
+///   observed arrival** gets its own sample; a picture whose PTS is
+///   missing, unknown, duplicated or older than the in-flight bound, or
+///   whose arrival was never observed, gets none — it is never charged
+///   to a neighbouring push, and the pull instant is never substituted
+///   for the missing arrival. Not pure hardware time. Certification
+///   note: association relies on `vah264dec` preserving the input PTS on
+///   its output buffers and on the sink-pad probe firing before appsink
+///   retention; verify on real VA-API hardware (see the Linux VA smoke
+///   tests) that `decode_samples` tracks frames and that delayed pulls
+///   carry their originating push's arrival latency, not the pull time.
 /// - [`DecodeCostOrigin::SyncDecodeCall`]: OpenH264. The elapsed time of
 ///   the synchronous `decode` call (plus its `flush_remaining` drain when
 ///   the call itself returns no picture) that released the picture,
@@ -207,9 +248,11 @@ pub enum DecodeCostOrigin {
     /// without a valid decode segment, or right after a fallback).
     #[default]
     Unavailable,
-    /// Windows MFT `ProcessOutput` segment (DXVA and MF software).
+    /// MF software `ProcessOutput` (+ same-call `ProcessInput`) segment.
     MftProcessOutput,
-    /// VA-API push-to-first-output path (see the type docs).
+    /// DXVA `ProcessOutput`-start to GPU-completion event (see type docs).
+    DxvaGpuCompletion,
+    /// VA-API per-picture PTS-associated push-to-appsink-arrival path.
     VaPushToOutput,
     /// OpenH264 synchronous decode (+flush) releasing call.
     SyncDecodeCall,
@@ -452,7 +495,8 @@ fn retained_decode_origin(backend: DecBackend, samples: &VecDeque<Duration>) -> 
         return DecodeCostOrigin::Unavailable;
     }
     match backend {
-        DecBackend::Dxva | DecBackend::MfSoftware => DecodeCostOrigin::MftProcessOutput,
+        DecBackend::Dxva => DecodeCostOrigin::DxvaGpuCompletion,
+        DecBackend::MfSoftware => DecodeCostOrigin::MftProcessOutput,
         DecBackend::Vaapi => DecodeCostOrigin::VaPushToOutput,
         DecBackend::OpenH264 => DecodeCostOrigin::SyncDecodeCall,
     }
@@ -465,12 +509,218 @@ impl DecMetricsSnapshot {
     }
 }
 
+/// Combines the two DXVA segments of one delivered picture into its decode
+/// sample (see [`DecodeCostOrigin::DxvaGpuCompletion`]): `submission` is the
+/// elapsed `ProcessOutput` call that handed the surface back (mere GPU
+/// submission — under load it returns in ~0.5–2 ms while the GPU keeps
+/// decoding), and `completion` is the elapsed span from that same call's
+/// start until the per-frame D3D11 event query signalled GPU completion,
+/// observed before any staging readback. Only a real completion observation
+/// at or after submission counts; `None` (no query, timeout, API error) or a
+/// skewed completion earlier than submission yields no sample at all, so a
+/// fast submission can never masquerade as a fast decode.
+#[cfg_attr(not(windows), allow(dead_code))] // DXVA lives on Windows; tests use it everywhere
+pub(crate) fn gpu_completion_decode_sample(
+    submission: Duration,
+    completion: Option<Duration>,
+) -> Option<Duration> {
+    completion.filter(|c| *c >= submission)
+}
+
+/// One outstanding VA-API push: the synthetic PTS stamped on its buffer,
+/// the instant just before `push_buffer`, and — once the finished buffer
+/// passes the appsink sink pad — the arrival instant stamped there (see
+/// [`VaInFlight::record_arrival`]). `None` arrival means no unequivocal
+/// arrival observation exists for this push yet (or at all).
+#[derive(Clone, Copy)]
+struct VaPushEntry {
+    pts_ns: u64,
+    pushed_at: Instant,
+    arrived_at: Option<Instant>,
+}
+
+/// Outstanding VA-API pushes awaiting their picture, keyed by the synthetic
+/// PTS stamped on each pushed buffer (see [`DecodeCostOrigin::VaPushToOutput`]).
+///
+/// The Linux VA decoder stamps every pushed access unit with a synthetic PTS
+/// one frame-step apart and records the push instant here; a pad probe on
+/// the appsink sink pad stamps the arrival instant when the finished buffer
+/// reaches the appsink (before the appsink queues it); when a picture is
+/// finally pulled, its buffer PTS identifies the originating push and the
+/// sample is the **arrival** age — even when the picture emerges several
+/// pushes later (in-flight output past the pull window), out of order
+/// (reordering), or sat ready in the appsink queue while the pull thread
+/// was busy copying the previous frame or running the frame callback.
+/// Matching is by **exact** PTS only, and only when that PTS is unambiguous
+/// and its arrival was actually observed: a missing PTS, a PTS that was
+/// never pushed (or already consumed/evicted), a duplicated PTS, or a
+/// match with no arrival stamp yields `None` and the caller notes no
+/// sample, never a guess — and in particular the pull instant is never
+/// substituted for an unobserved arrival. The set is bounded
+/// (`max_in_flight`, oldest evicted; `max_age` on the arrival age on top):
+/// an evicted or expired push simply never produces a sample. Generations
+/// keep pipeline restarts apart: PTS values restart at zero on a rebuilt
+/// pipeline, so `restart` clears the set and bumps the generation, and an
+/// arrival stamped by a callback belonging to an older generation (the old
+/// pipeline's probe firing late, during/after teardown) is refused instead
+/// of crossing into the new generation's entries.
+#[cfg_attr(windows, allow(dead_code))] // VA-API lives on Linux; tests use it everywhere
+pub(crate) struct VaInFlight {
+    entries: VecDeque<VaPushEntry>,
+    max_in_flight: usize,
+    max_age: Duration,
+    generation: u64,
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+impl VaInFlight {
+    pub(crate) fn new(max_in_flight: usize, max_age: Duration) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_in_flight: max_in_flight.max(1),
+            max_age,
+            generation: 0,
+        }
+    }
+
+    /// Generation whose pushes/arrivals this set currently accepts.
+    /// Test-only inspection: production learns the generation from
+    /// `restart`'s return value (a normal Linux build would otherwise
+    /// carry this getter as dead code and clippy fails).
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Pipeline-restart boundary: forgets every outstanding push (and its
+    /// arrival stamp) and moves to the next generation, returning it. The
+    /// caller hands the new generation to the rebuilt pipeline's arrival
+    /// probe; arrivals stamped for any older generation are refused from
+    /// now on, so a late callback from the torn-down pipeline cannot stamp
+    /// (or resurrect) an entry in this one.
+    pub(crate) fn restart(&mut self) -> u64 {
+        self.entries.clear();
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    /// Records one push: its synthetic PTS and the instant just before
+    /// `push_buffer`. Oldest entries beyond the bound are evicted (their
+    /// pictures, if they ever emerge, will match nothing and sample none).
+    /// A PTS recorded twice is kept twice so `take_output` can refuse the
+    /// ambiguous identity instead of picking a winner.
+    pub(crate) fn record_push(&mut self, pts_ns: u64, at: Instant) {
+        self.entries.push_back(VaPushEntry {
+            pts_ns,
+            pushed_at: at,
+            arrived_at: None,
+        });
+        while self.entries.len() > self.max_in_flight {
+            self.entries.pop_front();
+        }
+    }
+
+    /// Stamps the arrival of the finished buffer for one push: called by the
+    /// appsink sink-pad probe (streaming thread) as the buffer passes the
+    /// pad, before the appsink retains it — **not** by the pull that later
+    /// delivers the picture. Stamps the first matching entry that has no
+    /// arrival yet and returns whether a stamp was recorded; an unknown
+    /// PTS (never pushed, already consumed, or evicted by the bound)
+    /// stamps nothing and returns `false`, leaving neighbours untouched.
+    pub(crate) fn record_arrival(&mut self, pts_ns: u64, at: Instant) -> bool {
+        match self
+            .entries
+            .iter_mut()
+            .find(|e| e.pts_ns == pts_ns && e.arrived_at.is_none())
+        {
+            Some(entry) => {
+                entry.arrived_at = Some(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// [`VaInFlight::record_arrival`] for a specific pipeline generation:
+    /// a probe installed on a since-replaced pipeline carries the old
+    /// generation, and its late stamp is refused (`false`) so generations
+    /// never cross. The current generation stamps exactly like
+    /// `record_arrival`.
+    pub(crate) fn record_arrival_in_generation(
+        &mut self,
+        generation: u64,
+        pts_ns: u64,
+        at: Instant,
+    ) -> bool {
+        generation == self.generation && self.record_arrival(pts_ns, at)
+    }
+
+    /// Consumes the push a delivered (pulled) picture originated from and
+    /// returns its decode sample: the age of the push **at the stamped
+    /// arrival**, never at `_pulled_at`. The pull instant travels with the
+    /// call only to make the delayed-pull regression expressible (and for
+    /// future diagnostics); it must not enter the cost — a picture ready
+    /// at 3 ms but pulled at 19 ms because the loop was copying the
+    /// previous frame is a 3 ms decode, and charging 19 ms can activate
+    /// sustained pressure from an output that was ready all along. `None`
+    /// PTS, no exact match, no observed arrival, or an ambiguous
+    /// (duplicated) PTS returns `None`; an arrival age past `max_age` (a
+    /// long-paused stream: the wait was idle, not decode) also returns
+    /// `None`. A matched entry is consumed either way, and an ambiguous
+    /// PTS consumes every duplicate so no later picture can claim it
+    /// either. An unknown PTS consumes nothing: neighbouring pushes keep
+    /// their own identities.
+    pub(crate) fn take_output(
+        &mut self,
+        pts_ns: Option<u64>,
+        _pulled_at: Instant,
+    ) -> Option<Duration> {
+        let pts = pts_ns?;
+        let mut matches = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.pts_ns == pts)
+            .map(|(i, _)| i);
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            // Duplicated PTS: identity is ambiguous, so no sample — and the
+            // duplicates are consumed so neither can be claimed later.
+            let mut i = self.entries.len();
+            while i > 0 {
+                i -= 1;
+                if self.entries[i].pts_ns == pts {
+                    self.entries.remove(i);
+                }
+            }
+            return None;
+        }
+        let entry = self.entries.remove(first)?;
+        // No arrival observed -> no unequivocal observation -> no sample.
+        // The pull instant is deliberately NOT substituted here.
+        let arrived_at = entry.arrived_at?;
+        let cost = arrived_at.saturating_duration_since(entry.pushed_at);
+        (cost <= self.max_age).then_some(cost)
+    }
+
+    /// Test-only inspection: production code never needs the count (a normal
+    /// Linux build would otherwise carry it as dead code and clippy fails).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn us(n: u64) -> Duration {
         Duration::from_micros(n)
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
     }
 
     #[test]
@@ -795,7 +1045,7 @@ mod tests {
         // A origem deriva do backend efetivo com amostras retidas, como a
         // do download: cada família de motor rotula a fronteira que mediu.
         for (backend, origin) in [
-            (DecBackend::Dxva, DecodeCostOrigin::MftProcessOutput),
+            (DecBackend::Dxva, DecodeCostOrigin::DxvaGpuCompletion),
             (DecBackend::MfSoftware, DecodeCostOrigin::MftProcessOutput),
             (DecBackend::Vaapi, DecodeCostOrigin::VaPushToOutput),
             (DecBackend::OpenH264, DecodeCostOrigin::SyncDecodeCall),
@@ -840,5 +1090,321 @@ mod tests {
             Some((1002, Duration::from_millis(5)))
         );
         assert_eq!(t.snapshot().decode_origin, DecodeCostOrigin::SyncDecodeCall);
+    }
+
+    #[test]
+    fn dxva_completion_sample_requires_completion_evidence() {
+        // The DXVA failure mode: ProcessOutput submits in ~1 ms (fast) while
+        // GPU completion lands at 20 ms. The sample must be the completion
+        // evidence (20 ms — perceivable as >14 ms pressure), never the
+        // submission time.
+        let submission = ms(1);
+        assert_eq!(
+            gpu_completion_decode_sample(submission, Some(ms(20))),
+            Some(ms(20))
+        );
+        // Synchronous completion (signalled when ProcessOutput returns) is
+        // valid evidence at equality.
+        assert_eq!(
+            gpu_completion_decode_sample(submission, Some(ms(1))),
+            Some(ms(1))
+        );
+        // No completion observed (no event query, timeout, API error): no
+        // sample at all — reporting the 1 ms submission would fabricate a
+        // fast decode the GPU never confirmed.
+        assert_eq!(gpu_completion_decode_sample(submission, None), None);
+        // Completion skewed before submission is not evidence either.
+        assert_eq!(gpu_completion_decode_sample(ms(5), Some(ms(1))), None);
+    }
+
+    #[test]
+    fn va_in_flight_associates_output_with_originating_push() {
+        // Deterministic stand-in for the Linux pipeline timing: five pushes
+        // at frame cadence, no picture inside the first pulls' 20 ms window
+        // (GPU busy), then pictures emerge during later pushes. Arrivals are
+        // stamped at the appsink pad (record_arrival); pulls happen later.
+        let step = 16_666_667u64;
+        let base = Instant::now();
+        let at = |n: u64| base + Duration::from_millis(n);
+        let mut t = VaInFlight::new(512, Duration::from_secs(10));
+        for i in 0..5u64 {
+            t.record_push(i * step, at(16 * i));
+        }
+        // Picture #2 surfaces during push #4's call, 25 ms after ITS push.
+        // The old releasing-push timing would have charged ~0 ms (immediate
+        // pull); association charges #2's own 25 ms at its stamped arrival.
+        assert!(t.record_arrival(2 * step, at(57)));
+        assert_eq!(t.take_output(Some(2 * step), at(57)), Some(ms(25)));
+        // Reordering: #1 emerges after #2 and #0 last (display order may
+        // permute delivery); PTS identity, not arrival order, associates.
+        assert!(t.record_arrival(step, at(60)));
+        assert!(t.record_arrival(0, at(61)));
+        assert_eq!(t.take_output(Some(step), at(66)), Some(ms(44)));
+        assert_eq!(t.take_output(Some(0), at(66)), Some(ms(61)));
+        // #3 and #4 are still in flight with their own instants intact; a
+        // genuinely fast own-push decode (2 ms) is valid evidence too.
+        assert_eq!(t.len(), 2);
+        assert!(t.record_arrival(4 * step, at(66)));
+        assert!(t.record_arrival(3 * step, at(70)));
+        assert_eq!(t.take_output(Some(4 * step), at(80)), Some(ms(2)));
+        assert_eq!(t.take_output(Some(3 * step), at(80)), Some(ms(22)));
+        assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn va_arrival_stamp_survives_a_delayed_pull() {
+        // THE VA boundary regression (1.4): the output buffer is ready at
+        // the appsink 3 ms after its push, but the decode loop is busy
+        // copying the previous frame / running on_frame, so the pull that
+        // finally delivers it happens at 19 ms (next frame: ready at
+        // +3 ms, pulled at +36 ms). Stamping Instant::now() at pull time
+        // (attempt T2) published 19 ms — sustained, that activates decode
+        // pressure although the output was ready at 3 ms. The sample must
+        // stay the arrival age (3 ms), never the pull age.
+        let step = 16_666_667u64;
+        let base = Instant::now();
+        let at = |n: u64| base + Duration::from_millis(n);
+        let mut t = VaInFlight::new(512, Duration::from_secs(10));
+        t.record_push(0, at(0));
+        t.record_push(step, at(16));
+        // Sink-pad probe stamps each buffer as it reaches the appsink...
+        assert!(t.record_arrival(0, at(3)), "output ready 3 ms after push");
+        assert!(
+            t.record_arrival(step, at(19)),
+            "next output ready 3 ms after its push"
+        );
+        // ...while the pull thread only gets to them at 19 ms and 52 ms.
+        assert_eq!(
+            t.take_output(Some(0), at(19)),
+            Some(ms(3)),
+            "delayed pull must not inflate the sample to the pull age (19 ms)"
+        );
+        assert_eq!(
+            t.take_output(Some(step), at(52)),
+            Some(ms(3)),
+            "arrival age (19-16), not the 36 ms pull age"
+        );
+        // No arrival observed (probe never fired / not installed): the pull
+        // instant must NOT be substituted — no sample at all, and the
+        // matched entry is still consumed so it cannot be claimed later.
+        t.record_push(2 * step, at(64));
+        assert_eq!(t.take_output(Some(2 * step), at(67)), None);
+        assert_eq!(t.len(), 0, "unstamped match consumed, nothing fabricated");
+    }
+
+    #[test]
+    fn va_in_flight_rejects_unmatched_missing_stale_and_overflow() {
+        let step = 16_666_667u64;
+        let base = Instant::now();
+        let at = |n: u64| base + Duration::from_millis(n);
+        let mut t = VaInFlight::new(512, Duration::from_secs(10));
+        t.record_push(0, at(0));
+        t.record_push(step, at(16));
+        t.record_push(2 * step, at(32));
+        // Missing PTS (pipeline dropped it): associated with nothing, and
+        // the queue is untouched — no releasing-push guess.
+        assert_eq!(t.take_output(None, at(40)), None);
+        assert_eq!(t.len(), 3);
+        // A segment never pushed (far beyond the recorded PTS range) and a
+        // nudged PTS are UNKNOWN identities: neither an arrival stamp nor a
+        // take may consume or claim a neighbour. Nearest-within-half-step
+        // association (attempt 1) charged the nudged PTS to push #2 and
+        // stole that push's sample; exact-only matching leaves every entry
+        // intact, and push #2's own picture still associates.
+        assert!(!t.record_arrival(9 * step, at(40)));
+        assert_eq!(t.take_output(Some(9 * step), at(40)), None);
+        assert_eq!(t.len(), 3);
+        assert!(!t.record_arrival(2 * step + step / 4, at(57)));
+        assert_eq!(t.take_output(Some(2 * step + step / 4), at(57)), None);
+        assert_eq!(t.len(), 3, "unknown PTS must not consume a neighbour");
+        assert!(t.record_arrival(2 * step, at(57)));
+        assert_eq!(t.take_output(Some(2 * step), at(70)), Some(ms(25)));
+        // Already consumed: the same segment cannot sample twice.
+        assert_eq!(t.take_output(Some(2 * step), at(58)), None);
+        assert!(t.record_arrival(step, at(58)));
+        assert_eq!(t.take_output(Some(step), at(58)), Some(ms(42)));
+        // Expired: a picture arriving past max_age after its push was idle
+        // waiting (paused stream), not decode work — consumed, no sample.
+        t.record_push(3 * step, at(64));
+        assert!(t.record_arrival(3 * step, at(64 + 11_000)));
+        assert_eq!(t.take_output(Some(3 * step), at(64 + 11_000)), None);
+        assert_eq!(t.len(), 1, "expired entry consumed, pts 0 remains");
+        // Pipeline restart: restart() drops the old generation and PTS 0
+        // associates with the NEW push instant only.
+        let new_gen = t.restart();
+        assert_eq!(t.len(), 0);
+        t.record_push(0, at(12_000));
+        assert!(t.record_arrival_in_generation(new_gen, 0, at(12_005)));
+        assert_eq!(t.take_output(Some(0), at(12_005)), Some(ms(5)));
+        // Overflow: beyond the bound the oldest pushes are evicted; their
+        // arrivals stamp nothing and their pictures match nothing instead
+        // of misassociating to a newer push. Storage stays bounded.
+        let mut small = VaInFlight::new(2, Duration::from_secs(10));
+        small.record_push(0, at(0));
+        small.record_push(step, at(16));
+        small.record_push(2 * step, at(32));
+        assert_eq!(small.len(), 2);
+        assert!(
+            !small.record_arrival(0, at(33)),
+            "evicted push stamps nothing"
+        );
+        assert_eq!(small.take_output(Some(0), at(33)), None);
+        assert!(small.record_arrival(2 * step, at(40)));
+        assert_eq!(small.take_output(Some(2 * step), at(40)), Some(ms(8)));
+    }
+
+    #[test]
+    fn va_stale_generation_callback_cannot_cross_into_new_generation() {
+        // Restart with a late callback from the torn-down pipeline: the old
+        // probe carries the old generation, and its stamp must be refused
+        // even though the new generation reuses PTS 0 — otherwise the new
+        // generation's first picture would sample against a foreign arrival
+        // (or the old pipeline's leftover stamps).
+        let step = 16_666_667u64;
+        let base = Instant::now();
+        let at = |n: u64| base + Duration::from_millis(n);
+        let mut t = VaInFlight::new(512, Duration::from_secs(10));
+        let old_gen = t.generation();
+        t.record_push(0, at(0));
+        assert!(t.record_arrival_in_generation(old_gen, 0, at(3)));
+        // Rebuild: generation bumps, old pushes/stamps are gone.
+        let new_gen = t.restart();
+        assert_ne!(new_gen, old_gen);
+        assert_eq!(t.len(), 0);
+        assert_eq!(
+            t.take_output(Some(0), at(4)),
+            None,
+            "pre-restart push must not be claimable in the new generation"
+        );
+        // New generation reuses PTS 0; the OLD probe firing late (during or
+        // after teardown of the replaced pipeline) is refused...
+        t.record_push(0, at(16));
+        assert!(
+            !t.record_arrival_in_generation(old_gen, 0, at(19)),
+            "stale-generation callback must not stamp the new generation"
+        );
+        // ...and the new pipeline's own probe stamps normally: pulled far
+        // later (52 ms), the sample is still its 3 ms arrival age.
+        assert!(t.record_arrival_in_generation(new_gen, 0, at(19)));
+        assert_eq!(t.take_output(Some(0), at(52)), Some(ms(3)));
+        // A second restart likewise invalidates the just-ended generation.
+        let third_gen = t.restart();
+        assert_ne!(third_gen, new_gen);
+        t.record_push(step, at(64));
+        assert!(!t.record_arrival_in_generation(new_gen, step, at(67)));
+        assert!(t.record_arrival_in_generation(third_gen, step, at(67)));
+        assert_eq!(t.take_output(Some(step), at(67)), Some(ms(3)));
+    }
+
+    #[test]
+    fn va_in_flight_duplicate_pts_is_ambiguous_and_never_sampled() {
+        // A duplicated PTS (e.g. a generation whose restart was missed)
+        // names two pushes: identity is unknown, so neither output gets a
+        // sample and neither duplicate can be claimed later. The
+        // unambiguous neighbour between them keeps its own identity.
+        let step = 16_666_667u64;
+        let base = Instant::now();
+        let at = |n: u64| base + Duration::from_millis(n);
+        let mut t = VaInFlight::new(512, Duration::from_secs(10));
+        t.record_push(0, at(0));
+        t.record_push(step, at(16));
+        t.record_push(0, at(32));
+        assert!(t.record_arrival(0, at(10)));
+        assert!(t.record_arrival(0, at(40)));
+        assert_eq!(t.take_output(Some(0), at(40)), None);
+        assert_eq!(t.len(), 1, "both duplicates consumed, neighbour intact");
+        assert_eq!(t.take_output(Some(0), at(41)), None, "no resurrected claim");
+        assert!(t.record_arrival(step, at(48)));
+        assert_eq!(t.take_output(Some(step), at(48)), Some(ms(32)));
+        assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn associated_va_samples_activate_pressure_without_false_recovery() {
+        // End-to-end on synthetic instants: pushes every 50 ms, each
+        // picture pulled 2 pushes after its own (100 ms after its push).
+        // PTS association feeds the pressure tracker the originating
+        // push's 100 ms arrival age — sustained >14 ms must activate (2 s),
+        // and the bunched late pulls must never read as <11 ms recovery
+        // (10 s): that false recovery is exactly what releasing-push
+        // timing caused.
+        use crate::stats::DecodePressureTracker;
+        let step = 16_666_667u64;
+        let base = Instant::now();
+        let mut va = VaInFlight::new(512, Duration::from_secs(10));
+        let mut tracker = DecodePressureTracker::new();
+        let mut activated_at = None;
+        for k in 0..340u64 {
+            let push_at = base + Duration::from_millis(50 * k);
+            va.record_push(k * step, push_at);
+            if k >= 2 {
+                // The picture reached the appsink 100 ms after its own push
+                // (stamped by the probe), and is pulled right now.
+                assert!(va.record_arrival((k - 2) * step, push_at));
+                let cost = va
+                    .take_output(Some((k - 2) * step), push_at)
+                    .expect("picture #k-2 is associated with its own push");
+                assert_eq!(cost, ms(100), "originating push age, not ~0 ms");
+                if tracker.on_sample(Some(cost), push_at).is_some() {
+                    activated_at.get_or_insert(k);
+                }
+            }
+            if k == 99 {
+                assert!(tracker.active(), "sustained 100 ms samples activate");
+            }
+        }
+        assert_eq!(activated_at, Some(42), "2 s sustain from the first sample");
+        assert!(
+            tracker.active(),
+            "no false recovery from bunched late pulls"
+        );
+        // Genuine recovery: pictures now emerge 5 ms after their OWN push
+        // for a full 10 s of samples.
+        let start = base + Duration::from_millis(50 * 340);
+        for j in 0..210u64 {
+            let push_at = start + Duration::from_millis(50 * j);
+            va.record_push((1000 + j) * step, push_at);
+            assert!(va.record_arrival((1000 + j) * step, push_at + ms(5)));
+            let cost = va
+                .take_output(Some((1000 + j) * step), push_at + ms(5))
+                .expect("associated");
+            assert_eq!(cost, ms(5));
+            tracker.on_sample(Some(cost), push_at + ms(5));
+        }
+        assert!(!tracker.active(), "10 s of genuinely fast samples recovers");
+    }
+
+    #[test]
+    fn dxva_completion_samples_activate_and_timeouts_never_recover() {
+        // Synthetic DXVA timeline through the real pressure tracker:
+        // 1 ms submissions completing at 20 ms, every 50 ms. Completion
+        // evidence activates pressure; a stretch with NO observed
+        // completion feeds nothing new (the viewer only forwards changed
+        // sequences) and tick alone retains pressure — no false recovery.
+        use crate::stats::DecodePressureTracker;
+        let base = Instant::now();
+        let mut tracker = DecodePressureTracker::new();
+        for k in 0..60u64 {
+            let at = base + Duration::from_millis(50 * k);
+            let cost = gpu_completion_decode_sample(ms(1), Some(ms(20)))
+                .expect("slow completion is the sample");
+            tracker.on_sample(Some(cost), at);
+        }
+        assert!(tracker.active(), "sustained 20 ms completions activate");
+        for k in 60..360u64 {
+            let at = base + Duration::from_millis(50 * k);
+            let cost = gpu_completion_decode_sample(ms(1), None);
+            assert_eq!(cost, None, "timeout fabricates no sample");
+            tracker.tick(at);
+            assert!(tracker.active(), "evidence gap retains pressure");
+        }
+        // Genuine recovery: completions observed at 4 ms for 10 s.
+        for k in 360..580u64 {
+            let at = base + Duration::from_millis(50 * k);
+            let cost = gpu_completion_decode_sample(ms(1), Some(ms(4)))
+                .expect("fast completion is the sample");
+            tracker.on_sample(Some(cost), at);
+        }
+        assert!(!tracker.active(), "10 s of fast completions recovers");
     }
 }

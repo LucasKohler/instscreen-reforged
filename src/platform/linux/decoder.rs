@@ -13,7 +13,7 @@
 pub(crate) use crate::media::decoder::*;
 
 use crate::gst::gst_init;
-use crate::media::decoder::{DecMetricsSnapshot, DecMetricsTracker, TransferTimings};
+use crate::media::decoder::{DecMetricsSnapshot, DecMetricsTracker, TransferTimings, VaInFlight};
 use crate::media::vdec::{
     DecBackend, DecOverride, FailTracker, OutputWatch, VA_DECODE_LAUNCH, copy_nv12_planes, has_idr,
     select_backend,
@@ -38,6 +38,17 @@ const VA_FIRST_WAIT: Duration = Duration::from_millis(150);
 /// Upper bound for the end-of-stream drain in `flush`.
 #[cfg(test)]
 const VA_DRAIN_MAX: Duration = Duration::from_secs(2);
+/// Synthetic PTS step stamped on every pushed access unit (16.7 ms ≈ 60 fps
+/// cadence); the PTS is the association key for decode-cost samples (see
+/// `VaInFlight` in `media::decoder`).
+const VA_PTS_STEP_NS: u64 = 16_666_667;
+/// Upper bound on pushes awaiting their picture before the oldest association
+/// is dropped (a picture that emerges later simply gets no sample). Far above
+/// any reorder/DPB depth (≤16 frames) at any sane cadence.
+const VA_MAX_IN_FLIGHT: usize = 512;
+/// A picture emerging more than this long after its push was idle waiting
+/// (paused stream), not decode work: no sample is charged for it.
+const VA_MAX_SAMPLE_AGE: Duration = Duration::from_secs(10);
 
 enum Engine {
     Va(Box<VaDecoder>),
@@ -269,6 +280,14 @@ struct VaDecoder {
     need_key: bool,
     got_frame: bool,
     pts: u64,
+    /// Pushes whose picture has not come out yet, keyed by synthetic PTS and
+    /// stamped with their appsink arrival instant by the sink-pad probe of
+    /// the current pipeline: associates each delivered picture with its
+    /// originating push (see `DecodeCostOrigin::VaPushToOutput`). Shared
+    /// with the probe closure on the pipeline streaming thread; every lock
+    /// on it is held only inside the store operations themselves, never
+    /// across `push_buffer`, `try_pull_sample` or pipeline teardown.
+    in_flight: Arc<Mutex<VaInFlight>>,
     watch: OutputWatch,
     /// Monotonic reference for the watch.
     epoch: Instant,
@@ -283,7 +302,15 @@ struct VaPipe {
 }
 
 impl VaPipe {
-    fn new() -> Result<Self> {
+    /// Builds one pipeline generation. Creating it is the in-flight restart
+    /// boundary: the shared store moves to a fresh generation (old pushes
+    /// forgotten, PTS restarts at zero) BEFORE the probe below is installed
+    /// with the new generation number, so a late stamp from a replaced
+    /// pipeline's probe — fired during or after its teardown — is refused
+    /// instead of crossing into this generation. The store lock is released
+    /// before the pipeline is set Playing and before any old pipeline is
+    /// dropped by the caller (teardown never runs under the lock).
+    fn new(in_flight: &Arc<Mutex<VaInFlight>>) -> Result<Self> {
         gst_init()?;
         let pipeline = gst::parse::launch(VA_DECODE_LAUNCH)
             .map_err(|e| anyhow!("pipeline vah264dec: {e}"))?
@@ -297,7 +324,9 @@ impl VaPipe {
         let src = by_name("src")?
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| anyhow!("src não é AppSrc"))?;
-        let sink = by_name("out")?
+        let out_elem = by_name("out")?;
+        let sink_pad = out_elem.static_pad("sink");
+        let sink = out_elem
             .downcast::<gst_app::AppSink>()
             .map_err(|_| anyhow!("out não é AppSink"))?;
         let dec = by_name("dec")?;
@@ -307,6 +336,43 @@ impl VaPipe {
         }
         if dec.find_property("qos").is_some() {
             dec.set_property_from_str("qos", "false");
+        }
+        // Arrival stamp (1.4), at the real output boundary: a BUFFER pad
+        // probe on the appsink sink pad fires on the pipeline streaming
+        // thread as each finished buffer passes the pad — after vah264dec
+        // (whose system-memory NV12 caps mean the current pipeline already
+        // materialized NV12 in RAM before this point), before the appsink
+        // retains the sample in its queue. Stamping here, rather than when
+        // the decode loop later pulls the sample, keeps a busy loop
+        // (copying the previous frame, running `on_frame`) from inflating
+        // the decode sample with queue wait. The probe only reads the
+        // buffer PTS and stamps the shared store under a short lock (a
+        // poisoned lock simply drops the stamp: no unequivocal observation,
+        // no sample) — it never pulls, pushes or blocks the stream. A
+        // missing sink pad disables VA decode samples for this pipeline
+        // rather than failing it: pictures keep flowing, none is timed.
+        let generation = in_flight
+            .lock()
+            .map(|mut store| store.restart())
+            .unwrap_or(0);
+        match sink_pad {
+            Some(pad) => {
+                let stamps = Arc::clone(in_flight);
+                let _probe_id = pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    if let Some(buffer) = info.buffer()
+                        && let Some(pts) = buffer.pts().map(|t| t.nseconds())
+                        && let Ok(mut store) = stamps.lock()
+                    {
+                        store.record_arrival_in_generation(generation, pts, Instant::now());
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            }
+            None => {
+                eprintln!(
+                    "[decoder] vah264dec: appsink sem sink pad; amostras de decode VA desabilitadas"
+                );
+            }
         }
         let this = Self {
             pipeline,
@@ -347,16 +413,43 @@ impl Drop for VaPipe {
 
 impl VaDecoder {
     fn new() -> Result<Self> {
+        let in_flight = Arc::new(Mutex::new(VaInFlight::new(
+            VA_MAX_IN_FLIGHT,
+            VA_MAX_SAMPLE_AGE,
+        )));
         Ok(Self {
-            pipe: VaPipe::new()?,
+            pipe: VaPipe::new(&in_flight)?,
             fails: FailTracker::default(),
             need_key: true,
             got_frame: false,
             pts: 0,
+            in_flight,
             watch: OutputWatch::default(),
             epoch: Instant::now(),
             stale: false,
         })
+    }
+
+    /// Records one push in the shared store. The lock is released on return,
+    /// before `push_buffer` runs — never held across the push. A poisoned
+    /// store simply records nothing (that picture will sample none).
+    fn record_push(&self, pts_ns: u64, at: Instant) {
+        if let Ok(mut store) = self.in_flight.lock() {
+            store.record_push(pts_ns, at);
+        }
+    }
+
+    /// Consumes the originating push of one pulled picture and returns its
+    /// stamped decode sample (see `VaInFlight::take_output`): the cost is
+    /// the arrival age recorded by the sink-pad probe, so `pulled_at` (the
+    /// pull instant, captured by the caller right after `try_pull_sample`
+    /// returns) never enters it. The lock is taken only after the pull has
+    /// returned and released on return.
+    fn take_output(&self, pts_ns: Option<u64>, pulled_at: Instant) -> Option<Duration> {
+        match self.in_flight.lock() {
+            Ok(mut store) => store.take_output(pts_ns, pulled_at),
+            Err(_) => None,
+        }
     }
 
     /// Records a failure: restarts the pipeline (flush) and asks the caller for a keyframe, or
@@ -371,7 +464,11 @@ impl VaDecoder {
         if !self.got_frame && self.fails.fail() {
             return VaOutcome::GiveUp(e);
         }
-        match VaPipe::new() {
+        // The replacement pipeline restarts the in-flight generation (see
+        // `VaPipe::new`); assigning it drops the old pipeline — its probe
+        // may still fire during that teardown, but only with the old
+        // generation number, so every late stamp is refused.
+        match VaPipe::new(&self.in_flight) {
             Ok(p) => {
                 self.pipe = p;
                 VaOutcome::Err(e)
@@ -395,7 +492,8 @@ impl VaDecoder {
             self.need_key = false;
         }
         if self.stale {
-            match VaPipe::new() {
+            // Rebuilt pipeline, new in-flight generation (see `VaPipe::new`).
+            match VaPipe::new(&self.in_flight) {
                 Ok(p) => {
                     self.pipe = p;
                     self.stale = false;
@@ -410,15 +508,20 @@ impl VaDecoder {
         }
         self.watch.begin(self.epoch.elapsed());
         let mut buffer = gst::Buffer::from_slice(au.to_vec());
+        let push_pts = self.pts;
         if let Some(b) = buffer.get_mut() {
-            b.set_pts(gst::ClockTime::from_nseconds(self.pts));
+            b.set_pts(gst::ClockTime::from_nseconds(push_pts));
         }
-        self.pts += 16_666_667;
-        // Decode-cost segment start (1.4): `push_buffer` of this AU.
-        // The segment (see `DecodeCostOrigin::VaPushToOutput`) is only
-        // charged when the pull below actually returns a picture, and
-        // only to the first picture this push released.
-        let push_started = Instant::now();
+        self.pts += VA_PTS_STEP_NS;
+        // Decode-cost association (1.4): record this push (PTS + instant)
+        // BEFORE `push_buffer` (the store lock is released before the
+        // push itself). The sample is charged later, to the picture whose
+        // output PTS matches this push exactly and whose arrival the
+        // sink-pad probe stamped — never to whatever an immediate pull
+        // happens to return for this call, never to a neighbouring push
+        // when the identity is unknown, and never at pull time (see
+        // `DecodeCostOrigin::VaPushToOutput`).
+        self.record_push(push_pts, Instant::now());
         if let Err(e) = self.pipe.src.push_buffer(buffer) {
             return self.failed(anyhow!("push_buffer: {e:?}"));
         }
@@ -436,17 +539,26 @@ impl VaDecoder {
             .try_pull_sample(gst::ClockTime::from_nseconds(wait.as_nanos() as u64))
         {
             wait = Duration::ZERO;
-            // Captured before `sample_to_nv12` so the appsink map/plane
-            // copy (transfer) stays outside the decode segment.
-            let since_push = push_started.elapsed();
-            let first_released = emitted == 0;
+            // PTS association (1.4), consumed before `sample_to_nv12` so
+            // the appsink map/plane copy (transfer) stays outside the
+            // decode segment. `Instant::now()` here is only the pull
+            // instant; the sample itself is the sink-pad arrival stamp of
+            // the originating push (see `VaInFlight::take_output`) — the
+            // picture may have been ready since that stamp while this loop
+            // was copying the previous frame or running `on_frame`, and
+            // that queue wait is not decode. No exact/unambiguous match
+            // with an observed arrival (missing/unknown/duplicated/expired
+            // PTS, or no stamp) means no sample — never this push's age
+            // and never a neighbour's.
+            let out_pts = sample.buffer().and_then(|b| b.pts()).map(|t| t.nseconds());
+            let cost = self.take_output(out_pts, Instant::now());
             match sample_to_nv12(&sample, pool) {
                 Ok((f, timings)) => {
                     emitted += 1;
                     // A picture out of vah264dec is proven accelerated output.
                     metrics.note_frame(true, timings);
-                    if first_released {
-                        metrics.note_decode_sample(since_push);
+                    if let Some(cost) = cost {
+                        metrics.note_decode_sample(cost);
                     }
                     on_frame(f);
                 }
@@ -494,11 +606,19 @@ impl VaDecoder {
                 .try_pull_sample(gst::ClockTime::from_mseconds(50))
             {
                 Some(sample) => {
+                    // Consume the PTS association: the picture leaves the
+                    // in-flight set even on this drain path (its arrival was
+                    // stamped at the appsink pad like any other), keeping
+                    // the set consistent for the rebuild that follows.
+                    let out_pts = sample.buffer().and_then(|b| b.pts()).map(|t| t.nseconds());
+                    let _ = self.take_output(out_pts, Instant::now());
                     let (frame, timings) = sample_to_nv12(&sample, pool)?;
                     metrics.note_frame(true, timings);
-                    // No decode sample: `flush` drains pictures the
-                    // pipeline already holds back, so timing the drain
-                    // would charge another AU's work to this call.
+                    // Still no decode sample: `flush` drains pictures the
+                    // pipeline already holds back behind an EOS, so the
+                    // elapsed drain wait is not decode cost attributable
+                    // to the originating push. Consumption above only keeps
+                    // the in-flight set consistent for the rebuild.
                     on_frame(frame);
                 }
                 None => {

@@ -15,6 +15,18 @@
 //! (`CAN_PROVIDE_SAMPLES` alone keeps the client path). The DXVA staging size is
 //! derived from `RowPitch` times the verified staging height, never `DepthPitch`.
 //!
+//! DXVA decode-cost evidence (1.4): `ProcessOutput` only proves GPU submission — under
+//! load it returns in ~0.5–2 ms while completion lands at the staging `Map` (18–22 ms),
+//! so the ProcessOutput duration is NOT the DXVA decode sample. Instead one D3D11 event
+//! query is inserted in the command stream right after `ProcessOutput` returns the
+//! surface and polled (bounded) before the staging copy: the sample is the span from the
+//! `ProcessOutput` start until the event signals completion of the submitted decode work
+//! (see `DecodeCostOrigin::DxvaGpuCompletion` in `media::decoder`). This costs no extra
+//! pipeline latency — the staging `Map` used to block there anyway. No query, a timeout
+//! or an API error yields no sample for that picture, never the fast submission time.
+//! The MF software engine decodes synchronously inside `ProcessOutput`, so its sample
+//! remains that call (plus the same-call `ProcessInput`).
+//!
 //! If DXVA is refused at init, or its output stops being a DXGI surface mid-stream, the
 //! decoder falls back to the software engine for good and returns an error for the access
 //! unit in hand, so the caller goes back to asking for an IDR (cancellation semantics of
@@ -28,6 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::Interface;
@@ -420,15 +433,26 @@ impl SoftDecoder {
         unsafe {
             let may_reuse = self.fmt.input_may_reuse();
             let sample = fill_input_sample(&mut self.in_sample, au, may_reuse)?;
-            if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
-                if e.code() != MF_E_NOTACCEPTING {
-                    return Err(e.into());
+            // Real ProcessInput cost (1.4): queueing work done here must not
+            // vanish from the decode segment when this same call goes on to
+            // release the picture. The segment is charged to the first
+            // picture of the immediately following drain only; if that drain
+            // releases nothing it is dropped (never charged to a later
+            // call's picture), and pictures released by the not-accepting
+            // drain belong to the previous AU, so they get no extra.
+            let input_started = Instant::now();
+            let first_segment_extra = match self.mft.ProcessInput(0, &sample, 0) {
+                Ok(()) => Some(input_started.elapsed()),
+                Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                    self.drain(pool, metrics, on_frame, None)?;
+                    let retry_started = Instant::now();
+                    self.mft.ProcessInput(0, &sample, 0)?;
+                    Some(retry_started.elapsed())
                 }
-                self.drain(pool, metrics, on_frame)?;
-                self.mft.ProcessInput(0, &sample, 0)?;
-            }
+                Err(e) => return Err(e.into()),
+            };
+            self.drain(pool, metrics, on_frame, first_segment_extra)
         }
-        self.drain(pool, metrics, on_frame)
     }
 
     fn drain(
@@ -436,7 +460,11 @@ impl SoftDecoder {
         pool: &Nv12Pool,
         metrics: &mut DecMetricsTracker,
         on_frame: &mut impl FnMut(Nv12),
+        first_segment_extra: Option<Duration>,
     ) -> Result<()> {
+        // Same-call ProcessInput segment (see `decode`): charged to the
+        // first picture this drain releases, then spent.
+        let mut first_segment_extra = first_segment_extra;
         loop {
             unsafe {
                 // PROVIDES_SAMPLES: the MFT allocates the output sample, so
@@ -469,11 +497,13 @@ impl SoftDecoder {
                 }];
                 let mut status = 0u32;
                 // Decode segment for this iteration (1.4): the elapsed
-                // `ProcessOutput` call. It becomes a decode sample only
-                // if this call actually yields a picture below —
-                // NEED_MORE_INPUT/STREAM_CHANGE/error iterations and
-                // sample-less successes produce none. Input filling and
-                // `ProcessInput` are outside it, as is the plane copy.
+                // `ProcessOutput` call (synchronous CPU decode here). It
+                // becomes a decode sample only if this call actually yields
+                // a picture below — NEED_MORE_INPUT/STREAM_CHANGE/error
+                // iterations and sample-less successes produce none. The
+                // first picture of the drain also carries the same-call
+                // `ProcessInput` segment (see `decode`); input filling and
+                // the plane copy stay outside.
                 let output_started = Instant::now();
                 let r = self.mft.ProcessOutput(0, &mut out, &mut status);
                 let decode_segment = output_started.elapsed();
@@ -542,7 +572,9 @@ impl SoftDecoder {
                             plane_copy,
                         },
                     );
-                    metrics.note_decode_sample(decode_segment);
+                    let segment =
+                        decode_segment + first_segment_extra.take().unwrap_or(Duration::ZERO);
+                    metrics.note_decode_sample(segment);
                     on_frame(f);
                 }
             }
@@ -580,6 +612,112 @@ fn give_up<E: std::fmt::Display>(e: E) -> DxvaOutcome {
 /// Surfaces the MFT writes decoded pictures into (rotated, never reused until copied out).
 const DXVA_POOL: usize = 4;
 
+/// Bound on waiting for the per-frame completion event before the staging readback
+/// (see the module docs): generous against slow completions (~20 ms under load), yet
+/// bounded so a wedged query cannot stall the decode thread here — the staging `Map`
+/// still synchronizes exactly as it did before this evidence existed.
+const DXVA_COMPLETION_WAIT: Duration = Duration::from_millis(250);
+
+/// Pause between two event polls while waiting for GPU completion. Sleeping
+/// (never `spin_loop`) keeps a ~20 ms completion wait from burning a core for
+/// every frame; the resulting observation granularity is far below the
+/// completion spans this evidence exists to distinguish.
+const DXVA_COMPLETION_POLL_INTERVAL: Duration = Duration::from_micros(500);
+
+/// `D3D11_ASYNC_GETDATA_DONOTFLUSH` bit for `GetData` polls: `0x1`.
+///
+/// Attempt 1 passed `0x1` believing it was `DONOTWAIT`; it is DONOTFLUSH,
+/// and the mislabel hid the real hazard: with DONOTFLUSH `GetData` itself
+/// must not flush, so the `End` inserted for this frame could sit in the
+/// (immediate) context's command buffer — never submitted to the GPU —
+/// while the poll waited for it before the staging copy that would have
+/// flushed it. Progress is therefore guaranteed explicitly instead:
+/// `signal_completion` calls `Flush()` right after `End`, and only then
+/// does polling start (with DONOTFLUSH, so repeated polls do not re-flush
+/// an already-submitted buffer). The `DONOTWAIT` bit (`0x2`) is deliberately
+/// not used for this event query: on this host's runtime (NVIDIA, exercised
+/// by the DXVA smoke fixture) `GetData(..., 0x2)` returns `E_INVALIDARG`
+/// (0x80070057) for a `D3D11_QUERY_EVENT`, while the DONOTFLUSH poll below
+/// reports not-ready as `S_FALSE`/`DXGI_ERROR_WAS_STILL_DRAWING` and ready
+/// as `S_OK` with `BOOL TRUE` — the combination [`dxva_event_poll`] reads.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_async_getdata_flag>
+const DXVA_GETDATA_DONOTFLUSH: u32 = 0x0000_0001;
+
+/// One poll of an armed D3D11 event query, classified (see
+/// [`dxva_event_poll`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DxvaEventPoll {
+    /// The GPU signalled completion of everything submitted before the event.
+    Ready,
+    /// Not signalled yet: keep waiting (bounded by the caller's deadline).
+    Pending,
+    /// The query call itself failed: no completion evidence exists.
+    Failed,
+}
+
+/// Classifies one `GetData` call on a `D3D11_QUERY_EVENT` query.
+///
+/// In windows 0.62 `GetData` converts its `HRESULT` with `HRESULT::ok()`,
+/// which also accepts `S_FALSE`: a not-ready result therefore arrives as
+/// `Ok(())`, indistinguishable from `S_OK` by the `Result` alone. For an
+/// event query the `BOOL` written to the out-buffer is the second half of
+/// the signal — ready is `S_OK` **and** `BOOL TRUE` — so success is only
+/// `Ready` when `signaled` is true; `Ok` with `BOOL FALSE` (including the
+/// `S_FALSE` collapse, whose buffer we pre-zero) is `Pending`. A
+/// `DXGI_ERROR_WAS_STILL_DRAWING` error is likewise `Pending`; any other
+/// error is `Failed` regardless of the buffer (failed calls write nothing
+/// trustworthy).
+fn dxva_event_poll(result: Result<(), i32>, signaled: bool) -> DxvaEventPoll {
+    match result {
+        Ok(()) if signaled => DxvaEventPoll::Ready,
+        Ok(()) => DxvaEventPoll::Pending,
+        Err(code) if code == DXGI_ERROR_WAS_STILL_DRAWING.0 => DxvaEventPoll::Pending,
+        Err(_) => DxvaEventPoll::Failed,
+    }
+}
+
+/// Outcome of the bounded completion wait built on [`wait_for_dxva_event`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DxvaEventWait {
+    /// Observed completion, as the span from the wait's start instant.
+    Ready(Duration),
+    /// The deadline passed while still pending: completion was NOT observed
+    /// before the staging readback, so no decode sample may be taken.
+    TimedOut,
+    /// A poll returned `Failed`: no completion evidence exists.
+    Failed,
+}
+
+/// Bounded wait for one armed event query: poll, and while `Pending` sleep
+/// `poll_interval` (never spin) until `timeout` from `started` elapses.
+///
+/// This is the exact loop `DxvaDecoder::poll_completion` runs, with the
+/// single `GetData` call factored into `poll_once` so tests drive the same
+/// state machine (pending → ready, pending → timeout, error) with fake
+/// poll results. Production passes a closure performing one
+/// `GetData(DONOTFLUSH)` poll (after `signal_completion`'s explicit
+/// `Flush`) classified by [`dxva_event_poll`].
+fn wait_for_dxva_event(
+    started: Instant,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut poll_once: impl FnMut() -> DxvaEventPoll,
+) -> DxvaEventWait {
+    let deadline = started + timeout;
+    loop {
+        match poll_once() {
+            DxvaEventPoll::Ready => return DxvaEventWait::Ready(started.elapsed()),
+            DxvaEventPoll::Failed => return DxvaEventWait::Failed,
+            DxvaEventPoll::Pending => {
+                if Instant::now() >= deadline {
+                    return DxvaEventWait::TimedOut;
+                }
+                std::thread::sleep(poll_interval);
+            }
+        }
+    }
+}
+
 struct DxvaDecoder {
     // Field order = drop order: MFT first, then the manager/device, `_mf` (MFShutdown) last.
     mft: IMFTransform,
@@ -587,6 +725,15 @@ struct DxvaDecoder {
     out_pool: Vec<(ID3D11Texture2D, IMFSample)>,
     out_next: usize,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    /// Per-frame GPU-completion event query (see the module docs); `None` when
+    /// creation failed (or a hard GetData error killed it: `event_query_dead`),
+    /// in which case DXVA pictures get no decode sample.
+    event_query: Option<ID3D11Query>,
+    event_query_dead: bool,
+    /// Whether `signal_completion` armed the query for the picture in
+    /// flight. Polling an unarmed query could read a stale signal as fresh
+    /// completion evidence, so it yields none.
+    event_armed: bool,
     fmt: OutFormat,
     _manager: IMFDXGIDeviceManager,
     _gpu: Gpu,
@@ -622,12 +769,17 @@ impl DxvaDecoder {
                 "[decoder] DXVA flags MFT entrada=0x{:x} saida=0x{:x}",
                 fmt.in_flags, fmt.out_flags
             );
+            let event_query = Self::create_event_query(&gpu.device);
+            let event_query_dead = event_query.is_none();
             let mut d = Self {
                 mft,
                 in_sample: None,
                 out_pool: Vec::new(),
                 out_next: 0,
                 staging: None,
+                event_query,
+                event_query_dead,
+                event_armed: false,
                 fmt,
                 _manager: manager,
                 _gpu: gpu,
@@ -794,28 +946,25 @@ impl DxvaDecoder {
             } else {
                 None
             };
-            let (returned, result, decode_segment) = unsafe {
+            // Two segments per iteration (1.4): `submission` is the elapsed
+            // `ProcessOutput` call (GPU submission only — fast even when the
+            // GPU is still decoding) and `output_started` is its start, from
+            // which the completion evidence is measured in `copy_surface`
+            // (see the module docs). Neither is charged yet: a sample exists
+            // only if this iteration's picture is verified and delivered.
+            let output_started = Instant::now();
+            let (returned, result, submission) = unsafe {
                 let mut out = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
                     pSample: std::mem::ManuallyDrop::new(supplied),
                     ..Default::default()
                 }];
                 let mut status = 0u32;
-                // Decode segment for this iteration (1.4): the elapsed
-                // `ProcessOutput` call, charged only when the sample it
-                // produced survives verification/copy below and is
-                // delivered. GPU completion surfacing at the staging
-                // `Map` stays in the download leg, not here.
-                let output_started = Instant::now();
                 let r = self.mft.ProcessOutput(0, &mut out, &mut status);
-                let decode_segment = output_started.elapsed();
+                let submission = output_started.elapsed();
                 let [o] = out;
                 drop(std::mem::ManuallyDrop::into_inner(o.pEvents));
-                (
-                    std::mem::ManuallyDrop::into_inner(o.pSample),
-                    r,
-                    decode_segment,
-                )
+                (std::mem::ManuallyDrop::into_inner(o.pSample), r, submission)
             };
             match result {
                 Ok(()) => {}
@@ -833,7 +982,10 @@ impl DxvaDecoder {
             let Some(sample) = returned else {
                 return give_up(anyhow!("DXVA: ProcessOutput sem amostra"));
             };
-            match self.copy_surface(&sample, decode_segment, pool, metrics, on_frame) {
+            // Arm the completion event behind the MFT's submitted decode work
+            // (see the module docs); `copy_surface` polls it before readback.
+            self.signal_completion();
+            match self.copy_surface(&sample, submission, output_started, pool, metrics, on_frame) {
                 Ok(()) => {}
                 Err(o) => return o,
             }
@@ -847,13 +999,136 @@ impl DxvaDecoder {
         Ok(self.out_pool[idx].1.clone())
     }
 
+    /// Creates the per-frame completion event query on the decoder's device.
+    /// Failure is not fatal: DXVA keeps decoding, its pictures simply carry
+    /// no decode-cost sample (honest absence over a fabricated fast sample).
+    fn create_event_query(device: &ID3D11Device) -> Option<ID3D11Query> {
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        let mut query = None;
+        match unsafe { device.CreateQuery(std::ptr::addr_of!(desc), Some(&mut query)) } {
+            Ok(()) => query,
+            Err(e) => {
+                eprintln!(
+                    "[decoder] DXVA: query de evento D3D11 indisponível ({e}); quadros sem amostra de decode"
+                );
+                None
+            }
+        }
+    }
+
+    /// Inserts the completion event in the GPU command stream (see the
+    /// module docs) AND flushes it there: `End` alone only queues the query
+    /// in the immediate context, and the next flush-worthy command used to
+    /// be the staging copy that `poll_completion` runs BEFORE — an unflushed
+    /// event can therefore stay pending for the whole wait. Lazily recreates
+    /// the query after a timeout dropped it; a hard API error
+    /// (`event_query_dead`) disables evidence for good.
+    fn signal_completion(&mut self) {
+        if self.event_query.is_none() && !self.event_query_dead {
+            self.event_query = Self::create_event_query(&self._gpu.device);
+            if self.event_query.is_none() {
+                self.event_query_dead = true;
+            }
+        }
+        if let Some(q) = &self.event_query {
+            // `End` on an event query places it in the command stream right
+            // behind the MFT's submitted decode work: the GPU signals it only
+            // once everything before it completed. `Flush` then submits the
+            // command buffer, guaranteeing the query reaches the GPU before
+            // anyone polls it — progress must not depend on a later staging
+            // command happening to flush for us.
+            unsafe {
+                self._gpu.context.End(q);
+                self._gpu.context.Flush();
+            }
+            self.event_armed = true;
+        } else {
+            self.event_armed = false;
+        }
+    }
+
+    /// Bounded wait for the armed event; returns the span from
+    /// `output_started` until the GPU signalled completion, or `None` (no
+    /// evidence: no query, timeout, or API error). Called from
+    /// `copy_surface` after verification and before the staging copy, so no
+    /// readback time is inside the returned span. The wait itself replaces
+    /// the stall the staging `Map` used to take, so delivery cadence is
+    /// unchanged. A timeout drops the query (a fresh, unarmed one is created
+    /// for the next picture — a wedged query is never re-polled, so a stale
+    /// late signal cannot become the next frame's evidence); a hard error
+    /// disables evidence (`event_query_dead`). Polling sleeps between
+    /// `GetData` calls (see [`wait_for_dxva_event`]) — no per-frame spin.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-getdata>
+    fn poll_completion(&mut self, output_started: Instant) -> Option<Duration> {
+        if !self.event_armed {
+            return None;
+        }
+        self.event_armed = false;
+        let query = self.event_query.clone()?;
+        let context = self._gpu.context.clone();
+        let mut last_error: Option<i32> = None;
+        let wait = wait_for_dxva_event(
+            output_started,
+            DXVA_COMPLETION_WAIT,
+            DXVA_COMPLETION_POLL_INTERVAL,
+            || {
+                // BOOL FALSE pre-zeroed on every poll: `GetData` reports
+                // not-ready as `S_FALSE`, which windows 0.62's `ok()`
+                // collapses into `Ok(())` without writing the buffer — the
+                // untouched false is then Pending, never a fabricated Ready.
+                // A ready event query returns `S_OK` and writes TRUE (see
+                // `dxva_event_poll`). DONOTFLUSH (0x1) keeps this poll from
+                // re-flushing the command buffer `signal_completion`
+                // already flushed with `Flush()` after `End`: progress is
+                // guaranteed there, before any poll, so the query can never
+                // sit unsubmitted while we wait for it.
+                let mut signaled: i32 = 0;
+                let r = unsafe {
+                    context.GetData(
+                        &query,
+                        Some(&mut signaled as *mut i32 as *mut c_void),
+                        std::mem::size_of::<i32>() as u32,
+                        DXVA_GETDATA_DONOTFLUSH,
+                    )
+                };
+                dxva_event_poll(
+                    r.map_err(|e| {
+                        last_error = Some(e.code().0);
+                        e.code().0
+                    }),
+                    signaled != 0,
+                )
+            },
+        );
+        match wait {
+            DxvaEventWait::Ready(cost) => Some(cost),
+            DxvaEventWait::TimedOut => {
+                self.event_query = None;
+                None
+            }
+            DxvaEventWait::Failed => {
+                eprintln!(
+                    "[decoder] DXVA: GetData do evento de conclusão falhou (HRESULT 0x{:08x}); evidência suspensa",
+                    last_error.unwrap_or_default() as u32
+                );
+                self.event_query = None;
+                self.event_query_dead = true;
+                None
+            }
+        }
+    }
+
     /// Verifies one output sample really is a D3D11 NV12 surface, stages it to RAM
     /// (timed as download) and copies the visible crop into a pooled NV12 (timed as
     /// plane copy). Any verification failure is a DXVA refusal, not a software picture.
     fn copy_surface(
         &mut self,
         sample: &IMFSample,
-        decode_segment: Duration,
+        submission: Duration,
+        output_started: Instant,
         pool: &Nv12Pool,
         metrics: &mut DecMetricsTracker,
         on_frame: &mut impl FnMut(Nv12),
@@ -915,9 +1190,19 @@ impl DxvaDecoder {
             (desc.Width, desc.Height)
         };
 
+        // Completion evidence (1.4), observed BEFORE any readback: poll the event
+        // armed right after ProcessOutput (see the module docs). The span from the
+        // ProcessOutput start to the GPU signalling completion is the decode
+        // sample; verification above (microseconds of COM calls) sits inside it,
+        // the staging copy/Map below does not. `None` = no evidence obtained, so
+        // the staging `Map` still synchronizes as it always did — but no decode
+        // sample is fabricated from submission time either.
+        let completion = self.poll_completion(output_started);
         // Download: staging copy (respecting the subresource the DXGI buffer named,
         // whole surface) plus the Map that synchronizes it. This is the effective
         // GPU->RAM transfer; the CPU plane copy below is measured apart from it.
+        // The GPU has already completed the decode when completion was observed,
+        // so this leg no longer waits for decode work.
         let download_started = Instant::now();
         let staging = self.staging_for(desc_w, desc_h).map_err(give_up)?;
         // The height trusted below is this staging texture's own, re-read
@@ -1028,7 +1313,11 @@ impl DxvaDecoder {
                 plane_copy,
             },
         );
-        metrics.note_decode_sample(decode_segment);
+        // Only observed GPU completion counts as a DXVA decode sample (see
+        // the module docs); submission time alone never reaches the tracker.
+        if let Some(cost) = gpu_completion_decode_sample(submission, completion) {
+            metrics.note_decode_sample(cost);
+        }
         on_frame(frame);
         Ok(())
     }
@@ -1086,6 +1375,102 @@ mod tests {
             2048 * 1080 * 3 / 2
         );
         assert_eq!(staging_nv12_len(1920, 1920, 1080).unwrap(), 1920 * 1620);
+    }
+
+    #[test]
+    fn dxva_event_poll_reads_s_false_and_bool_together() {
+        // The windows 0.62 `GetData` trap: `HRESULT::ok()` accepts S_FALSE,
+        // so a not-ready poll arrives as `Ok(())` — ready is only S_OK
+        // together with a TRUE BOOL in the out-buffer (pre-zeroed per poll
+        // by the caller, so the S_FALSE path leaves FALSE behind).
+        assert_eq!(
+            dxva_event_poll(Ok(()), false),
+            DxvaEventPoll::Pending,
+            "S_FALSE collapsed by ok(), BOOL FALSE: pending, never Ready"
+        );
+        assert_eq!(dxva_event_poll(Ok(()), true), DxvaEventPoll::Ready);
+        // WAS_STILL_DRAWING is pending too, whatever the buffer holds.
+        assert_eq!(
+            dxva_event_poll(Err(DXGI_ERROR_WAS_STILL_DRAWING.0), false),
+            DxvaEventPoll::Pending
+        );
+        assert_eq!(
+            dxva_event_poll(Err(DXGI_ERROR_WAS_STILL_DRAWING.0), true),
+            DxvaEventPoll::Pending
+        );
+        // Any other error fabricates no evidence, even with a stale TRUE.
+        assert_eq!(
+            dxva_event_poll(Err(0x8000_4005u32 as i32), true),
+            DxvaEventPoll::Failed
+        );
+        assert_eq!(
+            dxva_event_poll(Err(0x8000_4005u32 as i32), false),
+            DxvaEventPoll::Failed
+        );
+        // The flag is DONOTFLUSH (0x1), paired with the explicit `Flush()`
+        // after `End` in `signal_completion` (progress guarantee); the
+        // DONOTWAIT bit (0x2) is never set — this host's runtime rejects
+        // `GetData(..., 0x2)` on an event query with E_INVALIDARG, as the
+        // DXVA smoke fixture demonstrated against attempt 1's successor.
+        assert_eq!(DXVA_GETDATA_DONOTFLUSH, 0x0000_0001);
+        assert_eq!(
+            DXVA_GETDATA_DONOTFLUSH,
+            D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32
+        );
+        assert_eq!(DXVA_GETDATA_DONOTFLUSH & 0x0000_0002, 0);
+    }
+
+    #[test]
+    fn dxva_completion_wait_ready_timeout_and_error() {
+        // The same bounded wait `poll_completion` runs, driven by fake
+        // GetData classifications: pending (S_FALSE/BOOL FALSE, then
+        // WAS_STILL_DRAWING) until the event signals.
+        let started = Instant::now();
+        let mut seq = vec![
+            dxva_event_poll(Ok(()), false),
+            dxva_event_poll(Err(DXGI_ERROR_WAS_STILL_DRAWING.0), false),
+            dxva_event_poll(Ok(()), true),
+        ]
+        .into_iter();
+        let outcome = wait_for_dxva_event(
+            started,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            || seq.next().unwrap_or(DxvaEventPoll::Pending),
+        );
+        assert!(
+            matches!(outcome, DxvaEventWait::Ready(_)),
+            "pending polls followed by TRUE must observe completion: {outcome:?}"
+        );
+        // Never signalled: the deadline ends the wait with TimedOut (no
+        // sample may be taken from submission time instead), after polling
+        // more than once — the loop sleeps between polls, it does not spin
+        // or give up on the first pending result.
+        let mut calls = 0u32;
+        let outcome = wait_for_dxva_event(
+            Instant::now(),
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            || {
+                calls += 1;
+                dxva_event_poll(Ok(()), false)
+            },
+        );
+        assert_eq!(outcome, DxvaEventWait::TimedOut);
+        assert!(calls >= 2, "pending must be re-polled until the deadline");
+        // A hard GetData error ends the wait immediately as Failed.
+        let mut calls = 0u32;
+        let outcome = wait_for_dxva_event(
+            Instant::now(),
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            || {
+                calls += 1;
+                dxva_event_poll(Err(0x8000_4005u32 as i32), false)
+            },
+        );
+        assert_eq!(outcome, DxvaEventWait::Failed);
+        assert_eq!(calls, 1, "errors are not retried until the deadline");
     }
 
     #[test]
@@ -1283,6 +1668,17 @@ mod tests {
     /// exercise the forced software path in the app with `INSTSCREEN_DECODER=mfsoftware`
     /// (or `software`); `INSTSCREEN_DECODER=dxva` forces the accelerated attempt, which
     /// falls back by itself when the driver refuses.
+    ///
+    /// Certifying the 1.4 completion evidence on real DXVA hardware: run this smoke
+    /// test, then load the GPU (or decode larger frames) and compare: the DXVA
+    /// `decode_p95` (event-query completion) must rise with real decode work while
+    /// any residual submission-only timing would stay ~0.5–2 ms; the staging
+    /// `download_p95` must drop back to copy+Map only once completion is observed.
+    /// Deterministic logic coverage lives in `media::decoder` tests
+    /// (`gpu_completion_decode_sample`) and in `dxva_event_poll` /
+    /// `wait_for_dxva_event` tests above; on a machine where DXVA stays in
+    /// effect, this smoke proves the query path signals and every delivered
+    /// DXVA picture carries a completion sample.
     #[test]
     fn dxva_smoke_decodes_fixture_or_falls_back_honestly() {
         let _com = crate::audio::ComGuard::init();
@@ -1377,7 +1773,8 @@ mod tests {
         let snap = dec.metrics();
         eprintln!(
             "[dxva-smoke] backend={} attempted={:?} proven={} frames={} accel={} sw={} \
-             fallbacks={} download_origin={:?} download_p95={:?} copy_p95={:?} transfer_p95={:?} sizes={:?}",
+             fallbacks={} download_origin={:?} download_p95={:?} copy_p95={:?} transfer_p95={:?} \
+             decode_origin={:?} decode_p95={:?} decode_latest={:?} sizes={:?}",
             snap.backend.display_name(),
             snap.attempted,
             snap.accelerated_proven,
@@ -1389,6 +1786,9 @@ mod tests {
             snap.download_p95,
             snap.copy_p95,
             snap.transfer_p95,
+            snap.decode_origin,
+            snap.decode_p95,
+            snap.decode_latest,
             sizes,
         );
         assert!(!sizes.is_empty(), "fixture produced no pictures");
@@ -1396,10 +1796,15 @@ mod tests {
         assert_eq!(sizes.last(), Some(&(256, 144)), "format change not decoded");
         assert_eq!(snap.attempted, Some(DecBackend::Dxva));
         assert_eq!(snap.frames as usize, sizes.len());
-        // Every delivered picture on either MFT engine carries its
-        // `ProcessOutput` decode segment (retained window is not full
-        // for this fixture's handful of frames).
-        assert_eq!(snap.decode_origin, DecodeCostOrigin::MftProcessOutput);
+        // Every delivered picture on either MFT engine carries a decode
+        // sample (retained window is not full for this fixture's handful of
+        // frames): ProcessOutput(+ProcessInput) on the software engine, GPU
+        // completion evidence on DXVA — never bare DXVA submission time.
+        if snap.backend.is_software() {
+            assert_eq!(snap.decode_origin, DecodeCostOrigin::MftProcessOutput);
+        } else {
+            assert_eq!(snap.decode_origin, DecodeCostOrigin::DxvaGpuCompletion);
+        }
         assert_eq!(snap.decode_samples, sizes.len());
         assert!(snap.decode_latest.is_some());
         if snap.backend.is_software() {
