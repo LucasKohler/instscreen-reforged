@@ -1864,7 +1864,7 @@ impl Hub {
         }
         let budget = upload_budget_kbps(upload);
         // Nominal floor, same gate as admission: when the known
-        // budget cannot hold the smallest nominal layer (the Low
+        // remaining budget cannot hold the smallest nominal layer (the Low
         // layer when it exists), no promotion is authorized either,
         // however far the titular's applied High rate has dipped
         // below that floor -- the peer stays on Low (existing
@@ -1874,9 +1874,6 @@ impl Hub {
             .into_iter()
             .flatten()
             .min();
-        if smallest_nominal.is_some_and(|n| budget < u64::from(n)) {
-            return None;
-        }
         // Accounted by everyone else (this peer's own current
         // contribution is added under its selector lock below).
         let mut others: u64 = reservations.iter().map(|r| u64::from(r.kbps)).sum();
@@ -1892,7 +1889,8 @@ impl Hub {
                 others += u64::from(p.layer_sel.lock().unwrap().accounted_kbps());
             }
         }
-        if !found {
+        let saldo = budget.saturating_sub(others);
+        if !found || smallest_nominal.is_some_and(|n| saldo < u64::from(n)) {
             return None;
         }
         let mut sel = sel.lock().unwrap();
@@ -7606,9 +7604,12 @@ mod tests {
         );
         assert_eq!(sel.lock().unwrap().effective(), Layer::Low);
         assert_eq!(accounted(&hub), 2_500, "peer existente segue na baixa");
-        // Orçamento volta a comportar a baixa nominal (2_500 exatos),
-        // ainda antes do tick reaplicar: a prova promovida autoriza.
-        *hub.upload_kbps.lock().unwrap() = 3_572; // orçamento 2_500
+        let _ = fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        *hub.upload_kbps.lock().unwrap() = 6_572; // saldo do peer: 2_100
+        assert_eq!(hub.try_promote(1, &sel, &|| 10_000), None);
+        assert_eq!(accounted(&hub), 5_000);
+        // O saldo volta a comportar a baixa nominal antes do próximo tick.
+        *hub.upload_kbps.lock().unwrap() = 7_143; // saldo do peer: 2_500
         assert_eq!(hub.try_promote(1, &sel, &|| 10_000), Some(Layer::High));
     }
 
