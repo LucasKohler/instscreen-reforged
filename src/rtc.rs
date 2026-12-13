@@ -334,15 +334,27 @@ impl InitialIdrCoalescer {
     /// revalidation after STUN/SDP, or a forced retarget in
     /// `set_available_layers`): migrate its registration so it neither
     /// blocks the old layer's cohort nor is served by the old layer's
-    /// IDR. Unknown ids (never admitted) stay unknown. A peer already
-    /// pending/done in `new_layer` keeps that state; otherwise it
-    /// (re)joins `new_layer` as still-connecting, so its next real
-    /// request is what opens/joins that layer's cohort.
+    /// IDR. Unknown ids (never admitted) stay unknown. A peer still
+    /// connecting/pending (pre-ICE migration, no initial IDR consumed
+    /// yet) (re)joins `new_layer` as still-connecting, so its next real
+    /// request is what opens/joins that layer's cohort. A peer whose
+    /// initial IDR was already consumed (`done` in either layer) is
+    /// NOT resurrected as a `waiting` ghost in the new layer: done in
+    /// `new_layer` keeps that state, done only in the other layer
+    /// detaches there and stays unknown here -- its next request (if
+    /// its loop asks again for the new layer) fires/joins that cohort
+    /// on its own, exactly like a forgotten leftover, and meanwhile
+    /// it cannot delay the next peer's first IDR by a deferral cap.
     fn retargeted(&mut self, id: u64, new_layer: Layer) {
         if !self.cohort_ref(Layer::High).contains(id) && !self.cohort_ref(Layer::Low).contains(id) {
             return;
         }
+        let done_in_new = self.cohort_ref(new_layer).done.contains(&id);
+        let done_in_other = self.cohort_ref(other_layer(new_layer)).done.contains(&id);
         self.cohort_mut(other_layer(new_layer)).detach(id);
+        if done_in_new || done_in_other {
+            return;
+        }
         let cohort = self.cohort_mut(new_layer);
         if !cohort.contains(id) {
             cohort.waiting.push(id);
@@ -888,8 +900,8 @@ impl LayerSelector {
     /// `1.1 x estimate` is untouched.
     ///
     /// Desired is STABLE and independent of `current`/`pending`:
-    /// with both layers encoded it is always 125% of high (the
-    /// promotion goal this peer may probe toward); in a
+    /// with both layers encoded it is 125% of high (the promotion
+    /// goal), floored at the low layer's rate; in a
     /// single-layer session it is that sole layer's rate; with no
     /// layer encoded there is no range. Deliberately NOT raised on
     /// demotion: in str0m 0.26.0 `ProbeControl::handle_timeout`
@@ -934,7 +946,7 @@ impl LayerSelector {
     /// is measured with a shaper in 2.1, not asserted here.
     fn bwe_range(&self) -> Option<(u32, u32)> {
         let desired = match (self.rates.high_kbps, self.rates.low_kbps) {
-            (Some(high), Some(_)) => LayerRates::headroom_kbps(high),
+            (Some(high), Some(low)) => LayerRates::headroom_kbps(high).max(low),
             (Some(high), None) => high,
             (None, Some(low)) => low,
             (None, None) => return None,
@@ -1106,6 +1118,17 @@ impl LayerSelector {
                 self.promotion_ready = false;
                 self.headroom_since = None;
                 if self.rates.low_kbps.is_none() {
+                    self.below_since = None;
+                    return None;
+                }
+                // No demotion to a rate that is not lower: when the
+                // budget-capped applied High has dipped to/below
+                // the sister Low's rate, switching to Low would
+                // raise (or merely match) this peer's wire rate
+                // instead of relieving congestion. Stay on High;
+                // the decode-pressure path above is unaffected (it
+                // trades resolution, not bitrate).
+                if self.rates.low_kbps.is_some_and(|low| low >= high) {
                     self.below_since = None;
                     return None;
                 }
@@ -1674,16 +1697,21 @@ impl Hub {
     }
 
     /// EFFECTIVE rates of the layers actually being encoded (titular
-    /// at the applied rate, sister at nominal), for admission, new
-    /// peers' selectors and the BWE `set_bitrate` range.
-    fn layer_rates(&self) -> LayerRates {
+    /// at the applied rate, sister at nominal), for admission
+    /// pricing of the chosen layer, new peers' selectors and the BWE
+    /// `set_bitrate` range.
+    pub(crate) fn layer_rates(&self) -> LayerRates {
         Self::rates_from_slice(&self.layers.lock().unwrap())
     }
 
-    /// NOMINAL configured rates (encoder ceilings), for the
-    /// `target_kbps` recovery ceiling only -- never for admission or
-    /// accounting, which price the effective applied rate.
-    fn nominal_layer_rates(&self) -> LayerRates {
+    /// NOMINAL configured rates (encoder ceilings): the
+    /// `target_kbps` recovery ceiling AND the admission/promotion
+    /// floor -- a known budget that cannot hold the smallest
+    /// nominal layer (the Low layer when it exists) admits nobody
+    /// new, however far the titular's applied rate has dipped.
+    /// Never announced as the applied/requested rate and never used
+    /// for current accounting, which prices the effective rate.
+    pub(crate) fn nominal_layer_rates(&self) -> LayerRates {
         Self::rates_from_slice(&self.nominal_layers.lock().unwrap())
     }
 
@@ -1768,13 +1796,14 @@ impl Hub {
         };
         let reserved = reservations.remove(pos);
         let rates = Self::rates_from_slice(&self.layers.lock().unwrap());
+        let nominal = Self::rates_from_slice(&self.nominal_layers.lock().unwrap());
         let upload = *self.upload_kbps.lock().unwrap();
         let max = *self.max_peers.lock().unwrap();
         if peers.len() >= max {
             return Err(format!("A sala está cheia ({max} viewers)."));
         }
         let used = accounted_total(&peers, &reservations);
-        let Some(chosen) = choose_layer(upload, used, rates) else {
+        let Some(chosen) = choose_layer(upload, used, rates, nominal) else {
             return Err("O upload de quem transmite não comporta mais um viewer.".into());
         };
         let chosen_kbps = rates.kbps(chosen).unwrap_or(0);
@@ -1834,6 +1863,20 @@ impl Hub {
             return None;
         }
         let budget = upload_budget_kbps(upload);
+        // Nominal floor, same gate as admission: when the known
+        // budget cannot hold the smallest nominal layer (the Low
+        // layer when it exists), no promotion is authorized either,
+        // however far the titular's applied High rate has dipped
+        // below that floor -- the peer stays on Low (existing
+        // sessions are preserved, never switched by this gate).
+        let nominal = self.nominal_layer_rates();
+        let smallest_nominal = [nominal.high_kbps, nominal.low_kbps]
+            .into_iter()
+            .flatten()
+            .min();
+        if smallest_nominal.is_some_and(|n| budget < u64::from(n)) {
+            return None;
+        }
         // Accounted by everyone else (this peer's own current
         // contribution is added under its selector lock below).
         let mut others: u64 = reservations.iter().map(|r| u64::from(r.kbps)).sum();
@@ -2120,8 +2163,10 @@ impl Hub {
     /// configured rate when the upload recovers: the budget cap forms
     /// the applied rate, never the ceiling. Admission/promotion keep
     /// the summed EFFECTIVE layer rates within that budget peer by
-    /// peer (see `choose_layer`/`try_promote`), so this global ceiling
-    /// never needs a per-viewer share.
+    /// peer (see `choose_layer`/`try_promote`), gated by the nominal
+    /// floor there, so this global ceiling never needs a per-viewer
+    /// share and an existing session keeps its layer/rate here even
+    /// when the budget admits nobody new.
     pub fn target_kbps(&self) -> u32 {
         let preset = *self.preset_kbps.lock().unwrap();
         let rates = self.nominal_layer_rates();
@@ -2355,6 +2400,7 @@ impl Hub {
             let peers = self.peers.lock().unwrap();
             let mut reservations = self.reservations.lock().unwrap();
             let rates = Self::rates_from_slice(&self.layers.lock().unwrap());
+            let nominal = Self::rates_from_slice(&self.nominal_layers.lock().unwrap());
             let active = peers.len() + reservations.len();
             let used = accounted_total(&peers, &reservations);
             let chosen = match admission(
@@ -2363,6 +2409,7 @@ impl Hub {
                 *self.upload_kbps.lock().unwrap(),
                 used,
                 rates,
+                nominal,
             ) {
                 Ok(layer) => layer,
                 Err(reason) => bail!(reason),
@@ -2694,16 +2741,32 @@ pub fn target_kbps(ceiling: u32, upload: u32) -> u32 {
 
 /// Layer a new peer is admitted on, given the kbps already accounted
 /// (registered peers at their accounted layer rates plus in-flight
-/// reservations). Known upload: High when it fits the remaining
-/// budget exactly or better, else Low when it fits (existing peers
-/// keep their layer -- nothing is demoted or reduced to make room),
-/// else refused (`None`) when even the smallest available layer
-/// does not fit. Unknown upload (`0`): Low when a low layer really
-/// exists, otherwise the sole available layer (never a promised
-/// layer the session is not encoding). Availability is read from
-/// `rates`, so a single-layer (software fallback) session only ever
-/// admits onto that layer.
-pub(crate) fn choose_layer(upload: u32, used_kbps: u64, rates: LayerRates) -> Option<Layer> {
+/// reservations), the EFFECTIVE encoded rates `rates` (titular at
+/// its applied rate, sister at nominal) and the NOMINAL configured
+/// rates `nominal`. Known upload: first the nominal floor -- the
+/// remaining 70% budget must be able to hold the smallest nominal
+/// layer that exists (the Low layer in a dual or Low-only session,
+/// the sole layer otherwise); when it cannot, nobody new is
+/// admitted, however far an applied titular rate has dipped below
+/// that floor (admitting on the dipped rate would let a later
+/// demotion/recovery land above the budget). Existing peers are
+/// untouched by this gate. Past the floor: High when its effective
+/// rate fits the remaining budget exactly or better, else Low when
+/// it fits (existing peers keep their layer -- nothing is demoted
+/// or reduced to make room), else refused (`None`) when no
+/// available layer fits. Unknown upload (`0`): Low when a low layer
+/// really exists, otherwise the sole available layer (never a
+/// promised layer the session is not encoding) -- the nominal
+/// floor is a known-budget policy and creates no rule there.
+/// Availability for the choice itself is read from `rates`, so a
+/// single-layer (software fallback) session only ever admits onto
+/// that layer.
+pub(crate) fn choose_layer(
+    upload: u32,
+    used_kbps: u64,
+    rates: LayerRates,
+    nominal: LayerRates,
+) -> Option<Layer> {
     if upload == 0 {
         return if rates.contains(Layer::Low) {
             Some(Layer::Low)
@@ -2714,6 +2777,13 @@ pub(crate) fn choose_layer(upload: u32, used_kbps: u64, rates: LayerRates) -> Op
         };
     }
     let remaining = upload_budget_kbps(upload).saturating_sub(used_kbps);
+    let smallest_nominal = [nominal.high_kbps, nominal.low_kbps]
+        .into_iter()
+        .flatten()
+        .min();
+    if smallest_nominal.is_some_and(|n| remaining < u64::from(n)) {
+        return None;
+    }
     for layer in [Layer::High, Layer::Low] {
         if let Some(kbps) = rates.kbps(layer)
             && u64::from(kbps) <= remaining
@@ -2733,11 +2803,12 @@ pub(crate) fn admission(
     upload: u32,
     used_kbps: u64,
     rates: LayerRates,
+    nominal: LayerRates,
 ) -> Result<Layer, String> {
     if active >= max {
         return Err(format!("A sala está cheia ({max} viewers)."));
     }
-    choose_layer(upload, used_kbps, rates)
+    choose_layer(upload, used_kbps, rates, nominal)
         .ok_or_else(|| "O upload de quem transmite não comporta mais um viewer.".to_string())
 }
 
@@ -3971,37 +4042,51 @@ mod tests {
     #[test]
     fn admission_rule() {
         // Sala cheia primeiro, orçamento depois (taxas 9_000/2_500).
+        // Nestes casos o snapshot efetivo é o nominal (antes do tick
+        // da taxa aplicada), então as duas listas coincidem.
         assert_eq!(
-            admission(5, 5, 0, 0, both_rates()),
+            admission(5, 5, 0, 0, both_rates(), both_rates()),
             Err("A sala está cheia (5 viewers).".to_string())
         );
         // Upload desconhecido: baixa dentro do limite de peers.
-        assert_eq!(admission(2, 5, 0, 0, both_rates()), Ok(Layer::Low));
+        assert_eq!(
+            admission(2, 5, 0, 0, both_rates(), both_rates()),
+            Ok(Layer::Low)
+        );
         // Conhecido com folga para a alta: alta.
-        assert_eq!(admission(0, 5, 20_000, 0, both_rates()), Ok(Layer::High));
+        assert_eq!(
+            admission(0, 5, 20_000, 0, both_rates(), both_rates()),
+            Ok(Layer::High)
+        );
         // Restante só para a baixa (5_600: 9_000 não cabe, 2_500 cabe).
-        assert_eq!(admission(0, 5, 8_000, 0, both_rates()), Ok(Layer::Low));
+        assert_eq!(
+            admission(0, 5, 8_000, 0, both_rates(), both_rates()),
+            Ok(Layer::Low)
+        );
         // Restante abaixo da menor camada: recusa.
-        assert!(admission(0, 5, 3_000, 0, both_rates()).is_err()); // orçamento 2_100
+        assert!(admission(0, 5, 3_000, 0, both_rates(), both_rates()).is_err()); // orçamento 2_100
         // Limites exatos de 70%: orçamento = usado + taxa, sem folga.
         assert_eq!(
-            choose_layer(16_429, 9_000, both_rates()),
+            choose_layer(16_429, 9_000, both_rates(), both_rates()),
             Some(Layer::Low),
             "orçamento 11_500 = 9_000 + 2_500 exato"
         );
         assert_eq!(
-            choose_layer(16_428, 9_000, both_rates()),
+            choose_layer(16_428, 9_000, both_rates(), both_rates()),
             None,
             "1 kbps abaixo"
         );
-        assert_eq!(choose_layer(12_858, 0, both_rates()), Some(Layer::High)); // 12_858*7/10 = 9_000 exato
+        assert_eq!(
+            choose_layer(12_858, 0, both_rates(), both_rates()),
+            Some(Layer::High)
+        ); // 12_858*7/10 = 9_000 exato
         // Camada única: disponibilidade real, nunca camada inexistente.
         let low_only = LayerRates {
             high_kbps: None,
             low_kbps: Some(2_500),
         };
         assert_eq!(
-            choose_layer(0, 999_999, low_only),
+            choose_layer(0, 999_999, low_only, low_only),
             Some(Layer::Low),
             "desconhecido: limite de peers, não de orçamento"
         );
@@ -4009,10 +4094,10 @@ mod tests {
             high_kbps: Some(9_000),
             low_kbps: None,
         };
-        assert_eq!(choose_layer(0, 0, high_only), Some(Layer::High));
-        assert_eq!(choose_layer(10_000, 0, high_only), None); // 7_000 < 9_000: sem baixa para cair
-        assert_eq!(choose_layer(3_571, 0, low_only), None); // orçamento 2_499 < 2_500
-        assert_eq!(choose_layer(3_572, 0, low_only), Some(Layer::Low)); // orçamento 2_500 exato
+        assert_eq!(choose_layer(0, 0, high_only, high_only), Some(Layer::High));
+        assert_eq!(choose_layer(10_000, 0, high_only, high_only), None); // 7_000 < 9_000: sem baixa para cair
+        assert_eq!(choose_layer(3_571, 0, low_only, low_only), None); // orçamento 2_499 < 2_500
+        assert_eq!(choose_layer(3_572, 0, low_only, low_only), Some(Layer::Low)); // orçamento 2_500 exato
     }
     #[test]
     fn names() {
@@ -4395,6 +4480,38 @@ mod tests {
         // Retarget de id desconhecido não cria registro fantasma.
         c.retargeted(99, Layer::Low);
         assert!(!c.cohort_ref(Layer::Low).contains(99));
+    }
+
+    /// R2 (coorte inicial): peer já `Done` na alta (IDR inicial
+    /// consumido) retratado para a baixa NÃO pode virar fantasma
+    /// `waiting` da baixa -- ele atrasaria o primeiro IDR do próximo
+    /// peer da baixa em um teto inteiro de 250 ms. O retrato
+    /// pré-ICE de quem ainda não consumiu IDR continua migrando
+    /// como `waiting` (teste acima).
+    #[test]
+    fn retargeted_peer_whose_initial_idr_was_consumed_does_not_block_next_low_peer() {
+        let mut c = InitialIdrCoalescer::default();
+        // Peer A na alta, IDR inicial já consumido.
+        c.admitted(1, Layer::High);
+        assert_eq!(c.request(1, Layer::High, 1_000), Initial::Fire);
+        assert_eq!(c.request(1, Layer::High, 1_001), Initial::Done);
+        // Retarget para a baixa (troca forçada de camadas depois do Done).
+        c.retargeted(1, Layer::Low);
+        assert!(
+            !c.cohort_ref(Layer::Low).contains(1),
+            "peer Done não ressuscita como waiting na nova camada"
+        );
+        // Peer B registrado na baixa: dispara já, sem esperar o teto.
+        c.admitted(2, Layer::Low);
+        assert_eq!(
+            c.request(2, Layer::Low, 1_010),
+            Initial::Fire,
+            "primeiro IDR do próximo peer da baixa sai imediato"
+        );
+        assert_eq!(c.request(2, Layer::Low, 1_011), Initial::Done);
+        // E o próprio peer retratado, se pedir a nova camada, pede o
+        // IDR dela por conta própria (a alta não o serviu ali).
+        assert_eq!(c.request(1, Layer::Low, 1_020), Initial::Fire);
     }
 
     #[test]
@@ -6654,7 +6771,12 @@ mod tests {
         // Mesmo saldo para o segundo e para uma nova oferta: barrados.
         assert_eq!(hub.try_promote(2, &sel_b, &|| 10_000), None);
         assert_eq!(
-            choose_layer(16_429, u64::from(accounted(&hub)), both_rates()),
+            choose_layer(
+                16_429,
+                u64::from(accounted(&hub)),
+                both_rates(),
+                both_rates()
+            ),
             None
         );
         assert_eq!(
@@ -7296,7 +7418,7 @@ mod tests {
         // Admissão: a alta aplicada cabe no orçamento -- o primeiro
         // espectador não é mais forçado à baixa pelo preço nominal.
         assert_eq!(
-            choose_layer(10_000, 0, hub.layer_rates()),
+            choose_layer(10_000, 0, hub.layer_rates(), hub.nominal_layer_rates()),
             Some(Layer::High)
         );
         // Contabilização/CSV: alta aplicada + irmã nominal, sem o
@@ -7363,6 +7485,254 @@ mod tests {
         );
         hub.set_applied_titular_kbps(Layer::Low, 2_500);
         assert_eq!(accounted(&hub), 2_500);
+    }
+
+    /// R2 (1.3) dual: upload 3_000 / orçamento 2_100, High nominal
+    /// 9_000 e Low nominal 2_500. Antes do tick a admissão já é
+    /// recusada; depois que o tick publica a aplicada da titular
+    /// (2_100), ela CONTINUA recusada -- o piso nominal (2_500)
+    /// não cabe no orçamento, e admitir pela aplicada admitiria
+    /// quem uma queda de BWE jogaria para uma Low de 2_500
+    /// (rebaixamento para taxa maior). O peer já ativo na alta é
+    /// preservado a 2_100 e seu BWE não desce para a Low mais cara.
+    #[test]
+    fn dual_budget_below_nominal_low_refuses_after_tick_and_blocks_rate_raising_demotion() {
+        let hub = Hub::new(9_000, 3_000, 5, Arc::new(|| {})); // orçamento 2_100
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let sel_hi = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        // Antes do tick: efetiva = nominal, nem a baixa cabe.
+        assert_eq!(
+            choose_layer(3_000, 0, hub.layer_rates(), hub.nominal_layer_rates()),
+            None,
+            "antes do tick: orçamento 2_100 < Low nominal 2_500"
+        );
+        // Tick do loop de controle: pede o teto capado pelo orçamento.
+        let target = hub.target_kbps();
+        assert_eq!(target, 2_100, "tick capa o pedido ao orçamento de 70%");
+        hub.set_applied_titular_kbps(Layer::High, target);
+        // Publicação honesta: aplicada 2_100 na titular, irmã e tetos
+        // nominais intactos -- nunca o nominal anunciado como aplicado.
+        assert_eq!(
+            hub.layer_rates(),
+            LayerRates {
+                high_kbps: Some(2_100),
+                low_kbps: Some(2_500),
+            }
+        );
+        assert_eq!(hub.nominal_layer_rates(), both_rates());
+        // Depois do tick: recusada mesmo com saldo 0 usado -- sem o
+        // piso nominal, a alta aplicada de 2_100 caberia e admitiria.
+        assert_eq!(
+            choose_layer(3_000, 0, hub.layer_rates(), hub.nominal_layer_rates()),
+            None,
+            "depois do tick: piso nominal da baixa continua barrando admissão nova"
+        );
+        assert!(admission(0, 5, 3_000, 0, hub.layer_rates(), hub.nominal_layer_rates()).is_err());
+        // Orçamento desconhecido: nenhuma política nova (baixa, como antes).
+        assert_eq!(
+            choose_layer(0, 999_999, hub.layer_rates(), hub.nominal_layer_rates()),
+            Some(Layer::Low)
+        );
+        // Sessão existente preservada: mesma alta, mesma conta aplicada.
+        assert_eq!(accounted(&hub), 2_100);
+        assert_eq!(sel_hi.lock().unwrap().effective(), Layer::High);
+        // Inserção real de reserva em voo revalidada depois do tick: recusa.
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 2,
+            layer: Layer::High,
+            kbps: 2_100,
+        });
+        let (peer, _rx, _info) = bare_peer(
+            2,
+            selector_on(
+                Layer::High,
+                LayerRates {
+                    high_kbps: Some(2_100),
+                    low_kbps: Some(2_500),
+                },
+            ),
+        );
+        let err = hub.insert_peer_reserved(peer, 2).unwrap_err();
+        assert!(err.contains("não comporta"), "{err}");
+        assert_eq!(hub.peers().len(), 1, "inserção recusada não registra");
+        assert!(hub.reservations.lock().unwrap().is_empty());
+        assert_eq!(accounted(&hub), 2_100, "peer existente intacto");
+        // BWE: desejado estável sobre a alta APLICADA (125% de 2_100),
+        // sempre >= mínimo 0; banda sustentada abaixo de 2_100 NÃO
+        // desce para a baixa de 2_500 (seria subir a taxa).
+        {
+            let mut s = sel_hi.lock().unwrap();
+            let range = s.bwe_range().expect("camadas codificadas");
+            assert_eq!(range, (0, 2_625));
+            let deeper_cap = selector_on(
+                Layer::High,
+                LayerRates {
+                    high_kbps: Some(1_050),
+                    low_kbps: Some(2_500),
+                },
+            );
+            assert_eq!(deeper_cap.bwe_range(), Some((0, 2_500)));
+            assert_eq!(measurable(&mut s, 1_000, 0), None);
+            assert_eq!(measurable(&mut s, 1_000, 2_000), None);
+            assert_eq!(measurable(&mut s, 1_000, 5_000), None);
+            assert_eq!(
+                s.effective(),
+                Layer::High,
+                "sem rebaixamento para taxa maior (2_500 > 2_100)"
+            );
+        }
+    }
+
+    /// R2 (1.3) promoção: no mesmo orçamento insuficiente, a prova
+    /// TWCC completa não promove -- nem com a alta aplicada de 2_100
+    /// cabendo sozinha no saldo efetivo: o piso nominal barra a
+    /// promoção enquanto o orçamento não comporta a baixa nominal.
+    /// Quando o orçamento volta a comportá-la (antes do próximo
+    /// tick), a mesma prova promove.
+    #[test]
+    fn dual_budget_below_nominal_low_blocks_promotion_despite_applied_high_fitting() {
+        let hub = Hub::new(9_000, 3_000, 5, Arc::new(|| {})); // orçamento 2_100
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        hub.set_applied_titular_kbps(Layer::High, hub.target_kbps());
+        assert_eq!(hub.layer_rates().high_kbps, Some(2_100));
+        make_promotion_ready(&hub, 0);
+        assert_eq!(
+            hub.try_promote(1, &sel, &|| 10_000),
+            None,
+            "piso nominal: orçamento 2_100 < Low nominal 2_500 barra a promoção"
+        );
+        assert_eq!(sel.lock().unwrap().effective(), Layer::Low);
+        assert_eq!(accounted(&hub), 2_500, "peer existente segue na baixa");
+        // Orçamento volta a comportar a baixa nominal (2_500 exatos),
+        // ainda antes do tick reaplicar: a prova promovida autoriza.
+        *hub.upload_kbps.lock().unwrap() = 3_572; // orçamento 2_500
+        assert_eq!(hub.try_promote(1, &sel, &|| 10_000), Some(Layer::High));
+    }
+
+    /// R2 (1.3) só-baixa: nominal 2_500, upload 1_500 / orçamento
+    /// 1_050. Depois que o tick publica a aplicada da baixa (1_050),
+    /// admissão nova continua recusada pelo piso nominal; o viewer
+    /// já ativo é preservado a 1_050 e o BWE segue (0, 1_050),
+    /// desejado >= mínimo, sem troca alguma (camada única).
+    #[test]
+    fn low_only_budget_below_nominal_refuses_after_tick_and_preserves_existing() {
+        let low_only = LayerRates {
+            high_kbps: None,
+            low_kbps: Some(2_500),
+        };
+        let hub = Hub::new(9_000, 1_500, 5, Arc::new(|| {})); // orçamento 1_050
+        hub.set_available_layers(&[(Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, low_only), true, None);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        assert_eq!(
+            choose_layer(1_500, 0, hub.layer_rates(), hub.nominal_layer_rates()),
+            None,
+            "antes do tick: orçamento 1_050 < nominal 2_500"
+        );
+        let target = hub.target_kbps();
+        assert_eq!(target, 1_050, "tick capa o pedido ao orçamento de 70%");
+        hub.set_applied_titular_kbps(Layer::Low, target);
+        assert_eq!(
+            hub.layer_rates(),
+            LayerRates {
+                high_kbps: None,
+                low_kbps: Some(1_050),
+            },
+            "aplicada honesta publicada, teto nominal separado"
+        );
+        assert_eq!(hub.nominal_layer_rates(), low_only);
+        assert_eq!(
+            choose_layer(1_500, 0, hub.layer_rates(), hub.nominal_layer_rates()),
+            None,
+            "depois do tick: sem o piso nominal, a aplicada de 1_050 admitiria"
+        );
+        assert_eq!(accounted(&hub), 1_050, "sessão existente preservada");
+        assert_eq!(sel.lock().unwrap().effective(), Layer::Low);
+        // Inserção real após o tick: recusada, nada registrado.
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 2,
+            layer: Layer::Low,
+            kbps: 1_050,
+        });
+        let (peer, _rx, _info) = bare_peer(
+            2,
+            selector_on(
+                Layer::Low,
+                LayerRates {
+                    high_kbps: None,
+                    low_kbps: Some(1_050),
+                },
+            ),
+        );
+        let err = hub.insert_peer_reserved(peer, 2).unwrap_err();
+        assert!(err.contains("não comporta"), "{err}");
+        assert_eq!(hub.peers().len(), 1);
+        assert!(hub.reservations.lock().unwrap().is_empty());
+        assert_eq!(accounted(&hub), 1_050);
+        // BWE no caso 1_500: mínimo 0, desejado = aplicada da camada
+        // única, desejado >= mínimo; nenhuma amostra troca nada.
+        {
+            let mut s = sel.lock().unwrap();
+            let range = s.bwe_range().expect("camada codificada");
+            assert_eq!(range, (0, 1_050));
+            assert!(range.1 >= range.0, "desejado >= mínimo");
+            assert_eq!(measurable(&mut s, 500, 0), None);
+            assert_eq!(measurable(&mut s, 500, 2_000), None);
+            assert_eq!(measurable(&mut s, 500, 5_000), None);
+            assert_eq!(s.effective(), Layer::Low);
+        }
+    }
+
+    /// R2 (1.3) caso suficiente: orçamento de 70% comporta a baixa
+    /// nominal -- antes do tick admite na baixa pelo nominal, depois
+    /// do tick admite na alta pela aplicada (comportamento R1
+    /// preservado), a queda para a baixa reduz a taxa, e a
+    /// recuperação volta ao teto nominal quando o upload volta.
+    #[test]
+    fn sufficient_budget_preserves_admission_demotion_and_recovery_after_tick() {
+        let hub = Hub::new(9_000, 10_000, 5, Arc::new(|| {})); // orçamento 7_000
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        assert_eq!(
+            choose_layer(10_000, 0, hub.layer_rates(), hub.nominal_layer_rates()),
+            Some(Layer::Low),
+            "antes do tick: saldo só para a baixa nominal"
+        );
+        let target = hub.target_kbps();
+        assert_eq!(target, 7_000);
+        hub.set_applied_titular_kbps(Layer::High, target);
+        assert_eq!(
+            choose_layer(10_000, 0, hub.layer_rates(), hub.nominal_layer_rates()),
+            Some(Layer::High),
+            "depois do tick: alta aplicada cabe e o piso nominal também"
+        );
+        // Queda de BWE troca para a baixa REDUZINDO a taxa (2_500 < 7_000).
+        {
+            let mut s = selector_on(
+                Layer::High,
+                LayerRates {
+                    high_kbps: Some(7_000),
+                    low_kbps: Some(2_500),
+                },
+            );
+            assert_eq!(measurable(&mut s, 6_000, 0), None);
+            assert_eq!(
+                measurable(&mut s, 6_000, 2_000),
+                Some(Layer::Low),
+                "troca para a baixa sem subir taxa continua ocorrendo"
+            );
+        }
+        // Recuperação ao teto nominal intacta.
+        *hub.upload_kbps.lock().unwrap() = 20_000;
+        assert_eq!(hub.target_kbps(), 9_000);
+        hub.set_applied_titular_kbps(Layer::High, 9_000);
+        assert_eq!(
+            choose_layer(20_000, 0, hub.layer_rates(), hub.nominal_layer_rates()),
+            Some(Layer::High)
+        );
+        assert_eq!(hub.nominal_layer_rates(), both_rates());
     }
 
     /// Regressão (revisão etapa 2.1-3): a irmã Low VA é aposentada

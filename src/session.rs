@@ -1176,6 +1176,73 @@ mod room_rotation_tests {
         );
     }
 
+    // R2 (1.3): o tick publica a aplicada capada pelo orçamento
+    // (dual 2_100 / só-baixa 1_050), mas a admissão continua
+    // recusada nos dois modos porque o orçamento de 70% não
+    // comporta a baixa nominal de 2_500 -- publicar a aplicada
+    // honesta nunca vira admissão pela taxa mergulhada.
+    #[test]
+    fn tick_published_applied_below_nominal_low_still_refuses_admission() {
+        let dual = Hub::new(9_000, 3_000, 5, Arc::new(|| {})); // orçamento 2_100
+        dual.set_available_layers_with_applied(
+            &[(Layer::High, 9_000), (Layer::Low, 2_500)],
+            Some((Layer::High, 9_000)),
+        );
+        assert_eq!(
+            crate::rtc::choose_layer(3_000, 0, dual.layer_rates(), dual.nominal_layer_rates()),
+            None,
+            "antes do tick: nem a baixa nominal cabe"
+        );
+        let applied = titular_applied_kbps(9_000, dual.target_kbps(), 9_000);
+        assert_eq!(
+            applied,
+            Some(2_100),
+            "tick pede o teto capado pelo orçamento"
+        );
+        dual.set_applied_titular_kbps(Layer::High, applied.unwrap());
+        assert_eq!(
+            dual.layer_rates(),
+            crate::rtc::LayerRates {
+                high_kbps: Some(2_100),
+                low_kbps: Some(2_500),
+            },
+            "aplicada publicada com honestidade, irmã nominal intacta"
+        );
+        assert_eq!(dual.nominal_layer_rates().high_kbps, Some(9_000));
+        assert_eq!(
+            crate::rtc::choose_layer(3_000, 0, dual.layer_rates(), dual.nominal_layer_rates()),
+            None,
+            "depois do tick: piso nominal da baixa barra a admissão nova"
+        );
+        let low_only = Hub::new(9_000, 1_500, 5, Arc::new(|| {})); // orçamento 1_050
+        low_only
+            .set_available_layers_with_applied(&[(Layer::Low, 2_500)], Some((Layer::Low, 2_500)));
+        assert_eq!(
+            crate::rtc::choose_layer(
+                1_500,
+                0,
+                low_only.layer_rates(),
+                low_only.nominal_layer_rates()
+            ),
+            None
+        );
+        let applied = titular_applied_kbps(2_500, low_only.target_kbps(), 2_500);
+        assert_eq!(applied, Some(1_050));
+        low_only.set_applied_titular_kbps(Layer::Low, applied.unwrap());
+        assert_eq!(low_only.layer_rates().low_kbps, Some(1_050));
+        assert_eq!(low_only.nominal_layer_rates().low_kbps, Some(2_500));
+        assert_eq!(
+            crate::rtc::choose_layer(
+                1_500,
+                0,
+                low_only.layer_rates(),
+                low_only.nominal_layer_rates()
+            ),
+            None,
+            "só-baixa: aplicada de 1_050 não admite abaixo do piso nominal"
+        );
+    }
+
     // R1-2: só publica a taxa de fato solicitada ao titular -- queda
     // e subida passam pela histerese atual (>10%), o clamp é o teto
     // nominal DA CAMADA TITULAR (a irmã não impõe nada aqui), e a

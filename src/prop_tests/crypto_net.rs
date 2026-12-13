@@ -293,6 +293,8 @@ proptest! {
         upload in any::<u32>(),
         high in prop::option::of(1u32..=50_000),
         low in prop::option::of(1u32..=50_000),
+        nominal_extra_high in 0u32..=50_000,
+        nominal_extra_low in 0u32..=50_000,
         used in 0u64..=200_000,
         extra_used in 0u64..=200_000,
         active in 0usize..=20,
@@ -320,21 +322,40 @@ proptest! {
         }
 
         // Admission choice: only layers that really exist; known upload
-        // fits within the exact remaining budget (High preferred);
-        // unknown upload takes Low when available, else the sole layer.
+        // fits within the exact remaining budget (High preferred) AND
+        // clears the nominal floor -- the remaining budget holds the
+        // smallest nominal layer (the existing nominal Low in dual/
+        // Low-only sessions), however far an effective applied rate
+        // has dipped below its nominal. Nominal rates share the
+        // effective layers' existence and sit at or above them
+        // (applied rates clamp to the nominal ceilings in production).
+        // Unknown upload takes Low when available, else the sole
+        // layer, with no nominal-floor rule.
         let rates = LayerRates {
             high_kbps: high,
             low_kbps: low,
         };
-        let choice = choose_layer(upload, used, rates);
+        let nominal = LayerRates {
+            high_kbps: high.map(|h| h.saturating_add(nominal_extra_high)),
+            low_kbps: low.map(|l| l.saturating_add(nominal_extra_low)),
+        };
+        let remaining = budget.saturating_sub(used);
+        let smallest_nominal = [nominal.high_kbps, nominal.low_kbps]
+            .into_iter()
+            .flatten()
+            .min();
+        let floor_blocks =
+            smallest_nominal.is_some_and(|n| remaining < u64::from(n));
+        let choice = choose_layer(upload, used, rates, nominal);
         match (upload, choice) {
             (_, None) => {
                 if upload == 0 {
                     prop_assert!(high.is_none() && low.is_none());
-                } else {
-                    // Refusal is exact: no available layer fits.
+                } else if !floor_blocks {
+                    // Refusal beyond the floor is exact: no available
+                    // effective layer fits the remaining budget.
                     for rate in [high, low].into_iter().flatten() {
-                        prop_assert!(u64::from(rate) > budget.saturating_sub(used));
+                        prop_assert!(u64::from(rate) > remaining);
                     }
                 }
             }
@@ -347,13 +368,14 @@ proptest! {
                         if low.is_some() { Layer::Low } else { Layer::High }
                     );
                 } else {
+                    prop_assert!(!floor_blocks);
                     prop_assert!(used + u64::from(rate.unwrap()) <= budget);
                     // High preference: Low is only chosen when High is
                     // absent or does not fit the remaining budget.
                     if layer == Layer::Low
                         && let Some(h) = high
                     {
-                        prop_assert!(u64::from(h) > budget.saturating_sub(used));
+                        prop_assert!(u64::from(h) > remaining);
                     }
                 }
             }
@@ -361,7 +383,7 @@ proptest! {
 
         // Monotonicity in accounted kbps: spending more never upgrades
         // the choice (Low -> High) nor turns a refusal into admission.
-        let choice2 = choose_layer(upload, used.saturating_add(extra_used), rates);
+        let choice2 = choose_layer(upload, used.saturating_add(extra_used), rates, nominal);
         if choice == Some(Layer::Low) {
             prop_assert!(choice2 != Some(Layer::High));
         }
@@ -373,7 +395,7 @@ proptest! {
         }
 
         // admission(): full-room gate first, budget refusal second.
-        let adm = admission(active, max, upload, used, rates);
+        let adm = admission(active, max, upload, used, rates, nominal);
         if active >= max {
             prop_assert!(adm.is_err());
         } else {
