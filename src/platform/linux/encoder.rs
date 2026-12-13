@@ -71,13 +71,20 @@ pub struct Encoder {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     backend: Backend,
-    /// Bitrate ceiling of the config the worker encodes at *now*:
-    /// lowered to the software-low cap when VA-API gives up, so session
-    /// rate control can never push the fallback past its ceiling.
+    /// Bitrate ceiling (`set_bitrate` clamp) of the config the worker
+    /// encodes at *now*: lowered to the software-low NOMINAL ceiling
+    /// when VA-API gives up -- independent of the fallback's real
+    /// initial rate -- so session rate control can never push the
+    /// fallback past its ceiling but can always climb back to it.
     max_bitrate: Arc<AtomicU32>,
     /// Output shape the worker encodes at *now* (shared with the
-    /// worker, which rewrites it on a runtime fallback).
-    effective: Arc<Mutex<LayerSpec>>,
+    /// worker, which rewrites it on a runtime fallback). The whole
+    /// `LayerInfo` -- start/initial rate AND nominal ceiling -- is
+    /// published under this one lock, so a snapshot never mixes the
+    /// new fallback layer/initial rate with the old hardware ceiling
+    /// (or vice versa): nominal and applied always come from the
+    /// same producer at the same tick.
+    effective: Arc<Mutex<LayerInfo>>,
     /// Raised by the worker when a VA-API encoder fell back to OpenH264 at runtime. `name` keeps
     /// the engine chosen at start (API parity with Windows); `backend()` and `display_name()`
     /// report the live one.
@@ -199,7 +206,7 @@ impl Encoder {
         } else {
             cfg
         };
-        let effective = Arc::new(Mutex::new(LayerSpec::new(cfg.layer, cfg)));
+        let effective = Arc::new(Mutex::new(LayerInfo::from(LayerSpec::new(cfg.layer, cfg))));
         let max_bitrate = Arc::new(AtomicU32::new(cfg.bitrate.max(1)));
 
         let (tx, rx) = channel::<Msg>();
@@ -266,10 +273,12 @@ impl Encoder {
 
     /// Shape this encoder encodes at now (API parity with the Windows
     /// twin): the start config until a runtime fallback rewrites it to
-    /// the capped software-low config.
+    /// the capped software-low config. `bitrate` is the real rate
+    /// the (fallback) engine starts at and `nominal_bitrate` the
+    /// independent ceiling future requests may climb to -- both
+    /// read from the one published snapshot.
     pub fn effective_info(&self) -> LayerInfo {
-        let spec = self.effective.lock().unwrap_or_else(|p| p.into_inner());
-        LayerInfo::from(*spec)
+        *self.effective.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Output layer this encoder currently produces (API parity).
@@ -299,9 +308,12 @@ impl Encoder {
         }
     }
 
-    /// Session rate control for this layer, clamped to its configured
-    /// ceiling (the hub target derives from the possibly higher preset;
-    /// a capped low/software layer must never exceed its own rate).
+    /// Session rate control for this layer, clamped to its NOMINAL
+    /// ceiling (`max_bitrate`: the hub target derives from the
+    /// possibly higher preset, and a capped low/software layer must
+    /// never exceed its own ceiling -- but after a runtime fallback
+    /// that ceiling is the software nominal, so a request may climb
+    /// back to it from the fallback's lower initial rate).
     pub fn set_bitrate(&self, bps: u32) {
         if let Ok(mut p) = self.pending.lock() {
             p.bitrate = Some(bps.min(self.max_bitrate.load(Relaxed).max(1)));
@@ -362,7 +374,7 @@ struct Worker {
     has_pending: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     soft: Arc<AtomicBool>,
-    effective: Arc<Mutex<LayerSpec>>,
+    effective: Arc<Mutex<LayerInfo>>,
     max_bitrate: Arc<AtomicU32>,
     out: Output,
     idr: Arc<Mutex<IdrGate>>,
@@ -372,21 +384,43 @@ struct Worker {
 impl Worker {
     /// VA-API gave up (`poll_error`/stalled): switch this encoder to
     /// the capped software-low config at the current rate — never a
-    /// software engine at the high config. Publishes the new effective
-    /// shape and bitrate ceiling *before* raising `soft`, so any
-    /// observer that sees the fallback also sees the low shape.
-    /// Returns the fallback config for the caller to build the engine.
-    fn adopt_software_fallback(&self, cur_bps: u32) -> EncoderConfig {
+    /// software engine at the high config. The fallback's INITIAL
+    /// rate is the real current rate clamped to the software space
+    /// (`fb.bitrate`, what the new OpenH264 engine starts at), kept
+    /// strictly separate from the NOMINAL ceiling
+    /// (`software_fallback_nominal_bps`: the software-low cap of the
+    /// original config, independent of the current rate). Registering
+    /// the initial rate as the ceiling would freeze recovery forever
+    /// whenever the budget had capped the hardware rate below the
+    /// ceiling (e.g. applied 1 Mbps of a 2.5 Mbps ceiling); instead
+    /// the ceiling above is published in `max_bitrate` (the
+    /// `set_bitrate` clamp) and in the effective snapshot's
+    /// `nominal_bitrate`, while `bitrate` carries the initial rate.
+    /// Publishes the new effective shape (initial + ceiling, one
+    /// snapshot) and the ceiling *before* raising `soft`, so any
+    /// observer that sees the fallback also sees the low shape with
+    /// both rates. Returns the fallback config (initial rate, for
+    /// the caller to build the engine at) and the nominal ceiling
+    /// (the worker's future-request clamp).
+    fn adopt_software_fallback(&self, cur_bps: u32) -> (EncoderConfig, u32) {
         let fb = software_fallback_config(self.cfg, cur_bps);
+        let ceiling_bps = software_fallback_nominal_bps(self.cfg);
         if let Ok(mut eff) = self.effective.lock() {
-            *eff = LayerSpec::new(fb.layer, fb);
+            *eff = LayerInfo {
+                layer: fb.layer,
+                width: fb.width,
+                height: fb.height,
+                fps: fb.fps,
+                bitrate: fb.bitrate,
+                nominal_bitrate: ceiling_bps,
+            };
         }
-        self.max_bitrate.store(fb.bitrate.max(1), Release);
+        self.max_bitrate.store(ceiling_bps.max(1), Release);
         if let Ok(mut g) = self.idr.lock() {
             g.request();
         }
         self.soft.store(true, Release);
-        fb
+        (fb, ceiling_bps)
     }
 
     fn run(self, init: Init) {
@@ -404,10 +438,13 @@ impl Worker {
             Engine::Soft(_) => 0,
         });
         let mut cur_bps = cfg.bitrate;
-        // Config the live engine encodes at: starts as `cfg`, becomes the
-        // capped software-low config after a runtime fallback (bitrate
-        // requests queued before the switch are clamped to it below).
-        let mut eff_cfg = cfg;
+        // Nominal ceiling future bitrate requests clamp to: the
+        // configured rate at start, the software-low NOMINAL ceiling
+        // after a runtime fallback (independent of the fallback's
+        // real initial rate in `cur_bps`, so recovery up to the
+        // ceiling stays possible; requests queued before the switch
+        // are clamped to it below, never past it).
+        let mut eff_ceiling_bps = cfg.bitrate;
         // After a fallback to a lower fps, decimate pushed frames to the
         // new cadence on the shared capture clock (timestamps of the
         // frames that are encoded are preserved exactly); the bounded
@@ -441,9 +478,9 @@ impl Worker {
                 eprintln!(
                     "[encoder] erro no pipeline VA-API: {err}; usando OpenH264 (baixa até 720p30)"
                 );
-                let fb = self.adopt_software_fallback(cur_bps);
+                let (fb, ceiling_bps) = self.adopt_software_fallback(cur_bps);
                 engine = Engine::Soft(Box::new(SoftEngine::new(&fb)));
-                eff_cfg = fb;
+                eff_ceiling_bps = ceiling_bps;
                 cur_bps = fb.bitrate;
                 if fb.fps < cfg.fps {
                     fb_cadence = Some(crate::media::pipeline::Cadence::new(fb.fps));
@@ -469,10 +506,12 @@ impl Worker {
             // bypass when the IDR gate approved a force for this frame.
             let force_idr = self.idr.lock().map(|mut g| g.poll(now_ms)).unwrap_or(false);
             if let Some(bps) = gate.poll(now_ms, force_idr) {
-                // Clamp to the live config's ceiling: a request queued just
-                // before a runtime fallback must not push the software low
-                // past its cap.
-                let bps = bps.min(eff_cfg.bitrate.max(1));
+                // Clamp to the live config's NOMINAL ceiling: a request
+                // queued just before a runtime fallback must not push
+                // the software low past its cap, and a later recovery
+                // request may climb all the way to that ceiling (not
+                // just to the fallback's initial rate).
+                let bps = bps.min(eff_ceiling_bps.max(1));
                 cur_bps = bps;
                 match &mut engine {
                     Engine::Va(va) => va.set_bitrate(bps),
@@ -496,9 +535,9 @@ impl Worker {
                     }
                     if va.stalled() {
                         eprintln!("[encoder] VA-API sem saída; usando OpenH264 (baixa até 720p30)");
-                        let fb = self.adopt_software_fallback(cur_bps);
+                        let (fb, ceiling_bps) = self.adopt_software_fallback(cur_bps);
                         engine = Engine::Soft(Box::new(SoftEngine::new(&fb)));
-                        eff_cfg = fb;
+                        eff_ceiling_bps = ceiling_bps;
                         cur_bps = fb.bitrate;
                         if fb.fps < cfg.fps {
                             fb_cadence = Some(crate::media::pipeline::Cadence::new(fb.fps));
@@ -1279,13 +1318,18 @@ mod tests {
     }
 
     /// Transição em runtime (sem GPU): adotar o fallback publica a forma
-    /// baixa capada (≤720p30, teto de bitrate rebaixado) antes de levantar
-    /// `soft` — nunca um OpenH264 na config alta.
+    /// baixa capada (≤720p30) antes de levantar `soft` — nunca um
+    /// OpenH264 na config alta. A taxa INICIAL do substituto é a atual
+    /// clampada ao espaço de software; o TETO nominal (`max_bitrate`,
+    /// clamp de `set_bitrate`, e `nominal_bitrate` do snapshot) é o
+    /// cap de software da config original, independente da atual:
+    /// uma atual de 1 Mbps NÃO congela o teto em 1 Mbps (a recuperação
+    /// até 2,5 Mbps continua possível pela regra existente).
     #[test]
     fn adopt_software_fallback_caps_shape_and_ceiling() {
         gst_init().expect("gst init");
         let hi = cfg(1920, 1080, 9_000_000);
-        let effective = Arc::new(Mutex::new(LayerSpec::new(Layer::High, hi)));
+        let effective = Arc::new(Mutex::new(LayerInfo::from(LayerSpec::new(Layer::High, hi))));
         let max_bitrate = Arc::new(AtomicU32::new(9_000_000));
         let soft = Arc::new(AtomicBool::new(false));
         let (_tx, rx) = channel::<Msg>();
@@ -1306,18 +1350,44 @@ mod tests {
             idr: Arc::new(Mutex::new(IdrGate::new())),
             idr_t0: Instant::now(),
         };
-        let fb = worker.adopt_software_fallback(9_000_000);
+        let (fb, ceiling) = worker.adopt_software_fallback(9_000_000);
         assert_eq!((fb.width, fb.height, fb.fps), (1280, 720, 30));
         assert_eq!(fb.bitrate, 2_500_000);
+        assert_eq!(ceiling, 2_500_000);
         assert_eq!(fb.layer, Layer::Low);
         assert!(soft.load(Acquire));
         assert_eq!(max_bitrate.load(Relaxed), 2_500_000, "teto acompanhou");
         let eff = effective.lock().unwrap();
         assert_eq!(eff.layer, Layer::Low);
-        assert_eq!((eff.width(), eff.height(), eff.fps()), (1280, 720, 30));
+        assert_eq!((eff.width, eff.height, eff.fps), (1280, 720, 30));
+        assert_eq!(
+            (eff.bitrate, eff.nominal_bitrate),
+            (2_500_000, 2_500_000),
+            "snapshot único: inicial e teto no mesmo tick/produtor"
+        );
         drop(eff);
-        // Taxa atual abaixo do teto é preservada, nunca ampliada.
-        assert_eq!(worker.adopt_software_fallback(1_000_000).bitrate, 1_000_000);
+        // Taxa atual ABAIXO do teto: preservada como inicial (nunca
+        // ampliada), mas o teto nominal NÃO desce com ela -- um pedido
+        // futuro de recuperação clampado ao teto segue até 2,5 Mbps.
+        let (fb, ceiling) = worker.adopt_software_fallback(1_000_000);
+        assert_eq!(fb.bitrate, 1_000_000, "inicial real clampada");
+        assert_eq!(ceiling, 2_500_000, "teto nominal independente");
+        assert_eq!(
+            max_bitrate.load(Relaxed),
+            2_500_000,
+            "max_bitrate não congela na inicial: recuperação possível"
+        );
+        assert_eq!(
+            2_500_000u32.min(max_bitrate.load(Relaxed).max(1)),
+            2_500_000,
+            "o clamp de set_bitrate admite a subida até o teto"
+        );
+        let eff = effective.lock().unwrap();
+        assert_eq!(
+            (eff.bitrate, eff.nominal_bitrate),
+            (1_000_000, 2_500_000),
+            "snapshot separa inicial aplicada do teto nominal"
+        );
     }
 
     /// Recusa de VA no startup depois do probe (determinística sem VA:

@@ -221,18 +221,23 @@ fn initial_video_ready(connected: bool, has_negotiable_video_pt: bool) -> bool {
     connected && has_negotiable_video_pt
 }
 
-/// Coalesces only the FIRST keyframe request of each admitted peer.
-/// The encoder's `IdrGate` stays the single limiter of emitted IDRs (at
-/// most one per second per layer, clocked by real emissions); this only
-/// decides WHEN the initial request is forwarded to `on_keyframe`: at once
-/// for an isolated peer, or once when the last connecting mate is ready /
-/// the cap expires. Initial-class asks (peer not yet delivered a keyframe)
-/// include its first PLI/FIR and congestion recovery -- forwarding those
-/// at once would emit the cohort IDR early and re-lock the gate; recovery
-/// of an already-delivered peer, the preview and the safety IDR bypass
-/// this unchanged. Caller-supplied monotonic ms (synthetic in tests).
+/// Coalesces only the FIRST keyframe request of each admitted peer,
+/// PER LAYER: since 1.3 concurrent peers may be admitted on different
+/// layers (High when it fits the 70% budget, Low otherwise), and each
+/// layer has its own encoder `IdrGate`, so one layer's cohort IDR can
+/// never serve a peer of the other layer. The encoder's `IdrGate` stays
+/// the single limiter of emitted IDRs (at most one per second per layer,
+/// clocked by real emissions); this only decides WHEN the initial
+/// request is forwarded to `on_keyframe`: at once for an isolated peer,
+/// or once when the last connecting mate OF THE SAME LAYER is ready /
+/// the cap expires. Initial-class asks (peer not yet delivered a
+/// keyframe) include its first PLI/FIR and congestion recovery --
+/// forwarding those at once would emit the cohort IDR early and re-lock
+/// the gate; recovery of an already-delivered peer, the preview and the
+/// safety IDR bypass this unchanged. Caller-supplied monotonic ms
+/// (synthetic in tests).
 #[derive(Debug, Default)]
-struct InitialIdrCoalescer {
+struct CohortState {
     /// Admitted peers of the current cohort generation not yet ready.
     /// Cleared when a cohort fires: leftovers of the expired cohort must
     /// not block the next cohort (see `fire_cohort`).
@@ -245,52 +250,14 @@ struct InitialIdrCoalescer {
     deadline_ms: Option<u64>,
 }
 
-impl InitialIdrCoalescer {
-    /// A peer was admitted (registered with the hub, before its thread ran).
-    fn admitted(&mut self, id: u64) {
-        if !self.waiting.contains(&id) && !self.pending.contains(&id) && !self.done.contains(&id) {
-            self.waiting.push(id);
-        }
+impl CohortState {
+    fn contains(&self, id: u64) -> bool {
+        self.waiting.contains(&id) || self.pending.contains(&id) || self.done.contains(&id)
     }
 
-    /// One ask from a really-ready peer (connected + negotiable video
-    /// payload): its first request, a re-ask while pending (peer-loop
-    /// poll, undelivered PLI/recovery) -- all the same transition. Fires
-    /// at once when nobody else is connecting; otherwise joins (or opens)
-    /// the cohort without moving its deadline, and fires when the last
-    /// mate is ready/gone or the cap expires, whichever comes first.
-    fn request(&mut self, id: u64, now_ms: u64) -> Initial {
-        if self.done.contains(&id) {
-            return Initial::Done;
-        }
-        self.waiting.retain(|p| *p != id);
-        if !self.pending.contains(&id) {
-            if self.deadline_ms.is_none() {
-                if self.waiting.is_empty() {
-                    self.done.push(id);
-                    return Initial::Fire;
-                }
-                self.deadline_ms = Some(now_ms.saturating_add(INITIAL_IDR_DEFERRAL_CAP_MS));
-            }
-            self.pending.push(id);
-        }
-        // Pending (new or re-ask): fire when the cohort is complete or the
-        // anchored cap expires, whichever comes first.
-        let due = self.deadline_ms.is_none_or(|deadline| now_ms >= deadline);
-        if due || self.waiting.is_empty() {
-            self.fire_cohort()
-        } else {
-            Initial::Pending
-        }
-    }
-
-    /// The peer is gone for coalescing purposes: thread exit (close, kick,
-    /// ICE failure), a failed admission after slot reservation (SDP, socket
-    /// or spawn error), or exclusion of a connected peer that negotiated
-    /// no video payload. It stops blocking its cohort, and a cohort left
-    /// with nobody pending is cancelled so a later peer never joins a
-    /// stale deadline.
-    fn gone(&mut self, id: u64) {
+    /// Drop every registration of `id` here; a cohort left with nobody
+    /// pending is cancelled so a later peer never joins a stale deadline.
+    fn detach(&mut self, id: u64) {
         self.waiting.retain(|p| *p != id);
         self.pending.retain(|p| *p != id);
         self.done.retain(|p| *p != id);
@@ -300,7 +267,7 @@ impl InitialIdrCoalescer {
     }
 
     /// Closes the cohort: every pending peer is served by the single fire
-    /// the caller is about to send through the encoder's IDR gate.
+    /// the caller is about to send through this layer's IDR gate.
     ///
     /// Peers still `waiting` when the cohort fires are leftovers of this
     /// expired cohort generation (e.g. a dead peer that never got ICE):
@@ -320,6 +287,122 @@ impl InitialIdrCoalescer {
         self.deadline_ms = None;
         self.waiting.clear();
         Initial::Fire
+    }
+}
+
+#[derive(Debug, Default)]
+struct InitialIdrCoalescer {
+    high: CohortState,
+    low: CohortState,
+}
+
+fn other_layer(layer: Layer) -> Layer {
+    match layer {
+        Layer::High => Layer::Low,
+        Layer::Low => Layer::High,
+    }
+}
+
+impl InitialIdrCoalescer {
+    fn cohort_ref(&self, layer: Layer) -> &CohortState {
+        match layer {
+            Layer::High => &self.high,
+            Layer::Low => &self.low,
+        }
+    }
+
+    fn cohort_mut(&mut self, layer: Layer) -> &mut CohortState {
+        match layer {
+            Layer::High => &mut self.high,
+            Layer::Low => &mut self.low,
+        }
+    }
+
+    /// A peer was admitted (registered with the hub, before its thread ran)
+    /// on `layer` -- the layer chosen at slot reservation. If the final
+    /// admission layer differs (fallback or budget change during STUN/SDP),
+    /// `retargeted` migrates the registration before the thread starts.
+    fn admitted(&mut self, id: u64, layer: Layer) {
+        self.cohort_mut(other_layer(layer)).detach(id);
+        let cohort = self.cohort_mut(layer);
+        if !cohort.contains(id) {
+            cohort.waiting.push(id);
+        }
+    }
+
+    /// The peer's final/effective layer became `new_layer` (insertion
+    /// revalidation after STUN/SDP, or a forced retarget in
+    /// `set_available_layers`): migrate its registration so it neither
+    /// blocks the old layer's cohort nor is served by the old layer's
+    /// IDR. Unknown ids (never admitted) stay unknown. A peer already
+    /// pending/done in `new_layer` keeps that state; otherwise it
+    /// (re)joins `new_layer` as still-connecting, so its next real
+    /// request is what opens/joins that layer's cohort.
+    fn retargeted(&mut self, id: u64, new_layer: Layer) {
+        if !self.cohort_ref(Layer::High).contains(id) && !self.cohort_ref(Layer::Low).contains(id) {
+            return;
+        }
+        self.cohort_mut(other_layer(new_layer)).detach(id);
+        let cohort = self.cohort_mut(new_layer);
+        if !cohort.contains(id) {
+            cohort.waiting.push(id);
+        }
+    }
+
+    /// One ask from a really-ready peer (connected + negotiable video
+    /// payload) for `layer` -- its effective layer at ask time: its
+    /// first request, a re-ask while pending (peer-loop poll,
+    /// undelivered PLI/recovery) -- all the same transition. Fires at
+    /// once when nobody else of the same layer is connecting; otherwise
+    /// joins (or opens) that layer's cohort without moving its deadline,
+    /// and fires when the last mate of that layer is ready/gone or the
+    /// cap expires, whichever comes first. A registration left in the
+    /// other layer's cohort (the effective layer changed before this
+    /// ask, e.g. a forced retarget the hub has not migrated yet) is
+    /// detached there first, so the other layer's cohort never serves
+    /// -- nor is blocked by -- this peer, and `Done` here only ever
+    /// means an IDR of THIS layer was requested by the cohort.
+    fn request(&mut self, id: u64, layer: Layer, now_ms: u64) -> Initial {
+        if self.cohort_ref(layer).done.contains(&id) {
+            return Initial::Done;
+        }
+        self.cohort_mut(other_layer(layer)).detach(id);
+        let cohort = self.cohort_mut(layer);
+        cohort.waiting.retain(|p| *p != id);
+        if !cohort.pending.contains(&id) {
+            if cohort.deadline_ms.is_none() {
+                if cohort.waiting.is_empty() {
+                    cohort.done.push(id);
+                    return Initial::Fire;
+                }
+                cohort.deadline_ms = Some(now_ms.saturating_add(INITIAL_IDR_DEFERRAL_CAP_MS));
+            }
+            cohort.pending.push(id);
+        }
+        // Pending (new or re-ask): fire when the cohort is complete or the
+        // anchored cap expires, whichever comes first.
+        let due = cohort.deadline_ms.is_none_or(|deadline| now_ms >= deadline);
+        if due || cohort.waiting.is_empty() {
+            cohort.fire_cohort()
+        } else {
+            Initial::Pending
+        }
+    }
+
+    /// The peer is gone for coalescing purposes: thread exit (close, kick,
+    /// ICE failure), a failed admission after slot reservation (SDP, socket
+    /// or spawn error), or exclusion of a connected peer that negotiated
+    /// no video payload. It stops blocking its cohort (in whichever layer
+    /// it is registered), and a cohort left with nobody pending is
+    /// cancelled so a later peer never joins a stale deadline.
+    fn gone(&mut self, id: u64) {
+        self.high.detach(id);
+        self.low.detach(id);
+    }
+
+    /// Open cohort deadline (ms) of `layer`, if any.
+    fn deadline_ms(&self, layer: Layer) -> Option<u64> {
+        self.cohort_ref(layer).deadline_ms
     }
 }
 
@@ -856,6 +939,11 @@ impl LayerSelector {
         let high = self.rates.high_kbps?;
         match self.current {
             Layer::High => {
+                // A peer on High can never have a promotion due: any
+                // stale flag (e.g. left by a forced Low -> High switch)
+                // dies here instead of making `run_peer` spin on
+                // `Hub::try_promote` every iteration.
+                self.promotion_ready = false;
                 self.headroom_since = None;
                 if self.rates.low_kbps.is_none() {
                     self.below_since = None;
@@ -957,9 +1045,40 @@ impl LayerSelector {
             // Without a high layer no promotion can be due.
             self.promotion_ready = false;
         }
+        // A promotion already BEGUN (`current == Low`, pending High,
+        // increase reserved and IDR requested) is NOT covered by the
+        // proof clearing above: the switch would otherwise complete
+        // at the new rate with no 125%-of-new-high proof and no
+        // budget recheck, its accounted rate jumping to the new high
+        // unchecked. Cancel it safely while Low still exists: back to
+        // Low with the same chain-recovery protocol as a cancelled
+        // switch below (while pending, Low tail frames were dropped,
+        // so only a decodable Low AU reopens; an IDR is owed), the
+        // reserved increase released at once, and a NEW TWCC proof +
+        // budget authorization required for the new rate. Without Low
+        // there is nowhere safe to cancel to: the pending switch
+        // stands (sole-layer accounting has no alternative).
+        if high_increased
+            && self.current == Layer::Low
+            && self.pending == Some(Layer::High)
+            && self.rates.contains(Layer::Low)
+        {
+            self.pending = None;
+            self.pending_producer = None;
+            self.below_since = None;
+            self.headroom_since = None;
+            self.promotion_ready = false;
+            self.awaiting_decodable = true;
+            return Some(Layer::Low);
+        }
         if self.rates.contains(self.effective()) {
             return None;
         }
+        // Forced retarget/cancellation below: any TWCC promotion proof
+        // belongs to the layer arrangement that just vanished (e.g. a
+        // forced Low -> High switch must not leave `promotion_ready`
+        // stuck true spinning `try_promote` on a High peer).
+        self.promotion_ready = false;
         self.below_since = None;
         self.headroom_since = None;
         self.pending_producer = None;
@@ -1065,6 +1184,10 @@ impl LayerSelector {
             self.pending_producer = None;
             self.below_since = None;
             self.headroom_since = None;
+            // Completing a switch (begun or forced) consumes any
+            // promotion proof: on High it would be stale, on Low a
+            // fresh proof window must earn the next promotion.
+            self.promotion_ready = false;
             if producer != 0 {
                 self.current_producer = Some(producer);
             }
@@ -1177,15 +1300,35 @@ pub struct Hub {
     /// Per-layer keyframe callback (registered by the session once the
     /// pipeline's encoders exist); `None` falls back to `on_keyframe`.
     on_keyframe_layer: Mutex<Option<LayerKeyframeFn>>,
-    /// Layers actually being encoded `(layer, kbps)`, set by the session
-    /// from the pipeline's encoder state and refreshed on runtime
-    /// fallback. Peers admitted before/without it get the preset-derived
-    /// default from `Hub::new`. Lock order: `peers` before `layers`
-    /// (peer registration and layer updates are serialized on `peers`,
-    /// so a peer registering during STUN/SDP always snapshots the
-    /// layers its insertion is atomic with -- see
-    /// `insert_peer_reserved` and `set_available_layers`).
+    /// EFFECTIVE layers actually being encoded `(layer, kbps)`: the
+    /// titular layer at the rate the session control loop has actually
+    /// requested from its encoder (budget-capped, hysteresis-filtered;
+    /// see `set_applied_titular_kbps`), the sister layer at its nominal
+    /// configured rate. This is what admission, reservations, selector
+    /// accounting and BWE thresholds price against. Set from the
+    /// pipeline's encoder state at start/fallback (the plain
+    /// `set_available_layers` resets it to nominal there; the control
+    /// loop's atomic `set_available_layers_with_applied` instead
+    /// publishes the titular's real applied/initial rate in the same
+    /// snapshot, preserving it across a sister retirement) and
+    /// refreshed on runtime fallback. Peers admitted
+    /// before/without it get the preset-derived default from `Hub::new`.
+    /// Lock order: `peers` before `layers` (peer registration and layer
+    /// updates are serialized on `peers`, so a peer registering during
+    /// STUN/SDP always snapshots the layers its insertion is atomic
+    /// with -- see `insert_peer_reserved` and `set_available_layers`).
     layers: Mutex<Vec<(Layer, u32)>>,
+    /// NOMINAL configured layers `(layer, kbps)` -- the rates the
+    /// encoders were configured with (for a runtime-fallback titular:
+    /// the software nominal ceiling, independent of its clamped
+    /// initial rate), untouched by the control loop's applied-rate
+    /// publishing. Only `target_kbps` reads these (as the
+    /// recovery ceiling): without them a budget-capped sole-Low
+    /// session could never climb back to its nominal rate when the
+    /// upload recovers, because the effective Low rate would be the
+    /// cap itself. Updated together with `layers`, in the same
+    /// atomic snapshot, in `set_layers_snapshot` only.
+    nominal_layers: Mutex<Vec<(Layer, u32)>>,
     qpc: QpcClock,
     /// First-image cohort state (see [`InitialIdrCoalescer`]).
     initial_idr: Mutex<InitialIdrCoalescer>,
@@ -1233,6 +1376,19 @@ impl Hub {
         max_peers: usize,
         on_keyframe: KeyframeFn,
     ) -> Arc<Self> {
+        // Preset-derived default until the session reports the real
+        // encoded layers: high at the preset rate, plus the capped low
+        // sibling when the preset exceeds it (mirrors
+        // `Preset::layer_plan`'s bitrate derivation). Effective and
+        // nominal start identical.
+        let default_layers = {
+            let mut v = vec![(Layer::High, preset_kbps.max(1))];
+            let low = (crate::media::encoder::SOFTWARE_LOW_BITRATE_BPS / 1000).min(preset_kbps);
+            if low > 0 && low < preset_kbps {
+                v.push((Layer::Low, low));
+            }
+            v
+        };
         Arc::new(Self {
             peers: Mutex::new(Vec::new()),
             reservations: Mutex::new(Vec::new()),
@@ -1247,18 +1403,8 @@ impl Hub {
             preset_kbps: Mutex::new(preset_kbps),
             on_keyframe,
             on_keyframe_layer: Mutex::new(None),
-            // Preset-derived default until the session reports the real
-            // encoded layers: high at the preset rate, plus the capped
-            // low sibling when the preset exceeds it (mirrors
-            // `Preset::layer_plan`'s bitrate derivation).
-            layers: Mutex::new({
-                let mut v = vec![(Layer::High, preset_kbps.max(1))];
-                let low = (crate::media::encoder::SOFTWARE_LOW_BITRATE_BPS / 1000).min(preset_kbps);
-                if low > 0 && low < preset_kbps {
-                    v.push((Layer::Low, low));
-                }
-                v
-            }),
+            layers: Mutex::new(default_layers.clone()),
+            nominal_layers: Mutex::new(default_layers),
             qpc: QpcClock::new(),
             initial_idr: Mutex::new(InitialIdrCoalescer::default()),
             created: Instant::now(),
@@ -1286,15 +1432,23 @@ impl Hub {
     /// after negotiation. Every path that drops the reservation without
     /// a running thread (guard drop on error, spawn failure) must call
     /// `initial_gone` for the same id; the thread exit path does too.
-    fn initial_admitted(&self, id: u64) {
-        self.initial_idr.lock().unwrap().admitted(id);
+    fn initial_admitted(&self, id: u64, layer: Layer) {
+        self.initial_idr.lock().unwrap().admitted(id, layer);
     }
 
-    /// One initial-class ask from a really-ready peer (see the coalescer):
-    /// first request, pending re-ask, undelivered PLI/recovery -- one entry.
-    fn initial_request(&self, id: u64) -> Initial {
+    /// One initial-class ask from a really-ready peer for `layer` (see
+    /// the coalescer): first request, pending re-ask, undelivered
+    /// PLI/recovery -- one entry in that layer's cohort only.
+    fn initial_request(&self, id: u64, layer: Layer) -> Initial {
         let now_ms = self.created.elapsed().as_millis() as u64;
-        self.initial_idr.lock().unwrap().request(id, now_ms)
+        self.initial_idr.lock().unwrap().request(id, layer, now_ms)
+    }
+
+    /// Migrate a peer's coalescing registration to its final/effective
+    /// `layer` (insertion revalidation, forced retarget). Leaf lock:
+    /// taken only after `peers`/`reservations` (the accept/insert order).
+    fn initial_retargeted(&self, id: u64, layer: Layer) {
+        self.initial_idr.lock().unwrap().retargeted(id, layer);
     }
 
     /// The peer no longer blocks its cohort (exit, failed admission, or
@@ -1303,19 +1457,27 @@ impl Hub {
         self.initial_idr.lock().unwrap().gone(id);
     }
 
-    /// Time left until the open cohort's deferral cap expires, if any.
-    /// `run_peer` caps its `recv_timeout` by this so the cap fires on
-    /// time instead of overshooting by up to one extra 250 ms wake.
-    fn initial_deadline_wait(&self) -> Option<Duration> {
-        let deadline_ms = self.initial_idr.lock().unwrap().deadline_ms?;
+    /// Time left until `layer`'s open cohort deferral cap expires, if
+    /// any. `run_peer` caps its `recv_timeout` by this so the cap fires
+    /// on time instead of overshooting by up to one extra 250 ms wake.
+    fn initial_deadline_wait(&self, layer: Layer) -> Option<Duration> {
+        let deadline_ms = self.initial_idr.lock().unwrap().deadline_ms(layer)?;
         let now_ms = self.created.elapsed().as_millis() as u64;
         Some(Duration::from_millis(deadline_ms.saturating_sub(now_ms)))
     }
 
-    /// Rates of the layers actually being encoded, for new peers'
-    /// selectors and the BWE `set_bitrate` range.
+    /// EFFECTIVE rates of the layers actually being encoded (titular
+    /// at the applied rate, sister at nominal), for admission, new
+    /// peers' selectors and the BWE `set_bitrate` range.
     fn layer_rates(&self) -> LayerRates {
         Self::rates_from_slice(&self.layers.lock().unwrap())
+    }
+
+    /// NOMINAL configured rates (encoder ceilings), for the
+    /// `target_kbps` recovery ceiling only -- never for admission or
+    /// accounting, which price the effective applied rate.
+    fn nominal_layer_rates(&self) -> LayerRates {
+        Self::rates_from_slice(&self.nominal_layers.lock().unwrap())
     }
 
     fn rates_from_slice(layers: &[(Layer, u32)]) -> LayerRates {
@@ -1416,6 +1578,13 @@ impl Hub {
             peer.info.lock().unwrap().layer = Some(chosen.name().into());
             (chosen != reserved.layer || before != chosen).then_some(chosen)
         };
+        // The thread has not run yet, so its initial IDR will be
+        // coalesced (and fired) in the FINAL layer's cohort: migrate
+        // the reservation-time registration now, under the same
+        // peers -> reservations order `initial_admitted` used. No IDR
+        // is requested here -- a pre-ICE ask would spend the encoder
+        // gate's 1 s window before this peer can receive anything.
+        self.initial_retargeted(id, chosen);
         peers.push(peer);
         self.peer_count.store(peers.len(), Relaxed);
         Ok((retarget, chosen_kbps))
@@ -1513,36 +1682,171 @@ impl Hub {
         (budget, used)
     }
 
-    /// The session reports the layers the pipeline is really encoding
-    /// (at start and on runtime fallback): adopt them in every peer's
-    /// selector, forcing a switch (with a deduped per-layer IDR request)
-    /// for peers whose layer just vanished -- the single-layer software
-    /// fallback therefore leaves every peer on that sole layer.
-    pub fn set_available_layers(&self, layers: &[(Layer, u32)]) {
-        if layers.is_empty() {
-            return;
+    /// Reprice one in-flight reservation against `rates`: its layer
+    /// at that layer's current (effective) rate, or the preferred
+    /// layer at its rate when the reserved layer vanished (the layer
+    /// insertion revalidation will retarget it to). Caller holds
+    /// `peers` -> `reservations`.
+    fn reprice_reservation(r: &mut Reservation, rates: LayerRates) {
+        if let Some(kbps) = rates.kbps(r.layer) {
+            r.kbps = kbps;
+        } else {
+            let preferred = rates.preferred();
+            if let Some(kbps) = rates.kbps(preferred) {
+                r.layer = preferred;
+                r.kbps = kbps;
+            }
         }
-        let rates = Self::rates_from_slice(layers);
-        // Serialize with peer registration on the `peers` lock: update
-        // the layers snapshot and apply it to every registered peer
-        // while holding it, so a peer inserting concurrently either
-        // lands before this update (and is retargeted here) or after
-        // it (and snapshots the new layers in `insert_peer_reserved`). No
-        // interleaving can strand a peer on a vanished layer. IDR
-        // asks are collected (deduped per layer) and fired after the
-        // locks drop, outside `peers`/`layers`/`layer_sel`.
+    }
+
+    /// Apply `rates` to every registered peer and reprice every
+    /// in-flight reservation. Caller holds `peers` (and
+    /// `reservations`) and has already stored the new layers
+    /// snapshot. Each peer's selector lock is scoped (dropped before
+    /// the peer id / coalescer leaf is touched), and forced retargets
+    /// migrate the peer's initial-cohort registration to the new
+    /// layer. Returns the deduped IDR targets owed, to be fired by
+    /// the caller after every hub lock drops.
+    fn apply_rates_to_registered(
+        &self,
+        peers: &[Peer],
+        reservations: &mut [Reservation],
+        rates: LayerRates,
+    ) -> Vec<Layer> {
+        for r in reservations.iter_mut() {
+            Self::reprice_reservation(r, rates);
+        }
         let mut targets: Vec<Layer> = Vec::new();
-        {
-            let peers = self.peers.lock().unwrap();
-            *self.layers.lock().unwrap() = layers.to_vec();
-            for p in peers.iter() {
-                if let Some(target) = p.layer_sel.lock().unwrap().set_rates(rates)
-                    && !targets.contains(&target)
-                {
+        for p in peers.iter() {
+            let id = {
+                let info = p.info.lock().unwrap();
+                info.id
+            };
+            let target = {
+                let mut sel = p.layer_sel.lock().unwrap();
+                sel.set_rates(rates)
+            };
+            if let Some(target) = target {
+                self.initial_retargeted(id, target);
+                if !targets.contains(&target) {
                     targets.push(target);
                 }
             }
         }
+        targets
+    }
+
+    /// The session reports the layers the pipeline is really encoding
+    /// (at start and on runtime fallback): adopt them -- nominal AND
+    /// effective, since a (re)created/fallback encoder starts at its
+    /// configured rate -- in every peer's selector, repricing in-flight
+    /// reservations, forcing a switch (with a deduped per-layer IDR
+    /// request) for peers whose layer just vanished -- the
+    /// single-layer software fallback therefore leaves every peer on
+    /// that sole layer. This plain form resets every layer's
+    /// effective rate to the given nominal:
+    /// [`Hub::set_available_layers_with_applied`] is the form the
+    /// control loop uses when the titular producer is unchanged and
+    /// its applied rate must survive a layer-set change.
+    #[cfg_attr(not(test), allow(dead_code))] // session uses the _with_applied form; tests pin this plain reset
+    pub fn set_available_layers(&self, layers: &[(Layer, u32)]) {
+        self.set_layers_snapshot(layers, None);
+    }
+
+    /// Like [`Hub::set_available_layers`], but the titular layer's
+    /// EFFECTIVE rate is published in the same atomic snapshot as
+    /// the nominal layers: `applied_titular` is the rate the titular
+    /// encoder is really at in this tick (a preserved applied rate
+    /// when the same producer stays titular across a sister-layer
+    /// retirement, or the fallback substitute's real initial rate
+    /// when the titular itself just fell back) -- clamped here to
+    /// that layer's nominal ceiling, never announced above it. The
+    /// nominal list remains the recovery ceiling `target_kbps`
+    /// reads, so a sole-Low fallback whose initial rate sits below
+    /// its nominal ceiling can still climb back when the budget
+    /// recovers. Nominal snapshot, effective snapshot, peer
+    /// selectors (BWE thresholds/range, accounting), reservation
+    /// repricing and `budget_snapshot` therefore all reflect the
+    /// same producer in the same tick; IDR asks owed by forced
+    /// retargets are collected under the locks and fired only after
+    /// every hub lock drops (no callback under a hub lock).
+    pub(crate) fn set_available_layers_with_applied(
+        &self,
+        nominal_layers: &[(Layer, u32)],
+        applied_titular: Option<(Layer, u32)>,
+    ) {
+        self.set_layers_snapshot(nominal_layers, applied_titular);
+    }
+
+    fn set_layers_snapshot(
+        &self,
+        nominal_layers: &[(Layer, u32)],
+        applied_titular: Option<(Layer, u32)>,
+    ) {
+        if nominal_layers.is_empty() {
+            return;
+        }
+        let mut effective_layers = nominal_layers.to_vec();
+        if let Some((layer, kbps)) = applied_titular
+            && let Some((_, nominal_kbps)) = nominal_layers.iter().find(|(l, _)| *l == layer)
+            && let Some(entry) = effective_layers.iter_mut().find(|(l, _)| *l == layer)
+        {
+            entry.1 = kbps.max(1).min((*nominal_kbps).max(1));
+        }
+        let rates = Self::rates_from_slice(&effective_layers);
+        // Serialize with peer registration on the `peers` lock: update
+        // both layers snapshots and apply the effective rates to
+        // every registered peer while holding it, so a peer inserting
+        // concurrently either lands before this update (and is
+        // retargeted here) or after it (and snapshots the new layers
+        // in `insert_peer_reserved`). No interleaving can strand a
+        // peer on a vanished layer, and no reader can see the new
+        // nominal ceiling with the stale effective rate (or the
+        // reverse). IDR asks are collected (deduped per layer) and
+        // fired after the locks drop, outside
+        // `peers`/`layers`/`layer_sel`.
+        let targets = {
+            let peers = self.peers.lock().unwrap();
+            let mut reservations = self.reservations.lock().unwrap();
+            *self.layers.lock().unwrap() = effective_layers;
+            *self.nominal_layers.lock().unwrap() = nominal_layers.to_vec();
+            self.apply_rates_to_registered(&peers, &mut reservations, rates)
+        };
+        for target in targets {
+            self.request_layer_keyframe(target);
+        }
+    }
+
+    /// Publish the rate the session control loop has ACTUALLY
+    /// requested from the titular layer's encoder (already clamped to
+    /// that layer's nominal ceiling, hysteresis-filtered -- never a
+    /// measured wire bitrate). Updates only that layer's EFFECTIVE
+    /// rate: admission, in-flight reservations, registered selectors
+    /// (accounting, BWE thresholds/range, demotion/promotion proof)
+    /// and the CSV accounted snapshot all follow it, while the sister
+    /// layer keeps its nominal rate and `nominal_layers` keeps the
+    /// recovery ceiling for `target_kbps`. A rise revalidates pending
+    /// promotions through `LayerSelector::set_rates` (a begun promotion
+    /// to a now-pricier High is cancelled back to Low, IDR owed).
+    /// No-op when the layer is not encoded or the rate is unchanged.
+    pub(crate) fn set_applied_titular_kbps(&self, layer: Layer, kbps: u32) {
+        let kbps = kbps.max(1);
+        let targets = {
+            let peers = self.peers.lock().unwrap();
+            let mut reservations = self.reservations.lock().unwrap();
+            let rates = {
+                let mut layers = self.layers.lock().unwrap();
+                let Some(entry) = layers.iter_mut().find(|(l, _)| *l == layer) else {
+                    return;
+                };
+                if entry.1 == kbps {
+                    return;
+                }
+                entry.1 = kbps;
+                Self::rates_from_slice(&layers)
+            };
+            self.apply_rates_to_registered(&peers, &mut reservations, rates)
+        };
         for target in targets {
             self.request_layer_keyframe(target);
         }
@@ -1591,16 +1895,20 @@ impl Hub {
     /// for everyone (1.2 demotes only that peer). Nor is the budget
     /// divided equally among viewers any more (the pre-1.3 rule made
     /// a viewer admitted on Low reduce the high peers' effective
-    /// rate): the ceiling is the nominal high layer rate (the
-    /// preset, which also lets the encoder recover after an upload
-    /// drop capped it), or the sole low layer's rate in a
+    /// rate): the ceiling is the NOMINAL high layer rate (the preset,
+    /// which also lets the encoder recover after an upload drop capped
+    /// the applied rate), or the sole low layer's NOMINAL rate in a
     /// single-layer session, capped by the TOTAL 70% upload budget.
-    /// Admission/promotion keep the summed layer rates within that
-    /// budget peer by peer (see `choose_layer`/`try_promote`), so
-    /// this global ceiling never needs a per-viewer share.
+    /// Reading the nominal layers here (not the effective applied
+    /// ones) is what lets a sole-Low encoder climb back to its
+    /// configured rate when the upload recovers: the budget cap forms
+    /// the applied rate, never the ceiling. Admission/promotion keep
+    /// the summed EFFECTIVE layer rates within that budget peer by
+    /// peer (see `choose_layer`/`try_promote`), so this global ceiling
+    /// never needs a per-viewer share.
     pub fn target_kbps(&self) -> u32 {
         let preset = *self.preset_kbps.lock().unwrap();
-        let rates = self.layer_rates();
+        let rates = self.nominal_layer_rates();
         let ceiling = if rates.high_kbps.is_some() {
             preset.max(1)
         } else {
@@ -1854,7 +2162,7 @@ impl Hub {
                 layer: chosen,
                 kbps: chosen_kbps,
             });
-            self.initial_admitted(id);
+            self.initial_admitted(id, chosen);
             (
                 JoinGuard {
                     armed: true,
@@ -1916,7 +2224,7 @@ impl Hub {
         // layer's rate moved, reset the (not yet connected) BWE
         // estimator to it: the build-time initial estimate must not
         // survive a layers change.
-        let (retarget, fresh_kbps) = match self.insert_peer_reserved(
+        let (_retarget, fresh_kbps) = match self.insert_peer_reserved(
             Peer {
                 tx,
                 info: info.clone(),
@@ -1934,9 +2242,13 @@ impl Hub {
         if fresh_kbps != initial_kbps {
             rtc.bwe().reset(Bitrate::kbps(u64::from(fresh_kbps)));
         }
-        if let Some(target) = retarget {
-            self.request_layer_keyframe(target);
-        }
+        // No immediate IDR for a retargeted insertion: ICE has not
+        // connected yet, and a pre-ICE ask would spend the encoder
+        // gate's 1 s window on an AU this peer cannot receive yet.
+        // `insert_peer_reserved` already migrated the coalescing
+        // registration to the final layer, so the peer thread's
+        // initial request (connected + negotiable) fires that layer's
+        // cohort IDR at the right moment.
         let hub = Arc::downgrade(self);
         let hub_peer = hub.clone();
         let info2 = info.clone();
@@ -2629,9 +2941,9 @@ pub(crate) fn peer_stats_shows_recent_feedback(s: &str0m::stats::PeerStats) -> b
 /// this helper (never retained past the call, so dropping the session
 /// still closes the hub under live threads), and the caller fires
 /// `on_keyframe` only after it drops. Dropped hub answers `Done` (cancel).
-fn weak_initial_request(hub: &Weak<Hub>, id: u64) -> Initial {
+fn weak_initial_request(hub: &Weak<Hub>, id: u64, layer: Layer) -> Initial {
     match hub.upgrade() {
-        Some(h) => h.initial_request(id),
+        Some(h) => h.initial_request(id, layer),
         None => Initial::Done,
     }
 }
@@ -2675,6 +2987,9 @@ fn run_peer(
     let mut awaiting_kf = false;
     let mut disconnected_at: Option<Instant> = None;
     let mut initial = Initial::Idle;
+    // Layer of the latest initial ask: its cohort's deadline caps the
+    // recv wait below while `Pending` (a retarget re-asks next pass).
+    let mut initial_layer = Layer::Low;
     // True once a keyframe AU was actually written to this peer: splits
     // initial-class requests (coalesced) from delivered-peer recovery.
     let mut sent_keyframe = false;
@@ -2877,20 +3192,22 @@ fn run_peer(
             }
         }
         if initial != Initial::Done && initial_video_ready(connected, video_negotiable) {
-            // Anchor recovery suppression at the cohort-served
-            // transition, whichever peer fired it: `Fire` (this peer
-            // sends the single request) and `Done` (a mate fired it;
-            // learned here on the next poll) both mean the cohort IDR
-            // is already on its way to this peer.
+            // Ask in the cohort of the layer this peer is EFFECTIVELY
+            // receiving now (final admission layer, or a forced
+            // retarget since): `Fire`/`Done` then only ever mean an
+            // IDR of THAT layer was requested (by this peer or a
+            // same-layer mate), which is exactly what may anchor the
+            // recovery suppression below. `let` first: drop
+            // `layer_sel` before any callback runs.
+            let layer = layer_sel.lock().unwrap().effective();
+            initial_layer = layer;
             let now_ms = started.elapsed().as_millis() as u64;
-            match weak_initial_request(&hub, peer_id) {
+            match weak_initial_request(&hub, peer_id, layer) {
                 Initial::Fire => {
                     initial = Initial::Done;
                     recovery.anchor(now_ms);
-                    // First image comes from this peer's preferred
-                    // layer. `let` first: drop `layer_sel` before
-                    // the callback runs.
-                    let layer = layer_sel.lock().unwrap().effective();
+                    // Fire the layer the cohort fired for -- not a
+                    // re-read selector that may have retargeted since.
                     request_layer(layer);
                 }
                 Initial::Pending => initial = Initial::Pending,
@@ -2990,7 +3307,10 @@ fn run_peer(
         // next wake would otherwise overshoot the deferral cap by up to
         // one extra 250 ms interval instead of expiring on time.
         let wait = if initial == Initial::Pending {
-            match hub.upgrade().and_then(|h| h.initial_deadline_wait()) {
+            match hub
+                .upgrade()
+                .and_then(|h| h.initial_deadline_wait(initial_layer))
+            {
                 Some(deadline_wait) => wait.min(deadline_wait),
                 None => wait,
             }
@@ -3539,29 +3859,29 @@ mod tests {
     #[test]
     fn isolated_peer_fires_initial_immediately_without_deferral() {
         let mut c = InitialIdrCoalescer::default();
-        c.admitted(1);
-        assert_eq!(c.request(1, 1_000), Initial::Fire);
-        assert_eq!(c.request(1, 1_001), Initial::Done);
-        assert_eq!(c.request(1, 1_002), Initial::Done);
+        c.admitted(1, Layer::High);
+        assert_eq!(c.request(1, Layer::High, 1_000), Initial::Fire);
+        assert_eq!(c.request(1, Layer::High, 1_001), Initial::Done);
+        assert_eq!(c.request(1, Layer::High, 1_002), Initial::Done);
     }
 
     #[test]
     fn near_simultaneous_cohort_fires_once_when_last_peer_ready() {
         let mut c = InitialIdrCoalescer::default();
         for id in [1u64, 2, 3] {
-            c.admitted(id);
+            c.admitted(id, Layer::High);
         }
         let mut fires = 0u32;
-        assert_eq!(c.request(1, 1_000), Initial::Pending);
-        assert_eq!(c.request(1, 1_080), Initial::Pending);
-        assert_eq!(c.request(2, 1_080), Initial::Pending);
-        if c.request(3, 1_150) == Initial::Fire {
+        assert_eq!(c.request(1, Layer::High, 1_000), Initial::Pending);
+        assert_eq!(c.request(1, Layer::High, 1_080), Initial::Pending);
+        assert_eq!(c.request(2, Layer::High, 1_080), Initial::Pending);
+        if c.request(3, Layer::High, 1_150) == Initial::Fire {
             fires += 1;
         }
         assert_eq!(fires, 1);
-        assert_eq!(c.request(1, 1_160), Initial::Done);
-        assert_eq!(c.request(2, 1_160), Initial::Done);
-        assert_eq!(c.request(1, 1_170), Initial::Done);
+        assert_eq!(c.request(1, Layer::High, 1_160), Initial::Done);
+        assert_eq!(c.request(2, Layer::High, 1_160), Initial::Done);
+        assert_eq!(c.request(1, Layer::High, 1_170), Initial::Done);
     }
 
     #[test]
@@ -3572,16 +3892,20 @@ mod tests {
         );
         let mut c = InitialIdrCoalescer::default();
         for id in [1u64, 2, 3, 4] {
-            c.admitted(id);
+            c.admitted(id, Layer::High);
         }
-        assert_eq!(c.request(1, 0), Initial::Pending);
-        assert_eq!(c.request(2, 200), Initial::Pending);
-        assert_eq!(c.request(3, 249), Initial::Pending);
-        assert_eq!(c.request(1, 249), Initial::Pending, "teto ainda não venceu");
-        assert_eq!(c.request(1, 250), Initial::Fire);
-        assert_eq!(c.request(2, 251), Initial::Done);
-        assert_eq!(c.request(3, 251), Initial::Done);
-        assert_eq!(c.request(4, 1_300), Initial::Fire);
+        assert_eq!(c.request(1, Layer::High, 0), Initial::Pending);
+        assert_eq!(c.request(2, Layer::High, 200), Initial::Pending);
+        assert_eq!(c.request(3, Layer::High, 249), Initial::Pending);
+        assert_eq!(
+            c.request(1, Layer::High, 249),
+            Initial::Pending,
+            "teto ainda não venceu"
+        );
+        assert_eq!(c.request(1, Layer::High, 250), Initial::Fire);
+        assert_eq!(c.request(2, Layer::High, 251), Initial::Done);
+        assert_eq!(c.request(3, Layer::High, 251), Initial::Done);
+        assert_eq!(c.request(4, Layer::High, 1_300), Initial::Fire);
     }
 
     #[test]
@@ -3589,61 +3913,65 @@ mod tests {
         let mut c = InitialIdrCoalescer::default();
         // Peer 1 is admitted but never becomes ready (dead, no ICE):
         // within its own cohort generation it legitimately blocks.
-        c.admitted(1);
-        c.admitted(2);
-        assert_eq!(c.request(2, 1_000), Initial::Pending);
+        c.admitted(1, Layer::High);
+        c.admitted(2, Layer::High);
+        assert_eq!(c.request(2, Layer::High, 1_000), Initial::Pending);
         // A joiner during the open cohort does not extend the anchored
         // cap: the window still expires at 1_000 + 250.
-        c.admitted(3);
-        assert_eq!(c.request(3, 1_200), Initial::Pending);
+        c.admitted(3, Layer::High);
+        assert_eq!(c.request(3, Layer::High, 1_200), Initial::Pending);
         assert_eq!(
-            c.request(2, 1_249),
+            c.request(2, Layer::High, 1_249),
             Initial::Pending,
             "teto ainda não venceu"
         );
-        assert_eq!(c.request(2, 1_250), Initial::Fire, "coorte expira no teto");
-        assert_eq!(c.request(3, 1_251), Initial::Done);
+        assert_eq!(
+            c.request(2, Layer::High, 1_250),
+            Initial::Fire,
+            "coorte expira no teto"
+        );
+        assert_eq!(c.request(3, Layer::High, 1_251), Initial::Done);
         // The NEXT cohort is released early even though peer 1 (from
         // the expired cohort) still has no ICE: new peers 4 and 5 wait
         // only for each other, never another full cap behind peer 1.
-        c.admitted(4);
-        c.admitted(5);
-        assert_eq!(c.request(4, 1_300), Initial::Pending);
+        c.admitted(4, Layer::High);
+        c.admitted(5, Layer::High);
+        assert_eq!(c.request(4, Layer::High, 1_300), Initial::Pending);
         assert_eq!(
-            c.request(4, 1_305),
+            c.request(4, Layer::High, 1_305),
             Initial::Pending,
             "burst repetido é idempotente"
         );
         assert_eq!(
-            c.request(5, 1_310),
+            c.request(5, Layer::High, 1_310),
             Initial::Fire,
             "liberação cedo, sem teto novo"
         );
-        assert_eq!(c.request(4, 1_320), Initial::Done);
-        assert_eq!(c.request(5, 1_320), Initial::Done);
+        assert_eq!(c.request(4, Layer::High, 1_320), Initial::Done);
+        assert_eq!(c.request(5, Layer::High, 1_320), Initial::Done);
         // Peer 1 becomes ready late: forgotten as a blocker, not done,
         // so it can still request (and get) its own initial IDR.
-        assert_eq!(c.request(1, 2_000), Initial::Fire);
-        assert_eq!(c.request(1, 2_001), Initial::Done);
+        assert_eq!(c.request(1, Layer::High, 2_000), Initial::Fire);
+        assert_eq!(c.request(1, Layer::High, 2_001), Initial::Done);
         // A late peer can also join a still-open next cohort and be
         // served by its single fire.
-        c.admitted(7);
-        c.admitted(8);
-        assert_eq!(c.request(8, 3_000), Initial::Pending);
-        assert_eq!(c.request(7, 3_100), Initial::Fire);
-        assert_eq!(c.request(8, 3_101), Initial::Done);
+        c.admitted(7, Layer::High);
+        c.admitted(8, Layer::High);
+        assert_eq!(c.request(8, Layer::High, 3_000), Initial::Pending);
+        assert_eq!(c.request(7, Layer::High, 3_100), Initial::Fire);
+        assert_eq!(c.request(8, Layer::High, 3_101), Initial::Done);
     }
 
     #[test]
     fn peer_gone_unblocks_cohort_and_reconnect_gets_a_fresh_initial() {
         let mut c = InitialIdrCoalescer::default();
-        c.admitted(1);
-        c.admitted(2);
-        assert_eq!(c.request(1, 1_000), Initial::Pending);
+        c.admitted(1, Layer::High);
+        c.admitted(2, Layer::High);
+        assert_eq!(c.request(1, Layer::High, 1_000), Initial::Pending);
         c.gone(2);
-        assert_eq!(c.request(1, 1_060), Initial::Fire);
-        c.admitted(3);
-        assert_eq!(c.request(3, 2_000), Initial::Fire);
+        assert_eq!(c.request(1, Layer::High, 1_060), Initial::Fire);
+        c.admitted(3, Layer::High);
+        assert_eq!(c.request(3, Layer::High, 2_000), Initial::Fire);
         c.gone(1);
         c.gone(3);
     }
@@ -3651,47 +3979,51 @@ mod tests {
     #[test]
     fn peer_gone_cancels_cohort_left_without_pending_peers() {
         let mut c = InitialIdrCoalescer::default();
-        c.admitted(1);
-        c.admitted(2);
-        assert_eq!(c.request(1, 0), Initial::Pending);
+        c.admitted(1, Layer::High);
+        c.admitted(2, Layer::High);
+        assert_eq!(c.request(1, Layer::High, 0), Initial::Pending);
         c.gone(1);
-        assert_eq!(c.request(2, 10), Initial::Fire);
+        assert_eq!(c.request(2, Layer::High, 10), Initial::Fire);
     }
 
     #[test]
     fn new_admission_during_open_cohort_blocks_until_ready_or_cap() {
         let mut c = InitialIdrCoalescer::default();
-        c.admitted(1);
-        c.admitted(2);
-        assert_eq!(c.request(1, 1_000), Initial::Pending);
+        c.admitted(1, Layer::High);
+        c.admitted(2, Layer::High);
+        assert_eq!(c.request(1, Layer::High, 1_000), Initial::Pending);
         c.gone(2);
-        c.admitted(3);
-        assert_eq!(c.request(1, 1_100), Initial::Pending);
-        assert_eq!(c.request(3, 1_200), Initial::Fire);
-        assert_eq!(c.request(1, 1_210), Initial::Done);
+        c.admitted(3, Layer::High);
+        assert_eq!(c.request(1, Layer::High, 1_100), Initial::Pending);
+        assert_eq!(c.request(3, Layer::High, 1_200), Initial::Fire);
+        assert_eq!(c.request(1, Layer::High, 1_210), Initial::Done);
     }
 
     #[test]
     fn initial_ready_burst_is_idempotent_and_fires_once() {
         let mut c = InitialIdrCoalescer::default();
-        c.admitted(1);
-        c.admitted(2);
+        c.admitted(1, Layer::High);
+        c.admitted(2, Layer::High);
         for t in [0u64, 10, 20, 30] {
-            assert_eq!(c.request(1, t), Initial::Pending);
+            assert_eq!(c.request(1, Layer::High, t), Initial::Pending);
         }
-        assert_eq!(c.pending, vec![1], "um único pedido pendente por peer");
-        assert_eq!(c.request(2, 40), Initial::Fire);
-        assert_eq!(c.request(2, 50), Initial::Done);
-        assert_eq!(c.request(1, 50), Initial::Done);
+        assert_eq!(
+            c.cohort_ref(Layer::High).pending,
+            vec![1],
+            "um único pedido pendente por peer"
+        );
+        assert_eq!(c.request(2, Layer::High, 40), Initial::Fire);
+        assert_eq!(c.request(2, Layer::High, 50), Initial::Done);
+        assert_eq!(c.request(1, Layer::High, 50), Initial::Done);
     }
 
     #[test]
     fn spawn_failure_cleanup_cancels_the_registration() {
         let hub = Hub::new(4_000, 0, 5, Arc::new(|| {}));
-        hub.initial_admitted(99);
+        hub.initial_admitted(99, Layer::High);
         hub.initial_gone(99);
-        hub.initial_admitted(1);
-        assert_eq!(hub.initial_request(1), Initial::Fire);
+        hub.initial_admitted(1, Layer::High);
+        assert_eq!(hub.initial_request(1, Layer::High), Initial::Fire);
     }
 
     #[test]
@@ -3699,54 +4031,115 @@ mod tests {
         // `accept_offer` registra o id na reserva da vaga (antes de parse
         // de SDP/REDE): um ingressante só reservado já bloqueia a coorte.
         let hub = Hub::new(4_000, 0, 5, Arc::new(|| {}));
-        hub.initial_admitted(1); // reservado, SDP ainda em andamento
-        hub.initial_admitted(2);
-        assert_eq!(hub.initial_request(2), Initial::Pending);
+        hub.initial_admitted(1, Layer::High); // reservado, SDP ainda em andamento
+        hub.initial_admitted(2, Layer::High);
+        assert_eq!(hub.initial_request(2, Layer::High), Initial::Pending);
         // Erro de SDP/network do reservado: o guard cancela o registro e
         // o peer pronto dispara sem esperar o teto.
         hub.initial_gone(1);
-        assert_eq!(hub.initial_request(2), Initial::Fire);
+        assert_eq!(hub.initial_request(2, Layer::High), Initial::Fire);
     }
 
     #[test]
     fn initial_deadline_wait_counts_down_and_clears_on_fire() {
         let hub = Hub::new(4_000, 0, 5, Arc::new(|| {}));
-        hub.initial_admitted(1);
-        hub.initial_admitted(2);
-        assert_eq!(hub.initial_request(1), Initial::Pending);
-        let wait = hub.initial_deadline_wait().expect("cohort open");
+        hub.initial_admitted(1, Layer::High);
+        hub.initial_admitted(2, Layer::High);
+        assert_eq!(hub.initial_request(1, Layer::High), Initial::Pending);
+        let wait = hub.initial_deadline_wait(Layer::High).expect("cohort open");
         assert!(
             wait <= Duration::from_millis(INITIAL_IDR_DEFERRAL_CAP_MS),
             "wait {wait:?} exceeds the cap"
         );
         hub.initial_gone(2);
-        assert_eq!(hub.initial_request(1), Initial::Fire);
-        assert_eq!(hub.initial_deadline_wait(), None);
+        assert_eq!(hub.initial_request(1, Layer::High), Initial::Fire);
+        assert_eq!(hub.initial_deadline_wait(Layer::High), None);
     }
 
     #[test]
     fn connected_peer_without_video_payload_stops_blocking() {
         let mut c = InitialIdrCoalescer::default();
-        c.admitted(1);
-        c.admitted(2);
-        assert_eq!(c.request(1, 0), Initial::Pending);
+        c.admitted(1, Layer::High);
+        c.admitted(2, Layer::High);
+        assert_eq!(c.request(1, Layer::High, 0), Initial::Pending);
         c.gone(2);
-        assert_eq!(c.request(1, 10), Initial::Fire);
-        assert_eq!(c.request(2, 20), Initial::Fire);
+        assert_eq!(c.request(1, Layer::High, 10), Initial::Fire);
+        assert_eq!(c.request(2, Layer::High, 20), Initial::Fire);
     }
 
     #[test]
     fn hub_initial_coalescer_and_weak_close_release_the_hub() {
         let hub = Hub::new(4_000, 0, 5, Arc::new(|| {}));
         let weak = Arc::downgrade(&hub);
-        hub.initial_admitted(1);
-        hub.initial_admitted(2);
-        assert_eq!(hub.initial_request(1), Initial::Pending);
+        hub.initial_admitted(1, Layer::High);
+        hub.initial_admitted(2, Layer::High);
+        assert_eq!(hub.initial_request(1, Layer::High), Initial::Pending);
         hub.initial_gone(2);
-        assert_eq!(hub.initial_request(1), Initial::Fire);
+        assert_eq!(hub.initial_request(1, Layer::High), Initial::Fire);
         drop(hub);
         assert!(weak.upgrade().is_none(), "Weak não pode reter o Hub");
-        assert_eq!(weak_initial_request(&weak, 1), Initial::Done);
+        assert_eq!(weak_initial_request(&weak, 1, Layer::High), Initial::Done);
+    }
+
+    /// R1-1: peers admitted CONCURRENTLY on different layers (1.3:
+    /// High fits the budget for one, only Low for the other) must
+    /// each get their OWN layer's cohort IDR. A Low fire must not
+    /// mark the High peer `Done` (which would anchor its 500 ms
+    /// recovery suppression with no High IDR ever requested), and a
+    /// still-connecting High mate must not block the Low cohort.
+    #[test]
+    fn concurrent_high_low_cohorts_each_fire_their_own_layer() {
+        let mut c = InitialIdrCoalescer::default();
+        c.admitted(1, Layer::High);
+        c.admitted(2, Layer::High);
+        c.admitted(3, Layer::Low);
+        // High peer 1 opens the High cohort (mate 2 still connecting).
+        assert_eq!(c.request(1, Layer::High, 1_000), Initial::Pending);
+        // The sole Low peer fires at once: nobody else is connecting
+        // ON LOW, the still-connecting High mate is irrelevant there.
+        assert_eq!(c.request(3, Layer::Low, 1_010), Initial::Fire);
+        assert_eq!(c.request(3, Layer::Low, 1_020), Initial::Done);
+        // Peer 1 was NOT served by the Low fire: still pending in its
+        // own cohort, NOT Done (no suppression anchor for it yet).
+        assert_eq!(c.request(1, Layer::High, 1_030), Initial::Pending);
+        // High mate ready: the High cohort fires its own IDR.
+        assert_eq!(c.request(2, Layer::High, 1_040), Initial::Fire);
+        assert_eq!(c.request(1, Layer::High, 1_050), Initial::Done);
+        // Symmetric: a fresh Low peer is not Done from the High fire.
+        c.admitted(4, Layer::Low);
+        assert_eq!(c.request(4, Layer::Low, 1_060), Initial::Fire);
+    }
+
+    /// R1-1 (fallback durante o SDP): a peer admitted/reserved on
+    /// High whose final admission layer becomes Low is migrated to
+    /// the Low cohort at insertion -- it neither blocks the High
+    /// cohort as a phantom waiter nor gets served by a High fire.
+    #[test]
+    fn retargeted_peer_leaves_old_cohort_and_joins_new_layer_waiting() {
+        let mut c = InitialIdrCoalescer::default();
+        c.admitted(1, Layer::High); // reservado na alta
+        c.admitted(2, Layer::High);
+        assert_eq!(c.request(2, Layer::High, 1_000), Initial::Pending);
+        // Fallback na negociação: o peer 1 passa para a baixa.
+        c.retargeted(1, Layer::Low);
+        c.admitted(3, Layer::Low);
+        // A coorte da alta libera sem o peer 1 (peer 2 era o único
+        // bloqueado por ele): dispara já, sem teto.
+        assert_eq!(c.request(2, Layer::High, 1_010), Initial::Fire);
+        // Na baixa, o peer 1 agora bloqueia como connecting até
+        // ficar pronto -- e só então a coorte da baixa dispara.
+        assert_eq!(c.request(3, Layer::Low, 1_020), Initial::Pending);
+        assert_eq!(c.request(1, Layer::Low, 1_030), Initial::Fire);
+        assert_eq!(c.request(3, Layer::Low, 1_040), Initial::Done);
+        // Um peer que já estava Done na alta e é retratado não fica
+        // Done na baixa: o IDR da alta não serve a nova camada.
+        c.admitted(4, Layer::High);
+        assert_eq!(c.request(4, Layer::High, 2_000), Initial::Fire);
+        c.retargeted(4, Layer::Low);
+        assert_eq!(c.request(4, Layer::Low, 2_010), Initial::Fire);
+        // Retarget de id desconhecido não cria registro fantasma.
+        c.retargeted(99, Layer::Low);
+        assert!(!c.cohort_ref(Layer::Low).contains(99));
     }
 
     #[test]
@@ -5928,6 +6321,46 @@ mod tests {
         assert_eq!(drain_video(&rx), vec![lo_dec.to_vec()]);
     }
 
+    /// R1-1 no caminho real: peer reservado na alta (registrado na
+    /// coorte da alta na reserva), fallback para só-baixa durante o
+    /// STUN/SDP e inserção retratada para a baixa. A thread ainda não
+    /// rodou: a migração na inserção tem de deixar o peer só
+    /// bloqueável pela coorte da BAIXA (mate pela baixa que ainda
+    /// conecta), nunca pela alta -- e seu primeiro pedido dispara
+    /// a coorte da camada final.
+    #[test]
+    fn insertion_after_sdp_fallback_coalesces_on_final_low_layer() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        hub.initial_admitted(3, Layer::High); // reserva da vaga, camada reservada
+        hub.initial_admitted(6, Layer::High); // outro ingressante, ainda na alta
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 3,
+            layer: Layer::High,
+            kbps: 9_000,
+        });
+        // Runtime fallback no meio do SDP: só a baixa de software resta.
+        hub.set_available_layers(&[(Layer::Low, 2_500)]);
+        let (peer, _rx, _info) = bare_peer(3, LayerSelector::new_on(both_rates(), Layer::High));
+        let (retarget, kbps) = hub.insert_peer_reserved(peer, 3).expect("entra na baixa");
+        assert_eq!(kbps, 2_500);
+        // A reserva foi reprecificada para a preferida no fallback,
+        // então a camada final já é a reservada corrente; o retarget
+        // de seletor continua visível quando ela diverge da reserva.
+        let _ = retarget;
+        // Mate pela baixa ainda conectando bloqueia a coorte da baixa;
+        // o ingressante pela alta (6), não.
+        hub.initial_admitted(4, Layer::Low);
+        assert_eq!(hub.initial_request(3, Layer::Low), Initial::Pending);
+        hub.initial_gone(4);
+        assert_eq!(
+            hub.initial_request(3, Layer::Low),
+            Initial::Fire,
+            "primeiro pedido coalesce na camada final (baixa), sem esperar a alta"
+        );
+        assert_eq!(hub.initial_request(3, Layer::Low), Initial::Done);
+    }
+
     /// Oferta que falha cedo (SDP inválido) libera vaga, coorte e
     /// reserva orçamentária: nada fica contabilizado depois do erro.
     #[test]
@@ -6082,6 +6515,399 @@ mod tests {
             "prova expirada é invalidada no ponto atômico"
         );
         assert_eq!(sel.lock().unwrap().effective(), Layer::Low);
+    }
+
+    /// R1-3: a alta sobe DEPOIS da autorização da promoção (troca já
+    /// pendente, IDR pedido, aumento reservado) mas ANTES do AU
+    /// decodificável. A promoção tem de ser cancelada com segurança:
+    /// volta para a baixa com IDR dela, o custo reservado liberado,
+    /// nenhum P da baixa passa até o decodificável de recuperação, e
+    /// uma NOVA prova (10 s a >=125% da nova alta) + nova autorização
+    /// são exigidas -- a prova do limiar antigo não completa a troca.
+    #[test]
+    fn pending_promotion_cancelled_when_high_rises_before_idr() {
+        let hub = Hub::new(9_000, 16_429, 5, Arc::new(|| {})); // orçamento 11_500
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let seen: Arc<Mutex<Vec<Layer>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        hub.set_on_keyframe_layer(Arc::new(move |l: Layer| seen2.lock().unwrap().push(l)));
+        let (rx, q, _, info) =
+            fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        make_promotion_ready(&hub, 0);
+        assert_eq!(hub.try_promote(1, &sel, &|| 10_000), Some(Layer::High));
+        assert_eq!(accounted(&hub), 9_000, "aumento reservado antes do IDR");
+        // A taxa da alta sobe entre a autorização e o IDR.
+        hub.set_available_layers(&[(Layer::High, 16_000), (Layer::Low, 2_500)]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Layer::Low],
+            "cancelamento deve pedir o IDR da baixa"
+        );
+        {
+            let s = sel.lock().unwrap();
+            assert_eq!(s.current(), Layer::Low);
+            assert_eq!(s.effective(), Layer::Low, "promoção pendente cancelada");
+            assert!(!s.promotion_ready, "sem prova stale do limiar antigo");
+        }
+        assert_eq!(accounted(&hub), 2_500, "custo do aumento liberado");
+        // Recuperação de cadeia: P da baixa NÃO passa (a cauda foi
+        // descartada enquanto a alta estava pendente); só o AU
+        // decodificável da baixa reabre e publica "baixa".
+        hub.send_video_layer(au_bytes(97, false), 100, false, Layer::Low, 0);
+        assert!(drain_video(&rx).is_empty(), "P pós-cancelamento barrado");
+        q.store(0, Relaxed);
+        let lo_dec = au_bytes(98, true);
+        hub.send_video_layer(lo_dec.clone(), 200, true, Layer::Low, 0);
+        assert_eq!(drain_video(&rx), vec![lo_dec.to_vec()]);
+        assert_eq!(info.lock().unwrap().layer.as_deref(), Some("baixa"));
+        // Nova prova + novo saldo exigidos: nem upload maior autoriza
+        // sem a prova nova completa para 125% de 16_000.
+        *hub.upload_kbps.lock().unwrap() = 40_000; // orçamento 28_000
+        assert_eq!(hub.try_promote(1, &sel, &|| 10_000), None);
+        {
+            let mut s = sel.lock().unwrap();
+            assert_eq!(measurable(&mut s, 21_000, 11_000), None);
+            assert_eq!(measurable(&mut s, 21_000, 16_000), None);
+            assert_eq!(measurable(&mut s, 21_000, 21_000), Some(Layer::High));
+        }
+        assert_eq!(hub.try_promote(1, &sel, &|| 21_000), Some(Layer::High));
+        assert_eq!(accounted(&hub), 16_000);
+    }
+
+    /// R1-3 pelo caminho da taxa APLICADA (session): a recuperação do
+    /// upload sobe a taxa de fato solicitada ao encoder titular entre
+    /// a autorização e o IDR -- o mesmo cancelamento tem de ocorrer,
+    /// sem completar a promoção ao preço novo sem prova nova.
+    #[test]
+    fn pending_promotion_cancelled_when_applied_high_rises() {
+        let hub = Hub::new(9_000, 20_000, 5, Arc::new(|| {})); // orçamento 14_000
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let seen: Arc<Mutex<Vec<Layer>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        hub.set_on_keyframe_layer(Arc::new(move |l: Layer| seen2.lock().unwrap().push(l)));
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        make_promotion_ready(&hub, 0);
+        assert_eq!(hub.try_promote(1, &sel, &|| 10_000), Some(Layer::High));
+        hub.set_applied_titular_kbps(Layer::High, 12_000);
+        assert_eq!(*seen.lock().unwrap(), vec![Layer::Low]);
+        {
+            let s = sel.lock().unwrap();
+            assert_eq!(s.effective(), Layer::Low);
+            assert!(!s.promotion_ready && s.headroom_since.is_none());
+        }
+        assert_eq!(accounted(&hub), 2_500, "reserva do aumento liberada");
+    }
+
+    /// R1-4: `promotion_ready` não pode ficar preso em `true` após
+    /// uma troca FORÇADA Low -> High (a baixa some): o peer completa
+    /// a troca na alta, e o loop do peer nunca lê a prova stale para
+    /// girar em `try_promote` a cada iteração.
+    #[test]
+    fn forced_low_to_high_switch_clears_promotion_ready() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let (rx, _q, _, info) =
+            fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        make_promotion_ready(&hub, 0);
+        assert!(sel.lock().unwrap().promotion_ready);
+        // A baixa some sozinha: troca forçada para a alta.
+        hub.set_available_layers(&[(Layer::High, 9_000)]);
+        {
+            let s = sel.lock().unwrap();
+            assert_eq!(s.effective(), Layer::High);
+            assert!(!s.promotion_ready, "prova limpa já na troca forçada");
+        }
+        let hi_dec = au_bytes(99, true);
+        hub.send_video_layer(hi_dec.clone(), 100, true, Layer::High, 0);
+        assert_eq!(drain_video(&rx), vec![hi_dec.to_vec()]);
+        assert_eq!(info.lock().unwrap().layer.as_deref(), Some("alta"));
+        assert!(
+            !sel.lock().unwrap().promotion_ready,
+            "sem prova stale após completar na alta"
+        );
+    }
+
+    /// R1-5: reservas em voo são reprecificadas quando as camadas
+    /// mudam durante o STUN/SDP -- a camada reservada ao preço novo
+    /// quando ela ainda existe, a preferida quando a reservada some.
+    /// `budget_snapshot` (CSV) e admissões concorrentes veem o preço
+    /// corrente, nunca o da camada extinta; a revalidação na inserção
+    /// continua sendo a autoridade final.
+    #[test]
+    fn layer_changes_reprice_inflight_reservations() {
+        let hub = Hub::new(9_000, 16_429, 5, Arc::new(|| {})); // orçamento 11_500
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 7,
+            layer: Layer::High,
+            kbps: 9_000,
+        });
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 8,
+            layer: Layer::Low,
+            kbps: 2_500,
+        });
+        assert_eq!(hub.budget_snapshot(), (11_500, 11_500));
+        // Fallback de runtime no meio do SDP: a alta some.
+        hub.set_available_layers(&[(Layer::Low, 2_500)]);
+        {
+            let reservations = hub.reservations.lock().unwrap();
+            assert_eq!(reservations.len(), 2);
+            assert_eq!(
+                (reservations[0].layer, reservations[0].kbps),
+                (Layer::Low, 2_500),
+                "reserva da alta extinta migra para a preferida ao preço dela"
+            );
+            assert_eq!(
+                (reservations[1].layer, reservations[1].kbps),
+                (Layer::Low, 2_500)
+            );
+        }
+        assert_eq!(accounted(&hub), 5_000, "snapshot já vê o preço novo");
+        // A taxa da baixa sobe (reconfiguração): reservas acompanham.
+        hub.set_available_layers(&[(Layer::Low, 3_000)]);
+        assert_eq!(accounted(&hub), 6_000);
+    }
+
+    /// R1-2/R1-5: publicar a taxa APLICADA do titular reprecifica a
+    /// reserva dessa camada e preserva a irmã ao preço nominal.
+    #[test]
+    fn applied_titular_publish_reprices_reservation_and_spares_sister() {
+        let hub = Hub::new(9_000, 20_000, 5, Arc::new(|| {}));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 7,
+            layer: Layer::High,
+            kbps: 9_000,
+        });
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 8,
+            layer: Layer::Low,
+            kbps: 2_500,
+        });
+        hub.set_applied_titular_kbps(Layer::High, 7_000);
+        {
+            let reservations = hub.reservations.lock().unwrap();
+            assert_eq!(
+                (reservations[0].layer, reservations[0].kbps),
+                (Layer::High, 7_000)
+            );
+            assert_eq!(
+                (reservations[1].layer, reservations[1].kbps),
+                (Layer::Low, 2_500),
+                "irmã intacta ao preço nominal"
+            );
+        }
+        assert_eq!(accounted(&hub), 9_500);
+    }
+
+    /// R1-2: a taxa que o loop de controle de fato pediu ao encoder
+    /// titular (orçamento de 70% abaixo do preset) é a que o Hub
+    /// precifica -- admissão deixa de forçar o primeiro espectador
+    /// para a baixa, `accounted`/CSV não estouram o orçamento, o
+    /// limiar TWCC/BWE do peer na alta usa a taxa aplicada, e a
+    /// recuperação volta ao teto nominal quando o upload sobe.
+    #[test]
+    fn applied_titular_rate_drives_admission_accounting_bwe_and_recovery() {
+        let hub = Hub::new(9_000, 10_000, 5, Arc::new(|| {})); // orçamento 7_000
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let sel_hi = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        let (_, _q_lo, _, _) =
+            fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        let sel_lo = hub.peers.lock().unwrap()[1].layer_sel.clone();
+        // Antes da sincronização: nominal 9_000 > orçamento 7_000.
+        assert_eq!(hub.target_kbps(), 7_000, "loop pede 7_000 ao titular");
+        assert_eq!(accounted(&hub), 11_500);
+        hub.set_applied_titular_kbps(Layer::High, 7_000);
+        // Admissão: a alta aplicada cabe no orçamento -- o primeiro
+        // espectador não é mais forçado à baixa pelo preço nominal.
+        assert_eq!(
+            choose_layer(10_000, 0, hub.layer_rates()),
+            Some(Layer::High)
+        );
+        // Contabilização/CSV: alta aplicada + irmã nominal, sem o
+        // estouro aparente de 2_000 sobre o orçamento.
+        assert_eq!(sel_hi.lock().unwrap().accounted_kbps(), 7_000);
+        assert_eq!(
+            sel_lo.lock().unwrap().accounted_kbps(),
+            2_500,
+            "irmã segue ao preço nominal dela"
+        );
+        assert_eq!(hub.budget_snapshot().1, 9_500);
+        // BWE do peer na alta: desired = 125% da APLICADA (8_750), e
+        // uma banda sustentada de 8_000 já não o rebaixa (a 9_000
+        // nominais rebaixaria em 2 s).
+        assert_eq!(sel_hi.lock().unwrap().bwe_range(), Some((0, 8_750)));
+        {
+            let mut s = sel_hi.lock().unwrap();
+            assert_eq!(measurable(&mut s, 8_000, 0), None);
+            assert_eq!(measurable(&mut s, 8_000, 2_000), None);
+            assert_eq!(measurable(&mut s, 8_000, 5_000), None);
+            assert_eq!(
+                s.effective(),
+                Layer::High,
+                "8_000 >= 7_000 aplicados: sem queda"
+            );
+        }
+        assert_eq!(hub.target_kbps(), 7_000);
+        // Recuperação: o teto nominal (preset) volta quando o upload
+        // sobe -- a taxa aplicada publicada não trava o teto.
+        *hub.upload_kbps.lock().unwrap() = 20_000;
+        assert_eq!(hub.target_kbps(), 9_000);
+    }
+
+    /// R1-2 no ramo Low-único: publicar a taxa aplicada da baixa
+    /// (capada pelo orçamento) não pode travar o teto nominal -- ao
+    /// upload voltar, `target_kbps` recupera os 2_500 configurados.
+    #[test]
+    fn low_only_applied_rate_recovers_to_nominal_ceiling() {
+        let hub = Hub::new(9_000, 2_500, 5, Arc::new(|| {})); // orçamento 1_750
+        hub.set_available_layers(&[(Layer::Low, 2_500)]);
+        let _ = fake_peer(
+            &hub,
+            1,
+            selector_on(
+                Layer::Low,
+                LayerRates {
+                    high_kbps: None,
+                    low_kbps: Some(2_500),
+                },
+            ),
+            true,
+            None,
+        );
+        assert_eq!(hub.target_kbps(), 1_750, "orçamento capa o pedido");
+        hub.set_applied_titular_kbps(Layer::Low, 1_750);
+        assert_eq!(accounted(&hub), 1_750);
+        assert_eq!(hub.target_kbps(), 1_750);
+        // Upload volta: o teto é o nominal configurado, não o cap de 1_750.
+        *hub.upload_kbps.lock().unwrap() = 100_000;
+        assert_eq!(
+            hub.target_kbps(),
+            2_500,
+            "recuperação de Low único ao nominal, sem travar no aplicado"
+        );
+        hub.set_applied_titular_kbps(Layer::Low, 2_500);
+        assert_eq!(accounted(&hub), 2_500);
+    }
+
+    /// Regressão (revisão etapa 2.1-3): a irmã Low VA é aposentada
+    /// (runtime de software ao lado da High saudável some do estado)
+    /// enquanto a titular High permanece o MESMO produtor, aplicada
+    /// abaixo do nominal pelo orçamento. Publicar o novo conjunto
+    /// nominal NÃO pode zerar a efetiva da High no nominal: sem novo
+    /// pedido ao encoder, Hub/BWE/reserva/`budget_snapshot` seguem
+    /// precificando os 7_000 aplicados (o teto nominal de 9_000 fica
+    /// só no snapshot nominal, para a recuperação via `target_kbps`).
+    #[test]
+    fn sister_retirement_preserves_applied_high_in_hub_snapshot() {
+        let hub = Hub::new(9_000, 10_000, 5, Arc::new(|| {})); // orçamento 7_000
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let seen: Arc<Mutex<Vec<Layer>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        hub.set_on_keyframe_layer(Arc::new(move |l: Layer| seen2.lock().unwrap().push(l)));
+        let _ = fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let sel_hi = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        let _ = fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        let sel_lo = hub.peers.lock().unwrap()[1].layer_sel.clone();
+        // Loop de controle aplicou 7_000 de fato à titular (orçamento).
+        hub.set_applied_titular_kbps(Layer::High, 7_000);
+        assert_eq!(sel_hi.lock().unwrap().bwe_range(), Some((0, 8_750)));
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 7,
+            layer: Layer::High,
+            kbps: 7_000,
+        });
+        // Tick em que a irmã sai do estado: nominal só-alta, mesma
+        // titular aplicada -- um único snapshot atômico.
+        hub.set_available_layers_with_applied(&[(Layer::High, 9_000)], Some((Layer::High, 7_000)));
+        assert_eq!(
+            hub.layer_rates(),
+            LayerRates {
+                high_kbps: Some(7_000),
+                low_kbps: None,
+            },
+            "efetiva da titular preservada, nunca o nominal fingido"
+        );
+        assert_eq!(
+            hub.nominal_layer_rates().high_kbps,
+            Some(9_000),
+            "teto nominal intacto no snapshot nominal do mesmo tick"
+        );
+        // Estimador/contabilidade: peer da alta segue a 7_000 (sem o
+        // salto para 9_000 que invalidaria provas e inflaria o BWE);
+        // peer da baixa extinta é forçado à alta ao preço aplicado.
+        assert_eq!(sel_hi.lock().unwrap().accounted_kbps(), 7_000);
+        assert_eq!(sel_hi.lock().unwrap().rates.high_kbps, Some(7_000));
+        assert_eq!(sel_lo.lock().unwrap().accounted_kbps(), 7_000);
+        assert_eq!(*seen.lock().unwrap(), vec![Layer::High]);
+        // Reserva em voo e snapshot do CSV: preço aplicado corrente.
+        assert_eq!(hub.reservations.lock().unwrap()[0].kbps, 7_000);
+        assert_eq!(
+            accounted(&hub),
+            21_000,
+            "7_000 x (alta + forçado + reserva)"
+        );
+        // Recuperação: o teto continua sendo o nominal/preset.
+        assert_eq!(hub.target_kbps(), 7_000, "orçamento ainda capa em 7_000");
+        *hub.upload_kbps.lock().unwrap() = 20_000;
+        assert_eq!(
+            hub.target_kbps(),
+            9_000,
+            "teto nominal de recuperação intacto"
+        );
+    }
+
+    /// Regressão (revisão etapa 2.1-3): fallback VA -> OpenH264 do
+    /// PRÓPRIO titular. O snapshot nominal é o teto de software
+    /// (2_500) mas a efetiva publicada é a inicial real clampada
+    /// (1_000, a taxa que o substituto de fato arrancou) -- a baixa
+    /// fica única e o nominal nunca é anunciado como aplicado. Com
+    /// o orçamento de volta, `target_kbps` lê o teto nominal do
+    /// MESMO snapshot e a subida até ele é a regra existente
+    /// (`set_applied_titular_kbps` após pedido real ao encoder).
+    #[test]
+    fn titular_fallback_publishes_initial_below_nominal_and_recovers() {
+        let hub = Hub::new(9_000, 1_429, 5, Arc::new(|| {})); // orçamento 1_000
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        hub.set_available_layers_with_applied(&[(Layer::Low, 2_500)], Some((Layer::Low, 1_000)));
+        assert_eq!(
+            hub.nominal_layer_rates(),
+            LayerRates {
+                high_kbps: None,
+                low_kbps: Some(2_500),
+            },
+            "baixa única, teto nominal de software no snapshot nominal"
+        );
+        assert_eq!(
+            hub.layer_rates(),
+            LayerRates {
+                high_kbps: None,
+                low_kbps: Some(1_000),
+            },
+            "efetiva = inicial real do substituto, não o nominal"
+        );
+        assert_eq!(sel.lock().unwrap().accounted_kbps(), 1_000);
+        assert_eq!(sel.lock().unwrap().bwe_range(), Some((0, 1_000)));
+        assert_eq!(accounted(&hub), 1_000);
+        assert_eq!(
+            hub.target_kbps(),
+            1_000,
+            "orçamento do fallback capa a inicial"
+        );
+        // Orçamento volta: o teto é o nominal 2_500 do mesmo snapshot,
+        // não a inicial congelada em 1_000.
+        *hub.upload_kbps.lock().unwrap() = 100_000;
+        assert_eq!(hub.target_kbps(), 2_500, "recuperação até o teto nominal");
+        hub.set_applied_titular_kbps(Layer::Low, 2_500);
+        assert_eq!(accounted(&hub), 2_500);
+        assert_eq!(sel.lock().unwrap().bwe_range(), Some((0, 2_500)));
     }
 
     /// Demotion conserva a contribuição da alta até a queda ser

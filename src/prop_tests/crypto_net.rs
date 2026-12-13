@@ -3,7 +3,7 @@
 use proptest::prelude::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use crate::media::encoder::Layer;
+use crate::media::encoder::{EncoderKind, Layer};
 use crate::relay::{
     Cipher, RelayConfig, mqtt_connect, mqtt_next, mqtt_parse_publish, mqtt_publish, mqtt_subscribe,
     new_viewer_id, topic_tag_v2, utc_day,
@@ -12,7 +12,10 @@ use crate::rtc::{
     self, Hub, LayerRates, admission, choose_layer, has_name, peer_stats_shows_recent_feedback,
     shed_video_frame, target_kbps, upload_budget_kbps,
 };
-use crate::session::{Room, next_encoder_bitrate};
+use crate::session::{
+    Room, TitularIdentity, TitularInfo, next_encoder_bitrate, titular_applied_kbps,
+    titular_current_after_change,
+};
 use crate::stun;
 use crate::viewer::{
     End, Link, Phase, RetryStep, end_phase, parse_link, sdp_has_ipv6, step_watch_retry,
@@ -489,6 +492,111 @@ proptest! {
             prop_assert_eq!(res, Some(target.saturating_mul(1000)));
         } else {
             prop_assert_eq!(res, None);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // R1-2 (1.3 revisão): taxa APLICADA ao titular -- clamp ao teto
+    // nominal da camada titular sob a mesma histerese >10% do loop.
+    // O valor publicado é sempre `min(target, nominal)` (o pedido de
+    // fato ao encoder), nunca acima do nominal nem o nominal fingido
+    // quando o alvo capa.
+    // ---------------------------------------------------------------------
+    #[test]
+    fn prop_session_titular_applied_clamp_and_hysteresis(
+        current in 0u32..=100_000,
+        target in 0u32..=100_000,
+        nominal in 0u32..=100_000,
+    ) {
+        let desired = target.min(nominal.max(1));
+        let diff = (desired as i64 - current as i64).unsigned_abs();
+        match titular_applied_kbps(current, target, nominal) {
+            Some(applied) => {
+                prop_assert_eq!(applied, desired);
+                prop_assert!(applied <= nominal.max(1));
+                prop_assert!(diff * 10 > current as u64);
+            }
+            None => {
+                prop_assert!(diff * 10 <= current as u64);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Revisão etapa 2.1-3: identidade do produtor titular -- mesma
+    // identidade preserva a taxa aplicada (sem anunciar o nominal e
+    // sem pedido redundante); identidade nova (fallback do titular)
+    // rebaseia na inicial REAL do substituto, e a subida ao teto
+    // nominal continua pela regra de histerese existente.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn prop_session_titular_identity_preserves_or_rebases_on_initial(
+        prev_high in any::<bool>(),
+        prev_nominal in 1u32..=100_000,
+        prev_initial in 1u32..=100_000,
+        prev_sw in any::<bool>(),
+        prev_name in "[a-z]{0,4}",
+        live_high in any::<bool>(),
+        live_initial in 1u32..=100_000,
+        live_nominal_extra in 0u32..=100_000,
+        live_sw in any::<bool>(),
+        live_name in "[a-z]{0,4}",
+        prev_current in 0u32..=200_000,
+    ) {
+        let layer = |high: bool| if high { Layer::High } else { Layer::Low };
+        let kind = |sw: bool| {
+            if sw {
+                EncoderKind::Software
+            } else {
+                EncoderKind::Hardware
+            }
+        };
+        let live_nominal = live_initial.saturating_add(live_nominal_extra);
+        let prev_identity = TitularIdentity {
+            layer: layer(prev_high),
+            nominal_kbps: prev_nominal,
+            initial_kbps: prev_initial,
+            kind: kind(prev_sw),
+            name: prev_name,
+        };
+        let live_identity = TitularIdentity {
+            layer: layer(live_high),
+            nominal_kbps: live_nominal,
+            initial_kbps: live_initial,
+            kind: kind(live_sw),
+            name: live_name,
+        };
+        let live_info = TitularInfo {
+            layer: live_identity.layer,
+            nominal_kbps: live_nominal,
+            initial_kbps: live_initial,
+        };
+        let result = titular_current_after_change(
+            Some(&prev_identity),
+            prev_current,
+            &live_identity,
+            &live_info,
+        );
+        if prev_identity == live_identity {
+            // Mesmo produtor (irmã aposentada ao lado): aplicada
+            // preservada, clampada ao teto que a identidade fixa.
+            prop_assert_eq!(result, prev_current.max(1).min(live_nominal.max(1)));
+            // Publicar de novo esse alvo não pede nada ao encoder.
+            prop_assert_eq!(titular_applied_kbps(result, result, live_nominal), None);
+        } else {
+            // Produtor novo (fallback do titular): inicial real dele,
+            // nunca o nominal como aplicado.
+            prop_assert_eq!(result, live_initial.max(1));
+            // Recuperação ao teto pela regra existente, quando a
+            // histerese a enxerga (>10% entre inicial e teto).
+            if live_nominal > live_initial
+                && u64::from(live_nominal - live_initial) * 10 > u64::from(live_initial)
+            {
+                prop_assert_eq!(
+                    titular_applied_kbps(result, live_nominal, live_nominal),
+                    Some(live_nominal)
+                );
+            }
         }
     }
 

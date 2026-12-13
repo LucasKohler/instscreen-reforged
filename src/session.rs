@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::capture::Source;
-use crate::encoder::{Encoder, EncoderState, Layer, LayerRuntime, UsableLayer};
+use crate::encoder::{Encoder, EncoderKind, EncoderState, Layer, LayerRuntime, UsableLayer};
 use crate::gpu::Gpu;
 use crate::pipeline::{Preset, VideoPipeline};
 use crate::rtc::Hub;
@@ -133,8 +133,24 @@ fn encoder_layer_keyframe_callback(
     })
 }
 
-/// `(layer, kbps)` pairs reported to the hub from an encoder state.
-fn hub_layers(state: &EncoderState) -> Vec<(Layer, u32)> {
+/// NOMINAL `(layer, kbps)` ceiling pairs reported to the hub from an
+/// encoder state: each layer's nominal configured rate (for a
+/// runtime-fallback titular, the software nominal ceiling,
+/// independent of its clamped initial rate). This is the recovery
+/// ceiling list, never the applied rates.
+fn nominal_layers(state: &EncoderState) -> Vec<(Layer, u32)> {
+    state
+        .layers
+        .iter()
+        .map(|l| (l.layer, (l.nominal_bps() / 1000).max(1)))
+        .collect()
+}
+
+/// INITIAL `(layer, kbps)` pairs of an encoder state: the real rate
+/// each encoder STARTED at now (for a runtime-fallback substitute,
+/// its clamped initial rate -- which is what it is actually
+/// encoding at until the control loop next requests a change).
+fn initial_layers(state: &EncoderState) -> Vec<(Layer, u32)> {
     state
         .layers
         .iter()
@@ -167,6 +183,128 @@ pub(crate) fn next_encoder_bitrate(current: u32, target: u32) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Titular (usable) layer snapshot from one live encoder state: its
+/// layer, its NOMINAL ceiling kbps (what future requests may climb
+/// to) and its INITIAL kbps (the real rate its producer started at
+/// now). The two differ only for a runtime-fallback titular (real
+/// initial below the software nominal ceiling); conflating them
+/// either announces the nominal as applied or freezes recovery at
+/// the initial rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TitularInfo {
+    pub layer: Layer,
+    pub nominal_kbps: u32,
+    pub initial_kbps: u32,
+}
+
+/// `(titular layer, nominal kbps, initial kbps)` from nominal and
+/// initial `(layer, kbps)` lists and the usable layer: the entry for
+/// `usable` when present, else the first entry. Never the preset,
+/// which overstates a sole-Low software session (9_000 claimed for a
+/// 2_500 encoder).
+fn titular_info_from_layers(
+    nominal: &[(Layer, u32)],
+    initial: &[(Layer, u32)],
+    usable: Option<Layer>,
+) -> Option<TitularInfo> {
+    let pick = |layers: &[(Layer, u32)]| -> Option<(Layer, u32)> {
+        if let Some(layer) = usable
+            && let Some((_, kbps)) = layers.iter().find(|(l, _)| *l == layer)
+        {
+            return Some((layer, (*kbps).max(1)));
+        }
+        layers.first().map(|(l, kbps)| (*l, (*kbps).max(1)))
+    };
+    let (layer, nominal_kbps) = pick(nominal)?;
+    let initial_kbps = initial
+        .iter()
+        .find(|(l, _)| *l == layer)
+        .map(|(_, kbps)| (*kbps).max(1))
+        .unwrap_or(nominal_kbps);
+    Some(TitularInfo {
+        layer,
+        nominal_kbps,
+        initial_kbps,
+    })
+}
+
+fn titular_info(state: &EncoderState) -> Option<TitularInfo> {
+    titular_info_from_layers(
+        &nominal_layers(state),
+        &initial_layers(state),
+        state.usable_layer(),
+    )
+}
+
+/// Identity of the titular PRODUCER in one tick: layer + nominal
+/// ceiling + initial rate + engine kind/name of the usable stream.
+/// A sister layer appearing/vanishing beside an unchanged titular
+/// (e.g. the Low software sibling retired while the healthy VA High
+/// stays) leaves this identity untouched; the titular's own runtime
+/// fallback changes it (layer and/or kind/name/initial rate) even
+/// when the layer tag and nominal ceiling happen to stay the same
+/// (sole-Low VA -> OpenH264). The control loop preserves the
+/// applied rate exactly across identity-equal ticks and rebases
+/// only across identity changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TitularIdentity {
+    pub layer: Layer,
+    pub nominal_kbps: u32,
+    pub initial_kbps: u32,
+    pub kind: EncoderKind,
+    pub name: String,
+}
+
+fn titular_identity(state: &EncoderState, info: &TitularInfo) -> TitularIdentity {
+    TitularIdentity {
+        layer: info.layer,
+        nominal_kbps: info.nominal_kbps,
+        initial_kbps: info.initial_kbps,
+        kind: state.kind,
+        name: state.name.clone(),
+    }
+}
+
+/// Applied kbps of the titular after a tick's live snapshot, given
+/// the identity + applied rate the control loop carried from the
+/// previous tick. Same producer identity: preserve the carried
+/// applied rate (clamped to the nominal ceiling, which the identity
+/// pins unchanged) -- republishing the nominal instead would
+/// overwrite Hub/CSV/BWE with a rate never requested from that
+/// encoder. Changed identity (a (re)created or runtime-fallback
+/// titular): rebase on the NEW producer's real INITIAL rate --
+/// never its nominal ceiling, which is only the future-recovery
+/// clamp in `titular_applied_kbps`.
+pub(crate) fn titular_current_after_change(
+    prev_identity: Option<&TitularIdentity>,
+    prev_current_kbps: u32,
+    live_identity: &TitularIdentity,
+    live_info: &TitularInfo,
+) -> u32 {
+    if prev_identity == Some(live_identity) {
+        prev_current_kbps.max(1).min(live_info.nominal_kbps.max(1))
+    } else {
+        live_info.initial_kbps.max(1)
+    }
+}
+
+/// Applied kbps to actually REQUEST from the titular encoder this
+/// tick: the hub target clamped to the titular layer's nominal
+/// ceiling, gated by the existing >10% hysteresis against the last
+/// requested (`current`) rate. `Some(kbps)` is the exact rate handed
+/// to that encoder (and published to the hub/CSV) -- never a measured
+/// wire bitrate. The nominal ceiling is a clamp, not the recovery
+/// reference: recovery comes from `target` rising again with the
+/// upload (the hub keeps the nominal ceiling for that).
+pub(crate) fn titular_applied_kbps(
+    current_kbps: u32,
+    target_kbps: u32,
+    titular_nominal_kbps: u32,
+) -> Option<u32> {
+    let desired = target_kbps.min(titular_nominal_kbps.max(1));
+    next_encoder_bitrate(current_kbps, desired).map(|_| desired)
 }
 
 pub struct Session {
@@ -311,10 +449,14 @@ impl Session {
                 .map(Arc::downgrade)
                 .collect::<Vec<_>>(),
         );
-        // Tell the router which layers really exist (and their rates)
-        // and teach it the per-layer IDR ask; the control loop refreshes
-        // this when a runtime encoder fallback changes the set.
-        hub.set_available_layers(&hub_layers(&pipeline.encoder_state));
+        // Tell the router which layers really exist (nominal ceilings)
+        // and the titular's real initial rate, atomically, and teach
+        // it the per-layer IDR ask; the control loop refreshes this
+        // when a runtime encoder fallback changes the set/producer.
+        hub.set_available_layers_with_applied(
+            &nominal_layers(&pipeline.encoder_state),
+            titular_info(&pipeline.encoder_state).map(|info| (info.layer, info.initial_kbps)),
+        );
         hub.set_on_keyframe_layer(encoder_layer_keyframe_callback(layer_encoders.clone()));
         usable_gate.select_initial(pipeline.encoder_state.usable_layer().unwrap_or(Layer::High));
         // The first decodable AU may already have been dropped while the
@@ -366,8 +508,22 @@ impl Session {
         } else {
             "A janela transmitida foi fechada."
         };
-        let initial_kbps = cfg.preset.kbps;
-        let initial_layers = hub_layers(&enc_state);
+        // Applied-rate state starts at the TITULAR producer's real
+        // INITIAL rate (e.g. sole software Low = 2_500), never at the
+        // preset and never at a fallback titular's nominal ceiling:
+        // claiming either would publish a rate nobody requested and
+        // fire a redundant first-tick reset. The nominal ceiling is
+        // carried separately (TitularInfo) for future requests to
+        // recover up to, and the titular identity lets later ticks
+        // tell an unchanged producer (preserve applied) from a
+        // fallback substitute (rebase on its initial rate).
+        let initial_nominal_layers = nominal_layers(&enc_state);
+        let initial_titular = titular_info(&enc_state).unwrap_or(TitularInfo {
+            layer: enc_state.usable_layer().unwrap_or(Layer::High),
+            nominal_kbps: cfg.preset.kbps.max(1),
+            initial_kbps: cfg.preset.kbps.max(1),
+        });
+        let initial_identity = titular_identity(&enc_state, &initial_titular);
         let base_fps = cfg.preset.fps.max(1);
         let control = {
             let (hub, pipeline, stopped, stop_signal, end_reason, last, preview_kf, gate_ctl) = (
@@ -392,8 +548,10 @@ impl Session {
                             Sampler::new(None).unwrap()
                         }
                     };
-                    let mut current = initial_kbps;
-                    let mut applied_layers = initial_layers;
+                    let (mut titular_layer, mut current) =
+                        (initial_titular.layer, initial_titular.initial_kbps);
+                    let mut titular_identity_state = Some(initial_identity);
+                    let mut sent_nominal_layers = initial_nominal_layers;
                     let mut cur_fps = base_fps;
                     let mut low_bw_streak = 0u32;
                     let mut high_bw_streak = 0u32;
@@ -406,14 +564,6 @@ impl Session {
                         if stopped.load(Relaxed) {
                             break;
                         }
-                        // Global encoder ceiling: nominal high rate capped
-                        // by the TOTAL 70% upload budget -- never divided
-                        // among viewers, so a peer admitted on Low cannot
-                        // reduce the high layer's effective rate (admission
-                        // and promotion enforce the budget by layer).
-                        let target = hub.target_kbps();
-                        let (upload_budget_kbps, accounted_kbps) = hub.budget_snapshot();
-                        let viewers = hub.len();
                         let (snap, source_closed) = {
                             let guard = pipeline.lock().unwrap();
                             let Some(p) = guard.as_ref() else { break };
@@ -447,10 +597,48 @@ impl Session {
                             // a peer already on Low keeps that gate until
                             // the substitute's decodable AU, even though
                             // the layer tag never changed.
-                            let live_layers = hub_layers(&live);
-                            if live_layers != applied_layers {
-                                applied_layers = live_layers.clone();
-                                hub.set_available_layers(&live_layers);
+                            let live_nominal_layers = nominal_layers(&live);
+                            let live_titular = titular_info(&live);
+                            let live_identity =
+                                live_titular.map(|info| titular_identity(&live, &info));
+                            // Publish a new layers snapshot only when
+                            // the nominal set/ceilings changed OR the
+                            // titular producer identity changed (a
+                            // fallback substitute under the same layer
+                            // tag and nominal ceiling still resets the
+                            // effective rate to its real initial rate).
+                            // The effective titular rate carried into
+                            // that ONE atomic Hub snapshot is decided
+                            // against the PREVIOUS tick's identity:
+                            // unchanged producer (sister retired beside
+                            // a healthy titular) preserves the applied
+                            // rate -- no nominal overwrite, no redundant
+                            // encoder request below; changed producer
+                            // rebases on its real INITIAL rate, never
+                            // its nominal ceiling. Nominal and applied
+                            // in the snapshot come from this same live
+                            // state/tick, and the Hub fires any owed
+                            // IDR asks only after its locks drop.
+                            if live_nominal_layers != sent_nominal_layers
+                                || (live_identity.is_some()
+                                    && live_identity != titular_identity_state)
+                            {
+                                sent_nominal_layers = live_nominal_layers.clone();
+                                if let (Some(info), Some(identity)) = (live_titular, &live_identity)
+                                {
+                                    current = titular_current_after_change(
+                                        titular_identity_state.as_ref(),
+                                        current,
+                                        identity,
+                                        &info,
+                                    );
+                                    titular_layer = info.layer;
+                                    titular_identity_state = Some(identity.clone());
+                                }
+                                hub.set_available_layers_with_applied(
+                                    &live_nominal_layers,
+                                    Some((titular_layer, current)),
+                                );
                             }
                             if let Some(target) = live.usable_layer()
                                 && gate_ctl.get() != target
@@ -459,10 +647,35 @@ impl Session {
                                 p.arm_usable_switch(&gate_ctl, target);
                                 p.force_keyframe();
                             }
-                            // Only touch the encoder on >10% changes: rate-control resets cost quality.
-                            if let Some(bps) = next_encoder_bitrate(current, target) {
-                                p.set_bitrate(bps);
-                                current = target;
+                            // Global encoder ceiling: nominal rate capped
+                            // by the TOTAL 70% upload budget -- never
+                            // divided among viewers, so a peer admitted
+                            // on Low cannot reduce the high layer's
+                            // effective rate (admission and promotion
+                            // enforce the budget by layer). Read AFTER
+                            // the fallback update above, so this same
+                            // tick already prices the new layers.
+                            let target = hub.target_kbps();
+                            // Only touch the titular encoder on >10%
+                            // changes (rate-control resets cost quality),
+                            // clamped to that layer's nominal ceiling,
+                            // and publish exactly what was requested:
+                            // hub accounting/BWE/CSV follow the applied
+                            // rate this same tick; the sister layer is
+                            // untouched.
+                            // `p.set_bitrate` reaches the pipeline's
+                            // designated usable encoder in both twins
+                            // (the same object across the Linux in-place
+                            // VA-API -> software fallback, which is the
+                            // substitute titular producer then) -- the
+                            // titular encoder, never the sister.
+                            if let Some(info) = live_titular
+                                && let Some(applied) =
+                                    titular_applied_kbps(current, target, info.nominal_kbps)
+                            {
+                                p.set_bitrate(applied.saturating_mul(1000));
+                                current = applied;
+                                hub.set_applied_titular_kbps(info.layer, applied);
                             }
                             // Adaptive FPS fallback: under sustained heavy congestion (<2 Mbps), drop
                             // 60 -> 30 fps so each frame keeps 2x bits/pixel instead of turning blocky.
@@ -486,6 +699,13 @@ impl Session {
                                     high_bw_streak = 0;
                                 }
                             }
+                            // Budget/accounted snapshot AFTER the
+                            // fallback + applied updates above: the
+                            // CSV line emitted in the tick that detects
+                            // a fallback already reflects it (no 1-tick
+                            // stale accounted/target after the switch).
+                            let viewers = hub.len();
+                            let (upload_budget_kbps, accounted_kbps) = hub.budget_snapshot();
                             (
                                 sampler.sample_with_budget(
                                     &p.stats,
@@ -774,6 +994,210 @@ mod room_rotation_tests {
         );
         let (code, resp) = ask("token-novo-sintetico");
         assert_eq!(code, 409, "current token must pass admission: {resp}");
+    }
+
+    // R1-2/R1-6: o estado de taxa aplicada do loop nasce na taxa
+    // CONFIGURADA da camada titular -- numa sessão só-baixa de
+    // software (preset 1080p60), `current` começa em 2_500, nunca nos
+    // 9_000 do preset que ninguém pediu ao encoder.
+    #[test]
+    fn titular_initial_rate_is_usable_layer_not_preset() {
+        // Nominal e inicial iguais nas partidas normais: o titular
+        // nasce na taxa CONFIGURADA da camada utilizável (inicial ==
+        // teto), nunca no preset que ninguém pediu ao encoder.
+        let info = |nominal: &[(Layer, u32)], usable: Option<Layer>| {
+            titular_info_from_layers(nominal, nominal, usable)
+        };
+        let low_only = [(Layer::Low, 2_500)];
+        assert_eq!(
+            info(&low_only, Some(Layer::Low)),
+            Some(TitularInfo {
+                layer: Layer::Low,
+                nominal_kbps: 2_500,
+                initial_kbps: 2_500,
+            }),
+            "só-baixa arranca na taxa baixa configurada, não no preset"
+        );
+        let dual = [(Layer::High, 9_000), (Layer::Low, 2_500)];
+        assert_eq!(info(&dual, Some(Layer::High)).unwrap().layer, Layer::High);
+        assert_eq!(info(&dual, Some(Layer::High)).unwrap().nominal_kbps, 9_000);
+        assert_eq!(info(&dual, Some(Layer::Low)).unwrap().layer, Layer::Low);
+        assert_eq!(info(&dual, None).unwrap().layer, Layer::High);
+        assert_eq!(info(&[], Some(Layer::High)), None);
+        // Fallback do titular: inicial real (1_000) separada do teto
+        // nominal (2_500) na MESMA seleção de camada.
+        let fb_nominal = [(Layer::Low, 2_500)];
+        let fb_initial = [(Layer::Low, 1_000)];
+        assert_eq!(
+            titular_info_from_layers(&fb_nominal, &fb_initial, Some(Layer::Low)),
+            Some(TitularInfo {
+                layer: Layer::Low,
+                nominal_kbps: 2_500,
+                initial_kbps: 1_000,
+            })
+        );
+    }
+
+    fn encoder_state_for_test(
+        kind: EncoderKind,
+        name: &str,
+        layers: &[(Layer, u32, u32)], // (layer, initial bps, nominal bps)
+        software_fallback: bool,
+    ) -> EncoderState {
+        EncoderState {
+            kind,
+            name: name.into(),
+            layers: layers
+                .iter()
+                .map(
+                    |&(layer, bitrate, nominal_bitrate)| crate::encoder::LayerInfo {
+                        layer,
+                        width: 1280,
+                        height: 720,
+                        fps: 30,
+                        bitrate,
+                        nominal_bitrate,
+                    },
+                )
+                .collect(),
+            software_fallback,
+        }
+    }
+
+    // Regressão da revisão (1): irmã Low aposentada, titular High o
+    // MESMO produtor aplicado abaixo do nominal. A identidade do
+    // titular não muda com a saída da irmã, então a aplicada é
+    // preservada -- e, com o alvo ainda no orçamento que a capou,
+    // nenhum pedido redundante sai para o encoder (a taxa que Hub/
+    // CSV/BWE precificam continua a de fato solicitada).
+    #[test]
+    fn sister_retirement_preserves_titular_applied_without_new_request() {
+        let dual = encoder_state_for_test(
+            EncoderKind::Hardware,
+            "VA-API H.264 (vah264enc)",
+            &[
+                (Layer::High, 9_000_000, 9_000_000),
+                (Layer::Low, 2_500_000, 2_500_000),
+            ],
+            false,
+        );
+        let prev_info = titular_info(&dual).expect("titular dual");
+        let prev_identity = titular_identity(&dual, &prev_info);
+        // Mesmo produtor High, sem a irmã no estado vivo.
+        let live = encoder_state_for_test(
+            EncoderKind::Hardware,
+            "VA-API H.264 (vah264enc)",
+            &[(Layer::High, 9_000_000, 9_000_000)],
+            false,
+        );
+        let live_info = titular_info(&live).expect("titular sozinha");
+        let live_identity = titular_identity(&live, &live_info);
+        assert_eq!(
+            live_identity, prev_identity,
+            "produtor titular idêntico: a irmã não o toca"
+        );
+        let current =
+            titular_current_after_change(Some(&prev_identity), 7_000, &live_identity, &live_info);
+        assert_eq!(current, 7_000, "aplicada preservada, não o nominal 9_000");
+        assert_eq!(
+            titular_applied_kbps(current, 7_000, live_info.nominal_kbps),
+            None,
+            "alvo inalterado: nenhum pedido redundante ao encoder"
+        );
+    }
+
+    // Regressão da revisão (2): fallback VA -> OpenH264 do PRÓPRIO
+    // titular com a aplicada do VA em 1_000 (orçamento capando). O
+    // substituto arranca na inicial real clampada (1_000) -- nunca
+    // no nominal anunciado como aplicado --, a baixa fica única, e
+    // a subida até o teto nominal (2_500) continua possível pela
+    // regra existente quando o alvo volta a subir.
+    #[test]
+    fn titular_fallback_rebases_on_initial_and_recovers_to_nominal() {
+        let prev = encoder_state_for_test(
+            EncoderKind::Hardware,
+            "VA-API H.264 (vah264enc)",
+            &[
+                (Layer::High, 9_000_000, 9_000_000),
+                (Layer::Low, 2_500_000, 2_500_000),
+            ],
+            false,
+        );
+        let prev_info = titular_info(&prev).expect("titular VA");
+        let prev_identity = titular_identity(&prev, &prev_info);
+        let live = encoder_state_for_test(
+            EncoderKind::Software,
+            "OpenH264 (software)",
+            &[(Layer::Low, 1_000_000, 2_500_000)],
+            true,
+        );
+        let live_info = titular_info(&live).expect("titular substituta");
+        let live_identity = titular_identity(&live, &live_info);
+        assert_eq!(live.usable_layer(), Some(Layer::Low));
+        assert_eq!(live_info.initial_kbps, 1_000);
+        assert_eq!(live_info.nominal_kbps, 2_500);
+        assert_ne!(live_identity, prev_identity, "produtor substituto");
+        let current =
+            titular_current_after_change(Some(&prev_identity), 1_000, &live_identity, &live_info);
+        assert_eq!(
+            current, 1_000,
+            "inicial real, nunca o nominal como aplicado"
+        );
+        // Orçamento ainda no fallback: nada a pedir (1_000 de fato).
+        assert_eq!(
+            titular_applied_kbps(current, 1_000, live_info.nominal_kbps),
+            None
+        );
+        // Orçamento volta: a regra existente sobe até o teto nominal.
+        assert_eq!(
+            titular_applied_kbps(current, 2_500, live_info.nominal_kbps),
+            Some(2_500),
+            "recuperação até o teto, sem congelar na inicial"
+        );
+        // Mesmo teto/camada com produtor trocado (Low VA -> OpenH264):
+        // identidade muda por kind/nome/inicial, então rebaseia nela.
+        let prev_low = encoder_state_for_test(
+            EncoderKind::Hardware,
+            "VA-API H.264 (vah264lpenc)",
+            &[(Layer::Low, 2_500_000, 2_500_000)],
+            false,
+        );
+        let prev_low_info = titular_info(&prev_low).expect("low VA");
+        let prev_low_identity = titular_identity(&prev_low, &prev_low_info);
+        assert_eq!(
+            titular_current_after_change(
+                Some(&prev_low_identity),
+                2_000,
+                &live_identity,
+                &live_info,
+            ),
+            1_000,
+            "produtor novo sob a mesma tag/teto: inicial dele, não a aplicada anterior"
+        );
+    }
+
+    // R1-2: só publica a taxa de fato solicitada ao titular -- queda
+    // e subida passam pela histerese atual (>10%), o clamp é o teto
+    // nominal DA CAMADA TITULAR (a irmã não impõe nada aqui), e a
+    // inicialização já no nominal não dispara pedido redundante.
+    #[test]
+    fn titular_applied_clamps_to_nominal_and_keeps_hysteresis() {
+        // Queda de orçamento: 9_000 -> 7_000 pedidos de fato.
+        assert_eq!(titular_applied_kbps(9_000, 7_000, 9_000), Some(7_000));
+        // Subida/recuperação: volta ao nominal quando o alvo volta.
+        assert_eq!(titular_applied_kbps(7_000, 9_000, 9_000), Some(9_000));
+        // Inicialização no nominal (só-baixa 2_500): nada a pedir.
+        assert_eq!(titular_applied_kbps(2_500, 2_500, 2_500), None);
+        // Titular só-baixa: alvo global acima do seu teto é clampado
+        // a 2_500 -- nunca publica 9_000 para o encoder de 2_500.
+        assert_eq!(titular_applied_kbps(2_500, 9_000, 2_500), None);
+        assert_eq!(titular_applied_kbps(1_750, 9_000, 2_500), Some(2_500));
+        // Histerese atual preservada: dentro de 10% não toca o encoder.
+        assert_eq!(titular_applied_kbps(9_000, 8_400, 9_000), None);
+        assert_eq!(titular_applied_kbps(9_000, 8_000, 9_000), Some(8_000));
+        // Piso do alvo (hub) respeitado: pedido abaixo do nominal
+        // quando o orçamento capa -- sem fingir o nominal.
+        assert_eq!(titular_applied_kbps(2_500, 750, 2_500), Some(750));
     }
 
     // Regressão R1 (ciclo de propriedade): a aresta Hub -> encoders

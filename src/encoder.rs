@@ -277,8 +277,15 @@ impl Encoder {
     }
 
     /// Shape this encoder encodes at (API parity with the Linux twin).
+    /// The Windows MFTs have no runtime fallback, so the start rate
+    /// (`bitrate`) and the nominal ceiling (`nominal_bitrate`, the
+    /// `max_bitrate` future `set_bitrate` requests clamp to) are the
+    /// same configured rate -- published together from the one spec.
     pub fn effective_info(&self) -> LayerInfo {
-        LayerInfo::from(self.spec)
+        LayerInfo {
+            nominal_bitrate: self.max_bitrate,
+            ..LayerInfo::from(self.spec)
+        }
     }
 
     /// Output layer this encoder produces (stamped on every frame).

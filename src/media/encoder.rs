@@ -121,6 +121,21 @@ pub fn software_fallback_config(cfg: EncoderConfig, current_bps: u32) -> Encoder
     })
 }
 
+/// Nominal ceiling (bps) a runtime software fallback of `cfg` may
+/// later climb back to: the software-low cap of the ORIGINAL config
+/// (`min(cfg.bitrate, 2.5 Mbps)`, or 2.5 Mbps for a zero config),
+/// computed WITHOUT the current applied rate. It is deliberately
+/// independent of [`software_fallback_config`]'s bitrate -- the
+/// fallback encoder starts at the real clamped current rate (which
+/// may be far below this ceiling when the budget had capped the
+/// hardware rate), but future rate requests must still be able to
+/// recover up to this ceiling instead of being frozen at the
+/// fallback's initial rate forever.
+#[cfg_attr(not(test), allow(dead_code))] // used by the Linux backend; pinned by tests elsewhere
+pub fn software_fallback_nominal_bps(cfg: EncoderConfig) -> u32 {
+    software_fallback_config(cfg, cfg.bitrate).bitrate
+}
+
 /// Which engine class is producing the usable stream: a GPU encoder
 /// (Media Foundation hardware MFT / VA-API) or a software encoder
 /// (Media Foundation sync MFT / OpenH264). Platform backends map their
@@ -162,7 +177,40 @@ pub struct LayerInfo {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Rate this encoder STARTED at now (bps): the configured rate
+    /// for a normally-started encoder, and -- after a runtime
+    /// VA-API -> OpenH264 fallback of the titular -- the real rate
+    /// the software encoder actually starts at (the hardware rate
+    /// at fallback, clamped to the software space). It is the
+    /// initial APPLIED rate of a (re)created producer, never a
+    /// ceiling: on a healthy encoder it stays the start config
+    /// even while the session applies lower/higher requested rates
+    /// on top (those live in the session/Hub, not here).
     pub bitrate: u32,
+    /// Nominal configured ceiling (bps) future requests to this
+    /// encoder may climb to. Equal to `bitrate` for a
+    /// normally-started encoder; after the titular's runtime
+    /// fallback it stays the software-low nominal of the original
+    /// config (see [`software_fallback_nominal_bps`]) while
+    /// `bitrate` drops to the real initial fallback rate -- the two
+    /// are published together, under one snapshot, so a consumer
+    /// can tell the applied start rate from the recovery ceiling
+    /// and never has to announce the nominal as applied (nor freeze
+    /// recovery at the initial rate). `0` reads as `bitrate` (see
+    /// [`LayerInfo::nominal_bps`]).
+    pub nominal_bitrate: u32,
+}
+
+impl LayerInfo {
+    /// Nominal ceiling in bps (`nominal_bitrate`, falling back to
+    /// the start `bitrate` when unset/`0`).
+    pub(crate) fn nominal_bps(&self) -> u32 {
+        if self.nominal_bitrate > 0 {
+            self.nominal_bitrate
+        } else {
+            self.bitrate
+        }
+    }
 }
 
 impl From<LayerSpec> for LayerInfo {
@@ -173,6 +221,7 @@ impl From<LayerSpec> for LayerInfo {
             height: spec.height(),
             fps: spec.fps(),
             bitrate: spec.cfg.bitrate,
+            nominal_bitrate: spec.cfg.bitrate,
         }
     }
 }
@@ -247,11 +296,18 @@ impl EncoderState {
     /// A software `Low` runtime beside a healthy `High` is a low sibling
     /// that fell alone at runtime: the pipeline retires it (no feeding,
     /// no emission), so it is dropped here too — never announced as an
-    /// available layer. Usable is `High` when a high runtime exists,
+    /// available layer. The healthy `High` runtime itself is passed
+    /// through untouched (same layer/nominal/start-rate/kind/name), so
+    /// the session can recognize the titular producer as unchanged and
+    /// preserve its applied rate when the sibling's retirement is
+    /// published. Usable is `High` when a high runtime exists,
     /// else the first layer; kind/name are the usable runtime's (a
     /// healthy high never reports software just because the low sibling
     /// fell back). `software_fallback` (and its warning) is set exactly
-    /// when the usable stream is the capped software `Low`.
+    /// when the usable stream is the capped software `Low`. A runtime
+    /// fallback runtime carries its real initial rate in
+    /// `LayerInfo::bitrate` and the independent nominal ceiling in
+    /// `LayerInfo::nominal_bitrate`, both from the same snapshot.
     pub fn from_runtimes(runtimes: &[LayerRuntime]) -> Self {
         let mut deduped: Vec<&LayerRuntime> = Vec::new();
         for rt in runtimes {
@@ -987,13 +1043,28 @@ mod tests {
     // ---- 1.1 (gate): fallback de hardware nunca produz alta em software ----
 
     fn rt(layer: Layer, kind: EncoderKind, w: u32, h: u32, fps: u32, name: &str) -> LayerRuntime {
+        rt_rates(layer, kind, w, h, fps, 1_000_000, 1_000_000, name)
+    }
+
+    #[allow(clippy::too_many_arguments)] // test fixture: every runtime field is a scenario knob
+    fn rt_rates(
+        layer: Layer,
+        kind: EncoderKind,
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate: u32,
+        nominal_bitrate: u32,
+        name: &str,
+    ) -> LayerRuntime {
         LayerRuntime {
             info: LayerInfo {
                 layer,
                 width: w,
                 height: h,
                 fps,
-                bitrate: 1_000_000,
+                bitrate,
+                nominal_bitrate,
             },
             kind,
             name: name.into(),
@@ -1027,6 +1098,37 @@ mod tests {
         let fb = software_fallback_config(lo, 4_000_000);
         assert_eq!((fb.width, fb.height, fb.fps), (1280, 720, 30));
         assert_eq!(fb.bitrate, SOFTWARE_LOW_BITRATE_BPS);
+    }
+
+    #[test]
+    fn software_fallback_nominal_is_independent_of_clamped_initial_rate() {
+        let hi = EncoderConfig {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate: 9_000_000,
+            layer: Layer::High,
+        };
+        // Teto nominal: o cap de software da config ORIGINAL, sem a
+        // taxa atual -- 2,5 Mbps mesmo com a taxa aplicada em 1 Mbps.
+        assert_eq!(software_fallback_nominal_bps(hi), SOFTWARE_LOW_BITRATE_BPS);
+        assert_eq!(
+            software_fallback_config(hi, 1_000_000).bitrate,
+            1_000_000,
+            "a taxa inicial real continua clampada à atual"
+        );
+        // Config já dentro do cap: o teto é a própria config, nunca 2,5M.
+        let small = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate: 800_000,
+            layer: Layer::Low,
+        };
+        assert_eq!(software_fallback_nominal_bps(small), 800_000);
+        // LayerInfo de spec normal: inicial == nominal (sem fallback).
+        let info = LayerInfo::from(LayerSpec::new(Layer::High, hi));
+        assert_eq!((info.bitrate, info.nominal_bps()), (9_000_000, 9_000_000));
     }
 
     #[test]
@@ -1127,6 +1229,60 @@ mod tests {
         assert_eq!(st.warning(), Some(SOFTWARE_FALLBACK_WARNING));
         let usable = st.usable_info().expect("usable");
         assert!(usable.height <= 720 && usable.fps <= 30, "{usable:?}");
+    }
+
+    /// Fallback do PRÓPRIO titular: a runtime da substituta carrega
+    /// inicial real (1M) e teto nominal independente (2,5M) na MESMA
+    /// camada utilizável -- a baixa fica única, e o nominal nunca é
+    /// a taxa inicial aplicada.
+    #[test]
+    fn from_runtimes_titular_fallback_keeps_initial_and_nominal_separate() {
+        let st = EncoderState::from_runtimes(&[rt_rates(
+            Layer::Low,
+            EncoderKind::Software,
+            1280,
+            720,
+            30,
+            1_000_000,
+            2_500_000,
+            "OpenH264 (software)",
+        )]);
+        assert_eq!(st.layers.len(), 1, "baixa fica única: {st:?}");
+        assert_eq!(st.usable_layer(), Some(Layer::Low));
+        assert!(st.software_fallback);
+        let usable = st.usable_info().expect("usable");
+        assert_eq!(usable.bitrate, 1_000_000, "inicial real clampada");
+        assert_eq!(usable.nominal_bps(), 2_500_000, "teto nominal independente");
+        // Irmã Low de software aposentada com a titular High intacta:
+        // a runtime da alta atravessa sem tocar layer/nominal/inicial/
+        // kind/name -- é o que permite ao loop preservar a aplicada.
+        let hi = rt_rates(
+            Layer::High,
+            EncoderKind::Hardware,
+            1920,
+            1080,
+            60,
+            9_000_000,
+            9_000_000,
+            "VA-API H.264 (vah264enc)",
+        );
+        let st = EncoderState::from_runtimes(&[
+            hi.clone(),
+            rt_rates(
+                Layer::Low,
+                EncoderKind::Software,
+                1280,
+                720,
+                30,
+                1_000_000,
+                2_500_000,
+                "OpenH264 (software)",
+            ),
+        ]);
+        assert_eq!(st.layers, vec![hi.info], "só a titular, intacta: {st:?}");
+        assert_eq!(st.usable_layer(), Some(Layer::High));
+        assert_eq!(st.kind, EncoderKind::Hardware);
+        assert!(!st.software_fallback);
     }
 
     fn au(layer: Layer, keyframe: bool, nals: &[u8]) -> EncodedFrame {

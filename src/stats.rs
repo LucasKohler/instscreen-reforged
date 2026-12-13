@@ -35,6 +35,10 @@ pub struct Snapshot {
     pub cpu_pct: f64,
     pub ram_mb: f64,
     pub peers: usize,
+    /// Rate REQUESTED from the titular encoder (applied, clamped,
+    /// hysteresis-filtered by the session control loop) -- the target
+    /// handed to the encoder, never a measured wire bitrate (that is
+    /// `kbps`, from encoded bytes).
     pub target_kbps: u32,
     /// 70% of the known session upload (`0` = upload unknown).
     pub upload_budget_kbps: u32,
@@ -401,6 +405,60 @@ mod tests {
         let plain = sampler.sample(&stats, 0, 0, 2_500);
         assert_eq!(plain.upload_budget_kbps, 0);
         assert_eq!(plain.accounted_kbps, 0);
+    }
+
+    // R1-6: escrita REAL em arquivo CSV -- cabeçalho e linha com as
+    // 13 colunas na ordem declarada, incluindo as novas
+    // `upload_budget_kbps`/`accounted_kbps` e o `target_kbps`
+    // efetivamente aplicado (que o loop de controle publica).
+    #[test]
+    fn csv_file_written_with_budget_columns_and_applied_target() {
+        let unique = format!(
+            "instscreen-stats-csv-test-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let path = std::env::temp_dir().join(unique);
+        let stats = super::Stats::default();
+        {
+            let mut sampler = super::Sampler::new(path.to_str()).unwrap();
+            let snap = sampler.sample_with_budget(&stats, 3, 2, 7_000, 7_000, 9_500);
+            assert_eq!(snap.target_kbps, 7_000);
+        }
+        let content = std::fs::read_to_string(&path).expect("csv escrito");
+        let _ = std::fs::remove_file(&path);
+        let mut lines = content.lines();
+        let header: Vec<&str> = lines.next().expect("cabeçalho").split(',').collect();
+        assert_eq!(
+            header,
+            vec![
+                "t_s",
+                "fps_captured",
+                "fps_encoded",
+                "dropped_total",
+                "encode_ms_p50",
+                "encode_ms_p99",
+                "kbps",
+                "target_kbps",
+                "cpu_pct",
+                "ram_mb",
+                "peers",
+                "upload_budget_kbps",
+                "accounted_kbps"
+            ],
+            "cabeçalho CSV completo e ordenado"
+        );
+        let row: Vec<&str> = lines.next().expect("linha de dados").split(',').collect();
+        assert_eq!(row.len(), header.len(), "linha casa o cabeçalho: {row:?}");
+        assert_eq!(row[3], "3", "dropped_total");
+        assert_eq!(row[7], "7000", "target_kbps aplicado");
+        assert_eq!(row[10], "2", "peers");
+        assert_eq!(row[11], "7000", "upload_budget_kbps");
+        assert_eq!(row[12], "9500", "accounted_kbps");
+        assert!(lines.next().is_none(), "uma única linha de dados");
     }
 
     #[test]
