@@ -47,7 +47,12 @@ struct Pending {
 }
 
 enum EncMsg {
+    /// Hardware path: a D3D11 NV12 texture (from the GPU converter ring).
     Frame(Arc<SendCom<ID3D11Texture2D>>, i64),
+    /// Software path: tightly packed NV12 in system memory (sync MFT input
+    /// cannot be a DXGI surface; the pipeline reads the converted texture
+    /// back through a staging texture before pushing).
+    SysFrame(Arc<[u8]>, i64),
     Event(u32),
     EventErr(windows::core::Error),
     Stop,
@@ -60,6 +65,13 @@ pub struct Encoder {
     has_pending: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    kind: EncoderKind,
+    #[cfg_attr(not(test), allow(dead_code))] // read by `layer()` (tests/asserts)
+    layer: Layer,
+    /// Configured shape, reported by `effective_info()` (the Windows
+    /// MFTs have no runtime fallback: the live shape is the start shape).
+    spec: LayerSpec,
+    max_bitrate: u32,
     pub name: String,
     pub dropped: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -76,6 +88,8 @@ impl Encoder {
         let has_pending = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let device = SendCom(device.clone());
+        let (layer, max_bitrate) = (cfg.layer, cfg.bitrate);
+        let spec = LayerSpec::new(cfg.layer, cfg);
         let (ready_tx, ready_rx) = sync_channel::<Result<String>>(1);
         let (p2, hp2, stop2, q2, ev_tx) = (
             pending.clone(),
@@ -108,44 +122,52 @@ impl Encoder {
                     }
                 };
                 // Dedicated blocking event pump: wakes the encoder immediately via GetEvent(0)
-                // instead of 1 ms (really 15.6 ms on Windows) polling sleeps.
-                let ev_gen = SendCom(mft.events.clone());
-                let ev_stop = stop2.clone();
-                let _pump = std::thread::Builder::new()
-                    .name("instscreen-mf-ev".into())
-                    .spawn(move || {
-                        crate::prio::below_normal("Capture");
-                        let _com = ComGuard::init();
-                        let ev_gen = ev_gen;
-                        loop {
-                            match unsafe {
-                                ev_gen.0.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))
-                            } {
-                                Ok(ev) => match unsafe { ev.GetType() } {
-                                    Ok(ty) => {
-                                        if ev_tx.send(EncMsg::Event(ty)).is_err() {
+                // instead of 1 ms (really 15.6 ms on Windows) polling sleeps. Only the
+                // async hardware MFT has an event generator; the sync software path
+                // (see `start_software`) never spawns this.
+                if let Some(events) = mft.events.clone() {
+                    let ev_gen = SendCom(events);
+                    let ev_stop = stop2.clone();
+                    let _pump = std::thread::Builder::new()
+                        .name("instscreen-mf-ev".into())
+                        .spawn(move || {
+                            crate::prio::below_normal("Capture");
+                            let _com = ComGuard::init();
+                            // Whole-variable capture: using `ev_gen` itself (not
+                            // just `ev_gen.0`) keeps the !Send COM pointer inside
+                            // its SendCom wrapper (disjoint captures would
+                            // otherwise capture the field directly).
+                            let ev_gen = ev_gen;
+                            loop {
+                                match unsafe {
+                                    ev_gen.0.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))
+                                } {
+                                    Ok(ev) => match unsafe { ev.GetType() } {
+                                        Ok(ty) => {
+                                            if ev_tx.send(EncMsg::Event(ty)).is_err() {
+                                                break;
+                                            }
+                                            if ty == METransformDrainComplete.0 as u32 {
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if !ev_stop.load(Relaxed) {
+                                                let _ = ev_tx.send(EncMsg::EventErr(e));
+                                            }
                                             break;
                                         }
-                                        if ty == METransformDrainComplete.0 as u32 {
-                                            break;
-                                        }
-                                    }
+                                    },
                                     Err(e) => {
                                         if !ev_stop.load(Relaxed) {
                                             let _ = ev_tx.send(EncMsg::EventErr(e));
                                         }
                                         break;
                                     }
-                                },
-                                Err(e) => {
-                                    if !ev_stop.load(Relaxed) {
-                                        let _ = ev_tx.send(EncMsg::EventErr(e));
-                                    }
-                                    break;
                                 }
                             }
-                        }
-                    });
+                        });
+                }
                 if let Err(e) = mft.run(cfg, rx, &q2, p2, &hp2, &stop2, &mut on_output) {
                     eprintln!("[encoder] parou: {e:#}");
                 }
@@ -162,9 +184,107 @@ impl Encoder {
             has_pending,
             stop,
             thread: Some(thread),
+            kind: EncoderKind::Hardware,
+            layer,
+            spec,
+            max_bitrate,
             name,
             dropped: Default::default(),
         })
+    }
+
+    /// Software H.264 through the synchronous Media Foundation MFT, fed
+    /// tightly packed NV12 from [`Encoder::push_system`]. This is the
+    /// no-GPU-encoder fallback: the pipeline only builds it (with the
+    /// 720p30-capped software config) after the hardware path above
+    /// refused to start. The sync MFT contract differs from the async
+    /// hardware one in two ways the worker honours: input must be a
+    /// system-memory IMFMediaBuffer (never a DXGI surface) and
+    /// ProcessInput/ProcessOutput are called directly on this thread
+    /// (no event pump, no D3D11 manager).
+    pub fn start_software(
+        cfg: EncoderConfig,
+        mut on_output: impl FnMut(EncodedFrame) + Send + 'static,
+    ) -> Result<Self> {
+        let (tx, rx) = channel::<EncMsg>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let has_pending = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (layer, max_bitrate) = (cfg.layer, cfg.bitrate);
+        let spec = LayerSpec::new(cfg.layer, cfg);
+        let (ready_tx, ready_rx) = sync_channel::<Result<String>>(1);
+        let (p2, hp2, stop2, q2) = (
+            pending.clone(),
+            has_pending.clone(),
+            stop.clone(),
+            queued.clone(),
+        );
+        let thread = std::thread::Builder::new()
+            .name("instscreen-encoder-sw".into())
+            .spawn(move || {
+                crate::prio::below_normal("Capture");
+                let _com = ComGuard::init();
+                let _mf = match MfGuard::init() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.into()));
+                        return;
+                    }
+                };
+                let mft = match Mft::new_software(cfg) {
+                    Ok(m) => {
+                        let _ = ready_tx.send(Ok(m.name.clone()));
+                        m
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if let Err(e) = mft.run_sync(cfg, rx, &q2, p2, &hp2, &stop2, &mut on_output) {
+                    eprintln!("[encoder-sw] parou: {e:#}");
+                }
+                drop(mft);
+            })?;
+        let name = ready_rx
+            .recv()
+            .map_err(|_| anyhow!("encoder thread died"))??;
+        Ok(Self {
+            tx: Some(tx),
+            queued,
+            pending,
+            has_pending,
+            stop,
+            thread: Some(thread),
+            kind: EncoderKind::Software,
+            layer,
+            spec,
+            max_bitrate,
+            name,
+            dropped: Default::default(),
+        })
+    }
+
+    /// Engine class actually producing this encoder's frames.
+    pub fn kind(&self) -> EncoderKind {
+        self.kind
+    }
+
+    /// Live display name (API parity with the Linux twin).
+    pub fn display_name(&self) -> String {
+        self.name.clone()
+    }
+
+    /// Shape this encoder encodes at (API parity with the Linux twin).
+    pub fn effective_info(&self) -> LayerInfo {
+        LayerInfo::from(self.spec)
+    }
+
+    /// Output layer this encoder produces (stamped on every frame).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn layer(&self) -> Layer {
+        self.layer
     }
 
     /// Non-blocking: at most 2 frames ever wait for the encoder (PRD: "fila de 1 a 2").
@@ -181,8 +301,28 @@ impl Encoder {
         }
     }
 
+    /// Non-blocking system-memory push for the software encoder: `data` is
+    /// tightly packed NV12 at this encoder's configured size (`w*h*3/2`).
+    /// Same bounded queue as [`Encoder::push`]: drops (never waits) past 2.
+    pub(crate) fn push_system(&self, data: Arc<[u8]>, capture_time: i64) {
+        if let Some(tx) = &self.tx {
+            if self.queued.load(Relaxed) >= 2 {
+                self.dropped.fetch_add(1, Relaxed);
+                return;
+            }
+            self.queued.fetch_add(1, Relaxed);
+            if tx.send(EncMsg::SysFrame(data, capture_time)).is_err() {
+                self.queued.fetch_sub(1, Relaxed);
+            }
+        }
+    }
+
+    /// Session rate control for this layer, clamped to the bitrate the
+    /// layer was configured with: the hub target is computed from the
+    /// (possibly higher) preset, and a capped layer -- the 720p30 low or
+    /// the software fallback -- must never be pushed past its ceiling.
     pub fn set_bitrate(&self, bps: u32) {
-        self.pending.lock().unwrap().bitrate = Some(bps);
+        self.pending.lock().unwrap().bitrate = Some(bps.min(self.max_bitrate.max(1)));
         self.has_pending.store(true, Release);
     }
 
@@ -206,12 +346,119 @@ impl Drop for Encoder {
 
 struct Mft {
     mft: IMFTransform,
-    events: IMFMediaEventGenerator,
+    /// Async hardware path only: the event generator the pump thread blocks
+    /// on. The sync software MFT has none (direct ProcessInput/Output).
+    events: Option<IMFMediaEventGenerator>,
     codec: Option<ICodecAPI>,
-    _manager: IMFDXGIDeviceManager,
+    _manager: Option<IMFDXGIDeviceManager>,
     name: String,
     in_id: u32,
     out_id: u32,
+    layer: Layer,
+}
+
+/// CodecAPI defaults shared by the async hardware init and the sync
+/// software init: low latency, CBR at the configured rate with a
+/// two-frame VBV, no periodic GOP (the IdrGate owns keyframes), no
+/// B-frames. Every write is best-effort (`set_codec` ignores refusals).
+fn apply_codec_defaults(codec: &ICodecAPI, cfg: &EncoderConfig) {
+    let fps = cfg.fps.max(1);
+    set_codec(codec, &CODECAPI_AVLowLatencyMode, var_bool(true));
+    set_codec(
+        codec,
+        &CODECAPI_AVEncCommonRateControlMode,
+        var_u32(eAVEncCommonRateControlMode_CBR.0 as u32),
+    );
+    set_codec(
+        codec,
+        &CODECAPI_AVEncCommonMeanBitRate,
+        var_u32(cfg.bitrate),
+    );
+    set_codec(
+        codec,
+        &CODECAPI_AVEncCommonMaxBitRate,
+        var_u32(cfg.bitrate.saturating_mul(5) / 4),
+    );
+    set_codec(
+        codec,
+        &CODECAPI_AVEncCommonBufferSize,
+        var_u32(vbv_buffer_bytes(cfg.bitrate, fps)),
+    );
+    set_codec(
+        codec,
+        &CODECAPI_AVEncMPVGOPSize,
+        var_u32(fps.saturating_mul(3600)),
+    );
+    set_codec(codec, &CODECAPI_AVEncMPVDefaultBPictureCount, var_u32(0u32));
+    set_codec(
+        codec,
+        &CODECAPI_AVEncCommonQualityVsSpeed,
+        var_u32(
+            std::env::var("INSTSCREEN_QVS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(50),
+        ),
+    );
+}
+
+/// Tries the defensive H.264 output-type attempts (`mf_profile_attempts`:
+/// Constrained High 257 at level 42 first when the mode fits it, then 257,
+/// then plain High), logging every real `SetOutputType` with its HRESULT
+/// and the enumerated profiles for the bench. Shared by both inits; on
+/// total refusal the error carries the last attempt's HRESULT.
+fn set_first_accepted_output(
+    mft: &IMFTransform,
+    out_id: u32,
+    cfg: &EncoderConfig,
+    name: &str,
+) -> Result<(u32, Option<u32>)> {
+    let enumerated = unsafe { mf_enumerated_h264_profiles(mft, out_id) };
+    let fps = cfg.fps.max(1);
+    let attempts = mf_profile_attempts(level_4_2_fits(cfg.width, cfg.height, fps));
+    let total = attempts.len();
+    let mut last_err: Option<windows::core::Error> = None;
+    for (idx, &(profile, level)) in attempts.iter().enumerate() {
+        let out_t = match mf_full_h264_output_type(cfg, profile, level) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!(
+                    "[encoder] {name}: perfil MF tentativa {}/{} profile={profile} level={level:?} enumerados={enumerated:?} construcao=ERR HRESULT={} ({e})",
+                    idx + 1,
+                    total,
+                    mf_hresult(&e)
+                );
+                last_err = Some(e);
+                continue;
+            }
+        };
+        match unsafe { mft.SetOutputType(out_id, &out_t, 0) } {
+            Ok(()) => {
+                eprintln!(
+                    "[encoder] {name}: perfil MF tentativa {}/{} profile={profile} level={level:?} enumerados={enumerated:?} SetOutputType=OK HRESULT=0x00000000",
+                    idx + 1,
+                    total
+                );
+                eprintln!(
+                    "[encoder] {name}: perfil MF aceito profile={profile} level={level:?} enumerados={enumerated:?} (SPS real no primeiro AU)"
+                );
+                return Ok((profile, level));
+            }
+            Err(e) => {
+                eprintln!(
+                    "[encoder] {name}: perfil MF tentativa {}/{} profile={profile} level={level:?} enumerados={enumerated:?} SetOutputType=ERR HRESULT={} ({e})",
+                    idx + 1,
+                    total,
+                    mf_hresult(&e)
+                );
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.map_or_else(
+        || anyhow!("SetOutputType H.264 recusado por todos os perfis"),
+        |e| anyhow!(e).context("SetOutputType H.264"),
+    ))
 }
 
 fn var_u32(v: u32) -> VARIANT {
@@ -427,6 +674,36 @@ fn mf_first_accepted<E>(
     Err(last_err)
 }
 
+/// FIFO of (capture_time, submit instant) for the sync software path:
+/// the MFT preserves input order (no B-frames are configured), so each
+/// output access unit takes the oldest entry and its encode latency is
+/// measured from it. Bounded like the hardware path's in-flight deque.
+#[derive(Default)]
+struct TsFifo {
+    q: VecDeque<(i64, Instant)>,
+}
+
+impl TsFifo {
+    fn push(&mut self, ts: i64) {
+        self.q.push_back((ts, Instant::now()));
+        if self.q.len() > 16 {
+            self.q.pop_front();
+        }
+    }
+
+    fn pop(&mut self) -> Option<(i64, f32)> {
+        let (ts, t) = self.q.pop_front()?;
+        Some((ts, t.elapsed().as_secs_f32() * 1000.0))
+    }
+}
+
+/// Output buffer capacity for the sync path's client-supplied samples:
+/// the MFT-advertised `cbSize`, floored so a zero/undersized stream-info
+/// answer still leaves room for a full AU.
+fn sw_output_capacity(cb_size: u32) -> u32 {
+    cb_size.max(256 * 1024)
+}
+
 impl Mft {
     fn new(device: &ID3D11Device, cfg: EncoderConfig) -> Result<Self> {
         unsafe {
@@ -465,6 +742,112 @@ impl Mft {
                 }
             }
             Err(last_err)
+        }
+    }
+
+    /// Synchronous software H.264 MFTs (the no-GPU-encoder fallback).
+    /// Enumerated with `MFT_ENUM_FLAG_SYNCMFT` so no async/DXGI-surface
+    /// transform slips in: the sync contract is system-memory input fed
+    /// through direct ProcessInput/ProcessOutput calls (see `run_sync`).
+    fn new_software(cfg: EncoderConfig) -> Result<Self> {
+        unsafe {
+            let input = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: MFVideoFormat_NV12,
+            };
+            let output = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: MFVideoFormat_H264,
+            };
+            let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0u32;
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                Some(&input),
+                Some(&output),
+                &mut acts,
+                &mut count,
+            )?;
+            if count == 0 || acts.is_null() {
+                bail!("nenhum encoder H.264 de software (síncrono) encontrado");
+            }
+            let list = std::slice::from_raw_parts_mut(acts, count as usize);
+            let candidates: Vec<IMFActivate> = list.iter_mut().filter_map(|a| a.take()).collect();
+            CoTaskMemFree(Some(acts as _));
+            let mut last_err = anyhow!("nenhum encoder H.264 de software aceitou a configuração");
+            for act in candidates {
+                match Self::init_one_software(&act, cfg) {
+                    Ok(m) => return Ok(m),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
+    }
+
+    unsafe fn init_one_software(act: &IMFActivate, cfg: EncoderConfig) -> Result<Self> {
+        unsafe {
+            let mut name = String::from("encoder de software");
+            let mut pw = windows::core::PWSTR::null();
+            let mut len = 0;
+            if act
+                .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pw, &mut len)
+                .is_ok()
+            {
+                name = pw.to_string().unwrap_or(name);
+                CoTaskMemFree(Some(pw.0 as _));
+            }
+            if !name.ends_with("(software)") {
+                name = format!("{name} (software)");
+            }
+            let mft: IMFTransform = act.ActivateObject()?;
+            let codec: Option<ICodecAPI> = mft.cast().ok();
+            if let Some(c) = &codec {
+                apply_codec_defaults(c, &cfg);
+            }
+            let (mut in_id, mut out_id) = (0u32, 0u32);
+            if mft
+                .GetStreamIDs(
+                    std::slice::from_mut(&mut in_id),
+                    std::slice::from_mut(&mut out_id),
+                )
+                .is_err()
+            {
+                in_id = 0;
+                out_id = 0;
+            }
+            set_first_accepted_output(&mft, out_id, &cfg, &name)?;
+
+            let fps = cfg.fps.max(1);
+            let frame_size = ((cfg.width as u64) << 32) | cfg.height as u64;
+            let frame_rate = ((fps as u64) << 32) | 1;
+            let in_t = MFCreateMediaType()?;
+            in_t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            in_t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            in_t.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
+            in_t.SetUINT64(&MF_MT_FRAME_RATE, frame_rate)?;
+            in_t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            in_t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            in_t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            mft.SetInputType(in_id, &in_t, 0)
+                .context("SetInputType NV12 (software)")?;
+            // Sync MFTs take the streaming messages without an async unlock;
+            // refusals here are not fatal (types are already set), unlike the
+            // input type itself above.
+            let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            Ok(Self {
+                mft,
+                events: None,
+                codec,
+                _manager: None,
+                name,
+                in_id,
+                out_id,
+                layer: cfg.layer,
+            })
         }
     }
 
@@ -530,43 +913,7 @@ impl Mft {
             let fps = cfg.fps.max(1);
             let codec: Option<ICodecAPI> = mft.cast().ok();
             if let Some(c) = &codec {
-                set_codec(c, &CODECAPI_AVLowLatencyMode, var_bool(true));
-                set_codec(
-                    c,
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    var_u32(eAVEncCommonRateControlMode_CBR.0 as u32),
-                );
-                set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(cfg.bitrate));
-                // VBV of 2 frames, in bytes (this codec API's BufferSize unit), so
-                // burst size stays predictable and WebRTC pacing does not bloat.
-                set_codec(
-                    c,
-                    &CODECAPI_AVEncCommonMaxBitRate,
-                    var_u32(cfg.bitrate.saturating_mul(5) / 4),
-                );
-                set_codec(
-                    c,
-                    &CODECAPI_AVEncCommonBufferSize,
-                    var_u32(vbv_buffer_bytes(cfg.bitrate, fps)),
-                );
-                // No periodic GOP from the driver (effectively never): the IdrGate
-                // in `run` owns on-demand keyframes plus the ~10 s safety IDR.
-                set_codec(
-                    c,
-                    &CODECAPI_AVEncMPVGOPSize,
-                    var_u32(fps.saturating_mul(3600)),
-                );
-                set_codec(c, &CODECAPI_AVEncMPVDefaultBPictureCount, var_u32(0u32));
-                set_codec(
-                    c,
-                    &CODECAPI_AVEncCommonQualityVsSpeed,
-                    var_u32(
-                        std::env::var("INSTSCREEN_QVS")
-                            .ok()
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(50),
-                    ),
-                );
+                apply_codec_defaults(c, &cfg);
             }
 
             let frame_size = ((cfg.width as u64) << 32) | cfg.height as u64;
@@ -579,57 +926,7 @@ impl Mft {
             // with its HRESULT; acceptance alone does not prove the SPS
             // (see the first-AU classification in `run`). No SPS
             // rewriting: a refused 257 falls back to plain High as-is.
-            let enumerated = mf_enumerated_h264_profiles(mft, out_id);
-            let attempts = mf_profile_attempts(level_4_2_fits(cfg.width, cfg.height, fps));
-            let total = attempts.len();
-            let mut accepted: Option<(u32, Option<u32>)> = None;
-            let mut last_err: Option<windows::core::Error> = None;
-            for (idx, &(profile, level)) in attempts.iter().enumerate() {
-                // Fresh complete type per attempt, built by the same
-                // constructor the stream-change renegotiation reuses.
-                let out_t = match mf_full_h264_output_type(&cfg, profile, level) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        eprintln!(
-                            "[encoder] {name}: perfil MF tentativa {}/{} profile={profile} level={level:?} enumerados={enumerated:?} construcao=ERR HRESULT={} ({e})",
-                            idx + 1,
-                            total,
-                            mf_hresult(&e)
-                        );
-                        last_err = Some(e);
-                        continue;
-                    }
-                };
-                match mft.SetOutputType(out_id, &out_t, 0) {
-                    Ok(()) => {
-                        eprintln!(
-                            "[encoder] {name}: perfil MF tentativa {}/{} profile={profile} level={level:?} enumerados={enumerated:?} SetOutputType=OK HRESULT=0x00000000",
-                            idx + 1,
-                            total
-                        );
-                        accepted = Some((profile, level));
-                        break;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[encoder] {name}: perfil MF tentativa {}/{} profile={profile} level={level:?} enumerados={enumerated:?} SetOutputType=ERR HRESULT={} ({e})",
-                            idx + 1,
-                            total,
-                            mf_hresult(&e)
-                        );
-                        last_err = Some(e);
-                    }
-                }
-            }
-            let (accepted_profile, accepted_level) = accepted.ok_or_else(|| {
-                last_err.map_or_else(
-                    || anyhow!("SetOutputType H.264 recusado por todos os perfis"),
-                    |e| anyhow!(e).context("SetOutputType H.264"),
-                )
-            })?;
-            eprintln!(
-                "[encoder] {name}: perfil MF aceito profile={accepted_profile} level={accepted_level:?} enumerados={enumerated:?} (SPS real no primeiro AU)"
-            );
+            set_first_accepted_output(mft, out_id, &cfg, &name)?;
 
             let in_t = MFCreateMediaType()?;
             in_t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -647,12 +944,13 @@ impl Mft {
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Self {
                 mft: guard.0.take().unwrap(),
-                events,
+                events: Some(events),
                 codec,
-                _manager: manager,
+                _manager: Some(manager),
                 name,
                 in_id,
                 out_id,
+                layer: cfg.layer,
             })
         }
     }
@@ -879,6 +1177,12 @@ impl Mft {
                     }
                     start_drain(&mut draining, &mut drain_deadline);
                 }
+                EncMsg::SysFrame(_, _) => {
+                    // Nunca chega aqui: bytes de sistema alimentam o caminho
+                    // síncrono (`run_sync`); o pipeline manda cada formato
+                    // só ao encoder do seu tipo.
+                    queued.fetch_sub(1, Relaxed);
+                }
                 EncMsg::Frame(tex, ts) => {
                     queued.fetch_sub(1, Relaxed);
                     if !draining {
@@ -999,12 +1303,324 @@ impl Mft {
                                 capture_time: ts,
                                 keyframe: key,
                                 encode_ms,
+                                layer: self.layer,
                             });
                         }
                     }
                     t if t == METransformDrainComplete.0 as u32 => return Ok(()),
                     _ => {}
                 },
+            }
+        }
+    }
+
+    /// Drains every access unit the sync MFT can currently produce
+    /// (bounded per call so a wedged transform cannot spin here forever),
+    /// stamping each with the oldest unconsumed input timestamp. Runs
+    /// until `MF_E_TRANSFORM_NEED_MORE_INPUT`; a stream change drops the
+    /// cached sequence header and renegotiates in init's defensive order.
+    #[allow(clippy::too_many_arguments)]
+    fn drain_sync(
+        &self,
+        cfg: &EncoderConfig,
+        fifo: &mut TsFifo,
+        idr: &mut IdrGate,
+        idr_t0: Instant,
+        seq_header: &mut Option<Vec<u8>>,
+        sps_logged: &mut bool,
+        out_cache: &mut Option<(IMFSample, IMFMediaBuffer)>,
+        out_cap: &mut u32,
+        provides: bool,
+        on_output: &mut dyn FnMut(EncodedFrame),
+    ) -> Result<()> {
+        for _ in 0..256 {
+            let mut supplied_buf = None;
+            let supplied = if provides {
+                None
+            } else {
+                let (s, b) = match out_cache {
+                    Some((s, b)) => (s.clone(), b.clone()),
+                    _ => unsafe {
+                        let b = MFCreateMemoryBuffer(*out_cap)?;
+                        let s = MFCreateSample()?;
+                        s.AddBuffer(&b)?;
+                        *out_cache = Some((s.clone(), b.clone()));
+                        (s, b)
+                    },
+                };
+                unsafe { b.SetCurrentLength(0)? };
+                supplied_buf = Some(b);
+                Some(s)
+            };
+            let mut out = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: self.out_id,
+                pSample: std::mem::ManuallyDrop::new(supplied),
+                ..Default::default()
+            }];
+            let mut status = 0u32;
+            let r = unsafe { self.mft.ProcessOutput(0, &mut out, &mut status) };
+            let [o] = out;
+            drop(std::mem::ManuallyDrop::into_inner(o.pEvents));
+            let returned = std::mem::ManuallyDrop::into_inner(o.pSample);
+            match r {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    *seq_header = None;
+                    *sps_logged = false;
+                    self.renegotiate_output(cfg)?;
+                    if let Ok(info) = unsafe { self.mft.GetOutputStreamInfo(self.out_id) } {
+                        *out_cap = sw_output_capacity(info.cbSize);
+                        *out_cache = None;
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let buf = match &returned {
+                Some(s) => unsafe { s.GetBufferByIndex(0) }
+                    .ok()
+                    .or_else(|| supplied_buf.clone()),
+                None => supplied_buf.clone(),
+            };
+            let Some(buf) = buf else { continue };
+            let sample_ts = returned
+                .as_ref()
+                .and_then(|s| unsafe { s.GetSampleTime() }.ok())
+                .unwrap_or(0);
+            let clean = returned
+                .as_ref()
+                .and_then(|s| unsafe { s.GetUINT32(&MFSampleExtension_CleanPoint) }.ok())
+                .unwrap_or(0)
+                == 1;
+            let (data, is_idr) = unsafe {
+                // Single buffer of the output sample: lock it directly (the
+                // async path's ConvertToContiguousBuffer is an IMFSample
+                // method; a lone memory buffer here is already contiguous).
+                let mut ptr = std::ptr::null_mut();
+                let mut len = 0u32;
+                buf.Lock(&mut ptr, None, Some(&mut len))?;
+                let slice = if !ptr.is_null() && len > 0 {
+                    std::slice::from_raw_parts(ptr, len as usize)
+                } else {
+                    &[]
+                };
+                let is_idr = has_idr(slice);
+                let data: Arc<[u8]> = if is_idr && !slice.is_empty() && !has_sps(slice) {
+                    if seq_header.is_none() {
+                        *seq_header = self.sequence_header();
+                    }
+                    if let Some(h) = seq_header.as_ref() {
+                        let mut v = Vec::with_capacity(h.len() + slice.len());
+                        v.extend_from_slice(h);
+                        v.extend_from_slice(slice);
+                        Arc::from(v)
+                    } else {
+                        Arc::from(slice)
+                    }
+                } else {
+                    Arc::from(slice)
+                };
+                buf.Unlock()?;
+                (data, is_idr)
+            };
+            if data.is_empty() {
+                continue;
+            }
+            if !*sps_logged && let Some((p, c, l)) = parse_sps_profile(&data) {
+                *sps_logged = true;
+                eprintln!(
+                    "[encoder-sw] primeiro AU: SPS {:06x} perfil {p} (constraints {c:#04x}, nível {l}) — {}",
+                    profile_level_id(p, c, l),
+                    classify_sps_profile(p, c).label()
+                );
+            }
+            let (ts, encode_ms) = fifo.pop().unwrap_or((sample_ts, 0.0));
+            idr.note_emitted(idr_t0.elapsed().as_millis() as u64, is_idr);
+            on_output(EncodedFrame {
+                data,
+                capture_time: ts,
+                keyframe: clean || is_idr,
+                encode_ms,
+                layer: self.layer,
+            });
+        }
+        Ok(())
+    }
+
+    /// Synchronous software encode loop (see [`Encoder::start_software`]):
+    /// each system-memory frame becomes a fresh input sample, pending
+    /// bitrate/keyframe requests are applied before feeding it, and the
+    /// output side is drained after every feed (and on
+    /// `MF_E_NOTACCEPTING`, with a bounded retry) so input slots free up.
+    #[allow(clippy::too_many_arguments)]
+    fn run_sync(
+        &self,
+        mut cfg: EncoderConfig,
+        rx: Receiver<EncMsg>,
+        queued: &AtomicUsize,
+        pending: Arc<Mutex<Pending>>,
+        has_pending: &AtomicBool,
+        stop: &AtomicBool,
+        on_output: &mut dyn FnMut(EncodedFrame),
+    ) -> Result<()> {
+        let duration = 10_000_000 / cfg.fps.max(1) as i64;
+        let mut fifo = TsFifo::default();
+        let mut draining = false;
+        let mut submitted_any = false;
+        let mut seq_header: Option<Vec<u8>> = None;
+        let mut sps_logged = false;
+        let mut idr = IdrGate::new();
+        let idr_t0 = Instant::now();
+        // Output plumbing follows the stream-info contract (the decoder's
+        // sync path does the same): MFT-provided samples are read back as
+        // returned; otherwise we supply a reusable buffer of the
+        // advertised capacity.
+        let info = unsafe { self.mft.GetOutputStreamInfo(self.out_id) }.ok();
+        let mut out_cap = sw_output_capacity(info.as_ref().map(|i| i.cbSize).unwrap_or(0));
+        let provides = info
+            .as_ref()
+            .is_some_and(|i| i.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0);
+        let mut out_cache: Option<(IMFSample, IMFMediaBuffer)> = None;
+
+        loop {
+            if stop.load(Relaxed) && !draining {
+                if !submitted_any {
+                    return Ok(()); // never fed: nothing to drain
+                }
+                draining = true;
+                unsafe {
+                    let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                    let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+                }
+            }
+            if draining {
+                self.drain_sync(
+                    &cfg,
+                    &mut fifo,
+                    &mut idr,
+                    idr_t0,
+                    &mut seq_header,
+                    &mut sps_logged,
+                    &mut out_cache,
+                    &mut out_cap,
+                    provides,
+                    on_output,
+                )?;
+                return Ok(());
+            }
+            let msg = match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            };
+            match msg {
+                EncMsg::Stop => {
+                    if !submitted_any {
+                        return Ok(());
+                    }
+                    draining = true;
+                    unsafe {
+                        let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                        let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+                    }
+                }
+                // GPU textures never feed the sync MFT (system memory only).
+                EncMsg::Frame(_, _) => {
+                    queued.fetch_sub(1, Relaxed);
+                }
+                // No event pump on this path; these never increment `queued`,
+                // so they must not decrement it either.
+                EncMsg::Event(_) | EncMsg::EventErr(_) => {}
+                EncMsg::SysFrame(data, ts) => {
+                    queued.fetch_sub(1, Relaxed);
+                    if has_pending.swap(false, Acquire) {
+                        let p = std::mem::take(&mut *pending.lock().unwrap());
+                        if p.keyframe {
+                            idr.request();
+                        }
+                        if let Some(c) = &self.codec
+                            && let Some(b) = p.bitrate
+                        {
+                            cfg.bitrate = b;
+                            set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, var_u32(b));
+                            set_codec(
+                                c,
+                                &CODECAPI_AVEncCommonMaxBitRate,
+                                var_u32(b.saturating_mul(5) / 4),
+                            );
+                            set_codec(
+                                c,
+                                &CODECAPI_AVEncCommonBufferSize,
+                                var_u32(vbv_buffer_bytes(b, cfg.fps.max(1))),
+                            );
+                        }
+                    }
+                    if idr.poll(idr_t0.elapsed().as_millis() as u64)
+                        && let Some(c) = &self.codec
+                    {
+                        set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, var_u32(1u32));
+                    }
+                    let sample = unsafe {
+                        let buf = MFCreateMemoryBuffer(data.len() as u32)?;
+                        let mut ptr = std::ptr::null_mut();
+                        buf.Lock(&mut ptr, None, None)?;
+                        if !ptr.is_null() && !data.is_empty() {
+                            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                        }
+                        buf.Unlock()?;
+                        buf.SetCurrentLength(data.len() as u32)?;
+                        let s = MFCreateSample()?;
+                        s.AddBuffer(&buf)?;
+                        s.SetSampleTime(ts)?;
+                        s.SetSampleDuration(duration)?;
+                        s
+                    };
+                    let mut fed = false;
+                    for _ in 0..2 {
+                        match unsafe { self.mft.ProcessInput(self.in_id, &sample, 0) } {
+                            Ok(()) => {
+                                fed = true;
+                                break;
+                            }
+                            Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                                self.drain_sync(
+                                    &cfg,
+                                    &mut fifo,
+                                    &mut idr,
+                                    idr_t0,
+                                    &mut seq_header,
+                                    &mut sps_logged,
+                                    &mut out_cache,
+                                    &mut out_cap,
+                                    provides,
+                                    on_output,
+                                )?;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    if !fed {
+                        eprintln!(
+                            "[encoder-sw] MFT recusou a entrada duas vezes; quadro descartado ts={ts}"
+                        );
+                        continue;
+                    }
+                    submitted_any = true;
+                    fifo.push(ts);
+                    self.drain_sync(
+                        &cfg,
+                        &mut fifo,
+                        &mut idr,
+                        idr_t0,
+                        &mut seq_header,
+                        &mut sps_logged,
+                        &mut out_cache,
+                        &mut out_cap,
+                        provides,
+                        on_output,
+                    )?;
+                }
             }
         }
     }
@@ -1144,6 +1760,141 @@ mod tests {
         });
         assert_eq!(result, Err(Some(0x8000_4001)));
         assert_eq!(tried, candidates);
+    }
+
+    #[test]
+    fn ts_fifo_pops_oldest_first_and_stays_bounded() {
+        let mut f = TsFifo::default();
+        for i in 0..40i64 {
+            f.push(1_000 + i);
+        }
+        // Cap de 16: só os mais recentes sobrevivem, em ordem de entrada.
+        assert_eq!(f.q.len(), 16);
+        let (first, ms) = f.pop().expect("entrada");
+        assert_eq!(first, 1_000 + 24);
+        assert!(ms >= 0.0);
+        let mut prev = first;
+        while let Some((ts, _)) = f.pop() {
+            assert!(ts > prev, "ordem de entrada preservada");
+            prev = ts;
+        }
+        assert_eq!(prev, 1_039);
+        assert!(f.pop().is_none());
+    }
+
+    #[test]
+    fn sw_output_capacity_floors_at_256kib() {
+        assert_eq!(sw_output_capacity(0), 256 * 1024);
+        assert_eq!(sw_output_capacity(1_024), 256 * 1024);
+        assert_eq!(sw_output_capacity(2_000_000), 2_000_000);
+    }
+
+    /// Synthetic NV12 frame (moving block over textured background), tightly
+    /// packed like the pipeline's staging readback produces.
+    fn synth_nv12(w: u32, h: u32, i: u32) -> Arc<[u8]> {
+        let mut data = vec![128u8; (w * h * 3 / 2) as usize];
+        let ysz = (w * h) as usize;
+        for (k, px) in data[..ysz].iter_mut().enumerate() {
+            let (x, y) = (k as u32 % w, k as u32 / w);
+            let bg = (x.wrapping_mul(3) ^ y.wrapping_mul(5)) as u8 / 4 + 40;
+            let sx = (i * 17) % (w - 32);
+            *px = if x >= sx && x < sx + 32 && (40..72).contains(&y) {
+                235
+            } else {
+                bg
+            };
+        }
+        Arc::from(data)
+    }
+
+    /// Real-backend test (not synthetic): the inbox synchronous MF H.264
+    /// encoder MFT encodes system-memory NV12 frames pushed through
+    /// `push_system`, tagging the low layer and preserving capture times.
+    /// Runs anywhere Windows ships the SW MFT (local + windows-latest CI).
+    #[test]
+    fn software_mft_encodes_system_frames_as_low_layer() {
+        let _com = crate::audio::ComGuard::init();
+        let (tx, rx) = std::sync::mpsc::channel::<EncodedFrame>();
+        let enc = Encoder::start_software(
+            EncoderConfig {
+                width: 640,
+                height: 360,
+                fps: 30,
+                bitrate: 1_500_000,
+                layer: Layer::Low,
+            },
+            move |f| {
+                let _ = tx.send(f);
+            },
+        )
+        .expect("software encoder");
+        assert_eq!(enc.kind(), EncoderKind::Software);
+        assert_eq!(enc.layer(), Layer::Low);
+        assert!(enc.name.contains("software"), "nome: {}", enc.name);
+        // Pedido acima do teto da camada é clampado ao bitrate configurado.
+        enc.set_bitrate(99_000_000);
+
+        let base = 9_000_000_000_000i64;
+        let step = 10_000_000 / 30;
+        let mut pushed: Vec<i64> = Vec::new();
+        let mut outs: Vec<EncodedFrame> = Vec::new();
+        let collect = |rx: &std::sync::mpsc::Receiver<EncodedFrame>,
+                       outs: &mut Vec<EncodedFrame>,
+                       budget: Duration| {
+            let deadline = Instant::now() + budget;
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                match rx.recv_timeout(deadline - now) {
+                    Ok(f) => outs.push(f),
+                    Err(_) => break,
+                }
+            }
+        };
+        for i in 0..8u32 {
+            let ct = base + i64::from(i) * step;
+            enc.push_system(synth_nv12(640, 360, i), ct);
+            pushed.push(ct);
+            collect(&rx, &mut outs, Duration::from_millis(700));
+        }
+        // Quadros de flush: destravam qualquer atraso interno do MFT.
+        for i in 8..12u32 {
+            let ct = base + i64::from(i) * step;
+            enc.push_system(synth_nv12(640, 360, i), ct);
+            pushed.push(ct);
+            collect(&rx, &mut outs, Duration::from_millis(700));
+            if outs.len() >= 6 {
+                break;
+            }
+        }
+        assert!(outs.len() >= 4, "só {} AUs do MFT de software", outs.len());
+        let first = &outs[0];
+        assert!(first.keyframe, "primeiro AU é IDR");
+        assert!(has_idr(&first.data));
+        assert!(has_sps(&first.data), "IDR carrega SPS");
+        let mut prev: Option<i64> = None;
+        for f in &outs {
+            assert_eq!(f.layer, Layer::Low);
+            assert!(
+                pushed.contains(&f.capture_time),
+                "ct {} veio da captura",
+                f.capture_time
+            );
+            assert!(prev.is_none_or(|p| f.capture_time > p), "cts crescentes");
+            prev = Some(f.capture_time);
+        }
+        // Round-trip real pelo decoder (software ou DXVA, tanto faz aqui).
+        let mut dec = crate::decoder::Decoder::new().expect("decoder");
+        let mut pics = 0;
+        dec.decode(&first.data, |pic| {
+            pics += 1;
+            assert_eq!((pic.w, pic.h), (640, 360));
+        })
+        .expect("decode do IDR de software");
+        assert_eq!(pics, 1);
+        drop(enc);
     }
 
     #[test]

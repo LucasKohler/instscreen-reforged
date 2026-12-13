@@ -2,13 +2,398 @@
 
 use std::sync::Arc;
 
+/// One simulcast-style output layer derived from the same capture. `High`
+/// is the primary (preset) stream; `Low` is the capped 720p30-friendly
+/// sibling a constrained viewer can switch to (selection lands in 1.2).
+/// Every encoder and every [`EncodedFrame`] carries its layer so outputs
+/// of the two independent encoders are never interleaved by mistake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Layer {
+    High,
+    Low,
+}
+
+impl Layer {
+    /// Stable short name for logs/UI state (`"alta"` / `"baixa"`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Layer::High => "alta",
+            Layer::Low => "baixa",
+        }
+    }
+}
+
+/// Height ceiling of the software fallback layer (H.264 in software is
+/// only offered up to 720p30 when no GPU encoder is available).
+pub const SOFTWARE_MAX_HEIGHT: u32 = 720;
+/// Frame-rate ceiling of the software fallback layer.
+pub const SOFTWARE_MAX_FPS: u32 = 30;
+/// Bitrate ceiling of the software fallback layer (the 720p30 preset rate).
+pub const SOFTWARE_LOW_BITRATE_BPS: u32 = 2_500_000;
+
 #[cfg_attr(target_os = "linux", allow(dead_code))] // constructed by the Windows backend; Linux backend comes later
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncoderConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub bitrate: u32,
+    /// Output layer this config encodes (stamped on every emitted frame).
+    pub layer: Layer,
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate: SOFTWARE_LOW_BITRATE_BPS,
+            layer: Layer::Low,
+        }
+    }
+}
+
+/// One layer to encode: a [`Layer`] tag plus the config that produces it.
+/// Construction always rewrites `cfg.layer` to match the tag, so a spec
+/// can never describe one layer while encoding another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerSpec {
+    pub layer: Layer,
+    pub cfg: EncoderConfig,
+}
+
+impl LayerSpec {
+    pub fn new(layer: Layer, mut cfg: EncoderConfig) -> Self {
+        cfg.layer = layer;
+        Self { layer, cfg }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.cfg.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.cfg.height
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.cfg.fps.max(1)
+    }
+}
+
+/// The software-fallback version of one spec: the same picture capped to
+/// at most 720p30 (and the 720p30 preset bitrate), tagged [`Layer::Low`].
+/// Dimensions only ever shrink (aspect kept, even-aligned), so a spec
+/// already inside the cap keeps its size.
+pub fn software_low_config(cfg: EncoderConfig) -> EncoderConfig {
+    let (w, h) = if cfg.height > SOFTWARE_MAX_HEIGHT {
+        let w =
+            (u64::from(cfg.width) * u64::from(SOFTWARE_MAX_HEIGHT) / u64::from(cfg.height)) as u32;
+        ((w & !1).max(2), SOFTWARE_MAX_HEIGHT)
+    } else {
+        (cfg.width, cfg.height)
+    };
+    EncoderConfig {
+        width: w,
+        height: h,
+        fps: cfg.fps.clamp(1, SOFTWARE_MAX_FPS),
+        bitrate: if cfg.bitrate == 0 {
+            SOFTWARE_LOW_BITRATE_BPS
+        } else {
+            cfg.bitrate.min(SOFTWARE_LOW_BITRATE_BPS)
+        },
+        layer: Layer::Low,
+    }
+}
+
+/// Config a hardware encoder switches to when it gives up (VA-API init
+/// refused, runtime `poll_error`/stall): the software fallback of `cfg`
+/// at the *current* rate, still capped at 720p30/2.5 Mbps. A 1080p60
+/// config at 9 Mbps therefore becomes a 720p30 `Low` at 2.5 Mbps — never
+/// a software 1080p60. A config already inside the cap keeps its size.
+#[cfg_attr(not(test), allow(dead_code))] // used by the Linux backend; pinned by tests elsewhere
+pub fn software_fallback_config(cfg: EncoderConfig, current_bps: u32) -> EncoderConfig {
+    software_low_config(EncoderConfig {
+        bitrate: current_bps,
+        ..cfg
+    })
+}
+
+/// Which engine class is producing the usable stream: a GPU encoder
+/// (Media Foundation hardware MFT / VA-API) or a software encoder
+/// (Media Foundation sync MFT / OpenH264). Platform backends map their
+/// own selections onto this so the session state reads the same on both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderKind {
+    Hardware,
+    Software,
+}
+
+impl EncoderKind {
+    pub fn is_software(self) -> bool {
+        matches!(self, EncoderKind::Software)
+    }
+
+    /// Short label for logs/UI state (`"hardware"` / `"software"`).
+    #[cfg_attr(not(test), allow(dead_code))] // used by tests today; 1.2 UI logs will read it
+    pub fn name(self) -> &'static str {
+        match self {
+            EncoderKind::Hardware => "hardware",
+            EncoderKind::Software => "software",
+        }
+    }
+}
+
+/// Warning surfaced to the source-selection/share screen (1.2) while the
+/// software fallback is in effect: no GPU encoder, so the session is
+/// capped at a single 720p30 layer.
+#[cfg_attr(not(test), allow(dead_code))] // read by the 1.2 screen via `EncoderState::warning`; pinned by tests today
+pub const SOFTWARE_FALLBACK_WARNING: &str =
+    "Sem encoder de GPU: codificando em software (até 720p30)";
+
+/// Effective shape of one produced layer (what the session state exposes
+/// to the 1.2 screen): its tag plus the output mode its encoder was
+/// started with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerInfo {
+    pub layer: Layer,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+}
+
+impl From<LayerSpec> for LayerInfo {
+    fn from(spec: LayerSpec) -> Self {
+        Self {
+            layer: spec.layer,
+            width: spec.width(),
+            height: spec.height(),
+            fps: spec.fps(),
+            bitrate: spec.cfg.bitrate,
+        }
+    }
+}
+
+/// Snapshot of the encoder actually in effect for a session: the engine
+/// class and display name of the usable stream, every layer that was
+/// successfully started, and whether the capped software fallback is the
+/// reason there is no high layer. Built once by each pipeline twin at
+/// start (the Linux twin refreshes name/kind live on a runtime
+/// VA-API -> OpenH264 fallback; see `Session::encoder_state`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncoderState {
+    pub kind: EncoderKind,
+    pub name: String,
+    pub layers: Vec<LayerInfo>,
+    pub software_fallback: bool,
+}
+
+impl EncoderState {
+    // Built by the Windows pipeline at start; the Linux pipeline/
+    // session rebuild state from live runtimes instead (`from_runtimes`).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn new(
+        kind: EncoderKind,
+        name: String,
+        specs: &[LayerSpec],
+        software_fallback: bool,
+    ) -> Self {
+        Self {
+            kind,
+            name,
+            layers: specs.iter().copied().map(LayerInfo::from).collect(),
+            software_fallback,
+        }
+    }
+
+    /// The layer the current RTC sender consumes: `High` when that
+    /// encoder exists, otherwise the sole available layer (the software
+    /// fallback's `Low`). Frames of any other layer are produced for 1.2
+    /// but never interleaved into the current sender.
+    pub fn usable_layer(&self) -> Option<Layer> {
+        self.usable_info().map(|i| i.layer)
+    }
+
+    pub fn usable_info(&self) -> Option<&LayerInfo> {
+        self.layers
+            .iter()
+            .find(|i| i.layer == Layer::High)
+            .or_else(|| self.layers.first())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // per-layer lookup for 1.2 selection; tests pin it today
+    pub fn layer_info(&self, layer: Layer) -> Option<&LayerInfo> {
+        self.layers.iter().find(|i| i.layer == layer)
+    }
+
+    /// The warning the source-selection screen shows while the software
+    /// fallback caps the session at 720p30 (`None` on hardware).
+    #[cfg_attr(not(test), allow(dead_code))] // read by the 1.2 screen; pinned by tests today
+    pub fn warning(&self) -> Option<&'static str> {
+        self.software_fallback.then_some(SOFTWARE_FALLBACK_WARNING)
+    }
+
+    /// Effective state rebuilt from the live encoders: one
+    /// [`LayerRuntime`] per encoder object, in plan order, each carrying
+    /// its *current* output shape (a hardware encoder that fell back to
+    /// software reports the capped `Low` config it now encodes at).
+    /// The first runtime per layer wins — when the high encoder falls
+    /// back it becomes the sole `Low` producer and the pipeline stops
+    /// feeding/suppressing the original low sibling, so a duplicate
+    /// `Low` runtime here is that suppressed sibling and is dropped.
+    /// Usable is `High` when a high runtime exists, else the first
+    /// layer; kind/name are the usable runtime's (a healthy high never
+    /// reports software just because the low sibling fell back).
+    /// `software_fallback` (and its warning) is set exactly when the
+    /// usable stream is the capped software `Low`.
+    pub fn from_runtimes(runtimes: &[LayerRuntime]) -> Self {
+        let mut deduped: Vec<&LayerRuntime> = Vec::new();
+        for rt in runtimes {
+            if deduped.iter().any(|r| r.info.layer == rt.info.layer) {
+                continue;
+            }
+            deduped.push(rt);
+        }
+        let layers: Vec<LayerInfo> = deduped.iter().map(|r| r.info).collect();
+        let usable = deduped
+            .iter()
+            .find(|r| r.info.layer == Layer::High)
+            .or_else(|| deduped.first())
+            .copied();
+        match usable {
+            Some(u) => Self {
+                kind: u.kind,
+                name: u.name.clone(),
+                software_fallback: u.kind.is_software() && u.info.layer == Layer::Low,
+                layers,
+            },
+            None => Self {
+                kind: EncoderKind::Hardware,
+                name: String::new(),
+                layers,
+                software_fallback: false,
+            },
+        }
+    }
+}
+
+/// Live snapshot of one encoder object: the shape it is encoding at
+/// *now* (post-fallback configs included), its engine class and its
+/// live display name. [`EncoderState::from_runtimes`] rebuilds the
+/// session state from these so a runtime fallback updates layers,
+/// warning and usable selection together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerRuntime {
+    pub info: LayerInfo,
+    pub kind: EncoderKind,
+    pub name: String,
+}
+
+/// Shared gate deciding which layer's access units may reach the current
+/// (single-stream) RTC sender and preview decoder. It starts unset --
+/// accepting `High`, the usual primary -- and the session stamps the
+/// pipeline's effective usable layer as soon as the pipeline is up
+/// (a software-only session stamps `Low`). Access units of the other
+/// layer keep flowing to the sink for 1.2 but are dropped here, so the
+/// two independent bitstreams are never interleaved into one receiver.
+///
+/// A runtime bitstream switch (the usable hardware encoder fell back to
+/// the capped software `Low`) is *armed* with [`UsableLayer::request_switch`]
+/// and only completes at the first decodable access unit of the new
+/// layer: a keyframe carrying an IDR slice plus SPS/PPS
+/// ([`UsableLayer::accept_frame`]). Until that AU every access unit —
+/// old-layer tail frames and new-layer non-IDR frames alike — is
+/// dropped, so the receiver never sees the two bitstreams interleaved
+/// and never decodes a P-frame whose reference chain it never received.
+/// Provenance of that completing AU is the pipeline's job, not this
+/// gate's: both the substitute producer (the former high encoder
+/// object) and the suppressed low sibling emit `Low` after a fallback,
+/// so the session arms the switch through the pipeline's serialized
+/// boundary (`arm_usable_switch` on the shared delivery lock, only
+/// once the fallback flag is raised) — a sibling AU in flight at the
+/// fallback can therefore never reach this gate as the switch's first
+/// AU, and the first decodable `Low` AU to arrive here is the
+/// substitute's.
+#[derive(Debug)]
+pub struct UsableLayer {
+    state: std::sync::Mutex<(Layer, Option<Layer>)>, // (current, pending switch)
+}
+
+impl Default for UsableLayer {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new((Layer::High, None)),
+        }
+    }
+}
+
+impl UsableLayer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stamp the usable layer at pipeline start (no switch pending).
+    pub fn set(&self, layer: Layer) {
+        if let Ok(mut s) = self.state.lock() {
+            *s = (layer, None);
+        }
+    }
+
+    pub fn get(&self) -> Layer {
+        self.state.lock().map(|s| s.0).unwrap_or(Layer::High)
+    }
+
+    /// Layer a switch is armed towards, if any.
+    pub fn pending(&self) -> Option<Layer> {
+        self.state.lock().ok().and_then(|s| s.1)
+    }
+
+    /// Arm a runtime switch to `layer`: from now on only the first
+    /// decodable AU of that layer passes (see [`UsableLayer::accept_frame`]).
+    /// Arming the layer already current is a no-op. Callers on the
+    /// sending path arm via the pipeline's serialized boundary (see the
+    /// type docs), never directly from a thread racing delivery.
+    pub fn request_switch(&self, layer: Layer) {
+        if let Ok(mut s) = self.state.lock()
+            && s.0 != layer
+        {
+            s.1 = Some(layer);
+        }
+    }
+
+    /// Layer-only acceptance (no pending switch in flight): used where
+    /// the caller only ever stamps the start layer (bench dump).
+    pub fn accepts(&self, layer: Layer) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.1.is_none() && s.0 == layer)
+            .unwrap_or(false)
+    }
+
+    /// Frame-aware acceptance for the sending path: completes an armed
+    /// switch only at a keyframe AU with IDR + SPS + PPS of the target
+    /// layer (that AU passes, everything before it is dropped).
+    pub fn accept_frame(&self, frame: &EncodedFrame) -> bool {
+        let Ok(mut s) = self.state.lock() else {
+            return false;
+        };
+        if let Some(target) = s.1 {
+            if frame.layer == target
+                && frame.keyframe
+                && has_idr(&frame.data)
+                && has_sps(&frame.data)
+                && has_pps(&frame.data)
+            {
+                s.0 = target;
+                s.1 = None;
+                return true;
+            }
+            return false;
+        }
+        frame.layer == s.0
+    }
 }
 
 /// Minimum spacing between IDR emissions on one layer (all requesters summed).
@@ -118,10 +503,16 @@ pub struct EncodedFrame {
     /// Shared across WebRTC peers and self-preview with zero extra copies.
     pub data: Arc<[u8]>,
     /// Capture timestamp, 100 ns units (same clock as WGC SystemRelativeTime / QPC).
+    /// Both layers are fed from the same capture, so frames derived from
+    /// the same source frame carry the identical timestamp.
     pub capture_time: i64,
     pub keyframe: bool,
     /// Time spent inside the encoder for this frame.
     pub encode_ms: f32,
+    /// Which layer's encoder produced this access unit. Frames of
+    /// different layers form different bitstreams and must never be
+    /// interleaved into one receiver.
+    pub layer: Layer,
 }
 
 /// Zero-allocation iterator over NAL units of an Annex-B buffer: yields (nal_type, payload incl. header).
@@ -173,9 +564,15 @@ pub fn has_idr(data: &[u8]) -> bool {
     nals(data).any(|(t, _)| t == 5)
 }
 
-#[cfg(any(windows, test))] // only the Windows backend (and tests) use this on this OS
 pub(crate) fn has_sps(data: &[u8]) -> bool {
     nals(data).any(|(t, _)| t == 7)
+}
+
+/// True when the access unit carries a PPS (NAL type 8). Together with
+/// [`has_sps`] and an IDR slice this is the decodable start of a
+/// switched bitstream (see [`UsableLayer::accept_frame`]).
+pub(crate) fn has_pps(data: &[u8]) -> bool {
+    nals(data).any(|(t, _)| t == 8)
 }
 
 #[cfg(test)]
@@ -325,5 +722,301 @@ mod tests {
             !level_4_2_fits(1920, 1080, 120),
             "1080p120 passa do teto de MB/s"
         );
+    }
+
+    #[test]
+    fn layer_spec_stamps_its_tag_on_the_config() {
+        let cfg = EncoderConfig {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate: 9_000_000,
+            layer: Layer::High,
+        };
+        let spec = LayerSpec::new(Layer::Low, cfg);
+        assert_eq!(spec.layer, Layer::Low);
+        assert_eq!(spec.cfg.layer, Layer::Low, "config e tag nunca divergem");
+        assert_eq!((spec.width(), spec.height(), spec.fps()), (1920, 1080, 60));
+    }
+
+    #[test]
+    fn software_low_config_caps_1080p60_to_720p30() {
+        let hi = EncoderConfig {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate: 9_000_000,
+            layer: Layer::High,
+        };
+        let low = software_low_config(hi);
+        assert_eq!((low.width, low.height, low.fps), (1280, 720, 30));
+        assert_eq!(low.bitrate, SOFTWARE_LOW_BITRATE_BPS);
+        assert_eq!(low.layer, Layer::Low);
+        // Ultrawide keeps its aspect, only ever shrinking.
+        let wide = software_low_config(EncoderConfig {
+            width: 3440,
+            height: 1440,
+            ..hi
+        });
+        assert_eq!((wide.width, wide.height), (1720, 720));
+        // Already small: size/bitrate preserved (fps still capped at 30).
+        let small = software_low_config(EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            bitrate: 800_000,
+            layer: Layer::High,
+        });
+        assert_eq!(
+            (small.width, small.height, small.fps, small.bitrate),
+            (640, 360, 30, 800_000)
+        );
+    }
+
+    // ---- 1.1: estado efetivo do encoder (backend + camadas) para a tela 1.2 ----
+
+    #[test]
+    fn encoder_state_usable_layer_prefers_high_and_reports_layers() {
+        let hi = LayerSpec::new(
+            Layer::High,
+            EncoderConfig {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate: 9_000_000,
+                layer: Layer::High,
+            },
+        );
+        let lo = LayerSpec::new(Layer::Low, software_low_config(hi.cfg));
+        let st = EncoderState::new(EncoderKind::Hardware, "gpu".into(), &[hi, lo], false);
+        assert_eq!(st.usable_layer(), Some(Layer::High));
+        let usable = st.usable_info().expect("usable");
+        assert_eq!((usable.width, usable.height, usable.fps), (1920, 1080, 60));
+        let low = st.layer_info(Layer::Low).expect("low");
+        assert_eq!((low.width, low.height, low.fps), (1280, 720, 30));
+        assert!(st.warning().is_none());
+        assert!(!st.kind.is_software());
+    }
+
+    #[test]
+    fn encoder_state_software_fallback_is_single_low_with_warning() {
+        let lo = LayerSpec::new(
+            Layer::Low,
+            EncoderConfig {
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bitrate: 2_500_000,
+                layer: Layer::Low,
+            },
+        );
+        let st = EncoderState::new(EncoderKind::Software, "sw".into(), &[lo], true);
+        assert_eq!(st.usable_layer(), Some(Layer::Low));
+        assert_eq!(st.warning(), Some(SOFTWARE_FALLBACK_WARNING));
+        assert!(st.kind.is_software());
+        assert_eq!(EncoderKind::Software.name(), "software");
+        assert_eq!(EncoderKind::Hardware.name(), "hardware");
+        // Sem camada nenhuma não há stream utilizável (nunca adivinhar uma).
+        let empty = EncoderState::new(EncoderKind::Hardware, String::new(), &[], false);
+        assert_eq!(empty.usable_layer(), None);
+    }
+
+    // ---- 1.1 (gate): fallback de hardware nunca produz alta em software ----
+
+    fn rt(layer: Layer, kind: EncoderKind, w: u32, h: u32, fps: u32, name: &str) -> LayerRuntime {
+        LayerRuntime {
+            info: LayerInfo {
+                layer,
+                width: w,
+                height: h,
+                fps,
+                bitrate: 1_000_000,
+            },
+            kind,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn software_fallback_config_caps_high_and_keeps_current_rate() {
+        let hi = EncoderConfig {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate: 9_000_000,
+            layer: Layer::High,
+        };
+        // Taxa atual alta (9 Mbps do preset): teto de software 720p30/2.5 Mbps.
+        let fb = software_fallback_config(hi, 9_000_000);
+        assert_eq!((fb.width, fb.height, fb.fps), (1280, 720, 30));
+        assert_eq!(fb.bitrate, SOFTWARE_LOW_BITRATE_BPS);
+        assert_eq!(fb.layer, Layer::Low);
+        // Taxa já reduzida pela sessão: preservada, nunca ampliada.
+        assert_eq!(software_fallback_config(hi, 1_000_000).bitrate, 1_000_000);
+        // Baixa já dentro do teto: só a tag/teto se aplicam, tamanho fica.
+        let lo = EncoderConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate: 4_000_000,
+            layer: Layer::Low,
+        };
+        let fb = software_fallback_config(lo, 4_000_000);
+        assert_eq!((fb.width, fb.height, fb.fps), (1280, 720, 30));
+        assert_eq!(fb.bitrate, SOFTWARE_LOW_BITRATE_BPS);
+    }
+
+    #[test]
+    fn from_runtimes_startup_va_failure_is_single_software_low_with_warning() {
+        // Recusa real de VA no startup (depois do probe): o pipeline descarta
+        // o plano alto e sobe só a baixa de software.
+        let st = EncoderState::from_runtimes(&[rt(
+            Layer::Low,
+            EncoderKind::Software,
+            1280,
+            720,
+            30,
+            "OpenH264 (software)",
+        )]);
+        assert_eq!(st.usable_layer(), Some(Layer::Low));
+        assert!(st.software_fallback);
+        assert_eq!(st.warning(), Some(SOFTWARE_FALLBACK_WARNING));
+        assert_eq!(st.layers.len(), 1);
+        assert!(st.layers[0].height <= 720 && st.layers[0].fps <= 30);
+        assert_eq!(st.name, "OpenH264 (software)");
+    }
+
+    #[test]
+    fn from_runtimes_only_low_failed_keeps_healthy_high_hw() {
+        // Só a baixa de hardware falhou (startup ou runtime): alta saudável
+        // fica utilizável, sem anunciar software, camadas = só a alta.
+        let st = EncoderState::from_runtimes(&[rt(
+            Layer::High,
+            EncoderKind::Hardware,
+            1920,
+            1080,
+            60,
+            "VA-API H.264 (vah264enc)",
+        )]);
+        assert_eq!(st.usable_layer(), Some(Layer::High));
+        assert!(!st.software_fallback);
+        assert!(st.warning().is_none());
+        assert_eq!(st.kind, EncoderKind::Hardware);
+        assert_eq!(st.layers.len(), 1);
+        // Baixa que caiu para software com alta saudável: alta segue nome/kind.
+        let st = EncoderState::from_runtimes(&[
+            rt(
+                Layer::High,
+                EncoderKind::Hardware,
+                1920,
+                1080,
+                60,
+                "VA-API H.264 (vah264enc)",
+            ),
+            rt(
+                Layer::Low,
+                EncoderKind::Software,
+                1280,
+                720,
+                30,
+                "OpenH264 (software)",
+            ),
+        ]);
+        assert_eq!(st.usable_layer(), Some(Layer::High));
+        assert_eq!(st.kind, EncoderKind::Hardware);
+        assert_eq!(st.name, "VA-API H.264 (vah264enc)");
+        assert!(!st.software_fallback && st.warning().is_none());
+        assert_eq!(st.layers.len(), 2);
+    }
+
+    #[test]
+    fn from_runtimes_high_runtime_fallback_becomes_sole_software_low() {
+        // Transição em runtime: o encoder da alta vira a baixa de software
+        // (primeira runtime Low); a baixa irmã suprimida pelo pipeline é
+        // duplicada e descartada — nunca duas bitstreams Low intercaladas.
+        let st = EncoderState::from_runtimes(&[
+            rt(
+                Layer::Low,
+                EncoderKind::Software,
+                1280,
+                720,
+                30,
+                "OpenH264 (software)",
+            ),
+            rt(
+                Layer::Low,
+                EncoderKind::Hardware,
+                1280,
+                720,
+                30,
+                "VA-API H.264 (vah264enc)",
+            ),
+        ]);
+        assert_eq!(st.layers.len(), 1, "{st:?}");
+        assert_eq!(st.usable_layer(), Some(Layer::Low));
+        assert_eq!(st.kind, EncoderKind::Software);
+        assert!(st.software_fallback);
+        assert_eq!(st.warning(), Some(SOFTWARE_FALLBACK_WARNING));
+        let usable = st.usable_info().expect("usable");
+        assert!(usable.height <= 720 && usable.fps <= 30, "{usable:?}");
+    }
+
+    fn au(layer: Layer, keyframe: bool, nals: &[u8]) -> EncodedFrame {
+        EncodedFrame {
+            data: Arc::from(nals),
+            capture_time: 7_777,
+            keyframe,
+            encode_ms: 0.0,
+            layer,
+        }
+    }
+
+    const IDR_SPS_PPS: &[u8] = &[
+        0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9,
+    ];
+    const IDR_ONLY: &[u8] = &[0, 0, 0, 1, 0x65, 9];
+    const P_SPS_PPS: &[u8] = &[
+        0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x41, 9,
+    ];
+
+    #[test]
+    fn usable_gate_switch_starts_at_first_decodable_low_idr_without_interleave() {
+        let gate = UsableLayer::new(); // default High
+        assert!(gate.accept_frame(&au(Layer::High, false, P_SPS_PPS)));
+        // Irmã baixa em hardware emitindo o IDR dela NÃO troca sozinha.
+        assert!(!gate.accept_frame(&au(Layer::Low, true, IDR_SPS_PPS)));
+        assert_eq!(gate.get(), Layer::High);
+        // Fallback em runtime detectado: arma a troca.
+        gate.request_switch(Layer::Low);
+        assert_eq!(gate.pending(), Some(Layer::Low));
+        // Cauda da alta e P-frames da baixa antes do IDR: descartados.
+        assert!(!gate.accept_frame(&au(Layer::High, false, P_SPS_PPS)));
+        assert!(!gate.accept_frame(&au(Layer::Low, false, P_SPS_PPS)));
+        // IDR sem SPS/PPS não é começo decodificável.
+        assert!(!gate.accept_frame(&au(Layer::Low, true, IDR_ONLY)));
+        assert_eq!(gate.get(), Layer::High);
+        // Primeiro quadro-chave decodificável da baixa substituta
+        // (a irmã suprimida nunca chega aqui — ver pipeline Linux): passa e troca.
+        assert!(gate.accept_frame(&au(Layer::Low, true, IDR_SPS_PPS)));
+        assert_eq!(gate.get(), Layer::Low);
+        assert_eq!(gate.pending(), None);
+        // Daí em diante: só baixa, alta nunca mais intercala.
+        assert!(gate.accept_frame(&au(Layer::Low, false, P_SPS_PPS)));
+        assert!(!gate.accept_frame(&au(Layer::High, true, IDR_SPS_PPS)));
+    }
+
+    #[test]
+    fn usable_layer_gate_defaults_to_high_until_stamped() {
+        let gate = UsableLayer::new();
+        assert!(gate.accepts(Layer::High));
+        assert!(!gate.accepts(Layer::Low));
+        // Sessão só-software: o pipeline carimba Low e só AUs da baixa passam.
+        gate.set(Layer::Low);
+        assert_eq!(gate.get(), Layer::Low);
+        assert!(gate.accepts(Layer::Low));
+        assert!(!gate.accepts(Layer::High));
+        gate.set(Layer::High);
+        assert!(gate.accepts(Layer::High));
+        assert!(!gate.accepts(Layer::Low));
     }
 }

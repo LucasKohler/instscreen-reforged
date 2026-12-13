@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::capture::Source;
-use crate::encoder::Encoder;
+use crate::encoder::{Encoder, EncoderState, Layer, LayerRuntime, UsableLayer};
 use crate::gpu::Gpu;
 use crate::pipeline::{Preset, VideoPipeline};
 use crate::rtc::Hub;
@@ -91,6 +91,23 @@ pub fn random_id(n: usize) -> String {
 
 type PreviewTx = Arc<Mutex<Option<SyncSender<(Arc<[u8]>, Option<i64>)>>>>;
 
+/// Effective encoder state rebuilt from the live encoder objects: each
+/// encoder reports the shape it encodes at *now*, so a runtime
+/// VA-API -> OpenH264 fallback updates layers, warning and usable
+/// selection together (never just the label).
+fn state_from_encoders(encoders: &[Arc<Encoder>]) -> EncoderState {
+    EncoderState::from_runtimes(
+        &encoders
+            .iter()
+            .map(|e| LayerRuntime {
+                info: e.effective_info(),
+                kind: e.kind(),
+                name: e.display_name(),
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
 /// Returns `Some(bps)` when `target` differs from `current` by >10% (avoids unnecessary encoder
 /// rate-control resets and `u32` overflow on `target * 1000`).
 pub(crate) fn next_encoder_bitrate(current: u32, target: u32) -> Option<u32> {
@@ -114,10 +131,16 @@ pub struct Session {
     pub internet_link: Option<String>,
     pub started: Instant,
     pub encoder_name: String,
-    #[cfg(target_os = "linux")]
-    encoder_backend: crate::encoder::Backend,
-    #[cfg(target_os = "linux")]
-    encoder_soft: Arc<AtomicBool>,
+    /// Live encoder objects (plan order): `encoder_state()` rebuilds
+    /// the effective state from their current shapes every call, so a
+    /// runtime fallback is reflected without locking the pipeline.
+    layer_encoders: Vec<Arc<Encoder>>,
+    /// Sending gate shared with the pipeline sink closure: stamps the
+    /// usable layer at start and arms a switch to the software low
+    /// layer when the control loop detects the runtime fallback.
+    _usable_gate: Arc<UsableLayer>,
+    /// Start-time snapshot, only a fallback if no encoder is registered.
+    enc_state: EncoderState,
     pub out_size: (u32, u32),
     pub last: Arc<Mutex<Snapshot>>,
     pub stopped: Arc<AtomicBool>,
@@ -167,15 +190,20 @@ impl Session {
         owner_connected: Option<Arc<Mutex<Vec<bool>>>>,
     ) -> Result<Self> {
         let timer = crate::prio::HighResTimer::acquire();
-        let encoder: Arc<OnceLock<Arc<Encoder>>> = Arc::new(OnceLock::new());
-        let e2 = encoder.clone();
+        // Every effective layer's encoder (set once the pipeline is up): a
+        // viewer's PLI/FIR forces an IDR on all layers, each coalesced by
+        // its own gate (at most one IDR/s per layer).
+        let layer_encoders: Arc<OnceLock<Vec<Arc<Encoder>>>> = Arc::new(OnceLock::new());
+        let e2 = layer_encoders.clone();
         let hub = Hub::new(
             cfg.preset.kbps,
             cfg.upload_kbps,
             cfg.max_peers,
             Arc::new(move || {
-                if let Some(e) = e2.get() {
-                    e.force_keyframe();
+                if let Some(encs) = e2.get() {
+                    for e in encs {
+                        e.force_keyframe();
+                    }
                 }
             }),
         );
@@ -187,7 +215,16 @@ impl Session {
         );
         let preview_tx: PreviewTx = Arc::new(Mutex::new(None));
         let (on, kf, ptx_slot) = (preview_on.clone(), preview_kf.clone(), preview_tx.clone());
+        // Layer gate for the current single-stream sender: only the usable
+        // layer's access units reach the hub/preview (the other layer's
+        // bitstream is produced and tagged for 1.2, never interleaved).
+        // Stamped with the pipeline's effective usable layer below.
+        let usable_gate = Arc::new(UsableLayer::new());
+        let gate2 = usable_gate.clone();
         let pipeline = VideoPipeline::start(gpu, &cfg.source, cfg.preset, cfg.cursor, move |f| {
+            if !gate2.accept_frame(f) {
+                return;
+            }
             h2.send_video(f.data.clone(), f.capture_time, f.keyframe);
             if on.load(Relaxed)
                 && let Ok(mut guard) = ptx_slot.lock()
@@ -204,11 +241,11 @@ impl Session {
             }
         })
         .context("falha ao iniciar captura/encoder")?;
-        let _ = encoder.set(pipeline.encoder.clone());
+        let _ = layer_encoders.set(pipeline.encoders.clone());
+        usable_gate.set(pipeline.encoder_state.usable_layer().unwrap_or(Layer::High));
+        let enc_state = pipeline.encoder_state.clone();
         let encoder_name = pipeline.encoder.name.clone();
-        #[cfg(target_os = "linux")]
-        let (encoder_backend, encoder_soft) =
-            (pipeline.encoder.backend(), pipeline.encoder.soft_flag());
+        let session_encoders = pipeline.encoders.clone();
         let out_size = (pipeline.out_w, pipeline.out_h);
 
         let audio = match crate::audio::AudioCapture::start(cfg.audio.clone(), hub.clone()) {
@@ -253,7 +290,7 @@ impl Session {
         let initial_kbps = cfg.preset.kbps;
         let base_fps = cfg.preset.fps.max(1);
         let control = {
-            let (hub, pipeline, stopped, stop_signal, end_reason, last, preview_kf) = (
+            let (hub, pipeline, stopped, stop_signal, end_reason, last, preview_kf, gate_ctl) = (
                 hub.clone(),
                 pipeline.clone(),
                 stopped.clone(),
@@ -261,6 +298,7 @@ impl Session {
                 end_reason.clone(),
                 last.clone(),
                 preview_kf.clone(),
+                usable_gate.clone(),
             );
             let csv = cfg.stats_csv.clone();
             std::thread::Builder::new()
@@ -293,13 +331,34 @@ impl Session {
                             let guard = pipeline.lock().unwrap();
                             let Some(p) = guard.as_ref() else { break };
                             if preview_kf.swap(false, Relaxed) {
-                                // Coalesced by the encoder's IDR gate with viewers'
+                                // Coalesced by each encoder's IDR gate with viewers'
                                 // PLI/FIR: at most one IDR per second per layer.
-                                p.encoder.force_keyframe();
+                                p.force_keyframe();
+                            }
+                            // Runtime encoder fallback (Linux VA-API -> software low):
+                            // arm the sending gate's switch to the new usable layer
+                            // and force its IDR — the gate only forwards from the
+                            // first decodable low keyframe (IDR+SPS/PPS), dropping
+                            // tail high frames and low P-frames before it, so the
+                            // two bitstreams are never interleaved. Arming goes
+                            // through the pipeline (`arm_usable_switch`): it is
+                            // serialized on the shared-sink delivery lock (and,
+                            // on Linux, only lands once the titular's fallback
+                            // flag is raised), so a low-sibling AU already in
+                            // flight can neither satisfy the armed switch nor be
+                            // interleaved after it — only the substitute
+                            // producer's first decodable AU completes it.
+                            let live = state_from_encoders(&p.encoders);
+                            if let Some(target) = live.usable_layer()
+                                && gate_ctl.get() != target
+                                && gate_ctl.pending() != Some(target)
+                            {
+                                p.arm_usable_switch(&gate_ctl, target);
+                                p.force_keyframe();
                             }
                             // Only touch the encoder on >10% changes: rate-control resets cost quality.
                             if let Some(bps) = next_encoder_bitrate(current, target) {
-                                p.encoder.set_bitrate(bps);
+                                p.set_bitrate(bps);
                                 current = target;
                             }
                             // Adaptive FPS fallback: under sustained heavy congestion (<2 Mbps), drop
@@ -346,10 +405,9 @@ impl Session {
             internet_link,
             started: Instant::now(),
             encoder_name,
-            #[cfg(target_os = "linux")]
-            encoder_backend,
-            #[cfg(target_os = "linux")]
-            encoder_soft,
+            layer_encoders: session_encoders,
+            _usable_gate: usable_gate,
+            enc_state,
             out_size,
             last,
             stopped,
@@ -375,21 +433,32 @@ impl Session {
         self.room_acquisition.as_ref().is_some_and(|a| a.is_fixed())
     }
 
-    /// Label of the encoder in use. On Linux it follows a runtime VA-API -> OpenH264 fallback
-    /// lock-free via atomic state (never locking `self.pipeline` on the UI thread).
+    /// Effective encoder state for the share screen (1.2): backend kind
+    /// and display name of the usable stream, every layer actually
+    /// encoding *now*, and the software-fallback flag behind the
+    /// warning. Rebuilt from the live encoders on every call (never
+    /// locks `self.pipeline`): a runtime VA-API -> software-low
+    /// fallback updates layers/software_fallback/usable together —
+    /// the session then sends only the capped low layer, starting at
+    /// its first decodable keyframe (see the control loop's switch).
+    pub fn encoder_state(&self) -> EncoderState {
+        if self.layer_encoders.is_empty() {
+            self.enc_state.clone()
+        } else {
+            state_from_encoders(&self.layer_encoders)
+        }
+    }
+
+    /// Warning for the source-selection/share screen while no GPU encoder
+    /// is available and the session runs on the capped software layer.
+    #[allow(dead_code)] // read by the 1.2 screen; pinned by the Linux session test today
+    pub fn encoder_warning(&self) -> Option<&'static str> {
+        self.encoder_state().warning()
+    }
+
+    /// Label of the encoder in use (the usable stream's live name).
     pub fn encoder_label(&self) -> String {
-        #[cfg(target_os = "linux")]
-        {
-            crate::media::venc::effective_backend(
-                self.encoder_backend,
-                self.encoder_soft.load(std::sync::atomic::Ordering::Acquire),
-            )
-            .display_name()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.encoder_name.clone()
-        }
+        self.encoder_state().name
     }
 
     pub fn set_cursor(&self, on: bool) {
@@ -486,6 +555,18 @@ mod tests {
         let _upload_guard = session.hub.upload_kbps.lock().unwrap();
         let label = session.encoder_label();
         assert!(!label.is_empty());
+        // Estado efetivo para a tela 1.2: camadas batem com out_size utilizável
+        // e o aviso existe exatamente quando o fallback de software está ativo.
+        let st = session.encoder_state();
+        assert!(!st.layers.is_empty(), "{st:?}");
+        assert_eq!(st.name, label);
+        let usable = st.usable_info().expect("usable layer");
+        assert_eq!((usable.width, usable.height), session.out_size);
+        assert_eq!(st.software_fallback, session.encoder_warning().is_some());
+        if st.software_fallback {
+            assert_eq!(usable.height.min(720), usable.height);
+            assert!(usable.fps <= 30, "software só até 720p30: {usable:?}");
+        }
     }
 }
 

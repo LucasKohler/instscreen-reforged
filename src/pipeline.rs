@@ -1,23 +1,134 @@
-//! capture (WGC) -> GPU convert (NV12) -> hardware encoder, all on the GPU.
+//! capture (WGC) -> GPU convert (NV12) -> hardware encoders, all on the GPU.
+//!
+//! One capture feeds every effective layer (1.1): each layer has its own
+//! converter (output size) and its own independent H.264 encoder, gated by
+//! its own cadence on the shared capture clock, so the 720p30 sibling is
+//! decimated from the same frames the 1080p60 primary encodes. When no GPU
+//! encoder starts, the pipeline falls back to the single software layer
+//! (capped at 720p30, system-memory frames read back through staging).
+//! The sink receives every layer's access units tagged with their layer;
+//! the session forwards only the usable one to the current RTC sender.
 
 pub(crate) use crate::media::pipeline::*;
 
 use anyhow::Result;
-use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
-use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
 use crate::capture::{Capture, Source};
-use crate::encoder::{EncodedFrame, Encoder};
-use crate::gpu::{Converter, Gpu, SendCom, fit_size};
+use crate::encoder::{EncodedFrame, Encoder, EncoderState, Layer, LayerSpec, UsableLayer};
+use crate::gpu::{Converter, Gpu, SendCom};
+use crate::media::vdec::copy_nv12_staging;
 use crate::stats::Stats;
 
+/// One converted NV12 picture on its way to a layer's encoder: a GPU ring
+/// texture for the hardware MFT, or tightly packed system-memory bytes
+/// (read back through staging) for the synchronous software MFT.
+#[derive(Clone)]
+enum ConvertedFrame {
+    Gpu(Arc<SendCom<ID3D11Texture2D>>),
+    Sys(Arc<[u8]>),
+}
+
+fn push_converted(enc: &Encoder, frame: &ConvertedFrame, t: i64) {
+    match frame {
+        ConvertedFrame::Gpu(tex) => enc.push(tex.clone(), t),
+        ConvertedFrame::Sys(bytes) => enc.push_system(bytes.clone(), t),
+    }
+}
+
+/// Per-layer state shared between the capture callback and the heartbeat
+/// thread: the last converted frame (re-sent on a static screen so new
+/// viewers still get a keyframe) and the cadence decimator. The cadence is
+/// advanced only by frames this layer actually encodes.
+struct LayerShared {
+    last: Option<(ConvertedFrame, i64)>,
+    cadence: Cadence,
+}
+
+/// Staging texture for the software readback at one layer's output size.
+fn staging_texture(gpu: &Gpu, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    unsafe {
+        gpu.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+    }
+    Ok(tex.unwrap())
+}
+
+/// Copies one converted NV12 texture into system memory through the
+/// staging texture (tightly packed, `w*h*3/2` bytes) for the sync MFT.
+fn readback_nv12(
+    gpu: &Gpu,
+    staging: &ID3D11Texture2D,
+    tex: &ID3D11Texture2D,
+    w: u32,
+    h: u32,
+) -> Option<Arc<[u8]>> {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    let mapped_ok = unsafe {
+        gpu.context.CopyResource(staging, tex);
+        gpu.context
+            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .is_ok()
+    };
+    if !mapped_ok {
+        return None;
+    }
+    let pitch = mapped.RowPitch as usize;
+    let copied = (|| {
+        let total = pitch.checked_mul((h as usize).checked_mul(3)? / 2)?;
+        let ptr = mapped.pData as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, total) };
+        let mut data = Vec::with_capacity((w as usize) * (h as usize) * 3 / 2);
+        copy_nv12_staging(slice, pitch, h as usize, w as usize, h as usize, &mut data).ok()?;
+        Some(Arc::from(data))
+    })();
+    unsafe {
+        gpu.context.Unmap(staging, 0);
+    }
+    copied
+}
+
 pub struct VideoPipeline {
-    // Field order = drop order: stop capture + heartbeat first, then drain the encoder.
+    // Field order = drop order: stop capture + heartbeat first, then drain the encoders.
     capture: Capture,
     heartbeat: Option<std::thread::JoinHandle<()>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Usable (primary) encoder -- the one the current RTC sender consumes.
     pub encoder: Arc<Encoder>,
+    /// Every effective layer's encoder, in plan order (primary first when
+    /// hardware serves both layers).
+    pub encoders: Vec<Arc<Encoder>>,
+    /// The one delivery lock every encoder sink wrapper serializes on:
+    /// the session arms a layer switch under it (see
+    /// [`VideoPipeline::arm_usable_switch`]), so no AU can be in flight
+    /// between the gate's arming and its own consumption.
+    shared_sink: SharedSink,
+    /// Effective backend + layers for the session screen (1.2).
+    pub encoder_state: EncoderState,
     pub stats: Arc<Stats>,
     pub out_w: u32,
     pub out_h: u32,
@@ -29,6 +140,27 @@ impl Drop for VideoPipeline {
         if let Some(h) = self.heartbeat.take() {
             h.thread().unpark();
             let _ = h.join();
+        }
+    }
+}
+
+type SharedSink = Arc<Mutex<Box<dyn FnMut(&EncodedFrame) + Send>>>;
+
+/// Sink wrapper for one encoder thread: stats count only the usable layer
+/// (so fps/encode stats describe the sent stream), while every layer's
+/// access units reach the shared sink tagged with their layer.
+fn encoder_sink(
+    stats: Arc<Stats>,
+    usable: Layer,
+    shared: &SharedSink,
+) -> impl FnMut(EncodedFrame) + Send + 'static {
+    let shared = shared.clone();
+    move |f| {
+        if f.layer == usable {
+            stats.on_encoded(f.data.len(), f.encode_ms, f.keyframe);
+        }
+        if let Ok(mut cb) = shared.lock() {
+            cb(&f);
         }
     }
 }
@@ -47,24 +179,111 @@ impl VideoPipeline {
             anyhow::bail!("A janela está minimizada ou sem tamanho válido.");
         }
         let fps = preset.fps.max(1);
-        let (out_w, out_h) = fit_size(src_w, src_h, preset.height.max(2));
-        let cfg = preset.encoder_config(out_w, out_h);
-        let st = stats.clone();
-        let mut sink = sink;
-        let encoder = Arc::new(Encoder::start(&gpu.device, cfg, move |f| {
-            st.on_encoded(f.data.len(), f.encode_ms, f.keyframe);
-            sink(&f);
-        })?);
+        let hw_plan = preset.layer_plan(src_w, src_h);
+        let hw_usable = hw_plan
+            .iter()
+            .find(|s| s.layer == Layer::High)
+            .map(|s| s.layer)
+            .unwrap_or(hw_plan[0].layer);
+        let shared_sink: SharedSink = Arc::new(Mutex::new(Box::new(sink)));
 
-        let conv = Mutex::new(Converter::new(&gpu, src_w, src_h, out_w, out_h, fps)?);
-        let enc2 = encoder.clone();
+        // Hardware first for every planned layer; the low sibling is
+        // best-effort (a session with only the high layer still works).
+        // If even the primary hardware encoder refuses, fall back to the
+        // single capped software layer (sync MFT, system-memory input).
+        let mut started: Vec<(LayerSpec, Arc<Encoder>)> = Vec::new();
+        match Encoder::start(
+            &gpu.device,
+            hw_plan[0].cfg,
+            encoder_sink(stats.clone(), hw_usable, &shared_sink),
+        ) {
+            Ok(first) => {
+                let first = Arc::new(first);
+                started.push((hw_plan[0], first));
+                for spec in &hw_plan[1..] {
+                    match Encoder::start(
+                        &gpu.device,
+                        spec.cfg,
+                        encoder_sink(stats.clone(), hw_usable, &shared_sink),
+                    ) {
+                        Ok(enc) => started.push((*spec, Arc::new(enc))),
+                        Err(e) => eprintln!(
+                            "[pipeline] camada {} indisponível, seguindo sem ela: {e:#}",
+                            spec.layer.name()
+                        ),
+                    }
+                }
+            }
+            Err(hw_err) => {
+                let spec = preset.software_layer_plan(src_w, src_h)[0];
+                eprintln!(
+                    "[pipeline] sem encoder de GPU ({hw_err:#}); usando software H.264 até 720p30"
+                );
+                let enc = Encoder::start_software(
+                    spec.cfg,
+                    encoder_sink(stats.clone(), spec.layer, &shared_sink),
+                )?;
+                started.push((spec, Arc::new(enc)));
+            }
+        }
+
+        let usable_idx = started
+            .iter()
+            .position(|(s, _)| s.layer == Layer::High)
+            .unwrap_or(0);
+        let (usable_spec, encoder) = started[usable_idx].clone();
+        let (out_w, out_h) = (usable_spec.width(), usable_spec.height());
+        let encoder_state = EncoderState::new(
+            encoder.kind(),
+            encoder.name.clone(),
+            &started.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            encoder.kind().is_software(),
+        );
+        let encoders: Vec<Arc<Encoder>> = started.iter().map(|(_, e)| e.clone()).collect();
+
+        // Per-layer runtime owned by the capture callback: converter sized
+        // to the layer, cadence on the shared capture clock, and (software
+        // only) the staging texture for the CPU readback.
+        struct LayerRt {
+            spec: LayerSpec,
+            encoder: Arc<Encoder>,
+            converter: Converter,
+            shared: Arc<Mutex<LayerShared>>,
+            staging: Option<Arc<SendCom<ID3D11Texture2D>>>,
+        }
+        let mut layer_rts: Vec<LayerRt> = Vec::new();
+        for (spec, enc) in &started {
+            let staging = if enc.kind().is_software() {
+                eprintln!(
+                    "[pipeline] camada {} em software ({}x{}@{}): readback via staging",
+                    spec.layer.name(),
+                    spec.width(),
+                    spec.height(),
+                    spec.fps()
+                );
+                Some(Arc::new(SendCom(staging_texture(
+                    &gpu,
+                    spec.width(),
+                    spec.height(),
+                )?)))
+            } else {
+                None
+            };
+            layer_rts.push(LayerRt {
+                spec: *spec,
+                encoder: enc.clone(),
+                converter: Converter::new(&gpu, src_w, src_h, spec.width(), spec.height(), fps)?,
+                shared: Arc::new(Mutex::new(LayerShared {
+                    last: None,
+                    cadence: Cadence::new(spec.fps()),
+                })),
+                staging,
+            });
+        }
+
+        let shared_layers: Vec<Arc<Mutex<LayerShared>>> =
+            layer_rts.iter().map(|rt| rt.shared.clone()).collect();
         let st2 = stats.clone();
-        // Last converted frame: re-sent when the screen is static so new viewers still get a keyframe.
-        type LastFrame = Arc<Mutex<Option<(Arc<SendCom<ID3D11Texture2D>>, i64)>>>;
-        let last: LastFrame = Arc::new(Mutex::new(None));
-        let last_ts = Arc::new(AtomicI64::new(0));
-        let last2 = last.clone();
-        let last_ts2 = last_ts.clone();
         let g = gpu.clone();
         let mut prio_set = false;
         let on_frame = Box::new(move |tex: &ID3D11Texture2D, t: i64| {
@@ -78,32 +297,62 @@ impl VideoPipeline {
             if desc.Width < 2 || desc.Height < 2 {
                 return;
             }
-            let mut c = conv.lock().unwrap();
-            if desc.Width != c.in_w || desc.Height != c.in_h {
-                match Converter::new(&g, desc.Width, desc.Height, out_w, out_h, fps) {
-                    Ok(n) => *c = n,
-                    Err(e) => {
-                        eprintln!("[pipeline] resize falhou: {e:#}");
-                        return;
+            for rt in &mut layer_rts {
+                // Cadence gate before any GPU work: the low layer converts
+                // and encodes only the frames its cadence accepts.
+                let accepted = rt.shared.lock().unwrap().cadence.accept(t);
+                if !accepted {
+                    continue;
+                }
+                if desc.Width != rt.converter.in_w || desc.Height != rt.converter.in_h {
+                    match Converter::new(
+                        &g,
+                        desc.Width,
+                        desc.Height,
+                        rt.spec.width(),
+                        rt.spec.height(),
+                        fps,
+                    ) {
+                        Ok(n) => rt.converter = n,
+                        Err(e) => {
+                            eprintln!("[pipeline] resize falhou: {e:#}");
+                            continue;
+                        }
                     }
                 }
-            }
-            match c.convert(tex) {
-                Ok(Some(nv12)) => {
-                    last_ts2.store(t, Relaxed);
-                    *last2.lock().unwrap() = Some((nv12.clone(), t));
-                    enc2.push(nv12, t);
+                match rt.converter.convert(tex) {
+                    Ok(Some(nv12)) => {
+                        let frame = if let Some(staging) = &rt.staging {
+                            match readback_nv12(
+                                &g,
+                                &staging.0,
+                                &nv12.0,
+                                rt.spec.width(),
+                                rt.spec.height(),
+                            ) {
+                                Some(bytes) => ConvertedFrame::Sys(bytes),
+                                None => {
+                                    eprintln!("[pipeline] readback NV12 falhou");
+                                    continue;
+                                }
+                            }
+                        } else {
+                            ConvertedFrame::Gpu(nv12)
+                        };
+                        rt.shared.lock().unwrap().last = Some((frame.clone(), t));
+                        push_converted(&rt.encoder, &frame, t);
+                    }
+                    Ok(None) => {
+                        // Every ring texture is still in use by the encoder: drop without overwriting.
+                        rt.encoder.dropped.fetch_add(1, Relaxed);
+                    }
+                    Err(e) => eprintln!("[pipeline] convert: {e:#}"),
                 }
-                Ok(None) => {
-                    // Every ring texture is still in use by the encoder: drop without overwriting.
-                    enc2.dropped.fetch_add(1, Relaxed);
-                }
-                Err(e) => eprintln!("[pipeline] convert: {e:#}"),
             }
         });
         let capture = Capture::start(&gpu, src, fps, cursor, on_frame)?;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (stop2, enc3) = (stop.clone(), encoder.clone());
+        let (stop2, encoders_hb) = (stop.clone(), encoders.clone());
         let heartbeat = std::thread::Builder::new()
             .name("instscreen-heartbeat".into())
             .spawn(move || {
@@ -113,18 +362,27 @@ impl VideoPipeline {
                     if stop2.load(Relaxed) {
                         break;
                     }
-                    let lt = last_ts.load(Relaxed);
                     let now = crate::rtc::qpc_now_100ns();
-                    if !heartbeat_due(lt, now) {
-                        continue;
-                    }
-                    let mut g = last.lock().unwrap();
-                    if let Some((tex, t)) = g.as_mut()
-                        && heartbeat_due(*t, now)
-                    {
-                        *t = now;
-                        last_ts.store(now, Relaxed);
-                        enc3.push(tex.clone(), now);
+                    for (shared, enc) in shared_layers.iter().zip(encoders_hb.iter()) {
+                        let frame = {
+                            let mut sh = shared.lock().unwrap();
+                            let due = sh
+                                .last
+                                .as_ref()
+                                .is_some_and(|(_, t)| heartbeat_due(*t, now))
+                                && sh.cadence.accept(now);
+                            if due {
+                                sh.last.as_mut().map(|(frame, t)| {
+                                    *t = now;
+                                    frame.clone()
+                                })
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(frame) = frame {
+                            push_converted(enc, &frame, now);
+                        }
                     }
                 }
             })?;
@@ -133,6 +391,9 @@ impl VideoPipeline {
             heartbeat: Some(heartbeat),
             stop,
             encoder,
+            encoders,
+            shared_sink,
+            encoder_state,
             stats,
             out_w,
             out_h,
@@ -152,6 +413,34 @@ impl VideoPipeline {
     }
 
     pub fn dropped(&self) -> u64 {
-        self.encoder.dropped.load(Relaxed)
+        self.encoders.iter().map(|e| e.dropped.load(Relaxed)).sum()
+    }
+
+    /// Keyframe request for every effective layer (each encoder coalesces
+    /// its own requests in its IDR gate, at most one IDR/s per layer).
+    pub fn force_keyframe(&self) {
+        for enc in &self.encoders {
+            enc.force_keyframe();
+        }
+    }
+
+    /// Arm a runtime switch of the session's sending gate to `target`,
+    /// serialized with AU delivery on the shared-sink lock: the switch
+    /// becomes pending only when no AU is between its production check
+    /// and the gate's consumption, and it then completes only at the
+    /// first decodable AU of the new layer. (Windows encoders have no
+    /// runtime fallback today; the twin keeps the same API and the same
+    /// serialization boundary as Linux.)
+    pub fn arm_usable_switch(&self, gate: &UsableLayer, target: Layer) {
+        match self.shared_sink.lock() {
+            Ok(_cb) => gate.request_switch(target),
+            Err(_) => gate.request_switch(target),
+        }
+    }
+
+    /// Session rate control, applied to the usable layer (clamped inside
+    /// the encoder to that layer's configured ceiling).
+    pub fn set_bitrate(&self, bps: u32) {
+        self.encoder.set_bitrate(bps);
     }
 }

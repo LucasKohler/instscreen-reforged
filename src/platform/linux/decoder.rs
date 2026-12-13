@@ -769,6 +769,7 @@ mod tests {
                     height: h,
                     fps: 60,
                     bitrate: 8_000_000,
+                    layer: crate::media::encoder::Layer::High,
                 },
                 move |f| {
                     let _ = tx.send(f);
@@ -1029,6 +1030,7 @@ mod tests {
                 height: BH,
                 fps: BFPS,
                 bitrate: 2_000_000,
+                layer: crate::media::encoder::Layer::High,
             },
             move |f| {
                 let _ = tx.send(f);

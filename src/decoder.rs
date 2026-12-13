@@ -1148,6 +1148,7 @@ mod tests {
                 height: h,
                 fps: 30,
                 bitrate: 2_000_000,
+                layer: crate::media::encoder::Layer::High,
             },
             move |f| {
                 let _ = tx.send(f.data.to_vec());

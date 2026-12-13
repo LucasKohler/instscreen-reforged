@@ -21,7 +21,8 @@ use crate::gst::{Frame, gst_init};
 use crate::media::h264::{is_constrained_baseline, is_high_profile, parse_sps_profile};
 use crate::media::venc::{
     Availability, BITRATE_GATE_MS, BitrateGate, I420, Override, PtsMap, backend_chain,
-    effective_backend, nv12_to_i420, select_backend, va_launch_string, va_vbv_buffer_kbit,
+    effective_backend, nv12_to_i420, nv12_to_i420_scaled, select_backend, va_launch_string,
+    va_vbv_buffer_kbit,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use gstreamer as gst;
@@ -35,7 +36,8 @@ use openh264::encoder::{
 };
 use std::ffi::c_void;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release,
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed,
+    Ordering::Release,
 };
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -69,6 +71,13 @@ pub struct Encoder {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     backend: Backend,
+    /// Bitrate ceiling of the config the worker encodes at *now*:
+    /// lowered to the software-low cap when VA-API gives up, so session
+    /// rate control can never push the fallback past its ceiling.
+    max_bitrate: Arc<AtomicU32>,
+    /// Output shape the worker encodes at *now* (shared with the
+    /// worker, which rewrites it on a runtime fallback).
+    effective: Arc<Mutex<LayerSpec>>,
     /// Raised by the worker when a VA-API encoder fell back to OpenH264 at runtime. `name` keeps
     /// the engine chosen at start (API parity with Windows); `backend()` and `display_name()`
     /// report the live one.
@@ -96,6 +105,9 @@ fn probe_availability() -> Availability {
 }
 
 impl Encoder {
+    // API parity with the Windows twin; the Linux pipeline starts layers
+    // via `start_with_input` and tests via `start_with`.
+    #[allow(dead_code)]
     pub fn start(
         _gpu: &Gpu,
         cfg: EncoderConfig,
@@ -105,9 +117,27 @@ impl Encoder {
     }
 
     /// Like [`Encoder::start`] with an explicit backend override (tests, smoke runs).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn start_with(
         ov: Override,
         cfg: EncoderConfig,
+        on_output: impl FnMut(EncodedFrame) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_with_input(ov, cfg, None, false, on_output)
+    }
+
+    /// `start_with` plus an input-size hint for pipelines that derive a
+    /// scaled-down layer from capture-sized frames: when `input_size`
+    /// differs from the encoder's output size, the VA launch inserts a
+    /// scale segment (`vapostproc` for VA-memory input, `videoscale`
+    /// otherwise -- `input_va`) and the software engine scales NV12 in
+    /// `nv12_to_i420_scaled`. Through the normal `start_with` the input
+    /// is assumed to already match the output size.
+    pub(crate) fn start_with_input(
+        ov: Override,
+        cfg: EncoderConfig,
+        input_size: Option<(u32, u32)>,
+        input_va: bool,
         on_output: impl FnMut(EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
         if cfg.width < 2
@@ -125,10 +155,20 @@ impl Encoder {
         let idr_t0 = Instant::now();
         let mut init = Init::Soft;
         let mut backend = Backend::OpenH264;
+        let scale_hint = input_size
+            .filter(|&(w, h)| (w, h) != (cfg.width, cfg.height))
+            .map(|(w, h)| (w, h, input_va));
         for b in backend_chain(ov, probe_availability()) {
             match b {
                 Backend::VaApi { element } => {
-                    match VaEngine::new(element, &cfg, out.clone(), idr_gate.clone(), idr_t0) {
+                    match VaEngine::new(
+                        element,
+                        &cfg,
+                        out.clone(),
+                        idr_gate.clone(),
+                        idr_t0,
+                        scale_hint,
+                    ) {
                         Ok(e) => {
                             init = Init::Va(Box::new(e));
                             backend = b;
@@ -140,6 +180,22 @@ impl Encoder {
                 Backend::OpenH264 => break,
             }
         }
+        // No hardware encoder was obtained (VA elements absent — forced
+        // Vaapi — or every VA init really refused after the probe said
+        // present): the software engine must not inherit a high config.
+        // It encodes the capped software-low config instead (≤720p30,
+        // tagged Low); the pipeline additionally detects the OpenH264
+        // backend and restarts as the sole software layer so capture
+        // sizing and heartbeat cadence match. An explicit Software
+        // override keeps the caller's config untouched (tests/fixtures
+        // that encode synthetic high modes on purpose).
+        let cfg = if backend == Backend::OpenH264 && ov != Override::Software {
+            software_fallback_config(cfg, cfg.bitrate)
+        } else {
+            cfg
+        };
+        let effective = Arc::new(Mutex::new(LayerSpec::new(cfg.layer, cfg)));
+        let max_bitrate = Arc::new(AtomicU32::new(cfg.bitrate.max(1)));
 
         let (tx, rx) = channel::<Msg>();
         let queued = Arc::new(AtomicUsize::new(0));
@@ -155,6 +211,8 @@ impl Encoder {
             has_pending: has_pending.clone(),
             stop: stop.clone(),
             soft: soft.clone(),
+            effective: effective.clone(),
+            max_bitrate: max_bitrate.clone(),
             out,
             idr: idr_gate,
             idr_t0,
@@ -171,6 +229,8 @@ impl Encoder {
             stop,
             thread: Some(thread),
             backend,
+            max_bitrate,
+            effective,
             soft,
             name: backend.display_name(),
             dropped: Default::default(),
@@ -187,6 +247,30 @@ impl Encoder {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn display_name(&self) -> String {
         self.backend().display_name()
+    }
+
+    /// Engine class actually producing this encoder's frames (API
+    /// parity with the Windows twin): VA-API until it gives up, then
+    /// software.
+    pub fn kind(&self) -> EncoderKind {
+        match self.backend() {
+            Backend::VaApi { .. } => EncoderKind::Hardware,
+            Backend::OpenH264 => EncoderKind::Software,
+        }
+    }
+
+    /// Shape this encoder encodes at now (API parity with the Windows
+    /// twin): the start config until a runtime fallback rewrites it to
+    /// the capped software-low config.
+    pub fn effective_info(&self) -> LayerInfo {
+        let spec = self.effective.lock().unwrap_or_else(|p| p.into_inner());
+        LayerInfo::from(*spec)
+    }
+
+    /// Output layer this encoder currently produces (API parity).
+    #[allow(dead_code)]
+    pub fn layer(&self) -> Layer {
+        self.effective_info().layer
     }
 
     /// True once a VA-API encoder gave up and the worker switched to OpenH264: the capture then
@@ -210,9 +294,12 @@ impl Encoder {
         }
     }
 
+    /// Session rate control for this layer, clamped to its configured
+    /// ceiling (the hub target derives from the possibly higher preset;
+    /// a capped low/software layer must never exceed its own rate).
     pub fn set_bitrate(&self, bps: u32) {
         if let Ok(mut p) = self.pending.lock() {
-            p.bitrate = Some(bps);
+            p.bitrate = Some(bps.min(self.max_bitrate.load(Relaxed).max(1)));
             self.has_pending.store(true, Release);
         }
     }
@@ -259,12 +346,33 @@ struct Worker {
     has_pending: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     soft: Arc<AtomicBool>,
+    effective: Arc<Mutex<LayerSpec>>,
+    max_bitrate: Arc<AtomicU32>,
     out: Output,
     idr: Arc<Mutex<IdrGate>>,
     idr_t0: Instant,
 }
 
 impl Worker {
+    /// VA-API gave up (`poll_error`/stalled): switch this encoder to
+    /// the capped software-low config at the current rate — never a
+    /// software engine at the high config. Publishes the new effective
+    /// shape and bitrate ceiling *before* raising `soft`, so any
+    /// observer that sees the fallback also sees the low shape.
+    /// Returns the fallback config for the caller to build the engine.
+    fn adopt_software_fallback(&self, cur_bps: u32) -> EncoderConfig {
+        let fb = software_fallback_config(self.cfg, cur_bps);
+        if let Ok(mut eff) = self.effective.lock() {
+            *eff = LayerSpec::new(fb.layer, fb);
+        }
+        self.max_bitrate.store(fb.bitrate.max(1), Release);
+        if let Ok(mut g) = self.idr.lock() {
+            g.request();
+        }
+        self.soft.store(true, Release);
+        fb
+    }
+
     fn run(self, init: Init) {
         crate::prio::below_normal("Capture");
         let cfg = self.cfg;
@@ -280,6 +388,15 @@ impl Worker {
             Engine::Soft(_) => 0,
         });
         let mut cur_bps = cfg.bitrate;
+        // Config the live engine encodes at: starts as `cfg`, becomes the
+        // capped software-low config after a runtime fallback (bitrate
+        // requests queued before the switch are clamped to it below).
+        let mut eff_cfg = cfg;
+        // After a fallback to a lower fps, decimate pushed frames to the
+        // new cadence on the shared capture clock (timestamps of the
+        // frames that are encoded are preserved exactly); the bounded
+        // queue (2) and heartbeat pushes are untouched.
+        let mut fb_cadence: Option<crate::media::pipeline::Cadence> = None;
         loop {
             let msg = match self.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(m) => Some(m),
@@ -305,16 +422,17 @@ impl Worker {
             if let Engine::Va(va) = &mut engine
                 && let Some(err) = va.poll_error()
             {
-                eprintln!("[encoder] erro no pipeline VA-API: {err}; usando OpenH264");
-                engine = Engine::Soft(Box::new(SoftEngine::new(&EncoderConfig {
-                    bitrate: cur_bps,
-                    ..cfg
-                })));
-                gate.set_interval(0);
-                if let Ok(mut g) = self.idr.lock() {
-                    g.request();
+                eprintln!(
+                    "[encoder] erro no pipeline VA-API: {err}; usando OpenH264 (baixa até 720p30)"
+                );
+                let fb = self.adopt_software_fallback(cur_bps);
+                engine = Engine::Soft(Box::new(SoftEngine::new(&fb)));
+                eff_cfg = fb;
+                cur_bps = fb.bitrate;
+                if fb.fps < cfg.fps {
+                    fb_cadence = Some(crate::media::pipeline::Cadence::new(fb.fps));
                 }
-                self.soft.store(true, Relaxed);
+                gate.set_interval(0);
             }
             let (frame, ct) = match msg {
                 Some(Msg::Stop) => break,
@@ -324,12 +442,21 @@ impl Worker {
                 }
                 None => continue,
             };
+            if let Some(cad) = &mut fb_cadence
+                && !cad.accept(ct)
+            {
+                continue;
+            }
             let now_ms = self.idr_t0.elapsed().as_millis() as u64;
             // IDR approval happens before the bitrate gate: on VA a
             // bitrate change can emit its own IDR, so it may only use the
             // bypass when the IDR gate approved a force for this frame.
             let force_idr = self.idr.lock().map(|mut g| g.poll(now_ms)).unwrap_or(false);
             if let Some(bps) = gate.poll(now_ms, force_idr) {
+                // Clamp to the live config's ceiling: a request queued just
+                // before a runtime fallback must not push the software low
+                // past its cap.
+                let bps = bps.min(eff_cfg.bitrate.max(1));
                 cur_bps = bps;
                 match &mut engine {
                     Engine::Va(va) => va.set_bitrate(bps),
@@ -352,16 +479,15 @@ impl Worker {
                         eprintln!("[encoder] push VA-API: {e:#}");
                     }
                     if va.stalled() {
-                        eprintln!("[encoder] VA-API sem saída; usando OpenH264");
-                        engine = Engine::Soft(Box::new(SoftEngine::new(&EncoderConfig {
-                            bitrate: cur_bps,
-                            ..cfg
-                        })));
-                        gate.set_interval(0);
-                        if let Ok(mut g) = self.idr.lock() {
-                            g.request();
+                        eprintln!("[encoder] VA-API sem saída; usando OpenH264 (baixa até 720p30)");
+                        let fb = self.adopt_software_fallback(cur_bps);
+                        engine = Engine::Soft(Box::new(SoftEngine::new(&fb)));
+                        eff_cfg = fb;
+                        cur_bps = fb.bitrate;
+                        if fb.fps < cfg.fps {
+                            fb_cadence = Some(crate::media::pipeline::Cadence::new(fb.fps));
                         }
-                        self.soft.store(true, Relaxed);
+                        gate.set_interval(0);
                     }
                 }
                 Engine::Soft(s) => match s.encode(&frame, ct) {
@@ -433,12 +559,14 @@ impl VaEngine {
         out: Output,
         idr: Arc<Mutex<IdrGate>>,
         idr_t0: Instant,
+        scale: Option<(u32, u32, bool)>,
     ) -> Result<Self> {
         let desc = va_launch_string(
             element,
             (cfg.bitrate / 1000).max(1),
             cfg.fps.max(1),
             level_4_2_fits(cfg.width, cfg.height, cfg.fps.max(1)),
+            scale,
         );
         let pipeline = gst::parse::launch(&desc)
             .map_err(|e| anyhow!("pipeline {element}: {e}"))?
@@ -469,6 +597,7 @@ impl VaEngine {
         let map = Arc::new(Mutex::new(PtsMap::<Instant>::new(64)));
         let produced = Arc::new(AtomicU64::new(0));
         let (map2, produced2, idr2) = (map.clone(), produced.clone(), idr.clone());
+        let layer = cfg.layer;
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
@@ -514,6 +643,7 @@ impl VaEngine {
                             capture_time,
                             keyframe,
                             encode_ms: t_in.elapsed().as_secs_f32() * 1000.0,
+                            layer,
                         },
                     );
                     Ok(gst::FlowSuccess::Ok)
@@ -658,6 +788,12 @@ struct SoftEngine {
     enc: Option<OhEncoder>,
     bitrate: u32,
     fps: u32,
+    /// Output size this engine encodes at: frames arriving larger (the
+    /// capture-sized input of a scaled-down layer) are scaled into it
+    /// during the NV12 -> I420 conversion.
+    w: usize,
+    h: usize,
+    layer: Layer,
     i420: I420,
     key_pending: bool,
 }
@@ -668,6 +804,9 @@ impl SoftEngine {
             enc: None,
             bitrate: cfg.bitrate,
             fps: cfg.fps.max(1),
+            w: cfg.width as usize,
+            h: cfg.height as usize,
+            layer: cfg.layer,
             i420: I420::default(),
             key_pending: false,
         }
@@ -750,16 +889,18 @@ impl SoftEngine {
             );
             let y = vf.plane_data(0).map_err(|e| anyhow!("plano Y: {e}"))?;
             let uv = vf.plane_data(1).map_err(|e| anyhow!("plano UV: {e}"))?;
-            if !nv12_to_i420(
-                frame.info.width() as usize,
-                frame.info.height() as usize,
-                y,
-                ys,
-                uv,
-                uvs,
-                &mut self.i420,
-            ) {
-                bail!("frame NV12 inválido");
+            let (fw, fh) = (frame.info.width() as usize, frame.info.height() as usize);
+            let ok = if (fw, fh) == (self.w, self.h) {
+                nv12_to_i420(fw, fh, y, ys, uv, uvs, &mut self.i420)
+            } else {
+                nv12_to_i420_scaled(fw, fh, y, ys, uv, uvs, self.w, self.h, &mut self.i420)
+            };
+            if !ok {
+                bail!(
+                    "frame NV12 inválido para {}x{} (veio {fw}x{fh})",
+                    self.w,
+                    self.h
+                );
             }
         }
         if self.enc.is_none() {
@@ -787,6 +928,7 @@ impl SoftEngine {
             capture_time: ct,
             keyframe: matches!(ft, FrameType::IDR),
             encode_ms: t0.elapsed().as_secs_f32() * 1000.0,
+            layer: self.layer,
         }))
     }
 }
@@ -812,6 +954,7 @@ mod tests {
             height: h,
             fps: 60,
             bitrate,
+            layer: Layer::High,
         }
     }
 
@@ -870,6 +1013,7 @@ mod tests {
             let f = next(&rx);
             // Clock domain: output carries exactly the capture time we pushed.
             assert_eq!(f.capture_time, ct);
+            assert_eq!(f.layer, Layer::High);
             if i == 0 {
                 assert!(f.keyframe, "first frame must be an IDR");
                 let (p, c, l) = parse_sps_profile(&f.data).expect("SPS in first AU");
@@ -893,6 +1037,131 @@ mod tests {
         assert!(keys >= 1);
         assert_eq!(decoded, 10);
         assert_eq!(enc.dropped.load(Relaxed), 0);
+    }
+
+    /// Baixa de software alimentada com quadros da captura em tamanho maior:
+    /// o SoftEngine escala NV12->I420 para o tamanho da camada e o AU sai
+    /// 640x360 com a camada Low carimbada e o capture_time intacto.
+    #[test]
+    fn openh264_scales_capture_frames_down_to_low_layer() {
+        gst_init().expect("gst init");
+        let (tx, rx) = mpsc::channel();
+        let low_cfg = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate: 1_500_000,
+            layer: Layer::Low,
+        };
+        let enc = Encoder::start_with(Override::Software, low_cfg, move |f| {
+            let _ = tx.send(f);
+        })
+        .expect("start low");
+        assert_eq!(enc.backend(), Backend::OpenH264);
+        let mut dec =
+            Decoder::with_override(crate::media::vdec::DecOverride::OpenH264).expect("decoder");
+        for i in 0..6u32 {
+            let ct = BASE + i as i64 * STEP;
+            enc.push(synth(1280, 720, i), ct);
+            let f = next(&rx);
+            assert_eq!(f.capture_time, ct);
+            assert_eq!(f.layer, Layer::Low);
+            let mut pics = 0;
+            dec.decode(&f.data, |pic| {
+                pics += 1;
+                assert_eq!((pic.w, pic.h), (640, 360), "baixa sai no tamanho dela");
+            })
+            .expect("decode");
+            assert_eq!(pics, 1);
+        }
+    }
+
+    /// 1.1 ponta a ponta no nível do encoder: a MESMA captura (mesmos
+    /// frames, mesmos capture_time) alimenta dois encoders independentes
+    /// -- alta 640x360@60 e baixa 320x180@30 com cadência dizimando -- e
+    /// cada saída carrega sua camada, o timestamp comum e o seu tamanho.
+    /// (O OpenH264 real faz os dois papéis aqui: backend sintético/forçado,
+    /// sem VA; a escala 640->320 é a mesma que o pipeline faz na baixa.)
+    #[test]
+    fn two_layers_from_same_capture_keep_clock_and_cadence() {
+        use crate::media::pipeline::Cadence;
+        gst_init().expect("gst init");
+        let (tx_h, rx_h) = mpsc::channel();
+        let (tx_l, rx_l) = mpsc::channel();
+        let hi = Encoder::start_with(Override::Software, cfg(640, 360, 4_000_000), move |f| {
+            let _ = tx_h.send(f);
+        })
+        .expect("start high");
+        let lo_cfg = EncoderConfig {
+            width: 320,
+            height: 180,
+            fps: 30,
+            // Preset rate of the low layer: high enough that OpenH264's
+            // frame skipping never eats an AU this test waits for.
+            bitrate: 2_500_000,
+            layer: Layer::Low,
+        };
+        let lo = Encoder::start_with(Override::Software, lo_cfg, move |f| {
+            let _ = tx_l.send(f);
+        })
+        .expect("start low");
+
+        let mut cadence = Cadence::new(30);
+        let mut hi_ts: Vec<i64> = Vec::new();
+        let mut lo_ts: Vec<i64> = Vec::new();
+        let mut dec_hi = Decoder::with_override(crate::media::vdec::DecOverride::OpenH264)
+            .expect("decoder high");
+        let mut dec_lo =
+            Decoder::with_override(crate::media::vdec::DecOverride::OpenH264).expect("decoder low");
+        for i in 0..60u32 {
+            let ct = BASE + i as i64 * STEP;
+            let frame = synth(640, 360, i);
+            hi.push(frame.clone(), ct);
+            let hf = next(&rx_h);
+            assert_eq!(hf.layer, Layer::High);
+            assert_eq!(hf.capture_time, ct);
+            hi_ts.push(ct);
+            if i == 0 {
+                let mut pics = 0;
+                dec_hi
+                    .decode(&hf.data, |pic| {
+                        pics += 1;
+                        assert_eq!((pic.w, pic.h), (640, 360));
+                    })
+                    .expect("decode high");
+                assert_eq!(pics, 1);
+            }
+            if cadence.accept(ct) {
+                lo.push(frame, ct);
+                let lf = next(&rx_l);
+                assert_eq!(lf.layer, Layer::Low);
+                // Mesmo relógio: o AU da baixa nasce do mesmo quadro da alta.
+                assert_eq!(lf.capture_time, ct);
+                lo_ts.push(ct);
+                if lo_ts.len() == 1 {
+                    assert!(lf.keyframe);
+                    let mut pics = 0;
+                    dec_lo
+                        .decode(&lf.data, |pic| {
+                            pics += 1;
+                            assert_eq!((pic.w, pic.h), (320, 180));
+                        })
+                        .expect("decode low");
+                    assert_eq!(pics, 1);
+                }
+            }
+        }
+        assert_eq!(hi_ts.len(), 60);
+        assert!(
+            (28..31).contains(&lo_ts.len()),
+            "baixa a ~30 fps de 60: {}",
+            lo_ts.len()
+        );
+        assert!(
+            lo_ts.iter().all(|t| hi_ts.contains(t)),
+            "timestamps da baixa ⊆ alta"
+        );
+        assert!(lo_ts.windows(2).all(|w| w[1] > w[0]));
     }
 
     /// O caminho real do fallback OpenH264 não tem knob de nível: a biblioteca
@@ -989,6 +1258,100 @@ mod tests {
         // Whatever the machine has, a probe never panics and names a coherent backend.
         let b = probe_backend();
         assert!(b.display_name().contains("H.264") || b == Backend::OpenH264);
+    }
+
+    /// Transição em runtime (sem GPU): adotar o fallback publica a forma
+    /// baixa capada (≤720p30, teto de bitrate rebaixado) antes de levantar
+    /// `soft` — nunca um OpenH264 na config alta.
+    #[test]
+    fn adopt_software_fallback_caps_shape_and_ceiling() {
+        gst_init().expect("gst init");
+        let hi = cfg(1920, 1080, 9_000_000);
+        let effective = Arc::new(Mutex::new(LayerSpec::new(Layer::High, hi)));
+        let max_bitrate = Arc::new(AtomicU32::new(9_000_000));
+        let soft = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = channel::<Msg>();
+        let out: Output = Arc::new(Mutex::new(
+            Box::new(|_| {}) as Box<dyn FnMut(EncodedFrame) + Send>
+        ));
+        let worker = Worker {
+            cfg: hi,
+            rx,
+            queued: Arc::new(AtomicUsize::new(0)),
+            pending: Arc::new(Mutex::new(Pending::default())),
+            has_pending: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            soft: soft.clone(),
+            effective: effective.clone(),
+            max_bitrate: max_bitrate.clone(),
+            out,
+            idr: Arc::new(Mutex::new(IdrGate::new())),
+            idr_t0: Instant::now(),
+        };
+        let fb = worker.adopt_software_fallback(9_000_000);
+        assert_eq!((fb.width, fb.height, fb.fps), (1280, 720, 30));
+        assert_eq!(fb.bitrate, 2_500_000);
+        assert_eq!(fb.layer, Layer::Low);
+        assert!(soft.load(Acquire));
+        assert_eq!(max_bitrate.load(Relaxed), 2_500_000, "teto acompanhou");
+        let eff = effective.lock().unwrap();
+        assert_eq!(eff.layer, Layer::Low);
+        assert_eq!((eff.width(), eff.height(), eff.fps()), (1280, 720, 30));
+        drop(eff);
+        // Taxa atual abaixo do teto é preservada, nunca ampliada.
+        assert_eq!(worker.adopt_software_fallback(1_000_000).bitrate, 1_000_000);
+    }
+
+    /// Recusa de VA no startup depois do probe (determinística sem VA:
+    /// Vaapi forçado sem elementos cai para OpenH264) — o encoder sai
+    /// como baixa de software capada, nunca como alta em software.
+    /// Com VA presente o backend é VA e o teste pula (va_smoke cobre).
+    #[test]
+    fn vaapi_without_va_caps_to_software_low_instead_of_high() {
+        gst_init().expect("gst init");
+        let (tx, rx) = mpsc::channel();
+        let enc = Encoder::start_with(
+            Override::Vaapi,
+            EncoderConfig {
+                width: 640,
+                height: 360,
+                fps: 60,
+                bitrate: 9_000_000,
+                layer: Layer::High,
+            },
+            move |f| {
+                let _ = tx.send(f);
+            },
+        )
+        .expect("start");
+        if enc.backend() != Backend::OpenH264 {
+            eprintln!("VA presente: caminho VA coberto pelos va_smoke");
+            return;
+        }
+        assert_eq!(enc.kind(), EncoderKind::Software);
+        let info = enc.effective_info();
+        assert_eq!(info.layer, Layer::Low);
+        assert_eq!((info.width, info.height, info.fps), (640, 360, 30));
+        assert_eq!(info.bitrate, 2_500_000);
+        let mut dec =
+            Decoder::with_override(crate::media::vdec::DecOverride::OpenH264).expect("decoder");
+        for i in 0..4u32 {
+            let ct = BASE + i as i64 * STEP;
+            enc.push(synth(640, 360, i), ct);
+            let f = next(&rx);
+            assert_eq!(f.layer, Layer::Low);
+            assert_eq!(f.capture_time, ct, "timestamp preservado");
+            if i == 0 {
+                assert!(f.keyframe, "primeiro AU é IDR");
+            }
+            let mut pics = 0;
+            dec.decode(&f.data, |pic| {
+                pics += 1;
+                assert_eq!((pic.w, pic.h), (640, 360));
+            })
+            .expect("decode");
+            assert_eq!(pics, 1);
+        }
     }
 
     /// Live GPU test: the label follows the runtime fallback flag the worker raises.

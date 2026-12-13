@@ -197,9 +197,20 @@ fn bench(a: &Args) -> Result<()> {
     let gpu = Arc::new(gpu::Gpu::new()?);
     let mut file = std::io::BufWriter::new(std::fs::File::create(&out)?);
     let (tx, rx) = std::sync::mpsc::channel::<Arc<[u8]>>();
+    // Um arquivo .h264 só pode levar UM bitstream: grava apenas a camada
+    // utilizável (a outra é produzida para a 1.2, nunca intercalada aqui).
+    let usable = std::sync::Arc::new(crate::media::encoder::UsableLayer::new());
+    let usable2 = usable.clone();
     let pipe = VideoPipeline::start(gpu, &src, p, true, move |f| {
-        let _ = tx.send(f.data.clone());
+        if usable2.accepts(f.layer) {
+            let _ = tx.send(f.data.clone());
+        }
     })?;
+    usable.set(
+        pipe.encoder_state
+            .usable_layer()
+            .unwrap_or(crate::media::encoder::Layer::High),
+    );
     println!(
         "bench: {} -> {}x{}@{} {} kbps, encoder: {}, {}s -> {out}",
         src.label(),
@@ -219,6 +230,32 @@ fn bench(a: &Args) -> Result<()> {
         }
         if Instant::now() >= next {
             next += Duration::from_secs(1);
+            // Titular caiu em runtime (Linux: VA-API -> software baixa):
+            // encerrar o dump explicitamente em vez de seguir gravando.
+            // O arquivo fica com um único bitstream coerente (o da camada
+            // selecionada até aqui; o gate do sink já descarta os AUs da
+            // substituta/irmã) — nunca dois bitstreams intercalados nem
+            // uma troca de SPS no meio do arquivo.
+            let live = crate::media::encoder::EncoderState::from_runtimes(
+                &pipe
+                    .encoders
+                    .iter()
+                    .map(|e| crate::media::encoder::LayerRuntime {
+                        info: e.effective_info(),
+                        kind: e.kind(),
+                        name: e.display_name(),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            if live
+                .usable_layer()
+                .is_some_and(|layer| layer != usable.get())
+            {
+                println!(
+                    "titular caiu em runtime (camada utilizável mudou); encerrando o dump para manter um único bitstream"
+                );
+                break;
+            }
             let s = sampler.sample(&pipe.stats, pipe.dropped(), 0, p.kbps);
             println!(
                 "{:5.0}s cap {:5.1} enc {:5.1} fps | encode p50 {:.2} p99 {:.2} ms | {:6.0} kbps | cpu {:.2}% | ram {:.0} MB | drop {}",
