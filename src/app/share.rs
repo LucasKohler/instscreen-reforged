@@ -678,12 +678,8 @@ impl App {
                     let mut pick = None;
                     for (i, s) in self.sessions.iter().enumerate() {
                         let n = s.hub.peers().iter().filter(|p| p.connected).count();
-                        let label = format!(
-                            "Tela {} · {}×{} · {n} assistindo",
-                            i + 1,
-                            s.out_size.0,
-                            s.out_size.1
-                        );
+                        let (width, height) = s.out_size();
+                        let label = format!("Tela {} · {width}×{height} · {n} assistindo", i + 1);
                         if toggle(ui, i == self.cur, &label, 30.0).clicked() {
                             pick = Some(i);
                         }
@@ -717,7 +713,7 @@ impl App {
         let upload_kbps = *s.hub.upload_kbps.lock().unwrap();
         let max = *s.hub.max_peers.lock().unwrap();
         let started = s.started;
-        let size = s.out_size;
+        let size = s.out_size();
         let enc = s.encoder_label();
         egui::Panel::bottom("live-actions")
             .resizable(false)

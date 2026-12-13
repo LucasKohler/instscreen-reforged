@@ -65,7 +65,28 @@ impl Drop for VideoPipeline {
             h.thread().unpark();
             let _ = h.join();
         }
+        // Stop every layer's encoder thread (dropping its VA pipeline)
+        // now; the fields below (capture first, then the encoder
+        // `Arc`s) finish the teardown and each `Encoder::drop` joins.
+        for enc in &self.encoders {
+            enc.request_stop();
+        }
     }
+}
+
+/// A low sibling of a healthy high encoder is retired the moment either
+/// producer falls back: the high falling makes its own object the sole
+/// low producer (the sibling must never interleave), and the sibling
+/// falling alone leaves it encoding software from VA-memory frames the
+/// capture (kept on the healthy VA path) cannot feed it. The titular
+/// (`retire_when_soft == false`) is never retired this way — its
+/// fallback is the single-software-low path.
+fn layer_retired(
+    retire_when_soft: bool,
+    own_soft: &AtomicBool,
+    high_soft: Option<&AtomicBool>,
+) -> bool {
+    retire_when_soft && (own_soft.load(Acquire) || high_soft.is_some_and(|flag| flag.load(Acquire)))
 }
 
 type SharedSink = Arc<Mutex<Box<dyn FnMut(&EncodedFrame) + Send>>>;
@@ -76,10 +97,10 @@ type SharedSink = Arc<Mutex<Box<dyn FnMut(&EncodedFrame) + Send>>>;
 /// produces the low stream, so metrics follow the sent stream across
 /// the switch. Every other layer's access units still reach the
 /// shared sink tagged with theirs, except a low sibling suppressed
-/// once the high encoder has fallen back: that object becomes the
-/// sole low producer and the sibling's bitstream must never be
-/// interleaved into it (`suppress_if` is the high encoder's fallback
-/// flag).
+/// once either fallback flag in `suppress_if` is raised: the high
+/// encoder falling back makes that object the sole low producer (the
+/// sibling's bitstream must never be interleaved into it), and the
+/// sibling falling alone retires its layer (no emission).
 ///
 /// The suppression check runs *inside* the shared-sink lock, together
 /// with the delivery it guards, and the session arms its layer switch
@@ -95,12 +116,12 @@ fn encoder_sink(
     stats: Arc<Stats>,
     count_stats: bool,
     shared: &SharedSink,
-    suppress_if: Option<Arc<AtomicBool>>,
+    suppress_if: Vec<Arc<AtomicBool>>,
 ) -> impl FnMut(EncodedFrame) + Send + 'static {
     let shared = shared.clone();
     move |f| {
         if let Ok(mut cb) = shared.lock() {
-            if suppress_if.as_ref().is_some_and(|flag| flag.load(Acquire)) {
+            if suppress_if.iter().any(|flag| flag.load(Acquire)) {
                 return;
             }
             if count_stats {
@@ -202,7 +223,8 @@ impl VideoPipeline {
                 spec.cfg,
                 None,
                 false,
-                encoder_sink(stats.clone(), true, &shared_sink, None),
+                None,
+                encoder_sink(stats.clone(), true, &shared_sink, vec![]),
             )?;
             started.push((spec, Arc::new(enc)));
         } else {
@@ -215,7 +237,8 @@ impl VideoPipeline {
                 plan[0].cfg,
                 None,
                 false,
-                encoder_sink(stats.clone(), true, &shared_sink, None),
+                None,
+                encoder_sink(stats.clone(), true, &shared_sink, vec![]),
             );
             match first {
                 Ok(enc) if matches!(enc.backend(), Backend::VaApi { .. }) => {
@@ -227,21 +250,28 @@ impl VideoPipeline {
                     // software high). Once the high encoder falls back at
                     // runtime it becomes the sole low producer, so the
                     // sibling is suppressed from then on (feeding stops
-                    // in the capture/heartbeat paths, emission here).
+                    // in the capture/heartbeat paths, emission here). A
+                    // sibling falling alone at runtime is likewise
+                    // retired (feeding + emission, see `layer_retired`)
+                    // while the healthy high keeps the VA capture: its
+                    // own pre-created soft flag (shared with the encoder
+                    // worker) is part of the suppression set.
                     let high_soft = first.soft_flag();
                     for spec in &plan[1..] {
                         let input_size = ((spec.width(), spec.height()) != (cap_w, cap_h))
                             .then_some((cap_w, cap_h));
+                        let own_soft = Arc::new(AtomicBool::new(false));
                         let res = Encoder::start_with_input(
                             ov.unwrap_or_else(Override::from_env),
                             spec.cfg,
                             input_size,
                             true,
+                            Some(own_soft.clone()),
                             encoder_sink(
                                 stats.clone(),
                                 false,
                                 &shared_sink,
-                                Some(high_soft.clone()),
+                                vec![high_soft.clone(), own_soft],
                             ),
                         );
                         match res {
@@ -281,7 +311,8 @@ impl VideoPipeline {
                         spec.cfg,
                         None,
                         false,
-                        encoder_sink(stats.clone(), true, &shared_sink, None),
+                        None,
+                        encoder_sink(stats.clone(), true, &shared_sink, vec![]),
                     )?;
                     started.push((spec, Arc::new(enc)));
                 }
@@ -322,11 +353,14 @@ impl VideoPipeline {
         struct LayerRt {
             encoder: Arc<Encoder>,
             shared: Arc<Mutex<LayerShared>>,
-            /// Low sibling of a healthy high encoder: once the high
-            /// encoder falls back at runtime it becomes the sole low
-            /// producer, so feeding this layer stops (capture and
-            /// heartbeat both check the high fallback flag).
-            suppress_after_high_fallback: bool,
+            /// This encoder's own runtime-fallback flag (shared with its
+            /// worker; for a low sibling it is the pre-created flag its
+            /// sink suppression also read).
+            soft: Arc<AtomicBool>,
+            /// Low sibling of a healthy high encoder: retire this layer
+            /// when either fallback flag rises (see `layer_retired`) —
+            /// feeding stops in capture and heartbeat alike.
+            retire_when_soft: bool,
         }
         let has_high = started.iter().any(|(s, _)| s.layer == Layer::High);
         let layer_rts: Vec<LayerRt> = started
@@ -337,20 +371,21 @@ impl VideoPipeline {
                     last: None,
                     cadence: Cadence::new(spec.fps()),
                 })),
-                suppress_after_high_fallback: spec.layer == Layer::Low && has_high,
+                soft: enc.soft_flag(),
+                retire_when_soft: spec.layer == Layer::Low && has_high,
             })
             .collect();
         let high_soft = started
             .iter()
             .find(|(s, _)| s.layer == Layer::High)
-            .filter(|_| layer_rts.iter().any(|rt| rt.suppress_after_high_fallback))
+            .filter(|_| layer_rts.iter().any(|rt| rt.retire_when_soft))
             .map(|(_, e)| e.soft_flag());
         let shared_layers: Vec<Arc<Mutex<LayerShared>>> =
             layer_rts.iter().map(|rt| rt.shared.clone()).collect();
 
-        let suppress_hb: Vec<bool> = layer_rts
+        let suppress_hb: Vec<(bool, Arc<AtomicBool>)> = layer_rts
             .iter()
-            .map(|rt| rt.suppress_after_high_fallback)
+            .map(|rt| (rt.retire_when_soft, rt.soft.clone()))
             .collect();
         let high_soft_hb = high_soft.clone();
         let high_fell_back = high_soft.clone();
@@ -366,9 +401,7 @@ impl VideoPipeline {
                 return;
             }
             for rt in &layer_rts {
-                if rt.suppress_after_high_fallback
-                    && high_soft.as_ref().is_some_and(|flag| flag.load(Acquire))
-                {
+                if layer_retired(rt.retire_when_soft, &rt.soft, high_soft.as_deref()) {
                     continue;
                 }
                 let accepted = rt.shared.lock().unwrap().cadence.accept(t);
@@ -402,13 +435,12 @@ impl VideoPipeline {
                         break;
                     }
                     let now = crate::rtc::qpc_now_100ns();
-                    for ((shared, enc), suppress) in shared_layers
+                    for ((shared, enc), (retire, own_soft)) in shared_layers
                         .iter()
                         .zip(encoders_hb.iter())
                         .zip(suppress_hb.iter())
                     {
-                        if *suppress && high_soft_hb.as_ref().is_some_and(|flag| flag.load(Acquire))
-                        {
+                        if layer_retired(*retire, own_soft, high_soft_hb.as_deref()) {
                             continue;
                         }
                         let frame = {
@@ -647,7 +679,7 @@ mod tests {
             }
         }
         type Rec = Vec<(Layer, i64, bool)>;
-        let gate = Arc::new(UsableLayer::new()); // padrão High, como na sessão
+        let gate = Arc::new(UsableLayer::new()); // padrão selecionado High
         let fell_back = Arc::new(AtomicBool::new(false));
         let delivered: Arc<Mutex<Rec>> = Arc::new(Mutex::new(Vec::new()));
         let forwarded: Arc<Mutex<Rec>> = Arc::new(Mutex::new(Vec::new()));
@@ -681,8 +713,8 @@ mod tests {
             })))
         };
         let stats = Arc::new(Stats::default());
-        let mut titular = encoder_sink(stats.clone(), true, &shared, None);
-        let mut sister = encoder_sink(stats.clone(), false, &shared, Some(fell_back.clone()));
+        let mut titular = encoder_sink(stats.clone(), true, &shared, vec![]);
+        let mut sister = encoder_sink(stats.clone(), false, &shared, vec![fell_back.clone()]);
 
         // Caminho saudável: alta vai, irmã baixa chega ao sink mas o gate
         // (selecionando a alta) a descarta — nunca intercaladas.
@@ -704,7 +736,7 @@ mod tests {
             move || {
                 // A irmã em voo tem o próprio sink (a closure do sink da
                 // thread principal segue viva para as tentativas seguintes).
-                let mut sister = encoder_sink(stats, false, &shared, Some(fell_back));
+                let mut sister = encoder_sink(stats, false, &shared, vec![fell_back]);
                 sister(au(Layer::Low, true, IDR_SPS_PPS, 100));
             }
         });
@@ -761,6 +793,64 @@ mod tests {
                 (Layer::Low, 200, true),
                 (Layer::Low, 201, false)
             ]
+        );
+    }
+
+    /// Queda isolada da baixa VA com a alta saudável (R1): a captura VA
+    /// fica (a flag da titular nem sobe), mas a camada baixa é retirada
+    /// de verdade — `layer_retired` barra alimentação (captura +
+    /// heartbeat) e o sink suprime a emissão dos seus AUs; a alta segue
+    /// fluindo intacta e o fallback único da titular não é afetado.
+    #[test]
+    fn low_sibling_alone_fallback_retires_feeding_and_emission() {
+        let high_soft = AtomicBool::new(false);
+        let own_soft = AtomicBool::new(false);
+        // Saudável: nada retirado.
+        assert!(!layer_retired(true, &own_soft, Some(&high_soft)));
+        // Só a baixa caiu: retirada pela própria flag.
+        own_soft.store(true, Relaxed);
+        assert!(layer_retired(true, &own_soft, Some(&high_soft)));
+        // A titular nunca é retirada por este caminho (fallback único).
+        assert!(!layer_retired(false, &own_soft, Some(&high_soft)));
+        own_soft.store(false, Relaxed);
+        // Só a titular caiu: irmã retirada pela flag da alta.
+        high_soft.store(true, Relaxed);
+        assert!(layer_retired(true, &own_soft, Some(&high_soft)));
+        assert!(!layer_retired(false, &own_soft, Some(&high_soft)));
+
+        // Emissão: sink da baixa suprime após a própria queda; o da
+        // titular (sem flags) segue entregando.
+        let delivered: Arc<Mutex<Vec<(Layer, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let shared: SharedSink = {
+            let delivered = delivered.clone();
+            Arc::new(Mutex::new(Box::new(move |f: &EncodedFrame| {
+                delivered.lock().unwrap().push((f.layer, f.capture_time));
+            })))
+        };
+        let stats = Arc::new(Stats::default());
+        let own_flag = Arc::new(AtomicBool::new(false));
+        let mut titular = encoder_sink(stats.clone(), true, &shared, vec![]);
+        let mut sister = encoder_sink(stats.clone(), false, &shared, vec![own_flag.clone()]);
+        let au = |layer: Layer, ct: i64| EncodedFrame {
+            data: Arc::from(&[0u8, 0, 0, 1, 0x41, 9][..]),
+            capture_time: ct,
+            keyframe: false,
+            encode_ms: 0.0,
+            layer,
+        };
+        sister(au(Layer::Low, 10));
+        assert_eq!(*delivered.lock().unwrap(), vec![(Layer::Low, 10)]);
+        own_flag.store(true, Relaxed);
+        sister(au(Layer::Low, 11));
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![(Layer::Low, 10)],
+            "AU da baixa caída nem chega ao sink"
+        );
+        titular(au(Layer::High, 12));
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![(Layer::Low, 10), (Layer::High, 12)]
         );
     }
 }

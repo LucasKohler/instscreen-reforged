@@ -123,21 +123,26 @@ impl Encoder {
         cfg: EncoderConfig,
         on_output: impl FnMut(EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
-        Self::start_with_input(ov, cfg, None, false, on_output)
+        Self::start_with_input(ov, cfg, None, false, None, on_output)
     }
 
     /// `start_with` plus an input-size hint for pipelines that derive a
     /// scaled-down layer from capture-sized frames: when `input_size`
     /// differs from the encoder's output size, the VA launch inserts a
     /// scale segment (`vapostproc` for VA-memory input, `videoscale`
-    /// otherwise -- `input_va`) and the software engine scales NV12 in
+    /// otherwise -- `input_va`) scaling to this encoder's own output
+    /// size (`cfg`), and the software engine scales NV12 in
     /// `nv12_to_i420_scaled`. Through the normal `start_with` the input
-    /// is assumed to already match the output size.
+    /// is assumed to already match the output size. `soft` optionally
+    /// supplies the runtime-fallback flag the worker raises (the
+    /// pipeline pre-creates it for a low sibling so its sink/feeding
+    /// can retire the layer the moment this encoder falls alone).
     pub(crate) fn start_with_input(
         ov: Override,
         cfg: EncoderConfig,
         input_size: Option<(u32, u32)>,
         input_va: bool,
+        soft: Option<Arc<AtomicBool>>,
         on_output: impl FnMut(EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
         if cfg.width < 2
@@ -157,7 +162,7 @@ impl Encoder {
         let mut backend = Backend::OpenH264;
         let scale_hint = input_size
             .filter(|&(w, h)| (w, h) != (cfg.width, cfg.height))
-            .map(|(w, h)| (w, h, input_va));
+            .map(|(w, h)| (w, h, cfg.width, cfg.height, input_va));
         for b in backend_chain(ov, probe_availability()) {
             match b {
                 Backend::VaApi { element } => {
@@ -202,7 +207,7 @@ impl Encoder {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let has_pending = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let soft = Arc::new(AtomicBool::new(false));
+        let soft = soft.unwrap_or_default();
         let ctx = Worker {
             cfg,
             rx,
@@ -308,6 +313,17 @@ impl Encoder {
         if let Ok(mut p) = self.pending.lock() {
             p.keyframe = true;
             self.has_pending.store(true, Release);
+        }
+    }
+
+    /// Asks the worker thread to stop (dropping the VA pipeline) without
+    /// joining it: the pipeline's drop path signals every layer first,
+    /// then the last `Arc<Encoder>` drop joins. Idempotent; `Drop`
+    /// repeats the same signal before joining.
+    pub(crate) fn request_stop(&self) {
+        self.stop.store(true, Relaxed);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Msg::Stop);
         }
     }
 }
@@ -559,7 +575,7 @@ impl VaEngine {
         out: Output,
         idr: Arc<Mutex<IdrGate>>,
         idr_t0: Instant,
-        scale: Option<(u32, u32, bool)>,
+        scale: Option<(u32, u32, u32, u32, bool)>,
     ) -> Result<Self> {
         let desc = va_launch_string(
             element,

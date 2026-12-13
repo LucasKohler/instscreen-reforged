@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,26 @@ pub fn random_id(n: usize) -> String {
 
 type PreviewTx = Arc<Mutex<Option<SyncSender<(Arc<[u8]>, Option<i64>)>>>>;
 
+/// Builds the hub's keyframe callback over the layer encoders registered
+/// once the pipeline is up. The cell holds only `Weak<Encoder>`: this is
+/// the back-edge of the ownership graph (hub -> encoders, while each
+/// encoder thread's sink closure holds the hub forward), so a strong
+/// reference here would close an `Arc` cycle
+/// (Hub -> cell -> Encoder -> thread -> sink -> Hub) and leak both
+/// encoder threads/MFTs and the hub past `Session::drop`. Weak upgrade
+/// per request: a dropped encoder simply answers nothing.
+fn encoder_keyframe_callback(cell: Arc<OnceLock<Vec<Weak<Encoder>>>>) -> crate::rtc::KeyframeFn {
+    Arc::new(move || {
+        if let Some(encoders) = cell.get() {
+            for enc in encoders {
+                if let Some(enc) = enc.upgrade() {
+                    enc.force_keyframe();
+                }
+            }
+        }
+    })
+}
+
 /// Effective encoder state rebuilt from the live encoder objects: each
 /// encoder reports the shape it encodes at *now*, so a runtime
 /// VA-API -> OpenH264 fallback updates layers, warning and usable
@@ -131,17 +151,21 @@ pub struct Session {
     pub internet_link: Option<String>,
     pub started: Instant,
     pub encoder_name: String,
-    /// Live encoder objects (plan order): `encoder_state()` rebuilds
-    /// the effective state from their current shapes every call, so a
-    /// runtime fallback is reflected without locking the pipeline.
-    layer_encoders: Vec<Arc<Encoder>>,
+    /// Weak handles to the live encoder objects (plan order):
+    /// `encoder_state()` upgrades them per call to rebuild the effective
+    /// state from their current shapes, so a runtime fallback is
+    /// reflected without locking the pipeline. Weak, like the hub
+    /// callback's cell: the pipeline owns the encoders, and no strong
+    /// back-edge from the session may keep encoder threads alive past
+    /// teardown (see `encoder_keyframe_callback`).
+    layer_encoders: Vec<Weak<Encoder>>,
     /// Sending gate shared with the pipeline sink closure: stamps the
     /// usable layer at start and arms a switch to the software low
     /// layer when the control loop detects the runtime fallback.
     _usable_gate: Arc<UsableLayer>,
     /// Start-time snapshot, only a fallback if no encoder is registered.
     enc_state: EncoderState,
-    pub out_size: (u32, u32),
+    out_size: (u32, u32),
     pub last: Arc<Mutex<Snapshot>>,
     pub stopped: Arc<AtomicBool>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
@@ -190,22 +214,16 @@ impl Session {
         owner_connected: Option<Arc<Mutex<Vec<bool>>>>,
     ) -> Result<Self> {
         let timer = crate::prio::HighResTimer::acquire();
-        // Every effective layer's encoder (set once the pipeline is up): a
-        // viewer's PLI/FIR forces an IDR on all layers, each coalesced by
-        // its own gate (at most one IDR/s per layer).
-        let layer_encoders: Arc<OnceLock<Vec<Arc<Encoder>>>> = Arc::new(OnceLock::new());
-        let e2 = layer_encoders.clone();
+        // Every effective layer's encoder (set once the pipeline is up, as
+        // weak handles — see `encoder_keyframe_callback`): a viewer's
+        // PLI/FIR forces an IDR on all layers, each coalesced by its own
+        // gate (at most one IDR/s per layer).
+        let layer_encoders: Arc<OnceLock<Vec<Weak<Encoder>>>> = Arc::new(OnceLock::new());
         let hub = Hub::new(
             cfg.preset.kbps,
             cfg.upload_kbps,
             cfg.max_peers,
-            Arc::new(move || {
-                if let Some(encs) = e2.get() {
-                    for e in encs {
-                        e.force_keyframe();
-                    }
-                }
-            }),
+            encoder_keyframe_callback(layer_encoders.clone()),
         );
         let h2 = hub.clone();
         let preview = Arc::new(Mutex::new(None));
@@ -218,8 +236,11 @@ impl Session {
         // Layer gate for the current single-stream sender: only the usable
         // layer's access units reach the hub/preview (the other layer's
         // bitstream is produced and tagged for 1.2, never interleaved).
-        // Stamped with the pipeline's effective usable layer below.
-        let usable_gate = Arc::new(UsableLayer::new());
+        // Starts unselected — the pipeline is already feeding encoders
+        // before it returns the effective usable layer, so the gate must
+        // not guess `High` and discard a first decodable AU (see
+        // `select_initial` below).
+        let usable_gate = Arc::new(UsableLayer::new_unselected());
         let gate2 = usable_gate.clone();
         let pipeline = VideoPipeline::start(gpu, &cfg.source, cfg.preset, cfg.cursor, move |f| {
             if !gate2.accept_frame(f) {
@@ -241,11 +262,22 @@ impl Session {
             }
         })
         .context("falha ao iniciar captura/encoder")?;
-        let _ = layer_encoders.set(pipeline.encoders.clone());
-        usable_gate.set(pipeline.encoder_state.usable_layer().unwrap_or(Layer::High));
+        let _ = layer_encoders.set(
+            pipeline
+                .encoders
+                .iter()
+                .map(Arc::downgrade)
+                .collect::<Vec<_>>(),
+        );
+        usable_gate.select_initial(pipeline.encoder_state.usable_layer().unwrap_or(Layer::High));
+        // The first decodable AU may already have been dropped while the
+        // gate was unselected: force the next one so the stream starts
+        // decodable (IDR+SPS/PPS) instead of with reference-less P-frames.
+        pipeline.force_keyframe();
         let enc_state = pipeline.encoder_state.clone();
         let encoder_name = pipeline.encoder.name.clone();
-        let session_encoders = pipeline.encoders.clone();
+        let session_encoders: Vec<Weak<Encoder>> =
+            pipeline.encoders.iter().map(Arc::downgrade).collect();
         let out_size = (pipeline.out_w, pipeline.out_h);
 
         let audio = match crate::audio::AudioCapture::start(cfg.audio.clone(), hub.clone()) {
@@ -442,10 +474,15 @@ impl Session {
     /// the session then sends only the capped low layer, starting at
     /// its first decodable keyframe (see the control loop's switch).
     pub fn encoder_state(&self) -> EncoderState {
-        if self.layer_encoders.is_empty() {
+        let alive: Vec<Arc<Encoder>> = self
+            .layer_encoders
+            .iter()
+            .filter_map(|weak| weak.upgrade())
+            .collect();
+        if alive.is_empty() {
             self.enc_state.clone()
         } else {
-            state_from_encoders(&self.layer_encoders)
+            state_from_encoders(&alive)
         }
     }
 
@@ -454,6 +491,12 @@ impl Session {
     #[allow(dead_code)] // read by the 1.2 screen; pinned by the Linux session test today
     pub fn encoder_warning(&self) -> Option<&'static str> {
         self.encoder_state().warning()
+    }
+
+    pub fn out_size(&self) -> (u32, u32) {
+        self.encoder_state()
+            .usable_info()
+            .map_or(self.out_size, |layer| (layer.width, layer.height))
     }
 
     /// Label of the encoder in use (the usable stream's live name).
@@ -561,7 +604,7 @@ mod tests {
         assert!(!st.layers.is_empty(), "{st:?}");
         assert_eq!(st.name, label);
         let usable = st.usable_info().expect("usable layer");
-        assert_eq!((usable.width, usable.height), session.out_size);
+        assert_eq!((usable.width, usable.height), session.out_size());
         assert_eq!(st.software_fallback, session.encoder_warning().is_some());
         if st.software_fallback {
             assert_eq!(usable.height.min(720), usable.height);
@@ -653,5 +696,53 @@ mod room_rotation_tests {
         );
         let (code, resp) = ask("token-novo-sintetico");
         assert_eq!(code, 409, "current token must pass admission: {resp}");
+    }
+
+    // Regressão R1 (ciclo de propriedade): a aresta Hub -> encoders
+    // (callback de keyframe) é fraca. Com duas camadas reais de software
+    // cujos sinks seguram o hub (a aresta direta Encoder -> thread ->
+    // sink -> Hub), largar as referências externas tem de derrubar os
+    // dois encoders — com `Arc` na célula, o ciclo Hub<->Encoder
+    // reteria threads/MFTs até o fim do processo.
+    #[test]
+    fn hub_keyframe_callback_weak_cell_does_not_retain_two_encoders() {
+        let cell: Arc<OnceLock<Vec<Weak<Encoder>>>> = Arc::new(OnceLock::new());
+        let callback = encoder_keyframe_callback(cell.clone());
+        let hub = Hub::new(4000, 0, 5, callback.clone());
+        let make = |layer: Layer| -> Arc<Encoder> {
+            let hub_sink = hub.clone();
+            let cfg = crate::encoder::EncoderConfig {
+                width: 640,
+                height: 360,
+                fps: 30,
+                bitrate: 1_500_000,
+                layer,
+            };
+            let sink = move |f: crate::encoder::EncodedFrame| {
+                hub_sink.send_video(f.data.clone(), f.capture_time, f.keyframe);
+            };
+            #[cfg(windows)]
+            let enc = Encoder::start_software(cfg, sink).expect("software encoder");
+            #[cfg(target_os = "linux")]
+            let enc = Encoder::start_with(crate::media::venc::Override::Software, cfg, sink)
+                .expect("software encoder");
+            Arc::new(enc)
+        };
+        let encoders = vec![make(Layer::High), make(Layer::Low)];
+        let weaks: Vec<Weak<Encoder>> = encoders.iter().map(Arc::downgrade).collect();
+        let _ = cell.set(weaks.clone());
+        callback();
+        assert!(
+            weaks.iter().all(|w| w.upgrade().is_some()),
+            "encoders vivos com a célula populada"
+        );
+        drop(encoders);
+        drop(hub);
+        drop(cell);
+        drop(callback);
+        assert!(
+            weaks.iter().all(|w| w.upgrade().is_none()),
+            "ciclo Hub<->encoders reteria os dois encoders"
+        );
     }
 }

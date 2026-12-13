@@ -199,18 +199,22 @@ fn bench(a: &Args) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel::<Arc<[u8]>>();
     // Um arquivo .h264 só pode levar UM bitstream: grava apenas a camada
     // utilizável (a outra é produzida para a 1.2, nunca intercalada aqui).
-    let usable = std::sync::Arc::new(crate::media::encoder::UsableLayer::new());
+    // Unselected until the pipeline reports its usable layer: the first
+    // AU can arrive before `start` returns, and the dump must begin at a
+    // decodable AU (IDR+SPS/PPS), never with reference-less P-frames.
+    let usable = std::sync::Arc::new(crate::media::encoder::UsableLayer::new_unselected());
     let usable2 = usable.clone();
     let pipe = VideoPipeline::start(gpu, &src, p, true, move |f| {
-        if usable2.accepts(f.layer) {
+        if usable2.accept_frame(f) {
             let _ = tx.send(f.data.clone());
         }
     })?;
-    usable.set(
+    usable.select_initial(
         pipe.encoder_state
             .usable_layer()
             .unwrap_or(crate::media::encoder::Layer::High),
     );
+    pipe.force_keyframe();
     println!(
         "bench: {} -> {}x{}@{} {} kbps, encoder: {}, {}s -> {out}",
         src.label(),
@@ -347,11 +351,10 @@ fn serve(a: &Args) -> Result<()> {
         s.hub.set_private(true);
         println!("modo privado ativo (use 'accept NOME' ou 'refuse NOME')");
     }
+    let (width, height) = s.out_size();
     println!(
-        "AO VIVO: {} -> {}x{} via {}",
+        "AO VIVO: {} -> {width}x{height} via {}",
         src.label(),
-        s.out_size.0,
-        s.out_size.1,
         s.encoder_name
     );
     for l in &s.lan_links {

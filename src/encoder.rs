@@ -330,6 +330,17 @@ impl Encoder {
         self.pending.lock().unwrap().keyframe = true;
         self.has_pending.store(true, Release);
     }
+
+    /// Asks the encoder (and its MF event pump) to stop without joining
+    /// the thread: the pipeline's drop path signals every layer first,
+    /// then the last `Arc<Encoder>` drop joins. Idempotent; `Drop`
+    /// repeats the same signal before joining.
+    pub(crate) fn request_stop(&self) {
+        self.stop.store(true, Relaxed);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(EncMsg::Stop);
+        }
+    }
 }
 
 impl Drop for Encoder {
@@ -674,10 +685,14 @@ fn mf_first_accepted<E>(
     Err(last_err)
 }
 
-/// FIFO of (capture_time, submit instant) for the sync software path:
-/// the MFT preserves input order (no B-frames are configured), so each
-/// output access unit takes the oldest entry and its encode latency is
-/// measured from it. Bounded like the hardware path's in-flight deque.
+/// FIFO of (capture_time, submit instant) for the sync software path.
+/// Correlation mirrors the async hardware path (`Mft::run`) and the VA
+/// `PtsMap::take`: an output AU is matched to its input by the output
+/// sample's real timestamp (`GetSampleTime`), discarding any older
+/// entries the MFT dropped without output; an output with no timestamp
+/// (or one matching nothing) takes the oldest entry in input order.
+/// Encode latency is always measured from the matched entry. Bounded
+/// like the hardware path's in-flight deque.
 #[derive(Default)]
 struct TsFifo {
     q: VecDeque<(i64, Instant)>,
@@ -694,6 +709,18 @@ impl TsFifo {
     fn pop(&mut self) -> Option<(i64, f32)> {
         let (ts, t) = self.q.pop_front()?;
         Some((ts, t.elapsed().as_secs_f32() * 1000.0))
+    }
+
+    /// Takes the entry for an output sample: exact timestamp match
+    /// (dropping older, never-output inputs first), otherwise the
+    /// oldest entry — the `PtsMap::take` rule.
+    fn take(&mut self, sample_ts: Option<i64>) -> Option<(i64, f32)> {
+        if let Some(ts) = sample_ts
+            && let Some(i) = self.q.iter().position(|e| e.0 == ts)
+        {
+            self.q.drain(..i);
+        }
+        self.pop()
     }
 }
 
@@ -1384,10 +1411,11 @@ impl Mft {
                 None => supplied_buf.clone(),
             };
             let Some(buf) = buf else { continue };
+            // `None` when the MFT stamped no time on this output sample:
+            // correlation then falls back to input order (see `TsFifo::take`).
             let sample_ts = returned
                 .as_ref()
-                .and_then(|s| unsafe { s.GetSampleTime() }.ok())
-                .unwrap_or(0);
+                .and_then(|s| unsafe { s.GetSampleTime() }.ok());
             let clean = returned
                 .as_ref()
                 .and_then(|s| unsafe { s.GetUINT32(&MFSampleExtension_CleanPoint) }.ok())
@@ -1435,7 +1463,9 @@ impl Mft {
                     classify_sps_profile(p, c).label()
                 );
             }
-            let (ts, encode_ms) = fifo.pop().unwrap_or((sample_ts, 0.0));
+            let (ts, encode_ms) = fifo
+                .take(sample_ts)
+                .unwrap_or_else(|| (sample_ts.unwrap_or(0), 0.0));
             idr.note_emitted(idr_t0.elapsed().as_millis() as u64, is_idr);
             on_output(EncodedFrame {
                 data,
@@ -1780,6 +1810,33 @@ mod tests {
         }
         assert_eq!(prev, 1_039);
         assert!(f.pop().is_none());
+    }
+
+    /// Correlação pela timestamp real da amostra de saída: se o MFT
+    /// descartou uma entrada (sem AU correspondente), a saída seguinte
+    /// é carimbada com a SUA timestamp — não com a do quadro descartado
+    /// — e as entradas anteriores à casada são descartadas. Saída sem
+    /// timestamp (ou sem match) cai para a ordem de entrada da FIFO.
+    #[test]
+    fn ts_fifo_take_matches_sample_ts_and_skips_dropped_input() {
+        let mut f = TsFifo::default();
+        for ts in [100i64, 133, 166, 200] {
+            f.push(ts);
+        }
+        // 100 foi descartado pelo MFT: a saída de 133 casa pela
+        // timestamp real e descarta a entrada órfã.
+        let (ts, ms) = f.take(Some(133)).expect("saída de 133");
+        assert_eq!(ts, 133);
+        assert!(ms >= 0.0);
+        assert_eq!(f.q.len(), 2, "166 e 200 seguem na fila");
+        // Saída sem timestamp: ordem de entrada.
+        let (ts, _) = f.take(None).expect("saída sem timestamp");
+        assert_eq!(ts, 166);
+        // Timestamp sem match na fila: também ordem de entrada.
+        let (ts, _) = f.take(Some(999)).expect("saída sem match");
+        assert_eq!(ts, 200);
+        assert!(f.take(Some(200)).is_none());
+        assert!(f.take(None).is_none());
     }
 
     #[test]

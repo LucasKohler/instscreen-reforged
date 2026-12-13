@@ -141,6 +141,12 @@ impl Drop for VideoPipeline {
             h.thread().unpark();
             let _ = h.join();
         }
+        // Stop every layer's encoder thread/MFT now; the fields below
+        // (capture first, then the encoder `Arc`s) finish the teardown
+        // and each `Encoder::drop` joins its thread.
+        for enc in &self.encoders {
+            enc.request_stop();
+        }
     }
 }
 

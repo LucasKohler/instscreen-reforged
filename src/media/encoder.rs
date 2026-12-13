@@ -243,11 +243,14 @@ impl EncoderState {
     /// back it becomes the sole `Low` producer and the pipeline stops
     /// feeding/suppressing the original low sibling, so a duplicate
     /// `Low` runtime here is that suppressed sibling and is dropped.
-    /// Usable is `High` when a high runtime exists, else the first
-    /// layer; kind/name are the usable runtime's (a healthy high never
-    /// reports software just because the low sibling fell back).
-    /// `software_fallback` (and its warning) is set exactly when the
-    /// usable stream is the capped software `Low`.
+    /// A software `Low` runtime beside a healthy `High` is a low sibling
+    /// that fell alone at runtime: the pipeline retires it (no feeding,
+    /// no emission), so it is dropped here too — never announced as an
+    /// available layer. Usable is `High` when a high runtime exists,
+    /// else the first layer; kind/name are the usable runtime's (a
+    /// healthy high never reports software just because the low sibling
+    /// fell back). `software_fallback` (and its warning) is set exactly
+    /// when the usable stream is the capped software `Low`.
     pub fn from_runtimes(runtimes: &[LayerRuntime]) -> Self {
         let mut deduped: Vec<&LayerRuntime> = Vec::new();
         for rt in runtimes {
@@ -256,7 +259,12 @@ impl EncoderState {
             }
             deduped.push(rt);
         }
-        let layers: Vec<LayerInfo> = deduped.iter().map(|r| r.info).collect();
+        let has_high = deduped.iter().any(|r| r.info.layer == Layer::High);
+        let layers: Vec<LayerInfo> = deduped
+            .iter()
+            .filter(|r| !(has_high && r.info.layer == Layer::Low && r.kind.is_software()))
+            .map(|r| r.info)
+            .collect();
         let usable = deduped
             .iter()
             .find(|r| r.info.layer == Layer::High)
@@ -292,12 +300,18 @@ pub struct LayerRuntime {
 }
 
 /// Shared gate deciding which layer's access units may reach the current
-/// (single-stream) RTC sender and preview decoder. It starts unset --
-/// accepting `High`, the usual primary -- and the session stamps the
-/// pipeline's effective usable layer as soon as the pipeline is up
-/// (a software-only session stamps `Low`). Access units of the other
-/// layer keep flowing to the sink for 1.2 but are dropped here, so the
-/// two independent bitstreams are never interleaved into one receiver.
+/// (single-stream) RTC sender and preview decoder. [`UsableLayer::new`]
+/// starts selected on `High`, the usual primary, for callers that stamp
+/// before any frame can flow. The session and the bench dump instead use
+/// [`UsableLayer::new_unselected`]: the pipeline starts capture/encoders
+/// before it returns the effective usable layer, so a gate holding a
+/// guessed layer could discard the first (decodable) AU and then pass
+/// reference-less P-frames. Unselected accepts nothing; the caller then
+/// [`select_initial`](UsableLayer::select_initial)s the pipeline's layer
+/// (and forces a keyframe), and only that layer's first decodable AU
+/// (IDR+SPS/PPS) passes. Access units of the other layer keep flowing
+/// to the sink for 1.2 but are dropped here, so the two independent
+/// bitstreams are never interleaved into one receiver.
 ///
 /// A runtime bitstream switch (the usable hardware encoder fell back to
 /// the capped software `Low`) is *armed* with [`UsableLayer::request_switch`]
@@ -317,37 +331,90 @@ pub struct LayerRuntime {
 /// AU, and the first decodable `Low` AU to arrive here is the
 /// substitute's.
 #[derive(Debug)]
+struct GateState {
+    current: Layer,
+    pending: Option<Layer>,
+    selected: bool,
+    awaiting_first_decodable: bool,
+}
+
+#[derive(Debug)]
 pub struct UsableLayer {
-    state: std::sync::Mutex<(Layer, Option<Layer>)>, // (current, pending switch)
+    state: std::sync::Mutex<GateState>,
 }
 
 impl Default for UsableLayer {
     fn default() -> Self {
         Self {
-            state: std::sync::Mutex::new((Layer::High, None)),
+            state: std::sync::Mutex::new(GateState {
+                current: Layer::High,
+                pending: None,
+                selected: true,
+                awaiting_first_decodable: false,
+            }),
         }
     }
 }
 
 impl UsableLayer {
+    #[cfg_attr(not(test), allow(dead_code))] // production gates start unselected; tests pin this default
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Gate with no layer selected yet: accepts nothing until
+    /// [`select_initial`](UsableLayer::select_initial) names the usable
+    /// layer. For callers whose pipeline starts producing frames before
+    /// it reports that layer (session, bench dump).
+    pub fn new_unselected() -> Self {
+        Self {
+            state: std::sync::Mutex::new(GateState {
+                current: Layer::High,
+                pending: None,
+                selected: false,
+                awaiting_first_decodable: false,
+            }),
+        }
+    }
+
+    /// Announce the usable layer once the pipeline is up: from now on
+    /// only that layer's first decodable AU passes (everything earlier —
+    /// including a first IDR dropped while unselected, and any P-frames
+    /// before it — is discarded). The caller forces a keyframe right
+    /// after selecting, so that AU arrives promptly.
+    pub fn select_initial(&self, layer: Layer) {
+        if let Ok(mut s) = self.state.lock() {
+            s.current = layer;
+            s.pending = None;
+            s.selected = true;
+            s.awaiting_first_decodable = true;
+        }
+    }
+
     /// Stamp the usable layer at pipeline start (no switch pending).
+    /// On an unselected gate this behaves like `select_initial` (the
+    /// first decodable AU still has to pass); on a selected gate it is
+    /// the legacy immediate stamp the tests exercise.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set(&self, layer: Layer) {
         if let Ok(mut s) = self.state.lock() {
-            *s = (layer, None);
+            let was_selected = s.selected;
+            s.current = layer;
+            s.pending = None;
+            s.selected = true;
+            if !was_selected {
+                s.awaiting_first_decodable = true;
+            }
         }
     }
 
     pub fn get(&self) -> Layer {
-        self.state.lock().map(|s| s.0).unwrap_or(Layer::High)
+        self.state.lock().map(|s| s.current).unwrap_or(Layer::High)
     }
 
     /// Layer a switch is armed towards, if any.
     pub fn pending(&self) -> Option<Layer> {
-        self.state.lock().ok().and_then(|s| s.1)
+        self.state.lock().ok().and_then(|s| s.pending)
     }
 
     /// Arm a runtime switch to `layer`: from now on only the first
@@ -357,42 +424,61 @@ impl UsableLayer {
     /// type docs), never directly from a thread racing delivery.
     pub fn request_switch(&self, layer: Layer) {
         if let Ok(mut s) = self.state.lock()
-            && s.0 != layer
+            && s.selected
+            && s.current != layer
         {
-            s.1 = Some(layer);
+            s.pending = Some(layer);
         }
     }
 
-    /// Layer-only acceptance (no pending switch in flight): used where
-    /// the caller only ever stamps the start layer (bench dump).
+    /// Layer-only acceptance (no pending switch and no decodable-start
+    /// wait in flight). Frame-aware callers should prefer
+    /// [`accept_frame`](UsableLayer::accept_frame).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn accepts(&self, layer: Layer) -> bool {
         self.state
             .lock()
-            .map(|s| s.1.is_none() && s.0 == layer)
+            .map(|s| {
+                s.selected
+                    && !s.awaiting_first_decodable
+                    && s.pending.is_none()
+                    && s.current == layer
+            })
             .unwrap_or(false)
     }
 
     /// Frame-aware acceptance for the sending path: completes an armed
     /// switch only at a keyframe AU with IDR + SPS + PPS of the target
-    /// layer (that AU passes, everything before it is dropped).
+    /// layer (that AU passes, everything before it is dropped). While
+    /// the initial selection is still awaiting its first decodable AU,
+    /// the same rule applies to the selected layer.
     pub fn accept_frame(&self, frame: &EncodedFrame) -> bool {
         let Ok(mut s) = self.state.lock() else {
             return false;
         };
-        if let Some(target) = s.1 {
-            if frame.layer == target
-                && frame.keyframe
-                && has_idr(&frame.data)
-                && has_sps(&frame.data)
-                && has_pps(&frame.data)
-            {
-                s.0 = target;
-                s.1 = None;
+        if !s.selected {
+            return false;
+        }
+        fn decodable(frame: &EncodedFrame) -> bool {
+            frame.keyframe && has_idr(&frame.data) && has_sps(&frame.data) && has_pps(&frame.data)
+        }
+        if let Some(target) = s.pending {
+            if frame.layer == target && decodable(frame) {
+                s.current = target;
+                s.pending = None;
+                s.awaiting_first_decodable = false;
                 return true;
             }
             return false;
         }
-        frame.layer == s.0
+        if s.awaiting_first_decodable {
+            if frame.layer == s.current && decodable(frame) {
+                s.awaiting_first_decodable = false;
+                return true;
+            }
+            return false;
+        }
+        frame.layer == s.current
     }
 }
 
@@ -903,7 +989,10 @@ mod tests {
         assert!(st.warning().is_none());
         assert_eq!(st.kind, EncoderKind::Hardware);
         assert_eq!(st.layers.len(), 1);
-        // Baixa que caiu para software com alta saudável: alta segue nome/kind.
+        // Baixa que caiu sozinha para software com alta saudável: a
+        // camada é retirada de verdade (o pipeline para de alimentá-la
+        // e de emitir seus AUs) e some do estado — nunca anunciada como
+        // camada disponível. Alta segue nome/kind, sem aviso.
         let st = EncoderState::from_runtimes(&[
             rt(
                 Layer::High,
@@ -926,7 +1015,9 @@ mod tests {
         assert_eq!(st.kind, EncoderKind::Hardware);
         assert_eq!(st.name, "VA-API H.264 (vah264enc)");
         assert!(!st.software_fallback && st.warning().is_none());
-        assert_eq!(st.layers.len(), 2);
+        assert_eq!(st.layers.len(), 1, "baixa caída sozinha é retirada: {st:?}");
+        assert_eq!(st.layers[0].layer, Layer::High);
+        assert!(st.layer_info(Layer::Low).is_none(), "{st:?}");
     }
 
     #[test]
@@ -1001,6 +1092,36 @@ mod tests {
         assert_eq!(gate.get(), Layer::Low);
         assert_eq!(gate.pending(), None);
         // Daí em diante: só baixa, alta nunca mais intercala.
+        assert!(gate.accept_frame(&au(Layer::Low, false, P_SPS_PPS)));
+        assert!(!gate.accept_frame(&au(Layer::High, true, IDR_SPS_PPS)));
+    }
+
+    /// Corrida de inicialização (R1): a captura emite o primeiro AU
+    /// antes de `VideoPipeline::start` retornar e a sessão anunciar a
+    /// camada utilizável. Com o gate não selecionado nada passa (nem o
+    /// IDR+SPS/PPS inicial); após `select_initial(Low)` só o primeiro
+    /// AU decodificável da baixa passa — P-frames sem referência nunca
+    /// chegam ao destinatário, e o início é sempre decodificável.
+    #[test]
+    fn usable_gate_unselected_then_selection_starts_at_first_decodable_au() {
+        let gate = UsableLayer::new_unselected();
+        // Antes da seleção: nem IDR+SPS+PPS de camada alguma passa.
+        assert!(!gate.accept_frame(&au(Layer::Low, true, IDR_SPS_PPS)));
+        assert!(!gate.accept_frame(&au(Layer::High, true, IDR_SPS_PPS)));
+        assert!(!gate.accepts(Layer::Low));
+        assert!(!gate.accepts(Layer::High));
+        // Sessão só-software: pipeline sobe e anuncia Low.
+        gate.select_initial(Layer::Low);
+        assert_eq!(gate.get(), Layer::Low);
+        // Cauda/P-frames da baixa antes do próximo IDR decodificável: fora.
+        assert!(!gate.accept_frame(&au(Layer::Low, false, P_SPS_PPS)));
+        assert!(!gate.accept_frame(&au(Layer::Low, true, IDR_ONLY)));
+        // IDR da alta não completa o início da baixa.
+        assert!(!gate.accept_frame(&au(Layer::High, true, IDR_SPS_PPS)));
+        assert!(!gate.accepts(Layer::Low));
+        // Primeiro IDR+SPS+PPS da baixa passa e libera o fluxo.
+        assert!(gate.accept_frame(&au(Layer::Low, true, IDR_SPS_PPS)));
+        assert!(gate.accepts(Layer::Low));
         assert!(gate.accept_frame(&au(Layer::Low, false, P_SPS_PPS)));
         assert!(!gate.accept_frame(&au(Layer::High, true, IDR_SPS_PPS)));
     }
