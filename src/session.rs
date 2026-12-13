@@ -111,6 +111,37 @@ fn encoder_keyframe_callback(cell: Arc<OnceLock<Vec<Weak<Encoder>>>>) -> crate::
     })
 }
 
+/// Per-layer version of the hub keyframe callback: force an IDR only on
+/// the encoder currently producing `layer` (its effective shape, so a
+/// runtime-fallback encoder answers for the layer it now emits). Same
+/// weak-cell ownership as `encoder_keyframe_callback` (no Arc cycle).
+/// The hub dedupes these asks per layer; each encoder's IdrGate remains
+/// the emission authority (at most one IDR per second per layer).
+fn encoder_layer_keyframe_callback(
+    cell: Arc<OnceLock<Vec<Weak<Encoder>>>>,
+) -> crate::rtc::LayerKeyframeFn {
+    Arc::new(move |layer: Layer| {
+        if let Some(encoders) = cell.get() {
+            for enc in encoders {
+                if let Some(enc) = enc.upgrade()
+                    && enc.effective_info().layer == layer
+                {
+                    enc.force_keyframe();
+                }
+            }
+        }
+    })
+}
+
+/// `(layer, kbps)` pairs reported to the hub from an encoder state.
+fn hub_layers(state: &EncoderState) -> Vec<(Layer, u32)> {
+    state
+        .layers
+        .iter()
+        .map(|l| (l.layer, (l.bitrate / 1000).max(1)))
+        .collect()
+}
+
 /// Effective encoder state rebuilt from the live encoder objects: each
 /// encoder reports the shape it encodes at *now*, so a runtime
 /// VA-API -> OpenH264 fallback updates layers, warning and usable
@@ -243,10 +274,21 @@ impl Session {
         let usable_gate = Arc::new(UsableLayer::new_unselected());
         let gate2 = usable_gate.clone();
         let pipeline = VideoPipeline::start(gpu, &cfg.source, cfg.preset, cfg.cursor, move |f| {
+            // Both encoded layers go to the RTC router, which selects
+            // per viewer (a peer mid-switch only ever sees its target's
+            // decodable AU -- the bitstreams are never interleaved).
+            h2.send_video_layer(
+                f.data.clone(),
+                f.capture_time,
+                f.keyframe,
+                f.layer,
+                f.producer,
+            );
+            // The local preview keeps decoding the ONE usable layer
+            // stream (gate semantics unchanged, incl. runtime fallback).
             if !gate2.accept_frame(f) {
                 return;
             }
-            h2.send_video(f.data.clone(), f.capture_time, f.keyframe);
             if on.load(Relaxed)
                 && let Ok(mut guard) = ptx_slot.lock()
                 && let Some(ptx) = guard.as_ref()
@@ -269,6 +311,11 @@ impl Session {
                 .map(Arc::downgrade)
                 .collect::<Vec<_>>(),
         );
+        // Tell the router which layers really exist (and their rates)
+        // and teach it the per-layer IDR ask; the control loop refreshes
+        // this when a runtime encoder fallback changes the set.
+        hub.set_available_layers(&hub_layers(&pipeline.encoder_state));
+        hub.set_on_keyframe_layer(encoder_layer_keyframe_callback(layer_encoders.clone()));
         usable_gate.select_initial(pipeline.encoder_state.usable_layer().unwrap_or(Layer::High));
         // The first decodable AU may already have been dropped while the
         // gate was unselected: force the next one so the stream starts
@@ -320,6 +367,7 @@ impl Session {
             "A janela transmitida foi fechada."
         };
         let initial_kbps = cfg.preset.kbps;
+        let initial_layers = hub_layers(&enc_state);
         let base_fps = cfg.preset.fps.max(1);
         let control = {
             let (hub, pipeline, stopped, stop_signal, end_reason, last, preview_kf, gate_ctl) = (
@@ -345,6 +393,7 @@ impl Session {
                         }
                     };
                     let mut current = initial_kbps;
+                    let mut applied_layers = initial_layers;
                     let mut cur_fps = base_fps;
                     let mut low_bw_streak = 0u32;
                     let mut high_bw_streak = 0u32;
@@ -381,6 +430,22 @@ impl Session {
                             // interleaved after it — only the substitute
                             // producer's first decodable AU completes it.
                             let live = state_from_encoders(&p.encoders);
+                            // Keep the RTC router's layer set current: a
+                            // runtime encoder fallback (e.g. VA-API ->
+                            // software low) retargets every peer onto the
+                            // sole remaining layer with deduped IDR asks.
+                            // This ~1 s update never undoes the producer
+                            // gate the router arms on delivery itself
+                            // (first AU of the substitute producer,
+                            // stamped under the pipeline delivery lock):
+                            // a peer already on Low keeps that gate until
+                            // the substitute's decodable AU, even though
+                            // the layer tag never changed.
+                            let live_layers = hub_layers(&live);
+                            if live_layers != applied_layers {
+                                applied_layers = live_layers.clone();
+                                hub.set_available_layers(&live_layers);
+                            }
                             if let Some(target) = live.usable_layer()
                                 && gate_ctl.get() != target
                                 && gate_ctl.pending() != Some(target)
@@ -719,7 +784,13 @@ mod room_rotation_tests {
                 layer,
             };
             let sink = move |f: crate::encoder::EncodedFrame| {
-                hub_sink.send_video(f.data.clone(), f.capture_time, f.keyframe);
+                hub_sink.send_video_layer(
+                    f.data.clone(),
+                    f.capture_time,
+                    f.keyframe,
+                    f.layer,
+                    f.producer,
+                );
             };
             #[cfg(windows)]
             let enc = Encoder::start_software(cfg, sink).expect("software encoder");

@@ -660,6 +660,7 @@ impl VaEngine {
                             keyframe,
                             encode_ms: t_in.elapsed().as_secs_f32() * 1000.0,
                             layer,
+                            producer: 0,
                         },
                     );
                     Ok(gst::FlowSuccess::Ok)
@@ -945,6 +946,7 @@ impl SoftEngine {
             keyframe: matches!(ft, FrameType::IDR),
             encode_ms: t0.elapsed().as_secs_f32() * 1000.0,
             layer: self.layer,
+            producer: 0,
         }))
     }
 }

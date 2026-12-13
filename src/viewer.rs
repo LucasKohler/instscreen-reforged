@@ -748,15 +748,15 @@ fn session(
     (res, decision)
 }
 
-fn session_inner(
-    ctx: &Ctx,
-    link: &Link,
-    name: &str,
-    brokers: &[String],
-    gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
-) -> std::result::Result<(), (End, bool)> {
-    let sig = |e: anyhow::Error| (End::Signal(format!("{e:#}")), false);
-    let _timer = crate::prio::HighResTimer::acquire();
+/// Production viewer config: H.264 High 4.2 (both constraint patterns)
+/// with Opus audio and tight reordering for low latency. BWE/pacing are
+/// sender-side on the host (`rtc::host_rtc_config`); this receiver side
+/// carries its half of TWCC/NACK/RTX by negotiation: the str0m defaults
+/// offer `transport-cc`/`nack` rtcp-fb and RTX `apt=` resend payloads
+/// for video, and the receiver answers with TWCC arrival feedback and
+/// NACK resend requests automatically once negotiated. Pinned together
+/// with the host answer by `rtc`'s production-negotiation test.
+pub(crate) fn viewer_rtc_config() -> RtcConfig {
     let mut rtc_cfg = RtcConfig::new()
         .clear_codecs()
         .enable_h264(true)
@@ -769,7 +769,19 @@ fn session_inner(
         .set_stats_interval(Some(Duration::from_secs(1)));
     // Offer the High 4.2 the host encoders emit (its answer keeps 64002a).
     crate::rtc::add_h264_high_4_2(&mut rtc_cfg);
-    let mut rtc = rtc_cfg.build(Instant::now());
+    rtc_cfg
+}
+
+fn session_inner(
+    ctx: &Ctx,
+    link: &Link,
+    name: &str,
+    brokers: &[String],
+    gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
+) -> std::result::Result<(), (End, bool)> {
+    let sig = |e: anyhow::Error| (End::Signal(format!("{e:#}")), false);
+    let _timer = crate::prio::HighResTimer::acquire();
+    let mut rtc = viewer_rtc_config().build(Instant::now());
     let sockets = crate::rtc::gather_candidates(&mut rtc, offer_route(link)).map_err(sig)?;
     let local_v6 = sockets
         .iter()

@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use str0m::bwe::BweKind;
+use str0m::bwe::{Bitrate, BweKind};
+
+use crate::media::encoder::{Layer, has_idr, has_pps, has_sps};
 use str0m::change::SdpOffer;
 use str0m::format::Codec;
 use str0m::media::{MediaKind, MediaTime, Mid, Pt};
@@ -142,6 +144,8 @@ pub struct PeerInfo {
     pub route: String,
     pub rtt_ms: Option<u32>,
     pub bwe_kbps: Option<u32>,
+    /// Layer this peer is (being switched to) receiving: `"alta"`/`"baixa"`.
+    pub layer: Option<String>,
     pub loss_pct: Option<f32>,
     pub sent_kbps: u32,
 }
@@ -152,7 +156,10 @@ enum Msg {
         source: SocketAddr,
         dest: SocketAddr,
     },
-    Video(Arc<[u8]>, i64, bool),
+    /// `(au, capture_time_100ns, keyframe, decodable)`: `decodable`
+    /// is the Hub-apurado IDR+SPS+PPS verdict for this AU, reused by
+    /// `run_peer`'s str0m-queue gate instead of rescanning the AU.
+    Video(Arc<[u8]>, i64, bool, bool),
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     // fed by the audio capture backend; Linux one comes later
     Audio(Arc<[u8]>, u64),
@@ -164,10 +171,16 @@ struct Peer {
     info: Arc<Mutex<PeerInfo>>,
     queued_video: Arc<AtomicUsize>,
     needs_kf: Arc<AtomicBool>,
+    /// Per-viewer layer selection (BWE policy), shared between the hub's
+    /// routing (`send_video_layer`) and the peer thread feeding it BWE
+    /// samples. One selector per peer: a congested viewer demotes alone.
+    layer_sel: Arc<Mutex<LayerSelector>>,
 }
 
 /// Callbacks from peers back into the session (keyframe requests).
 pub type KeyframeFn = Arc<dyn Fn() + Send + Sync>;
+/// Per-layer keyframe callback: force an IDR on one layer's encoder.
+pub type LayerKeyframeFn = Arc<dyn Fn(Layer) + Send + Sync>;
 
 /// Cap on how long the first ready peer of a near-simultaneous cohort waits
 /// for the remaining admitted peers to finish connecting, so one IDR serves
@@ -360,6 +373,498 @@ impl RecoveryThrottle {
     }
 }
 
+/// Sustained time the TWCC estimate must stay below the high layer's
+/// bitrate before that peer (only that peer) is demoted to the low layer.
+pub(crate) const LAYER_DOWN_SUSTAIN_MS: u64 = 2_000;
+/// Sustained time with proven headroom (own TWCC probing at >= 125% of the
+/// high layer's bitrate) before a low peer may be promoted back to high.
+pub(crate) const LAYER_UP_SUSTAIN_MS: u64 = 10_000;
+/// Required headroom over the high layer's bitrate to promote: 25% folga.
+pub(crate) const LAYER_HEADROOM_PCT: u64 = 125;
+/// A BWE sample older than this is expired: it proves neither congestion
+/// nor headroom, so both sustain windows reset (str0m reports a held
+/// estimate at least every ~3 s with smoothing off, hence the margin).
+pub(crate) const LAYER_SAMPLE_MAX_AGE_MS: u64 = 5_000;
+/// Per-layer IDR-request dedupe window in the hub (mirrors the encoder
+/// IdrGate's one-IDR-per-second-per-layer authority: requests inside the
+/// window coalesce into the gate's pending force).
+pub(crate) const LAYER_IDR_DEDUPE_MS: u64 = 1_000;
+
+/// Bitrates (kbps) of the layers actually being encoded, by tag.
+/// `None` means that encoder does not exist in this session (honest
+/// single-layer fallback: every peer stays on the sole layer).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerRates {
+    pub high_kbps: Option<u32>,
+    pub low_kbps: Option<u32>,
+}
+
+impl LayerRates {
+    fn preferred(self) -> Layer {
+        if self.high_kbps.is_some() {
+            Layer::High
+        } else {
+            Layer::Low
+        }
+    }
+
+    fn kbps(self, layer: Layer) -> Option<u32> {
+        match layer {
+            Layer::High => self.high_kbps,
+            Layer::Low => self.low_kbps,
+        }
+    }
+
+    fn contains(self, layer: Layer) -> bool {
+        self.kbps(layer).is_some()
+    }
+
+    /// `(minimum, desired)` handed to str0m's BWE (`set_bitrate`):
+    /// sustain at least the low rate, and probe towards 125% of the
+    /// high rate -- the approved promotion goal itself. Probing only
+    /// up to the high rate could never *measure* the 25% headroom a
+    /// promotion requires: the estimator would have to overshoot its
+    /// own target by luck. Raising `desired` above the current
+    /// estimate is also what triggers str0m allocation probes
+    /// (bwe/api.rs), so the headroom a low peer is promoted on is
+    /// measured by this peer's own probing, never assumed.
+    fn bwe_min_desired(self) -> Option<(u32, u32)> {
+        let desired = match self.high_kbps {
+            Some(high) => (u64::from(high) * LAYER_HEADROOM_PCT).div_ceil(100),
+            None => u64::from(self.low_kbps?),
+        };
+        let minimum = self.low_kbps.or(self.high_kbps)?;
+        let desired = desired.min(u32::MAX as u64) as u32;
+        Some((minimum.max(1).min(desired.max(1)), desired.max(1)))
+    }
+}
+
+/// Per-viewer layer selection with the network policy approved for 1.2:
+/// demote after 2 s of TWCC estimates below the high layer's bitrate;
+/// promote only after 10 s of fresh samples at >= 125% of that bitrate
+/// (the peer's own probing, driven by `rtc.bwe().set_bitrate`). Absent
+/// or expired samples prove nothing: both sustain windows reset, so a
+/// silent/stale estimate can neither demote on stale data nor promote
+/// on assumed headroom. All times are a caller-supplied monotonic ms
+/// clock (synthetic in tests). A switch completes only when the hub
+/// routes a decodable AU (IDR+SPS+PPS) of the target layer (`admit`);
+/// until then every AU is dropped for this peer, so the two bitstreams
+/// are never interleaved into one receiver and no headerless P-frame
+/// crosses a switch.
+///
+/// What counts as evidence is bounded by what the locked str0m
+/// 0.26.0 API actually offers (`bwe/api.rs`, `session.rs`
+/// `poll_event`):
+/// - `BweKind::Twcc { can_probe: false }` is emitted once when probing
+///   is lost, carrying the *last reported* estimate. It proves the
+///   loss, not a measurement: it invalidates both windows at once.
+/// - The first `can_probe: true` after probing (re)appears is the
+///   activation edge: str0m answers it with `bwe.last_estimate()`
+///   (the `(true, _)` arm), i.e. the configured starting bitrate or
+///   the estimate retained across the gap -- `can_probe` itself
+///   "does not guarantee that feedback is arriving" (api.rs). That
+///   edge sample is not evidence either; only subsequent
+///   consecutive `can_probe: true` events, which str0m produces
+///   from `poll_estimate` updates, are measurable samples.
+/// - `BweKind::Remb` is the receiver's own estimate: it never proves
+///   this sender's probing headroom, so it never feeds promotion
+///   (or demotion) here. It still updates the displayed BWE in
+///   `run_peer`, but the selector ignores it.
+///
+/// A producer change under the same layer tag is handled the same
+/// way at routing time (see `admit`): only a decodable AU of the
+/// new producer's generation opens the stream again.
+#[derive(Debug)]
+struct LayerSelector {
+    rates: LayerRates,
+    /// Layer whose bitstream this peer is actually decoding.
+    current: Layer,
+    /// Switch in flight: only a decodable AU of this layer passes.
+    pending: Option<Layer>,
+    /// Producer generation whose decodable AU completes `pending`
+    /// (learned from the first AU of the target layer seen while
+    /// pending; `None` until one arrives). `0`/unstamped AUs never
+    /// set it.
+    pending_producer: Option<u64>,
+    /// Producer generation this peer is decoding on `current`
+    /// (the last committed AU's producer). `None` until a stamped AU
+    /// has been committed.
+    current_producer: Option<u64>,
+    below_since: Option<u64>,
+    headroom_since: Option<u64>,
+    last_sample_ms: Option<u64>,
+    last_estimate_kbps: Option<u32>,
+    /// TWCC *capability* state, mirroring str0m's own
+    /// `bwe_last_event` can_probe flag: true once a `can_probe: true`
+    /// event has been seen, until a `can_probe: false` event. It is
+    /// changed ONLY by those TWCC event edges (`on_twcc`), never by
+    /// sample freshness (`tick`/`on_sample`): str0m re-emits its
+    /// retained-estimate edge only on its false->true transition, so
+    /// a sample gap with capability still true makes the next
+    /// `can_probe: true` a fresh measurable update (whose window
+    /// restarts via the >5 s gap rule), not a new edge. Conversely
+    /// the activation edge carries no sample, so a `tick` right
+    /// after it sees no fresh sample -- and must not re-arm the edge,
+    /// or every event separated by a tick would be discarded as an
+    /// edge and no window could ever start.
+    twcc_capable: bool,
+    /// Hub overflow gate: the hub dropped an AU this peer was
+    /// entitled to because its local queue was full. AUs already
+    /// queued ahead of the loss stay queued in order, but no new AU
+    /// passes (`would_admit`) until a decodable AU of the effective
+    /// layer is actually enqueued (`commit_admit` clears this);
+    /// freeing queue space alone does not reopen the gate.
+    awaiting_decodable: bool,
+}
+
+impl LayerSelector {
+    fn new(rates: LayerRates) -> Self {
+        let preferred = rates.preferred();
+        Self {
+            rates,
+            current: preferred,
+            // Like UsableLayer's initial selection: the first AU this
+            // peer may receive is the preferred layer's decodable one.
+            pending: Some(preferred),
+            pending_producer: None,
+            current_producer: None,
+            below_since: None,
+            headroom_since: None,
+            last_sample_ms: None,
+            last_estimate_kbps: None,
+            twcc_capable: false,
+            awaiting_decodable: false,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // read by the selector tests
+    fn current(&self) -> Layer {
+        self.current
+    }
+
+    /// Layer the peer should be receiving now (switch target while one
+    /// is in flight): where IDR requests must aim.
+    fn effective(&self) -> Layer {
+        self.pending.unwrap_or(self.current)
+    }
+
+    fn rates(&self) -> LayerRates {
+        self.rates
+    }
+
+    fn sample_fresh(&self, now_ms: u64) -> bool {
+        self.last_sample_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) <= LAYER_SAMPLE_MAX_AGE_MS)
+    }
+
+    /// Drop all sample evidence: both sustain windows and the sample
+    /// freshness clock. Used when probing is lost (`can_probe: false`)
+    /// and at the probing activation edge, neither of which carries a
+    /// measurement (see the type docs).
+    fn invalidate_samples(&mut self) {
+        self.below_since = None;
+        self.headroom_since = None;
+        self.last_sample_ms = None;
+        self.last_estimate_kbps = None;
+    }
+
+    /// One measurable TWCC sample (kbps): a consecutive
+    /// `can_probe: true` update, already past the activation edge.
+    /// Returns the switch target when this sample completes a sustain
+    /// window. Expiry is applied *before* the new sample overwrites
+    /// `last_sample_ms`: a sample arriving after a >5 s gap with no
+    /// intervening `tick` (and no `can_probe: false` edge) restarts
+    /// both windows instead of completing them on data nobody
+    /// measured in between.
+    fn on_sample(&mut self, estimate_kbps: u32, now_ms: u64) -> Option<Layer> {
+        if !self.sample_fresh(now_ms) {
+            self.below_since = None;
+            self.headroom_since = None;
+        }
+        self.last_sample_ms = Some(now_ms);
+        self.last_estimate_kbps = Some(estimate_kbps);
+        self.evaluate(now_ms)
+    }
+
+    /// One TWCC event, classified by the evidence it can carry (see
+    /// the type docs): `can_probe: false` invalidates immediately,
+    /// the first `can_probe: true` after an inactive period is the
+    /// activation edge (initial/retained estimate, not evidence),
+    /// and only consecutive `can_probe: true` updates are measurable.
+    fn on_twcc(&mut self, estimate_kbps: u32, can_probe: bool, now_ms: u64) -> Option<Layer> {
+        if !can_probe {
+            self.invalidate_samples();
+            self.twcc_capable = false;
+            return None;
+        }
+        if !self.twcc_capable {
+            self.twcc_capable = true;
+            self.invalidate_samples();
+            return None;
+        }
+        self.on_sample(estimate_kbps, now_ms)
+    }
+
+    /// One str0m egress-estimate event, bound straight into the policy
+    /// (`run_peer` feeds every `Event::EgressBitrateEstimate` here):
+    /// TWCC is classified by `on_twcc`; REMB never proves local
+    /// probing, so it feeds no window and returns no switch (it may
+    /// still be shown as the peer's reported BWE by the caller).
+    /// `#[non_exhaustive]` kinds are ignored the same way.
+    fn on_bwe_kind(&mut self, kind: &BweKind, now_ms: u64) -> Option<Layer> {
+        match kind {
+            BweKind::Twcc {
+                estimate,
+                can_probe,
+            } => self.on_twcc((estimate.as_u64() / 1000) as u32, *can_probe, now_ms),
+            _ => None,
+        }
+    }
+
+    /// Periodic expiry check (peer loop): a sample that went stale
+    /// resets both windows instead of letting them complete on data
+    /// nobody is measuring anymore. Expiry owns ONLY sample validity
+    /// (`invalidate_samples`): it never touches `twcc_capable`,
+    /// which changes only on TWCC event edges. In particular the
+    /// tick `run_peer` runs right after the activation edge (which
+    /// left no sample) expires nothing and must not re-arm that
+    /// edge; and after a >5 s silence the next `can_probe: true` is
+    /// still str0m's fresh-update arm (capability never went false),
+    /// measurable with its window restarted by `on_sample`'s gap
+    /// rule (or by the expiry here if a tick already ran).
+    fn tick(&mut self, now_ms: u64) -> Option<Layer> {
+        if !self.sample_fresh(now_ms) {
+            self.invalidate_samples();
+            return None;
+        }
+        self.evaluate(now_ms)
+    }
+
+    /// The hub dropped, for this peer alone, an AU that
+    /// `would_admit` had passed because the peer's local queue was
+    /// full: that AU is lost from this peer's chain, so every later
+    /// AU depends on a gap until a decodable AU is enqueued.
+    /// AUs already in the peer's channel are preserved ahead of
+    /// the recovery AU; they are not touched here.
+    fn note_hub_overflow(&mut self) {
+        self.awaiting_decodable = true;
+    }
+
+    fn evaluate(&mut self, now_ms: u64) -> Option<Layer> {
+        if self.pending.is_some() || !self.sample_fresh(now_ms) {
+            return None;
+        }
+        let estimate = self.last_estimate_kbps?;
+        let high = self.rates.high_kbps?;
+        match self.current {
+            Layer::High => {
+                self.headroom_since = None;
+                if self.rates.low_kbps.is_none() {
+                    self.below_since = None;
+                    return None;
+                }
+                if estimate < high {
+                    let since = *self.below_since.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(since) >= LAYER_DOWN_SUSTAIN_MS {
+                        return self.begin_switch(Layer::Low);
+                    }
+                } else {
+                    self.below_since = None;
+                }
+                None
+            }
+            Layer::Low => {
+                self.below_since = None;
+                if u64::from(estimate) * 100 >= u64::from(high) * LAYER_HEADROOM_PCT {
+                    let since = *self.headroom_since.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(since) >= LAYER_UP_SUSTAIN_MS {
+                        return self.begin_switch(Layer::High);
+                    }
+                } else {
+                    self.headroom_since = None;
+                }
+                None
+            }
+        }
+    }
+
+    fn begin_switch(&mut self, target: Layer) -> Option<Layer> {
+        if self.pending.is_some() || target == self.current || !self.rates.contains(target) {
+            return None;
+        }
+        self.pending = Some(target);
+        self.pending_producer = None;
+        self.below_since = None;
+        self.headroom_since = None;
+        Some(target)
+    }
+
+    /// Encoded layers changed (session start, runtime encoder fallback):
+    /// adopt the new rates, retargeting an in-flight switch whose layer
+    /// vanished (cancelled when the current layer still exists, forced
+    /// to the sole/preferred layer otherwise). Returns the target an
+    /// IDR must be requested for, when one is owed.
+    ///
+    /// A layer update alone neither creates nor clears a producer
+    /// gate: when the effective layer still exists this returns with
+    /// `pending`/`pending_producer` untouched, so a gate armed on
+    /// delivery (first AU of a substitute producer, see
+    /// `observe_producer`) survives the control loop's ~1 s-later
+    /// `set_available_layers`. Producer identity is not part of the
+    /// rates, and cancelling a switch here keeps `current_producer`:
+    /// the peer is still decoding that producer's chain, and the
+    /// next AU of a different producer is gated at routing time.
+    fn set_rates(&mut self, rates: LayerRates) -> Option<Layer> {
+        self.rates = rates;
+        if self.rates.contains(self.effective()) {
+            return None;
+        }
+        self.below_since = None;
+        self.headroom_since = None;
+        self.pending_producer = None;
+        if self.rates.contains(self.current) {
+            self.pending = None;
+            return None;
+        }
+        let target = self.rates.preferred();
+        self.pending = Some(target);
+        if target == self.current {
+            None
+        } else {
+            Some(target)
+        }
+    }
+
+    /// Record the producer of an AU of the pending target layer
+    /// before the routing decision for that same AU (the hub calls
+    /// this serialized with delivery, under the peers lock). The
+    /// first target AU fixes `pending_producer`; a later AU from a
+    /// newer generation (a producer change while pending) moves it
+    /// forward, while an older generation (the suppressed sibling
+    /// in flight) never moves it back. Returns whether the pending
+    /// producer moved forward to this AU's producer.
+    fn observe_producer(&mut self, layer: Layer, producer: u64) -> bool {
+        if producer == 0 || self.pending != Some(layer) {
+            return false;
+        }
+        match self.pending_producer {
+            None => {
+                self.pending_producer = Some(producer);
+                true
+            }
+            Some(known) if producer > known => {
+                self.pending_producer = Some(producer);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// Hub routing decision for one AU, without mutating anything:
+    /// true when this peer may receive it (the hub still has to pass
+    /// its local queue limit before `commit_admit`). While a switch
+    /// is pending only the target's decodable AU from the pending
+    /// producer passes; every other AU (old-layer tail, target
+    /// P-frames, headerless keyframes, a straggler of the previous
+    /// producer) is dropped for this peer alone. With no switch
+    /// pending, an AU of the current layer from a *different*
+    /// producer than the one being decoded (the runtime-fallback
+    /// substitute under the same tag) passes only when decodable
+    /// (IDR+SPS+PPS): its P-frames reference a chain this receiver
+    /// never got. Producer `0` (unstamped) cannot prove a change
+    /// and behaves as before.
+    ///
+    /// On top of that, the hub-overflow gate (`note_hub_overflow`)
+    /// blocks every non-decodable AU -- P-frames and headerless
+    /// keyframes alike -- until a decodable AU of the effective
+    /// layer is actually enqueued; a decodable AU still has to
+    /// pass the layer/pending/producer rules below to do so.
+    fn would_admit(&self, layer: Layer, producer: u64, decodable: bool) -> bool {
+        if self.awaiting_decodable && !decodable {
+            return false;
+        }
+        if let Some(target) = self.pending {
+            if layer != target || !decodable {
+                return false;
+            }
+            return producer == 0 || self.pending_producer.is_none_or(|known| producer == known);
+        }
+        if layer != self.current {
+            return false;
+        }
+        match (producer, self.current_producer) {
+            (0, _) | (_, None) => true,
+            (producer, Some(current)) if producer == current => true,
+            _ => decodable,
+        }
+    }
+
+    /// Commit an AU the hub actually enqueued for this peer (queue
+    /// space existed): completes a pending switch at its decodable
+    /// target AU and tracks the producer being decoded. Returns the
+    /// layer a switch completed to, when it did. An AU dropped by
+    /// the hub's local queue limit is never committed, so it cannot
+    /// complete a switch.
+    fn commit_admit(&mut self, layer: Layer, producer: u64, decodable: bool) -> Option<Layer> {
+        // Only an actually-enqueued decodable AU reopens the hub
+        // overflow gate (callers commit only after a successful
+        // enqueue; a queue-full drop never reaches here).
+        if decodable {
+            self.awaiting_decodable = false;
+        }
+        if self.pending == Some(layer) && decodable {
+            self.current = layer;
+            self.pending = None;
+            self.pending_producer = None;
+            self.below_since = None;
+            self.headroom_since = None;
+            if producer != 0 {
+                self.current_producer = Some(producer);
+            }
+            return Some(layer);
+        }
+        if self.pending.is_none() && layer == self.current && producer != 0 {
+            self.current_producer = Some(producer);
+        }
+        None
+    }
+
+    /// `observe_producer` + `would_admit` + `commit_admit` in one
+    /// step, for callers that deliver unconditionally (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn admit(&mut self, layer: Layer, producer: u64, decodable: bool) -> bool {
+        self.observe_producer(layer, producer);
+        if !self.would_admit(layer, producer, decodable) {
+            return false;
+        }
+        self.commit_admit(layer, producer, decodable);
+        true
+    }
+}
+
+/// Tuned production host config: H.264 High 4.2 (both constraint
+/// patterns) + Opus, TWCC BWE on with the preset as initial estimate
+/// (str0m then also runs its leaky-bucket pacer at the estimate), and
+/// unsmoothed estimates for the per-peer layer policy's own sustained
+/// windows. Used by `Hub::accept_offer` and pinned by the negotiation
+/// tests, so the tested config is the shipped one.
+pub(crate) fn host_rtc_config(preset_kbps: u32) -> RtcConfig {
+    let mut cfg = RtcConfig::new()
+        .clear_codecs()
+        .enable_h264(true)
+        .enable_opus(true, false)
+        // BWE/TWCC + pacing ON (was `enable_bwe(None)`): without it there
+        // is no egress estimate and no pacer. The backlog this could
+        // create is bounded in `run_peer` (SendQueue shedding) and at
+        // the hub (per-peer queue cap), so a congested peer sheds its
+        // own inter-frames instead of lagging everyone.
+        .enable_bwe(Some(Bitrate::kbps(u64::from(preset_kbps.max(1)))))
+        .set_bwe_smoothing(false)
+        .set_stats_interval(Some(Duration::from_secs(1)));
+    add_h264_high_4_2(&mut cfg);
+    cfg
+}
+
 /// How an offer reached the host (answerer) or was generated (native viewer):
 /// the route alone selects the ICE gathering policy, never the SDP or token.
 /// LAN HTTP is same-network, so server-reflexive candidates can only add the
@@ -399,6 +904,16 @@ pub struct Hub {
     pub upload_kbps: Mutex<u32>,
     pub preset_kbps: Mutex<u32>,
     on_keyframe: KeyframeFn,
+    /// Per-layer keyframe callback (registered by the session once the
+    /// pipeline's encoders exist); `None` falls back to `on_keyframe`.
+    on_keyframe_layer: Mutex<Option<LayerKeyframeFn>>,
+    /// Layers actually being encoded `(layer, kbps)`, set by the session
+    /// from the pipeline's encoder state and refreshed on runtime
+    /// fallback. Peers admitted before/without it get the preset-derived
+    /// default from `Hub::new`.
+    layers: Mutex<Vec<(Layer, u32)>>,
+    /// Last IDR request forwarded per layer (dedupe across peers).
+    idr_dedupe: Mutex<std::collections::HashMap<Layer, u64>>,
     qpc: QpcClock,
     /// First-image cohort state (see [`InitialIdrCoalescer`]).
     initial_idr: Mutex<InitialIdrCoalescer>,
@@ -450,6 +965,20 @@ impl Hub {
             upload_kbps: Mutex::new(upload_kbps),
             preset_kbps: Mutex::new(preset_kbps),
             on_keyframe,
+            on_keyframe_layer: Mutex::new(None),
+            // Preset-derived default until the session reports the real
+            // encoded layers: high at the preset rate, plus the capped
+            // low sibling when the preset exceeds it (mirrors
+            // `Preset::layer_plan`'s bitrate derivation).
+            layers: Mutex::new({
+                let mut v = vec![(Layer::High, preset_kbps.max(1))];
+                let low = (crate::media::encoder::SOFTWARE_LOW_BITRATE_BPS / 1000).min(preset_kbps);
+                if low > 0 && low < preset_kbps {
+                    v.push((Layer::Low, low));
+                }
+                v
+            }),
+            idr_dedupe: Mutex::new(std::collections::HashMap::new()),
             qpc: QpcClock::new(),
             initial_idr: Mutex::new(InitialIdrCoalescer::default()),
             created: Instant::now(),
@@ -503,19 +1032,97 @@ impl Hub {
         Some(Duration::from_millis(deadline_ms.saturating_sub(now_ms)))
     }
 
-    /// Bitrate the encoder should use now (D6, D8).
-    pub fn target_kbps(&self) -> u32 {
-        let peers = self.peers();
-        let bwes: Vec<Option<u32>> = peers
+    /// Rates of the layers actually being encoded, for new peers'
+    /// selectors and the BWE `set_bitrate` range.
+    fn layer_rates(&self) -> LayerRates {
+        let mut rates = LayerRates::default();
+        for (layer, kbps) in self.layers.lock().unwrap().iter() {
+            match layer {
+                Layer::High => rates.high_kbps = Some(*kbps),
+                Layer::Low => rates.low_kbps = Some(*kbps),
+            }
+        }
+        rates
+    }
+
+    /// The session reports the layers the pipeline is really encoding
+    /// (at start and on runtime fallback): adopt them in every peer's
+    /// selector, forcing a switch (with a deduped per-layer IDR request)
+    /// for peers whose layer just vanished -- the single-layer software
+    /// fallback therefore leaves every peer on that sole layer.
+    pub fn set_available_layers(&self, layers: &[(Layer, u32)]) {
+        if layers.is_empty() {
+            return;
+        }
+        let mut rates = LayerRates::default();
+        for (layer, kbps) in layers {
+            match layer {
+                Layer::High => rates.high_kbps = Some(*kbps),
+                Layer::Low => rates.low_kbps = Some(*kbps),
+            }
+        }
+        *self.layers.lock().unwrap() = layers.to_vec();
+        let selectors: Vec<Arc<Mutex<LayerSelector>>> = self
+            .peers
+            .lock()
+            .unwrap()
             .iter()
-            .filter(|p| p.connected)
-            .map(|p| p.bwe_kbps)
+            .map(|p| p.layer_sel.clone())
             .collect();
+        for sel in selectors {
+            if let Some(target) = sel.lock().unwrap().set_rates(rates) {
+                self.request_layer_keyframe(target);
+            }
+        }
+    }
+
+    /// Register the per-layer keyframe callback (session wiring over the
+    /// pipeline's encoder objects). Until registered, layer requests
+    /// fall back to the legacy all-layers `on_keyframe`.
+    pub fn set_on_keyframe_layer(&self, cb: LayerKeyframeFn) {
+        *self.on_keyframe_layer.lock().unwrap() = Some(cb);
+    }
+
+    /// Ask the encoder for an IDR of `layer`, deduplicated across peers
+    /// for `LAYER_IDR_DEDUPE_MS` (the encoder's per-layer IdrGate remains
+    /// the emission authority; suppressed repeats coalesce into its
+    /// pending force). Returns whether this call forwarded the request.
+    pub fn request_layer_keyframe(&self, layer: Layer) -> bool {
+        let now_ms = self.created.elapsed().as_millis() as u64;
+        {
+            let mut seen = self.idr_dedupe.lock().unwrap();
+            if seen
+                .get(&layer)
+                .is_some_and(|last| now_ms.saturating_sub(*last) < LAYER_IDR_DEDUPE_MS)
+            {
+                return false;
+            }
+            seen.insert(layer, now_ms);
+        }
+        if let Some(cb) = self.on_keyframe_layer.lock().unwrap().clone() {
+            cb(layer);
+        } else {
+            (self.on_keyframe)();
+        }
+        true
+    }
+
+    /// Bitrate the (high) encoder should use now (D6, D8).
+    ///
+    /// Per-viewer BWE deliberately does NOT feed this any more: the
+    /// slowest viewer's estimate must never drag the high layer's rate
+    /// down for everyone (1.2). Congestion now demotes only that peer
+    /// (see `LayerSelector` in `run_peer`); the global high rate is the
+    /// preset capped by the upload share alone. The free `target_kbps`
+    /// helper keeps its BWE-aware rule for its existing callers/tests;
+    /// this method passes it no estimates.
+    pub fn target_kbps(&self) -> u32 {
+        let connected = self.peers().iter().filter(|p| p.connected).count();
         target_kbps(
             *self.preset_kbps.lock().unwrap(),
-            &bwes,
+            &[],
             *self.upload_kbps.lock().unwrap(),
-            bwes.len(),
+            connected,
         )
     }
 
@@ -617,25 +1224,86 @@ impl Hub {
         self.peer_count.store(0, Relaxed);
     }
 
-    /// Same encoded access unit to every peer: one encode, zero extra copies (D6).
-    pub fn send_video(&self, data: Arc<[u8]>, capture_time_100ns: i64, keyframe: bool) {
+    /// One encoded AU of `layer` from producer generation `producer`
+    /// to each peer whose selector admits it: peers on the other
+    /// layer never see it (bitstream isolation), a peer mid-switch
+    /// sees only the target's decodable AU, and a peer already
+    /// decoding this layer from a previous producer (the runtime-
+    /// fallback substitute under the same tag) sees only the new
+    /// producer's decodable AU -- the producer change is identified
+    /// here, on the delivery path under the peers lock, before the
+    /// first substitute AU is routed, not by the control loop's
+    /// ~1 s-later layer update (which never clears an armed gate).
+    ///
+    /// The per-peer queue cap applies to keyframes too: a peer whose
+    /// queue is full sheds this AU alone (the others are unaffected),
+    /// marks its own keyframe need for reacquisition, and the AU is
+    /// *not* committed -- a decodable target AU dropped by this
+    /// local limit does not complete a switch, so the peer keeps
+    /// waiting for the next decodable AU of the target producer.
+    /// Shedding also arms the selector's overflow gate
+    /// (`note_hub_overflow`): AUs already queued for this peer are
+    /// preserved, in order, ahead of the loss, but no later AU is
+    /// enqueued for this peer -- P-frames, headerless keyframes, and
+    /// even AUs arriving after queue space frees up -- until a
+    /// decodable AU of its effective layer actually enters the
+    /// queue (`commit_admit` clears the gate). Merely marking
+    /// `needs_kf` would let the loop request a recovery IDR while
+    /// dependent P-frames kept flowing past the gap. Audio/control
+    /// messages never pass through this cap. The AU itself is
+    /// shared behind one `Arc` -- one encode, zero extra copies (D6).
+    pub fn send_video_layer(
+        &self,
+        data: Arc<[u8]>,
+        capture_time_100ns: i64,
+        keyframe: bool,
+        layer: Layer,
+        producer: u64,
+    ) {
         if self.peer_count.load(Relaxed) == 0 {
             return;
         }
+        let decodable = keyframe && has_idr(&data) && has_sps(&data) && has_pps(&data);
         let mut peers = self.peers.lock().unwrap();
         peers.retain(|p| {
-            if !keyframe && p.queued_video.load(Relaxed) >= MAX_QUEUED_VIDEO {
+            let mut sel = p.layer_sel.lock().unwrap();
+            sel.observe_producer(layer, producer);
+            if !sel.would_admit(layer, producer, decodable) {
+                // Dropped for this peer alone. An AU of the layer it
+                // is (switching to) decoding that cannot pass yet --
+                // a target P-frame, a straggler of the previous
+                // producer, or a substitute's P-frame under the same
+                // tag -- marks reacquisition; other layers' traffic
+                // stays silent.
+                if layer == sel.effective() {
+                    p.needs_kf.store(true, Relaxed);
+                }
+                return true;
+            }
+            if p.queued_video.load(Relaxed) >= MAX_QUEUED_VIDEO {
+                // This AU is lost from this peer's chain: gate every
+                // later AU for this peer alone until a decodable AU
+                // is actually enqueued (queued AUs are untouched).
+                sel.note_hub_overflow();
                 p.needs_kf.store(true, Relaxed);
                 return true;
             }
             p.queued_video.fetch_add(1, Relaxed);
             if p.tx
-                .send(Msg::Video(data.clone(), capture_time_100ns, keyframe))
+                .send(Msg::Video(
+                    data.clone(),
+                    capture_time_100ns,
+                    keyframe,
+                    decodable,
+                ))
                 .is_err()
             {
                 p.queued_video.fetch_sub(1, Relaxed);
                 false
             } else {
+                if let Some(done) = sel.commit_admit(layer, producer, decodable) {
+                    p.info.lock().unwrap().layer = Some(done.name().into());
+                }
                 true
             }
         });
@@ -697,16 +1365,12 @@ impl Hub {
             )
         };
         let offer: SdpOffer = serde_json::from_str(offer_json).context("oferta SDP inválida")?;
-        // No BWE: its pacer queues up to ~2 s when the encoder overshoots the estimate. We prefer loss to lag.
-        let mut rtc_cfg = RtcConfig::new()
-            .clear_codecs()
-            .enable_h264(true)
-            .enable_opus(true, false)
-            .enable_bwe(None)
-            .set_stats_interval(Some(Duration::from_secs(1)));
-        // Offer the High 4.2 the encoders actually emit (see the helper).
-        add_h264_high_4_2(&mut rtc_cfg);
-        let mut rtc = rtc_cfg.build(Instant::now());
+        // BWE/TWCC + pacer on (see `host_rtc_config`): the initial
+        // estimate is the preferred layer's rate; per-peer estimates
+        // drive layer selection in `run_peer`, never the global rate.
+        let rates = self.layer_rates();
+        let initial_kbps = rates.high_kbps.unwrap_or(*self.preset_kbps.lock().unwrap());
+        let mut rtc = host_rtc_config(initial_kbps).build(Instant::now());
 
         let sockets = gather_candidates(&mut rtc, route)?;
         let answer = rtc
@@ -715,9 +1379,11 @@ impl Hub {
             .map_err(|e| anyhow!("SDP: {e}"))?;
         let answer_json = serde_json::to_string(&answer)?;
 
+        let layer_sel = Arc::new(Mutex::new(LayerSelector::new(rates)));
         let info = Arc::new(Mutex::new(PeerInfo {
             id,
             name: clean,
+            layer: Some(rates.preferred().name().into()),
             ..Default::default()
         }));
         let queued_video = Arc::new(AtomicUsize::new(0));
@@ -738,6 +1404,7 @@ impl Hub {
                 info: info.clone(),
                 queued_video: queued_video.clone(),
                 needs_kf: needs_kf.clone(),
+                layer_sel: layer_sel.clone(),
             });
             self.peer_count.store(peers.len(), Relaxed);
             guard.armed = false;
@@ -765,6 +1432,7 @@ impl Hub {
                     needs_kf,
                     id,
                     hub_peer,
+                    layer_sel,
                 ) {
                     eprintln!("[peer {id}] encerrado: {e:#}");
                 }
@@ -905,16 +1573,35 @@ pub fn spawn_udp_readers(
     Ok(())
 }
 
-/// Guard against `str0m` SendQueue bufferbloat: returns `(should_send, request_kf)` and updates `awaiting_kf`.
+/// Guard against `str0m` SendQueue bufferbloat: returns
+/// `(should_send, request_kf)` and updates `awaiting_kf`.
+///
+/// Congestion sheds *every* video AU, keyframes included: letting
+/// an IDR into an already over-age/over-bytes SendQueue (the old
+/// `shed_video_frame(true, true)` accepted it) piles a large IDR
+/// behind the backlog on every periodic/recovery IDR, so under a
+/// persistent bottleneck IDRs could accumulate in str0m's queue
+/// without bound while the pacer drains at the estimated rate.
+/// A shed AU (keyframe or not) marks reacquisition, and while
+/// `awaiting_kf` only a *decodable* AU (IDR+SPS+PPS, as computed by
+/// the Hub and carried in `Msg::Video`) that passes the congestion
+/// gate clears the state -- admitting the next AU only once the
+/// queue has drained below the limit. A headerless keyframe
+/// (`keyframe` at the encoder, `decodable == false` here) does NOT
+/// clear it: after a shed -- including a shed decodable switch IDR
+/// the Hub already committed -- the receiver never got the SPS/PPS
+/// chain to decode from, so P-frames and headerless IDRs stay
+/// blocked until a decodable AU actually enters the queue. Audio
+/// and controls never pass through here.
 pub(crate) fn shed_video_frame(
     congested: bool,
-    keyframe: bool,
+    decodable: bool,
     awaiting_kf: &mut bool,
 ) -> (bool, bool) {
-    if congested && !keyframe {
+    if congested {
         *awaiting_kf = true;
         (false, true)
-    } else if *awaiting_kf && !keyframe {
+    } else if *awaiting_kf && !decodable {
         (false, true)
     } else {
         *awaiting_kf = false;
@@ -1352,7 +2039,17 @@ fn run_peer(
     needs_kf: Arc<AtomicBool>,
     peer_id: u64,
     hub: Weak<Hub>,
+    layer_sel: Arc<Mutex<LayerSelector>>,
 ) -> Result<()> {
+    // Per-layer IDR ask (deduped in the hub), falling back to the legacy
+    // all-layers callback when the hub is already gone.
+    let request_layer = |layer: Layer| match hub.upgrade() {
+        Some(h) => {
+            h.request_layer_keyframe(layer);
+        }
+        None => on_keyframe(),
+    };
+    let mut applied_bwe_range: Option<(u32, u32)> = None;
     let sock_map: Vec<(SocketAddr, Arc<UdpSocket>)> = sockets
         .into_iter()
         .filter_map(|s| s.local_addr().ok().map(|a| (a, s)))
@@ -1437,13 +2134,36 @@ fn run_peer(
                         let eligible = video_sps.can_request_recovery()
                             && (sent_keyframe || initial == Initial::Done);
                         if recovery.try_fire(now_ms, eligible) {
-                            on_keyframe();
+                            // PLI/FIR asks for the layer this peer is
+                            // actually receiving (or switching to).
+                            request_layer(layer_sel.lock().unwrap().effective());
                         }
                     }
-                    Event::EgressBitrateEstimate(
-                        BweKind::Twcc { estimate, .. } | BweKind::Remb { estimate, .. },
-                    ) => {
-                        info.lock().unwrap().bwe_kbps = Some((estimate.as_u64() / 1000) as u32);
+                    Event::EgressBitrateEstimate(kind) => {
+                        // Every egress estimate is shown as this peer's
+                        // BWE, but only measurable TWCC updates feed
+                        // its layer selector (`on_bwe_kind`): REMB is
+                        // the receiver's estimate and never proves this
+                        // sender's probing headroom; a TWCC
+                        // `can_probe: false` (retained estimate) and
+                        // the `can_probe: true` activation edge
+                        // (initial/retained estimate, str0m 0.26.0
+                        // `session.rs` `(true, _)` arm) invalidate /
+                        // start no window -- see `LayerSelector`.
+                        let shown = match &kind {
+                            BweKind::Twcc { estimate, .. } | BweKind::Remb { estimate, .. } => {
+                                Some((estimate.as_u64() / 1000) as u32)
+                            }
+                            _ => None,
+                        };
+                        if let Some(kbps) = shown {
+                            info.lock().unwrap().bwe_kbps = Some(kbps);
+                        }
+                        let now_ms = started.elapsed().as_millis() as u64;
+                        if let Some(target) = layer_sel.lock().unwrap().on_bwe_kind(&kind, now_ms) {
+                            info.lock().unwrap().layer = Some(target.name().into());
+                            request_layer(target);
+                        }
                     }
                     Event::PeerStats(s) => {
                         let mut i = info.lock().unwrap();
@@ -1505,7 +2225,8 @@ fn run_peer(
                 Initial::Fire => {
                     initial = Initial::Done;
                     recovery.anchor(now_ms);
-                    on_keyframe();
+                    // First image comes from this peer's preferred layer.
+                    request_layer(layer_sel.lock().unwrap().effective());
                 }
                 Initial::Pending => initial = Initial::Pending,
                 Initial::Done => {
@@ -1530,7 +2251,33 @@ fn run_peer(
             let eligible =
                 video_sps.can_request_recovery() && (sent_keyframe || initial == Initial::Done);
             if recovery.try_fire(now_ms, eligible) {
-                on_keyframe();
+                request_layer(layer_sel.lock().unwrap().effective());
+            }
+        }
+        // Layer-policy upkeep on the peer-loop cadence: expire stale
+        // BWE samples (resetting both sustain windows) and keep str0m's
+        // BWE probing range current -- minimum = low rate, desired =
+        // 125% of the high rate (the approved promotion goal), so
+        // while this peer rides the low layer the estimator keeps
+        // probing to the level a promotion must measure, and the
+        // promotion is earned by measured headroom, never assumed.
+        // Applied only on change.
+        {
+            let now_ms = started.elapsed().as_millis() as u64;
+            let mut sel = layer_sel.lock().unwrap();
+            if let Some(target) = sel.tick(now_ms) {
+                drop(sel);
+                info.lock().unwrap().layer = Some(target.name().into());
+                request_layer(target);
+            } else if let Some(range) = sel.rates().bwe_min_desired()
+                && applied_bwe_range != Some(range)
+            {
+                applied_bwe_range = Some(range);
+                drop(sel);
+                rtc.bwe().set_bitrate(
+                    Bitrate::kbps(u64::from(range.0)),
+                    Bitrate::kbps(u64::from(range.1)),
+                );
             }
         }
         let now = Instant::now();
@@ -1581,7 +2328,7 @@ fn run_peer(
                             }
                         }
                     }
-                    Msg::Video(data, t, keyframe) => {
+                    Msg::Video(data, t, keyframe, decodable) => {
                         queued_video.fetch_sub(1, Relaxed);
                         // Capture the FULL SPS before choosing (or
                         // re-choosing) the PT: only the emitted bytes
@@ -1629,8 +2376,10 @@ fn run_peer(
                             (connected, video_mid, video_sps.locked())
                         {
                             // Guard against SendQueue bufferbloat: str0m's SendQueue is unbounded,
-                            // so if unsent packets exceed 100 ms or 180 KB, shed inter-frames and
-                            // wait for a fresh keyframe once the queue drains.
+                            // so if unsent packets exceed 100 ms or 180 KB, shed every video AU
+                            // (keyframes included, see `shed_video_frame`) and pass the next
+                            // decodable AU only once the queue has drained. Audio below is
+                            // never shed here.
                             let congested = rtc
                                 .direct_api()
                                 .stream_tx_by_mid(mid, None)
@@ -1641,8 +2390,12 @@ fn run_peer(
                                             now.saturating_duration_since(t0) > MAX_SEND_QUEUE_AGE
                                         })
                                 });
+                            // The Hub-apurado `decodable` (IDR+SPS+PPS)
+                            // decides reopening after a shed -- a
+                            // headerless keyframe does not (see
+                            // `shed_video_frame`).
                             let (send_now, req_kf) =
-                                shed_video_frame(congested, keyframe, &mut awaiting_kf);
+                                shed_video_frame(congested, decodable, &mut awaiting_kf);
                             if req_kf {
                                 needs_kf.store(true, Relaxed);
                             }
@@ -1874,13 +2627,7 @@ mod tests {
         let mut vapi = viewer.sdp_api();
         vapi.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
         let (offer, pending) = vapi.apply().expect("viewer offer");
-        let mut host_cfg = RtcConfig::new()
-            .clear_codecs()
-            .enable_h264(true)
-            .enable_opus(true, false)
-            .enable_bwe(None);
-        add_h264_high_4_2(&mut host_cfg);
-        let mut host = host_cfg.build(Instant::now());
+        let mut host = host_rtc_config(9_000).build(Instant::now());
         let answer = host.sdp_api().accept_offer(offer).expect("host answer");
         let json = serde_json::to_string(&answer).unwrap();
         // Os dois padrões de constraints de perfil 100 são ofertados e
@@ -2327,13 +3074,7 @@ mod tests {
         let mut papi = peer.sdp_api();
         let mid = papi.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
         let (offer, _pending) = papi.apply().expect("peer offer");
-        let mut host_cfg = RtcConfig::new()
-            .clear_codecs()
-            .enable_h264(true)
-            .enable_opus(true, false)
-            .enable_bwe(None);
-        add_h264_high_4_2(&mut host_cfg);
-        let mut host = host_cfg.build(Instant::now());
+        let mut host = host_rtc_config(9_000).build(Instant::now());
         host.sdp_api().accept_offer(offer).expect("host answer");
         assert!(
             host.writer(mid).is_some(),
@@ -2662,6 +3403,1065 @@ mod tests {
             !has_negotiable_h264_pt(&mut host0, mid0),
             "candidatos: {:?}",
             negotiated_h264_candidates(&mut host0, mid0)
+        );
+    }
+
+    // ---- 1.2: seleção de camada por espectador ----
+
+    fn both_rates() -> LayerRates {
+        LayerRates {
+            high_kbps: Some(9_000),
+            low_kbps: Some(2_500),
+        }
+    }
+
+    fn selector_on(layer: Layer, rates: LayerRates) -> LayerSelector {
+        let mut s = LayerSelector::new(rates);
+        if s.effective() == layer {
+            assert!(s.admit(layer, 0, true), "complete a seleção inicial");
+        } else {
+            s.current = layer;
+            s.pending = None;
+        }
+        s
+    }
+
+    /// Selector already decoding `layer` from producer generation
+    /// `producer` (as after a committed stamped AU).
+    fn selector_on_producer(layer: Layer, producer: u64) -> LayerSelector {
+        let mut s = selector_on(layer, both_rates());
+        s.current_producer = Some(producer);
+        s
+    }
+
+    /// One real-path TWCC event as `run_peer` drives it: the event
+    /// into the selector, then the peer-loop `tick` at the same
+    /// clock right after draining it. Every TWCC test event goes
+    /// through here (or `bwe_step`), so a tick always separates
+    /// consecutive events -- ticking after the activation edge
+    /// must not discard the next update as another edge.
+    fn twcc_step(s: &mut LayerSelector, kbps: u32, can_probe: bool, now_ms: u64) -> Option<Layer> {
+        let from_event = s.on_twcc(kbps, can_probe, now_ms);
+        let from_tick = s.tick(now_ms);
+        assert!(
+            from_event.is_none() || from_tick.is_none(),
+            "evento e tick não disparam juntos em {now_ms} ms"
+        );
+        from_event.or(from_tick)
+    }
+
+    /// One real-path BWE event: `on_bwe_kind` plus the peer-loop
+    /// `tick` right after it (same interleave as `twcc_step`).
+    fn bwe_step(s: &mut LayerSelector, kind: &BweKind, now_ms: u64) -> Option<Layer> {
+        let from_event = s.on_bwe_kind(kind, now_ms);
+        let from_tick = s.tick(now_ms);
+        assert!(
+            from_event.is_none() || from_tick.is_none(),
+            "evento BWE e tick não disparam juntos em {now_ms} ms"
+        );
+        from_event.or(from_tick)
+    }
+
+    /// Feed one measurable TWCC update on the real path: prime the
+    /// `can_probe` activation edge first (same instant, never
+    /// evidence by itself), then the measurable sample under
+    /// test -- each followed by its peer-loop tick.
+    fn measurable(s: &mut LayerSelector, kbps: u32, now_ms: u64) -> Option<Layer> {
+        if !s.twcc_capable {
+            assert_eq!(
+                twcc_step(s, kbps, true, now_ms),
+                None,
+                "borda de ativação não é evidência"
+            );
+        }
+        twcc_step(s, kbps, true, now_ms)
+    }
+
+    /// Regressão do caminho real: `run_peer` roda `tick` logo
+    /// depois de cada evento drenado. A borda de ativação não
+    /// carrega amostra, então esse tick via a capacidade TWCC
+    /// recém-ligada e cada evento seguinte virava "nova borda" --
+    /// nenhuma janela começava. Estes eventos vão crus por
+    /// `twcc_step` (sem re-primar a borda), com tick intercalado
+    /// entre todos, incluindo ticks sem evento.
+    #[test]
+    fn layer_twcc_tick_between_every_event_still_starts_windows() {
+        // Subida 10 s: borda inicial em 0, mensuráveis a partir de
+        // 1_000, cada uma seguida de tick; ticks extras sem evento
+        // entre a borda e a primeira mensurável não a desfazem.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(s.tick(0), None, "tick antes de qualquer evento");
+        assert_eq!(twcc_step(&mut s, 12_000, true, 0), None, "borda inicial");
+        assert!(s.twcc_capable, "borda liga a capacidade");
+        assert_eq!(s.tick(500), None, "tick sem amostra após a borda");
+        assert!(s.twcc_capable, "tick sem amostra mantém a capacidade");
+        assert_eq!(
+            twcc_step(&mut s, 12_000, true, 1_000),
+            None,
+            "1ª mensurável"
+        );
+        assert_eq!(twcc_step(&mut s, 12_000, true, 6_000), None);
+        assert_eq!(twcc_step(&mut s, 12_000, true, 10_999), None);
+        assert_eq!(
+            twcc_step(&mut s, 12_000, true, 11_000),
+            Some(Layer::High),
+            "10 s da 1ª mensurável, com tick entre cada evento"
+        );
+        // Queda 2 s pelo mesmo caminho cru.
+        let mut s = selector_on(Layer::High, both_rates());
+        assert_eq!(twcc_step(&mut s, 8_000, true, 0), None, "borda inicial");
+        assert_eq!(s.tick(0), None);
+        assert_eq!(twcc_step(&mut s, 8_000, true, 1_000), None, "abaixo: abre");
+        assert_eq!(twcc_step(&mut s, 8_000, true, 2_999), None);
+        assert_eq!(twcc_step(&mut s, 8_000, true, 3_000), Some(Layer::Low));
+        // Perda/reconexão: `false` desliga a capacidade (tick
+        // seguinte não a religa), a volta exige nova borda -- e
+        // ticks após ela não a desfazem.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(twcc_step(&mut s, 12_000, true, 0), None, "borda");
+        assert_eq!(twcc_step(&mut s, 12_000, true, 1_000), None, "janela abre");
+        assert_eq!(twcc_step(&mut s, 12_000, false, 2_000), None, "perda");
+        assert!(!s.twcc_capable, "can_probe:false desliga a capacidade");
+        assert_eq!(
+            twcc_step(&mut s, 12_000, true, 3_000),
+            None,
+            "borda de retorno"
+        );
+        assert!(s.twcc_capable);
+        assert_eq!(twcc_step(&mut s, 12_000, true, 4_000), None, "nova janela");
+        assert_eq!(twcc_step(&mut s, 12_000, true, 9_000), None);
+        assert_eq!(twcc_step(&mut s, 12_000, true, 13_999), None);
+        assert_eq!(twcc_step(&mut s, 12_000, true, 14_000), Some(Layer::High));
+        // Gap > 5 s expirado por tick: a capacidade continua
+        // ligada, então o próximo `true` é mensurável (não borda
+        // descartada) e só reinicia a janela -- promoção 10 s
+        // depois dele, não 10 s depois da mensurável seguinte.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(twcc_step(&mut s, 12_000, true, 0), None, "borda");
+        assert_eq!(twcc_step(&mut s, 12_000, true, 1_000), None, "janela abre");
+        assert_eq!(s.tick(7_000), None, "expirada: janela zerada");
+        assert!(s.twcc_capable, "expiração não desliga a capacidade");
+        assert_eq!(
+            twcc_step(&mut s, 12_000, true, 7_000),
+            None,
+            "mensurável: reinicia"
+        );
+        assert_eq!(twcc_step(&mut s, 12_000, true, 12_000), None);
+        assert_eq!(twcc_step(&mut s, 12_000, true, 16_999), None);
+        assert_eq!(twcc_step(&mut s, 12_000, true, 17_000), Some(Layer::High));
+    }
+
+    #[test]
+    fn layer_demote_after_2s_below_high_bitrate_only() {
+        assert_eq!(LAYER_DOWN_SUSTAIN_MS, 2_000, "queda sustentada: 2 s");
+        let mut s = selector_on(Layer::High, both_rates());
+        assert_eq!(measurable(&mut s, 8_000, 0), None);
+        assert_eq!(
+            measurable(&mut s, 8_000, 1_999),
+            None,
+            "ainda não sustentou 2 s"
+        );
+        assert_eq!(s.effective(), Layer::High);
+        assert_eq!(measurable(&mut s, 8_000, 2_000), Some(Layer::Low));
+        assert_eq!(s.effective(), Layer::Low);
+        // Switch pending: samples never re-fire a second request.
+        assert_eq!(measurable(&mut s, 1_000, 2_100), None);
+        // A sample back at/above the high bitrate resets the window.
+        let mut s = selector_on(Layer::High, both_rates());
+        assert_eq!(measurable(&mut s, 8_000, 0), None);
+        assert_eq!(measurable(&mut s, 9_000, 1_000), None);
+        assert_eq!(
+            measurable(&mut s, 8_000, 1_500),
+            None,
+            "janela recomeça aqui"
+        );
+        assert_eq!(measurable(&mut s, 8_000, 3_499), None);
+        assert_eq!(measurable(&mut s, 8_000, 3_500), Some(Layer::Low));
+        // Exactly at the high bitrate is not below it.
+        let mut s = selector_on(Layer::High, both_rates());
+        assert_eq!(measurable(&mut s, 9_000, 0), None);
+        assert_eq!(measurable(&mut s, 9_000, 60_000), None);
+    }
+
+    #[test]
+    fn layer_promote_after_10s_with_25pct_headroom_and_reset_on_loss() {
+        assert_eq!(LAYER_UP_SUSTAIN_MS, 10_000, "subida sustentada: 10 s");
+        assert_eq!(LAYER_HEADROOM_PCT, 125, "folga de 25% sobre a alta");
+        // 11_250 kbps = exatamente 125% de 9_000. Amostras
+        // mensuráveis a cada <= 5 s mantêm a janela fresca.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(measurable(&mut s, 11_250, 0), None);
+        assert_eq!(measurable(&mut s, 11_250, 5_000), None);
+        assert_eq!(measurable(&mut s, 11_250, 9_999), None);
+        assert_eq!(measurable(&mut s, 11_250, 10_000), Some(Layer::High));
+        // Perder a folga zera a janela: precisa de outros 10 s.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(measurable(&mut s, 11_250, 0), None);
+        assert_eq!(
+            measurable(&mut s, 11_249, 5_000),
+            None,
+            "1 kbps abaixo da folga"
+        );
+        assert_eq!(
+            measurable(&mut s, 11_250, 6_000),
+            None,
+            "janela recomeça aqui"
+        );
+        assert_eq!(measurable(&mut s, 11_250, 11_000), None);
+        assert_eq!(measurable(&mut s, 11_250, 15_999), None);
+        assert_eq!(measurable(&mut s, 11_250, 16_000), Some(Layer::High));
+        // Folga refere-se ao bitrate da alta, não à estimativa atual:
+        // sondar só até o dobro da baixa (5_000) nunca promove.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(measurable(&mut s, 5_000, 0), None);
+        assert_eq!(measurable(&mut s, 5_000, 60_000), None);
+    }
+
+    #[test]
+    fn layer_absent_or_expired_sample_proves_no_headroom() {
+        // Sem amostra alguma: nunca promove nem desce.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(s.tick(100_000), None);
+        assert_eq!(s.effective(), Layer::Low);
+        // Amostra fresca caduca com o tempo: a janela de 10 s zera.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(measurable(&mut s, 12_000, 0), None);
+        assert_eq!(s.tick(4_000), None, "fresca, mas < 10 s");
+        assert_eq!(s.tick(6_000), None, "expirada (>5 s): janela zerada");
+        assert!(
+            s.twcc_capable,
+            "tick expirado zera a janela, não a capacidade TWCC"
+        );
+        assert_eq!(measurable(&mut s, 12_000, 6_000), None, "nova janela aqui");
+        assert_eq!(measurable(&mut s, 12_000, 11_000), None);
+        assert_eq!(measurable(&mut s, 12_000, 15_999), None);
+        assert_eq!(measurable(&mut s, 12_000, 16_000), Some(Layer::High));
+        // Idem para a queda: amostra expirada não sustenta descida.
+        let mut s = selector_on(Layer::High, both_rates());
+        assert_eq!(measurable(&mut s, 1_000, 0), None);
+        assert_eq!(s.tick(6_000), None, "expirada: janela zerada");
+        assert_eq!(measurable(&mut s, 1_000, 6_000), None);
+        assert_eq!(measurable(&mut s, 1_000, 7_999), None);
+        assert_eq!(measurable(&mut s, 1_000, 8_000), Some(Layer::Low));
+    }
+
+    #[test]
+    fn layer_new_sample_after_gap_over_5s_without_tick_restarts_window() {
+        // Sem tick entre as amostras: a segunda amostra chega 9_999 ms
+        // depois da primeira (> teto de 5_000 ms). Expirar ANTES de
+        // sobrescrever `last_sample_ms` recomeça a janela nela;
+        // sobrescrever primeiro completaria 10 s de uma janela que
+        // ninguém mediu no intervalo.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(measurable(&mut s, 12_000, 0), None);
+        assert_eq!(
+            measurable(&mut s, 12_000, 9_999),
+            None,
+            "gap > 5 s: janela recomeça na amostra nova"
+        );
+        assert_eq!(
+            measurable(&mut s, 12_000, 14_999),
+            None,
+            "4 s mais tarde: < 10 s"
+        );
+        assert_eq!(measurable(&mut s, 12_000, 19_998), None);
+        assert_eq!(
+            measurable(&mut s, 12_000, 19_999),
+            Some(Layer::High),
+            "10 s da nova janela (9_999..19_999), com amostras frescas"
+        );
+        // E o teto exato (5_000 ms) continua fresco: sem expiração.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(measurable(&mut s, 12_000, 0), None);
+        assert_eq!(measurable(&mut s, 12_000, 5_000), None);
+        assert_eq!(measurable(&mut s, 12_000, 10_000), Some(Layer::High));
+    }
+
+    /// A ligação política<->eventos (a mesma que `run_peer` faz com
+    /// `Event::EgressBitrateEstimate`): só TWCC mensurável promove;
+    /// REMB alto sem sondagem local nunca promove; `can_probe: false`
+    /// zera na hora; a borda `can_probe: true` (estimativa inicial/
+    /// retida do str0m 0.26.0) não inicia janela nenhuma.
+    #[test]
+    fn layer_bwe_event_flow_remb_never_promotes_probe_loss_and_edge_reset() {
+        fn twcc(kbps: u64, can_probe: bool) -> BweKind {
+            BweKind::Twcc {
+                estimate: Bitrate::kbps(kbps),
+                can_probe,
+            }
+        }
+        fn remb(kbps: u64) -> BweKind {
+            BweKind::Remb {
+                estimate: Bitrate::kbps(kbps),
+                mid: Mid::from("0"),
+            }
+        }
+        // REMB muito acima de 125% por >10 s: o receptor acha que há
+        // folga, mas isto não comprova sondagem local de subida.
+        let mut s = selector_on(Layer::Low, both_rates());
+        for t in [0, 2_000, 4_000, 6_000, 8_000, 10_000, 20_000] {
+            assert_eq!(bwe_step(&mut s, &remb(99_999), t), None, "REMB em {t} ms");
+            assert_eq!(s.effective(), Layer::Low);
+        }
+        // Borda can_probe:true com folga enorme, sozinha, não inicia
+        // janela: a próxima mensurável é que começa a contar.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(
+            bwe_step(&mut s, &twcc(99_999, true), 0),
+            None,
+            "borda: retida/inicial"
+        );
+        assert_eq!(
+            bwe_step(&mut s, &twcc(99_999, true), 9_999),
+            None,
+            "1ª mensurável aqui"
+        );
+        assert_eq!(bwe_step(&mut s, &twcc(99_999, true), 14_999), None);
+        assert_eq!(
+            bwe_step(&mut s, &twcc(99_999, true), 19_999),
+            Some(Layer::High)
+        );
+        // Pelas regras da API, TWCC mensurável (updates consecutivos
+        // can_probe:true) com >=125% sustentado promove.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(
+            bwe_step(&mut s, &twcc(9_000, true), 0),
+            None,
+            "borda inicial"
+        );
+        for t in [0, 4_000, 8_000] {
+            assert_eq!(bwe_step(&mut s, &twcc(12_000, true), t), None);
+        }
+        assert_eq!(
+            bwe_step(&mut s, &twcc(12_000, true), 10_000),
+            Some(Layer::High)
+        );
+        // Perda de sondagem zera na hora, mesmo com estimativa
+        // retida acima da folga; a volta exige nova borda + 10 s
+        // de mensuráveis novas.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(bwe_step(&mut s, &twcc(12_000, true), 0), None, "borda");
+        assert_eq!(
+            bwe_step(&mut s, &twcc(12_000, true), 1_000),
+            None,
+            "mensurável: janela abre"
+        );
+        assert_eq!(
+            bwe_step(&mut s, &twcc(12_000, false), 2_000),
+            None,
+            "can_probe:false invalida já"
+        );
+        assert_eq!(
+            bwe_step(&mut s, &twcc(12_000, true), 3_000),
+            None,
+            "borda de retorno"
+        );
+        assert_eq!(
+            bwe_step(&mut s, &twcc(12_000, true), 4_000),
+            None,
+            "nova janela aqui"
+        );
+        assert_eq!(bwe_step(&mut s, &twcc(12_000, true), 9_000), None);
+        assert_eq!(bwe_step(&mut s, &twcc(12_000, true), 13_999), None);
+        assert_eq!(
+            bwe_step(&mut s, &twcc(12_000, true), 14_000),
+            Some(Layer::High)
+        );
+        // can_probe:false também zera a janela de queda em curso.
+        let mut s = selector_on(Layer::High, both_rates());
+        assert_eq!(bwe_step(&mut s, &twcc(8_000, true), 0), None, "borda");
+        assert_eq!(
+            bwe_step(&mut s, &twcc(8_000, true), 1_000),
+            None,
+            "abaixo: abre"
+        );
+        assert_eq!(
+            bwe_step(&mut s, &twcc(8_000, false), 1_500),
+            None,
+            "perda zera"
+        );
+        assert_eq!(bwe_step(&mut s, &twcc(8_000, true), 2_000), None, "borda");
+        assert_eq!(
+            bwe_step(&mut s, &twcc(8_000, true), 2_500),
+            None,
+            "nova janela aqui"
+        );
+        assert_eq!(bwe_step(&mut s, &twcc(8_000, true), 4_499), None);
+        assert_eq!(
+            bwe_step(&mut s, &twcc(8_000, true), 4_500),
+            Some(Layer::Low)
+        );
+    }
+
+    #[test]
+    fn layer_bwe_probe_target_measures_the_125pct_goal() {
+        // O objetivo de sondagem (`set_bitrate` desired) é a meta
+        // aprovada de subida: 125% da alta, não a alta em si.
+        assert_eq!(both_rates().bwe_min_desired(), Some((2_500, 11_250)));
+        let high_only = LayerRates {
+            high_kbps: Some(9_000),
+            low_kbps: None,
+        };
+        assert_eq!(high_only.bwe_min_desired(), Some((9_000, 11_250)));
+        let low_only = LayerRates {
+            high_kbps: None,
+            low_kbps: Some(2_500),
+        };
+        assert_eq!(low_only.bwe_min_desired(), Some((2_500, 2_500)));
+        assert_eq!(LayerRates::default().bwe_min_desired(), None);
+        // Arredonda para cima: 9_001 kbps x 125% = 11_251,25 -> 11_252.
+        let odd = LayerRates {
+            high_kbps: Some(9_001),
+            low_kbps: Some(2_500),
+        };
+        assert_eq!(odd.bwe_min_desired(), Some((2_500, 11_252)));
+    }
+
+    #[test]
+    fn layer_single_layer_sessions_never_switch() {
+        let high_only = LayerRates {
+            high_kbps: Some(9_000),
+            low_kbps: None,
+        };
+        let mut s = selector_on(Layer::High, high_only);
+        assert_eq!(measurable(&mut s, 10, 0), None);
+        assert_eq!(measurable(&mut s, 10, 100_000), None);
+        assert_eq!(s.effective(), Layer::High);
+        let low_only = LayerRates {
+            high_kbps: None,
+            low_kbps: Some(2_500),
+        };
+        let mut s = selector_on(Layer::Low, low_only);
+        assert_eq!(measurable(&mut s, 999_999, 0), None);
+        assert_eq!(measurable(&mut s, 999_999, 100_000), None);
+        assert_eq!(s.effective(), Layer::Low);
+    }
+
+    #[test]
+    fn layer_switch_completes_only_at_decodable_target_au() {
+        let mut s = LayerSelector::new(both_rates()); // pending High
+        assert!(!s.admit(Layer::Low, 0, true));
+        assert!(
+            !s.admit(Layer::High, 0, false),
+            "P-frame / keyframe sem SPS"
+        );
+        assert!(s.admit(Layer::High, 0, true), "IDR+SPS+PPS completa");
+        assert_eq!(s.current(), Layer::High);
+        assert!(
+            !s.admit(Layer::Low, 0, true),
+            "outra camada nunca intercala"
+        );
+        assert!(s.admit(Layer::High, 0, false));
+        assert_eq!(s.begin_switch(Layer::Low), Some(Layer::Low));
+        assert!(!s.admit(Layer::High, 0, true), "cauda da camada antiga");
+        assert!(!s.admit(Layer::Low, 0, false), "P-frame da baixa não troca");
+        assert!(s.admit(Layer::Low, 0, true));
+        assert_eq!(s.current(), Layer::Low);
+    }
+
+    fn au_bytes(tag: u8, decodable: bool) -> Arc<[u8]> {
+        let mut v = vec![0, 0, 0, 1, 0x41, tag];
+        if decodable {
+            v = vec![
+                0, 0, 0, 1, 0x67, 0x64, 0x0c, 0x2a, 0xaa, // SPS
+                0, 0, 0, 1, 0x68, 0x01, // PPS
+                0, 0, 0, 1, 0x65, tag, // IDR
+            ];
+        }
+        Arc::from(v)
+    }
+
+    fn fake_peer(
+        hub: &Hub,
+        id: u64,
+        sel: LayerSelector,
+        connected: bool,
+        bwe_kbps: Option<u32>,
+    ) -> (
+        Receiver<Msg>,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        Arc<Mutex<PeerInfo>>,
+    ) {
+        let (tx, rx) = channel();
+        let info = Arc::new(Mutex::new(PeerInfo {
+            id,
+            connected,
+            bwe_kbps,
+            layer: Some(sel.effective().name().into()),
+            ..Default::default()
+        }));
+        let queued_video = Arc::new(AtomicUsize::new(0));
+        let needs_kf = Arc::new(AtomicBool::new(false));
+        hub.peers.lock().unwrap().push(Peer {
+            tx,
+            info: info.clone(),
+            queued_video: queued_video.clone(),
+            needs_kf: needs_kf.clone(),
+            layer_sel: Arc::new(Mutex::new(sel)),
+        });
+        hub.peer_count
+            .store(hub.peers.lock().unwrap().len(), Relaxed);
+        (rx, queued_video, needs_kf, info)
+    }
+
+    fn drain_video(rx: &Receiver<Msg>) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::Video(data, ..) = msg {
+                out.push(data.to_vec());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn hub_routes_each_layer_to_its_peer_isolated() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        let (rx_hi, q_hi, _, _) =
+            fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let (rx_lo, q_lo, _, _) =
+            fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        let hi_p = au_bytes(1, false);
+        let lo_p = au_bytes(2, false);
+        hub.send_video_layer(hi_p.clone(), 100, false, Layer::High, 0);
+        hub.send_video_layer(lo_p.clone(), 100, false, Layer::Low, 0);
+        assert_eq!(drain_video(&rx_hi), vec![hi_p.to_vec()], "alta só para um");
+        assert_eq!(
+            drain_video(&rx_lo),
+            vec![lo_p.to_vec()],
+            "baixa só para outro"
+        );
+        // Peer da baixa sobe: só o AU decodificável da alta o alcança.
+        q_lo.store(0, Relaxed);
+        q_hi.store(0, Relaxed);
+        {
+            let peers = hub.peers.lock().unwrap();
+            assert_eq!(
+                peers[1].layer_sel.lock().unwrap().begin_switch(Layer::High),
+                Some(Layer::High)
+            );
+        }
+        let hi_p2 = au_bytes(3, false);
+        // IDR sem SPS/PPS: keyframe, mas não decodificável para troca.
+        let hi_idr_bare: Arc<[u8]> = Arc::from([0, 0, 0, 1, 0x65, 4].as_slice());
+        let hi_dec = au_bytes(5, true);
+        hub.send_video_layer(hi_p2.clone(), 200, false, Layer::High, 0);
+        q_hi.store(0, Relaxed); // consumo simulado (thread do peer drenaria)
+        hub.send_video_layer(hi_idr_bare.clone(), 200, true, Layer::High, 0);
+        q_hi.store(0, Relaxed);
+        hub.send_video_layer(hi_dec.clone(), 200, true, Layer::High, 0);
+        assert_eq!(
+            drain_video(&rx_hi),
+            vec![hi_p2.to_vec(), hi_idr_bare.to_vec(), hi_dec.to_vec()],
+            "peer da alta recebe tudo da alta"
+        );
+        assert_eq!(
+            drain_video(&rx_lo),
+            vec![hi_dec.to_vec()],
+            "peer que sobe recebe só o AU decodificável alvo (sem intercalar)"
+        );
+        let info_lo = hub.peers().into_iter().nth(1).unwrap();
+        assert_eq!(info_lo.layer.as_deref(), Some("alta"));
+    }
+
+    #[test]
+    fn hub_saturated_peer_sheds_alone_others_continue() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        let (rx_a, q_a, kf_a, _) =
+            fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let (rx_b, q_b, _, _) =
+            fake_peer(&hub, 2, selector_on(Layer::High, both_rates()), true, None);
+        q_a.store(MAX_QUEUED_VIDEO, Relaxed); // A congestionado/parado
+        let p1 = au_bytes(11, false);
+        hub.send_video_layer(p1.clone(), 300, false, Layer::High, 0);
+        assert!(
+            drain_video(&rx_a).is_empty(),
+            "A cheio: inter-frame descartado"
+        );
+        assert!(kf_a.load(Relaxed), "A marca a própria necessidade de IDR");
+        assert_eq!(
+            drain_video(&rx_b),
+            vec![p1.to_vec()],
+            "B continua recebendo"
+        );
+        // Keyframe também é barrado pela fila cheia, em qualquer
+        // quantidade: IDRs repetidos sob congestionamento não
+        // acumulam além do teto, e A marca a própria reaquisição.
+        // B (saudável) segue recebendo cada um.
+        for tag in [12u8, 13, 14] {
+            kf_a.store(false, Relaxed);
+            q_b.store(0, Relaxed);
+            let dec = au_bytes(tag, true);
+            hub.send_video_layer(dec.clone(), 400, true, Layer::High, 0);
+            assert!(
+                drain_video(&rx_a).is_empty(),
+                "A cheio: IDR {tag} descartado pelo limite local"
+            );
+            assert!(
+                kf_a.load(Relaxed),
+                "IDR {tag} descartado marca reaquisição de A"
+            );
+            assert_eq!(
+                drain_video(&rx_b),
+                vec![dec.to_vec()],
+                "B saudável recebe o IDR {tag}"
+            );
+        }
+        assert_eq!(
+            q_a.load(Relaxed),
+            MAX_QUEUED_VIDEO,
+            "nenhum IDR congestionado entrou na fila de A"
+        );
+        // Retomada do peer: liberada a fila, o próximo AU
+        // decodificável volta a chegar para A (e para B).
+        q_a.store(0, Relaxed);
+        q_b.store(0, Relaxed);
+        let dec = au_bytes(15, true);
+        hub.send_video_layer(dec.clone(), 500, true, Layer::High, 0);
+        assert_eq!(drain_video(&rx_a), vec![dec.to_vec()], "A retomado");
+        assert_eq!(drain_video(&rx_b), vec![dec.to_vec()]);
+    }
+
+    /// Overflow da fila local perde UM AU da cadeia do peer: os
+    /// AUs já enfileirados são preservados em ordem, mas nenhum AU
+    /// novo entra para esse peer -- nem P-frame com espaço liberado,
+    /// nem IDR headerless, nem depois de um decodificável também
+    /// derrubado pela fila cheia -- até um AU decodificável entrar
+    /// de fato. O peer saudável não é afetado (isolamento).
+    #[test]
+    fn hub_queue_overflow_gates_peer_until_next_decodable_au() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        let (rx_a, q_a, kf_a, _) =
+            fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let (rx_b, q_b, kf_b, _) =
+            fake_peer(&hub, 2, selector_on(Layer::High, both_rates()), true, None);
+        let awaiting_a = |hub: &Hub| {
+            hub.peers.lock().unwrap()[0]
+                .layer_sel
+                .lock()
+                .unwrap()
+                .awaiting_decodable
+        };
+        // A acumula p1/p2 na fila (teto); B consome a cada envio.
+        let p1 = au_bytes(41, false);
+        let p2 = au_bytes(42, false);
+        hub.send_video_layer(p1.clone(), 100, false, Layer::High, 0);
+        assert_eq!(drain_video(&rx_b), vec![p1.to_vec()]);
+        q_b.store(0, Relaxed);
+        hub.send_video_layer(p2.clone(), 100, false, Layer::High, 0);
+        assert_eq!(drain_video(&rx_b), vec![p2.to_vec()]);
+        q_b.store(0, Relaxed);
+        assert_eq!(q_a.load(Relaxed), MAX_QUEUED_VIDEO);
+        assert!(!awaiting_a(&hub));
+        // p3 se perde na fila cheia de A: só A perde e arma o gate.
+        let p3 = au_bytes(43, false);
+        hub.send_video_layer(p3.clone(), 100, false, Layer::High, 0);
+        assert_eq!(
+            drain_video(&rx_b),
+            vec![p3.to_vec()],
+            "B saudável recebe p3"
+        );
+        assert!(!kf_b.load(Relaxed), "B não marca reaquisição");
+        q_b.store(0, Relaxed);
+        assert!(kf_a.load(Relaxed), "A marca a própria reaquisição");
+        assert!(awaiting_a(&hub), "overflow arma o gate de A");
+        // Os já enfileirados ficam preservados, em ordem, à frente
+        // da perda; o consumo deles libera espaço -- mas não o gate.
+        assert_eq!(
+            drain_video(&rx_a),
+            vec![p1.to_vec(), p2.to_vec()],
+            "AUs enfileirados preservados em ordem antes da perda"
+        );
+        q_a.store(0, Relaxed);
+        kf_a.store(false, Relaxed);
+        let p4 = au_bytes(44, false);
+        hub.send_video_layer(p4.clone(), 200, false, Layer::High, 0);
+        assert!(
+            drain_video(&rx_a).is_empty(),
+            "espaço liberado não admite P posterior à perda"
+        );
+        assert!(kf_a.load(Relaxed), "P barrado marca reaquisição de A");
+        assert_eq!(drain_video(&rx_b), vec![p4.to_vec()], "B continua com p4");
+        q_b.store(0, Relaxed);
+        // IDR headerless (keyframe sem SPS/PPS) não reabre o gate.
+        let bare_idr: Arc<[u8]> = Arc::from([0, 0, 0, 1, 0x65, 45].as_slice());
+        hub.send_video_layer(bare_idr.clone(), 200, true, Layer::High, 0);
+        assert!(drain_video(&rx_a).is_empty(), "headerless não reabre");
+        assert_eq!(drain_video(&rx_b), vec![bare_idr.to_vec()]);
+        q_b.store(0, Relaxed);
+        assert!(awaiting_a(&hub));
+        // Um decodificável derrubado pela fila cheia também não
+        // limpa o gate nem é comitado: segue barrando.
+        let dec46 = au_bytes(46, true);
+        q_a.store(MAX_QUEUED_VIDEO, Relaxed);
+        hub.send_video_layer(dec46.clone(), 300, true, Layer::High, 0);
+        assert!(
+            drain_video(&rx_a).is_empty(),
+            "decodificável com fila cheia cai"
+        );
+        assert_eq!(drain_video(&rx_b), vec![dec46.to_vec()]);
+        q_b.store(0, Relaxed);
+        assert!(
+            awaiting_a(&hub),
+            "decodificável descartado não limpa o gate"
+        );
+        q_a.store(0, Relaxed);
+        let p5 = au_bytes(47, false);
+        hub.send_video_layer(p5.clone(), 300, false, Layer::High, 0);
+        assert!(
+            drain_video(&rx_a).is_empty(),
+            "P ainda barrado após o descarte"
+        );
+        assert_eq!(drain_video(&rx_b), vec![p5.to_vec()]);
+        q_b.store(0, Relaxed);
+        // O próximo decodificável que entra limpa o gate; daí em
+        // diante a cadeia de A flui outra vez. B nunca parou.
+        let dec48 = au_bytes(48, true);
+        hub.send_video_layer(dec48.clone(), 400, true, Layer::High, 0);
+        assert_eq!(
+            drain_video(&rx_a),
+            vec![dec48.to_vec()],
+            "decodificável reabre A"
+        );
+        assert_eq!(drain_video(&rx_b), vec![dec48.to_vec()]);
+        q_a.store(0, Relaxed);
+        q_b.store(0, Relaxed);
+        assert!(!awaiting_a(&hub), "gate limpo no AU enfileirado");
+        let p6 = au_bytes(49, false);
+        hub.send_video_layer(p6.clone(), 400, false, Layer::High, 0);
+        assert_eq!(
+            drain_video(&rx_a),
+            vec![p6.to_vec()],
+            "P volta a fluir para A"
+        );
+        assert_eq!(drain_video(&rx_b), vec![p6.to_vec()]);
+        assert!(!kf_b.load(Relaxed), "B saudável nunca marcou reaquisição");
+    }
+
+    /// AU decodificável-alvo descartado pela fila cheia NÃO conclui
+    /// a troca: o peer segue pendente (e convocando reaquisição)
+    /// até um decodificável-alvo entrar de fato na fila dele; o peer
+    /// saudável na camada alvo não é afetado.
+    #[test]
+    fn hub_decodable_target_dropped_by_full_queue_does_not_complete_switch() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        let (rx_a, q_a, kf_a, _) =
+            fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let (rx_b, q_b, _, _) =
+            fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        {
+            let peers = hub.peers.lock().unwrap();
+            assert_eq!(
+                peers[0].layer_sel.lock().unwrap().begin_switch(Layer::Low),
+                Some(Layer::Low)
+            );
+        }
+        q_a.store(MAX_QUEUED_VIDEO, Relaxed);
+        for tag in [21u8, 22] {
+            let dec = au_bytes(tag, true);
+            q_b.store(0, Relaxed);
+            hub.send_video_layer(dec.clone(), 600, true, Layer::Low, 0);
+            assert!(
+                drain_video(&rx_a).is_empty(),
+                "alvo decodificável {tag} descartado: fila de A cheia"
+            );
+            assert!(kf_a.load(Relaxed), "A marca reaquisição");
+            assert_eq!(
+                drain_video(&rx_b),
+                vec![dec.to_vec()],
+                "saudável da baixa recebe o IDR {tag} (isolamento)"
+            );
+            let (current, effective) = {
+                let peers = hub.peers.lock().unwrap();
+                let sel = peers[0].layer_sel.lock().unwrap();
+                (sel.current(), sel.effective())
+            };
+            assert_eq!(current, Layer::High, "troca não concluída no AU descartado");
+            assert_eq!(effective, Layer::Low, "troca segue pendente para a baixa");
+            kf_a.store(false, Relaxed);
+        }
+        // Fila liberada: P da baixa continua barrado (pendente) e o
+        // próximo decodificável conclui a troca para A.
+        q_a.store(0, Relaxed);
+        let p_lo = au_bytes(23, false);
+        hub.send_video_layer(p_lo.clone(), 700, false, Layer::Low, 0);
+        assert!(
+            drain_video(&rx_a).is_empty(),
+            "pendente: P da baixa não passa"
+        );
+        // Nem um IDR de troca headerless: sem SPS/PPS ele não
+        // completa a troca nem limpa o gate de overflow armado
+        // pelos descartes acima.
+        let bare_lo: Arc<[u8]> = Arc::from([0, 0, 0, 1, 0x65, 25].as_slice());
+        hub.send_video_layer(bare_lo, 700, true, Layer::Low, 0);
+        assert!(
+            drain_video(&rx_a).is_empty(),
+            "IDR de troca headerless não reabre para A"
+        );
+        let dec = au_bytes(24, true);
+        hub.send_video_layer(dec.clone(), 700, true, Layer::Low, 0);
+        assert_eq!(drain_video(&rx_a), vec![dec.to_vec()]);
+        let (current, effective) = {
+            let peers = hub.peers.lock().unwrap();
+            let sel = peers[0].layer_sel.lock().unwrap();
+            (sel.current(), sel.effective())
+        };
+        assert_eq!((current, effective), (Layer::Low, Layer::Low));
+    }
+
+    /// Troca de produtor sob a mesma tag (fallback em runtime da
+    /// titular alta -> substituta baixa de software): o peer já
+    /// aberto na baixa recebe P-frames do substituto antes do IDR;
+    /// esses P nunca passam, e só o IDR+SPS/PPS do substituto abre
+    /// a nova cadeia. O update de camadas do loop de controle
+    /// (~1 s depois) não desfaz o gate armado na entrega.
+    #[test]
+    fn hub_producer_change_same_tag_gates_substitute_until_decodable() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        let (rx_lo, q_lo, kf_lo, _) =
+            fake_peer(&hub, 1, selector_on_producer(Layer::Low, 1), true, None);
+        let (rx_hi, q_hi, _, _) =
+            fake_peer(&hub, 2, selector_on_producer(Layer::High, 2), true, None);
+        // Baixa aberta na produtora original (geração 1): flui normal.
+        let orig_p = au_bytes(31, false);
+        hub.send_video_layer(orig_p.clone(), 100, false, Layer::Low, 1);
+        assert_eq!(drain_video(&rx_lo), vec![orig_p.to_vec()]);
+        q_lo.store(0, Relaxed);
+        // A substituta (geração 3) começa a produzir Low: seus
+        // P-frames são barrados antes de qualquer update de camada.
+        let sub_p = au_bytes(32, false);
+        hub.send_video_layer(sub_p.clone(), 200, false, Layer::Low, 3);
+        assert!(
+            drain_video(&rx_lo).is_empty(),
+            "P do substituto antes do IDR nunca passa para quem já está na baixa"
+        );
+        assert!(kf_lo.load(Relaxed), "descontinuidade marca reaquisição");
+        // O loop de controle anuncia a camada única ~1 s depois: o
+        // update não desfaz o gate (P seguinte continua barrado) e
+        // pede o IDR da baixa exatamente uma vez (dedupe).
+        let seen: Arc<Mutex<Vec<Layer>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        hub.set_on_keyframe_layer(Arc::new(move |l: Layer| {
+            seen2.lock().unwrap().push(l);
+        }));
+        hub.set_available_layers(&[(Layer::Low, 2_500)]);
+        assert_eq!(*seen.lock().unwrap(), vec![Layer::Low]);
+        hub.send_video_layer(sub_p.clone(), 300, false, Layer::Low, 3);
+        assert!(
+            drain_video(&rx_lo).is_empty(),
+            "gate sobrevive ao update de camadas até o IDR decodificável"
+        );
+        let sub_p2 = au_bytes(34, false);
+        hub.send_video_layer(sub_p2.clone(), 500, false, Layer::Low, 3);
+        assert!(
+            drain_video(&rx_lo).is_empty(),
+            "P do substituto segue barrado até o IDR dele"
+        );
+        // IDR+SPS+PPS do substituto: abre a nova cadeia e flui daí em diante.
+        let sub_dec = au_bytes(35, true);
+        hub.send_video_layer(sub_dec.clone(), 600, true, Layer::Low, 3);
+        assert_eq!(
+            drain_video(&rx_lo),
+            vec![sub_dec.to_vec()],
+            "só o decodificável do substituto abre"
+        );
+        // O peer da alta, pendente para a baixa desde o anúncio, é
+        // completado pelo MESMO decodificável do substituto -- e só
+        // por ele (nenhum AU de baixa anterior chegou até ele).
+        assert_eq!(
+            drain_video(&rx_hi),
+            vec![sub_dec.to_vec()],
+            "peer da alta só recebe o decodificável do substituto"
+        );
+        q_lo.store(0, Relaxed);
+        q_hi.store(0, Relaxed);
+        hub.send_video_layer(sub_p2.clone(), 700, false, Layer::Low, 3);
+        assert_eq!(
+            drain_video(&rx_lo),
+            vec![sub_p2.to_vec()],
+            "cadeia do substituto aberta: P seguinte flui"
+        );
+        assert_eq!(drain_video(&rx_hi), vec![sub_p2.to_vec()]);
+        // Isolamento: nenhum dos dois volta a ver a alta extinta.
+        q_hi.store(0, Relaxed);
+        q_lo.store(0, Relaxed);
+        let hi_p = au_bytes(36, false);
+        hub.send_video_layer(hi_p.clone(), 800, false, Layer::High, 2);
+        assert!(drain_video(&rx_hi).is_empty(), "alta extinta não volta");
+        let sub_dec2 = au_bytes(37, true);
+        hub.send_video_layer(sub_dec2.clone(), 900, true, Layer::Low, 3);
+        assert_eq!(
+            drain_video(&rx_hi),
+            vec![sub_dec2.to_vec()],
+            "decodificável do substituto completa a troca do peer da alta"
+        );
+        assert_eq!(drain_video(&rx_lo), vec![sub_dec2.to_vec()]);
+    }
+
+    #[test]
+    fn hub_single_layer_fallback_forces_sole_output_and_dedupes_idr() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        let seen: Arc<Mutex<Vec<Layer>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        hub.set_on_keyframe_layer(Arc::new(move |l: Layer| seen2.lock().unwrap().push(l)));
+        let (rx, _, _, _) = fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        // Runtime fallback: só resta a baixa em software.
+        hub.set_available_layers(&[(Layer::Low, 2_500)]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Layer::Low],
+            "IDR da camada única"
+        );
+        // Dedupe por camada dentro da janela de 1 s.
+        assert!(
+            !hub.request_layer_keyframe(Layer::Low),
+            "repetido suprimido"
+        );
+        assert!(
+            hub.request_layer_keyframe(Layer::High),
+            "outra camada passa"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![Layer::Low, Layer::High]);
+        // Saída única: alta decodificável nem chega; baixa só no AU alvo.
+        hub.send_video_layer(au_bytes(21, true), 500, true, Layer::High, 0);
+        hub.send_video_layer(au_bytes(22, false), 500, false, Layer::Low, 0);
+        assert!(drain_video(&rx).is_empty());
+        let lo_dec = au_bytes(23, true);
+        hub.send_video_layer(lo_dec.clone(), 500, true, Layer::Low, 0);
+        assert_eq!(drain_video(&rx), vec![lo_dec.to_vec()]);
+        hub.send_video_layer(au_bytes(24, true), 600, true, Layer::High, 0);
+        assert!(drain_video(&rx).is_empty(), "alta não volta sem o encoder");
+    }
+
+    #[test]
+    fn hub_high_rate_ignores_slowest_peer_bwe() {
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        let (_rx, _, _, _) = fake_peer(
+            &hub,
+            1,
+            selector_on(Layer::Low, both_rates()),
+            true,
+            Some(500),
+        );
+        let (_rx2, _, _, _) = fake_peer(
+            &hub,
+            2,
+            selector_on(Layer::High, both_rates()),
+            true,
+            Some(9_500),
+        );
+        assert_eq!(
+            hub.target_kbps(),
+            9_000,
+            "peer lento não derruba a alta global"
+        );
+        *hub.upload_kbps.lock().unwrap() = 10_000;
+        assert_eq!(
+            hub.target_kbps(),
+            3_500,
+            "só o teto de upload (70%/2) limita"
+        );
+    }
+
+    #[test]
+    fn shed_video_frame_congested_keyframe_is_shed_and_marks_reacquisition() {
+        // Segundo argumento é o `decodable` apurado pelo Hub
+        // (IDR+SPS+PPS em `Msg::Video`): um keyframe headerless
+        // chega aqui como `false`, como um P-frame.
+        let mut awaiting = false;
+        // Congestionado: IDR decodificável também é descartado
+        // (sem bypass) e marca reaquisição; repetir sob gargalo
+        // persistente não deixa passar nenhum IDR para a fila.
+        for _ in 0..3 {
+            assert_eq!(shed_video_frame(true, true, &mut awaiting), (false, true));
+            assert!(awaiting);
+            assert_eq!(shed_video_frame(true, false, &mut awaiting), (false, true));
+            assert!(awaiting);
+        }
+        // Sem congestionamento, não-decodificável segue barrado
+        // aguardando o próximo AU decodificável; só ele limpa.
+        // Aqui `false` cobre tanto o P-frame quanto o IDR
+        // headerless que a antiga chave `keyframe` liberava.
+        assert_eq!(shed_video_frame(false, false, &mut awaiting), (false, true));
+        assert!(awaiting, "headerless/P não reabre a fila");
+        assert_eq!(shed_video_frame(false, true, &mut awaiting), (true, false));
+        assert!(!awaiting);
+        // Fluxo saudável passa direto (P incluso, sem estar awaiting).
+        assert_eq!(shed_video_frame(false, false, &mut awaiting), (true, false));
+        // IDR de troca decodificável descartado pela fila
+        // congestionada (o Hub já o comitou): nem o headerless
+        // seguinte nem os P dele passam -- só um novo decodificável
+        // com a fila drenada reabre o transporte.
+        let mut awaiting = false;
+        assert_eq!(shed_video_frame(true, true, &mut awaiting), (false, true));
+        assert!(awaiting);
+        assert_eq!(
+            shed_video_frame(false, false, &mut awaiting),
+            (false, true),
+            "IDR headerless não libera awaiting_kf"
+        );
+        assert_eq!(shed_video_frame(false, false, &mut awaiting), (false, true));
+        assert_eq!(shed_video_frame(true, true, &mut awaiting), (false, true));
+        assert!(awaiting);
+        assert_eq!(shed_video_frame(false, true, &mut awaiting), (true, false));
+        assert!(!awaiting);
+    }
+
+    /// Production negotiation over real str0m sessions: the viewer
+    /// config (`viewer_rtc_config`, as shipped) offers and the host
+    /// config (`host_rtc_config`, as shipped) answers TWCC + NACK +
+    /// RTX (`apt=`), and the negotiated H.264 payloads carry the
+    /// transport-cc/NACK feedback flags with a resend PT.
+    #[test]
+    fn production_negotiation_carries_twcc_nack_rtx() {
+        assert_eq!(
+            host_rtc_config(9_000).bwe_initial_bitrate(),
+            Some(Bitrate::kbps(9_000)),
+            "BWE ligado com a estimativa inicial do preset"
+        );
+        let mut viewer = crate::viewer::viewer_rtc_config().build(Instant::now());
+        let mut vapi = viewer.sdp_api();
+        let vmid = vapi.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        vapi.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        let (offer, pending) = vapi.apply().expect("viewer offer");
+        let offer_json = serde_json::to_string(&offer).unwrap();
+        for needle in ["transport-cc", "nack", "apt="] {
+            assert!(
+                offer_json.contains(needle),
+                "oferta sem {needle}: {offer_json}"
+            );
+        }
+        let mut host = host_rtc_config(9_000).build(Instant::now());
+        let answer = host.sdp_api().accept_offer(offer).expect("host answer");
+        let answer_json = serde_json::to_string(&answer).unwrap();
+        for needle in [
+            "transport-cc",
+            "nack",
+            "apt=",
+            "profile-level-id=64002a",
+            "packetization-mode=1",
+        ] {
+            assert!(
+                answer_json.contains(needle),
+                "resposta sem {needle}: {answer_json}"
+            );
+        }
+        viewer
+            .sdp_api()
+            .accept_answer(pending, answer)
+            .expect("accept");
+        let w = host.writer(vmid).expect("host writer");
+        assert!(
+            w.payload_params().any(|p| {
+                let s = p.spec();
+                s.codec == Codec::H264
+                    && s.format.packetization_mode == Some(1)
+                    && p.fb_transport_cc()
+                    && p.fb_nack()
+                    && p.resend().is_some()
+            }),
+            "nenhum payload H.264 negociado com TWCC+NACK+RTX"
         );
     }
 }

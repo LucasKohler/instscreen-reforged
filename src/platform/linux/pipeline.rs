@@ -15,7 +15,7 @@ pub(crate) use crate::media::pipeline::*;
 use crate::capture::{Capture, CaptureTarget, Source};
 use crate::encoder::{
     Backend, EncodedFrame, Encoder, EncoderState, Layer, LayerInfo, LayerRuntime, LayerSpec,
-    UsableLayer,
+    ProducerGenerations, UsableLayer, next_producer_id,
 };
 use crate::gpu::Gpu;
 use crate::gst::Frame;
@@ -117,12 +117,23 @@ fn encoder_sink(
     count_stats: bool,
     shared: &SharedSink,
     suppress_if: Vec<Arc<AtomicBool>>,
+    producer_id: u64,
+    generations: Arc<Mutex<ProducerGenerations>>,
 ) -> impl FnMut(EncodedFrame) + Send + 'static {
     let shared = shared.clone();
-    move |f| {
+    move |mut f| {
         if let Ok(mut cb) = shared.lock() {
             if suppress_if.iter().any(|flag| flag.load(Acquire)) {
                 return;
+            }
+            // Producer-discontinuity signalling, serialized with
+            // delivery (and with the sister-suppression check above)
+            // on this same lock: the substitute producer's first AU
+            // is stamped with a new generation before the session
+            // sink (the RTC router) can route it, and a suppressed
+            // sibling AU never reaches the stamp at all.
+            if let Ok(mut g) = generations.lock() {
+                f.producer = g.stamp(producer_id, f.layer);
             }
             if count_stats {
                 stats.on_encoded(f.data.len(), f.encode_ms, f.keyframe);
@@ -215,6 +226,7 @@ impl VideoPipeline {
         let (cap_w, cap_h) = (capture_spec.width(), capture_spec.height());
 
         let shared_sink: SharedSink = Arc::new(Mutex::new(Box::new(sink)));
+        let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
         let mut started: Vec<(LayerSpec, Arc<Encoder>)> = Vec::new();
         if use_software_plan {
             let spec = plan[0];
@@ -224,7 +236,14 @@ impl VideoPipeline {
                 None,
                 false,
                 None,
-                encoder_sink(stats.clone(), true, &shared_sink, vec![]),
+                encoder_sink(
+                    stats.clone(),
+                    true,
+                    &shared_sink,
+                    vec![],
+                    next_producer_id(),
+                    generations.clone(),
+                ),
             )?;
             started.push((spec, Arc::new(enc)));
         } else {
@@ -238,7 +257,14 @@ impl VideoPipeline {
                 None,
                 false,
                 None,
-                encoder_sink(stats.clone(), true, &shared_sink, vec![]),
+                encoder_sink(
+                    stats.clone(),
+                    true,
+                    &shared_sink,
+                    vec![],
+                    next_producer_id(),
+                    generations.clone(),
+                ),
             );
             match first {
                 Ok(enc) if matches!(enc.backend(), Backend::VaApi { .. }) => {
@@ -272,6 +298,8 @@ impl VideoPipeline {
                                 false,
                                 &shared_sink,
                                 vec![high_soft.clone(), own_soft],
+                                next_producer_id(),
+                                generations.clone(),
                             ),
                         );
                         match res {
@@ -312,7 +340,14 @@ impl VideoPipeline {
                         None,
                         false,
                         None,
-                        encoder_sink(stats.clone(), true, &shared_sink, vec![]),
+                        encoder_sink(
+                            stats.clone(),
+                            true,
+                            &shared_sink,
+                            vec![],
+                            next_producer_id(),
+                            generations.clone(),
+                        ),
                     )?;
                     started.push((spec, Arc::new(enc)));
                 }
@@ -676,9 +711,10 @@ mod tests {
                 keyframe,
                 encode_ms: 0.0,
                 layer,
+                producer: 0,
             }
         }
-        type Rec = Vec<(Layer, i64, bool)>;
+        type Rec = Vec<(Layer, i64, bool, u64)>;
         let gate = Arc::new(UsableLayer::new()); // padrão selecionado High
         let fell_back = Arc::new(AtomicBool::new(false));
         let delivered: Arc<Mutex<Rec>> = Arc::new(Mutex::new(Vec::new()));
@@ -697,7 +733,7 @@ mod tests {
                 delivered
                     .lock()
                     .unwrap()
-                    .push((f.layer, f.capture_time, f.keyframe));
+                    .push((f.layer, f.capture_time, f.keyframe, f.producer));
                 // Pausa determinística entre o check da irmã (já feito,
                 // sob o lock) e o consumo pelo gate, como na corrida real.
                 if pause.swap(false, Relaxed) {
@@ -705,22 +741,42 @@ mod tests {
                     let _ = release_rx.recv();
                 }
                 if gate.accept_frame(f) {
-                    forwarded
-                        .lock()
-                        .unwrap()
-                        .push((f.layer, f.capture_time, f.keyframe));
+                    forwarded.lock().unwrap().push((
+                        f.layer,
+                        f.capture_time,
+                        f.keyframe,
+                        f.producer,
+                    ));
                 }
             })))
         };
         let stats = Arc::new(Stats::default());
-        let mut titular = encoder_sink(stats.clone(), true, &shared, vec![]);
-        let mut sister = encoder_sink(stats.clone(), false, &shared, vec![fell_back.clone()]);
+        let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
+        let mut titular = encoder_sink(
+            stats.clone(),
+            true,
+            &shared,
+            vec![],
+            101,
+            generations.clone(),
+        );
+        let mut sister = encoder_sink(
+            stats.clone(),
+            false,
+            &shared,
+            vec![fell_back.clone()],
+            102,
+            generations.clone(),
+        );
 
         // Caminho saudável: alta vai, irmã baixa chega ao sink mas o gate
         // (selecionando a alta) a descarta — nunca intercaladas.
         titular(au(Layer::High, false, P_AU, 10));
         sister(au(Layer::Low, true, IDR_SPS_PPS, 11));
-        assert_eq!(*forwarded.lock().unwrap(), vec![(Layer::High, 10, false)]);
+        assert_eq!(
+            *forwarded.lock().unwrap(),
+            vec![(Layer::High, 10, false, 1)]
+        );
         // Armar antes do flag de fallback da titular é no-op (a sessão
         // tenta de novo no próximo tick): a janela entre a forma baixa
         // publicada e o flag não abre a troca para a irmã.
@@ -732,11 +788,19 @@ mod tests {
         // segurando o lock do sink, antes do gate consumir o AU.
         pause.store(true, Relaxed);
         let sister_thread = std::thread::spawn({
-            let (shared, fell_back, stats) = (shared.clone(), fell_back.clone(), stats.clone());
+            let (shared, fell_back, stats, generations) = (
+                shared.clone(),
+                fell_back.clone(),
+                stats.clone(),
+                generations.clone(),
+            );
             move || {
                 // A irmã em voo tem o próprio sink (a closure do sink da
-                // thread principal segue viva para as tentativas seguintes).
-                let mut sister = encoder_sink(stats, false, &shared, vec![fell_back]);
+                // thread principal segue viva para as tentativas seguintes),
+                // mas o mesmo objeto produtor (102) e o mesmo registro de
+                // gerações da irmã principal.
+                let mut sister =
+                    encoder_sink(stats, false, &shared, vec![fell_back], 102, generations);
                 sister(au(Layer::Low, true, IDR_SPS_PPS, 100));
             }
         });
@@ -763,7 +827,17 @@ mod tests {
         // completou a troca; a troca segue armada para a substituta.
         assert_eq!(gate.get(), Layer::High);
         assert_eq!(gate.pending(), Some(Layer::Low));
-        assert_eq!(*forwarded.lock().unwrap(), vec![(Layer::High, 10, false)]);
+        assert_eq!(
+            *forwarded.lock().unwrap(),
+            vec![(Layer::High, 10, false, 1)]
+        );
+        // A irmã em voo foi carimbada sob o lock com a geração dela
+        // para Low (2); a substituta stampa uma geração nova (3).
+        assert_eq!(
+            delivered.lock().unwrap()[2],
+            (Layer::Low, 100, true, 2),
+            "irmã em voo: geração antiga de Low"
+        );
 
         // Primeiro IDR+SPS+PPS da produtora substituta: passa e troca.
         titular(au(Layer::Low, true, IDR_SPS_PPS, 200));
@@ -771,7 +845,7 @@ mod tests {
         assert_eq!(gate.pending(), None);
         assert_eq!(
             *forwarded.lock().unwrap(),
-            vec![(Layer::High, 10, false), (Layer::Low, 200, true)]
+            vec![(Layer::High, 10, false, 1), (Layer::Low, 200, true, 3)]
         );
 
         // Tentativa posterior da irmã: suprimida no pipeline (check sob o
@@ -782,16 +856,16 @@ mod tests {
         assert_eq!(delivered.lock().unwrap().len(), delivered_len);
         assert_eq!(
             *forwarded.lock().unwrap(),
-            vec![(Layer::High, 10, false), (Layer::Low, 200, true)]
+            vec![(Layer::High, 10, false, 1), (Layer::Low, 200, true, 3)]
         );
         // E a substituta segue fluindo no caminho saudável pós-troca.
         titular(au(Layer::Low, false, P_AU, 201));
         assert_eq!(
             *forwarded.lock().unwrap(),
             vec![
-                (Layer::High, 10, false),
-                (Layer::Low, 200, true),
-                (Layer::Low, 201, false)
+                (Layer::High, 10, false, 1),
+                (Layer::Low, 200, true, 3),
+                (Layer::Low, 201, false, 3)
             ]
         );
     }
@@ -828,15 +902,31 @@ mod tests {
             })))
         };
         let stats = Arc::new(Stats::default());
+        let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
         let own_flag = Arc::new(AtomicBool::new(false));
-        let mut titular = encoder_sink(stats.clone(), true, &shared, vec![]);
-        let mut sister = encoder_sink(stats.clone(), false, &shared, vec![own_flag.clone()]);
+        let mut titular = encoder_sink(
+            stats.clone(),
+            true,
+            &shared,
+            vec![],
+            101,
+            generations.clone(),
+        );
+        let mut sister = encoder_sink(
+            stats.clone(),
+            false,
+            &shared,
+            vec![own_flag.clone()],
+            102,
+            generations,
+        );
         let au = |layer: Layer, ct: i64| EncodedFrame {
             data: Arc::from(&[0u8, 0, 0, 1, 0x41, 9][..]),
             capture_time: ct,
             keyframe: false,
             encode_ms: 0.0,
             layer,
+            producer: 0,
         };
         sister(au(Layer::Low, 10));
         assert_eq!(*delivered.lock().unwrap(), vec![(Layer::Low, 10)]);

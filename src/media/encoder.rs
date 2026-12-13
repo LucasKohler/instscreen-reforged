@@ -1,6 +1,7 @@
 //! Portable (platform-neutral) encoder types and Annex-B helpers.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One simulcast-style output layer derived from the same capture. `High`
 /// is the primary (preset) stream; `Low` is the capped 720p30-friendly
@@ -599,6 +600,61 @@ pub struct EncodedFrame {
     /// different layers form different bitstreams and must never be
     /// interleaved into one receiver.
     pub layer: Layer,
+    /// Producer generation for `layer`, stamped by the pipeline's
+    /// per-encoder sink wrapper on the shared delivery lock (see
+    /// [`ProducerGenerations`]) just before the session sink consumes
+    /// the AU. It changes exactly when a different encoder object
+    /// starts producing that layer (the runtime-fallback substitute),
+    /// so a receiver already decoding the layer under the same tag
+    /// can tell a substitute's reference-less P-frames from its own
+    /// chain. `0` means unstamped (encoder backends emit that; the
+    /// pipeline wrapper overwrites it before delivery).
+    pub producer: u64,
+}
+
+/// Allocates a process-unique producer id for one encoder object.
+/// Ids only need to distinguish encoder objects within one pipeline;
+/// a global counter keeps them distinct across sessions too.
+pub fn next_producer_id() -> u64 {
+    static NEXT_PRODUCER_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Monotonic producer generations per layer. Each encoder sink
+/// wrapper calls [`stamp`](Self::stamp) with its own producer id
+/// under the pipeline's shared delivery lock, so generations are
+/// assigned in delivery order: the first AU of a new producer for a
+/// layer gets the next generation, and generations only ever move
+/// forward (a late AU of the previous producer keeps the older,
+/// smaller generation and can never move a gate back).
+#[derive(Debug, Default)]
+pub struct ProducerGenerations {
+    next: u64,
+    current: [Option<(u64, u64)>; 2],
+}
+
+impl ProducerGenerations {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Generation identifying the producer of this AU: the current
+    /// one for `(layer, producer_id)`, or a fresh (larger) generation
+    /// when this producer first produces the layer.
+    pub fn stamp(&mut self, producer_id: u64, layer: Layer) -> u64 {
+        let slot = match layer {
+            Layer::High => &mut self.current[0],
+            Layer::Low => &mut self.current[1],
+        };
+        match slot {
+            Some((id, generation)) if *id == producer_id => *generation,
+            slot => {
+                self.next += 1;
+                *slot = Some((producer_id, self.next));
+                self.next
+            }
+        }
+    }
 }
 
 /// Zero-allocation iterator over NAL units of an Annex-B buffer: yields (nal_type, payload incl. header).
@@ -1059,7 +1115,27 @@ mod tests {
             keyframe,
             encode_ms: 0.0,
             layer,
+            producer: 0,
         }
+    }
+
+    #[test]
+    fn producer_generations_change_only_with_the_producer_object() {
+        let mut g = ProducerGenerations::new();
+        // Each encoder object keeps one generation per layer it produces.
+        assert_eq!(g.stamp(10, Layer::High), 1);
+        assert_eq!(g.stamp(10, Layer::High), 1);
+        assert_eq!(g.stamp(20, Layer::Low), 2);
+        assert_eq!(g.stamp(20, Layer::Low), 2);
+        // The runtime-fallback substitute: the former high object (10)
+        // starts producing Low. The Low generation moves forward to a
+        // value neither producer of Low has used before.
+        assert_eq!(g.stamp(10, Layer::Low), 3);
+        assert_eq!(g.stamp(10, Layer::Low), 3);
+        // Generations never move backwards for a layer, so a straggler
+        // AU of the suppressed sibling is recognizably older than the
+        // substitute's generation instead of flipping the gate back.
+        assert!(g.stamp(20, Layer::Low) > 2);
     }
 
     const IDR_SPS_PPS: &[u8] = &[

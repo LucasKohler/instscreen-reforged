@@ -21,7 +21,10 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
 use crate::capture::{Capture, Source};
-use crate::encoder::{EncodedFrame, Encoder, EncoderState, Layer, LayerSpec, UsableLayer};
+use crate::encoder::{
+    EncodedFrame, Encoder, EncoderState, Layer, LayerSpec, ProducerGenerations, UsableLayer,
+    next_producer_id,
+};
 use crate::gpu::{Converter, Gpu, SendCom};
 use crate::media::vdec::copy_nv12_staging;
 use crate::stats::Stats;
@@ -159,13 +162,22 @@ fn encoder_sink(
     stats: Arc<Stats>,
     usable: Layer,
     shared: &SharedSink,
+    producer_id: u64,
+    generations: Arc<Mutex<ProducerGenerations>>,
 ) -> impl FnMut(EncodedFrame) + Send + 'static {
     let shared = shared.clone();
-    move |f| {
+    move |mut f| {
         if f.layer == usable {
             stats.on_encoded(f.data.len(), f.encode_ms, f.keyframe);
         }
         if let Ok(mut cb) = shared.lock() {
+            // Producer-discontinuity signalling, serialized with
+            // delivery on this same lock: the generation is assigned
+            // in delivery order and stamped before the session sink
+            // (the RTC router) can route the AU.
+            if let Ok(mut g) = generations.lock() {
+                f.producer = g.stamp(producer_id, f.layer);
+            }
             cb(&f);
         }
     }
@@ -192,6 +204,7 @@ impl VideoPipeline {
             .map(|s| s.layer)
             .unwrap_or(hw_plan[0].layer);
         let shared_sink: SharedSink = Arc::new(Mutex::new(Box::new(sink)));
+        let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
 
         // Hardware first for every planned layer; the low sibling is
         // best-effort (a session with only the high layer still works).
@@ -201,7 +214,13 @@ impl VideoPipeline {
         match Encoder::start(
             &gpu.device,
             hw_plan[0].cfg,
-            encoder_sink(stats.clone(), hw_usable, &shared_sink),
+            encoder_sink(
+                stats.clone(),
+                hw_usable,
+                &shared_sink,
+                next_producer_id(),
+                generations.clone(),
+            ),
         ) {
             Ok(first) => {
                 let first = Arc::new(first);
@@ -210,7 +229,13 @@ impl VideoPipeline {
                     match Encoder::start(
                         &gpu.device,
                         spec.cfg,
-                        encoder_sink(stats.clone(), hw_usable, &shared_sink),
+                        encoder_sink(
+                            stats.clone(),
+                            hw_usable,
+                            &shared_sink,
+                            next_producer_id(),
+                            generations.clone(),
+                        ),
                     ) {
                         Ok(enc) => started.push((*spec, Arc::new(enc))),
                         Err(e) => eprintln!(
@@ -227,7 +252,13 @@ impl VideoPipeline {
                 );
                 let enc = Encoder::start_software(
                     spec.cfg,
-                    encoder_sink(stats.clone(), spec.layer, &shared_sink),
+                    encoder_sink(
+                        stats.clone(),
+                        spec.layer,
+                        &shared_sink,
+                        next_producer_id(),
+                        generations.clone(),
+                    ),
                 )?;
                 started.push((spec, Arc::new(enc)));
             }

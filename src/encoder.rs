@@ -1331,6 +1331,7 @@ impl Mft {
                                 keyframe: key,
                                 encode_ms,
                                 layer: self.layer,
+                                producer: 0,
                             });
                         }
                     }
@@ -1473,6 +1474,7 @@ impl Mft {
                 keyframe: clean || is_idr,
                 encode_ms,
                 layer: self.layer,
+                producer: 0,
             });
         }
         Ok(())

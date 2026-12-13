@@ -341,23 +341,34 @@ proptest! {
     }
 
     // -------------------------------------------------------------------------
-    // Commit 33404fc: str0m SendQueue bufferbloat frame-shedding state machine
+    // Commit 33404fc: str0m SendQueue bufferbloat frame-shedding state machine.
+    // The second generated bool is now the Hub-apurado `decodable`
+    // (IDR+SPS+PPS) carried in `Msg::Video`, not the encoder keyframe
+    // flag: a headerless keyframe arrives as `decodable == false`.
     // -------------------------------------------------------------------------
     #[test]
     fn prop_rtc_send_queue_shedding_state_machine(
         steps in prop::collection::vec((any::<bool>(), any::<bool>()), 1..64),
     ) {
         let mut awaiting_kf = false;
-        for (congested, keyframe) in steps {
+        for (congested, decodable) in steps {
             let was_awaiting = awaiting_kf;
-            let (send, req_kf) = shed_video_frame(congested, keyframe, &mut awaiting_kf);
-            if keyframe {
-                // Keyframes always clear awaiting_kf and are sent.
+            let (send, req_kf) = shed_video_frame(congested, decodable, &mut awaiting_kf);
+            if congested {
+                // Congestion sheds decodable AUs too: no IDR may enter an
+                // over-age/over-bytes SendQueue, and the peer keeps
+                // awaiting reacquisition.
+                prop_assert!(!send);
+                prop_assert!(req_kf);
+                prop_assert!(awaiting_kf);
+            } else if decodable {
+                // An uncongested decodable AU clears awaiting_kf and is sent.
                 prop_assert!(send);
                 prop_assert!(!req_kf);
                 prop_assert!(!awaiting_kf);
-            } else if congested || was_awaiting {
-                // Non-keyframes under congestion or while awaiting_kf are dropped & request a KF.
+            } else if was_awaiting {
+                // Non-decodable AUs while awaiting_kf are dropped & request a KF:
+                // P-frames and headerless keyframes alike cannot reopen.
                 prop_assert!(!send);
                 prop_assert!(req_kf);
                 prop_assert!(awaiting_kf);
