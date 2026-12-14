@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
 Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Revisão agy R2 de mídia e aceite dos resultados antes de D.3.
+Próxima tarefa: Conferir as correções R2 de estabilidade do orçamento, RTC e foco na janela.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -32,6 +32,8 @@ Próxima tarefa: Revisão agy R2 de mídia e aceite dos resultados antes de D.3.
 - acde07a integra envio/encoders R1. Sonda Windows em cópia temporária: troca na classe limitador 483,3 ms sem travadas registradas, tela 720p acumulou novos quadros decodificados antes da alta 1080p; quatro classes imediatas 84,3 / 203,4 / 239,7 / 90,8 ms. Logs etapa3-r1-envio-foco-duas-faixas-decode-windows. Instrumentação CLI SHA256 1C737BA7EC846EA9EA1F29271F384EF55B83BF3BA77FE1C5DE940B6D5AC78853; amostra local, sem bancada completa.
 - D.3 de envio/encoders concluído após acde07a: patch do filho conferido com o SHA256 preservado, três arquivos conferidos com commit exceto let-chain esperada, zero arquivos não rastreados. Worktree e branch do filho removidas; transcript preservado.
 - Viewer R1 t3 ctx_479702c07d45 integrado sobre acde07a: Windows 540/4, Linux 637/12, clippy-windows, GTK e OpenSpec strict verdes. apply_plan valida sessão, sequência e época sob lock comum com troca de foco; preferências preservadas ao reduzir decoder. Patch t3 SHA256 6B0D79C73325E548611E754B965BB60FE487DEF6D3E0B122031E5056ED654D63, logs etapa3-r1-viewer-t3-*.
+- 97673c8 integra viewer/UI t3. Sonda Windows integrada em duas faixas: classe imediata 87,9 / 209,0 / 204,9 / 104,1 ms; limitador 468,7 ms com tela 720p decodificando durante a espera, alta 1080p e zero travadas no foco. Webcam isolada 1080p a 15,1 fps sem faixa de tela. Logs etapa3-r1-viewer-t3-{foco-duas-faixas,webcam-isolada}-decode-windows.
+- agy R2 ctx_c9cba992ff2d em ae427bb...97673c8: 8 achados (2 altos, 4 médios, 2 baixos). Orçamento: restore prematuro acima do teto, crédito artificial abaixo do limiar, planos válidos após saída, standalone sem restore. RTC/UI: foco publicado antes do clique, geração sobrevive à pressão, snapshot de settled fora da guarda, mute em foco herdado de webcam-only.
 
 ## Preferências e correções do Lucas
 - Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos.
@@ -49,10 +51,9 @@ Próxima tarefa: Revisão agy R2 de mídia e aceite dos resultados antes de D.3.
 - Viewer R1 ctx_4b5a25819716: just verify do worker 530. Gate semântico: época de foco verificada fora da aplicação, permitindo pausa ou redução tardia concorrendo com novo foco; sync incidental volta a pedir alta e suprime nova redução. Patch t2 SHA256 D2C4624DF0403E7744FE6591DDDEEB410622B76F06E0FFD4BE1EA777D0E43955.
 
 ## Pendências e dúvidas abertas
-- 2.1 e 2.2 aguardam agy R2. 2.3: Windows RTX 4070 Ti, Intel UHD 770 e uma C920e. Contêiner Linux sem /dev/dri/câmera; bancada requer segunda webcam, AMD e PC fraco.
+- 2.1 e 2.2 aguardam correções R2. 2.3: Windows RTX 4070 Ti, Intel UHD 770 e uma C920e. Contêiner Linux sem /dev/dri/câmera; bancada requer segunda webcam, AMD e PC fraco.
 - Inventário auditável em %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-inventario-local.log. Matriz 2.3 ainda requer a bancada física definida no OpenSpec.
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
-- ctx_479702c07d45 / task_4e10eca1248f: Pi, tentativa 3 de viewer/UI no mesmo filho, aplicação do orçamento sincronizada com a troca de foco.
-- Filho original da 2.2 preservado até aceite e D.3.
+- task_e2e68a831525 e task_66d092d47d83: Pi, R2 em dois lotes disjuntos; dois filhos anteriores preservados para D.3 após aceite.

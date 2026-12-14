@@ -54,3 +54,4 @@
 2026-12-14 | R1 mídia envio e encoders | aceita | ok (just verify Windows/Linux, just clippy-windows, OpenSpec strict) | - | 1 | pi ctx_d987c9ee14ae | Codex
 2026-12-14 | R1 mídia let-chain Clippy Linux | assumida | ok (just verify Linux) | correção pequena | 1 | - | Codex
 2026-12-14 | R1 mídia viewer/UI t2 | rejeitada | não rodou (rejeição no diff) | A validação da época não serializa a pausa nem a redução com a troca de foco. | 2 | pi ctx_4b5a25819716 | Codex
+2026-12-14 | Revisão R2 mídia 2.1 e 2.2 | revisão | ok (git diff ae427bb...97673c8) | - | 2 | agy ctx_c9cba992ff2d | Codex
