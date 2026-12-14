@@ -156,6 +156,12 @@ pub struct WatchStats {
     pub decode_p95: Duration,
     pub decode_samples: usize,
     pub decode_latest: Option<Duration>,
+    /// Lifetime sample counter behind `decode_latest` (the same
+    /// seq every per-AU snapshot carries): lets the budget
+    /// publish pick the NEWEST current cost between the stats
+    /// poll and the retained snapshot, instead of preferring a
+    /// stale retained snapshot over a recent uncovered output.
+    pub decode_latest_seq: u64,
     /// Sustained decode pressure right now (>14 ms/quadro por 2 s, só
     /// limpa após 10 s <11 ms): while true the host is asked — over the
     /// control channel, this peer only — to send the low layer.
@@ -412,6 +418,15 @@ pub(crate) struct SharedFocus {
     /// arriving after its AU decoded still pairs with that exact
     /// snapshot (RTP overtaking SCTP, as in the click tracker).
     decoded_snapshots: [std::collections::VecDeque<crate::stats::AuDecodeSnapshot>; 2],
+    /// Newest decoded snapshot per track REGARDLESS of identity
+    /// correlation (R6): the CURRENT aggregate decode cost the
+    /// budget publish bills, kept strictly separate from the
+    /// per-AU evidence above -- an output whose token never
+    /// resolved still measured real decode work, and must move
+    /// the current cost even though it can never prove a layer.
+    /// Retired with the evidence on a new ask/session (a new
+    /// segment starts its own current cost from fresh outputs).
+    latest_current: [Option<crate::stats::AuDecodeSnapshot>; 2],
     /// Sender budget evidence per track: (exact AU identity, the
     /// real layer of that AU as written, from the sender's
     /// `Msg`). Retained so evidence arriving BEFORE its AU
@@ -451,6 +466,7 @@ impl SharedFocus {
             tracker: crate::stats::FocusLatencyTracker::new(),
             sink: None,
             decoded_snapshots: Default::default(),
+            latest_current: Default::default(),
             budget_evidence: Default::default(),
             last_asked_generation: 0,
         }
@@ -494,6 +510,7 @@ impl SharedFocus {
     fn retire_track_evidence(&mut self, kind: TrackKind) {
         let idx = kind.idx();
         self.decoded_snapshots[idx].clear();
+        self.latest_current[idx] = None;
         self.budget_evidence[idx].clear();
     }
 
@@ -526,13 +543,31 @@ impl SharedFocus {
         kind: TrackKind,
         snapshot: crate::stats::AuDecodeSnapshot,
     ) {
-        let Some(identity) = &snapshot.identity else {
-            return;
-        };
-        if identity.key != kind.key() {
+        if snapshot
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.key != kind.key())
+        {
             return;
         }
         let idx = kind.idx();
+        // Current aggregate cost first (R6): EVERY decoded
+        // picture with a valid segment moves it, correlated or
+        // not -- only a strictly newer sample_seq replaces the
+        // retained one, so an older snapshot can never overwrite
+        // a recent uncovered output's cost.
+        let slot = &mut self.latest_current[idx];
+        if slot
+            .as_ref()
+            .is_none_or(|current| snapshot.sample_seq >= current.sample_seq)
+        {
+            *slot = Some(snapshot.clone());
+        }
+        // Per-AU evidence second: only identity-bearing
+        // snapshots can ever pair with a sender answer.
+        let Some(identity) = &snapshot.identity else {
+            return;
+        };
         let decoded = &mut self.decoded_snapshots[idx];
         decoded.retain(|s| s.identity.as_ref() != Some(identity));
         if decoded.len() >= DECODED_SNAPSHOTS_RETAINED {
@@ -608,15 +643,16 @@ impl SharedFocus {
         None
     }
 
-    /// The newest decoded snapshot on `kind`, proven or not: the
-    /// measured-cost source for the budget publish's total (its
-    /// cost is bound to a real decoded AU, unlike a 1-second
-    /// stats poll that could mix frames).
+    /// The newest decoded snapshot on `kind`, proven or not
+    /// and correlated or not (`latest_current`): the CURRENT
+    /// measured-cost source for the budget publish's total.
+    /// This is aggregate load only -- layer evidence is read
+    /// exclusively from `proven_snapshot_of` (R6 separation).
     pub(crate) fn latest_snapshot_of(
         &self,
         kind: TrackKind,
     ) -> Option<crate::stats::AuDecodeSnapshot> {
-        self.decoded_snapshots[kind.idx()].back().cloned()
+        self.latest_current[kind.idx()].clone()
     }
 
     /// Registers the live session's sink and re-offers the current
@@ -2512,6 +2548,7 @@ fn run(
         track.present.store(false, Relaxed);
         let mut st = track.stats.lock().unwrap();
         st.decode_latest = None;
+        st.decode_latest_seq = 0;
         st.fps = 0.0;
         st.decoder_frames = 0;
     }
@@ -2930,15 +2967,14 @@ fn run(
                 .into_iter()
                 .filter_map(|kind| {
                     // One coherent read per track, nested focus ->
-                    // stats: the newest decoded AU snapshot (cost
-                    // bound to that AU at decode time) and its
-                    // proven pairing (sender budget evidence for
-                    // that exact AU identity) come from the SAME
-                    // focus-state read, so the published cost and
-                    // the published proof can never name different
-                    // frames -- the failure this replaces assembled
-                    // latest-cost and last-resolved-layer from
-                    // independent reads. The budget lock is NOT
+                    // stats: the proven pairing (sender budget
+                    // evidence for that exact AU identity, with
+                    // THAT AU's snapshot cost/fps/seq) and the
+                    // current aggregate cost (newest decoded
+                    // snapshot, correlated or not, vs the metrics
+                    // poll latest by seq -- see `published_decode_ms`)
+                    // come from the SAME focus-state read. The
+                    // budget lock is NOT
                     // taken here: `publish` applies the explicit
                     // focus key under its own lock after these
                     // guards are dropped (lock order budget ->
@@ -2953,10 +2989,20 @@ fn run(
                         crate::stats::TrackCost {
                             key: own_key(kind),
                             is_focus: false,
-                            decode_ms: latest
-                                .map(|s| s.cost.as_secs_f64() * 1_000.0)
-                                .or_else(|| st.decode_latest.map(|d| d.as_secs_f64() * 1_000.0))
-                                .unwrap_or(0.0),
+                            // Current aggregate cost, separated
+                            // from the per-AU proof below (R6):
+                            // the newer of the retained current
+                            // snapshot (correlated or not) and
+                            // the metrics poll's latest sample
+                            // by seq -- a stale snapshot never
+                            // shadows a recent uncovered output,
+                            // and a cost-less latest output
+                            // conserves the last current cost.
+                            decode_ms: published_decode_ms(
+                                latest.as_ref(),
+                                st.decode_latest,
+                                st.decode_latest_seq,
+                            ),
                             fps: st.fps as f64,
                             proven,
                         }
@@ -3393,6 +3439,39 @@ pub fn decode_loop(
     );
 }
 
+/// The CURRENT aggregate decode cost (ms/frame) the budget
+/// publish bills for one track (R6), separated from per-AU
+/// evidence: `current` is the newest retained decoded snapshot
+/// (correlated or not) and `stats_latest`/`stats_seq` are the
+/// decoder metrics poll's latest valid sample with its lifetime
+/// seq. The NEWER of the two by sample seq wins -- a recent
+/// uncovered output (20 ms, seq ahead) is never shadowed by an
+/// older retained snapshot (3 ms), and a track whose recent
+/// outputs carried no snapshot at all still publishes its
+/// current cost from the metrics poll. An output with no valid
+/// segment notes neither source, so the last current cost is
+/// conserved rather than zeroed.
+fn published_decode_ms(
+    current: Option<&crate::stats::AuDecodeSnapshot>,
+    stats_latest: Option<Duration>,
+    stats_seq: u64,
+) -> f64 {
+    let from_snapshot = current.map(|s| (s.sample_seq, s.cost.as_secs_f64() * 1_000.0));
+    let from_stats = stats_latest.map(|d| (stats_seq, d.as_secs_f64() * 1_000.0));
+    match (from_snapshot, from_stats) {
+        (Some((snapshot_seq, snapshot_ms)), Some((poll_seq, poll_ms))) => {
+            if poll_seq > snapshot_seq {
+                poll_ms
+            } else {
+                snapshot_ms
+            }
+        }
+        (Some((_, snapshot_ms)), None) => snapshot_ms,
+        (None, Some((_, poll_ms))) => poll_ms,
+        (None, None) => 0.0,
+    }
+}
+
 /// 2.2 seam (kept separable from the loop on purpose): copies the decoder's effective
 /// backend + bounded transfer snapshot into `WatchStats`. Called once at decoder
 /// creation and on the existing one-second tick; no loop structure changes.
@@ -3421,6 +3500,7 @@ fn note_decoder_snapshot(
     st.decode_p95 = snap.decode_p95;
     st.decode_samples = snap.decode_samples;
     st.decode_latest = snap.decode_latest;
+    st.decode_latest_seq = snap.decode_seq;
     if let Some(cpu) = cpu_pct {
         st.cpu_pct = cpu;
     }
@@ -3473,6 +3553,29 @@ fn snapshot_fps_step(
         Some(f) if instant < f * 2.0 / 3.0 || instant > f * 1.5 => (Some(instant), 1),
         Some(f) => (Some(f * 0.75 + instant * 0.25), samples.saturating_add(1)),
     }
+}
+
+/// Resets the snapshot-fps segment on a frame-size change
+/// (R6): fps estimate, consistent-spacing count and previous
+/// media time are ALL discarded on the change frame itself,
+/// seeded only with that frame's own media time (when it
+/// resolved one) as the new segment's first timestamp. The
+/// decode loop calls this for every size-changed output
+/// BEFORE the cost-gated snapshot block -- even when that
+/// output carries no valid decode sample and no resolved
+/// token -- so the next measured frame of the new resolution
+/// can never be credited with the old segment's cadence, and
+/// stability must be re-earned from spacings inside the new
+/// segment alone.
+fn reset_snapshot_fps_on_size_change(
+    fps: &mut Option<f64>,
+    samples: &mut u32,
+    last_media_ms: &mut Option<i64>,
+    media_ms: Option<i64>,
+) {
+    *fps = None;
+    *samples = 0;
+    *last_media_ms = media_ms;
 }
 
 /// What the decode loop knows about one submitted AU, retained
@@ -3649,6 +3752,19 @@ fn decode_loop_inner(
                         st.freezes += 1;
                     }
                 }
+                // Size-change reset on THIS frame (R6), outside
+                // the cost gate below: an output with no valid
+                // sample and/or no resolved token still ends the
+                // old segment's cadence here, so the next
+                // measured frame of the new size starts clean.
+                if size_changed {
+                    reset_snapshot_fps_on_size_change(
+                        &mut snapshot_fps,
+                        &mut snapshot_fps_samples,
+                        &mut snapshot_last_media,
+                        out_media_ms,
+                    );
+                }
                 seen_any = true;
                 last_frame = now;
                 n += 1;
@@ -3668,11 +3784,6 @@ fn decode_loop_inner(
                         if let Some(sink) = &pressure {
                             sink.lock().unwrap().offer(active);
                         }
-                    }
-                    if size_changed {
-                        snapshot_fps = None;
-                        snapshot_fps_samples = 0;
-                        snapshot_last_media = None;
                     }
                     let (fps, samples) = snapshot_fps_step(
                         snapshot_last_media,
@@ -5272,6 +5383,7 @@ mod tests {
             assert_eq!(st.decode_p95, Duration::from_millis(15));
             assert_eq!(st.decode_samples, 20);
             assert_eq!(st.decode_latest, Some(Duration::from_millis(15)));
+            assert_eq!(st.decode_latest_seq, 20, "seq do poll acompanha a amostra");
             assert_eq!(st.decode_download_p95, Duration::from_micros(40));
             assert_eq!(st.decode_copy_p95, Duration::from_micros(200));
             assert_eq!(st.decode_transfer_p95, Duration::from_micros(240));
@@ -6262,6 +6374,111 @@ mod tests {
         let (fps60, s3) = snapshot_fps_step(Some(181), Some(198), fps60, s2);
         assert_eq!(s3, 3, "estável de novo na cadência nova");
         assert!(fps60.is_some_and(|f| f > 55.0), "{fps60:?}");
+    }
+
+    #[test]
+    fn r6_size_change_resets_snapshot_fps_even_without_cost_or_token() {
+        // R6 (2): mudança de tamanho no primeiro quadro SEM custo
+        // (sem amostra válida) ou sem token resolvido ainda
+        // assim apaga fps/contagem/tempo anterior NAQUELE quadro:
+        // o próximo quadro medido da nova resolução exige
+        // cadência nova, nunca herda a do segmento antigo.
+        // Segmento antigo ~60 fps estável (3 espaçamentos).
+        let (mut fps, mut samples) = snapshot_fps_step(None, Some(0), None, 0);
+        let mut last = Some(0);
+        for media in [16, 33, 50] {
+            let (f, s) = snapshot_fps_step(last, Some(media), fps, samples);
+            fps = f;
+            samples = s;
+            last = Some(media);
+        }
+        assert_eq!(samples, 3);
+        assert!(fps.is_some_and(|f| f > 55.0));
+        // Quadro da mudança sem custo (mídia resolvida, 1000):
+        // reset imediato, semeado só com o tempo do quadro novo.
+        reset_snapshot_fps_on_size_change(&mut fps, &mut samples, &mut last, Some(1_000));
+        assert_eq!((fps, samples, last), (None, 0, Some(1_000)));
+        // Próximo quadro COM custo (30 fps na nova resolução):
+        // um espaçamento só -- instável, sem crédito de cadência.
+        let (fps, samples) = snapshot_fps_step(last, Some(1_033), fps, samples);
+        assert_eq!(samples, 1, "exige cadência nova: 1 espaçamento não credita");
+        assert!(samples < SNAPSHOT_FPS_STABLE_SPACINGS);
+        assert!(fps.is_some_and(|f| (29.0..31.5).contains(&f)), "{fps:?}");
+        // Estável só após os espaçamentos do segmento novo.
+        let (fps, s2) = snapshot_fps_step(Some(1_033), Some(1_066), fps, samples);
+        let (_, s3) = snapshot_fps_step(Some(1_066), Some(1_099), fps, s2);
+        assert_eq!(s3, SNAPSHOT_FPS_STABLE_SPACINGS);
+        // Variante sem token: mídia não resolvida apaga também o
+        // tempo anterior -- o próximo passo nem fps tem.
+        let (mut fps, mut samples) = (Some(60.0), 3);
+        let mut last = Some(50);
+        reset_snapshot_fps_on_size_change(&mut fps, &mut samples, &mut last, None);
+        assert_eq!((fps, samples, last), (None, 0, None));
+        assert_eq!(
+            snapshot_fps_step(last, Some(83), fps, samples),
+            (None, 0),
+            "sem tempo anterior do segmento novo, nada a creditar"
+        );
+    }
+
+    #[test]
+    fn r6_current_cost_separate_from_evidence_and_newest_by_seq_wins() {
+        // R6 (4): custo corrente agregado separado da evidência
+        // por AU. Saída sem identidade (sem correlação) ainda
+        // move o custo corrente; snapshot velho barato (3 ms)
+        // nunca sombreia custo recente (20 ms) do poll; sem
+        // snapshot nenhum, o custo corrente publica do poll; e
+        // uma saída sem custo conserva o último custo atual.
+        let snap = |identity: Option<crate::stats::AuIdentity>, ms: u64, seq: u64| {
+            crate::stats::AuDecodeSnapshot {
+                identity,
+                cost: Duration::from_millis(ms),
+                sample_seq: seq,
+                fps: 30.0,
+                fps_stable: true,
+            }
+        };
+        let au = crate::stats::AuIdentity {
+            session: "sessao-teste".into(),
+            key: "tela",
+            rtp_ticks: 9_000,
+        };
+        let old_cheap = snap(Some(au.clone()), 3, 5);
+        let mut f = SharedFocus::new();
+        f.note_decode_snapshot(TrackKind::Screen, old_cheap.clone());
+        let latest = f.latest_snapshot_of(TrackKind::Screen).expect("atual");
+        assert_eq!(latest.cost, Duration::from_millis(3));
+        // Saída recente SEM correlação: 20 ms, seq 9. Move o
+        // custo corrente, mas nunca vira evidência por AU.
+        f.note_decode_snapshot(TrackKind::Screen, snap(None, 20, 9));
+        let latest = f.latest_snapshot_of(TrackKind::Screen).expect("atual");
+        assert_eq!(latest.cost, Duration::from_millis(20));
+        assert_eq!(latest.sample_seq, 9);
+        assert!(
+            f.proven_snapshot_of(TrackKind::Screen).is_none(),
+            "sem evidência do remetente, nada provado"
+        );
+        // Snapshot velho (seq 5) vs poll recente (seq 9): vence o
+        // recente, nunca o snapshot velho de 3 ms.
+        assert_eq!(
+            published_decode_ms(Some(&old_cheap), Some(Duration::from_millis(20)), 9),
+            20.0
+        );
+        // Poll velho vs snapshot recente: vence o snapshot.
+        assert_eq!(
+            published_decode_ms(Some(&latest), Some(Duration::from_millis(3)), 5),
+            20.0
+        );
+        // Últimas saídas sem snapshot: publica o custo corrente
+        // do poll mesmo assim.
+        assert_eq!(
+            published_decode_ms(None, Some(Duration::from_millis(20)), 9),
+            20.0
+        );
+        // Saída subsequente sem custo não nota nada novo: o
+        // último custo atual é conservado, não zerado.
+        assert_eq!(published_decode_ms(Some(&latest), None, 0), 20.0);
+        assert_eq!(published_decode_ms(None, None, 0), 0.0);
     }
 
     #[test]

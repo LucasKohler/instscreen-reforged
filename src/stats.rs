@@ -969,7 +969,21 @@ pub(crate) struct DecodeBudgetTracker {
     /// stale sample count once, never as sustained evidence;
     /// the session inside the key stops a restarted decoder
     /// counter / repeated raw RTP ticks from looking fresh).
+    /// Consumption is MONOTONIC per session (see
+    /// `consumed_watermark`): this identity is never un-marked
+    /// by an absence, a streak expiry or an over-threshold
+    /// tick, so a frozen proof can never be re-credited when
+    /// the load later eases again.
     recovery_sample: Option<SampleKey>,
+    /// Highest `sample_seq` ever consumed as recovery/baseline
+    /// testimony in one pinned session: any later proven sample
+    /// of that session at or below the watermark is already
+    /// consumed, even if it is not the most recent consumed
+    /// identity. The decoder counter is lifetime-monotonic per
+    /// track/session, so one watermark replaces an unbounded
+    /// consumed set; a different session restarts the count
+    /// and is judged on its own samples.
+    consumed_watermark: Option<(std::sync::Arc<str>, u64)>,
     /// Evaluation instant of the last fresh sample that
     /// incremented the FocusReduced recovery streak. A streak
     /// whose last credit is older than
@@ -1005,6 +1019,7 @@ impl DecodeBudgetTracker {
             focus_ref: None,
             low_baseline: None,
             recovery_sample: None,
+            consumed_watermark: None,
             recovery_credit_at: None,
             bound_focus_key: None,
             bound_focus_known: false,
@@ -1043,14 +1058,59 @@ impl DecodeBudgetTracker {
         self.focus_ref = None;
         self.low_baseline = None;
         self.recovery_sample = None;
+        self.consumed_watermark = None;
         self.recovery_credit_at = None;
+    }
+
+    /// Marks one proven sample consumed, monotonically for its
+    /// session: the counted identity advances to it and the
+    /// per-session watermark rises to its `sample_seq`. A
+    /// sample at or below the watermark is already consumed and
+    /// moves nothing back -- consumption is never un-done by an
+    /// absence, a streak expiry or an over-threshold tick
+    /// (only a focus swap/reset/new reduction entry, which
+    /// retire the whole prospective record, start marking
+    /// again from the new spell's entry sample).
+    fn consume_sample(&mut self, key: &SampleKey) {
+        if let Some((session, watermark)) = &self.consumed_watermark
+            && session == &key.session
+            && key.seq < *watermark
+        {
+            return;
+        }
+        self.recovery_sample = Some(key.clone());
+        match &mut self.consumed_watermark {
+            Some((session, watermark)) if *session == key.session => {
+                *watermark = (*watermark).max(key.seq);
+            }
+            slot => *slot = Some((key.session.clone(), key.seq)),
+        }
+    }
+
+    /// Whether this proven sample was already consumed (the
+    /// counted identity itself, or anything at/below the
+    /// session watermark) and therefore can never count as a
+    /// fresh recovery credit again in this spell.
+    fn sample_consumed(&self, p: &ProvenAuSample) -> bool {
+        Some(&p.sample_key()) == self.recovery_sample.as_ref()
+            || matches!(
+                &self.consumed_watermark,
+                Some((session, watermark))
+                    if *session == p.identity.session && p.sample_seq <= *watermark
+            )
     }
 
     /// Invalidates every piece of per-sample testimony while
     /// KEEPING the recorded high reference (its cost per second
     /// is the prospective yardstick for the same visual focus):
-    /// recovery streak, counted sample, same-layer baseline and
-    /// the reference's entry-sample identity all die at once.
+    /// recovery streak, same-layer baseline and the reference's
+    /// entry-sample identity die at once. The consumed-sample
+    /// marking (`recovery_sample` + watermark) deliberately
+    /// SURVIVES: consumption is monotonic per session/focus, so
+    /// a proof already counted in the dead/absent spell can
+    /// never be re-credited when the focus returns; a new
+    /// session's samples carry a new session identity (and a
+    /// restarted counter judged against its own watermark).
     /// Called the moment the focus owner's session ends -- even
     /// if no publish happens during the absence -- so a reconnect
     /// can never inherit a streak earned on the dead session's
@@ -1061,7 +1121,8 @@ impl DecodeBudgetTracker {
     pub(crate) fn invalidate_sample_testimony(&mut self) {
         self.recovery_streak = 0;
         self.low_baseline = None;
-        self.recovery_sample = None;
+        // recovery_sample / consumed_watermark intentionally kept:
+        // consumed proofs stay consumed across the absence.
         self.recovery_credit_at = None;
         if let Some(reference) = &mut self.focus_ref {
             reference.entry_sample = None;
@@ -1216,13 +1277,44 @@ impl DecodeBudgetTracker {
             return reference.entry_cost_per_sec;
         }
         match &focus.proven {
-            Some(p) if p.layer == crate::media::encoder::Layer::High => p
-                .stable_cost_per_sec()
-                .unwrap_or(reference.entry_cost_per_sec),
-            Some(p) if p.layer == crate::media::encoder::Layer::Low => match &self.low_baseline {
-                Some(baseline) if baseline.identity.session == p.identity.session => {
-                    match (baseline.stable_cost_per_sec(), p.stable_cost_per_sec()) {
-                        (Some(base_cost), Some(cost)) if base_cost > 0.0 => {
+            Some(p) => self.projected_focus_cost(
+                reference,
+                p.layer,
+                p.stable_cost_per_sec(),
+                &p.identity.session,
+            ),
+            _ => reference.entry_cost_per_sec,
+        }
+    }
+
+    /// The one comparable projection from a per-second focus cost
+    /// to the prospective high cost, shared by the PROVEN
+    /// snapshot evidence (`prospective_focus_cost`) and by the
+    /// CURRENT latest load (`current_focus_prospective_cost`):
+    /// a high-layer cost bills at itself; a low-layer cost bills
+    /// at the reference scaled by its improvement against the
+    /// same-session same-layer baseline (clamped to the
+    /// reference); anything not honestly billable (no stable
+    /// cadence, no comparable baseline) bills at the full
+    /// reference. Reusing this exact projection for the current
+    /// load is what keeps a frozen cheap proof from masking a
+    /// regression: the latest per-frame cost is run through the
+    /// same yardstick the proof was scaled with.
+    fn projected_focus_cost(
+        &self,
+        reference: &FocusHighRef,
+        layer: crate::media::encoder::Layer,
+        cost_per_sec: Option<f64>,
+        session: &std::sync::Arc<str>,
+    ) -> f64 {
+        match layer {
+            crate::media::encoder::Layer::High => {
+                cost_per_sec.unwrap_or(reference.entry_cost_per_sec)
+            }
+            crate::media::encoder::Layer::Low => match (&self.low_baseline, cost_per_sec) {
+                (Some(baseline), Some(cost)) if baseline.identity.session == *session => {
+                    match baseline.stable_cost_per_sec() {
+                        Some(base_cost) if base_cost > 0.0 => {
                             reference.entry_cost_per_sec * (cost / base_cost).min(1.0)
                         }
                         _ => reference.entry_cost_per_sec,
@@ -1230,8 +1322,24 @@ impl DecodeBudgetTracker {
                 }
                 _ => reference.entry_cost_per_sec,
             },
-            _ => reference.entry_cost_per_sec,
         }
+    }
+
+    /// What the focus would cost on restore if the CURRENT
+    /// latest per-frame cost (`focus.decode_ms`, which may
+    /// already have regressed past the frozen proven snapshot)
+    /// were the evidence: the same comparable projection as
+    /// [`prospective_focus_cost`](Self::prospective_focus_cost),
+    /// billed at the proven snapshot's own cadence. `None` when
+    /// there is no reference/proof/stable cadence to project
+    /// with -- the prospective total's own fallback (full
+    /// reference) then governs the streak reset instead.
+    fn current_focus_prospective_cost(&self, focus: &FocusAgg) -> Option<f64> {
+        let reference = self.focus_ref.as_ref()?;
+        let p = focus.proven.as_ref()?;
+        p.stable_cost_per_sec()?;
+        let current = (p.fps.max(0.0) * focus.decode_ms.max(0.0)).min(f64::MAX / 2.0);
+        Some(self.projected_focus_cost(reference, p.layer, Some(current), &p.identity.session))
     }
 
     fn prospective_total(&self, total: f64, focus: &FocusAgg, explicit_key: Option<&str>) -> f64 {
@@ -1367,6 +1475,7 @@ impl DecodeBudgetTracker {
                 // next evaluations re-decide from measured costs.
                 self.recovery_streak = 0;
                 self.recovery_sample = None;
+                self.consumed_watermark = None;
                 self.recovery_credit_at = None;
                 let present_matches =
                     explicit_key.is_some() && focus.key.as_deref() == explicit_key.as_deref();
@@ -1374,9 +1483,13 @@ impl DecodeBudgetTracker {
                     self.focus_ref = Self::entry_reference(&focus);
                     self.low_baseline = None;
                     // The entry sample is testimony for the
-                    // reference, never a recovery sample.
-                    self.recovery_sample =
-                        self.focus_ref.as_ref().and_then(|r| r.entry_sample.clone());
+                    // reference, never a recovery sample: consumed
+                    // from this spell's start, watermark included.
+                    if let Some(entry) =
+                        self.focus_ref.as_ref().and_then(|r| r.entry_sample.clone())
+                    {
+                        self.consume_sample(&entry);
+                    }
                 } else {
                     self.level = DecodeLevel::ThumbnailsPaused;
                 }
@@ -1390,10 +1503,12 @@ impl DecodeBudgetTracker {
                 // session was removed, another owner publishes):
                 // the reference survives because the visual key
                 // did not change, but frame/session testimony
-                // does not -- streak, counted sample and the
-                // same-layer baseline reset, so a reconnect must
-                // re-earn recovery with fresh samples in the new
-                // session. Nothing here can count toward recovery.
+                // does not -- streak and the same-layer baseline
+                // reset (the consumed-sample marking survives
+                // monotonically, so a frozen proof from before
+                // the absence can never count on return), so a
+                // reconnect must re-earn recovery with fresh
+                // samples. Nothing here can count toward recovery.
                 self.invalidate_sample_testimony();
                 let prospective = self.prospective_total(total, &focus, explicit_key.as_deref());
                 return self.plan(tracks, total, prospective);
@@ -1424,7 +1539,12 @@ impl DecodeBudgetTracker {
             {
                 self.low_baseline = None;
                 self.recovery_streak = 0;
-                self.recovery_sample = None;
+                // The presented sample is consumed, never
+                // un-marked: it may establish the new session's
+                // baseline below, but it cannot later reappear
+                // as a fresh credit of the old session either.
+                let key = p.sample_key();
+                self.consume_sample(&key);
                 self.recovery_credit_at = None;
             }
             // Establish the same-layer baseline once, from the
@@ -1453,7 +1573,8 @@ impl DecodeBudgetTracker {
                 let proven = focus.proven.clone().expect("checked above");
                 let entry_sample = self.focus_ref.as_ref().and_then(|r| r.entry_sample.clone());
                 if entry_sample.as_ref() != Some(&proven.sample_key()) {
-                    self.recovery_sample = Some(proven.sample_key());
+                    let key = proven.sample_key();
+                    self.consume_sample(&key);
                     self.low_baseline = Some(proven);
                 }
             }
@@ -1467,50 +1588,63 @@ impl DecodeBudgetTracker {
             // recovery fraction.
             let fresh_proven = match &focus.proven {
                 Some(p) if p.sample_seq > 0 && p.stable_cost_per_sec().is_some() => {
-                    Some(&p.sample_key()) != self.recovery_sample.as_ref()
+                    !self.sample_consumed(p)
                 }
                 _ => false,
             };
-            // Current-load pressure between proofs (R5 gap): the
-            // prospective total above bills the focus at the PROVEN
-            // snapshot, so a stale cheap proof still being
-            // republished can keep the prospective cheap while the
-            // LATEST decoded cost (`focus.decode_ms`) has already
-            // regressed -- and a fresh cheap proof landing inside
-            // the freshness gap would then join the old credit
-            // through that hot tick. The honest current load bills
-            // the latest per-frame cost at the proven snapshot's
-            // OWN stable fps (the window fps inside `focus.cost`
-            // may still carry the previous cadence, so the raw
-            // measured total would misjudge a cadence transition;
-            // the snapshot fps is the comparable cadence): when
-            // that current total sits above the recovery fraction,
-            // the sustained sequence is invalidated here -- streak
-            // and credit instant die, and the proven sample carried
-            // by this tick is consumed (`recovery_sample`), so
-            // republishing it later cannot count as fresh. A
-            // benign republish of the counted sample (latest cost
-            // still the proven one, current total at or under the
-            // fraction) neither counts (not fresh, above) nor
-            // invalidates: the streak survives until it expires.
-            let current_pressure = focus
-                .proven
-                .as_ref()
-                .and_then(|p| {
-                    p.stable_cost_per_sec()
-                        .map(|_| (total - focus.cost + focus.decode_ms.max(0.0) * p.fps).max(0.0))
-                })
-                .is_some_and(|current| current > self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION);
+            // Current-load pressure between proofs (R5 gap, R6
+            // projection): the prospective total above bills the
+            // focus at the PROVEN snapshot, so a stale cheap proof
+            // still being republished can keep the prospective
+            // cheap while the LATEST decoded cost
+            // (`focus.decode_ms`) has already regressed -- and a
+            // fresh cheap proof landing inside the freshness gap
+            // would then join the old credit through that hot
+            // tick. The honest current load runs the latest
+            // per-frame cost through the SAME comparable
+            // projection (`current_focus_prospective_cost`): at
+            // the proven snapshot's OWN stable fps (the window
+            // fps inside `focus.cost` may still carry the
+            // previous cadence), then scaled against the
+            // same-layer baseline exactly as the proof was --
+            // so a frozen 2 ms proof (prospective 200 against a
+            // 180 ms/s baseline and a 600 reference) whose
+            // current cost is back at the baseline charge
+            // (6-9 ms at 30 fps: raw 180-270, projected
+            // 600-900) invalidates the streak, with the
+            // thumbnail load (`total - focus.cost`) included.
+            // When that current prospective sits above the
+            // recovery fraction, the sustained sequence is
+            // invalidated here -- streak and credit instant die,
+            // and the proven sample carried by this tick is
+            // consumed, so republishing it later cannot count
+            // as fresh. A benign republish of the counted sample
+            // (latest cost still the proven one, current
+            // prospective at or under the fraction) neither
+            // counts (not fresh, above) nor invalidates: the
+            // streak survives until it expires.
+            let current_pressure =
+                self.current_focus_prospective_cost(&focus)
+                    .is_some_and(|current_focus| {
+                        (total - focus.cost + current_focus).max(0.0)
+                            > self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION
+                    });
             if current_pressure {
                 self.recovery_streak = 0;
                 self.recovery_credit_at = None;
-                self.recovery_sample = focus.proven.as_ref().map(|p| p.sample_key());
+                if let Some(p) = &focus.proven {
+                    let key = p.sample_key();
+                    self.consume_sample(&key);
+                }
             } else if prospective <= self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION
                 && fresh_proven
             {
                 self.recovery_streak = self.recovery_streak.saturating_add(1);
                 self.recovery_credit_at = Some(at);
-                self.recovery_sample = focus.proven.as_ref().map(|p| p.sample_key());
+                if let Some(p) = &focus.proven {
+                    let key = p.sample_key();
+                    self.consume_sample(&key);
+                }
                 if self.recovery_streak >= DECODE_RECOVERY_EVALUATIONS {
                     self.recovery_streak = 0;
                     self.level = DecodeLevel::ThumbnailsPaused;
@@ -1519,8 +1653,19 @@ impl DecodeBudgetTracker {
             } else if focus.proven.is_none()
                 || prospective > self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION
             {
+                // Over-threshold or unproven tick: the streak
+                // dies, but the presented proven sample stays
+                // CONSUMED (never un-marked, above): when the
+                // load later eases (e.g. a thumbnail pressure
+                // tick falls back under the fraction) the same
+                // frozen proof cannot count as fresh again.
+                // With no proof this tick, the previously
+                // consumed marking is likewise kept.
                 self.recovery_streak = 0;
-                self.recovery_sample = None;
+                if let Some(p) = &focus.proven {
+                    let key = p.sample_key();
+                    self.consume_sample(&key);
+                }
                 self.recovery_credit_at = None;
             }
             return self.plan(tracks, total, prospective);
@@ -1529,6 +1674,7 @@ impl DecodeBudgetTracker {
         if total > self.budget_ms_per_sec {
             self.recovery_streak = 0;
             self.recovery_sample = None;
+            self.consumed_watermark = None;
             self.recovery_credit_at = None;
             if focus.cost > self.budget_ms_per_sec {
                 self.level = DecodeLevel::FocusReduced;
@@ -1538,8 +1684,11 @@ impl DecodeBudgetTracker {
                 self.focus_ref = Self::entry_reference(&focus);
                 self.low_baseline = None;
                 // The entry sample is testimony for the
-                // reference, never the first recovery sample.
-                self.recovery_sample = self.focus_ref.as_ref().and_then(|r| r.entry_sample.clone());
+                // reference, never the first recovery sample:
+                // consumed from this spell's start.
+                if let Some(entry) = self.focus_ref.as_ref().and_then(|r| r.entry_sample.clone()) {
+                    self.consume_sample(&entry);
+                }
             } else {
                 self.level = DecodeLevel::ThumbnailsPaused;
                 self.clear_focus_prospective();
@@ -1897,8 +2046,9 @@ impl SharedDecodeBudget {
     /// Ends one publish session (connection attempt over): its
     /// entries and retained-fps records leave, its token stops
     /// being accepted, and its sample testimony (baseline,
-    /// counted sample, streak) is invalidated at once -- even
-    /// if nothing publishes during the absence. The explicit
+    /// streak) is invalidated at once -- even if nothing
+    /// publishes during the absence; the consumed-sample
+    /// marking survives monotonically per session. The explicit
     /// focus claim (and the recorded prospective reference
     /// cost) is KEPT — the same watch reconnecting opens a new
     /// session and reclaims the same visual focus without a UI
@@ -1916,10 +2066,11 @@ impl SharedDecodeBudget {
         state.sessions.remove(owner);
         state.plan_seq = state.plan_seq.saturating_add(1);
         // The dead session's sample testimony dies NOW, even if
-        // nobody publishes during the absence: baseline, counted
-        // sample, streak and the reference's entry identity are
-        // invalidated at once, while the reference cost itself
-        // (and the explicit focus) survives for the reconnect.
+        // nobody publishes during the absence: baseline, streak
+        // and the reference's entry identity are invalidated at
+        // once (consumed-sample marking kept), while the
+        // reference cost itself (and the explicit focus)
+        // survives for the reconnect.
         state.tracker.invalidate_sample_testimony_for_owner(owner);
         // A session removal is a temporary absence, not a
         // departure: even when this was the registry's last
@@ -4112,6 +4263,211 @@ mod tests {
             b.evaluate_at(&cheap(5), at(9)).level,
             super::DecodeLevel::ThumbnailsPaused,
             "duas novas consecutivas recuperam"
+        );
+    }
+
+    #[test]
+    fn r6_frozen_cheap_probe_current_load_projection_invalidates_streak() {
+        use crate::media::encoder::Layer;
+        // R6 (1): orçamento 500, limiar de recuperação 300,
+        // referência alta 600, baseline Low 180 (6 ms x 30) e
+        // prova Low barata congelada (2 ms @30, prospectivo 200).
+        // Se a carga ATUAL volta a 6-9 ms @30 -- custo bruto
+        // 180-270, abaixo do limiar -- o prospectivo pela prova
+        // congelada segue barato, mas a projeção comparável da
+        // carga corrente volta a 600 (escala 1 contra a
+        // baseline): o streak tem de invalidar na hora. Uma
+        // prova nova barata sozinha depois disso só conta 1.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        for current_ms in [6.0, 9.0] {
+            let mut b = super::DecodeBudgetTracker::new(500.0);
+            let hot = vec![layered_cost("tela", true, 10.0, 60.0, Some(Layer::High), 1)];
+            assert_eq!(
+                b.evaluate_at(&hot, at(0)).level,
+                super::DecodeLevel::FocusReduced,
+                "corrente {current_ms}: entrada quente"
+            );
+            // Baseline Low estacionária: 6 ms @30 = 180; escala 1.
+            let baseline = vec![layered_cost("tela", true, 6.0, 30.0, Some(Layer::Low), 2)];
+            let plan = b.evaluate_at(&baseline, at(1));
+            assert_eq!(plan.level, super::DecodeLevel::FocusReduced);
+            assert!((plan.prospective_total_ms_per_sec - 600.0).abs() < 0.001);
+            // Prova barata genuína (2 ms @30 = 60; prospectivo
+            // 600 x 60/180 = 200 <= 300): 1º crédito dentro da
+            // janela de 5 s.
+            let probe = vec![layered_cost("tela", true, 2.0, 30.0, Some(Layer::Low), 3)];
+            let plan = b.evaluate_at(&probe, at(2));
+            assert_eq!(plan.level, super::DecodeLevel::FocusReduced, "1ª fresca");
+            assert!((plan.prospective_total_ms_per_sec - 200.0).abs() < 0.001);
+            // Carga atual regredida com a prova CONGELADA em 2 ms:
+            // o prospectivo mascarado segue 200, mas a projeção
+            // corrente volta a >= 600 e invalida o streak.
+            let mut regressed = vec![layered_cost(
+                "tela",
+                true,
+                current_ms,
+                30.0,
+                Some(Layer::Low),
+                3,
+            )];
+            regressed[0].proven.as_mut().expect("provada").decode_ms = 2.0;
+            let plan = b.evaluate_at(&regressed, at(3));
+            assert_eq!(plan.level, super::DecodeLevel::FocusReduced);
+            assert!(
+                (plan.prospective_total_ms_per_sec - 200.0).abs() < 0.001,
+                "prospectivo segue mascarado pela prova: {}",
+                plan.prospective_total_ms_per_sec
+            );
+            assert!(
+                (plan.total_ms_per_sec - current_ms * 30.0).abs() < 0.001,
+                "medido corrente: {}",
+                plan.total_ms_per_sec
+            );
+            // Uma prova nova barata sozinha NÃO restaura: conta
+            // só 1 (o streak anterior morreu no tick regredido).
+            let fresh = vec![layered_cost("tela", true, 2.0, 30.0, Some(Layer::Low), 4)];
+            assert_eq!(
+                b.evaluate_at(&fresh, at(4)).level,
+                super::DecodeLevel::FocusReduced,
+                "corrente {current_ms}: prova nova sozinha não restaura"
+            );
+            // A segunda nova e consecutiva recupera um degrau:
+            // a recuperação genuína não está travada.
+            let fresh2 = vec![layered_cost("tela", true, 2.0, 30.0, Some(Layer::Low), 5)];
+            assert_eq!(
+                b.evaluate_at(&fresh2, at(5)).level,
+                super::DecodeLevel::ThumbnailsPaused,
+                "corrente {current_ms}: duas novas sustentam"
+            );
+        }
+    }
+
+    #[test]
+    fn r6_consumed_probe_never_revives_after_thumbnail_pressure() {
+        use crate::media::encoder::Layer;
+        // R6 (3): prova consumida marcada monotonicamente -- um
+        // tick com prospectivo acima do limiar pela miniatura
+        // (110 ms/s) zera o streak SEM desmarcar a prova; quando
+        // a miniatura volta a 90 ms/s a mesma prova congelada
+        // não pode reviver como fresca. Só provas novas contam.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let tracks = |focus_ms: f64, seq: u64, layer: crate::media::encoder::Layer, thumb: f64| {
+            vec![
+                layered_cost("tela", true, focus_ms, 30.0, Some(layer), seq),
+                layered_cost("web", false, thumb / 60.0, 60.0, None, 0),
+            ]
+        };
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let hot = vec![
+            layered_cost("tela", true, 10.0, 60.0, Some(Layer::High), 1),
+            layered_cost("web", false, 50.0 / 60.0, 60.0, None, 0),
+        ];
+        assert_eq!(
+            b.evaluate_at(&hot, at(0)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        // Baseline 180 (6x30); prospectivo 600 + 50.
+        assert_eq!(
+            b.evaluate_at(&tracks(6.0, 2, Layer::Low, 50.0), at(1))
+                .level,
+            super::DecodeLevel::FocusReduced
+        );
+        // Prova barata (2x30): prospectivo 200 + 50 = 250 <= 300,
+        // 1º crédito (consumida).
+        let plan = b.evaluate_at(&tracks(2.0, 3, Layer::Low, 50.0), at(2));
+        assert_eq!(plan.level, super::DecodeLevel::FocusReduced, "1ª fresca");
+        assert!((plan.prospective_total_ms_per_sec - 250.0).abs() < 0.001);
+        // Pressão de miniatura: prospectivo 200 + 110 = 310 > 300.
+        // Streak morre, prova segue consumida.
+        let plan = b.evaluate_at(&tracks(2.0, 3, Layer::Low, 110.0), at(3));
+        assert_eq!(plan.level, super::DecodeLevel::FocusReduced);
+        assert!((plan.prospective_total_ms_per_sec - 310.0).abs() < 0.001);
+        // Miniatura volta a 90 (prospectivo 290 <= 300) com a
+        // MESMA prova congelada: não revive.
+        assert_eq!(
+            b.evaluate_at(&tracks(2.0, 3, Layer::Low, 90.0), at(4))
+                .level,
+            super::DecodeLevel::FocusReduced,
+            "prova velha republicada não conta"
+        );
+        // Prova nova: só a 1ª (se a velha tivesse revivido em
+        // t+4, esta seria a 2ª e restauraria aqui).
+        assert_eq!(
+            b.evaluate_at(&tracks(2.0, 4, Layer::Low, 90.0), at(5))
+                .level,
+            super::DecodeLevel::FocusReduced,
+            "só a 1ª prova nova conta"
+        );
+        assert_eq!(
+            b.evaluate_at(&tracks(2.0, 5, Layer::Low, 90.0), at(6))
+                .level,
+            super::DecodeLevel::ThumbnailsPaused,
+            "duas provas novas sustentam a recuperação"
+        );
+    }
+
+    #[test]
+    fn r6_consumed_probe_never_revives_after_absence() {
+        use crate::media::encoder::Layer;
+        // R6 (3): ausência temporária do foco zera streak e
+        // baseline, mas NÃO desmarca a prova já consumida nem
+        // nada abaixo do watermark da sessão. No retorno, a
+        // baseline se restabelece numa amostra nova e provas
+        // velhas republicadas nunca creditam de novo.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let hot = vec![layered_cost("tela", true, 10.0, 60.0, Some(Layer::High), 1)];
+        assert_eq!(
+            b.evaluate_at(&hot, at(0)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        let baseline = vec![layered_cost("tela", true, 6.0, 30.0, Some(Layer::Low), 2)];
+        assert_eq!(
+            b.evaluate_at(&baseline, at(1)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        // Prova barata consumida: 1º crédito (seq 3).
+        let probe = vec![layered_cost("tela", true, 2.0, 30.0, Some(Layer::Low), 3)];
+        assert_eq!(
+            b.evaluate_at(&probe, at(2)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        // Ausência: só a miniatura publica (foco explícito segue
+        // "tela" pelo vínculo anterior).
+        let absent = vec![layered_cost("web", false, 100.0 / 60.0, 60.0, None, 0)];
+        assert_eq!(
+            b.evaluate_at(&absent, at(3)).level,
+            super::DecodeLevel::FocusReduced,
+            "referência sobrevive à ausência"
+        );
+        // Retorno na carga da baseline antiga (seq 4, 6x30):
+        // restabelece a baseline nela mesma, sem crédito.
+        let back = vec![layered_cost("tela", true, 6.0, 30.0, Some(Layer::Low), 4)];
+        let plan = b.evaluate_at(&back, at(4));
+        assert_eq!(plan.level, super::DecodeLevel::FocusReduced);
+        assert!((plan.prospective_total_ms_per_sec - 600.0).abs() < 0.001);
+        // Prova nova barata sozinha não restaura: 1º crédito.
+        let fresh = vec![layered_cost("tela", true, 2.0, 30.0, Some(Layer::Low), 5)];
+        assert_eq!(
+            b.evaluate_at(&fresh, at(5)).level,
+            super::DecodeLevel::FocusReduced,
+            "pequena prova nova sozinha não restaura"
+        );
+        // Republicar a velha seq 3 (abaixo do watermark 5, já
+        // consumida antes da ausência) não é a 2ª fresca.
+        assert_eq!(
+            b.evaluate_at(&probe, at(6)).level,
+            super::DecodeLevel::FocusReduced,
+            "prova velha não revive após ausência"
+        );
+        let fresh2 = vec![layered_cost("tela", true, 2.0, 30.0, Some(Layer::Low), 6)];
+        assert_eq!(
+            b.evaluate_at(&fresh2, at(7)).level,
+            super::DecodeLevel::ThumbnailsPaused,
+            "segunda prova nova consecutiva recupera"
         );
     }
 

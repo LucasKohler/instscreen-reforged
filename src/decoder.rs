@@ -44,7 +44,9 @@
 //! in its place; transfer metrics are untouched — see
 //! `DecMetricsTracker::invalidate_decode_window` in `media::decoder`).
 //! The MF software engine decodes synchronously inside `ProcessOutput`, so its sample
-//! remains that call (plus the same-call `ProcessInput`).
+//! remains that call (plus that AU's own `ProcessInput`, credited only to the picture
+//! whose returned token is the input's owner token -- never FIFO to the first drained
+//! picture, which may belong to a previous AU).
 //!
 //! If DXVA is refused at init, or its output stops being a DXGI surface mid-stream, the
 //! decoder falls back to the software engine for good and returns an error for the access
@@ -470,6 +472,47 @@ struct SoftDecoder {
     _mf: MfGuard,
 }
 
+/// One `ProcessInput` cost bound to its OWNER token (R6): the
+/// submitter token stamped on the input sample. A drain may
+/// release pictures of EARLIER submits before the owner's own
+/// picture emerges; the input cost belongs solely to the
+/// picture whose returned (resolved) token is the owner --
+/// never inferred by drain order (FIFO) onto a previous AU.
+#[derive(Clone, Copy, Debug)]
+struct InputCostPending {
+    token: u64,
+    cost: Duration,
+}
+
+/// Drains the pending input credit token-exactly: `charge`
+/// adds the input cost only when the picture's resolved token
+/// is the owner token (spending the credit once); pictures of
+/// other submits -- or with no resolved token, where the owner
+/// cannot be isolated -- keep their measured output cost only
+/// and the credit stays pending for the owner's picture. A
+/// credit still pending when the drain ends is dropped with
+/// the drain (never carried onto a later call's picture).
+#[derive(Clone, Copy, Debug)]
+struct InputCostCredit {
+    pending: Option<InputCostPending>,
+}
+
+impl InputCostCredit {
+    fn new(pending: Option<InputCostPending>) -> Self {
+        Self { pending }
+    }
+
+    fn charge(&mut self, resolved_token: Option<u64>, decode_segment: Duration) -> Duration {
+        match self.pending {
+            Some(p) if resolved_token == Some(p.token) => {
+                self.pending = None;
+                decode_segment + p.cost
+            }
+            _ => decode_segment,
+        }
+    }
+}
+
 impl SoftDecoder {
     fn new() -> Result<Self> {
         unsafe {
@@ -526,25 +569,38 @@ impl SoftDecoder {
             // FIFO guess).
             let _ = sample.SetSampleTime(token as i64);
             self.au_pending.record_submit(token, Instant::now());
-            // Real ProcessInput cost (1.4): queueing work done here must not
-            // vanish from the decode segment when this same call goes on to
-            // release the picture. The segment is charged to the first
-            // picture of the immediately following drain only; if that drain
-            // releases nothing it is dropped (never charged to a later
-            // call's picture), and pictures released by the not-accepting
-            // drain belong to the previous AU, so they get no extra.
+            // Real ProcessInput cost (1.4, token-bound in R6):
+            // queueing work done here must not vanish from the
+            // decode segment when this same call goes on to
+            // release this AU's picture, but it belongs ONLY to
+            // that AU: it is credited inside the following drain
+            // solely to the picture whose resolved token is this
+            // submit's token. Pictures drained before it (the
+            // not-accepting drain below, or earlier queued
+            // submits emerging first in the final drain) keep
+            // their measured output cost with no extra -- never
+            // a FIFO guess at the first drained picture. If the
+            // owner's picture never emerges in this drain the
+            // credit is dropped with it (never charged to a
+            // later call's picture).
             let input_started = Instant::now();
-            let first_segment_extra = match self.mft.ProcessInput(0, &sample, 0) {
-                Ok(()) => Some(input_started.elapsed()),
+            let input_credit = match self.mft.ProcessInput(0, &sample, 0) {
+                Ok(()) => Some(InputCostPending {
+                    token,
+                    cost: input_started.elapsed(),
+                }),
                 Err(e) if e.code() == MF_E_NOTACCEPTING => {
                     self.drain(pool, metrics, on_frame, None)?;
                     let retry_started = Instant::now();
                     self.mft.ProcessInput(0, &sample, 0)?;
-                    Some(retry_started.elapsed())
+                    Some(InputCostPending {
+                        token,
+                        cost: retry_started.elapsed(),
+                    })
                 }
                 Err(e) => return Err(e.into()),
             };
-            self.drain(pool, metrics, on_frame, first_segment_extra)
+            self.drain(pool, metrics, on_frame, input_credit)
         }
     }
 
@@ -553,11 +609,12 @@ impl SoftDecoder {
         pool: &Nv12Pool,
         metrics: &mut DecMetricsTracker,
         on_frame: &mut impl FnMut(Nv12, DecodedOutput),
-        first_segment_extra: Option<Duration>,
+        input_credit: Option<InputCostPending>,
     ) -> Result<()> {
-        // Same-call ProcessInput segment (see `decode`): charged to the
-        // first picture this drain releases, then spent.
-        let mut first_segment_extra = first_segment_extra;
+        // Same-submit ProcessInput segment (see `decode`):
+        // credited token-exactly inside the loop below, spent
+        // by the owner's picture only, dropped at drain end.
+        let mut input_credit = InputCostCredit::new(input_credit);
         loop {
             unsafe {
                 // PROVIDES_SAMPLES: the MFT allocates the output sample, so
@@ -594,9 +651,11 @@ impl SoftDecoder {
                 // becomes a decode sample only if this call actually yields
                 // a picture below — NEED_MORE_INPUT/STREAM_CHANGE/error
                 // iterations and sample-less successes produce none. The
-                // first picture of the drain also carries the same-call
-                // `ProcessInput` segment (see `decode`); input filling and
-                // the plane copy stay outside.
+                // owner's picture additionally carries the same-submit
+                // `ProcessInput` segment, token-exactly (see `decode`);
+                // earlier submits' pictures keep their own measured
+                // output segment alone. Input filling and the plane
+                // copy stay outside.
                 let output_started = Instant::now();
                 let r = self.mft.ProcessOutput(0, &mut out, &mut status);
                 let decode_segment = output_started.elapsed();
@@ -675,8 +734,7 @@ impl SoftDecoder {
                             plane_copy,
                         },
                     );
-                    let segment =
-                        decode_segment + first_segment_extra.take().unwrap_or(Duration::ZERO);
+                    let segment = input_credit.charge(resolved_token, decode_segment);
                     let seq = metrics.note_decode_sample(segment);
                     on_frame(f, DecodedOutput::new(resolved_token, Some((seq, segment))));
                 }
@@ -1980,6 +2038,41 @@ mod tests {
         );
         assert_eq!(outcome, DxvaCompletion::Unavailable);
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn r6_software_process_input_credits_only_owner_token_not_drained_previous_au() {
+        // R6 (5): o drain do submit B libera primeiro a foto de
+        // A (token anterior) e só depois a de B. O tempo de
+        // ProcessInput(B) é só de B: A e saídas sem correlação
+        // conservam o custo medido de saída, sem o extra; B soma
+        // o seu uma única vez.
+        let mut credit = InputCostCredit::new(Some(InputCostPending {
+            token: 2, // B
+            cost: Duration::from_millis(5),
+        }));
+        // Foto de A drenada antes de B: só os 10 ms de saída.
+        assert_eq!(
+            credit.charge(Some(1), Duration::from_millis(10)),
+            Duration::from_millis(10),
+            "ProcessInput(B) nunca aparece em A"
+        );
+        // Saída sem token resolvido: não isolável, sem crédito.
+        assert_eq!(
+            credit.charge(None, Duration::from_millis(10)),
+            Duration::from_millis(10)
+        );
+        // A foto do dono B: saída (7 ms) + input dele (5 ms).
+        assert_eq!(
+            credit.charge(Some(2), Duration::from_millis(7)),
+            Duration::from_millis(12),
+            "ProcessInput soma só no dono"
+        );
+        // Crédito gasto: segunda foto do mesmo token não repete.
+        assert_eq!(
+            credit.charge(Some(2), Duration::from_millis(7)),
+            Duration::from_millis(7)
+        );
     }
 
     #[test]
