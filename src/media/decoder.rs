@@ -359,12 +359,13 @@ impl DecMetricsTracker {
     /// segment simply never call this — no sample is fabricated for them
     /// (a push/drain that produced no output, or an already-buffered
     /// extra picture). Bounded exactly like the transfer window.
-    pub fn note_decode_sample(&mut self, cost: Duration) {
+    pub fn note_decode_sample(&mut self, cost: Duration) -> u64 {
         self.decode_seq = self.decode_seq.saturating_add(1);
         if self.decode_samples.len() >= MAX_TRANSFER_SAMPLES {
             self.decode_samples.pop_front();
         }
         self.decode_samples.push_back(cost);
+        self.decode_seq
     }
 
     /// The most recent valid decode sample as `(seq, cost)`, where `seq`
@@ -372,6 +373,7 @@ impl DecMetricsTracker {
     /// poller that already fed `seq` knows the retained latest is the one
     /// it saw (or that the window was cleared by a fallback), and only a
     /// changed `seq` is a new sample to feed onward.
+    #[cfg_attr(not(test), allow(dead_code))] // production feeds per-output costs directly (R5)
     pub(crate) fn latest_decode_sample(&self) -> Option<(u64, Duration)> {
         self.decode_samples.back().map(|c| (self.decode_seq, *c))
     }
@@ -552,16 +554,139 @@ pub(crate) fn gpu_completion_decode_sample(
     completion.filter(|c| *c >= submission)
 }
 
+/// Provenance of one picture AT THE DECODER OUTPUT (R5): the
+/// submitter's AU token when the engine could carry it through
+/// its pipeline and hand it back on THIS output (the synthetic
+/// PTS on VA-API, the sample time on the Windows MFT), and the
+/// decode-cost sample measured for THIS output with its
+/// lifetime sequence. Both come from the effective output:
+/// a picture that emerges several submits later, or out of
+/// order, carries its ORIGINATING submit's token and its own
+/// measured segment -- never the releasing call's AU, and never
+/// a neighbouring submit's cost. `token: None` (no transport
+/// channel, an unrecorded/duplicate/expired token, or a missing
+/// output timestamp) means the originating AU is honestly
+/// unknown: callers must not invent an identity (no FIFO
+/// guess) and must not let the picture credit anything.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodedOutput {
+    /// Submitter token resolved at this output, if any.
+    pub token: Option<u64>,
+    /// `(lifetime seq, cost)` of the decode sample noted for
+    /// this picture, if the engine isolated one.
+    pub cost: Option<(u64, Duration)>,
+}
+
+impl DecodedOutput {
+    pub(crate) fn new(token: Option<u64>, cost: Option<(u64, Duration)>) -> Self {
+        Self { token, cost }
+    }
+}
+
+/// Outstanding submits awaiting their picture, keyed by the
+/// submitter token stamped through the engine (see
+/// [`DecodedOutput`]). This is the Windows MFT twin's pending
+/// tracking (the Linux VA twin's is [`VaInFlight`], keyed by
+/// its synthetic PTS with the token as payload): a submit is
+/// recorded with its instant before `ProcessInput`, and an
+/// output resolves ONLY by exact token match -- delayed output
+/// (zero emitted by the submitting call, the picture emerging
+/// calls later) and reordered output keep their own identity;
+/// multiple outputs per call each consume their own entry. A
+/// missing token never falls back to FIFO order, an unknown or
+/// evicted token resolves nothing, a duplicated token is
+/// ambiguous and consumes every duplicate resolving nothing,
+/// and an entry older than `max_age` resolves nothing (the
+/// wait was idle, not decode). The set is hard-bounded
+/// (`max_in_flight`, oldest evicted) and lives inside one
+/// engine object: a fallback replaces the engine wholesale,
+/// so every outstanding submit is forgotten with it (the
+/// caller then restarts from a fresh keyframe under a fresh
+/// engine, exactly like the VA twin's pipeline rebuild).
+#[cfg_attr(not(windows), allow(dead_code))] // MFT pending lives on Windows; tests use it everywhere
+#[derive(Clone, Copy)]
+struct AuPendingEntry {
+    token: u64,
+    submitted_at: Instant,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct AuPendingTracker {
+    entries: VecDeque<AuPendingEntry>,
+    max_in_flight: usize,
+    max_age: Duration,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl AuPendingTracker {
+    pub(crate) fn new(max_in_flight: usize, max_age: Duration) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_in_flight: max_in_flight.max(1),
+            max_age,
+        }
+    }
+
+    /// Records one submit: its token and instant, just before the
+    /// AU is handed to the engine. A token recorded twice is kept
+    /// twice so `resolve` can refuse the ambiguous identity.
+    pub(crate) fn record_submit(&mut self, token: u64, at: Instant) {
+        self.entries.push_back(AuPendingEntry {
+            token,
+            submitted_at: at,
+        });
+        while self.entries.len() > self.max_in_flight {
+            self.entries.pop_front();
+        }
+    }
+
+    /// Consumes the submit an output carrying `token` originated
+    /// from and returns that token when resolved. `None` token,
+    /// no exact match, a duplicated token (all duplicates are
+    /// consumed) or an entry older than `max_age` resolve
+    /// nothing -- never a FIFO guess at the oldest entry.
+    pub(crate) fn resolve(&mut self, token: Option<u64>, at: Instant) -> Option<u64> {
+        let token = token?;
+        let mut matches = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.token == token)
+            .map(|(i, _)| i);
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            let mut i = self.entries.len();
+            while i > 0 {
+                i -= 1;
+                if self.entries[i].token == token {
+                    self.entries.remove(i);
+                }
+            }
+            return None;
+        }
+        let entry = self.entries.remove(first)?;
+        (at.saturating_duration_since(entry.submitted_at) <= self.max_age).then_some(token)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// One outstanding VA-API push: the synthetic PTS stamped on its buffer,
 /// the instant just before `push_buffer`, and — once the finished buffer
 /// passes the appsink sink pad — the arrival instant stamped there (see
 /// [`VaInFlight::record_arrival`]). `None` arrival means no unequivocal
-/// arrival observation exists for this push yet (or at all).
+/// arrival observation exists for this push yet (or at all). `token` is
+/// the submitter's AU token (see [`DecodedOutput`]) carried as this
+/// entry's payload: the PTS remains the pipeline transport key.
 #[derive(Clone, Copy)]
 struct VaPushEntry {
     pts_ns: u64,
     pushed_at: Instant,
     arrived_at: Option<Instant>,
+    token: Option<u64>,
 }
 
 /// Outstanding VA-API pushes awaiting their picture, keyed by the synthetic
@@ -634,11 +759,22 @@ impl VaInFlight {
     /// pictures, if they ever emerge, will match nothing and sample none).
     /// A PTS recorded twice is kept twice so `take_output` can refuse the
     /// ambiguous identity instead of picking a winner.
+    #[cfg_attr(not(test), allow(dead_code))] // production pushes tagged (R5)
     pub(crate) fn record_push(&mut self, pts_ns: u64, at: Instant) {
+        self.record_push_tagged(pts_ns, at, None);
+    }
+
+    /// [`record_push`](Self::record_push) carrying the
+    /// submitter's AU token (see [`DecodedOutput`]): the token
+    /// rides this entry and is handed back by
+    /// [`take_output_tagged`](Self::take_output_tagged) when a
+    /// picture emerges with this entry's PTS.
+    pub(crate) fn record_push_tagged(&mut self, pts_ns: u64, at: Instant, token: Option<u64>) {
         self.entries.push_back(VaPushEntry {
             pts_ns,
             pushed_at: at,
             arrived_at: None,
+            token,
         });
         while self.entries.len() > self.max_in_flight {
             self.entries.pop_front();
@@ -695,19 +831,41 @@ impl VaInFlight {
     /// PTS consumes every duplicate so no later picture can claim it
     /// either. An unknown PTS consumes nothing: neighbouring pushes keep
     /// their own identities.
+    #[cfg_attr(not(test), allow(dead_code))] // production uses take_output_tagged (R5)
     pub(crate) fn take_output(
         &mut self,
         pts_ns: Option<u64>,
-        _pulled_at: Instant,
+        pulled_at: Instant,
     ) -> Option<Duration> {
-        let pts = pts_ns?;
+        self.take_output_tagged(pts_ns, pulled_at).1
+    }
+
+    /// [`take_output`](Self::take_output) handing back BOTH halves
+    /// of the effective output: the originating push's submitter
+    /// token and its decode cost. The token resolves whenever
+    /// the PTS match is exact and unambiguous -- the picture
+    /// demonstrably originated from that push even when its
+    /// arrival was never stamped or its arrival age exceeds
+    /// `max_age` (then the cost alone is `None`). A missing,
+    /// unknown or duplicated PTS resolves neither half, and an
+    /// unknown PTS consumes nothing.
+    pub(crate) fn take_output_tagged(
+        &mut self,
+        pts_ns: Option<u64>,
+        _pulled_at: Instant,
+    ) -> (Option<u64>, Option<Duration>) {
+        let Some(pts) = pts_ns else {
+            return (None, None);
+        };
         let mut matches = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| e.pts_ns == pts)
             .map(|(i, _)| i);
-        let first = matches.next()?;
+        let Some(first) = matches.next() else {
+            return (None, None);
+        };
         if matches.next().is_some() {
             // Duplicated PTS: identity is ambiguous, so no sample — and the
             // duplicates are consumed so neither can be claimed later.
@@ -718,14 +876,19 @@ impl VaInFlight {
                     self.entries.remove(i);
                 }
             }
-            return None;
+            return (None, None);
         }
-        let entry = self.entries.remove(first)?;
+        let Some(entry) = self.entries.remove(first) else {
+            return (None, None);
+        };
+        let token = entry.token;
         // No arrival observed -> no unequivocal observation -> no sample.
         // The pull instant is deliberately NOT substituted here.
-        let arrived_at = entry.arrived_at?;
+        let Some(arrived_at) = entry.arrived_at else {
+            return (token, None);
+        };
         let cost = arrived_at.saturating_duration_since(entry.pushed_at);
-        (cost <= self.max_age).then_some(cost)
+        (token, (cost <= self.max_age).then_some(cost))
     }
 
     /// Test-only inspection: production code never needs the count (a normal
@@ -1505,5 +1668,125 @@ mod tests {
             tracker.on_sample(Some(cost), at);
         }
         assert!(!tracker.active(), "10 s of fast completions recovers");
+    }
+
+    // ---- R5 (2): saída efetiva carrega token/custo da ORIGEM ----
+
+    #[test]
+    fn r5_pending_tracker_resolves_delayed_and_reordered_outputs() {
+        // Submit A depois B; nada sai na chamada de B; as saídas
+        // emergem em ordem invertida, várias por chamada: cada uma
+        // resolve o SEU token, nunca o do submit corrente.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = AuPendingTracker::new(512, Duration::from_secs(10));
+        p.record_submit(11, at(0)); // A
+        p.record_submit(12, at(1)); // B (zero saídas nesta chamada)
+        p.record_submit(13, at(2)); // C
+        assert_eq!(
+            p.resolve(Some(12), at(3)),
+            Some(12),
+            "B atrasado sai primeiro"
+        );
+        assert_eq!(p.resolve(Some(13), at(3)), Some(13));
+        assert_eq!(
+            p.resolve(Some(11), at(4)),
+            Some(11),
+            "A sai por último, ainda A"
+        );
+        assert_eq!(
+            p.resolve(Some(11), at(4)),
+            None,
+            "consumido não resolve de novo"
+        );
+        assert_eq!(p.len(), 0);
+    }
+
+    #[test]
+    fn r5_pending_tracker_never_guesses_without_exact_token() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = AuPendingTracker::new(512, Duration::from_secs(10));
+        p.record_submit(21, at(0));
+        p.record_submit(22, at(1));
+        // Sem timestamp na saída: NADA resolve (nunca FIFO no mais
+        // antigo) e os pendentes ficam intactos para suas saídas.
+        assert_eq!(p.resolve(None, at(2)), None);
+        assert_eq!(p.len(), 2, "saída sem token não consome ninguém");
+        // Token desconhecido (nunca submetido / já evictado): nada.
+        assert_eq!(p.resolve(Some(99), at(2)), None);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p.resolve(Some(21), at(3)), Some(21));
+        assert_eq!(p.resolve(Some(22), at(3)), Some(22));
+    }
+
+    #[test]
+    fn r5_pending_tracker_duplicate_bound_expiry_and_replacement() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Token duplicado: ambíguo consome os dois e não resolve.
+        let mut p = AuPendingTracker::new(512, Duration::from_secs(10));
+        p.record_submit(31, at(0));
+        p.record_submit(31, at(1));
+        p.record_submit(32, at(1));
+        assert_eq!(p.resolve(Some(31), at(2)), None, "duplicado nunca resolve");
+        assert_eq!(p.resolve(Some(32), at(2)), Some(32));
+        // Bound: o mais antigo é evictado e nunca resolve.
+        let mut small = AuPendingTracker::new(2, Duration::from_secs(10));
+        small.record_submit(41, at(0));
+        small.record_submit(42, at(1));
+        small.record_submit(43, at(2));
+        assert_eq!(small.resolve(Some(41), at(3)), None, "evictado não resolve");
+        assert_eq!(small.resolve(Some(43), at(3)), Some(43));
+        // Expiração por idade: saída tarde demais não resolve.
+        let mut old = AuPendingTracker::new(512, Duration::from_secs(10));
+        old.record_submit(51, at(0));
+        assert_eq!(
+            old.resolve(Some(51), at(11)),
+            None,
+            "velho demais não resolve"
+        );
+        assert_eq!(old.len(), 0, "consumido mesmo expirado");
+        // Fallback: o motor é substituído inteiro -- um tracker
+        // novo (motor novo) não conhece submits do anterior.
+        let mut replaced = AuPendingTracker::new(512, Duration::from_secs(10));
+        assert_eq!(
+            replaced.resolve(Some(61), at(1)),
+            None,
+            "motor substituído não vaza submits"
+        );
+        replaced.record_submit(62, at(1));
+        assert_eq!(replaced.resolve(Some(62), at(2)), Some(62));
+    }
+
+    #[test]
+    fn r5_va_tagged_output_keeps_token_and_cost_from_origin() {
+        // A submetido, depois B; B sai (com chegada observada)
+        // antes de A; A sai sem chegada observada: o token é o da
+        // ORIGEM em cada um, e o custo só existe com chegada.
+        let step = 16_666_667u64;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut va = VaInFlight::new(512, Duration::from_secs(10));
+        va.record_push_tagged(0, at(0), Some(71));
+        va.record_push_tagged(step, at(16), Some(72));
+        assert!(va.record_arrival(step, at(24)));
+        assert_eq!(
+            va.take_output_tagged(Some(step), at(30)),
+            (Some(72), Some(Duration::from_millis(8))),
+            "B: token e custo de B, idade de chegada"
+        );
+        assert_eq!(
+            va.take_output_tagged(Some(0), at(40)),
+            (Some(71), None),
+            "A sem chegada observada: identidade sim, custo não"
+        );
+        assert_eq!(va.take_output_tagged(None, at(40)), (None, None));
+        assert_eq!(va.take_output_tagged(Some(9 * step), at(40)), (None, None));
+        // Duplicado: nenhum dos dois resolve.
+        va.record_push_tagged(5 * step, at(50), Some(81));
+        va.record_push_tagged(5 * step, at(50), Some(82));
+        assert!(va.record_arrival(5 * step, at(55)));
+        assert_eq!(va.take_output_tagged(Some(5 * step), at(56)), (None, None));
     }
 }

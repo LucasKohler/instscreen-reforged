@@ -13,7 +13,10 @@
 pub(crate) use crate::media::decoder::*;
 
 use crate::gst::gst_init;
-use crate::media::decoder::{DecMetricsSnapshot, DecMetricsTracker, TransferTimings, VaInFlight};
+use crate::media::decoder::{
+    AuPendingTracker, DecMetricsSnapshot, DecMetricsTracker, DecodedOutput, TransferTimings,
+    VaInFlight,
+};
 use crate::media::vdec::{
     DecBackend, DecOverride, FailTracker, OutputWatch, VA_DECODE_LAUNCH, copy_nv12_planes, has_idr,
     select_backend,
@@ -25,7 +28,8 @@ use gstreamer_video as gst_video;
 use gstreamer_video::prelude::*;
 use openh264::OpenH264API;
 use openh264::decoder::{Decoder as OhDecoder, DecoderConfig, Flush};
-use openh264::formats::YUVSource;
+use std::ffi::c_void;
+use std::os::raw::{c_int, c_uchar};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,16 +53,25 @@ const VA_MAX_IN_FLIGHT: usize = 512;
 /// A picture emerging more than this long after its push was idle waiting
 /// (paused stream), not decode work: no sample is charged for it.
 const VA_MAX_SAMPLE_AGE: Duration = Duration::from_secs(10);
+/// Bounds for the OpenH264 software engine's pending-submit tracking
+/// (R5), mirroring the VA-API/MFT twins: far above any reorder/DPB
+/// depth, and an age past which an emerging picture was idle-waiting
+/// rather than decode work -- either way its token never resolves.
+const SOFT_AU_MAX_IN_FLIGHT: usize = 512;
+const SOFT_AU_MAX_AGE: Duration = Duration::from_secs(10);
 
 enum Engine {
     Va(Box<VaDecoder>),
-    Soft(OhDecoder),
+    Soft(SoftDecoder),
 }
 
 pub struct Decoder {
     engine: Engine,
     pool: Nv12Pool,
     metrics: DecMetricsTracker,
+    /// Next submitter token for legacy `decode` calls (see
+    /// `decode_tagged`): monotonic, never 0.
+    next_au_token: u64,
 }
 
 fn soft_decoder() -> Result<OhDecoder> {
@@ -66,6 +79,189 @@ fn soft_decoder() -> Result<OhDecoder> {
     let cfg = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
     OhDecoder::with_api_config(OpenH264API::from_source(), cfg)
         .map_err(|e| anyhow!("decoder H.264 indisponível: {e}"))
+}
+
+/// One software-decoded picture as the raw API handed it back: plane
+/// pointers into the decoder's own buffers (valid only until the NEXT
+/// decode/flush call -- callers convert before calling again), the
+/// validated dimensions/strides, and the output timestamp exactly as
+/// reported. `accept_token` marks the timestamp as proof-grade:
+/// upstream defines `uiOutYuvTimeStamp` as valid only when
+/// `iBufferStatus == 1`.
+struct RawPicture {
+    w: usize,
+    h: usize,
+    y: *const c_uchar,
+    u: *const c_uchar,
+    v: *const c_uchar,
+    y_stride: usize,
+    uv_stride: usize,
+    out_ts: u64,
+    accept_token: bool,
+}
+
+/// OpenH264 software engine (R5): the submitter token travels per
+/// access unit in `SBufferInfo::uiInBsTimeStamp` (upstream preserves
+/// it on submit into the picture's timestamp) and comes back in
+/// `uiOutYuvTimeStamp` on the picture that effectively emerges --
+/// delayed, reordered or drained by a flush, the identity is the
+/// output's own timestamp resolved against the pending submits,
+/// never the releasing submit (no FIFO guess). The safe wrapper
+/// hides the output timestamp, so this twin drives `raw_api`
+/// directly, preserving its semantics exactly: any non-zero native
+/// state is an error, `iBufferStatus == 0` means no picture ready,
+/// a null plane filters the picture out, and the explicit drain
+/// queries the remaining count once and flushes that many times.
+/// Plane bytes are copied (row by row, honouring the strides) by
+/// the caller before the next raw call, since the pointers borrow
+/// the decoder's DPB buffers.
+struct SoftDecoder {
+    oh: OhDecoder,
+    pending: AuPendingTracker,
+}
+
+impl SoftDecoder {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            oh: soft_decoder()?,
+            pending: AuPendingTracker::new(SOFT_AU_MAX_IN_FLIGHT, SOFT_AU_MAX_AGE),
+        })
+    }
+
+    /// Records one submitter token just before its AU is handed to
+    /// the decoder (the token doubles as the input timestamp).
+    fn record_submit(&mut self, token: u64) {
+        self.pending.record_submit(token, Instant::now());
+    }
+
+    /// Resolves the token of one delivered picture by its exact
+    /// output timestamp: only a proof-grade timestamp (`accept_token`,
+    /// non-zero) resolves, and only an exact, unambiguous, in-age
+    /// pending submit -- anything else is honestly `None` (no proof
+    /// is ever fabricated for a picture without a token).
+    fn resolve_token(&mut self, pic: &RawPicture) -> Option<u64> {
+        if !pic.accept_token || pic.out_ts == 0 {
+            return None;
+        }
+        self.pending.resolve(Some(pic.out_ts), Instant::now())
+    }
+
+    /// Validates the raw output union and plane pointers into a
+    /// [`RawPicture`]: a null plane filters the picture out (the
+    /// safe wrapper's behaviour); dimensions, I420 format and
+    /// strides outside the accepted envelope are an error, never
+    /// a picture read on faith.
+    fn picture(
+        info: &openh264_sys2::SBufferInfo,
+        dst: &[*mut c_uchar; 3],
+        accept_token: bool,
+    ) -> Result<Option<RawPicture>> {
+        if dst.iter().any(|p| p.is_null()) {
+            return Ok(None);
+        }
+        // SAFETY: `info` was just filled by a successful raw call on
+        // this decoder, so the union holds the system-buffer view
+        // (plain ints/array copied out -- no pointer is dereferenced
+        // here, the plane pointers were validated above).
+        let (w, h, format, y_stride, uv_stride) = unsafe {
+            let sb = &info.UsrData.sSystemBuffer;
+            (
+                sb.iWidth,
+                sb.iHeight,
+                sb.iFormat,
+                sb.iStride[0],
+                sb.iStride[1],
+            )
+        };
+        if format != openh264_sys2::videoFormatI420
+            || w <= 0
+            || h <= 0
+            || w > (1 << 15)
+            || h > (1 << 15)
+        {
+            return Err(anyhow!("quadro H.264 com dimensões inválidas"));
+        }
+        let (w, h) = (w as usize, h as usize);
+        let (y_stride, uv_stride) = match (usize::try_from(y_stride), usize::try_from(uv_stride)) {
+            (Ok(y), Ok(uv)) if y >= w && uv >= w.div_ceil(2) => (y, uv),
+            _ => return Err(anyhow!("quadro H.264 com dimensões inválidas")),
+        };
+        Ok(Some(RawPicture {
+            w,
+            h,
+            y: dst[0].cast_const(),
+            u: dst[1].cast_const(),
+            v: dst[2].cast_const(),
+            y_stride,
+            uv_stride,
+            out_ts: info.uiOutYuvTimeStamp,
+            accept_token,
+        }))
+    }
+
+    /// Submits one AU with `stamp` as its input timestamp and returns
+    /// the picture ready from this call, if any (`NoDelay`, like the
+    /// safe wrapper): no picture (`Ok(None)`) when the decoder holds
+    /// everything back, an error on any non-zero native state.
+    fn decode_raw(&mut self, au: &[u8], stamp: u64) -> Result<Option<RawPicture>> {
+        let len = c_int::try_from(au.len())
+            .map_err(|_| anyhow!("unidade de acesso H.264 longa demais"))?;
+        let mut info = openh264_sys2::SBufferInfo {
+            uiInBsTimeStamp: stamp,
+            ..Default::default()
+        };
+        let mut dst: [*mut c_uchar; 3] = [std::ptr::null_mut(); 3];
+        // SAFETY: `au` outlives the call; `dst`/`info` are valid
+        // out-pointers for the duration of the call; the decoder is
+        // exclusively borrowed, and this call preserves its configuration.
+        let state = unsafe {
+            self.oh
+                .raw_api()
+                .decode_frame_no_delay(au.as_ptr(), len, dst.as_mut_ptr(), &mut info)
+        };
+        if state != 0 {
+            return Err(anyhow!("falha ao decodificar H.264: {state}"));
+        }
+        if info.iBufferStatus != 1 {
+            return Ok(None);
+        }
+        Self::picture(&info, &dst, true)
+    }
+
+    /// How many pictures the decoder still holds back, queried once
+    /// (the safe wrapper's explicit-drain protocol).
+    fn flush_count(&mut self) -> Result<c_int> {
+        let mut remaining: c_int = 0;
+        // SAFETY: `remaining` is a valid `c_int` out-pointer for the
+        // duration of this read-only decoder query.
+        let state = unsafe {
+            self.oh.raw_api().get_option(
+                openh264_sys2::DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER,
+                (&raw mut remaining).cast::<c_void>(),
+            )
+        };
+        if state != 0 {
+            return Err(anyhow!(
+                "falha ao consultar imagens retidas no decodificador H.264: {state}"
+            ));
+        }
+        Ok(remaining)
+    }
+
+    /// Flushes one held picture, if the drain has one ready with
+    /// valid planes. The output timestamp is proof-grade only when
+    /// this call reports `iBufferStatus == 1` (see [`RawPicture`]).
+    fn flush_raw(&mut self) -> Result<Option<RawPicture>> {
+        let mut info = openh264_sys2::SBufferInfo::default();
+        let mut dst: [*mut c_uchar; 3] = [std::ptr::null_mut(); 3];
+        // SAFETY: `dst`/`info` are valid out-pointers for the call;
+        // the decoder is exclusively borrowed and its configuration is preserved.
+        let state = unsafe { self.oh.raw_api().flush_frame(dst.as_mut_ptr(), &mut info) };
+        if state != 0 {
+            return Err(anyhow!("falha ao esvaziar o decodificador H.264: {state}"));
+        }
+        Self::picture(&info, &dst, info.iBufferStatus == 1)
+    }
 }
 
 fn has_va_decoder() -> bool {
@@ -98,11 +294,11 @@ impl Decoder {
                     Err(e) => {
                         eprintln!("[decoder] vah264dec indisponível: {e:#}; usando OpenH264");
                         fell_back = true;
-                        Engine::Soft(soft_decoder()?)
+                        Engine::Soft(SoftDecoder::new()?)
                     }
                 }
             }
-            _ => Engine::Soft(soft_decoder()?),
+            _ => Engine::Soft(SoftDecoder::new()?),
         };
         let current = match engine {
             Engine::Va(_) => DecBackend::Vaapi,
@@ -117,6 +313,7 @@ impl Decoder {
             engine,
             pool,
             metrics,
+            next_au_token: 1,
         })
     }
 
@@ -138,38 +335,76 @@ impl Decoder {
     /// Newest valid decode-cost sample as `(seq, cost)` (see
     /// `DecMetricsTracker::latest_decode_sample`); twin of the Windows
     /// decoder's method, identical API.
+    #[allow(dead_code)] // production feeds per-output costs (R5); twin API kept
     pub(crate) fn latest_decode_sample(&self) -> Option<(u64, Duration)> {
         self.metrics.latest_decode_sample()
     }
 
+    fn alloc_token(&mut self) -> u64 {
+        let token = self.next_au_token;
+        self.next_au_token = if token == u64::MAX { 1 } else { token + 1 };
+        token
+    }
+
     /// Feeds one access unit; calls `on_frame` for every picture that comes out. An `Err` means
     /// the stream is damaged or has not started at a keyframe: the caller should request one.
+    #[cfg_attr(not(test), allow(dead_code))] // legacy callers/tests; the viewer uses decode_tagged (R5)
     pub fn decode(&mut self, au: &[u8], mut on_frame: impl FnMut(Nv12)) -> Result<()> {
+        self.decode_tagged(au, None, |f, _out| on_frame(f))
+    }
+
+    /// [`decode`](Self::decode) with submitter-token tagging (R5):
+    /// `token` (generated by the caller at submit, or allocated
+    /// here when `None`) is recorded with the push and handed back
+    /// on each output picture that emerges from it -- with that
+    /// picture's own decode-cost sample (see [`DecodedOutput`]).
+    /// The VA engine transports it by synthetic PTS; the OpenH264
+    /// software engine transports it in the access unit's input
+    /// timestamp and reads the effectively delivered picture's
+    /// output timestamp back (see [`SoftDecoder`]) -- a picture
+    /// whose timestamp is not proof-grade (or matches no pending
+    /// submit) honestly carries `token: None` and can never be
+    /// credited to an AU. Zero, one or many pictures per call, delayed or
+    /// reordered emergence, failure/fallback (the VA engine and
+    /// its pending set are replaced wholesale) and flush all keep
+    /// the same rule: identity and cost come from the effective
+    /// output, never from the releasing submit.
+    pub fn decode_tagged(
+        &mut self,
+        au: &[u8],
+        token: Option<u64>,
+        mut on_frame: impl FnMut(Nv12, DecodedOutput),
+    ) -> Result<()> {
+        let token = match token {
+            Some(t) => t,
+            None => self.alloc_token(),
+        };
         if let Engine::Va(va) = &mut self.engine {
-            match va.decode(au, &self.pool, &mut self.metrics, &mut on_frame) {
+            match va.decode(au, token, &self.pool, &mut self.metrics, &mut on_frame) {
                 VaOutcome::Done => return Ok(()),
                 VaOutcome::Err(e) => return Err(e),
                 VaOutcome::GiveUp(e) => {
                     eprintln!("[decoder] vah264dec falhou repetidamente ({e:#}); usando OpenH264");
                     self.metrics.note_fallback(DecBackend::OpenH264);
-                    self.engine = Engine::Soft(soft_decoder()?);
+                    self.engine = Engine::Soft(SoftDecoder::new()?);
                     // Err makes the caller request an IDR the software decoder can start from.
                     return Err(e);
                 }
             }
         }
-        let Engine::Soft(oh) = &mut self.engine else {
+        let Engine::Soft(soft) = &mut self.engine else {
             return Ok(());
         };
+        // The token doubles as this AU's input timestamp: recorded
+        // as pending BEFORE the raw call, it resolves on whichever
+        // picture later emerges carrying that exact output
+        // timestamp (see `SoftDecoder::resolve_token`).
+        soft.record_submit(token);
         // Decode segment (1.4): the elapsed synchronous decode call,
-        // charged below only to a picture this call actually releases
-        // (before the i420->NV12 conversion and delivery). When the
-        // call returns no picture, the segment grows to include the
-        // `flush_remaining` drain that releases the held picture.
+        // measured before conversion. Report it as per-AU evidence
+        // only when the emitted timestamp also matches this submit.
         let decode_started = Instant::now();
-        let pic = oh
-            .decode(au)
-            .map_err(|e| anyhow!("falha ao decodificar H.264: {e}"))?;
+        let pic = soft.decode_raw(au, token)?;
         let decode_segment = decode_started.elapsed();
         let Some(pic) = pic else {
             // With `NoFlush`, OpenH264 holds a picture back when the SPS
@@ -178,30 +413,41 @@ impl Decoder {
             // picture and the held one only emerges with the next AU, so at
             // stream end the last frame is lost and every frame lags by one.
             // Our streams carry no B-frames, so drain the held picture(s)
-            // right away -- `flush_remaining` outputs DPB pictures in
-            // display order and keeps the references later P-frames need.
-            let pics = oh
-                .flush_remaining()
-                .map_err(|e| anyhow!("falha ao esvaziar o decodificador H.264: {e}"))?;
-            // The whole releasing call (decode attempt + flush drain)
-            // is charged to the first picture it released; any further
-            // drained pictures get no sample (their segments are not
-            // isolatable from this call).
-            let release_segment = decode_started.elapsed();
-            for (i, pic) in pics.iter().enumerate() {
-                let (frame, timings) = soft_to_nv12(&self.pool, pic)?;
+            // right away -- flushing outputs DPB pictures in display
+            // order and keeps the references later P-frames need. Each
+            // picture is converted (copied out of the DPB buffers)
+            // before the next flush call, and carries its OWN output
+            // timestamp's token, never this submit's.
+            let remaining = soft.flush_count()?;
+            let mut delivered = false;
+            for _ in 0..remaining.max(0) {
+                let Some(pic) = soft.flush_raw()? else {
+                    continue;
+                };
+                // The first release supplies an aggregate timing.
+                // Further drained pictures have no isolatable segment.
+                let release_segment = decode_started.elapsed();
+                let out_token = soft.resolve_token(&pic);
+                let (frame, timings) = raw_to_nv12(&self.pool, &pic)?;
                 self.metrics.note_frame(false, timings);
-                if i == 0 {
-                    self.metrics.note_decode_sample(release_segment);
-                }
-                on_frame(frame);
+                let seq_cost = (!delivered).then(|| {
+                    (
+                        self.metrics.note_decode_sample(release_segment),
+                        release_segment,
+                    )
+                });
+                delivered = true;
+                let cost = seq_cost.filter(|_| out_token == Some(token));
+                on_frame(frame, DecodedOutput::new(out_token, cost));
             }
             return Ok(());
         };
-        let (frame, timings) = soft_to_nv12(&self.pool, &pic)?;
+        let out_token = soft.resolve_token(&pic);
+        let (frame, timings) = raw_to_nv12(&self.pool, &pic)?;
         self.metrics.note_frame(false, timings);
-        self.metrics.note_decode_sample(decode_segment);
-        on_frame(frame);
+        let seq = self.metrics.note_decode_sample(decode_segment);
+        let cost = (out_token == Some(token)).then_some((seq, decode_segment));
+        on_frame(frame, DecodedOutput::new(out_token, cost));
         Ok(())
     }
 
@@ -209,15 +455,24 @@ impl Decoder {
     /// stream. The VA pipeline is ended with EOS and rebuilt lazily by the next keyframe.
     #[cfg(test)]
     pub fn flush(&mut self, mut on_frame: impl FnMut(Nv12)) -> Result<()> {
-        let oh = match &mut self.engine {
+        let soft = match &mut self.engine {
             Engine::Va(va) => return va.flush(&self.pool, &mut self.metrics, &mut on_frame),
-            Engine::Soft(oh) => oh,
+            Engine::Soft(soft) => soft,
         };
-        let pics = oh
-            .flush_remaining()
-            .map_err(|e| anyhow!("falha ao esvaziar o decodificador H.264: {e}"))?;
-        for pic in &pics {
-            let (frame, timings) = soft_to_nv12(&self.pool, pic)?;
+        // Legacy test-only drain: same flush protocol as the tagged
+        // path (count queried once, each picture copied out before
+        // the next flush). The callback carries no `DecodedOutput`,
+        // so tokens resolve internally and are dropped with the
+        // picture -- consumed, never credited to a later submit --
+        // and no decode sample is noted (the elapsed drain wait is
+        // not decode work isolatable to an AU).
+        let remaining = soft.flush_count()?;
+        for _ in 0..remaining.max(0) {
+            let Some(pic) = soft.flush_raw()? else {
+                continue;
+            };
+            let _ = soft.resolve_token(&pic);
+            let (frame, timings) = raw_to_nv12(&self.pool, &pic)?;
             self.metrics.note_frame(false, timings);
             on_frame(frame);
         }
@@ -225,16 +480,43 @@ impl Decoder {
     }
 }
 
-/// openh264 picture -> NV12 in a pooled buffer. The conversion is pure CPU plane work:
-/// no separate download is timed (the snapshot derives `Unavailable` from the
-/// OpenH264 backend, so the zero `download` field is a placeholder rather than
-/// a measured free transfer) and the timed `i420_to_nv12` run is plane copy.
-fn soft_to_nv12(pool: &Nv12Pool, pic: &impl YUVSource) -> Result<(Nv12, TransferTimings)> {
-    let (w, h) = pic.dimensions();
-    let (ys, us, vs) = pic.strides();
+/// Raw openh264 picture -> NV12 in a pooled buffer, copying the
+/// planes out of the decoder's DPB buffers row by row (the caller
+/// runs this before the next raw call, which may overwrite them).
+/// The conversion is pure CPU plane work: no separate download is
+/// timed (the snapshot derives `Unavailable` from the OpenH264
+/// backend, so the zero `download` field is a placeholder rather
+/// than a measured free transfer) and the timed `i420_to_nv12` run
+/// is plane copy.
+fn raw_to_nv12(pool: &Nv12Pool, pic: &RawPicture) -> Result<(Nv12, TransferTimings)> {
+    let (w, h) = (pic.w, pic.h);
+    // SAFETY: the pointers/dimensions/strides were validated by
+    // `SoftDecoder::picture` (non-null planes, positive bounded
+    // dimensions, strides covering the visible plane widths) and
+    // the buffers stay owned by the decoder -- unmodified since --
+    // until the caller converts, before any next raw call. Each
+    // slice stops at the last visible byte of its last row, never
+    // reading stride padding past the plane's final row.
+    let (Some(y_len), Some(uv_len)) = (
+        (h - 1)
+            .checked_mul(pic.y_stride)
+            .and_then(|o| o.checked_add(w)),
+        (h.div_ceil(2) - 1)
+            .checked_mul(pic.uv_stride)
+            .and_then(|o| o.checked_add(w.div_ceil(2))),
+    ) else {
+        return Err(anyhow!("quadro H.264 com dimensões inválidas"));
+    };
+    let (y, u, v) = unsafe {
+        (
+            std::slice::from_raw_parts(pic.y, y_len),
+            std::slice::from_raw_parts(pic.u, uv_len),
+            std::slice::from_raw_parts(pic.v, uv_len),
+        )
+    };
     let mut data = take_buf(pool);
     let started = Instant::now();
-    let (stride, rows) = i420_to_nv12(w, h, pic.y(), ys, pic.u(), pic.v(), us.max(vs), &mut data);
+    let (stride, rows) = i420_to_nv12(w, h, y, pic.y_stride, u, v, pic.uv_stride, &mut data);
     let plane_copy = started.elapsed();
     if stride == 0 || rows == 0 {
         return Err(anyhow!("quadro H.264 com dimensões inválidas"));
@@ -430,25 +712,31 @@ impl VaDecoder {
         })
     }
 
-    /// Records one push in the shared store. The lock is released on return,
-    /// before `push_buffer` runs — never held across the push. A poisoned
+    /// Records one push in the shared store, tagged with the submitter's
+    /// AU token (R5). The lock is released on return, before
+    /// `push_buffer` runs — never held across the push. A poisoned
     /// store simply records nothing (that picture will sample none).
-    fn record_push(&self, pts_ns: u64, at: Instant) {
+    fn record_push(&self, pts_ns: u64, at: Instant, token: u64) {
         if let Ok(mut store) = self.in_flight.lock() {
-            store.record_push(pts_ns, at);
+            store.record_push_tagged(pts_ns, at, Some(token));
         }
     }
 
     /// Consumes the originating push of one pulled picture and returns its
-    /// stamped decode sample (see `VaInFlight::take_output`): the cost is
+    /// submitter token and stamped decode sample (see
+    /// `VaInFlight::take_output_tagged`): the cost is
     /// the arrival age recorded by the sink-pad probe, so `pulled_at` (the
     /// pull instant, captured by the caller right after `try_pull_sample`
     /// returns) never enters it. The lock is taken only after the pull has
     /// returned and released on return.
-    fn take_output(&self, pts_ns: Option<u64>, pulled_at: Instant) -> Option<Duration> {
+    fn take_output(
+        &self,
+        pts_ns: Option<u64>,
+        pulled_at: Instant,
+    ) -> (Option<u64>, Option<Duration>) {
         match self.in_flight.lock() {
-            Ok(mut store) => store.take_output(pts_ns, pulled_at),
-            Err(_) => None,
+            Ok(mut store) => store.take_output_tagged(pts_ns, pulled_at),
+            Err(_) => (None, None),
         }
     }
 
@@ -480,9 +768,10 @@ impl VaDecoder {
     fn decode(
         &mut self,
         au: &[u8],
+        token: u64,
         pool: &Nv12Pool,
         metrics: &mut DecMetricsTracker,
-        on_frame: &mut impl FnMut(Nv12),
+        on_frame: &mut impl FnMut(Nv12, DecodedOutput),
     ) -> VaOutcome {
         let idr = has_idr(au);
         if self.need_key && !idr {
@@ -521,7 +810,7 @@ impl VaDecoder {
         // happens to return for this call, never to a neighbouring push
         // when the identity is unknown, and never at pull time (see
         // `DecodeCostOrigin::VaPushToOutput`).
-        self.record_push(push_pts, Instant::now());
+        self.record_push(push_pts, Instant::now(), token);
         if let Err(e) = self.pipe.src.push_buffer(buffer) {
             return self.failed(anyhow!("push_buffer: {e:?}"));
         }
@@ -551,16 +840,17 @@ impl VaDecoder {
             // PTS, or no stamp) means no sample — never this push's age
             // and never a neighbour's.
             let out_pts = sample.buffer().and_then(|b| b.pts()).map(|t| t.nseconds());
-            let cost = self.take_output(out_pts, Instant::now());
+            let (out_token, cost) = self.take_output(out_pts, Instant::now());
             match sample_to_nv12(&sample, pool) {
                 Ok((f, timings)) => {
                     emitted += 1;
                     // A picture out of vah264dec is proven accelerated output.
                     metrics.note_frame(true, timings);
-                    if let Some(cost) = cost {
-                        metrics.note_decode_sample(cost);
-                    }
-                    on_frame(f);
+                    let seq_cost = cost.map(|cost| (metrics.note_decode_sample(cost), cost));
+                    // Identity and cost of THIS output (R5): the token
+                    // resolved from the originating push by PTS, never
+                    // this call's submit.
+                    on_frame(f, DecodedOutput::new(out_token, seq_cost));
                 }
                 Err(e) => return self.failed(e),
             }
@@ -846,6 +1136,94 @@ mod tests {
         // Dropped frames return their buffers to the pool for reuse.
         drop(frames);
         assert!(!dec.pool.lock().unwrap().is_empty());
+    }
+
+    /// R5 regression: the OpenH264 software engine transports the
+    /// AU token in the input timestamp and resolves it back from
+    /// the EFFECTIVELY delivered picture's output timestamp --
+    /// content (luma/dimensions) and token must agree per picture,
+    /// and the token's own decode-cost sample must ride along.
+    /// The fixture (openh264 encoder, no B-frames) delivers in
+    /// submission order, so a FIFO guess would produce the same
+    /// sequence: this proves the timestamp plumbing and the exact
+    /// content association, while reorder resistance itself
+    /// follows by construction (resolution is by output timestamp
+    /// only; unknown/zero timestamps resolve nothing) and is NOT
+    /// exercised here.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decode_tagged_openh264_resolves_token_from_output_timestamp() {
+        use openh264::encoder::{Encoder, EncoderConfig};
+        use openh264::formats::YUVBuffer;
+        let mut enc_main =
+            Encoder::with_api_config(OpenH264API::from_source(), EncoderConfig::new()).unwrap();
+        let mut enc_small =
+            Encoder::with_api_config(OpenH264API::from_source(), EncoderConfig::new()).unwrap();
+        let mut dec = Decoder::with_override(DecOverride::OpenH264).unwrap();
+        // (source luma, token, width, height) per AU. Token 0 is
+        // never proof: its picture must come back uncredited.
+        let cases: [(u8, u64, usize, usize); 4] = [
+            (60, 0, 64, 48),
+            (90, 9001, 64, 48),
+            (150, 9002, 64, 48),
+            (210, 9003, 32, 24),
+        ];
+        // (resolved token, frame luma mean, frame dims, cost seq)
+        let mut seen = Vec::new();
+        for (luma, token, w, h) in cases {
+            let mut i420 = vec![128u8; w * h * 3 / 2];
+            i420[..w * h].fill(luma);
+            let yuv = YUVBuffer::from_vec(i420, w, h);
+            let au = if w == 64 {
+                enc_main.encode(&yuv).unwrap().to_vec()
+            } else {
+                enc_small.encode(&yuv).unwrap().to_vec()
+            };
+            dec.decode_tagged(&au, Some(token), |f, out| {
+                seen.push((
+                    out.token,
+                    luma_mean(&f.data, f.stride as usize, f.w as usize, f.h as usize),
+                    (f.w, f.h),
+                    out.cost.map(|(seq, _)| seq),
+                ));
+            })
+            .unwrap();
+        }
+        let mut flushed = 0;
+        dec.flush(|_| flushed += 1).unwrap();
+        assert_eq!(flushed, 0, "every picture delivered through decode_tagged");
+        assert_eq!(seen.len(), cases.len());
+        // Exact association: each picture's content (distinct luma
+        // per AU, distinct size on the last) matches the AU its
+        // resolved token names; the token-0 picture is the only
+        // uncredited one.
+        let expected = [
+            (None, 60.0, (64, 48)),
+            (Some(9001), 90.0, (64, 48)),
+            (Some(9002), 150.0, (64, 48)),
+            (Some(9003), 210.0, (32, 24)),
+        ];
+        for ((token, mean, dims, cost), want) in seen.iter().zip(expected.iter()) {
+            assert_eq!(token, &want.0, "resolved token");
+            assert_eq!(dims, &want.2, "dims travel with the picture");
+            assert_eq!(cost.is_some(), token.is_some(), "cost for token {token:?}");
+            assert!(
+                (mean - want.1).abs() < 10.0,
+                "luma {mean} for token {token:?}, want {}",
+                want.1
+            );
+        }
+        // Cost rides the delivered picture: present, and its
+        // lifetime sequence strictly increases in delivery order.
+        let seqs: Vec<u64> = seen.iter().filter_map(|(_, _, _, seq)| *seq).collect();
+        assert!(!seqs.is_empty(), "decode-cost samples ride the pictures");
+        assert!(
+            seqs.windows(2).all(|w| w[0] < w[1]),
+            "cost seqs increasing: {seqs:?}"
+        );
+        let snap = dec.metrics();
+        assert!(snap.decode_samples >= seqs.len());
+        assert!(snap.decode_latest.is_some());
     }
 
     #[cfg(target_os = "linux")]

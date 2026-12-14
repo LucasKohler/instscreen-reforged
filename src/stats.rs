@@ -504,12 +504,21 @@ pub(crate) struct AuIdentity {
 /// from this snapshot never inherits another layer's or session's
 /// rate. `sample_seq` is the decoder's lifetime valid-sample
 /// counter at that AU (only advances on a real valid sample).
+/// `fps_stable` marks that this estimate already rests on
+/// several consistent spacings of the CURRENT cadence regime
+/// (the first frame, and the first frames after a size or
+/// cadence change, are unstable): a cost-per-second formed from
+/// an unstable fps can badly understate the real one (a 60 fps
+/// segment still carrying the previous layer's 30 fps estimate
+/// bills half its true cost), so unbiased recovery credit
+/// requires it (see [`ProvenAuSample::stable_cost_per_sec`]).
 #[derive(Clone, Debug)]
 pub(crate) struct AuDecodeSnapshot {
     pub identity: Option<AuIdentity>,
     pub cost: Duration,
     pub sample_seq: u64,
     pub fps: f64,
+    pub fps_stable: bool,
 }
 
 /// Full identity of one counted sample for freshness/baseline
@@ -542,6 +551,12 @@ pub(crate) struct ProvenAuSample {
     pub layer: crate::media::encoder::Layer,
     pub decode_ms: f64,
     pub fps: f64,
+    /// The snapshot's fps rests on a stable cadence regime
+    /// (see [`AuDecodeSnapshot::fps_stable`]). Without it the
+    /// fps may still describe the PREVIOUS layer/segment (the
+    /// layers may share a resolution, so no size reset ever
+    /// fires), and a cost-per-second built on it underestimates.
+    pub fps_stable: bool,
     pub sample_seq: u64,
 }
 
@@ -558,6 +573,24 @@ impl ProvenAuSample {
     /// (the same AU both numbers were measured on).
     pub(crate) fn cost_per_sec(&self) -> f64 {
         (self.decode_ms.max(0.0) * self.fps.max(0.0)).min(f64::MAX / 2.0)
+    }
+
+    /// [`cost_per_sec`](Self::cost_per_sec) only when this sample
+    /// can honestly bill a per-second cost for recovery: a
+    /// strictly positive, finite per-frame cost under a VALID
+    /// (positive, finite) and STABLE fps. A first frame (fps 0),
+    /// a just-switched segment (fps still the old layer's
+    /// cadence) or any non-finite value yields `None` -- callers
+    /// must then bill the recorded reference (no credit), never
+    /// the understated product: that is the conservative
+    /// fallback that cannot manufacture a restore.
+    pub(crate) fn stable_cost_per_sec(&self) -> Option<f64> {
+        (self.fps_stable
+            && self.decode_ms.is_finite()
+            && self.decode_ms > 0.0
+            && self.fps.is_finite()
+            && self.fps > 0.0)
+            .then(|| self.cost_per_sec())
     }
 }
 
@@ -877,6 +910,22 @@ pub(crate) const DECODE_BUDGET_DEFAULT_MS_PER_SEC: f64 = 500.0;
 /// this many consecutive evaluations before stepping back up.
 const DECODE_RECOVERY_FRACTION: f64 = 0.6;
 const DECODE_RECOVERY_EVALUATIONS: u32 = 2;
+/// Freshness window for FocusReduced recovery credit, at the
+/// ~1 Hz publish cadence: a credited fresh proven sample keeps
+/// the streak alive only if the NEXT fresh credit lands within
+/// this gap. One lost proof (about two publish intervals, plus
+/// interleaved publishes from other owners inside the same
+/// seconds) still recovers; a stale/non-renewed sample
+/// republished across a longer hot spell cannot join an old
+/// credit to a later fresh one -- after the gap the streak
+/// restarts from the next fresh sample, and the already-counted
+/// sample stays counted (republishing it never re-earns credit).
+/// Inside the gap, a tick whose CURRENT load (latest per-frame
+/// cost at the proven snapshot's cadence) evidences pressure
+/// above the recovery fraction likewise invalidates the streak
+/// at once, sample consumed -- the window forgives a lost or
+/// delayed proof, never an observed regression.
+pub(crate) const DECODE_RECOVERY_CREDIT_MAX_GAP: Duration = Duration::from_secs(5);
 
 /// Per-focus high-cost reference recorded when the budget first
 /// reduces the focus: the cost the focus imposed at entry, keyed
@@ -921,6 +970,13 @@ pub(crate) struct DecodeBudgetTracker {
     /// the session inside the key stops a restarted decoder
     /// counter / repeated raw RTP ticks from looking fresh).
     recovery_sample: Option<SampleKey>,
+    /// Evaluation instant of the last fresh sample that
+    /// incremented the FocusReduced recovery streak. A streak
+    /// whose last credit is older than
+    /// [`DECODE_RECOVERY_CREDIT_MAX_GAP`] expires (see there);
+    /// keyed to evaluations of this tracker, which publishes
+    /// at ~1 Hz per owner.
+    recovery_credit_at: Option<Instant>,
     /// Explicit visual focus key this tracker is bound to (the
     /// room selection, set authoritatively by the shared budget
     /// or derived from a present focus entry by `evaluate`).
@@ -949,6 +1005,7 @@ impl DecodeBudgetTracker {
             focus_ref: None,
             low_baseline: None,
             recovery_sample: None,
+            recovery_credit_at: None,
             bound_focus_key: None,
             bound_focus_known: false,
         }
@@ -986,6 +1043,7 @@ impl DecodeBudgetTracker {
         self.focus_ref = None;
         self.low_baseline = None;
         self.recovery_sample = None;
+        self.recovery_credit_at = None;
     }
 
     /// Invalidates every piece of per-sample testimony while
@@ -1004,6 +1062,7 @@ impl DecodeBudgetTracker {
         self.recovery_streak = 0;
         self.low_baseline = None;
         self.recovery_sample = None;
+        self.recovery_credit_at = None;
         if let Some(reference) = &mut self.focus_ref {
             reference.entry_sample = None;
         }
@@ -1083,21 +1142,31 @@ impl DecodeBudgetTracker {
         agg
     }
 
-    /// The high reference recorded at reduction entry: a proven
-    /// high snapshot bills at ITS OWN cost-per-second (snapshot
-    /// cost x snapshot fps -- the same AU measured both), so the
-    /// reference never inherits the publish-time window fps of
-    /// whatever frame happens to be latest. Any other entry
-    /// (proven low, or no proof at all) falls back to the entry's
-    /// measured cost, exactly as before, so entering over a low
-    /// or unproven sample cannot wedge the level. The entry
-    /// sample identity (when proven) is what the later baseline
-    /// must differ from.
+    /// The high reference recorded at reduction entry: at LEAST
+    /// the measured cost that triggered the reduction (the
+    /// entry's own `focus.cost`), and at least a proven high
+    /// snapshot's own stable cost-per-second (snapshot cost x
+    /// snapshot fps -- the same AU measured both) when that is
+    /// higher. A cheap proven high from earlier can therefore
+    /// never lower the yardstick below the hot entry that
+    /// actually forced the reduction (a stale 120 ms/s proof
+    /// followed by a 720 ms/s entry records 720, not 120), and
+    /// the same applies on a hot focus swap, which records its
+    /// reference through this same entry point. A proven high
+    /// whose fps is invalid/unstable contributes nothing. Any
+    /// other entry (proven low, or no proof at all) bills the
+    /// entry's measured cost, exactly as before, so entering
+    /// over a low or unproven sample cannot wedge the level.
+    /// The entry sample identity (when proven) is what the later
+    /// baseline must differ from.
     fn entry_reference(focus: &FocusAgg) -> Option<FocusHighRef> {
         let key = focus.key.clone()?;
         let entry_cost_per_sec = match &focus.proven {
-            Some(p) if p.layer == crate::media::encoder::Layer::High && p.cost_per_sec() > 0.0 => {
-                p.cost_per_sec()
+            Some(p) if p.layer == crate::media::encoder::Layer::High => {
+                match p.stable_cost_per_sec() {
+                    Some(proven_cost) => focus.cost.max(proven_cost),
+                    None => focus.cost,
+                }
             }
             _ => focus.cost,
         };
@@ -1111,24 +1180,31 @@ impl DecodeBudgetTracker {
     /// What the focus would cost if the high layer were restored
     /// now, under the recorded reference, bound to the explicit
     /// focus `explicit_key`: a proven high sample bills at that
-    /// snapshot's own cost-per-second; a proven low sample bills
-    /// at the reference scaled by its PROVEN per-frame improvement
-    /// against the same-layer baseline (clamped to the reference
-    /// -- scaled from the baseline onward, never crediting the
-    /// entry-to-baseline transition itself, and equally applicable
-    /// when the reduction was entered over a low sample, so a low
-    /// entry cannot wedge the level); anything else -- no proof,
-    /// or a baseline from another session -- bills at the full
-    /// reference. The low scaling is deliberately fps-free: both
-    /// samples are proven low-layer snapshots of the same session,
-    /// so their per-frame ratio is the comparable quantity and
-    /// the layer's own frame rate cancels; fps enters only where
-    /// a cost-per-second is formed, always from the one snapshot
-    /// being billed (see [`ProvenAuSample::cost_per_sec`]). A
-    /// bound focus temporarily absent from the entries still
-    /// bills at the full reference (its hypothetical restore
-    /// cost), never at zero. Without a reference bound to this
-    /// focus the measured cost is the only estimate available.
+    /// snapshot's own STABLE cost-per-second; a proven low sample
+    /// bills at the reference scaled by its proven
+    /// cost-per-second improvement against the same-layer
+    /// baseline (clamped to the reference -- scaled from the
+    /// baseline onward, never crediting the entry-to-baseline
+    /// transition itself, and equally applicable when the
+    /// reduction was entered over a low sample, so a low entry
+    /// cannot wedge the level); anything else -- no proof, a
+    /// baseline from another session, or a sample/baseline whose
+    /// fps is invalid or not yet stable -- bills at the full
+    /// reference. The layer cadence therefore always comes from
+    /// comparable evidence: each snapshot's cost-per-second
+    /// uses its OWN stable fps, so a 30 -> 60 fps change inside
+    /// the same layer (same resolution, no size reset) is billed
+    /// at the new cadence instead of silently keeping the old
+    /// layer's cheaper one, and scaling compares whole
+    /// per-second costs (a halved per-frame cost at double the
+    /// fps is the same load, no improvement). When either side
+    /// has no stable fps the fallback is the full reference --
+    /// conservative, never an underestimate that could credit a
+    /// restore. A bound focus temporarily absent from the
+    /// entries still bills at the full reference (its
+    /// hypothetical restore cost), never at zero. Without a
+    /// reference bound to this focus the measured cost is the
+    /// only estimate available.
     fn prospective_focus_cost(&self, focus: &FocusAgg, explicit_key: Option<&str>) -> f64 {
         let Some(reference) = &self.focus_ref else {
             return focus.cost;
@@ -1140,14 +1216,17 @@ impl DecodeBudgetTracker {
             return reference.entry_cost_per_sec;
         }
         match &focus.proven {
-            Some(p) if p.layer == crate::media::encoder::Layer::High => p.cost_per_sec(),
+            Some(p) if p.layer == crate::media::encoder::Layer::High => p
+                .stable_cost_per_sec()
+                .unwrap_or(reference.entry_cost_per_sec),
             Some(p) if p.layer == crate::media::encoder::Layer::Low => match &self.low_baseline {
-                Some(baseline)
-                    if baseline.identity.session == p.identity.session
-                        && baseline.decode_ms > 0.0
-                        && p.decode_ms > 0.0 =>
-                {
-                    reference.entry_cost_per_sec * (p.decode_ms / baseline.decode_ms).min(1.0)
+                Some(baseline) if baseline.identity.session == p.identity.session => {
+                    match (baseline.stable_cost_per_sec(), p.stable_cost_per_sec()) {
+                        (Some(base_cost), Some(cost)) if base_cost > 0.0 => {
+                            reference.entry_cost_per_sec * (cost / base_cost).min(1.0)
+                        }
+                        _ => reference.entry_cost_per_sec,
+                    }
                 }
                 _ => reference.entry_cost_per_sec,
             },
@@ -1205,7 +1284,18 @@ impl DecodeBudgetTracker {
     /// its baseline. Unproven samples never count.
     #[cfg_attr(not(test), allow(dead_code))] // direct-tracker tests drive this seam
     pub(crate) fn evaluate(&mut self, tracks: &[TrackCost]) -> DecodePlan {
-        self.evaluate_inner(tracks, None)
+        self.evaluate_inner(tracks, None, Instant::now())
+    }
+
+    /// [`evaluate`](Self::evaluate) at an explicit evaluation
+    /// instant: the FocusReduced recovery-credit freshness
+    /// window ([`DECODE_RECOVERY_CREDIT_MAX_GAP`]) is measured
+    /// between these instants. Production publishes pass the
+    /// wall clock (`evaluate`/the shared budget); tests drive
+    /// deterministic publish times through here.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn evaluate_at(&mut self, tracks: &[TrackCost], at: Instant) -> DecodePlan {
+        self.evaluate_inner(tracks, None, at)
     }
 
     /// [`DecodeBudgetTracker::evaluate`] bound to the shared
@@ -1221,14 +1311,16 @@ impl DecodeBudgetTracker {
         &mut self,
         tracks: &[TrackCost],
         explicit_key: Option<&str>,
+        at: Instant,
     ) -> DecodePlan {
-        self.evaluate_inner(tracks, Some(explicit_key))
+        self.evaluate_inner(tracks, Some(explicit_key), at)
     }
 
     fn evaluate_inner(
         &mut self,
         tracks: &[TrackCost],
         explicit_override: Option<Option<&str>>,
+        at: Instant,
     ) -> DecodePlan {
         let total: f64 = tracks.iter().map(Self::cost_of).sum();
         let focus = Self::focus_agg(tracks);
@@ -1275,6 +1367,7 @@ impl DecodeBudgetTracker {
                 // next evaluations re-decide from measured costs.
                 self.recovery_streak = 0;
                 self.recovery_sample = None;
+                self.recovery_credit_at = None;
                 let present_matches =
                     explicit_key.is_some() && focus.key.as_deref() == explicit_key.as_deref();
                 if present_matches && focus.cost > self.budget_ms_per_sec {
@@ -1305,6 +1398,23 @@ impl DecodeBudgetTracker {
                 let prospective = self.prospective_total(total, &focus, explicit_key.as_deref());
                 return self.plan(tracks, total, prospective);
             }
+            // Freshness window: a streak credit not renewed by
+            // a fresh sample within the gap expires before this
+            // evaluation is judged, so a stale proof carried
+            // across a long hot spell (republished unchanged
+            // while the latest cost regressed) cannot join the
+            // next fresh sample as its second sustained credit.
+            // The counted sample identity is kept: that stale
+            // sample must not become \"fresh\" again merely by
+            // being republished after the gap.
+            if self.recovery_streak > 0
+                && self.recovery_credit_at.is_some_and(|last| {
+                    at.saturating_duration_since(last) > DECODE_RECOVERY_CREDIT_MAX_GAP
+                })
+            {
+                self.recovery_streak = 0;
+                self.recovery_credit_at = None;
+            }
             // A baseline recorded under a dead session (the
             // session cycle normally invalidates it at removal;
             // this guards a missed cycle): a proven sample from
@@ -1315,24 +1425,29 @@ impl DecodeBudgetTracker {
                 self.low_baseline = None;
                 self.recovery_streak = 0;
                 self.recovery_sample = None;
+                self.recovery_credit_at = None;
             }
             // Establish the same-layer baseline once, from the
             // first PROVEN low sample decoded AFTER the reduction
             // was entered (its full sample identity differs from
-            // the entry sample's): samples from the entry pass,
-            // the decoder transition still in flight and every
-            // unproven cheap sample count for nothing, and the
-            // baseline itself yields scale 1. Its cost is the
-            // proven snapshot's own per-frame cost -- a stale
-            // high-layer cost still sitting in the latest-cost
-            // field can never become the low baseline. This
+            // the entry sample's) whose cost-per-second is
+            // honestly billable: a valid, STABLE fps is required,
+            // because an unstable first low sample (its fps
+            // still the high layer's cadence, or no fps at all)
+            // would make every later ratio incomparable. Samples
+            // from the entry pass, the decoder transition still
+            // in flight, every unproven cheap sample and every
+            // unstable-fps sample count for nothing -- a later
+            // stable low sample establishes the baseline instead
+            // -- and the baseline itself yields scale 1. This
             // holds whatever layer the reduction was entered
             // over, so entering over a low sample is judged
             // against a genuinely comparable low baseline.
             if self.low_baseline.is_none()
                 && matches!(
                     &focus.proven,
-                    Some(p) if p.layer == crate::media::encoder::Layer::Low && p.decode_ms > 0.0
+                    Some(p) if p.layer == crate::media::encoder::Layer::Low
+                        && p.stable_cost_per_sec().is_some()
                 )
             {
                 let proven = focus.proven.clone().expect("checked above");
@@ -1351,13 +1466,50 @@ impl DecodeBudgetTracker {
             // pass, even when the reference itself sits under the
             // recovery fraction.
             let fresh_proven = match &focus.proven {
-                Some(p) if p.sample_seq > 0 => {
+                Some(p) if p.sample_seq > 0 && p.stable_cost_per_sec().is_some() => {
                     Some(&p.sample_key()) != self.recovery_sample.as_ref()
                 }
                 _ => false,
             };
-            if prospective <= self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION && fresh_proven {
+            // Current-load pressure between proofs (R5 gap): the
+            // prospective total above bills the focus at the PROVEN
+            // snapshot, so a stale cheap proof still being
+            // republished can keep the prospective cheap while the
+            // LATEST decoded cost (`focus.decode_ms`) has already
+            // regressed -- and a fresh cheap proof landing inside
+            // the freshness gap would then join the old credit
+            // through that hot tick. The honest current load bills
+            // the latest per-frame cost at the proven snapshot's
+            // OWN stable fps (the window fps inside `focus.cost`
+            // may still carry the previous cadence, so the raw
+            // measured total would misjudge a cadence transition;
+            // the snapshot fps is the comparable cadence): when
+            // that current total sits above the recovery fraction,
+            // the sustained sequence is invalidated here -- streak
+            // and credit instant die, and the proven sample carried
+            // by this tick is consumed (`recovery_sample`), so
+            // republishing it later cannot count as fresh. A
+            // benign republish of the counted sample (latest cost
+            // still the proven one, current total at or under the
+            // fraction) neither counts (not fresh, above) nor
+            // invalidates: the streak survives until it expires.
+            let current_pressure = focus
+                .proven
+                .as_ref()
+                .and_then(|p| {
+                    p.stable_cost_per_sec()
+                        .map(|_| (total - focus.cost + focus.decode_ms.max(0.0) * p.fps).max(0.0))
+                })
+                .is_some_and(|current| current > self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION);
+            if current_pressure {
+                self.recovery_streak = 0;
+                self.recovery_credit_at = None;
+                self.recovery_sample = focus.proven.as_ref().map(|p| p.sample_key());
+            } else if prospective <= self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION
+                && fresh_proven
+            {
                 self.recovery_streak = self.recovery_streak.saturating_add(1);
+                self.recovery_credit_at = Some(at);
                 self.recovery_sample = focus.proven.as_ref().map(|p| p.sample_key());
                 if self.recovery_streak >= DECODE_RECOVERY_EVALUATIONS {
                     self.recovery_streak = 0;
@@ -1369,6 +1521,7 @@ impl DecodeBudgetTracker {
             {
                 self.recovery_streak = 0;
                 self.recovery_sample = None;
+                self.recovery_credit_at = None;
             }
             return self.plan(tracks, total, prospective);
         }
@@ -1376,6 +1529,7 @@ impl DecodeBudgetTracker {
         if total > self.budget_ms_per_sec {
             self.recovery_streak = 0;
             self.recovery_sample = None;
+            self.recovery_credit_at = None;
             if focus.cost > self.budget_ms_per_sec {
                 self.level = DecodeLevel::FocusReduced;
                 // Record the per-focus prospective reference at
@@ -1730,9 +1884,10 @@ impl SharedDecodeBudget {
             .retain(|key, _| !key.starts_with(owner) || present.iter().any(|k| k == key));
         let all: Vec<TrackCost> = state.entries.values().cloned().collect();
         let bound = state.focus_key.clone();
-        let mut plan = state
-            .tracker
-            .evaluate_with_explicit_focus(&all, bound.as_deref());
+        let mut plan =
+            state
+                .tracker
+                .evaluate_with_explicit_focus(&all, bound.as_deref(), Instant::now());
         state.plan_seq = state.plan_seq.saturating_add(1);
         Self::stamp(&mut plan, &state);
         state.paused_keys = plan.paused_keys.clone();
@@ -2343,9 +2498,31 @@ mod tests {
                 layer,
                 decode_ms: ms,
                 fps,
+                fps_stable: fps > 0.0,
                 sample_seq,
             }),
         }
+    }
+
+    /// `layered_cost` with explicit fps stability on the proven
+    /// sample (R5): the track-level measured cost/fps stay as
+    /// given, only the proven snapshot's stability flag varies
+    /// (first frame / just-switched cadence).
+    #[allow(clippy::too_many_arguments)]
+    fn layered_fps_stable(
+        key: &str,
+        focus: bool,
+        ms: f64,
+        fps: f64,
+        fps_stable: bool,
+        observed_layer: Option<crate::media::encoder::Layer>,
+        sample_seq: u64,
+    ) -> super::TrackCost {
+        let mut track = layered_cost(key, focus, ms, fps, observed_layer, sample_seq);
+        if let Some(p) = &mut track.proven {
+            p.fps_stable = fps_stable;
+        }
+        track
     }
 
     #[test]
@@ -3483,9 +3660,12 @@ mod tests {
         // R4 (fps comparável): a amostra provada alta traz seu
         // próprio fps do snapshot (30); o fps de janela da
         // publicação (60, herdado da taxa corrente) só entra no
-        // total medido que DISPARA a redução. A referência é o
-        // custo/s do snapshot provado (10x30=300) e a recuperação
-        // em alta genuína projeta 300, nunca 600.
+        // total medido que DISPARA a redução. A referência de
+        // entrada é o MÁXIMO entre o disparo (600) e o custo/s
+        // do snapshot provado (300) -- R5: nunca abaixo do
+        // disparo -- e a recuperação em alta genuína projeta o
+        // custo/s estável do snapshot provado (300), nunca o
+        // fps de janela herdado.
         let mut b = super::DecodeBudgetTracker::new(500.0);
         let entry = vec![super::TrackCost {
             key: "tela".into(),
@@ -3501,6 +3681,7 @@ mod tests {
                 layer: Layer::High,
                 decode_ms: 10.0,
                 fps: 30.0,
+                fps_stable: true,
                 sample_seq: 1,
             }),
         }];
@@ -3520,6 +3701,7 @@ mod tests {
                     layer: Layer::High,
                     decode_ms: 10.0,
                     fps: 30.0,
+                    fps_stable: true,
                     sample_seq: seq,
                 }),
             }]
@@ -3535,6 +3717,401 @@ mod tests {
         assert_eq!(
             b.evaluate(&high(3)).level,
             super::DecodeLevel::ThumbnailsPaused
+        );
+    }
+
+    // ---- R5 (1): a referência de entrada nunca fica abaixo do
+    // custo que disparou a redução, mesmo com uma prova High
+    // anterior barata no snapshot. ----
+
+    #[test]
+    fn r5_entry_reference_never_below_hot_entry_with_cheap_proven_high() {
+        use crate::media::encoder::Layer;
+        // Prova High antiga barata (A = 120 ms/s: 2 ms x 60) ainda
+        // é a provada quando o custo ATUAL dispara (720 = 12 x 60).
+        // A referência registrada é >= 720, não os 120 de A.
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let mut entry = layered_cost("tela", true, 12.0, 60.0, Some(Layer::High), 1);
+        if let Some(p) = &mut entry.proven {
+            p.decode_ms = 2.0; // snapshot provado antigo: 2x60 = 120
+        }
+        let plan = b.evaluate(&[entry]);
+        assert_eq!(plan.level, super::DecodeLevel::FocusReduced);
+        // Baixa estacionária fresca (6 ms @30): baseline escala 1 e
+        // o prospectivo fica na referência >= 720 -- sem restore
+        // falso, por mais amostras frescas que cheguem.
+        for seq in 2..7u64 {
+            let low = vec![layered_cost("tela", true, 6.0, 30.0, Some(Layer::Low), seq)];
+            let plan = b.evaluate(&low);
+            assert_eq!(plan.level, super::DecodeLevel::FocusReduced, "seq {seq}");
+            assert!(
+                (plan.prospective_total_ms_per_sec - 720.0).abs() < 0.001,
+                "referência >= disparo (720), não a prova barata (120): {}",
+                plan.prospective_total_ms_per_sec
+            );
+        }
+    }
+
+    #[test]
+    fn r5_hot_focus_swap_reference_never_below_hot_entry() {
+        use crate::media::encoder::Layer;
+        // Troca quente: B entra em foco custando 720 com prova
+        // High barata antiga (120) -- a referência de B é >= 720.
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let mut hot_b = layered_cost("w2:tela", true, 12.0, 60.0, Some(Layer::High), 1);
+        if let Some(p) = &mut hot_b.proven {
+            p.decode_ms = 2.0;
+        }
+        let plan = b.evaluate_with_explicit_focus(&[hot_b], Some("w2:tela"), Instant::now());
+        assert_eq!(plan.level, super::DecodeLevel::FocusReduced);
+        let mut low = layered_cost("w2:tela", true, 6.0, 30.0, Some(Layer::Low), 2);
+        low.is_focus = true;
+        let plan = b.evaluate_with_explicit_focus(&[low], Some("w2:tela"), Instant::now());
+        assert!(
+            (plan.prospective_total_ms_per_sec - 720.0).abs() < 0.001,
+            "referência da troca quente >= 720: {}",
+            plan.prospective_total_ms_per_sec
+        );
+    }
+
+    // ---- R5 (3): High sem fps válido/estável não credita;
+    // cadência comparável ou fallback conservador. ----
+
+    #[test]
+    fn r5_high_without_valid_or_stable_fps_never_credits_recovery() {
+        use crate::media::encoder::Layer;
+        // Entrada quente estável: referência 900 (15 ms x 60).
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let hot = vec![layered_cost("tela", true, 15.0, 60.0, Some(Layer::High), 1)];
+        assert_eq!(b.evaluate(&hot).level, super::DecodeLevel::FocusReduced);
+        // High barata com fps ZERO (primeiro quadro): custo/s
+        // ingênuo seria 0 -- fatura na referência, nunca restaura.
+        for seq in 2..6u64 {
+            let zero_fps = vec![layered_fps_stable(
+                "tela",
+                true,
+                1.0,
+                0.0,
+                false,
+                Some(Layer::High),
+                seq,
+            )];
+            let plan = b.evaluate(&zero_fps);
+            assert_eq!(plan.level, super::DecodeLevel::FocusReduced, "seq {seq}");
+            assert!(
+                (plan.prospective_total_ms_per_sec - 900.0).abs() < 0.001,
+                "fps zero fatura na referência: {}",
+                plan.prospective_total_ms_per_sec
+            );
+        }
+        // High barata com fps INSTÁVEL (cadência herdada da camada
+        // anterior, mesma dimensão): 3 ms a fps "30" fingiria
+        // 90 ms/s; sem estabilidade fatura na referência.
+        for seq in 6..10u64 {
+            let unstable = vec![layered_fps_stable(
+                "tela",
+                true,
+                3.0,
+                30.0,
+                false,
+                Some(Layer::High),
+                seq,
+            )];
+            let plan = b.evaluate(&unstable);
+            assert_eq!(plan.level, super::DecodeLevel::FocusReduced, "seq {seq}");
+            assert!(
+                (plan.prospective_total_ms_per_sec - 900.0).abs() < 0.001,
+                "fps instável fatura na referência: {}",
+                plan.prospective_total_ms_per_sec
+            );
+        }
+    }
+
+    #[test]
+    fn r5_low_cadence_change_30_to_60_never_bills_below_real() {
+        use crate::media::encoder::Layer;
+        // Baseline baixa ESTÁVEL a 30 fps (4 ms = 120 ms/s).
+        // Amostra a 60 fps com 2 ms/quadro tem o MESMO custo/s
+        // (120): a escala por custo/s é 1 -- nenhuma melhora é
+        // creditada pela cadência dobrada na mesma dimensão.
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let hot = vec![layered_cost("tela", true, 15.0, 60.0, Some(Layer::High), 1)];
+        assert_eq!(b.evaluate(&hot).level, super::DecodeLevel::FocusReduced);
+        let base = vec![layered_cost("tela", true, 4.0, 30.0, Some(Layer::Low), 2)];
+        let plan = b.evaluate(&base);
+        assert!((plan.prospective_total_ms_per_sec - 900.0).abs() < 0.001);
+        for seq in 3..6u64 {
+            let doubled = vec![layered_cost("tela", true, 2.0, 60.0, Some(Layer::Low), seq)];
+            let plan = b.evaluate(&doubled);
+            assert_eq!(plan.level, super::DecodeLevel::FocusReduced, "seq {seq}");
+            assert!(
+                (plan.prospective_total_ms_per_sec - 900.0).abs() < 0.001,
+                "30->60 mesma dimensão não usa custo abaixo do real: {}",
+                plan.prospective_total_ms_per_sec
+            );
+        }
+        // Melhora REAL de custo/s (0,5 ms @60 = 30, um quarto da
+        // baseline de 120): escala 1/4, prospectivo 225 <= 300.
+        let genuine = |seq: u64| vec![layered_cost("tela", true, 0.5, 60.0, Some(Layer::Low), seq)];
+        let first = b.evaluate(&genuine(6));
+        assert!(
+            (first.prospective_total_ms_per_sec - 225.0).abs() < 0.001,
+            "escala por custo/s da baseline: {}",
+            first.prospective_total_ms_per_sec
+        );
+        assert_eq!(first.level, super::DecodeLevel::FocusReduced, "1ª fresca");
+        assert_eq!(
+            b.evaluate(&genuine(7)).level,
+            super::DecodeLevel::ThumbnailsPaused
+        );
+    }
+
+    #[test]
+    fn r5_unstable_low_never_establishes_baseline() {
+        use crate::media::encoder::Layer;
+        // Primeira baixa com fps instável (herdado da alta) NÃO
+        // vira baseline: a escala segue 1 na referência até uma
+        // baixa estável chegar e se estabelecer nela mesma.
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let hot = vec![layered_cost("tela", true, 15.0, 60.0, Some(Layer::High), 1)];
+        assert_eq!(b.evaluate(&hot).level, super::DecodeLevel::FocusReduced);
+        let unstable = vec![layered_fps_stable(
+            "tela",
+            true,
+            6.0,
+            60.0,
+            false,
+            Some(Layer::Low),
+            2,
+        )];
+        let plan = b.evaluate(&unstable);
+        assert_eq!(plan.level, super::DecodeLevel::FocusReduced);
+        assert!((plan.prospective_total_ms_per_sec - 900.0).abs() < 0.001);
+        // Baixa estável cara estabelece a baseline (escala 1).
+        let stable_base = vec![layered_cost("tela", true, 6.0, 30.0, Some(Layer::Low), 3)];
+        let plan = b.evaluate(&stable_base);
+        assert!((plan.prospective_total_ms_per_sec - 900.0).abs() < 0.001);
+        // Melhora sustentada contra ESSA baseline recupera.
+        let better = |seq: u64| vec![layered_cost("tela", true, 1.5, 30.0, Some(Layer::Low), seq)];
+        assert_eq!(
+            b.evaluate(&better(4)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        assert_eq!(
+            b.evaluate(&better(5)).level,
+            super::DecodeLevel::ThumbnailsPaused
+        );
+    }
+
+    // ---- R5 (4): frescor/janela do crédito de recuperação a
+    // 1 Hz -- prova velha através de onda quente não junta dois
+    // créditos; perda de uma prova não impede a genuína. ----
+
+    #[test]
+    fn r5_stale_proof_across_hot_spell_does_not_join_two_credits() {
+        use crate::media::encoder::Layer;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let hot = vec![layered_cost("tela", true, 15.0, 60.0, Some(Layer::High), 1)];
+        assert_eq!(
+            b.evaluate_at(&hot, at(0)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        // 1º crédito genuíno: High estável barata fresca (3x60=180).
+        let cheap = |seq: u64| {
+            vec![layered_cost(
+                "tela",
+                true,
+                3.0,
+                60.0,
+                Some(Layer::High),
+                seq,
+            )]
+        };
+        assert_eq!(
+            b.evaluate_at(&cheap(2), at(1)).level,
+            super::DecodeLevel::FocusReduced,
+            "1ª fresca conta 1"
+        );
+        // Onda quente: a última prova (seq 2, barata) segue sendo
+        // REPUBLICADA enquanto o custo medido regrediu para 720.
+        // O prospectivo pela prova velha fica barato, mas o crédito
+        // não é renovado -- e expira após a janela de frescor.
+        let mut hot_stale = vec![layered_cost("tela", true, 12.0, 60.0, Some(Layer::High), 2)];
+        // proven segue a amostra barata seq2 (3 ms); o medido é quente.
+        hot_stale[0].proven.as_mut().expect("provada").decode_ms = 3.0;
+        for s in 2..8u64 {
+            let plan = b.evaluate_at(&hot_stale, at(s));
+            assert_eq!(
+                plan.level,
+                super::DecodeLevel::FocusReduced,
+                "t+{s}s quente"
+            );
+        }
+        // Nova queda aos t+8s: NÃO junta com o crédito de t+1s --
+        // conta só 1 (ainda reduzido), e republicar a velha seq2
+        // não renova nada.
+        assert_eq!(
+            b.evaluate_at(&hot_stale, at(8)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        assert_eq!(
+            b.evaluate_at(&cheap(3), at(9)).level,
+            super::DecodeLevel::FocusReduced,
+            "fresca nova conta só 1"
+        );
+        // Segunda fresca dentro da janela completa a recuperação.
+        assert_eq!(
+            b.evaluate_at(&cheap(4), at(10)).level,
+            super::DecodeLevel::ThumbnailsPaused
+        );
+    }
+
+    #[test]
+    fn r5_genuine_recovery_survives_one_lost_proof() {
+        use crate::media::encoder::Layer;
+        // Uma prova perdida no caminho (publicação sem prova)
+        // zera o crédito corrente, mas a recuperação genuína
+        // segue possível: amostras frescas novas reconstroem o
+        // sustentado do zero, sem wedge.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let hot = vec![layered_cost("tela", true, 15.0, 60.0, Some(Layer::High), 1)];
+        assert_eq!(
+            b.evaluate_at(&hot, at(0)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        let cheap = |seq: u64| {
+            vec![layered_cost(
+                "tela",
+                true,
+                3.0,
+                60.0,
+                Some(Layer::High),
+                seq,
+            )]
+        };
+        assert_eq!(
+            b.evaluate_at(&cheap(2), at(1)).level,
+            super::DecodeLevel::FocusReduced,
+            "1ª fresca"
+        );
+        let lost = vec![cost("tela", true, 3.0, 60.0)];
+        assert_eq!(
+            b.evaluate_at(&lost, at(2)).level,
+            super::DecodeLevel::FocusReduced,
+            "prova perdida não credita"
+        );
+        assert_eq!(
+            b.evaluate_at(&cheap(3), at(3)).level,
+            super::DecodeLevel::FocusReduced,
+            "recomeça do zero: 1ª fresca nova"
+        );
+        assert_eq!(
+            b.evaluate_at(&cheap(4), at(4)).level,
+            super::DecodeLevel::ThumbnailsPaused,
+            "recuperação genuína após a perda"
+        );
+    }
+
+    #[test]
+    fn r5_hot_tick_between_cheap_proofs_breaks_sequence_inside_freshness_gap() {
+        use crate::media::encoder::Layer;
+        // Lacuna R5 dentro da janela de 5 s: a prova barata
+        // repassada conserva o crédito, mas um tick QUENTE entre
+        // provas (último custo medido regredido, prova ainda a
+        // barata) invalida a sequência na hora -- o prospectivo
+        // mascarado pela prova velha não pode deixar duas provas
+        // baratas se juntarem através dele. Reenvio benigno da
+        // mesma amostra (medido barato) não conta como nova nem
+        // invalida; a recuperação volta a exigir duas provas
+        // NOVAS e consecutivas.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let hot = vec![layered_cost("tela", true, 15.0, 60.0, Some(Layer::High), 1)];
+        assert_eq!(
+            b.evaluate_at(&hot, at(0)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        let cheap = |seq: u64| {
+            vec![layered_cost(
+                "tela",
+                true,
+                3.0,
+                60.0,
+                Some(Layer::High),
+                seq,
+            )]
+        };
+        // 1º crédito (seq 2) e reenvio benigno dela: não conta.
+        assert_eq!(
+            b.evaluate_at(&cheap(2), at(1)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        assert_eq!(
+            b.evaluate_at(&cheap(2), at(2)).level,
+            super::DecodeLevel::FocusReduced,
+            "reenvio benigno não é amostra nova"
+        );
+        // Prova perdida dentro da janela zera o crédito (R5) e a
+        // seq 3 recomeça do zero/também 1ª fresca.
+        let lost = vec![cost("tela", true, 3.0, 60.0)];
+        assert_eq!(
+            b.evaluate_at(&lost, at(3)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        assert_eq!(
+            b.evaluate_at(&cheap(3), at(4)).level,
+            super::DecodeLevel::FocusReduced,
+            "seq 3: 1ª fresca nova"
+        );
+        assert_eq!(
+            b.evaluate_at(&cheap(3), at(5)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        // Tick quente em t+6 (dentro dos 5 s do crédito de t+4):
+        // medido 720, prova ainda a seq 3 barata (evidência
+        // atrasada). O prospectivo segue barato (180) -- é o
+        // mascaramento -- mas a carga corrente na cadência da
+        // prova é 720 > 300: sequência invalidada.
+        let mut hot_stale = vec![layered_cost("tela", true, 12.0, 60.0, Some(Layer::High), 3)];
+        hot_stale[0].proven.as_mut().expect("provada").decode_ms = 3.0;
+        let plan = b.evaluate_at(&hot_stale, at(6));
+        assert_eq!(
+            plan.level,
+            super::DecodeLevel::FocusReduced,
+            "tick quente segura"
+        );
+        assert!(
+            (plan.prospective_total_ms_per_sec - 180.0).abs() < 0.001,
+            "prospectivo mascarado pela prova velha: {}",
+            plan.prospective_total_ms_per_sec
+        );
+        assert!(
+            (plan.total_ms_per_sec - 720.0).abs() < 0.001,
+            "medido quente: {}",
+            plan.total_ms_per_sec
+        );
+        // Republicar a seq 3 barata depois do tick quente não a
+        // ressuscita como fresca (consumida); a seq 4, ainda
+        // dentro da janela do crédito original, conta só 1.
+        assert_eq!(
+            b.evaluate_at(&cheap(3), at(7)).level,
+            super::DecodeLevel::FocusReduced
+        );
+        assert_eq!(
+            b.evaluate_at(&cheap(4), at(8)).level,
+            super::DecodeLevel::FocusReduced,
+            "1ª prova nova após o tick quente (não junta com a seq 3)"
+        );
+        // Segunda prova nova e consecutiva recupera um degrau.
+        assert_eq!(
+            b.evaluate_at(&cheap(5), at(9)).level,
+            super::DecodeLevel::ThumbnailsPaused,
+            "duas novas consecutivas recuperam"
         );
     }
 

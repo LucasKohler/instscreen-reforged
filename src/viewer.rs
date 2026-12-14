@@ -322,14 +322,31 @@ impl FocusSink {
         }
     }
 
-    /// Queues one budget-evidence query for `track` behind any
-    /// unsent ones. Queries are the renewable budget proof: the
-    /// sender answers each with the real layer + RTP identity of
-    /// the last AU it actually wrote, so a lost proof AU is
-    /// simply superseded by the next query's answer -- unlike a
-    /// click ack, nothing here is one-shot, and nothing here can
-    /// complete a click measurement.
+    /// Queues one budget-evidence query for `track`, coalesced
+    /// to at most [`BUDGET_QUERY_PER_TRACK_MAX`] pending per
+    /// track (R5): queries are renewable and each answer names
+    /// the sender's then-last written AU, so a backlog of stale
+    /// queries buys nothing -- excess offers while two are
+    /// already pending are dropped without burning a sequence
+    /// number. This bounds the queue (and any burst when a
+    /// channel opens late) no matter how long it stayed shut;
+    /// the click queue above is deliberately untouched. Queries
+    /// are the renewable budget proof: the sender answers each
+    /// with the real layer + RTP identity of the last AU it
+    /// actually wrote, so a lost proof AU is simply superseded
+    /// by the next query's answer -- unlike a click ack, nothing
+    /// here is one-shot, and nothing here can complete a click
+    /// measurement.
     pub(crate) fn offer_budget_query(&mut self, track: TrackKind) {
+        if self
+            .budget_queue
+            .iter()
+            .filter(|q| q.track == track)
+            .count()
+            >= BUDGET_QUERY_PER_TRACK_MAX
+        {
+            return;
+        }
         let text = crate::rtc::format_budget_query(
             &self.session,
             self.next_budget_seq,
@@ -341,6 +358,22 @@ impl FocusSink {
             text,
         });
         self.next_budget_seq = self.next_budget_seq.saturating_add(1);
+    }
+
+    /// Suspends budget-evidence queries (R5): drops every
+    /// pending query. Called when the control channel closes
+    /// (or is absent on a legacy sender): while suspended the
+    /// publish pass offers nothing, and a channel that opens
+    /// later starts from the bounded fresh offers only -- never
+    /// a burst of queries queued while it was shut. The click
+    /// queue and pressure state are untouched.
+    pub(crate) fn clear_budget_queries(&mut self) {
+        self.budget_queue.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_budget_count(&self) -> usize {
+        self.budget_queue.len()
     }
 
     pub(crate) fn pending_budget(&self) -> Option<BudgetQueryOut> {
@@ -402,6 +435,12 @@ pub(crate) struct SharedFocus {
 /// simply superseded by the next solicited answer.
 const DECODED_SNAPSHOTS_RETAINED: usize = 128;
 const BUDGET_EVIDENCE_RETAINED: usize = 128;
+/// Pending budget-evidence queries retained per track (R5):
+/// one in flight plus one queued is ample at the 1 Hz publish
+/// cadence (the answer names whatever AU was last written when
+/// the sender reads the query, so older pending queries are
+/// already stale). See `FocusSink::offer_budget_query`.
+const BUDGET_QUERY_PER_TRACK_MAX: usize = 2;
 
 impl SharedFocus {
     fn new() -> Self {
@@ -561,6 +600,7 @@ impl SharedFocus {
                     layer: *layer,
                     decode_ms: snapshot.cost.as_secs_f64() * 1_000.0,
                     fps: snapshot.fps,
+                    fps_stable: snapshot.fps_stable,
                     sample_seq: snapshot.sample_seq,
                 });
             }
@@ -2630,6 +2670,14 @@ fn run(
                     }
                     Event::ChannelClose(id) if id == pressure_link.cid => {
                         pressure_open = false;
+                        // Mesmo canal do foco (R5): canal fechado
+                        // suspende as consultas de orçamento -- a
+                        // fila pendente cai aqui e a publicação não
+                        // oferece outras enquanto fechado/ausente
+                        // (canal legado nunca abre: fila vazia, sem
+                        // rajada ao abrir). Fila de clique e pressão
+                        // mantêm a semântica anterior.
+                        focus_link.sink.lock().unwrap().clear_budget_queries();
                     }
                     Event::ChannelData(d) if d.id == focus_link.cid => {
                         // Sender acks for focus asks (2.2): the final
@@ -2921,8 +2969,12 @@ fn run(
             // pairs with a decoded snapshot by exact identity in
             // either arrival order; a lost answer or a lost proof
             // AU is superseded by the next pass's answer instead
-            // of wedging recovery forever.
-            {
+            // of wedging recovery forever. While the control
+            // channel is closed/absent the offers are suspended
+            // outright (R5; the sink also coalesces to at most
+            // two pending per track), so a legacy sender without
+            // the channel never accumulates a queue.
+            if pressure_open {
                 let mut sink = focus_link.sink.lock().unwrap();
                 for kind in &queried_kinds {
                     sink.offer_budget_query(*kind);
@@ -3374,31 +3426,102 @@ fn note_decoder_snapshot(
     }
 }
 
-/// Segment-local fps estimate for one decoded-AU snapshot, from
-/// the media-timeline spacing of consecutive AUs of this track
-/// (the sender's own capture spacing, so it tracks the rate of
-/// the segment actually being decoded -- a layer switch shows
-/// up within a few AUs as the EMA below converges). The estimate
-/// is per snapshot loop invocation (one decode thread per track
-/// per session) and is reset by the caller on a frame-size
-/// change; a non-positive spacing (duplicate/resent media time)
-/// leaves the estimate untouched instead of dividing by zero.
-/// This fps never labels a layer -- it only makes the snapshot's
-/// own cost-per-second comparable to itself.
-fn snapshot_fps_after(
+/// Spacings of one consistent cadence regime required before a
+/// snapshot's fps counts as stable evidence (R5): the first
+/// frame has none, a size change restarts the count, and a
+/// cadence jump (30 -> 60 fps at the SAME size -- no size reset
+/// fires, and the previous layer's cheaper cadence would
+/// otherwise understate the new segment) restarts it too. At
+/// 30-60 fps three spacings are ~50-100 ms of evidence.
+const SNAPSHOT_FPS_STABLE_SPACINGS: u32 = 3;
+
+/// One step of the segment-local fps estimate for a decoded-AU
+/// snapshot, from the media-timeline spacing of consecutive
+/// AUs of this track (the sender's own capture spacing, so it
+/// tracks the rate of the segment actually being decoded).
+/// Returns the new estimate and the number of consistent
+/// spacings behind it in the CURRENT cadence regime: the first
+/// spacing seeds the estimate with count 1; a spacing whose
+/// instant rate jumps by more than 1.5x (or below 2/3) restarts
+/// the regime at the new instant with count 1 instead of
+/// blending two layers' cadences; consistent spacings EMA-blend
+/// and advance the count. No media time, no previous frame, or
+/// a non-positive spacing (duplicate/resent/reordered media
+/// time) leaves estimate and count untouched. The caller resets
+/// both on a frame-size change. This fps never labels a layer
+/// -- it only makes the snapshot's own cost-per-second
+/// comparable to itself, and only once stable (see
+/// [`AuDecodeSnapshot::fps_stable`](crate::stats::AuDecodeSnapshot)).
+fn snapshot_fps_step(
     prev_media_ms: Option<i64>,
     media_ms: Option<i64>,
     current: Option<f64>,
-) -> Option<f64> {
-    let delta_ms = media_ms?.checked_sub(prev_media_ms?)?;
+    samples: u32,
+) -> (Option<f64>, u32) {
+    let (Some(prev), Some(media)) = (prev_media_ms, media_ms) else {
+        return (current, samples);
+    };
+    let Some(delta_ms) = media.checked_sub(prev) else {
+        return (current, samples);
+    };
     if delta_ms <= 0 {
-        return current;
+        return (current, samples);
     }
     let instant = 1_000.0 / delta_ms as f64;
-    Some(match current {
-        Some(f) => f * 0.75 + instant * 0.25,
-        None => instant,
-    })
+    match current {
+        None => (Some(instant), 1),
+        Some(f) if instant < f * 2.0 / 3.0 || instant > f * 1.5 => (Some(instant), 1),
+        Some(f) => (Some(f * 0.75 + instant * 0.25), samples.saturating_add(1)),
+    }
+}
+
+/// What the decode loop knows about one submitted AU, retained
+/// until the decoder hands back the picture it produces (R5):
+/// the AU's raw RTP identity (for click/budget correlation) and
+/// its media-timeline ms (for the snapshot fps spacing).
+#[derive(Clone)]
+struct AuSubmitInfo {
+    identity: Option<crate::stats::AuIdentity>,
+    media_ms: Option<i64>,
+}
+
+/// Pending submits awaiting their effective output, keyed by
+/// the token generated at submit and returned by the decoder
+/// on the picture (see `DecodedOutput` in `media::decoder`).
+/// Resolution is by EXACT token only: a picture emerging calls
+/// later or out of order resolves its ORIGINATING submit,
+/// several outputs per call each consume their own entry, and
+/// a missing/unknown token (no transport channel, an output
+/// the engine could not correlate, or an evicted entry)
+/// resolves nothing -- never a FIFO guess at the oldest submit.
+/// Hard-bounded (oldest evicted): submits whose picture never
+/// emerges (dropped/paused/errored) simply age out.
+#[derive(Default)]
+struct AuSubmitPendings {
+    entries: std::collections::VecDeque<(u64, AuSubmitInfo)>,
+}
+
+const AU_SUBMIT_PENDINGS_MAX: usize = 256;
+
+impl AuSubmitPendings {
+    fn submit(&mut self, token: u64, info: AuSubmitInfo) {
+        self.entries.retain(|(t, _)| *t != token);
+        if self.entries.len() >= AU_SUBMIT_PENDINGS_MAX {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((token, info));
+    }
+
+    fn resolve(&mut self, token: Option<u64>) -> Option<AuSubmitInfo> {
+        let token = token?;
+        let pos = self.entries.iter().position(|(t, _)| *t == token)?;
+        self.entries.remove(pos).map(|(_, info)| info)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3418,15 +3541,19 @@ fn decode_loop_inner(
     // picture stays in the slot. Resuming re-locks via the network
     // thread's keyframe ask. `None` (preview) never pauses.
     paused: Option<Arc<AtomicBool>>,
-    // Receives one snapshot per AU that produced a valid decode
-    // sample, built in this loop's decode iteration for that AU
-    // (identity + cost + seq + segment fps bound together).
+    // Receives one snapshot per OUTPUT picture that produced a
+    // valid decode sample, built at that picture with its own
+    // cost/seq and the identity/media of the submit it emerged
+    // from (resolved by token -- R5; identity + cost + seq +
+    // segment fps bound together on the effective output).
     // The remote path retains them for budget-evidence pairing;
     // the preview path passes a no-op (no RTP identity there).
     mut on_decode_snapshot: impl FnMut(crate::stats::AuDecodeSnapshot),
-    // The deliver closure also receives the producing AU's
-    // identity (`None` on the preview path), stamped at decode
-    // time -- this is the instant the focus measurement reads.
+    // The deliver closure also receives the producing submit's
+    // identity as resolved on this effective output (`None` on
+    // the preview path or when the decoder could not correlate
+    // the picture) -- this is the instant/identity the focus
+    // measurement reads.
     mut deliver: impl FnMut(Nv12, Option<crate::stats::AuIdentity>),
 ) {
     #[cfg(windows)]
@@ -3441,15 +3568,21 @@ fn decode_loop_inner(
     // watch session re-earns pressure from zero instead of inheriting
     // the previous session's gate.
     let mut pressure_tracker = crate::stats::DecodePressureTracker::new();
-    let mut seen_decode_seq = 0u64;
     stats.lock().unwrap().decode_pressure = false;
     let (mut n, mut mark, mut last_frame) = (0u32, Instant::now(), Instant::now());
     let mut seen_any = false;
     let mut last_size = (0u32, 0u32);
-    // Per-AU snapshot fps state (see `snapshot_fps_after`): fresh
-    // per decode-loop call = per session, reset on a size change.
+    // Per-output snapshot fps state (see `snapshot_fps_step`):
+    // fresh per decode-loop call = per session, reset on a size
+    // change or a cadence jump.
     let mut snapshot_fps: Option<f64> = None;
+    let mut snapshot_fps_samples: u32 = 0;
     let mut snapshot_last_media: Option<i64> = None;
+    // Submit-side pending AU info by decoder token (R5): fresh
+    // per decode-loop call = per session; the decoder returns
+    // the token on each effective output picture.
+    let mut au_pendings = AuSubmitPendings::default();
+    let mut next_au_token: u64 = 1;
     // Encoded frames pass through the timed buffer first (zero delay on the
     // preview path). Delivery to the slot, repaint and every metric below
     // still happen together, at decode time, exactly as before; on
@@ -3482,13 +3615,26 @@ fn decode_loop_inner(
                 // picture and no pressure sample is fabricated.
                 continue;
             }
-            let mut identity = identity;
-            // The AU being decoded this iteration: its identity
-            // and media time bind the sample below to THIS AU's
-            // snapshot (the deliver closure consumes `identity`).
-            let au_identity = identity.clone();
-            let size_before_decode = last_size;
-            let r = dec.decode(&au, |f| {
+            // Submit-side tagging (R5): this AU gets a fresh token,
+            // recorded with its identity/media BEFORE the call. The
+            // decoder hands the token back on the effective output
+            // picture(s) it produces -- zero, one or many, possibly
+            // calls later or out of order -- and identity, media
+            // spacing and decode cost below all come from THAT
+            // output, never from this releasing submit.
+            let token = next_au_token;
+            next_au_token = if token == u64::MAX { 1 } else { token + 1 };
+            au_pendings.submit(
+                token,
+                AuSubmitInfo {
+                    identity: identity.clone(),
+                    media_ms: au_media_ms,
+                },
+            );
+            let r = dec.decode_tagged(&au, Some(token), |f, out| {
+                let resolved = au_pendings.resolve(out.token);
+                let out_identity = resolved.as_ref().and_then(|i| i.identity.clone());
+                let out_media_ms = resolved.as_ref().and_then(|i| i.media_ms);
                 let now = Instant::now();
                 let freeze = seen_any
                     && now.saturating_duration_since(last_frame) > Duration::from_millis(250);
@@ -3506,54 +3652,50 @@ fn decode_loop_inner(
                 seen_any = true;
                 last_frame = now;
                 n += 1;
-                deliver(f, identity.take());
+                deliver(f, out_identity.clone());
                 repaint();
+                // Per-output decode evidence (R5): pressure and the
+                // budget snapshot feed from THIS picture's own cost
+                // (measured inside the engine before delivery: no
+                // jitter-buffer wait, slot write, repaint or
+                // presentation inside it), bound to THIS picture's
+                // resolved originating AU. A picture the decoder
+                // could not correlate carries no identity and can
+                // never become budget proof, however cheap it was.
+                if let Some((seq, cost)) = out.cost {
+                    if let Some(active) = pressure_tracker.on_sample(Some(cost), Instant::now()) {
+                        stats.lock().unwrap().decode_pressure = active;
+                        if let Some(sink) = &pressure {
+                            sink.lock().unwrap().offer(active);
+                        }
+                    }
+                    if size_changed {
+                        snapshot_fps = None;
+                        snapshot_fps_samples = 0;
+                        snapshot_last_media = None;
+                    }
+                    let (fps, samples) = snapshot_fps_step(
+                        snapshot_last_media,
+                        out_media_ms,
+                        snapshot_fps,
+                        snapshot_fps_samples,
+                    );
+                    snapshot_fps = fps;
+                    snapshot_fps_samples = samples;
+                    if out_media_ms.is_some_and(|m| snapshot_last_media.is_none_or(|p| m > p)) {
+                        snapshot_last_media = out_media_ms;
+                    }
+                    on_decode_snapshot(crate::stats::AuDecodeSnapshot {
+                        identity: out_identity,
+                        cost,
+                        sample_seq: seq,
+                        fps: fps.unwrap_or(0.0),
+                        fps_stable: samples >= SNAPSHOT_FPS_STABLE_SPACINGS,
+                    });
+                }
             });
             if r.is_err() {
                 need_kf.store(true, Relaxed);
-            }
-            // Feed the newest valid decode sample, if this call produced
-            // one: the sample *value* was measured inside the engine,
-            // before `on_frame` (no jitter-buffer wait, slot write,
-            // repaint or presentation inside it, and no sample at all
-            // when the call delivered no picture or its picture had no
-            // isolatable segment); the tracker timestamp is this loop's
-            // observation time, which only spaces the sustain windows.
-            // A changed `decode_seq` is what marks the sample as new
-            // (a fallback clears the retained window without rewinding
-            // the sequence, so stale samples are never re-fed).
-            if let Some((seq, cost)) = dec.latest_decode_sample()
-                && seq != seen_decode_seq
-            {
-                seen_decode_seq = seq;
-                if let Some(active) = pressure_tracker.on_sample(Some(cost), Instant::now()) {
-                    stats.lock().unwrap().decode_pressure = active;
-                    if let Some(sink) = &pressure {
-                        sink.lock().unwrap().offer(active);
-                    }
-                }
-                // Budget snapshot for THIS AU, produced here with
-                // its picture -- not at the 1-second stats poll,
-                // where the latest cost could belong to a
-                // different frame than the latest proven layer.
-                // A fresh seq means this decode call delivered a
-                // picture with a valid segment (charged to its
-                // first picture), i.e. exactly this AU.
-                if last_size != size_before_decode {
-                    snapshot_fps = None;
-                    snapshot_last_media = None;
-                }
-                let fps = snapshot_fps_after(snapshot_last_media, au_media_ms, snapshot_fps);
-                snapshot_fps = fps;
-                if au_media_ms.is_some() {
-                    snapshot_last_media = au_media_ms;
-                }
-                on_decode_snapshot(crate::stats::AuDecodeSnapshot {
-                    identity: au_identity.clone(),
-                    cost,
-                    sample_seq: seq,
-                    fps: fps.unwrap_or(0.0),
-                });
             }
             let elapsed = mark.elapsed();
             if elapsed >= Duration::from_secs(1) {
@@ -3813,6 +3955,7 @@ mod tests {
                     cost: Duration::from_secs_f64(decode_ms / 1_000.0),
                     sample_seq,
                     fps,
+                    fps_stable: fps > 0.0,
                 },
             );
             focus_state.proven_snapshot_of(kind)
@@ -3860,6 +4003,7 @@ mod tests {
                 cost: Duration::ZERO,
                 sample_seq: 0,
                 fps: 0.0,
+                fps_stable: false,
             },
         );
         assert_eq!(
@@ -4117,6 +4261,7 @@ mod tests {
             cost: Duration::from_millis(ms),
             sample_seq: seq,
             fps: 30.0,
+            fps_stable: true,
         };
         let proven_layer =
             |f: &SharedFocus| f.proven_snapshot_of(TrackKind::Screen).map(|p| p.layer);
@@ -4604,6 +4749,7 @@ mod tests {
             cost: Duration::from_millis(10),
             sample_seq: seq,
             fps: 60.0,
+            fps_stable: true,
         };
         let proven = |f: &SharedFocus| f.proven_snapshot_of(TrackKind::Screen);
         let old = au("111111111111", 9_000);
@@ -6021,6 +6167,134 @@ mod tests {
         assert_eq!(b.pop_due(at(539)), None);
         assert_eq!(b.pop_due(at(540)), Some(4));
         assert!(b.is_empty());
+    }
+
+    // ---- R5 (2)(3)(5): saída efetiva por token, cadência
+    // estável e coalescência de consultas de orçamento ----
+
+    #[test]
+    fn r5_submit_pendings_resolve_delayed_reordered_outputs_by_token() {
+        // A submetido, depois B e C: a saída de B emerge durante a
+        // chamada de C (atrasada/reordenada), várias saídas por
+        // chamada -- cada uma resolve a SUA origem, nunca a do
+        // submit que liberou a chamada.
+        let info = |ticks: i64, media_ms: i64| AuSubmitInfo {
+            identity: Some(crate::stats::AuIdentity {
+                session: "sessao-teste".into(),
+                key: "tela",
+                rtp_ticks: ticks,
+            }),
+            media_ms: Some(media_ms),
+        };
+        let mut p = AuSubmitPendings::default();
+        p.submit(1, info(9_000, 0)); // A
+        p.submit(2, info(10_500, 16)); // B
+        p.submit(3, info(12_000, 33)); // C
+        // Saída sem token correlato: nada resolve, nada é
+        // consumido (nunca FIFO no mais antigo).
+        assert!(p.resolve(None).is_none());
+        assert!(
+            p.resolve(Some(99)).is_none(),
+            "token desconhecido não resolve"
+        );
+        assert_eq!(p.len(), 3);
+        // B sai primeiro (atrasado): identidade e mídia de B.
+        let b = p.resolve(Some(2)).expect("B resolve");
+        assert_eq!(b.identity.expect("identidade").rtp_ticks, 10_500);
+        assert_eq!(b.media_ms, Some(16));
+        // A sai depois, ainda como A; consumido não resolve de novo.
+        let a = p.resolve(Some(1)).expect("A resolve");
+        assert_eq!(a.identity.expect("identidade").rtp_ticks, 9_000);
+        assert!(p.resolve(Some(1)).is_none());
+        let c = p.resolve(Some(3)).expect("C resolve");
+        assert_eq!(c.identity.expect("identidade").rtp_ticks, 12_000);
+        assert_eq!(p.len(), 0);
+    }
+
+    #[test]
+    fn r5_submit_pendings_are_bounded_and_evict_oldest() {
+        let info = AuSubmitInfo {
+            identity: None,
+            media_ms: None,
+        };
+        let mut p = AuSubmitPendings::default();
+        for token in 1..=300u64 {
+            p.submit(token, info.clone());
+        }
+        assert_eq!(p.len(), AU_SUBMIT_PENDINGS_MAX);
+        assert!(p.resolve(Some(1)).is_none(), "evictado nunca resolve");
+        assert!(p.resolve(Some(300)).is_some(), "mais novo resolve");
+    }
+
+    #[test]
+    fn r5_snapshot_fps_first_frame_unstable_and_cadence_jump_resets() {
+        // Primeiro quadro: sem espaçamento, fps ausente/instável.
+        let (fps, samples) = snapshot_fps_step(None, Some(0), None, 0);
+        assert_eq!((fps, samples), (None, 0));
+        // Regime ~60: estável só após os espaçamentos mínimos.
+        let (fps, s1) = snapshot_fps_step(Some(0), Some(16), fps, samples);
+        assert_eq!(s1, 1);
+        let (fps, s2) = snapshot_fps_step(Some(16), Some(33), fps, s1);
+        assert_eq!(s2, 2);
+        let (fps, s3) = snapshot_fps_step(Some(33), Some(50), fps, s2);
+        assert_eq!(s3, 3);
+        assert!(fps.is_some_and(|f| f > 55.0), "fps ~60: {fps:?}");
+        // Espaçamento duplicado/reordenado não mexe em nada.
+        assert_eq!(snapshot_fps_step(Some(50), Some(50), fps, s3), (fps, s3));
+        assert_eq!(snapshot_fps_step(Some(50), Some(40), fps, s3), (fps, s3));
+        // Queda para ~30 (33 ms): regime reinicia instável com o
+        // fps novo (nunca mistura cadências no EMA).
+        let (fps30, s1) = snapshot_fps_step(Some(50), Some(83), fps, s3);
+        assert_eq!(s1, 1);
+        assert!(
+            fps30.is_some_and(|f| (29.5..31.5).contains(&f)),
+            "{fps30:?}"
+        );
+        let (fps30, s2) = snapshot_fps_step(Some(83), Some(116), fps30, s1);
+        let (fps30, s3) = snapshot_fps_step(Some(116), Some(149), fps30, s2);
+        assert_eq!(s3, 3);
+        // 30 -> 60 na MESMA dimensão: reinicia no instante 62,5 --
+        // nunca usa custo abaixo do real herdando o 30 anterior.
+        let (fps60, s1) = snapshot_fps_step(Some(149), Some(165), fps30, s3);
+        assert_eq!(s1, 1, "transição instável: sem crédito");
+        assert_eq!(fps60, Some(62.5));
+        let (fps60, s2) = snapshot_fps_step(Some(165), Some(181), fps60, s1);
+        let (fps60, s3) = snapshot_fps_step(Some(181), Some(198), fps60, s2);
+        assert_eq!(s3, 3, "estável de novo na cadência nova");
+        assert!(fps60.is_some_and(|f| f > 55.0), "{fps60:?}");
+    }
+
+    #[test]
+    fn r5_budget_queries_coalesce_per_track_and_suspend_on_close() {
+        use crate::media::encoder::Layer;
+        let mut sink = FocusSink::new("sessao-teste".into());
+        // Clique na fila de foco: nunca tocado pela coalescência.
+        sink.offer(1, TrackKind::Screen, Layer::High);
+        // Canal fechado/ausente por muitos ticks de publicação
+        // (1 Hz): a fila fica limitada a duas por faixa, sem rajada
+        // acumulada para quando o canal abrir.
+        for _ in 0..50 {
+            sink.offer_budget_query(TrackKind::Screen);
+            sink.offer_budget_query(TrackKind::Webcam);
+        }
+        assert_eq!(sink.pending_budget_count(), 4, "no máximo 2 por faixa");
+        // Enviando uma libera vaga para a próxima daquela faixa,
+        // ainda limitada.
+        let first = sink.pending_budget().expect("consulta pendente");
+        sink.mark_budget_sent(&first);
+        sink.offer_budget_query(first.track);
+        assert_eq!(sink.pending_budget_count(), 4);
+        // Canal fecha: suspende/limpa as consultas pendentes; a
+        // fila de clique segue intacta.
+        sink.clear_budget_queries();
+        assert_eq!(sink.pending_budget_count(), 0);
+        assert!(sink.pending().is_some(), "fila de clique intacta");
+        assert_eq!(sink.pending().expect("clique").generation, 1);
+        // Reaberto, ofertas novas voltam limitadas.
+        sink.offer_budget_query(TrackKind::Screen);
+        sink.offer_budget_query(TrackKind::Screen);
+        sink.offer_budget_query(TrackKind::Screen);
+        assert_eq!(sink.pending_budget_count(), 2);
     }
 
     #[test]
