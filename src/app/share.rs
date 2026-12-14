@@ -503,6 +503,30 @@ impl App {
                             |ui| self.quality(ui),
                         );
                         section(ui, "Captura", "", |ui| self.capture_options(ui));
+                        section(
+                            ui,
+                            "Transmitir para outra sala",
+                            "com o link do dono",
+                            |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.join_link_draft)
+                                        .hint_text("instscreen://sala/…#t=…&k=…")
+                                        .desired_width(f32::INFINITY)
+                                        .font(egui::TextStyle::Monospace)
+                                        .margin(vec2(12.0, 11.0)),
+                                );
+                                ui.add_space(6.0);
+                                if ghost(ui, "Entrar como transmissor", 36.0).clicked()
+                                    && !self.join_link_draft.trim().is_empty()
+                                {
+                                    self.start();
+                                }
+                                ui.label(muted(
+                                    "Você pede uma vaga ao dono da sala; nada é enviado enquanto ela não for concedida.",
+                                    12.5,
+                                ));
+                            },
+                        );
                     });
             });
         egui::Frame::new()
@@ -662,6 +686,7 @@ impl App {
         }
         let mut do_stop = false;
         let mut do_new_link = false;
+        let mut do_retry = false;
 
         egui::Panel::top("live-screens")
             .resizable(false)
@@ -710,6 +735,7 @@ impl App {
         let peers = s.hub.peers();
         let snap = s.last.lock().unwrap().clone();
         let relay = s.relay_status();
+        let admission = s.admission_state();
         let upload_kbps = *s.hub.upload_kbps.lock().unwrap();
         let max = *s.hub.max_peers.lock().unwrap();
         let started = s.started;
@@ -855,6 +881,35 @@ impl App {
                                 }
                             });
                             ui.label(muted("Cole no app, aba Assistir.", 12.5));
+                            if let Some(state) = &admission {
+                                ui.add_space(4.0);
+                                match state {
+                                    crate::relay::TransmitterState::Waiting => {
+                                        ui.label(muted(
+                                            "Aguardando o dono admitir esta tela — nada está sendo enviado.",
+                                            12.5,
+                                        ));
+                                    }
+                                    crate::relay::TransmitterState::RoomFull => {
+                                        ui.label(
+                                            RichText::new(
+                                                "A sala está cheia (4 transmissores). Esta tela não está sendo enviada.",
+                                            )
+                                            .size(12.5)
+                                            .color(warn()),
+                                        );
+                                        if ghost(ui, "Tentar de novo", 32.0).clicked() {
+                                            do_retry = true;
+                                        }
+                                    }
+                                    crate::relay::TransmitterState::Granted(_) => {
+                                        ui.label(muted(
+                                            "Admitido como transmissor desta sala.",
+                                            12.5,
+                                        ));
+                                    }
+                                }
+                            }
                         });
                         section(ui, "Quem pode entrar", "", |ui| self.access(ui));
                         section(
@@ -1024,6 +1079,9 @@ impl App {
                 );
             });
 
+        if do_retry && let Some(s) = self.sessions.get(self.cur) {
+            s.admission_retry();
+        }
         if do_stop {
             self.stop();
             ui.ctx().request_repaint();

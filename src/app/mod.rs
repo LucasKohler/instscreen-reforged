@@ -30,7 +30,10 @@ use crate::capture::{self, Source};
 use crate::config::{AppConfig, AudioChoice, RoomAcquisition, SourceChoice};
 use crate::gpu::Gpu;
 use crate::pipeline::Preset;
-use crate::relay::{Handler, PresenceKind, Relay, RelayConfig};
+use crate::relay::{
+    AdmissionDecision, AdmissionGrantRecord, Handler, OwnerAdmissionConfig, PresenceKind, Relay,
+    RelayConfig,
+};
 use crate::session::{Room, Session, SessionConfig};
 use crate::video::VideoView;
 use crate::viewer::{Phase, Watch};
@@ -136,6 +139,39 @@ pub(super) struct OwnerPresence {
     relay: Option<Relay>,
     relay_cfg: RelayConfig,
     config_path: std::path::PathBuf,
+    /// Owner signing key (hex) ensured at entry; every publisher rebuild
+    /// (rotation, broker change) arbitrates and signs with the same key.
+    signer_hex: String,
+}
+
+/// Admission authority config for an owner publisher of this profile:
+/// the persisted owner key and the grant snapshot the previous epoch
+/// wrote before emitting (missing snapshot = nothing outstanding).
+fn owner_authority_config(config_path: &std::path::Path, signer_hex: &str) -> OwnerAdmissionConfig {
+    let log = crate::config::admission_log_path(config_path);
+    // A snapshot that cannot prove the room empty (missing after
+    // initialization, corrupt, unreadable) seeds nothing but carries
+    // the maximum-validity quarantine floor — never an empty room.
+    // First creation (no local evidence yet) establishes the empty
+    // snapshot and the initialized flag before the publisher starts.
+    let (seeded, blocked_until) = crate::config::admission_seed_at(
+        config_path,
+        crate::platform::clock::now_secs(),
+        crate::relay::ADMISSION_TTL_SECS,
+        crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
+    );
+    let persist: crate::relay::AdmissionPersist =
+        Arc::new(move |records: &[AdmissionGrantRecord]| {
+            crate::config::save_admission_snapshot(&log, records)
+        });
+    OwnerAdmissionConfig {
+        signer: crate::relay::signing_key_from_hex(signer_hex),
+        seeded,
+        blocked_until,
+        persist: Some(persist),
+        ttl_secs: crate::relay::ADMISSION_TTL_SECS,
+        clock_margin_secs: crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
+    }
 }
 
 impl OwnerPresence {
@@ -156,13 +192,24 @@ impl OwnerPresence {
         if !acquisition.is_fixed() {
             return Ok(None);
         }
+        // Only the lease holder ensures (or adopts from disk) the owner
+        // signing key: a rival or ephemeral instance never touches it.
+        cfg.ensure_owner_signing_key_at(config_path)?;
+        let signer_hex = cfg.owner_signing_key.clone().unwrap_or_default();
         let room = acquisition.room.clone();
-        let relay = Relay::start_with_presence(relay_cfg.clone(), &room, PresenceKind::Online)?;
+        let authority = owner_authority_config(config_path, &signer_hex);
+        let relay = Relay::start_with_presence_admission(
+            relay_cfg.clone(),
+            &room,
+            PresenceKind::Online,
+            authority,
+        )?;
         Ok(Some(Self {
             acquisition,
             relay: Some(relay),
             relay_cfg,
             config_path: config_path.to_path_buf(),
+            signer_hex,
         }))
     }
 
@@ -175,13 +222,63 @@ impl OwnerPresence {
         self.acquisition.is_fixed()
     }
 
-    /// A capture session started successfully on the fixed pair: install its
-    /// handler first, only then announce `Live` (same instance/connection).
+    /// Preflight for a fixed-pair capture: takes (or re-checks) the
+    /// owner's own slot under the authority this publisher already runs.
+    /// A full room or a restart quarantine refuses BEFORE any session or
+    /// media starts, so the UI can say so and offer a fresh try.
+    pub(super) fn capture_preflight(&self) -> Result<(), String> {
+        let Some(relay) = &self.relay else {
+            return Err(
+                "A sala fixa está indisponível no momento. A transmissão não começou.".to_string(),
+            );
+        };
+        match relay.admit_capture() {
+            AdmissionDecision::Granted(_) => Ok(()),
+            AdmissionDecision::RoomFull => Err(
+                "A sala está cheia (4 transmissores). A transmissão não começou; tente de novo quando alguém sair."
+                    .to_string(),
+            ),
+            AdmissionDecision::Waiting => Err(
+                "A sala ainda está voltando de um reinício; tente de novo em instantes."
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// A capture session started successfully on the fixed pair: take the
+    /// owner's slot first (the publisher's media gate), install its
+    /// handler, and only then announce `Live` (same instance/connection).
+    /// Without a grant nothing is installed and the publisher stays
+    /// `Online` without answering media.
     pub(super) fn capture_started(&self, handler: Handler) {
-        if let Some(relay) = &self.relay {
+        if let Some(relay) = &self.relay
+            && matches!(relay.admit_capture(), AdmissionDecision::Granted(_))
+        {
             relay.set_handler(Some(handler));
             relay.presence().set_kind(PresenceKind::Live);
         }
+    }
+
+    /// `capture_started` wired to the session hub: a lost owner grant
+    /// (renewal refused / persistence failing) closes every peer of
+    /// the borrowed session through the lease callback, before the
+    /// arbiter may reuse the slot.
+    pub(super) fn capture_started_with_hub(&self, handler: Handler, hub: Arc<crate::rtc::Hub>) {
+        if let Some(relay) = &self.relay {
+            relay.set_on_media_lost(Arc::new(move || hub.close_all()));
+        }
+        self.capture_started(handler);
+    }
+
+    /// The publisher's media gate handle, wired into the fixed-pair
+    /// session's hub so its LAN HTTP route honors the same grant.
+    pub(super) fn media_gate(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.relay.as_ref().map(|relay| relay.media_gate_handle())
+    }
+
+    /// Signed invite of the current publisher (owner public key anchor).
+    pub(super) fn invite_link(&self, room: &Room) -> Option<String> {
+        self.relay.as_ref().map(|relay| relay.invite_link(room))
     }
 
     /// The capture stopped, failed or aborted: remove its handler and fall
@@ -189,7 +286,12 @@ impl OwnerPresence {
     /// capture this is a no-op (already `Online`, no revision advance).
     pub(super) fn capture_stopped(&self) {
         if let Some(relay) = &self.relay {
+            // Routes first (handler out, then the lease closes the
+            // session hub's peers), slot last: `release_capture`
+            // frees the owner's place only after local media stopped.
+            // The publisher keeps arbitrating `Online` afterwards.
             relay.set_handler(None);
+            relay.release_capture();
             relay.presence().set_kind(PresenceKind::Online);
         }
     }
@@ -202,11 +304,19 @@ impl OwnerPresence {
     pub(super) fn rotate(&mut self, cfg: &mut AppConfig) -> anyhow::Result<()> {
         self.acquisition.rotate_at(cfg, &self.config_path)?;
         let room = self.acquisition.room.clone();
+        // Retire the old publisher (its lease release writes the old
+        // room's final snapshot), then clear it: grants belonged to
+        // the revoked pair, so the new room starts empty (no quarantine).
         drop(self.relay.take());
-        self.relay = Some(Relay::start_with_presence(
+        let _ = crate::config::save_admission_snapshot(
+            &crate::config::admission_log_path(&self.config_path),
+            &[],
+        );
+        self.relay = Some(Relay::start_with_presence_admission(
             self.relay_cfg.clone(),
             &room,
             PresenceKind::Online,
+            owner_authority_config(&self.config_path, &self.signer_hex),
         )?);
         Ok(())
     }
@@ -238,10 +348,11 @@ impl OwnerPresence {
             drop(self.relay.take());
             let room = self.room().clone();
             self.relay_cfg = RelayConfig { brokers };
-            self.relay = Some(Relay::start_with_presence(
+            self.relay = Some(Relay::start_with_presence_admission(
                 self.relay_cfg.clone(),
                 &room,
                 PresenceKind::Online,
+                owner_authority_config(&self.config_path, &self.signer_hex),
             )?);
         }
         self.relay_connected()
@@ -326,6 +437,9 @@ pub struct App {
     pub(super) adding_focus: bool,
     pub(super) add_error: Option<String>,
     pub(super) watch_link: String,
+    /// Draft invite in the share screen's "transmitir para outra sala"
+    /// field: consumed by the next share start as a joiner seat.
+    pub(super) join_link_draft: String,
     pub(super) fullscreen: bool,
     pub(super) pip: bool,
     pub(super) show_stats: bool,
@@ -550,6 +664,7 @@ impl App {
             adding_focus: false,
             add_error: None,
             watch_link: watch_link.clone().unwrap_or_default(),
+            join_link_draft: String::new(),
             fullscreen: false,
             pip: false,
             show_stats: false,
@@ -739,8 +854,46 @@ impl App {
         self.start_source_now(source, intent);
     }
 
-    pub(super) fn start_source_now(&mut self, source: Source, intent: RoomIntent) {
+    /// Builds the joiner acquisition for the share screen's draft invite:
+    /// the linked room, its owner-key anchor and this installation's
+    /// transmitter identity key (ensured in the local config).
+    fn join_acquisition(&mut self) -> Result<RoomAcquisition, String> {
+        let link = self.join_link_draft.trim().to_string();
+        let (room, anchor) = crate::relay::parse_join_link(&link).map_err(|e| format!("{e:#}"))?;
+        let Some(config_path) = crate::config::path() else {
+            return Err(
+                "Não foi possível salvar a identidade deste transmissor. A transmissão não começou."
+                    .to_string(),
+            );
+        };
+        let identity_key_hex = self
+            .cfg
+            .ensure_transmitter_signing_key_at(&config_path)
+            .map_err(|e| {
+                format!(
+                    "Não foi possível salvar a identidade deste transmissor. A transmissão não começou. ({e:#})"
+                )
+            })?;
+        self.join_link_draft.clear();
+        Ok(RoomAcquisition::joining(
+            room,
+            anchor,
+            identity_key_hex,
+            link,
+        ))
+    }
+
+    pub(super) fn start_source_now(&mut self, source: Source, mut intent: RoomIntent) {
         self.error = None;
+        // A draft invite in the share screen turns this start into a
+        // joiner start: no fixed-room lease is taken and no media flows
+        // until the room owner's signed grant arrives.
+        if matches!(intent, RoomIntent::Resolve) && !self.join_link_draft.trim().is_empty() {
+            match self.join_acquisition() {
+                Ok(acquisition) => intent = RoomIntent::Exact(acquisition),
+                Err(e) => return self.error = Some(e),
+            }
+        }
         if self.gpu.is_none() {
             match Gpu::new() {
                 Ok(g) => self.gpu = Some(Arc::new(g)),
@@ -799,7 +952,24 @@ impl App {
         let (acquisition, room, via_owner) = match (intent, owner_room) {
             (_, Some(room)) => (None, room, true),
             (RoomIntent::Resolve, None) => match self.cfg.acquire_room_for_share() {
-                Ok(acquisition) => {
+                Ok(mut acquisition) => {
+                    // Fixed lease holder without an owner publisher: ensure
+                    // the persisted owner key so this session's own relay
+                    // arbitrates and signs the room.
+                    if acquisition.is_fixed()
+                        && let Some(p) = crate::config::path()
+                    {
+                        match self.cfg.ensure_owner_signing_key_at(&p) {
+                            Ok(_) => {
+                                if let Some(hex) = self.cfg.owner_signing_key.clone() {
+                                    acquisition.set_admission_signer_hex(hex);
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[admissão] chave do dono indisponível: {e:#}")
+                            }
+                        }
+                    }
                     let room = acquisition.room.clone();
                     (Some(acquisition), room, false)
                 }
@@ -840,6 +1010,21 @@ impl App {
         } else {
             None
         };
+        // The owner's own slot is taken before any capture starts: a full
+        // room (or restart quarantine) refuses here, with the session
+        // never begun and the start action free to try again.
+        if via_owner {
+            let preflight = match &self.owner {
+                Some(owner) => owner.capture_preflight(),
+                None => Err(
+                    "A sala fixa está indisponível no momento. A transmissão não começou."
+                        .to_string(),
+                ),
+            };
+            if let Err(msg) = preflight {
+                return self.error = Some(msg);
+            }
+        }
         let cfg = SessionConfig {
             source: source.clone(),
             preset: self.preset(),
@@ -860,11 +1045,24 @@ impl App {
         // after it comes up do we install its handler on the owner's
         // publisher (which flips the announcement to `Live`).
         let started = match owner_connected {
-            Some(connected) => Session::start_via_owner_relay(gpu, cfg, connected),
+            Some(connected) => {
+                let gate = self
+                    .owner
+                    .as_ref()
+                    .and_then(|owner| owner.media_gate())
+                    .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                Session::start_via_owner_relay(gpu, cfg, connected, gate)
+            }
             None => Session::start(gpu, cfg),
         };
         match started {
-            Ok(s) => {
+            Ok(mut s) => {
+                if via_owner
+                    && let Some(owner) = &self.owner
+                    && let Some(link) = owner.invite_link(&s.room)
+                {
+                    s.internet_link = Some(link);
+                }
                 eprintln!(
                     "[live] internet: {:?} lan: {:?}",
                     s.internet_link.as_deref().map(redact),
@@ -890,7 +1088,13 @@ impl App {
                 self.adding_share = false;
                 self.tab = Tab::Share;
                 if let (Some(owner), Some(handler)) = (&self.owner, handler) {
-                    owner.capture_started(handler);
+                    let hub = self
+                        .sessions
+                        .last()
+                        .expect("sessão recém-iniciada")
+                        .hub
+                        .clone();
+                    owner.capture_started_with_hub(handler, hub);
                 }
             }
             Err(e) => {
@@ -2027,6 +2231,82 @@ mod tests {
             retained_notice(&broker, &old_room.token).2,
             "o antigo continua retirado"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_capture_preflight_refuses_full_room_and_recovers_after_exit() {
+        // Com quatro transmissores admitidos pelo publisher Online do dono,
+        // a captura do dono não abre mídia: o preflight recusa como sala
+        // cheia, o publisher segue Online (nunca Live) e, com uma saída,
+        // uma nova tentativa concede e só então anuncia Live.
+        let room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("owner-room-full", &room);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        let link = owner.invite_link(&room).expect("convite do dono");
+        let (joined_room, anchor) =
+            crate::relay::parse_join_link(&link).expect("convite assinado do dono");
+        assert_eq!(&joined_room, &room);
+        let mut clients: Vec<std::sync::Arc<crate::relay::TransmitterClient>> = Vec::new();
+        for _ in 0..4 {
+            let identity_key = std::sync::Arc::new(crate::relay::new_signing_key());
+            let client =
+                crate::relay::TransmitterClient::start(crate::relay::TransmitterClientConfig {
+                    brokers: vec![broker.url()],
+                    room: room.clone(),
+                    owner_pubhex: anchor.clone(),
+                    identity_key,
+                    sources: vec![crate::relay::TransmitterSource::Screen],
+                    on_granted: std::sync::Arc::new(|| {}),
+                    on_lost: std::sync::Arc::new(|| {}),
+                    request_retry: std::time::Duration::from_millis(250),
+                });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !matches!(client.state(), crate::relay::TransmitterState::Granted(_)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "admissão do transmissor"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            clients.push(client);
+        }
+        let refusal = owner
+            .capture_preflight()
+            .expect_err("sala cheia recusa a captura do dono");
+        assert!(
+            refusal.contains("cheia"),
+            "recusa nomeia a sala cheia: {refusal}"
+        );
+        owner.capture_started(capture_handler());
+        assert_eq!(
+            retained_notice(&broker, &room.token).0.kind,
+            PresenceKind::Online,
+            "sem concessão a presença segue Online, nunca Live"
+        );
+        // Uma saída libera a vaga: nova tentativa do dono concede.
+        drop(clients.remove(0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match owner.capture_preflight() {
+                Ok(()) => break,
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "nova tentativa aguarda a vaga"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &room.token, PresenceKind::Live);
+        owner.capture_stopped();
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -172,6 +172,11 @@ struct Peer {
     info: Arc<Mutex<PeerInfo>>,
     queued_video: Arc<AtomicUsize>,
     needs_kf: Arc<AtomicBool>,
+    /// Set by `close_all`/`kick` BEFORE the `Msg::Close` is enqueued:
+    /// the peer loop checks it before emitting and drops every media
+    /// item already queued ahead of the Close, so release stops
+    /// emission immediately instead of draining the backlog first.
+    closed: Arc<AtomicBool>,
     /// Per-viewer layer selection (BWE policy), shared between the hub's
     /// routing (`send_video_layer`) and the peer thread feeding it BWE
     /// samples. One selector per peer: a congested viewer demotes alone.
@@ -1932,6 +1937,16 @@ pub struct Hub {
     allowed: Mutex<Vec<String>>,
     /// Names knocking (and when they last asked): their viewer asks again every few seconds.
     pending: Mutex<Vec<(String, Instant)>>,
+    /// Media-admission gate shared with whoever arbitrates this hub's
+    /// transmitter slot (owner/self lease or remote grant client):
+    /// offers are only admitted while it is open, checked both at
+    /// reservation and again at insertion under the peers lock, so an
+    /// offer that entered before the grant was lost cannot register a
+    /// peer after `close_all`. Leaf lock (`peers` -> `reservations`
+    /// -> `media_gate`), held only to clone the `Arc`. Open by default
+    /// (legacy/plain hubs); sessions wire their admission gate in
+    /// before any listener starts.
+    media_gate: Mutex<Arc<AtomicBool>>,
     next_id: AtomicU64,
     pub max_peers: Mutex<usize>,
     /// Upload budget in kbps (0 = unknown, rely on BWE only).
@@ -2038,6 +2053,7 @@ impl Hub {
             private: Default::default(),
             allowed: Mutex::new(Vec::new()),
             pending: Mutex::new(Vec::new()),
+            media_gate: Mutex::new(Arc::new(AtomicBool::new(true))),
             next_id: AtomicU64::new(1),
             max_peers: Mutex::new(max_peers),
             upload_kbps: Mutex::new(upload_kbps),
@@ -2063,6 +2079,26 @@ impl Hub {
 
     pub fn len(&self) -> usize {
         self.peer_count.load(Relaxed)
+    }
+
+    /// Wires the shared media-admission gate: while the atomic is
+    /// closed this hub admits no offer on any route (LAN HTTP, MQTT
+    /// relay, joiner publisher) and `close_all` also drops every
+    /// in-flight reservation, so admission and loss serialize on the
+    /// peers lock.
+    pub fn set_media_gate(&self, gate: Arc<AtomicBool>) {
+        *self.media_gate.lock().unwrap() = gate;
+    }
+
+    /// The current media gate handle (the same atomic the admission
+    /// owner flips when the grant is won/lost).
+    pub fn media_gate_handle(&self) -> Arc<AtomicBool> {
+        self.media_gate.lock().unwrap().clone()
+    }
+
+    /// Whether offers may be admitted right now (grant currently held).
+    pub fn media_open(&self) -> bool {
+        self.media_gate_handle().load(Relaxed)
     }
 
     /// Registers an admitted peer as still-connecting for first-image
@@ -2233,6 +2269,13 @@ impl Hub {
             return Err("Admissão sem reserva orçamentária recusada.".into());
         };
         let reserved = reservations.remove(pos);
+        // Revalidated under the peers+reservations locks, atomically
+        // with the conversion: a grant lost (gate closed) or a
+        // `close_all` that cleared reservations while STUN/SDP was in
+        // flight can never leave this peer registered afterwards.
+        if !self.media_open() {
+            return Err("A transmissão não está admitida no momento.".into());
+        }
         let rates = Self::rates_from_slice(&self.layers.lock().unwrap());
         let nominal = Self::rates_from_slice(&self.nominal_layers.lock().unwrap());
         let upload = *self.upload_kbps.lock().unwrap();
@@ -2678,6 +2721,7 @@ impl Hub {
                 let keep = info.id != id;
                 if !keep {
                     kicked.push(info.name.clone());
+                    p.closed.store(true, Relaxed);
                     let _ = p.tx.send(Msg::Close);
                 }
                 keep
@@ -2752,8 +2796,19 @@ impl Hub {
     pub fn close_all(&self) {
         let mut peers = self.peers.lock().unwrap();
         for p in peers.drain(..) {
+            // Flag first, Close second: media already queued ahead of
+            // the Close in this peer's channel is dropped by the loop
+            // (closed check on the emission path), never emitted.
+            p.closed.store(true, Relaxed);
             let _ = p.tx.send(Msg::Close);
         }
+        // In-flight admissions die here too: clearing every
+        // reservation under the same peers lock means an offer that
+        // reserved before the close finds no reservation at insertion
+        // (`insert_peer_reserved` refuses unreserved peers) and can
+        // never register after the close. Lock order peers ->
+        // reservations, as everywhere in the hub.
+        self.reservations.lock().unwrap().clear();
         self.peer_count.store(0, Relaxed);
     }
 
@@ -2796,9 +2851,19 @@ impl Hub {
         if self.peer_count.load(Relaxed) == 0 {
             return;
         }
+        // Deadline/release on the send path itself: with the media
+        // gate closed (grant lost or expiring) no AU reaches any
+        // active peer, even in the window before `close_all` drains
+        // them. New offers are refused at the same gate.
+        if !self.media_open() {
+            return;
+        }
         let decodable = keyframe && has_idr(&data) && has_sps(&data) && has_pps(&data);
         let mut peers = self.peers.lock().unwrap();
         peers.retain(|p| {
+            if p.closed.load(Relaxed) {
+                return false;
+            }
             let mut sel = p.layer_sel.lock().unwrap();
             sel.observe_producer(layer, producer);
             if !sel.would_admit(layer, producer, decodable) {
@@ -2859,13 +2924,18 @@ impl Hub {
         if self.peer_count.load(Relaxed) == 0 {
             return;
         }
+        if !self.media_open() {
+            return;
+        }
         let mut peers = self.peers.lock().unwrap();
         if peers.is_empty() {
             self.peer_count.store(0, Relaxed);
             return;
         }
         let data: Arc<[u8]> = Arc::from(data);
-        peers.retain(|p| p.tx.send(Msg::Audio(data.clone(), rtp_time)).is_ok());
+        peers.retain(|p| {
+            !p.closed.load(Relaxed) && p.tx.send(Msg::Audio(data.clone(), rtp_time)).is_ok()
+        });
         self.peer_count.store(peers.len(), Relaxed);
     }
 
@@ -2890,6 +2960,11 @@ impl Hub {
         let (mut guard, id, reserved_layer, _reserved_kbps) = {
             let peers = self.peers.lock().unwrap();
             let mut reservations = self.reservations.lock().unwrap();
+            // No grant, no media: refused at reservation (and again at
+            // insertion) before any socket/SDP work, on every route.
+            if !self.media_open() {
+                bail!("A transmissão não está admitida no momento.");
+            }
             let rates = Self::rates_from_slice(&self.layers.lock().unwrap());
             let nominal = Self::rates_from_slice(&self.nominal_layers.lock().unwrap());
             let active = peers.len() + reservations.len();
@@ -2960,6 +3035,7 @@ impl Hub {
         }));
         let queued_video = Arc::new(AtomicUsize::new(0));
         let needs_kf = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
         // The peer's selector-clock origin: stamped once here on
         // the `Peer` (hub routing commits read it) and handed to
         // the peer thread below (its loop reads elapsed ms from
@@ -2990,6 +3066,7 @@ impl Hub {
                 info: info.clone(),
                 queued_video: queued_video.clone(),
                 needs_kf: needs_kf.clone(),
+                closed: closed.clone(),
                 layer_sel: layer_sel.clone(),
                 started,
             },
@@ -3028,6 +3105,7 @@ impl Hub {
                     qpc,
                     queued_video,
                     needs_kf,
+                    closed,
                     id,
                     hub_peer,
                     layer_sel,
@@ -3751,6 +3829,7 @@ fn run_peer(
     qpc: QpcClock,
     queued_video: Arc<AtomicUsize>,
     needs_kf: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     peer_id: u64,
     hub: Weak<Hub>,
     layer_sel: Arc<Mutex<LayerSelector>>,
@@ -3806,6 +3885,26 @@ fn run_peer(
     // which otherwise stalls ICE connectivity checks for the full 1 s stats interval).
     rtc.handle_input(Input::Timeout(started))?;
     loop {
+        // Release wins over queued media: `close_all`/`kick` set this
+        // flag before enqueueing `Msg::Close`, so a peer that wakes
+        // with a backlog disconnects here instead of first draining
+        // (and emitting) whatever sits ahead of the Close. The flush
+        // below is the same disconnect path as the Close arm.
+        if closed.load(Relaxed) {
+            rtc.disconnect();
+            while let Ok(out) = rtc.poll_output() {
+                match out {
+                    Output::Transmit(t) => {
+                        if let Some((_, s)) = sock_map.iter().find(|(a, _)| *a == t.source) {
+                            let _ = s.send_to(&t.contents, t.destination);
+                        }
+                    }
+                    Output::Timeout(_) => break,
+                    Output::Event(_) => {}
+                }
+            }
+            return Ok(());
+        }
         let timeout = loop {
             match rtc.poll_output()? {
                 Output::Timeout(t) => break t,
@@ -4192,7 +4291,7 @@ fn run_peer(
                                     contents,
                                 },
                             );
-                            if rtc.accepts(&input) {
+                            if !closed.load(Relaxed) && rtc.accepts(&input) {
                                 rtc.handle_input(input)?;
                             }
                         }
@@ -4213,7 +4312,8 @@ fn run_peer(
                         // an observed incompatible SPS and reports only
                         // changes, so identical incompatible SPSs do not
                         // re-log (or re-arm recovery) here.
-                        if connected
+                        if !closed.load(Relaxed)
+                            && connected
                             && let Some(mid) = video_mid
                             && video_sps.observe_au(&mut rtc, mid, &data, keyframe)
                         {
@@ -4241,9 +4341,12 @@ fn run_peer(
                                 }
                             }
                         }
-                        if let (true, Some(mid), Some((pt, _))) =
-                            (connected, video_mid, video_sps.locked())
-                        {
+                        if let (true, true, Some(mid), Some((pt, _))) = (
+                            !closed.load(Relaxed),
+                            connected,
+                            video_mid,
+                            video_sps.locked(),
+                        ) {
                             // Guard against SendQueue bufferbloat: str0m's SendQueue is unbounded,
                             // so if unsent packets exceed 100 ms or 180 KB, shed every video AU
                             // (keyframes included, see `shed_video_frame`) and pass the next
@@ -4286,7 +4389,11 @@ fn run_peer(
                                     recovery.anchor(started.elapsed().as_millis() as u64);
                                 }
                             }
-                        } else if connected && video_mid.is_some() && video_sps.is_awaiting() {
+                        } else if !closed.load(Relaxed)
+                            && connected
+                            && video_mid.is_some()
+                            && video_sps.is_awaiting()
+                        {
                             // No SPS-bearing AU yet (the first SDP preceded
                             // the first frames): pre-IDR frames are
                             // undecodable for this peer anyway; ask for IDR.
@@ -4297,7 +4404,8 @@ fn run_peer(
                         }
                     }
                     Msg::Audio(data, rtp_time) => {
-                        if let (true, Some((mid, pt))) = (connected, audio)
+                        if let (true, true, Some((mid, pt))) =
+                            (!closed.load(Relaxed), connected, audio)
                             && let Some(w) = rtc.writer(mid)
                         {
                             sent_bytes += data.len() as u64;
@@ -6822,6 +6930,7 @@ mod tests {
             info: info.clone(),
             queued_video: queued_video.clone(),
             needs_kf: needs_kf.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
             layer_sel: Arc::new(Mutex::new(sel)),
             started: Instant::now(),
         });
@@ -6845,6 +6954,7 @@ mod tests {
                 info: info.clone(),
                 queued_video: Arc::new(AtomicUsize::new(0)),
                 needs_kf: Arc::new(AtomicBool::new(false)),
+                closed: Arc::new(AtomicBool::new(false)),
                 layer_sel: Arc::new(Mutex::new(sel)),
                 started: Instant::now(),
             },
@@ -7294,6 +7404,7 @@ mod tests {
             info: info.clone(),
             queued_video: Arc::new(AtomicUsize::new(0)),
             needs_kf: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
             layer_sel: Arc::new(Mutex::new(LayerSelector::new(both_rates()))),
             started: Instant::now(),
         };
@@ -7702,6 +7813,99 @@ mod tests {
             "primeiro pedido coalesce na camada final (baixa), sem esperar a alta"
         );
         assert_eq!(hub.initial_request(3, Layer::Low), Initial::Done);
+    }
+
+    /// Regressão (bloqueador 3): com o gate de mídia fechado a oferta
+    /// é recusada na reserva; uma oferta que reservou e terminou
+    /// depois de `close_all` (que limpa as reservas sob o mesmo lock)
+    /// nunca registra peer vivo; gate fechado na inserção também
+    /// recusa — admissão e fechamento serializam no lock de peers.
+    #[test]
+    fn closed_gate_and_close_all_never_leave_peer_alive_from_inflight_offer() {
+        let hub = Hub::new(9_000, 20_000, 5, Arc::new(|| {}));
+        hub.set_media_gate(Arc::new(AtomicBool::new(false)));
+        let err = hub
+            .accept_offer("not-json", "Convidado", OfferRoute::LanHttp)
+            .unwrap_err();
+        assert!(err.to_string().contains("admitida"), "{err}");
+        assert!(hub.reservations.lock().unwrap().is_empty());
+        assert!(hub.peers().is_empty());
+        // Gate reabre: reserva em voo e `close_all` no meio — a
+        // inserção tardia encontra a reserva limpa e é recusada.
+        hub.set_media_gate(Arc::new(AtomicBool::new(true)));
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 7,
+            layer: Layer::High,
+            kbps: 9_000,
+        });
+        hub.close_all();
+        assert!(
+            hub.reservations.lock().unwrap().is_empty(),
+            "close limpa reservas"
+        );
+        let (peer, _rx, _info) = bare_peer(7, LayerSelector::new_on(both_rates(), Layer::High));
+        let err = hub.insert_peer_reserved(peer, 7).unwrap_err();
+        assert!(err.contains("reserva"), "{err}");
+        assert!(hub.peers().is_empty(), "nenhum peer vivo após o close");
+        // Reserva nova com o gate fechado na inserção: recusada também.
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 8,
+            layer: Layer::High,
+            kbps: 9_000,
+        });
+        hub.set_media_gate(Arc::new(AtomicBool::new(false)));
+        let (peer, _rx, _info) = bare_peer(8, LayerSelector::new_on(both_rates(), Layer::High));
+        let err = hub.insert_peer_reserved(peer, 8).unwrap_err();
+        assert!(err.contains("admitida"), "{err}");
+        assert!(hub.peers().is_empty());
+    }
+
+    /// Gate fechado no caminho de envio: peer ativo não recebe AU nem
+    /// áudio enquanto a concessão não vale; `close_all` marca o peer
+    /// fechado ANTES do `Msg::Close` para o loop descartar o que já
+    /// estava enfileirado à frente dele, em vez de emitir a fila.
+    #[test]
+    fn closed_gate_blocks_send_path_and_close_all_flags_queued_media() {
+        let hub = Hub::new(9_000, 20_000, 5, Arc::new(|| {}));
+        let gate = Arc::new(AtomicBool::new(false));
+        hub.set_media_gate(gate.clone());
+        let (rx, _q, _kf, _info) =
+            fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        hub.send_video_layer(au_bytes(71, true), 100, true, Layer::High, 0);
+        hub.send_audio(&[1, 2, 3], 0);
+        assert!(
+            drain_video(&rx).is_empty(),
+            "gate fechado não enfileira vídeo para peer ativo"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "gate fechado não enfileira áudio para peer ativo"
+        );
+        // Gate aberto: o mesmo envio volta a fluir.
+        gate.store(true, Relaxed);
+        let queued = au_bytes(73, true);
+        hub.send_video_layer(queued.clone(), 100, true, Layer::High, 0);
+        assert_eq!(drain_video(&rx), vec![queued.to_vec()]);
+        // Um AU enfileirado e ainda não drenado + close_all: a flag
+        // fechada é o que manda o loop descartá-lo.
+        let pending = au_bytes(74, true);
+        hub.send_video_layer(pending, 100, true, Layer::High, 0);
+        let closed = hub.peers.lock().unwrap()[0].closed.clone();
+        hub.close_all();
+        assert!(closed.load(Relaxed), "close_all marca o peer fechado");
+        assert!(hub.peers().is_empty());
+        hub.send_video_layer(au_bytes(75, true), 100, true, Layer::High, 0);
+        let mut saw_close = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, Msg::Close) {
+                saw_close = true;
+            }
+        }
+        assert!(saw_close, "Msg::Close enfileirado após a flag");
+        assert!(
+            rx.try_recv().is_err(),
+            "nenhum envio novo entra depois do close_all"
+        );
     }
 
     /// Oferta que falha cedo (SDP inválido) libera vaga, coorte e

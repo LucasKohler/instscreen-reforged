@@ -32,3 +32,7 @@
 2026-12-11 | revisão cruzada caminho nativo | revisão | ok (dois gates antes da revisão) | achado de áudio corrigido, nenhum achado na rodada 2 | 2 | agy ctx_6a80bd3f4c86 | Codex
 2026-12-11 | revisão cruzada distribuição | revisão | ok (dois gates antes da revisão) | dois achados corrigidos, nenhum achado na rodada 2 | 2 | agy ctx_99b97dad23c0 | Codex
 2026-12-11 | 3.1 aceite nativo | aceita | ok (tela, webcam e Opus no Windows) | aceite presencial Linux dispensado por Lucas para tarefas deste tipo | 1 | task_c56669302149 | Codex
+2026-12-14 | 1.2 admissão — tentativa 1 | rejeitada | não rodou (gate interrompido por defeitos de lógica) | Captura do dono pode ultrapassar o prazo, HTTP do CLI contorna a concessão e release atrasado dispensa tentativa nova. | 1 | pi ctx_3d9ce453d78a | codex
+2026-12-14 | 1.2 admissão — tentativa 2 | rejeitada | falhou | just verify Linux: 521 passaram, teste de renovação do dono falhou com 3 vagas em vez de 4; deadline do cliente ainda depende de I/O bloqueante. | 2 | pi ctx_2fc22ee81147 | codex
+2026-12-14 | 1.1 testes de admissão | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 1 | pi ctx_e6fa49164678 | codex
+2026-12-14 | 1.2 presença e admissão | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 3 | pi ctx_ad5861a23d64 | codex

@@ -343,6 +343,15 @@ pub struct Session {
     control: Option<JoinHandle<()>>,
     http: Option<crate::signal::HttpServer>,
     relay: Option<crate::signal::Relay>,
+    /// Transmitter admission client when this session joined somebody
+    /// else's room: media routes stay closed until its signed grant, and
+    /// its callbacks stop the hub the moment the grant is lost.
+    admission: Option<Arc<crate::relay::TransmitterClient>>,
+    /// Local owner self-lease when there is no relay to arbitrate
+    /// (explicit `--no-internet`, or a relay that failed to start):
+    /// the same authority/gate rules as the internet path, over the
+    /// room's local snapshot when the fixed lease is held.
+    local_lease: Option<Arc<crate::relay::CaptureLease>>,
     /// Broker-connection status of the caller-owned relay this session
     /// borrows (`start_via_owner_relay`); `None` when the session owns its
     /// relay above. Keeps `relay_status` truthful for shared publishers.
@@ -360,7 +369,7 @@ pub struct Session {
 
 impl Session {
     pub fn start(gpu: Arc<Gpu>, cfg: SessionConfig) -> Result<Self> {
-        Self::start_inner(gpu, cfg, None)
+        Self::start_inner(gpu, cfg, None, None)
     }
 
     /// Start for a session whose room publisher is owned by the caller (the
@@ -368,19 +377,24 @@ impl Session {
     /// handler installed here — the caller installs its handler on the
     /// owner's relay after this succeeds and removes it when the session
     /// ends. The internet link still comes from `cfg.relay`, and broker
-    /// status is read from the owner's shared `relay_connected`.
+    /// status is read from the owner's shared `relay_connected`. The
+    /// owner's media gate handle is wired into this session's hub
+    /// before the LAN listener starts, so HTTP obeys the same grant
+    /// as the relay route.
     pub(crate) fn start_via_owner_relay(
         gpu: Arc<Gpu>,
         cfg: SessionConfig,
         relay_connected: Arc<Mutex<Vec<bool>>>,
+        owner_media_gate: Arc<AtomicBool>,
     ) -> Result<Self> {
-        Self::start_inner(gpu, cfg, Some(relay_connected))
+        Self::start_inner(gpu, cfg, Some(relay_connected), Some(owner_media_gate))
     }
 
     fn start_inner(
         gpu: Arc<Gpu>,
         cfg: SessionConfig,
         owner_connected: Option<Arc<Mutex<Vec<bool>>>>,
+        owner_media_gate: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         let timer = crate::prio::HighResTimer::acquire();
         // Every effective layer's encoder (set once the pipeline is up, as
@@ -478,24 +492,165 @@ impl Session {
         };
 
         let room = cfg.room.clone();
-        let http =
-            crate::signal::HttpServer::start(cfg.http_port, hub.clone(), room.token.clone())?;
-        let lan_links = http.lan_links(&room.token);
-        let (relay, internet_link) = match &cfg.relay {
-            Some(rc) if owner_connected.is_some() => (None, Some(rc.link(&room))),
-            Some(rc) => match crate::signal::Relay::start(rc.clone(), &room, {
-                let (hub, token) = (hub.clone(), room.token.clone());
-                Arc::new(move |body: &str| {
-                    crate::signal::handle_offer(&hub, &token, body, crate::rtc::OfferRoute::Mqtt)
-                })
-            }) {
-                Ok(r) => (Some(r), Some(rc.link(&room))),
+        // A session joining another owner's room starts with every media
+        // route closed: no LAN listener, and its relay handler answers
+        // nothing until the signed grant flips the hub gate. Capture and
+        // the local preview still run; nothing leaves the machine. The
+        // gate is wired into the hub BEFORE any listener (relay or
+        // HTTP) exists, so every route — LAN included — obeys the same
+        // grant for the capture's whole life.
+        let join_seat = cfg
+            .room_acquisition
+            .as_ref()
+            .and_then(|a| a.join_seat().cloned());
+        let relay_brokers = cfg
+            .relay
+            .as_ref()
+            .map(|r| r.brokers.clone())
+            .unwrap_or_default();
+        if join_seat.is_some() {
+            hub.set_media_gate(Arc::new(AtomicBool::new(false)));
+        } else if let Some(gate) = &owner_media_gate {
+            hub.set_media_gate(gate.clone());
+        }
+        let joiner_identity_key = join_seat.as_ref().map(|seat| {
+            crate::relay::signing_key_from_hex(&seat.identity_key_hex)
+                .unwrap_or_else(crate::relay::new_signing_key)
+        });
+        let (relay, internet_link, local_lease) = match &cfg.relay {
+            Some(rc) if owner_connected.is_some() => (None, Some(rc.link(&room)), None),
+            Some(rc) if join_seat.is_some() => {
+                let identity = joiner_identity_key
+                    .as_ref()
+                    .map(crate::relay::pubkey_hex)
+                    .unwrap_or_default();
+                let (hub2, token) = (hub.clone(), room.token.clone());
+                let handler: crate::relay::Handler = Arc::new(move |body: &str| {
+                    if hub2.media_open() {
+                        crate::signal::handle_offer(
+                            &hub2,
+                            &token,
+                            body,
+                            crate::rtc::OfferRoute::Mqtt,
+                        )
+                    } else {
+                        (
+                            200,
+                            "{\"wait\":\"Aguardando admissão do dono da sala…\"}".into(),
+                        )
+                    }
+                });
+                match crate::signal::Relay::start_joiner(rc.clone(), &room, handler, &identity) {
+                    Ok(r) => (
+                        Some(r),
+                        join_seat.as_ref().map(|seat| seat.link.clone()),
+                        None,
+                    ),
+                    Err(e) => {
+                        eprintln!("[relay] indisponível: {e:#}");
+                        (None, join_seat.as_ref().map(|seat| seat.link.clone()), None)
+                    }
+                }
+            }
+            Some(rc) => match crate::signal::Relay::start_with_admission(
+                rc.clone(),
+                &room,
+                {
+                    let (hub, token) = (hub.clone(), room.token.clone());
+                    Arc::new(move |body: &str| {
+                        crate::signal::handle_offer(
+                            &hub,
+                            &token,
+                            body,
+                            crate::rtc::OfferRoute::Mqtt,
+                        )
+                    })
+                },
+                owner_authority_config(cfg.room_acquisition.as_ref()),
+            ) {
+                Ok(r) => {
+                    // Same gate atomic drives the hub (LAN HTTP and
+                    // in-flight insertions) and the relay route; a
+                    // lost self grant closes every peer at once.
+                    hub.set_media_gate(r.media_gate_handle());
+                    let lost_hub = hub.clone();
+                    r.set_on_media_lost(Arc::new(move || lost_hub.close_all()));
+                    let link = r.invite_link(&room);
+                    (Some(r), Some(link), None)
+                }
                 Err(e) => {
                     eprintln!("[relay] indisponível: {e:#}");
-                    (None, None)
+                    (
+                        None,
+                        None,
+                        Some(local_owner_lease(
+                            &hub,
+                            &room,
+                            cfg.room_acquisition.as_ref(),
+                        )),
+                    )
                 }
             },
-            None => (None, None),
+            None if join_seat.is_some() => (None, None, None),
+            None => (
+                None,
+                None,
+                Some(local_owner_lease(
+                    &hub,
+                    &room,
+                    cfg.room_acquisition.as_ref(),
+                )),
+            ),
+        };
+        let (http, lan_links) = match &join_seat {
+            Some(_) => (None, Vec::new()),
+            None => {
+                let server = crate::signal::HttpServer::start(
+                    cfg.http_port,
+                    hub.clone(),
+                    room.token.clone(),
+                )?;
+                let links = server.lan_links(&room.token);
+                (Some(server), links)
+            }
+        };
+
+        // Joiner admission runs beside the session: verified signed grants
+        // open the handler gate locally, and any loss (expiry, refused
+        // renewal, rotated attempt, every broker gone) closes it and stops
+        // every connected peer's media at once. The hub gate IS the
+        // client's own gate atomic: it flips at the anchored
+        // conservative deadline even while the manager thread is
+        // blocked in broker I/O, and the hub's send path plus offer
+        // admission both obey it; `on_lost` then closes the peers
+        // (dropping media already queued for them).
+        let admission = match &join_seat {
+            Some(seat) => {
+                let identity_key = joiner_identity_key
+                    .clone()
+                    .unwrap_or_else(crate::relay::new_signing_key);
+                let lost_hub = hub.clone();
+                let on_lost: crate::relay::AdmissionCallback =
+                    Arc::new(move || lost_hub.close_all());
+                let client =
+                    crate::relay::TransmitterClient::start(crate::relay::TransmitterClientConfig {
+                        brokers: relay_brokers.clone(),
+                        room: room.clone(),
+                        owner_pubhex: seat.owner_pubhex.clone(),
+                        identity_key: Arc::new(identity_key),
+                        sources: vec![if matches!(cfg.source, Source::Webcam { .. }) {
+                            crate::relay::TransmitterSource::Webcam
+                        } else {
+                            crate::relay::TransmitterSource::Screen
+                        }],
+                        on_granted: Arc::new(|| {}),
+                        on_lost,
+                        request_retry: Duration::from_secs(5),
+                    });
+                hub.set_media_gate(client.media_gate_handle());
+                Some(client)
+            }
+            None => None,
         };
 
         let pipeline = Arc::new(Mutex::new(Some(pipeline)));
@@ -744,8 +899,10 @@ impl Session {
             stop_signal,
             end_reason,
             control: Some(control),
-            http: Some(http),
+            http,
             relay,
+            admission,
+            local_lease,
             relay_connected: owner_connected,
             audio,
             pipeline,
@@ -862,6 +1019,98 @@ impl Session {
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Relaxed)
     }
+
+    /// Admission state of a session that joined somebody else's room
+    /// (`None` for owner/ephemeral sessions, which arbitrate locally).
+    pub(crate) fn admission_state(&self) -> Option<crate::relay::TransmitterState> {
+        self.admission.as_ref().map(|client| client.state())
+    }
+
+    /// Starts a fresh admission attempt after a signed room full (or a
+    /// lost grant): the previous attempt stops counting immediately.
+    pub(crate) fn admission_retry(&self) -> bool {
+        match &self.admission {
+            Some(client) => {
+                client.retry();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Admission authority for a session-owned relay: the fixed room's
+/// persisted owner key and grant snapshot when this session holds the
+/// lease, an in-memory authority for ephemeral rooms. The snapshot is
+/// re-read here so every start seeds exactly what the previous epoch
+/// persisted before emitting.
+/// Local owner authority for a session with no relay to arbitrate
+/// (explicit `--no-internet` CLI/GUI shares, or a relay that failed
+/// to start): an independent epoch over the same local authority
+/// rules — the fixed room's signer, seeded snapshot and persist
+/// writer when this session holds the lease — self-admitting the
+/// capture under the four-slot cap. The hub gate opens only with the
+/// self grant, and a lost renewal closes every peer before the slot
+/// could be reused.
+fn local_owner_lease(
+    hub: &Arc<Hub>,
+    room: &Room,
+    acquisition: Option<&crate::config::RoomAcquisition>,
+) -> Arc<crate::relay::CaptureLease> {
+    let epoch = crate::relay::new_presence_instance();
+    let authority = Arc::new(crate::relay::OwnerAdmission::new(
+        &room.id,
+        epoch,
+        owner_authority_config(acquisition),
+        crate::platform::clock::now_secs(),
+    ));
+    let lease = crate::relay::CaptureLease::start(authority, Arc::new(AtomicBool::new(false)));
+    hub.set_media_gate(lease.gate());
+    let lost_hub = hub.clone();
+    lease.set_on_lost(Arc::new(move || lost_hub.close_all()));
+    // The capture is already running: retry through quarantine/full
+    // in the background with the gate closed meanwhile.
+    lease.admit_self_retry("dono-captura", crate::relay::TransmitterSource::Screen);
+    lease
+}
+
+fn owner_authority_config(
+    acquisition: Option<&crate::config::RoomAcquisition>,
+) -> crate::relay::OwnerAdmissionConfig {
+    let signer = acquisition
+        .and_then(|a| a.admission_signer_hex())
+        .and_then(crate::relay::signing_key_from_hex);
+    // A snapshot that cannot prove the room empty (missing after
+    // initialization, corrupt, unreadable) seeds nothing but carries
+    // the maximum-validity quarantine floor — never an empty room.
+    let (seeded, blocked_until, persist) = match acquisition {
+        Some(a) if a.is_fixed() => match crate::config::path() {
+            Some(p) => {
+                let log = crate::config::admission_log_path(&p);
+                let (seeded, blocked_until) = crate::config::admission_seed_at(
+                    &p,
+                    crate::platform::clock::now_secs(),
+                    crate::relay::ADMISSION_TTL_SECS,
+                    crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
+                );
+                let persist: crate::relay::AdmissionPersist =
+                    Arc::new(move |records: &[crate::relay::AdmissionGrantRecord]| {
+                        crate::config::save_admission_snapshot(&log, records)
+                    });
+                (seeded, blocked_until, Some(persist))
+            }
+            None => (Vec::new(), 0, None),
+        },
+        _ => (Vec::new(), 0, None),
+    };
+    crate::relay::OwnerAdmissionConfig {
+        signer,
+        seeded,
+        blocked_until,
+        persist,
+        ttl_secs: crate::relay::ADMISSION_TTL_SECS,
+        clock_margin_secs: crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -920,9 +1169,21 @@ impl Drop for Session {
             cv.notify_all();
         }
         self.set_preview(false);
-        self.relay.take();
-        self.http.take();
+        // Close locally BEFORE any slot is freed: gate shut (every
+        // route refuses new offers at reservation/insertion), peers
+        // closed, LAN/relay listeners down — only then do the
+        // admission client / leases publish their releases (joiner
+        // client over its own broker connections; owner lease inside
+        // the relay drop), so media is already stopped when the
+        // arbiter may reuse the place.
+        self.hub.media_gate_handle().store(false, Relaxed);
         self.hub.close_all();
+        self.http.take();
+        self.relay.take();
+        if let Some(lease) = self.local_lease.take() {
+            lease.release();
+        }
+        self.admission.take();
         self.audio.take();
         if let Some(c) = self.control.take() {
             let _ = c.join();
@@ -1319,5 +1580,77 @@ mod room_rotation_tests {
             weaks.iter().all(|w| w.upgrade().is_none()),
             "ciclo Hub<->encoders reteria os dois encoders"
         );
+    }
+
+    // Etapa 3 (1.1), lado da sessão local do transmissor: reiniciar a
+    // própria sessão e abrir a segunda fonte sob a mesma identidade não
+    // tomam vaga nova — a identidade já admitida reusa a sua vaga mesmo
+    // com a sala cheia (o seam de admissão em si está fixado em relay.rs).
+    #[test]
+    fn restarted_local_session_and_second_source_reuse_the_identity_slot() {
+        use crate::relay::{
+            AdmissionDecision, AdmissionRequest, TransmitterArbiter, TransmitterSource,
+        };
+        let mut arbiter = TransmitterArbiter::new("dono-epoch-100");
+        let identity = "transmissor-desta-sessao";
+        let ask = |arbiter: &mut TransmitterArbiter, attempt: &str, source: TransmitterSource| {
+            arbiter.request(
+                "broker-sintetico",
+                &AdmissionRequest {
+                    identity: identity.into(),
+                    attempt: attempt.into(),
+                    source,
+                },
+                1_000,
+            )
+        };
+        let first = ask(&mut arbiter, "sessao-1", TransmitterSource::Screen);
+        assert!(
+            matches!(first, AdmissionDecision::Granted(_)),
+            "primeira sessão admitida"
+        );
+        for other in ["transmissor-b", "transmissor-c", "transmissor-d"] {
+            let decision = arbiter.request(
+                "broker-sintetico",
+                &AdmissionRequest {
+                    identity: other.into(),
+                    attempt: format!("attempt-{other}"),
+                    source: TransmitterSource::Screen,
+                },
+                1_000,
+            );
+            assert!(
+                matches!(decision, AdmissionDecision::Granted(_)),
+                "{other} admitido"
+            );
+        }
+        assert_eq!(arbiter.occupied(1_000), 4);
+        // Sessão reiniciada (nova tentativa, mesma identidade): reusa a vaga.
+        let restarted = ask(&mut arbiter, "sessao-2", TransmitterSource::Screen);
+        assert!(
+            matches!(restarted, AdmissionDecision::Granted(_)),
+            "sessão reiniciada reusa a vaga"
+        );
+        // Segunda fonte local sob a mesma identidade: continua uma vaga.
+        let webcam = ask(&mut arbiter, "sessao-2-webcam", TransmitterSource::Webcam);
+        assert!(
+            matches!(webcam, AdmissionDecision::Granted(_)),
+            "webcam da mesma identidade admitida"
+        );
+        assert_eq!(
+            arbiter.occupied(1_000),
+            4,
+            "reinício e segunda fonte não ocupam vaga nova"
+        );
+        let fifth = arbiter.request(
+            "broker-sintetico",
+            &AdmissionRequest {
+                identity: "transmissor-e".into(),
+                attempt: "attempt-e".into(),
+                source: TransmitterSource::Screen,
+            },
+            1_000,
+        );
+        assert_eq!(fifth, AdmissionDecision::RoomFull);
     }
 }

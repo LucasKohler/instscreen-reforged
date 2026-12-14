@@ -6,8 +6,8 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 1. Presença e admissão
 
-- [ ] 1.1 [worker] ALVOS — Testes perto de `relay.rs` e `session.rs`. Cobrir quatro vagas, quinta recusa, liberação e dois pedidos simultâneos em presença divergente conforme a política da proposta; reproduzir a falta de arbitragem antes da implementação. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
-- [ ] 1.2 [worker] ALVOS — `relay.rs`, `session.rs` e `app/share.rs`. Implementar presença e admissão por transmissor. Verificar 1.1 com asserções preservadas e comunicar sala cheia ao chamador da UI. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [x] 1.1 [worker] ALVOS — Testes perto de `relay.rs` e `session.rs`. Cobrir quatro vagas, quinta recusa, liberação e dois pedidos simultâneos em presença divergente conforme a política da proposta; reproduzir a falta de arbitragem antes da implementação. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [x] 1.2 [worker] ALVOS — `relay.rs`, `session.rs` e `app/share.rs`. Implementar presença e admissão por transmissor. Verificar 1.1 com asserções preservadas e comunicar sala cheia ao chamador da UI. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 
 ## 2. Faixas de mídia e viewer
 

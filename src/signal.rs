@@ -52,6 +52,15 @@ pub fn handle_offer(hub: &Arc<Hub>, token: &str, body: &str, route: OfferRoute) 
                 .into(),
         );
     }
+    // No transmitter grant, no media on any route: LAN HTTP offers are
+    // held at the door (the hub re-checks at reservation/insertion, so
+    // an offer racing a loss still cannot register a peer).
+    if !hub.media_open() {
+        return (
+            200,
+            "{\"wait\":\"Aguardando admissão de quem transmite…\"}".into(),
+        );
+    }
     if let Some(wait) = hub.knock(&req.name) {
         return (200, serde_json::json!({ "wait": wait }).to_string());
     }
@@ -214,6 +223,36 @@ mod tests {
         );
         hub.set_private(false);
         assert!(ask("Rui")["wait"].is_null(), "public again: anyone");
+    }
+
+    #[test]
+    fn closed_media_gate_holds_offer_on_every_route() {
+        // Regressão (bloqueador 1, rota LAN): sem concessão a oferta é
+        // segurada na porta e nenhum peer é admitido; reabrindo o
+        // gate, a mesma oferta volta a alcançar o hub (SDP inválido).
+        let hub = crate::rtc::Hub::new(4000, 0, 5, std::sync::Arc::new(|| {}));
+        let body =
+            serde_json::json!({ "sdp": {"type":"offer","sdp":"x"}, "name": "Ana", "t": "tok" })
+                .to_string();
+        let ask = |route| super::handle_offer(&hub, "tok", &body, route);
+        hub.set_media_gate(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )));
+        for route in [super::OfferRoute::LanHttp, super::OfferRoute::Mqtt] {
+            let (status, resp) = ask(route);
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(status, 200);
+            assert!(v["wait"].is_string(), "{route:?}: {resp}");
+            assert!(hub.peers().is_empty(), "{route:?} não admite sem concessão");
+        }
+        hub.set_media_gate(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        let (_, resp) = ask(super::OfferRoute::LanHttp);
+        assert!(
+            resp.contains("SDP"),
+            "com o gate aberto a oferta alcança o hub: {resp}"
+        );
     }
 
     #[test]
