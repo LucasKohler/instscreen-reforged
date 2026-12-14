@@ -1513,6 +1513,20 @@ impl LayerSelector {
         None
     }
 
+    /// End the current High stint and resolve any open promotion
+    /// attempt WITHOUT touching the failure streak/deadline: the
+    /// stint clock is re-stamped only by the next decodable High AU
+    /// actually enqueued (`commit_admit`), never carried across an
+    /// interruption. Shared by the demotion in `begin_switch` and
+    /// the forced retargets in `set_rates` that skip it, so neither
+    /// path can leave a stale timestamp or attempt behind.
+    fn clear_high_stint(&mut self) {
+        self.promo_attempt_open = false;
+        self.promo_first_au_ms = None;
+        self.high_since_ms = None;
+        self.high_pressure_seen = false;
+    }
+
     fn begin_switch(&mut self, target: Layer) -> Option<Layer> {
         // The decode gate refuses promotion switches outright (the
         // accounting-level refusal is `try_promote`'s; this keeps any
@@ -1536,12 +1550,7 @@ impl LayerSelector {
                 self.promo_attempt_open = true;
                 self.promo_first_au_ms = None;
             }
-            Layer::Low => {
-                self.promo_attempt_open = false;
-                self.promo_first_au_ms = None;
-                self.high_since_ms = None;
-                self.high_pressure_seen = false;
-            }
+            Layer::Low => self.clear_high_stint(),
         }
         Some(target)
     }
@@ -1674,13 +1683,19 @@ impl LayerSelector {
         self.below_since = None;
         self.headroom_since = None;
         self.pending_producer = None;
+        // This forced retarget/cancel skips `begin_switch`, so it
+        // must end the High stint and resolve any open promotion
+        // attempt itself -- streak/deadline untouched (rates never
+        // count, and a cancelled pending promotion from Low resolves
+        // the same way). A High resumed afterwards, whether this
+        // cancels back to it below or its first decodable AU
+        // completes the forced switch, earns a fresh stint clock
+        // only at that AU actually enqueued (`commit_admit`), never
+        // the interrupted stint's timestamp: while awaiting that AU
+        // there is no clock to recover on, and no stale
+        // `promo_first_au_ms` for a later pressure demote to count.
+        self.clear_high_stint();
         if self.rates.contains(self.current) {
-            // Cancelling a pending promotion from Low by fallback:
-            // resolved without counting (rates never count).
-            if self.current == Layer::Low {
-                self.promo_attempt_open = false;
-                self.promo_first_au_ms = None;
-            }
             self.pending = None;
             // The dropped tail frames broke the chain: stay closed
             // until a decodable AU of the current layer is routed.
@@ -1799,12 +1814,7 @@ impl LayerSelector {
                         self.promo_first_au_ms = Some(now_ms);
                     }
                 }
-                Layer::Low => {
-                    self.promo_attempt_open = false;
-                    self.promo_first_au_ms = None;
-                    self.high_since_ms = None;
-                    self.high_pressure_seen = false;
-                }
+                Layer::Low => self.clear_high_stint(),
             }
             if producer != 0 {
                 self.current_producer = Some(producer);
@@ -8262,6 +8272,62 @@ mod tests {
         assert_eq!(s.current(), Layer::Low);
     }
 
+    /// Promoção entregue em 40_000 sobre uma sequência com streak 1
+    /// (falha rápida em 5_000, prazo 35_000), forçada para só-baixa
+    /// e cancelada de volta para só-alta aguardando o AU
+    /// decodificável da retomada, antes de qualquer AU da baixa.
+    /// Os retornos de `set_rates` são os IDR devidos (baixa, depois
+    /// alta); nenhum AU de retomada foi enfileirado ainda.
+    fn promo_forced_low_only_then_high_only_awaiting() -> LayerSelector {
+        let mut s = selector_on(Layer::Low, both_rates());
+        promo_quick_fail(&mut s, 0, 5_000);
+        assert_eq!(s.promo_fail_streak, 1);
+        assert_eq!(s.promo_retry_after_ms, Some(35_000));
+        assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
+        assert!(s.admit(Layer::High, 0, true, 40_000));
+        assert!(s.promo_attempt_open);
+        assert_eq!(s.promo_first_au_ms, Some(40_000));
+        assert_eq!(s.high_since_ms, Some(40_000));
+        // Só-baixa forçada pula `begin_switch`: a stint e a
+        // tentativa antigas não podem sobreviver à transição, e a
+        // sequência (streak/prazo) segue intacta -- rates nunca conta.
+        assert_eq!(
+            s.set_rates(LayerRates {
+                high_kbps: None,
+                low_kbps: Some(2_500),
+            }),
+            Some(Layer::Low),
+            "IDR da baixa devido na transição forçada"
+        );
+        assert_eq!(s.current(), Layer::High, "troca só completa no AU da baixa");
+        assert_eq!(s.effective(), Layer::Low);
+        assert_eq!(s.high_since_ms, None, "stint interrompida não herda");
+        assert!(!s.high_pressure_seen);
+        assert!(!s.promo_attempt_open, "tentativa resolvida sem contar");
+        assert_eq!(s.promo_first_au_ms, None);
+        assert_eq!(s.promo_fail_streak, 1, "rates não mexem na sequência");
+        assert_eq!(s.promo_retry_after_ms, Some(35_000));
+        // Só-alta antes do AU da baixa: cancela a descida forçada e
+        // deve um IDR da alta; só o AU decodificável enfileirado
+        // reabre a cadeia (caminho já existente da retomada via
+        // `awaiting_decodable`).
+        assert_eq!(
+            s.set_rates(LayerRates {
+                high_kbps: Some(9_000),
+                low_kbps: None,
+            }),
+            Some(Layer::High),
+            "IDR da alta devido no cancelamento"
+        );
+        assert_eq!(s.current(), Layer::High);
+        assert_eq!(s.pending, None);
+        assert!(s.awaiting_decodable);
+        assert_eq!(s.high_since_ms, None);
+        assert!(!s.promo_attempt_open);
+        assert_eq!(s.promo_first_au_ms, None);
+        s
+    }
+
     /// Escada progressiva da política autorizada: falhas rápidas
     /// consecutivas do mesmo peer esperam 30/60/120/240 s e então
     /// o teto de 300 s (duas vezes conferido), sempre contados do
@@ -8491,6 +8557,92 @@ mod tests {
         assert_eq!(s.set_decode_pressure(true, 49_000), Some(Layer::Low));
         assert_eq!(s.promo_fail_streak, 1, "retomada forçada nunca conta");
         assert_eq!(s.promo_retry_after_ms, Some(35_000), "sem prazo novo");
+    }
+
+    /// Transição forçada só-baixa (achado agy): a retomada cancelada
+    /// antes do AU da baixa não herda o carimbo da stint interrompida.
+    /// Esperando o decodificável, os 60 s da promoção antiga
+    /// (40_000) não zeram a sequência em 100_000; com a retomada
+    /// enfileirada em 45_000, a fronteira real é 105_000.
+    #[test]
+    fn decode_promo_forced_low_only_does_not_recover_while_awaiting_or_early_after_resume() {
+        let mut s = promo_forced_low_only_then_high_only_awaiting();
+        assert!(
+            !s.admit(Layer::High, 0, false, 44_500),
+            "P barrado enquanto awaiting"
+        );
+        assert_eq!(s.tick(100_000), None);
+        assert_eq!(
+            s.promo_fail_streak, 1,
+            "100_000 esperando não recupera pela stint antiga"
+        );
+        assert_eq!(s.promo_retry_after_ms, Some(35_000));
+        assert_eq!(s.high_since_ms, None, "tick não carimba stint nova");
+        // Instância distinta (relógio monotônico): a retomada em
+        // 45_000 carimba a stint só nesse AU enfileirado, e a
+        // recuperação só sai 60 s DEPOIS dela.
+        let mut s = promo_forced_low_only_then_high_only_awaiting();
+        assert!(s.admit(Layer::High, 0, true, 45_000), "cadeia reabre");
+        assert!(!s.awaiting_decodable);
+        assert_eq!(
+            s.high_since_ms,
+            Some(45_000),
+            "relógio desde a retomada, não desde a promoção"
+        );
+        assert!(!s.promo_attempt_open);
+        assert_eq!(s.promo_first_au_ms, None);
+        assert!(!s.high_pressure_seen);
+        assert_eq!(s.tick(104_999), None);
+        assert_eq!(
+            s.promo_fail_streak, 1,
+            "59_999 ms desde a retomada não recuperam"
+        );
+        assert_eq!(s.promo_retry_after_ms, Some(35_000));
+        assert_eq!(s.tick(105_000), None);
+        assert_eq!(s.promo_fail_streak, 0, "60 s desde a retomada recuperam");
+        assert_eq!(s.promo_retry_after_ms, None);
+    }
+
+    /// Transição forçada só-baixa (achado agy), teste distinto: a
+    /// baixa reaparece e a pressão em 49_000 demove sem contar --
+    /// nem com a retomada já enfileirada (9 s após a entrega antiga
+    /// de 40_000, que pela leitura velha contaria), nem enquanto a
+    /// retomada ainda é devida via `awaiting_decodable`.
+    #[test]
+    fn decode_promo_forced_low_only_resume_pressure_at_49s_never_counts() {
+        let mut s = promo_forced_low_only_then_high_only_awaiting();
+        assert!(s.admit(Layer::High, 0, true, 45_000));
+        assert_eq!(
+            s.set_rates(both_rates()),
+            None,
+            "baixa reaparece, a alta vigente fica"
+        );
+        assert_eq!(
+            s.set_decode_pressure(true, 49_000),
+            Some(Layer::Low),
+            "IDR da baixa devido na demote por pressão"
+        );
+        assert_eq!(
+            s.promo_fail_streak, 1,
+            "retomada forçada nunca conta como falha rápida"
+        );
+        assert_eq!(s.promo_retry_after_ms, Some(35_000), "sem prazo novo");
+        assert!(s.admit(Layer::Low, 0, true, 49_000));
+        assert_eq!(s.current(), Layer::Low);
+        assert_eq!(s.promo_fail_streak, 1);
+        assert_eq!(s.promo_retry_after_ms, Some(35_000));
+        // Ainda awaiting, sem AU de retomada: idem.
+        let mut s = promo_forced_low_only_then_high_only_awaiting();
+        assert_eq!(s.set_rates(both_rates()), None);
+        assert!(s.awaiting_decodable);
+        assert_eq!(s.set_decode_pressure(true, 49_000), Some(Layer::Low));
+        assert_eq!(
+            s.promo_fail_streak, 1,
+            "tentativa antiga não conta mesmo awaiting"
+        );
+        assert_eq!(s.promo_retry_after_ms, Some(35_000), "sem prazo novo");
+        assert!(!s.promo_attempt_open);
+        assert_eq!(s.promo_first_au_ms, None);
     }
 
     /// Timestamps incoerentes nunca contam nem recuperam:
