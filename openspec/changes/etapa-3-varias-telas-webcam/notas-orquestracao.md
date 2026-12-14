@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
 Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Revisão cruzada agy dos commits de correção R2 de mídia.
+Próxima tarefa: Corrigir os três achados agy R3 do orçamento 2.2 e repetir gates.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -52,9 +52,9 @@ Próxima tarefa: Revisão cruzada agy dos commits de correção R2 de mídia.
 - Viewer R1 ctx_4b5a25819716: just verify do worker 530. Gate semântico: época de foco verificada fora da aplicação, permitindo pausa ou redução tardia concorrendo com novo foco; sync incidental volta a pedir alta e suprime nova redução. Patch t2 SHA256 D2C4624DF0403E7744FE6591DDDEEB410622B76F06E0FFD4BE1EA777D0E43955.
 
 ## Pendências e dúvidas abertas
-- 2.1 e 2.2 aguardam correções R2. 2.3: Windows RTX 4070 Ti, Intel UHD 770 e uma C920e. Contêiner Linux sem /dev/dri/câmera; bancada requer segunda webcam, AMD e PC fraco.
+- 2.1 aceita após gates e confirmação agy dos hunks RTC (R3) e encoders (R2). 2.2 aguarda orçamento R3. 2.3: Windows RTX 4070 Ti, Intel UHD 770 e uma C920e. Contêiner Linux sem /dev/dri/câmera; bancada requer segunda webcam, AMD e PC fraco.
 - Inventário auditável em %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-inventario-local.log. Matriz 2.3 ainda requer a bancada física definida no OpenSpec. Smoke Intel em Windows: a sonda temporária selecionou Intel UHD 770 e codificou C920e isolada com Quick Sync, decodificada em 1920x1080 a 15,1 fps. Logs etapa3-r2-intel-webcam-isolada-decode-windows. Na mesma sonda Intel, tela sintética e C920e no Quick Sync, 101,1 ms com alta disponível e 512,5 ms sob limitador, baixa 720p visível e alta 1080p, sem travadas registradas. Foco invocado pelo caminho da aplicação, sem clique físico. Logs etapa3-r2-intel-foco-duas-faixas-decode-windows.
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
-- agy R3 ctx_6a329379c9ab / task_35f26ce04293, gemini-4-neon high, revisa 97673c8…61a936a. Filhos do viewer original e R1 preservados até aceite de 2.2.
+- agy R3 ctx_6a329379c9ab em 97673c8…61a936a confirmou RTC/UI; 3 achados em viewer e stats: observação obsoleta após perda/reconexão, recuperação presa se redução começa em baixa, troca ou desconexão perde referência do foco. Filhos viewer original e R1 aguardam aceite 2.2.
