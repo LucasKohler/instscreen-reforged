@@ -176,6 +176,13 @@ struct Peer {
     /// routing (`send_video_layer`) and the peer thread feeding it BWE
     /// samples. One selector per peer: a congested viewer demotes alone.
     layer_sel: Arc<Mutex<LayerSelector>>,
+    /// Monotonic origin of this peer's selector clock: the same
+    /// `Instant` the peer loop reads its elapsed ms from, stamped
+    /// here at registration so the hub routing path (`commit_admit`)
+    /// and the loop (`tick`/pressure/`try_promote`) compare
+    /// timestamps in ONE domain per peer. (The hub's own `created`
+    /// would skew against a late joiner by its whole idle age.)
+    started: Instant,
 }
 
 /// Callbacks from peers back into the session (keyframe requests).
@@ -585,6 +592,43 @@ pub(crate) const LAYER_HEADROOM_PCT: u64 = 125;
 /// `LayerSelector::on_peer_stats_feedback`). 5 s leaves several missed
 /// 1 s stats/feedback rounds of margin; a longer silence expires.
 pub(crate) const LAYER_SAMPLE_MAX_AGE_MS: u64 = 5_000;
+/// Decode-retry backoff, per peer (authorized policy): a promotion
+/// Low->High counts as a quick decode failure ONLY when decode
+/// pressure demotes it within this window after its first
+/// decodable AU was delivered to this peer (`commit_admit` of a
+/// pending High switch; the delivery instant, never the switch
+/// begin, anchors the window). The first attempt of a new peer is
+/// never delayed (streak starts at zero), and neither BWE
+/// demotions, `set_rates`/fallback retargets, a pressure cancel
+/// before that first AU, nor the admission High layer can count:
+/// only a pressure application that actually demotes a begun
+/// promotion counts (`set_decode_pressure`).
+pub(crate) const DECODE_PROMO_FAIL_WINDOW_MS: u64 = 10_000;
+/// Continuous High time, since that first delivered AU and without
+/// any new decode-pressure application, after which the failure
+/// streak is recovered (reset to zero): the next quick failure
+/// starts the ladder from the first rung again. Interrupting High
+/// before this is neither success nor a decode failure by itself
+/// (the streak is simply kept, with no new penalty).
+pub(crate) const DECODE_PROMO_RECOVER_MS: u64 = 60_000;
+/// Progressive minimum intervals between new promotion attempts
+/// of the same peer, counted from the failure instant: the 1st
+/// quick failure waits 30 s, then 60 s, 120 s, 240 s, and every
+/// further consecutive quick failure waits the 300 s cap. The
+/// interval composes with (never replaces) the standing locks:
+/// observable relief, a fresh full TWCC proof and the upload
+/// budget in `Hub::try_promote` must still all hold, and the
+/// retry instant only makes the peer ELIGIBLE to be authorized.
+pub(crate) const DECODE_PROMO_BACKOFF_MS: [u64; 5] = [30_000, 60_000, 120_000, 240_000, 300_000];
+
+/// Backoff for the `streak`-th consecutive quick failure (1-based),
+/// capped at the ladder's last rung.
+fn decode_promo_backoff_ms(streak: u32) -> u64 {
+    let rung = streak
+        .saturating_sub(1)
+        .min((DECODE_PROMO_BACKOFF_MS.len() - 1) as u32) as usize;
+    DECODE_PROMO_BACKOFF_MS[rung]
+}
 
 /// Bitrates (kbps) of the layers actually being encoded, by tag.
 /// `None` means that encoder does not exist in this session (honest
@@ -762,10 +806,11 @@ fn apply_decode_pressure(
     sel: &mut LayerSelector,
     data: &[u8],
     binary: bool,
+    now_ms: u64,
 ) -> Option<Layer> {
     let msg = parse_decode_pressure(data, binary)?;
     let active = receiver.accept(msg)?;
-    sel.set_decode_pressure(active)
+    sel.set_decode_pressure(active, now_ms)
 }
 
 /// Per-viewer layer selection with the network policy approved for 1.2:
@@ -894,12 +939,53 @@ struct LayerSelector {
     /// Low-side signals alone (relief + TWCC headroom), a viewer
     /// whose High decode genuinely recovered from one whose Low is
     /// merely cheap while High remains expensive under the same
-    /// load -- both look identical until re-promotion; no backoff or
-    /// permanent demotion is invented for that ambiguity (see
-    /// `set_decode_pressure`). Survives `set_rates` (a producer/rate
+    /// load -- both look identical until re-promotion. That
+    /// ambiguity is NOT resolved by guessing: relief + fresh TWCC
+    /// proof + budget still promote, but a promotion that decode
+    /// pressure demotes again within
+    /// [`DECODE_PROMO_FAIL_WINDOW_MS`] of its first delivered AU
+    /// grows this peer's retry backoff (see the `promo_*` fields),
+    /// so a viewer whose High decode never recovered stops paying
+    /// a full-price High attempt every relief cycle. Survives
+    /// `set_rates` (a producer/rate
     /// update is not evidence about this viewer's decoder), like the
     /// producer gate.
     decode_pressure: bool,
+    /// Decode-retry backoff state (per peer, never persisted; a new
+    /// peer's selector starts at zero -- the first attempt is never
+    /// delayed). `promo_fail_streak` counts CONSECUTIVE quick
+    /// failures (see [`DECODE_PROMO_FAIL_WINDOW_MS`]) in the current
+    /// sequence; `promo_retry_after_ms` is the failure-anchored
+    /// deadline before which `Hub::try_promote` refuses this peer's
+    /// next promotion (the TWCC proof may already be complete by
+    /// then -- the deadline only gates authorization, it never
+    /// creates eligibility). The streak resets after
+    /// [`DECODE_PROMO_RECOVER_MS`] of continuous High since the
+    /// stint's first delivered AU with no intervening pressure
+    /// application (`high_pressure_seen`); any other interruption
+    /// of High keeps the streak untouched.
+    promo_fail_streak: u32,
+    promo_retry_after_ms: Option<u64>,
+    /// A Low->High promotion was begun (`begin_switch` from Low)
+    /// and not yet resolved: resolved by its first decodable AU
+    /// feeding `promo_first_au_ms`, by a cancel before delivery
+    /// (pressure/`set_rates` -- never counted), by the demotion
+    /// back to Low committing, or by the 60 s recovery above.
+    /// Admission/forced High never sets it, so it can never count
+    /// as a failed promotion.
+    promo_attempt_open: bool,
+    /// Delivery instant (caller-supplied monotonic ms, the peer
+    /// loop's clock) of the open promotion's first decodable AU.
+    promo_first_au_ms: Option<u64>,
+    /// Delivery instant of the current High stint's first
+    /// decodable AU (admission, forced, promotion, or a cancelled
+    /// demotion resumed via `awaiting_decodable`). Anchors the
+    /// 60 s recovery; cleared when a demotion begins.
+    high_since_ms: Option<u64>,
+    /// Decode pressure was applied during the current High stint
+    /// (e.g. held with no Low layer to demote to): that stint can
+    /// never grant the 60 s recovery, however long it lasts.
+    high_pressure_seen: bool,
 }
 
 impl LayerSelector {
@@ -921,6 +1007,12 @@ impl LayerSelector {
             awaiting_decodable: false,
             promotion_ready: false,
             decode_pressure: false,
+            promo_fail_streak: 0,
+            promo_retry_after_ms: None,
+            promo_attempt_open: false,
+            promo_first_au_ms: None,
+            high_since_ms: None,
+            high_pressure_seen: false,
         }
     }
 
@@ -953,6 +1045,15 @@ impl LayerSelector {
         self.headroom_since = None;
         self.promotion_ready = false;
         self.awaiting_decodable = false;
+        // Not-yet-streaming peer: no promotion has begun or been
+        // delivered, so no backoff state can exist yet either --
+        // reset it with the rest for a clean insertion.
+        self.promo_fail_streak = 0;
+        self.promo_retry_after_ms = None;
+        self.promo_attempt_open = false;
+        self.promo_first_au_ms = None;
+        self.high_since_ms = None;
+        self.high_pressure_seen = false;
     }
 
     /// Bitrate (kbps) this peer contributes to the upload budget
@@ -1162,6 +1263,40 @@ impl LayerSelector {
         self.evaluate(now_ms)
     }
 
+    /// 60 s continuous-High recovery: clears streak/deadline and
+    /// resolves any open promotion. Settled High only (a pending
+    /// demotion already interrupted the stint); `checked_sub`
+    /// keeps incoherent clocks from recovering. Called from
+    /// `tick`, `evaluate`, and the head of `set_decode_pressure`.
+    fn resolve_high_recovery(&mut self, now_ms: u64) {
+        if self.current != Layer::High || self.pending.is_some() || self.high_pressure_seen {
+            return;
+        }
+        let Some(since) = self.high_since_ms else {
+            return;
+        };
+        let recovered = now_ms
+            .checked_sub(since)
+            .is_some_and(|d| d >= DECODE_PROMO_RECOVER_MS);
+        if !recovered {
+            return;
+        }
+        self.promo_fail_streak = 0;
+        self.promo_retry_after_ms = None;
+        self.promo_attempt_open = false;
+        self.promo_first_au_ms = None;
+    }
+
+    /// Local retry filter for `run_peer`: proof ready and retry
+    /// deadline (if any) reached. Pure read -- clears nothing;
+    /// `Hub::try_promote` still revalidates under its locks.
+    fn promotion_authorization_due(&self, now_ms: u64) -> bool {
+        self.promotion_ready
+            && self
+                .promo_retry_after_ms
+                .is_none_or(|deadline| now_ms >= deadline)
+    }
+
     /// Periodic expiry check (peer loop): a sample that went stale
     /// resets both windows instead of letting them complete on data
     /// nobody is measuring anymore. Expiry owns ONLY sample validity
@@ -1174,6 +1309,7 @@ impl LayerSelector {
     /// measurable with its window restarted by `on_sample`'s gap
     /// rule (or by the expiry here if a tick already ran).
     fn tick(&mut self, now_ms: u64) -> Option<Layer> {
+        self.resolve_high_recovery(now_ms);
         if !self.sample_fresh(now_ms) {
             self.invalidate_samples();
             return None;
@@ -1192,6 +1328,10 @@ impl LayerSelector {
     }
 
     fn evaluate(&mut self, now_ms: u64) -> Option<Layer> {
+        // A settled High may have crossed the 60 s recovery mark
+        // since the last tick (sample/feedback paths land here
+        // without an intervening tick in some interleavings).
+        self.resolve_high_recovery(now_ms);
         if self.pending.is_some() || !self.sample_fresh(now_ms) {
             if !self.sample_fresh(now_ms) {
                 self.promotion_ready = false;
@@ -1285,41 +1425,28 @@ impl LayerSelector {
         }
     }
 
-    /// Apply this viewer's decode-pressure state (1.4). Idempotent:
-    /// repeat applications change nothing beyond re-asserting the gate.
-    /// Activating cancels a pending promotion back to Low — releasing
-    /// its budget increase at once, since `accounted_kbps` follows
-    /// pending/current — arms `awaiting_decodable` (the Low tail frames
-    /// dropped while the promotion was pending broke the chain, so
-    /// recovery completes only at the next decodable Low AU) and owes
-    /// a Low IDR; on a High peer it begins the Low demotion and owes a
-    /// Low IDR; on a Low peer (or while a Low demotion is already in
-    /// flight) it owes nothing. With no Low layer encoded there is
-    /// nothing to demote to and it simply holds the gate (an
-    /// initial `pending == High` on a High peer likewise stands:
-    /// High is the only layer a first AU could come from, and
-    /// `set_rates` retargets it if Low later appears). Clearing
-    /// never switches by itself. Returns the layer an IDR is owed.
-    ///
-    /// Activation is also the TWCC-proof boundary: any headroom
-    /// window/proof accumulated before the edge is invalidated here
-    /// and none accumulates while the gate is active (`evaluate`),
-    /// so recovery after relief must re-earn the full window after
-    /// the relief signal instead of promoting on proof spent under
-    /// pressure. Deliberately no extra policy for the case that
-    /// remains indistinguishable on Low-side signals: relief (cheap
-    /// Low decode) + TWCC headroom proves the network and that Low
-    /// is cheap, never that High is cheap again for this viewer
-    /// under the same load -- and symmetrically never that High is
-    /// still expensive (the load may have gone). Inventing a backoff
-    /// or permanent demotion here would punish genuine recovery;
-    /// the approved policy is preserved instead (clear gate + fresh
-    /// full TWCC proof + budget), and if High is in fact still
-    /// expensive the viewer's own pressure signal demotes again.
-    fn set_decode_pressure(&mut self, active: bool) -> Option<Layer> {
+    /// Apply decode pressure (idempotent). Activation cancels a
+    /// pending promotion or demotes settled High (owing a Low IDR;
+    /// no switch when Low is absent) and invalidates TWCC proof;
+    /// clearing never switches. This is the ONLY counting path: it
+    /// counts when demoting a begun promotion delivered within
+    /// [`DECODE_PROMO_FAIL_WINDOW_MS`] (`checked_sub`, so a
+    /// `now_ms` earlier than delivery never counts). BWE and
+    /// `set_rates` demotions resolve the attempt without counting.
+    fn set_decode_pressure(&mut self, active: bool, now_ms: u64) -> Option<Layer> {
         self.decode_pressure = active;
         if !active {
             return None;
+        }
+        // Recovery first: a stint that already crossed 60 s
+        // without pressure is a recovered sequence before this
+        // application taints it (and this demote, landing >10 s
+        // after delivery, counts neither way regardless).
+        self.resolve_high_recovery(now_ms);
+        if self.current == Layer::High {
+            // This stint can no longer grant recovery, even when
+            // no Low exists for the demotion below to land on.
+            self.high_pressure_seen = true;
         }
         // Edge invalidation (see above): no headroom window or
         // promotion proof survives into the pressure episode, and
@@ -1337,24 +1464,51 @@ impl LayerSelector {
                 // Initial pending, not a promotion: current IS
                 // High and no AU has been committed yet. Retarget
                 // the pending selection itself to Low, so only a
-                // decodable Low AU opens this peer's stream.
+                // decodable Low AU opens this peer's stream. The
+                // admission High layer resolving here is never a
+                // promotion attempt, so nothing can count.
                 self.pending = Some(Layer::Low);
                 self.pending_producer = None;
                 self.below_since = None;
                 self.headroom_since = None;
+                self.promo_attempt_open = false;
+                self.promo_first_au_ms = None;
+                self.high_since_ms = None;
                 self.awaiting_decodable = true;
                 return Some(Layer::Low);
             }
             // Pending promotion from Low: cancel it back to Low.
+            // Blocked BEFORE its first decodable AU: the attempt
+            // resolves here and never counts as a quick failure
+            // (the streak and any standing retry deadline are
+            // untouched -- this attempt simply did not happen).
             self.pending = None;
             self.pending_producer = None;
             self.below_since = None;
             self.headroom_since = None;
+            self.promo_attempt_open = false;
+            self.promo_first_au_ms = None;
             self.awaiting_decodable = true;
             return Some(Layer::Low);
         }
         if self.current == Layer::High && self.pending.is_none() {
-            return self.begin_switch(Layer::Low);
+            // Only counting path: settled High that was a begun
+            // promotion delivered within the fail window. Verdict
+            // computed before `begin_switch` resolves the attempt;
+            // applied only if the demotion actually begins.
+            let quick_failure = self.promo_attempt_open
+                && self.promo_first_au_ms.is_some_and(|t| {
+                    now_ms
+                        .checked_sub(t)
+                        .is_some_and(|d| d <= DECODE_PROMO_FAIL_WINDOW_MS)
+                });
+            let started = self.begin_switch(Layer::Low);
+            if started.is_some() && quick_failure {
+                self.promo_fail_streak = self.promo_fail_streak.saturating_add(1);
+                self.promo_retry_after_ms =
+                    Some(now_ms.saturating_add(decode_promo_backoff_ms(self.promo_fail_streak)));
+            }
+            return started;
         }
         None
     }
@@ -1374,6 +1528,21 @@ impl LayerSelector {
         self.below_since = None;
         self.headroom_since = None;
         self.promotion_ready = false;
+        // Promotion from Low opens an attempt; demotion resolves
+        // it and ends the High stint, streak untouched (the
+        // pressure path precomputes any quick-failure verdict).
+        match target {
+            Layer::High => {
+                self.promo_attempt_open = true;
+                self.promo_first_au_ms = None;
+            }
+            Layer::Low => {
+                self.promo_attempt_open = false;
+                self.promo_first_au_ms = None;
+                self.high_since_ms = None;
+                self.high_pressure_seen = false;
+            }
+        }
         Some(target)
     }
 
@@ -1449,6 +1618,10 @@ impl LayerSelector {
             self.below_since = None;
             self.headroom_since = None;
             self.promotion_ready = false;
+            // A rates cancel before delivery is never a decode
+            // failure: the attempt resolves, the streak stands.
+            self.promo_attempt_open = false;
+            self.promo_first_au_ms = None;
             self.awaiting_decodable = true;
             return Some(Layer::Low);
         }
@@ -1473,11 +1646,17 @@ impl LayerSelector {
                 }
                 (Layer::High, None) => return self.begin_switch(Layer::Low),
                 (Layer::Low, Some(Layer::High)) => {
+                    // Gate-held cancel of a begun promotion, same
+                    // as `set_decode_pressure`'s: before delivery,
+                    // never counted (this fallback path never
+                    // counts either way -- see there).
                     self.pending = None;
                     self.pending_producer = None;
                     self.below_since = None;
                     self.headroom_since = None;
                     self.promotion_ready = false;
+                    self.promo_attempt_open = false;
+                    self.promo_first_au_ms = None;
                     self.awaiting_decodable = true;
                     return Some(Layer::Low);
                 }
@@ -1496,6 +1675,12 @@ impl LayerSelector {
         self.headroom_since = None;
         self.pending_producer = None;
         if self.rates.contains(self.current) {
+            // Cancelling a pending promotion from Low by fallback:
+            // resolved without counting (rates never count).
+            if self.current == Layer::Low {
+                self.promo_attempt_open = false;
+                self.promo_first_au_ms = None;
+            }
             self.pending = None;
             // The dropped tail frames broke the chain: stay closed
             // until a decodable AU of the current layer is routed.
@@ -1575,13 +1760,18 @@ impl LayerSelector {
         }
     }
 
-    /// Commit an AU the hub actually enqueued for this peer (queue
-    /// space existed): completes a pending switch at its decodable
-    /// target AU and tracks the producer being decoded. Returns the
-    /// layer a switch completed to, when it did. An AU dropped by
-    /// the hub's local queue limit is never committed, so it cannot
-    /// complete a switch.
-    fn commit_admit(&mut self, layer: Layer, producer: u64, decodable: bool) -> Option<Layer> {
+    /// Commit an AU the hub actually enqueued: completes a pending
+    /// switch at its decodable target AU, tracks the producer, and
+    /// reopens the overflow gate. `now_ms` (peer's monotonic clock)
+    /// stamps High stints (`promo_first_au_ms` only for a begun
+    /// promotion); completing to Low ends the stint.
+    fn commit_admit(
+        &mut self,
+        layer: Layer,
+        producer: u64,
+        decodable: bool,
+        now_ms: u64,
+    ) -> Option<Layer> {
         // Only an actually-enqueued decodable AU reopens the hub
         // overflow gate (callers commit only after a successful
         // enqueue; a queue-full drop never reaches here). Remember
@@ -1601,6 +1791,21 @@ impl LayerSelector {
             // promotion proof: on High it would be stale, on Low a
             // fresh proof window must earn the next promotion.
             self.promotion_ready = false;
+            match layer {
+                Layer::High => {
+                    self.high_since_ms = Some(now_ms);
+                    self.high_pressure_seen = self.decode_pressure;
+                    if self.promo_attempt_open {
+                        self.promo_first_au_ms = Some(now_ms);
+                    }
+                }
+                Layer::Low => {
+                    self.promo_attempt_open = false;
+                    self.promo_first_au_ms = None;
+                    self.high_since_ms = None;
+                    self.high_pressure_seen = false;
+                }
+            }
             if producer != 0 {
                 self.current_producer = Some(producer);
             }
@@ -1610,8 +1815,14 @@ impl LayerSelector {
             self.current_producer = Some(producer);
         }
         if was_awaiting && decodable && layer == self.current {
-            // Recovery AU enqueued: the effectively routed layer is
-            // (again) `current` -- publish it now, at routing time.
+            // Recovery AU: re-publish `current`. A High resumed by
+            // a cancelled demotion has no stint clock; this AU
+            // starts its 60 s recovery. Not a begun promotion:
+            // attempt state stays as the cancel left it.
+            if layer == Layer::High && self.high_since_ms.is_none() {
+                self.high_since_ms = Some(now_ms);
+                self.high_pressure_seen = self.decode_pressure;
+            }
             return Some(layer);
         }
         None
@@ -1620,12 +1831,12 @@ impl LayerSelector {
     /// `observe_producer` + `would_admit` + `commit_admit` in one
     /// step, for callers that deliver unconditionally (tests).
     #[cfg_attr(not(test), allow(dead_code))]
-    fn admit(&mut self, layer: Layer, producer: u64, decodable: bool) -> bool {
+    fn admit(&mut self, layer: Layer, producer: u64, decodable: bool, now_ms: u64) -> bool {
         self.observe_producer(layer, producer);
         if !self.would_admit(layer, producer, decodable) {
             return false;
         }
-        self.commit_admit(layer, producer, decodable);
+        self.commit_admit(layer, producer, decodable, now_ms);
         true
     }
 }
@@ -2125,6 +2336,16 @@ impl Hub {
             sel.headroom_since = None;
             return None;
         }
+        // Decode-retry backoff: refuse new attempts until the
+        // deadline, keeping the proof for revalidation below.
+        // Composes with the budget fit; never grants eligibility.
+        let now_ms = now_ms();
+        if sel
+            .promo_retry_after_ms
+            .is_some_and(|retry_after| now_ms < retry_after)
+        {
+            return None;
+        }
         if !sel.promotion_ready || sel.pending.is_some() || sel.current != Layer::Low {
             return None;
         }
@@ -2132,7 +2353,7 @@ impl Hub {
         // only now: stale sample -> invalidate exactly like tick
         // expiry; estimate below 125% of the current high (the rate
         // rose after the proof) -> drop the window and the proof.
-        if !sel.sample_fresh(now_ms()) {
+        if !sel.sample_fresh(now_ms) {
             sel.invalidate_samples();
             return None;
         }
@@ -2603,7 +2824,17 @@ impl Hub {
                 p.queued_video.fetch_sub(1, Relaxed);
                 false
             } else {
-                if let Some(done) = sel.commit_admit(layer, producer, decodable) {
+                // Delivery stamp in THIS peer's selector-clock
+                // domain (`Peer::started`, the origin the peer
+                // loop reads elapsed ms from) -- the only domain
+                // `set_decode_pressure`/`tick` timestamps can be
+                // compared against without skew.
+                if let Some(done) = sel.commit_admit(
+                    layer,
+                    producer,
+                    decodable,
+                    p.started.elapsed().as_millis() as u64,
+                ) {
                     p.info.lock().unwrap().layer = Some(done.name().into());
                 }
                 true
@@ -2719,6 +2950,12 @@ impl Hub {
         }));
         let queued_video = Arc::new(AtomicUsize::new(0));
         let needs_kf = Arc::new(AtomicBool::new(false));
+        // The peer's selector-clock origin: stamped once here on
+        // the `Peer` (hub routing commits read it) and handed to
+        // the peer thread below (its loop reads elapsed ms from
+        // the same instant), so both sides of every selector
+        // timestamp comparison share one monotonic domain.
+        let started = Instant::now();
         let (tx, rx) = channel::<Msg>();
         let sockets: Vec<Arc<UdpSocket>> = sockets.into_iter().map(Arc::new).collect();
         {
@@ -2744,6 +2981,7 @@ impl Hub {
                 queued_video: queued_video.clone(),
                 needs_kf: needs_kf.clone(),
                 layer_sel: layer_sel.clone(),
+                started,
             },
             id,
         ) {
@@ -2771,7 +3009,6 @@ impl Hub {
             .name("instscreen-peer".into())
             .spawn(move || {
                 crate::prio::below_normal("Network");
-                let started = Instant::now();
                 if let Err(e) = run_peer(
                     rtc,
                     sockets,
@@ -2784,6 +3021,7 @@ impl Hub {
                     id,
                     hub_peer,
                     layer_sel,
+                    started,
                 ) {
                     eprintln!("[peer {id}] encerrado: {e:#}");
                 }
@@ -3506,6 +3744,10 @@ fn run_peer(
     peer_id: u64,
     hub: Weak<Hub>,
     layer_sel: Arc<Mutex<LayerSelector>>,
+    // Selector-clock origin, stamped by `accept_offer` on the
+    // `Peer` before the spawn: hub-side delivery commits
+    // (`commit_admit`) and this loop's elapsed reads share it.
+    started: Instant,
 ) -> Result<()> {
     // Per-layer IDR ask (forwarded by the hub to the encoder's
     // IdrGate, the sole limiter/coalescer), falling back to the
@@ -3550,7 +3792,6 @@ fn run_peer(
     let mut recovery = RecoveryThrottle::default();
     let mut sent_bytes = 0u64;
     let mut sent_mark = (Instant::now(), 0u64);
-    let started = Instant::now();
     // Kick str0m's ICE agent immediately (poll_timeout stays None until the first Timeout input,
     // which otherwise stalls ICE connectivity checks for the full 1 s stats interval).
     rtc.handle_input(Input::Timeout(started))?;
@@ -3720,19 +3961,19 @@ fn run_peer(
                         pressure_channel = Some(id);
                     }
                     Event::ChannelData(d) if pressure_channel == Some(d.id) => {
-                        // Decode-pressure signal for this peer alone:
-                        // parse/dedupe inside `apply_decode_pressure`
-                        // (binary, oversized, malformed, duplicate,
-                        // stale and wrong-session messages touch
-                        // nothing). The selector lock drops (`let`
-                        // block) before any IDR request callback runs.
+                        // Decode-pressure signal for this peer alone;
+                        // timestamp taken under `layer_sel`, so it
+                        // serializes with `commit_admit` stamps. The
+                        // guard drops before any IDR callback below.
                         let target = {
                             let mut sel = layer_sel.lock().unwrap();
+                            let now_ms = started.elapsed().as_millis() as u64;
                             apply_decode_pressure(
                                 &mut pressure_receiver,
                                 &mut sel,
                                 &d.data,
                                 d.binary,
+                                now_ms,
                             )
                         };
                         // Direct gate ask only on the delivery split
@@ -3865,30 +4106,20 @@ fn run_peer(
         // the range changes only when the encoded layers/rates do).
         {
             let now_ms = started.elapsed().as_millis() as u64;
-            let (target, promotion_ready) = {
+            let (target, promotion_due) = {
                 let mut sel = layer_sel.lock().unwrap();
                 let target = sel.tick(now_ms);
-                let ready = sel.promotion_ready;
-                (target, ready)
+                let due = sel.promotion_authorization_due(now_ms);
+                (target, due)
             };
             if let Some(Layer::Low) = target {
                 request_layer(Layer::Low);
             }
-            // Promotion: TWCC proof alone never begins the switch.
-            // The hub reserves the increase against the 70% upload
-            // budget under the peers lock (atomically with new
-            // admissions and other promotions) and only then is the
-            // IDR requested. Denied (or unknown upload): stay on Low
-            // probing -- this tick retries on the next pass, so a
-            // peer leaving or upload rising promotes without any new
-            // TWCC edge. The selector lock is dropped before the hub
-            // locks, keeping the hub-wide lock order. The clock is
-            // handed over as a closure so `try_promote` revalidates
-            // freshness only after taking its locks -- a sample that
-            // went stale while waiting on the peers lock must not
-            // authorize (see `Hub::try_promote`).
+            // Local retry filter (same lock as the tick): while the
+            // deadline is ahead, no hub locks are taken at all. Due
+            // promotions still revalidate under the hub locks.
             let clock = || started.elapsed().as_millis() as u64;
-            if promotion_ready
+            if promotion_due
                 && let Some(h) = hub.upgrade()
                 && h.try_promote(peer_id, &layer_sel, &clock) == Some(Layer::High)
             {
@@ -5670,7 +5901,7 @@ mod tests {
     fn selector_on(layer: Layer, rates: LayerRates) -> LayerSelector {
         let mut s = LayerSelector::new(rates);
         if s.effective() == layer {
-            assert!(s.admit(layer, 0, true), "complete a seleção inicial");
+            assert!(s.admit(layer, 0, true, 0), "complete a seleção inicial");
         } else {
             s.current = layer;
             s.pending = None;
@@ -6250,7 +6481,10 @@ mod tests {
             Some(Layer::Low),
             "B desce isolado"
         );
-        assert!(healthy.admit(Layer::Low, 0, true), "commit B na baixa");
+        assert!(
+            healthy.admit(Layer::Low, 0, true, 3_000),
+            "commit B na baixa"
+        );
         assert_eq!(
             stalled.last_estimate_kbps,
             Some(12_000),
@@ -6400,15 +6634,15 @@ mod tests {
         let mut seen = vec![s.bwe_range()];
         assert_eq!(s.begin_switch(Layer::Low), Some(Layer::Low));
         seen.push(s.bwe_range());
-        assert!(s.admit(Layer::Low, 0, true), "commit na baixa");
+        assert!(s.admit(Layer::Low, 0, true, 0), "commit na baixa");
         seen.push(s.bwe_range());
         assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
         seen.push(s.bwe_range());
-        assert!(s.admit(Layer::High, 0, true), "commit na alta");
+        assert!(s.admit(Layer::High, 0, true, 0), "commit na alta");
         seen.push(s.bwe_range());
         assert_eq!(s.begin_switch(Layer::Low), Some(Layer::Low));
         seen.push(s.bwe_range());
-        assert!(s.admit(Layer::Low, 0, true));
+        assert!(s.admit(Layer::Low, 0, true, 0));
         seen.push(s.bwe_range());
         assert!(
             seen.iter().all(|r| *r == Some((0, 11_250))),
@@ -6517,22 +6751,25 @@ mod tests {
     #[test]
     fn layer_switch_completes_only_at_decodable_target_au() {
         let mut s = LayerSelector::new(both_rates()); // pending High
-        assert!(!s.admit(Layer::Low, 0, true));
+        assert!(!s.admit(Layer::Low, 0, true, 0));
         assert!(
-            !s.admit(Layer::High, 0, false),
+            !s.admit(Layer::High, 0, false, 0),
             "P-frame / keyframe sem SPS"
         );
-        assert!(s.admit(Layer::High, 0, true), "IDR+SPS+PPS completa");
+        assert!(s.admit(Layer::High, 0, true, 0), "IDR+SPS+PPS completa");
         assert_eq!(s.current(), Layer::High);
         assert!(
-            !s.admit(Layer::Low, 0, true),
+            !s.admit(Layer::Low, 0, true, 0),
             "outra camada nunca intercala"
         );
-        assert!(s.admit(Layer::High, 0, false));
+        assert!(s.admit(Layer::High, 0, false, 0));
         assert_eq!(s.begin_switch(Layer::Low), Some(Layer::Low));
-        assert!(!s.admit(Layer::High, 0, true), "cauda da camada antiga");
-        assert!(!s.admit(Layer::Low, 0, false), "P-frame da baixa não troca");
-        assert!(s.admit(Layer::Low, 0, true));
+        assert!(!s.admit(Layer::High, 0, true, 0), "cauda da camada antiga");
+        assert!(
+            !s.admit(Layer::Low, 0, false, 0),
+            "P-frame da baixa não troca"
+        );
+        assert!(s.admit(Layer::Low, 0, true, 0));
         assert_eq!(s.current(), Layer::Low);
     }
 
@@ -6576,6 +6813,7 @@ mod tests {
             queued_video: queued_video.clone(),
             needs_kf: needs_kf.clone(),
             layer_sel: Arc::new(Mutex::new(sel)),
+            started: Instant::now(),
         });
         hub.peer_count
             .store(hub.peers.lock().unwrap().len(), Relaxed);
@@ -6598,6 +6836,7 @@ mod tests {
                 queued_video: Arc::new(AtomicUsize::new(0)),
                 needs_kf: Arc::new(AtomicBool::new(false)),
                 layer_sel: Arc::new(Mutex::new(sel)),
+                started: Instant::now(),
             },
             rx,
             info,
@@ -7046,6 +7285,7 @@ mod tests {
             queued_video: Arc::new(AtomicUsize::new(0)),
             needs_kf: Arc::new(AtomicBool::new(false)),
             layer_sel: Arc::new(Mutex::new(LayerSelector::new(both_rates()))),
+            started: Instant::now(),
         };
         // Durante a negociação, a alta some (fallback para software).
         hub.set_available_layers(&[(Layer::Low, 2_500)]);
@@ -7647,7 +7887,7 @@ mod tests {
         // A's viewer signals pressure on A's peer connection: only A demotes.
         let wire_a = format_decode_pressure("aaaa00001111", 1, true);
         assert_eq!(
-            apply_decode_pressure(&mut recv_a, &mut sel_a, wire_a.as_bytes(), false),
+            apply_decode_pressure(&mut recv_a, &mut sel_a, wire_a.as_bytes(), false, 0),
             Some(Layer::Low)
         );
         assert!(sel_a.decode_pressure);
@@ -7655,24 +7895,24 @@ mod tests {
         // B's own session reports no pressure: B untouched, still High.
         let wire_b = format_decode_pressure("bbbb00002222", 1, false);
         assert_eq!(
-            apply_decode_pressure(&mut recv_b, &mut sel_b, wire_b.as_bytes(), false),
+            apply_decode_pressure(&mut recv_b, &mut sel_b, wire_b.as_bytes(), false, 0),
             None
         );
         assert!(!sel_b.decode_pressure);
         assert_eq!(sel_b.current(), Layer::High);
         // Replay of A's wire (duplicate) is a no-op at the receiver.
         assert_eq!(
-            apply_decode_pressure(&mut recv_a, &mut sel_a, wire_a.as_bytes(), false),
+            apply_decode_pressure(&mut recv_a, &mut sel_a, wire_a.as_bytes(), false, 0),
             None
         );
         assert_eq!(sel_a.effective(), Layer::Low);
         // Malformed/binary traffic touches nothing.
         assert_eq!(
-            apply_decode_pressure(&mut recv_b, &mut sel_b, wire_a.as_bytes(), true),
+            apply_decode_pressure(&mut recv_b, &mut sel_b, wire_a.as_bytes(), true, 0),
             None
         );
         assert_eq!(
-            apply_decode_pressure(&mut recv_b, &mut sel_b, b"lixo", false),
+            apply_decode_pressure(&mut recv_b, &mut sel_b, b"lixo", false, 0),
             None
         );
         assert!(!sel_b.decode_pressure);
@@ -7681,25 +7921,25 @@ mod tests {
     #[test]
     fn decode_pressure_demotes_high_only_at_decodable_low_au() {
         let mut s = selector_on(Layer::High, both_rates());
-        assert_eq!(s.set_decode_pressure(true), Some(Layer::Low));
+        assert_eq!(s.set_decode_pressure(true, 0), Some(Layer::Low));
         assert_eq!(s.effective(), Layer::Low, "demotion begun, IDR owed");
         // Idempotente enquanto a demotion está em voo: nada de novo.
-        assert_eq!(s.set_decode_pressure(true), None);
+        assert_eq!(s.set_decode_pressure(true, 0), None);
         assert_eq!(s.effective(), Layer::Low);
         // Trocas só no AU válido da camada alvo: alta (mesmo decodificável)
         // e P da baixa não passam; o IDR+SPS/PPS da baixa completa.
-        assert!(!s.admit(Layer::High, 0, true));
-        assert!(!s.admit(Layer::Low, 0, false));
+        assert!(!s.admit(Layer::High, 0, true, 0));
+        assert!(!s.admit(Layer::Low, 0, false, 0));
         assert_eq!(s.current(), Layer::High, "ainda não trocou");
-        assert!(s.admit(Layer::Low, 0, true));
+        assert!(s.admit(Layer::Low, 0, true, 0));
         assert_eq!(s.current(), Layer::Low);
         assert_eq!(s.effective(), Layer::Low);
         // Limpar a pressão não promove ninguém sozinho.
-        assert_eq!(s.set_decode_pressure(false), None);
+        assert_eq!(s.set_decode_pressure(false, 0), None);
         assert!(!s.decode_pressure);
         assert_eq!(s.effective(), Layer::Low);
         // Reaplicar a pressão sobre a baixa não deve nada.
-        assert_eq!(s.set_decode_pressure(true), None);
+        assert_eq!(s.set_decode_pressure(true, 0), None);
         assert_eq!(s.effective(), Layer::Low);
     }
 
@@ -7716,7 +7956,7 @@ mod tests {
         // Pressão chega com a promoção pendente (IDR da alta a caminho):
         // cancela a troca, libera o orçamento reservado e deve um IDR da baixa.
         assert_eq!(
-            sel.lock().unwrap().set_decode_pressure(true),
+            sel.lock().unwrap().set_decode_pressure(true, 10_000),
             Some(Layer::Low)
         );
         assert_eq!(accounted(&hub), 2_500, "reserva da promoção liberada");
@@ -7725,6 +7965,11 @@ mod tests {
             assert!(s.decode_pressure);
             assert!(!s.promotion_ready);
             assert_eq!(s.effective(), Layer::Low);
+            assert_eq!(
+                s.promo_fail_streak, 0,
+                "bloqueio antes da entrega não conta"
+            );
+            assert_eq!(s.promo_retry_after_ms, None);
         }
         assert_eq!(hub.try_promote(1, &sel, &|| 10_000), None);
         // A cauda da baixa foi descartada durante a pendência: P da baixa
@@ -7754,7 +7999,7 @@ mod tests {
             "janela aberta antes da borda"
         );
         // Pressão sobre peer já na baixa: nenhum IDR devido, só o gate.
-        assert_eq!(sel.lock().unwrap().set_decode_pressure(true), None);
+        assert_eq!(sel.lock().unwrap().set_decode_pressure(true, 5_000), None);
         {
             let s = sel.lock().unwrap();
             assert_eq!(s.headroom_since, None, "borda invalida a janela de folga");
@@ -7774,7 +8019,7 @@ mod tests {
         assert_eq!(sel.lock().unwrap().effective(), Layer::Low);
         // Limpar o gate (alívio observável), sozinho, não troca nada
         // nem promove com a prova gasta sob pressão...
-        assert_eq!(sel.lock().unwrap().set_decode_pressure(false), None);
+        assert_eq!(sel.lock().unwrap().set_decode_pressure(false, 20_000), None);
         assert_eq!(sel.lock().unwrap().effective(), Layer::Low);
         // ...a janela TWCC só começa na primeira avaliação após a
         // limpeza e precisa dos 10 s inteiros a partir dela (aqui o
@@ -7855,18 +8100,18 @@ mod tests {
                 t0 + Duration::from_millis(t),
             ) {
                 if active {
-                    let owed = sel.lock().unwrap().set_decode_pressure(true);
+                    let owed = sel.lock().unwrap().set_decode_pressure(true, t);
                     if let Some(layer) = owed {
                         keyframes.push((t, layer));
                         assert!(
-                            sel.lock().unwrap().admit(layer, 0, true),
+                            sel.lock().unwrap().admit(layer, 0, true, t),
                             "AU decodificável do alvo completa a troca"
                         );
                         demotes.push(t);
                     }
                 } else {
                     clears.push(t);
-                    assert_eq!(sel.lock().unwrap().set_decode_pressure(false), None);
+                    assert_eq!(sel.lock().unwrap().set_decode_pressure(false, t), None);
                     assert_eq!(
                         sel.lock().unwrap().headroom_since,
                         None,
@@ -7874,18 +8119,19 @@ mod tests {
                     );
                 }
             }
-            // 2) TWCC mensurável suficiente a cada 1 s; prova completa
-            //    só vira troca pelo gate de orçamento do hub, com IDR.
+            // 2) TWCC a cada 1 s; como no `run_peer`, o filtro
+            //    local só chama o hub com a prova devida (prazo
+            //    vencido) -- o retry sai no prazo, sem borda nova.
             if t.is_multiple_of(1_000) {
-                let target = measurable(&mut sel.lock().unwrap(), 12_000, t);
-                if target == Some(Layer::High)
-                    && hub.try_promote(1, &sel, &|| t) == Some(Layer::High)
-                {
-                    keyframes.push((t, Layer::High));
-                    assert!(sel.lock().unwrap().admit(Layer::High, 0, true));
-                    promotes.push(t);
-                    promoted_once = true;
-                }
+                let _ = measurable(&mut sel.lock().unwrap(), 12_000, t);
+            }
+            if sel.lock().unwrap().promotion_authorization_due(t)
+                && hub.try_promote(1, &sel, &|| t) == Some(Layer::High)
+            {
+                keyframes.push((t, Layer::High));
+                assert!(sel.lock().unwrap().admit(Layer::High, 0, true, t));
+                promotes.push(t);
+                promoted_once = true;
             }
             if demotes.len() >= 3 {
                 break;
@@ -7909,17 +8155,19 @@ mod tests {
     /// que resta: com a janela TWCC recomeçando só após o alívio
     /// observável, a re-promoção exige os 10 s inteiros DEPOIS da
     /// limpeza da pressão (antes ela saía na hora, sobre folga
-    /// acumulada sob pressão) -- mas o ciclo não some, só
-    /// desacelera, porque os sinais na Low (decode 5 ms limpando a
-    /// pressão + TWCC com folga) são indistinguíveis entre
-    /// "a alta continua cara sob a mesma carga" e "a pressão
-    /// melhorou de verdade": as duas simulações abaixo são
-    /// idênticas até a primeira re-promoção e só divergem quando o
-    /// decode da alta volta a ser observado. Nenhuma política
-    /// (backoff, demote permanente) é inventada para essa
-    /// ambiguidade -- sem sinal que a distinga, a decisão é a
-    /// aprovada: alívio + prova TWCC nova integral + orçamento, e a
-    /// pressão da alta, se ainda existir, demote de novo.
+    /// acumulada sob pressão), porque os sinais na Low (decode
+    /// 5 ms limpando a pressão + TWCC com folga) são
+    /// indistinguíveis entre "a alta continua cara sob a mesma
+    /// carga" e "a pressão melhorou de verdade": as duas
+    /// simulações abaixo são idênticas até a primeira re-promoção
+    /// e só divergem quando o decode da alta volta a ser
+    /// observado. A política autorizada para essa ambiguidade é
+    /// o backoff progressivo de retry de decode: a primeira
+    /// re-promoção sai normal (prova nova integral pós-alívio);
+    /// se a pressão demote-la em até 10 s da primeira entrega, a
+    /// próxima tentativa do MESMO peer espera o piso da escada
+    /// (30 s da falha), e assim por diante -- a recuperação
+    /// genuína (run B) promove uma vez e fica, sem penalidade.
     #[test]
     fn expensive_high_cheap_low_cycle_reearns_twcc_window_after_relief() {
         let run_a = simulate_expensive_high_cheap_low_cycle(16);
@@ -7947,23 +8195,34 @@ mod tests {
         assert_eq!(&kfs_a[..2], &kfs_b[..2], "mesmos keyframes até promover");
         assert_eq!(kfs_a[0], (demotes_a[0], Layer::Low));
         assert_eq!(kfs_a[1], (promotes_a[0], Layer::High));
-        // Janela medida depois da limpeza: a promoção só sai uma
-        // janela TWCC inteira após o alívio (grade de 1 s), nunca
-        // sobre folga acumulada enquanto a pressão estava ativa.
-        for (clear, promote) in clears_a.iter().zip(promotes_a.iter()) {
-            let window = promote - clear;
-            assert!(
-                (LAYER_UP_SUSTAIN_MS..LAYER_UP_SUSTAIN_MS + 2_000).contains(&window),
-                "janela TWCC pós-alívio medida: {window} ms (queria ~{LAYER_UP_SUSTAIN_MS})"
-            );
-        }
-        for (demote, promote) in demotes_a.iter().zip(promotes_a.iter()) {
-            assert!(
-                promote - demote >= 19_000,
-                "permanece na baixa: {} ms (10 s de alívio do tracker + janela nova)",
-                promote - demote
-            );
-        }
+        // Primeira re-promoção: janela TWCC inteira medida depois
+        // da limpeza (grade de 1 s), nunca sobre folga acumulada
+        // enquanto a pressão estava ativa -- e sem penalidade,
+        // porque a alta inicial era admissão, não promoção.
+        let first_window = promotes_a[0] - clears_a[0];
+        assert!(
+            (LAYER_UP_SUSTAIN_MS..LAYER_UP_SUSTAIN_MS + 2_000).contains(&first_window),
+            "janela TWCC pós-alívio medida: {first_window} ms (queria ~{LAYER_UP_SUSTAIN_MS})"
+        );
+        assert!(
+            promotes_a[0] - demotes_a[0] >= 19_000,
+            "permanece na baixa: {} ms (10 s de alívio do tracker + janela nova)",
+            promotes_a[0] - demotes_a[0]
+        );
+        // A re-promoção demovida pela pressão ~2 s após a entrega
+        // é a 1ª falha rápida: a próxima tentativa só sai no piso
+        // da escada (30 s da falha), mesmo com alívio+janela TWCC
+        // completos muito antes (~20 s) -- a folga recente não
+        // fura o intervalo, só o cumpre sem nova espera depois.
+        let retry_gap = promotes_a[1] - demotes_a[1];
+        assert!(
+            (30_000..31_000).contains(&retry_gap),
+            "retry após falha rápida: {retry_gap} ms (queria o piso de 30 s)"
+        );
+        assert!(
+            promotes_a[1] - clears_a[1] >= 19_000,
+            "pós-alívio também espera a janela encher dentro do piso"
+        );
         // Hipótese restante (mesma carga): o ciclo se repete -- a
         // alta continua a 16 ms, a pressão reativa 2 s após voltar e
         // demote de novo, por várias transições.
@@ -7987,6 +8246,579 @@ mod tests {
         );
         assert_eq!(promotes_b.len(), 1);
         assert_eq!(final_b, Layer::High);
+    }
+
+    /// Uma promoção Low->High entregue em `delivered_ms` e demovida
+    /// pela pressão em `pressure_ms`, com o AU decodificável da
+    /// baixa completando a demote no mesmo passo e o alívio
+    /// liberando o gate em seguida (como o tracker faria na baixa
+    /// barata). Relógio sintético único, passado explicitamente.
+    fn promo_quick_fail(s: &mut LayerSelector, delivered_ms: u64, pressure_ms: u64) {
+        assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
+        assert!(s.admit(Layer::High, 0, true, delivered_ms));
+        assert_eq!(s.set_decode_pressure(true, pressure_ms), Some(Layer::Low));
+        assert!(s.admit(Layer::Low, 0, true, pressure_ms));
+        assert_eq!(s.set_decode_pressure(false, pressure_ms), None);
+        assert_eq!(s.current(), Layer::Low);
+    }
+
+    /// Escada progressiva da política autorizada: falhas rápidas
+    /// consecutivas do mesmo peer esperam 30/60/120/240 s e então
+    /// o teto de 300 s (duas vezes conferido), sempre contados do
+    /// instante da falha. Peer novo parte sem penalidade.
+    #[test]
+    fn decode_promo_quick_failures_ladder_30_60_120_240_300_cap() {
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(s.promo_fail_streak, 0, "peer novo sem penalidade");
+        assert_eq!(s.promo_retry_after_ms, None);
+        let expected = [30_000u64, 60_000, 120_000, 240_000, 300_000, 300_000];
+        let mut t = 0u64;
+        for (i, backoff) in expected.iter().enumerate() {
+            let pressure = t + 5_000; // 5 s após a entrega: dentro da janela
+            promo_quick_fail(&mut s, t, pressure);
+            assert_eq!(s.promo_fail_streak, i as u32 + 1, "sequência de falhas");
+            assert_eq!(
+                s.promo_retry_after_ms,
+                Some(pressure + backoff),
+                "{}ª falha rápida espera {} ms a partir da falha",
+                i + 1,
+                backoff
+            );
+            // Um tick no prazo não mexe no prazo nem troca nada.
+            t = pressure + backoff;
+            assert_eq!(s.tick(t), None);
+            assert_eq!(s.promo_retry_after_ms, Some(t));
+        }
+    }
+
+    /// Fronteiras da contagem: só a pressão que demote uma
+    /// promoção já entregue em até 10 s conta. Exatamente 10 s
+    /// conta; 10_001 ms não (nem sucesso nem falha); interromper
+    /// a alta aos 30 s pela pressão mantém a sequência sem novo
+    /// prazo; demote por BWE, cancelamento por rates antes da
+    /// entrega e a alta de admissão nunca contam.
+    #[test]
+    fn decode_promo_fail_window_boundaries_and_non_counting_interruptions() {
+        // Exatamente na borda dos 10 s: conta.
+        let mut s = selector_on(Layer::Low, both_rates());
+        promo_quick_fail(&mut s, 100_000, 110_000);
+        assert_eq!(s.promo_fail_streak, 1, "10 s cravados contam");
+        assert_eq!(s.promo_retry_after_ms, Some(140_000));
+        // 10_001 ms após a entrega: demote, mas não conta nem zera.
+        let mut s = selector_on(Layer::Low, both_rates());
+        promo_quick_fail(&mut s, 100_000, 110_001);
+        assert_eq!(s.promo_fail_streak, 0, "fora da janela não é falha rápida");
+        assert_eq!(s.promo_retry_after_ms, None);
+        // Sequência com uma falha: interromper a alta aos 30 s
+        // (fora da janela, antes dos 60 s) pela pressão não soma
+        // nem recupera -- o prazo anterior segue o único vigente.
+        let mut s = selector_on(Layer::Low, both_rates());
+        promo_quick_fail(&mut s, 0, 5_000);
+        assert_eq!(s.promo_retry_after_ms, Some(35_000));
+        promo_quick_fail(&mut s, 40_000, 70_000);
+        assert_eq!(
+            s.promo_fail_streak, 1,
+            "interrupção aos 30 s não é sucesso nem falha"
+        );
+        assert_eq!(s.promo_retry_after_ms, Some(35_000), "sem prazo novo");
+        // Demote por BWE 5 s após a entrega: nunca conta.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
+        assert!(s.admit(Layer::High, 0, true, 200_000));
+        assert_eq!(measurable(&mut s, 1_000, 200_000), None);
+        assert_eq!(
+            measurable(&mut s, 1_000, 202_000),
+            Some(Layer::Low),
+            "2 s abaixo da alta demove por BWE"
+        );
+        assert!(s.admit(Layer::Low, 0, true, 202_000));
+        assert_eq!(s.promo_fail_streak, 0, "BWE não conta");
+        assert_eq!(s.promo_retry_after_ms, None);
+        assert!(!s.promo_attempt_open);
+        // Cancelamento por rates (alta sobe) antes da entrega: nunca conta.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
+        assert_eq!(
+            s.set_rates(LayerRates {
+                high_kbps: Some(16_000),
+                low_kbps: Some(2_500),
+            }),
+            Some(Layer::Low)
+        );
+        assert_eq!(s.promo_fail_streak, 0, "rates não contam");
+        assert_eq!(s.promo_retry_after_ms, None);
+        assert!(!s.promo_attempt_open);
+        // Pressão antes da entrega (promoção pendente): nunca conta.
+        let mut s = selector_on(Layer::Low, both_rates());
+        assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
+        assert_eq!(s.set_decode_pressure(true, 3_000), Some(Layer::Low));
+        assert_eq!(
+            s.promo_fail_streak, 0,
+            "bloqueio antes da entrega não conta"
+        );
+        assert_eq!(s.promo_retry_after_ms, None);
+        // Alta de admissão demovida pela pressão: nunca conta.
+        let mut s = selector_on(Layer::High, both_rates());
+        assert_eq!(s.set_decode_pressure(true, 5_000), Some(Layer::Low));
+        assert!(s.admit(Layer::Low, 0, true, 5_000));
+        assert_eq!(s.promo_fail_streak, 0, "admissão não é promoção");
+        assert_eq!(s.promo_retry_after_ms, None);
+    }
+
+    /// Recuperação: 60 s contínuos de alta desde a primeira
+    /// entrega, sem nova pressão, zeram a sequência (a escada
+    /// recomeça do piso); 59_999 ms ainda não bastam. Pressão
+    /// aplicada durante a stint (gate retido sem baixa) impede a
+    /// recuperação daquela stint e, sem demote, nunca conta.
+    #[test]
+    fn decode_promo_stable_high_60s_recovers_and_pressure_in_stint_blocks_it() {
+        let mut s = selector_on(Layer::Low, both_rates());
+        promo_quick_fail(&mut s, 0, 5_000);
+        promo_quick_fail(&mut s, 40_000, 45_000);
+        assert_eq!(s.promo_fail_streak, 2);
+        assert_eq!(s.promo_retry_after_ms, Some(105_000));
+        // Terceira promoção entregue em 110_000, estável desde então.
+        assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
+        assert!(s.admit(Layer::High, 0, true, 110_000));
+        assert_eq!(s.tick(169_999), None);
+        assert_eq!(
+            s.promo_fail_streak, 2,
+            "59_999 ms de alta estável não recuperam"
+        );
+        assert_eq!(s.tick(170_000), None);
+        assert_eq!(
+            s.promo_fail_streak, 0,
+            "60 s contínuos recuperam a sequência"
+        );
+        assert_eq!(s.promo_retry_after_ms, None);
+        assert!(!s.promo_attempt_open);
+        // Pressão tardia demove sem contar contra a sequência
+        // recuperada, e a escada recomeça do primeiro degrau.
+        assert_eq!(s.set_decode_pressure(true, 175_000), Some(Layer::Low));
+        assert!(s.admit(Layer::Low, 0, true, 175_000));
+        assert_eq!(s.set_decode_pressure(false, 175_000), None);
+        assert_eq!(s.promo_fail_streak, 0);
+        promo_quick_fail(&mut s, 180_000, 185_000);
+        assert_eq!(s.promo_fail_streak, 1);
+        assert_eq!(
+            s.promo_retry_after_ms,
+            Some(215_000),
+            "piso da escada de novo"
+        );
+        // Pressão na stint sem baixa para demotar: sem contagem e
+        // sem recuperação naquela stint, por mais longa que seja.
+        let mut s = selector_on(Layer::Low, both_rates());
+        promo_quick_fail(&mut s, 0, 5_000);
+        assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
+        assert!(s.admit(Layer::High, 0, true, 40_000));
+        assert_eq!(
+            s.set_rates(LayerRates {
+                high_kbps: Some(9_000),
+                low_kbps: None,
+            }),
+            None,
+            "fallback só-alta: a alta vigente fica"
+        );
+        assert_eq!(
+            s.set_decode_pressure(true, 45_000),
+            None,
+            "sem baixa, sem demote"
+        );
+        assert_eq!(s.promo_fail_streak, 1, "sem demote não há contagem");
+        assert_eq!(s.tick(101_000), None);
+        assert_eq!(s.promo_fail_streak, 1, "pressão na stint impede os 60 s");
+        assert_eq!(
+            s.set_rates(both_rates()),
+            Some(Layer::Low),
+            "gate retido demove"
+        );
+        assert!(s.admit(Layer::Low, 0, true, 101_000));
+        assert_eq!(
+            s.promo_fail_streak, 1,
+            "demote de fallback também não conta"
+        );
+    }
+
+    /// Retomada de alta por cancelamento de demote aguardando
+    /// decodificável: `begin_switch(Low)` limpa o relógio da stint;
+    /// o primeiro AU decodificável da alta reabre a cadeia e abre
+    /// outro período contínuo de 60 s -- sem virar promoção
+    /// voluntária (nunca conta como falha rápida).
+    #[test]
+    fn decode_promo_cancelled_bwe_demote_resumes_high_and_restarts_recovery_clock() {
+        let resumed_high = || {
+            let mut s = selector_on(Layer::Low, both_rates());
+            promo_quick_fail(&mut s, 0, 5_000);
+            assert_eq!(s.promo_fail_streak, 1);
+            assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
+            assert!(s.admit(Layer::High, 0, true, 40_000));
+            assert_eq!(measurable(&mut s, 1_000, 40_000), None);
+            assert_eq!(measurable(&mut s, 1_000, 42_000), Some(Layer::Low));
+            assert_eq!(s.high_since_ms, None, "o demote encerra a stint");
+            // A baixa some antes do primeiro AU dela: `set_rates`
+            // cancela a descida de volta à alta aguardando.
+            assert_eq!(
+                s.set_rates(LayerRates {
+                    high_kbps: Some(9_000),
+                    low_kbps: None,
+                }),
+                Some(Layer::High)
+            );
+            assert!(s.awaiting_decodable);
+            assert!(!s.admit(Layer::High, 0, false, 43_000), "P barrado");
+            assert!(s.admit(Layer::High, 0, true, 44_000), "cadeia reabre");
+            s
+        };
+        let mut s = resumed_high();
+        assert_eq!(s.current(), Layer::High);
+        assert!(!s.awaiting_decodable);
+        assert_eq!(s.high_since_ms, Some(44_000), "relógio desde a retomada");
+        assert!(!s.promo_attempt_open, "retomada não é promoção voluntária");
+        assert_eq!(s.promo_first_au_ms, None, "sem herdar a entrega antiga");
+        assert_eq!(s.tick(103_999), None);
+        assert_eq!(
+            s.promo_fail_streak, 1,
+            "59_999 ms desde a retomada não recuperam"
+        );
+        assert_eq!(s.promo_retry_after_ms, Some(35_000));
+        assert_eq!(s.tick(104_000), None);
+        assert_eq!(s.promo_fail_streak, 0, "60 s desde a retomada recuperam");
+        assert_eq!(s.promo_retry_after_ms, None);
+        // Logo após retomar, pressão demove sem contar: não foi
+        // promoção voluntária, mesmo a 5 s da reabertura.
+        let mut s = resumed_high();
+        assert_eq!(s.set_rates(both_rates()), None);
+        assert_eq!(s.set_decode_pressure(true, 49_000), Some(Layer::Low));
+        assert_eq!(s.promo_fail_streak, 1, "retomada forçada nunca conta");
+        assert_eq!(s.promo_retry_after_ms, Some(35_000), "sem prazo novo");
+    }
+
+    /// Timestamps incoerentes nunca contam nem recuperam:
+    /// pressão antes da entrega (`checked_sub`) não é falha
+    /// rápida, e tick anterior ao carimbo da stint não recupera.
+    #[test]
+    fn decode_promo_incoherent_timestamps_never_count_or_recover() {
+        let mut s = selector_on(Layer::Low, both_rates());
+        promo_quick_fail(&mut s, 0, 5_000);
+        assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
+        assert!(s.admit(Layer::High, 0, true, 100_000));
+        assert_eq!(s.tick(99_999), None);
+        assert_eq!(
+            s.promo_fail_streak, 1,
+            "tick anterior à entrega não recupera"
+        );
+        assert_eq!(s.set_decode_pressure(true, 99_000), Some(Layer::Low));
+        assert_eq!(s.promo_fail_streak, 1, "antes da entrega não conta");
+        assert_eq!(s.promo_retry_after_ms, Some(35_000));
+    }
+
+    /// O gate de retry no `try_promote`, em composição com as
+    /// travas existentes: dentro do prazo nenhuma autorização
+    /// sai (a prova TWCC completa e fresca é mantida); no prazo
+    /// exato quem decide volta a ser o orçamento medido; a
+    /// entrega do primeiro AU decodificável fecha a promoção.
+    #[test]
+    fn decode_promo_retry_gate_blocks_until_deadline_then_budget_decides() {
+        let hub = Hub::new(9_000, 20_000, 5, Arc::new(|| {})); // orçamento 14_000
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let (rx, q, _kf, info) =
+            fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        // Falha rápida sintética: entregue em 0, demovida em 5_000;
+        // piso de 30 s -> retry_after 35_000.
+        promo_quick_fail(&mut sel.lock().unwrap(), 0, 5_000);
+        assert_eq!(sel.lock().unwrap().promo_retry_after_ms, Some(35_000));
+        // Folga TWCC recente: a prova completa em 15_000 (janela
+        // nova pós-alívio) e segue fresca até o prazo, como o loop
+        // real semeando mensuráveis -- dentro do prazo, nada sai.
+        assert_eq!(measurable(&mut sel.lock().unwrap(), 12_000, 5_000), None);
+        assert_eq!(measurable(&mut sel.lock().unwrap(), 12_000, 10_000), None);
+        assert_eq!(
+            measurable(&mut sel.lock().unwrap(), 12_000, 15_000),
+            Some(Layer::High)
+        );
+        for t in [20_000, 25_000, 30_000, 34_000] {
+            assert_eq!(measurable(&mut sel.lock().unwrap(), 12_000, t), None);
+        }
+        assert!(
+            sel.lock().unwrap().promotion_ready,
+            "prova completa e fresca"
+        );
+        assert_eq!(
+            hub.try_promote(1, &sel, &|| 34_999),
+            None,
+            "1 ms antes do prazo o retry segura"
+        );
+        assert!(
+            sel.lock().unwrap().promotion_ready,
+            "a trava de retry não gasta a prova"
+        );
+        // No prazo exato, o orçamento volta a mandar: 12_000 de
+        // upload (8_400 de orçamento) não comportam a alta de
+        // 9_000 sozinha; restaurado 20_000, autoriza.
+        *hub.upload_kbps.lock().unwrap() = 12_000;
+        assert_eq!(
+            hub.try_promote(1, &sel, &|| 35_000),
+            None,
+            "orçamento insuficiente"
+        );
+        *hub.upload_kbps.lock().unwrap() = 20_000;
+        assert_eq!(
+            hub.try_promote(1, &sel, &|| 35_000),
+            Some(Layer::High),
+            "vencido o prazo, a prova recente promove"
+        );
+        // Entrega: P da alta barrado na troca; o IDR+SPS/PPS fecha.
+        hub.send_video_layer(au_bytes(71, false), 100, false, Layer::High, 0);
+        assert!(drain_video(&rx).is_empty(), "P da alta barrado na troca");
+        q.store(0, Relaxed);
+        let hi_dec = au_bytes(72, true);
+        hub.send_video_layer(hi_dec.clone(), 100, true, Layer::High, 0);
+        assert_eq!(drain_video(&rx), vec![hi_dec.to_vec()]);
+        assert_eq!(info.lock().unwrap().layer.as_deref(), Some("alta"));
+        assert_eq!(sel.lock().unwrap().current(), Layer::High);
+    }
+
+    /// Filtro local de prazo: antes do deadline o loop nem chama
+    /// o hub (prova intacta); chamado diretamente, o hub segue
+    /// revalidando sob seus locks e só autoriza no prazo.
+    #[test]
+    fn decode_promo_local_filter_defers_hub_until_deadline_and_hub_revalidates() {
+        let hub = Hub::new(9_000, 20_000, 5, Arc::new(|| {})); // orçamento 14_000
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        promo_quick_fail(&mut sel.lock().unwrap(), 0, 5_000);
+        assert!(
+            !sel.lock().unwrap().promotion_authorization_due(100_000),
+            "sem prova, nada devido"
+        );
+        assert_eq!(measurable(&mut sel.lock().unwrap(), 12_000, 5_000), None);
+        assert_eq!(measurable(&mut sel.lock().unwrap(), 12_000, 10_000), None);
+        assert_eq!(
+            measurable(&mut sel.lock().unwrap(), 12_000, 15_000),
+            Some(Layer::High)
+        );
+        for t in [20_000, 25_000, 30_000] {
+            assert_eq!(measurable(&mut sel.lock().unwrap(), 12_000, t), None);
+        }
+        {
+            let s = sel.lock().unwrap();
+            assert!(s.promotion_ready);
+            assert!(
+                !s.promotion_authorization_due(34_999),
+                "antes do prazo, sem hub"
+            );
+            assert!(s.promotion_authorization_due(35_000), "no prazo, devido");
+            assert!(s.promotion_ready, "ler o filtro não gasta a prova");
+        }
+        assert_eq!(
+            hub.try_promote(1, &sel, &|| 34_999),
+            None,
+            "hub revalida sob lock"
+        );
+        assert!(sel.lock().unwrap().promotion_ready, "prova mantida");
+        assert_eq!(
+            hub.try_promote(1, &sel, &|| 35_000),
+            Some(Layer::High),
+            "no prazo o hub autoriza"
+        );
+    }
+
+    /// Isolamento por peer: a penalidade de um espectador nunca
+    /// atrasa o outro, e um peer novo (sem sequência) promove na
+    /// primeira prova; o penalizado só volta no seu prazo e com
+    /// prova TWCC fresca própria.
+    #[test]
+    fn decode_promo_backoff_is_isolated_and_new_peer_unpenalized() {
+        let hub = Hub::new(9_000, 40_000, 5, Arc::new(|| {})); // orçamento 28_000
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let _ = fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        let sel_a = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        let sel_b = hub.peers.lock().unwrap()[1].layer_sel.clone();
+        promo_quick_fail(&mut sel_a.lock().unwrap(), 0, 5_000);
+        // Ambos com prova TWCC fresca completa em 16_000.
+        for sel in [&sel_a, &sel_b] {
+            assert_eq!(measurable(&mut sel.lock().unwrap(), 12_000, 6_000), None);
+            assert_eq!(measurable(&mut sel.lock().unwrap(), 12_000, 11_000), None);
+            assert_eq!(
+                measurable(&mut sel.lock().unwrap(), 12_000, 16_000),
+                Some(Layer::High)
+            );
+        }
+        assert_eq!(
+            hub.try_promote(1, &sel_a, &|| 20_000),
+            None,
+            "A está no retry da própria falha"
+        );
+        assert_eq!(
+            hub.try_promote(2, &sel_b, &|| 20_000),
+            Some(Layer::High),
+            "B, sem sequência, promove na primeira prova"
+        );
+        assert!(sel_b.lock().unwrap().admit(Layer::High, 0, true, 20_000));
+        assert_eq!(
+            sel_a.lock().unwrap().current(),
+            Layer::Low,
+            "A segue na baixa"
+        );
+        assert_eq!(sel_a.lock().unwrap().promo_retry_after_ms, Some(35_000));
+        // A só promove com o prazo vencido E prova fresca nova
+        // (a de 16_000 expirou): janela TWCC própria de 34_000..
+        assert_eq!(measurable(&mut sel_a.lock().unwrap(), 12_000, 34_000), None);
+        assert_eq!(measurable(&mut sel_a.lock().unwrap(), 12_000, 39_000), None);
+        assert_eq!(
+            measurable(&mut sel_a.lock().unwrap(), 12_000, 44_000),
+            Some(Layer::High)
+        );
+        assert_eq!(hub.try_promote(1, &sel_a, &|| 44_000), Some(Layer::High));
+        assert_eq!(sel_b.lock().unwrap().current(), Layer::High, "B intacto");
+    }
+
+    /// Simulação sintética sustentada: duas sessões com a mesma
+    /// carga do achado R1 (decode 16 ms na alta, 5 ms na baixa,
+    /// TWCC sempre suficiente), 30 min sintéticos sem espera real.
+    /// A sessão A começa em 0; a B entra aos 600 s, fresca. Cada
+    /// passo espelha os caminhos reais: amostras do tracker do
+    /// espectador -> pressão no seletor, AU decodificável
+    /// fechando a troca no mesmo passo, mensuráveis TWCC a cada
+    /// 1 s e autorização tentada a cada volta como no `run_peer`.
+    struct PromoSim {
+        sel: Arc<Mutex<LayerSelector>>,
+        tracker: crate::stats::DecodePressureTracker,
+        demotes: Vec<u64>,
+        promotes: Vec<u64>,
+        keyframes: Vec<(u64, Layer)>,
+    }
+
+    impl PromoSim {
+        fn new(sel: Arc<Mutex<LayerSelector>>) -> Self {
+            Self {
+                sel,
+                tracker: crate::stats::DecodePressureTracker::new(),
+                demotes: Vec::new(),
+                promotes: Vec::new(),
+                keyframes: Vec::new(),
+            }
+        }
+
+        fn step(&mut self, hub: &Hub, id: u64, t: u64, t0: Instant) {
+            let cost_ms = match self.sel.lock().unwrap().current() {
+                Layer::High => 16,
+                Layer::Low => 5,
+            };
+            if let Some(active) = self.tracker.on_sample(
+                Some(Duration::from_millis(cost_ms)),
+                t0 + Duration::from_millis(t),
+            ) {
+                if active {
+                    let owed = self.sel.lock().unwrap().set_decode_pressure(true, t);
+                    if let Some(layer) = owed {
+                        self.keyframes.push((t, layer));
+                        assert!(self.sel.lock().unwrap().admit(layer, 0, true, t));
+                        self.demotes.push(t);
+                    }
+                } else {
+                    assert_eq!(self.sel.lock().unwrap().set_decode_pressure(false, t), None);
+                }
+            }
+            if t.is_multiple_of(1_000) {
+                let _ = measurable(&mut self.sel.lock().unwrap(), 12_000, t);
+            }
+            if self.sel.lock().unwrap().promotion_authorization_due(t)
+                && hub.try_promote(id, &self.sel, &|| t) == Some(Layer::High)
+            {
+                self.keyframes.push((t, Layer::High));
+                assert!(self.sel.lock().unwrap().admit(Layer::High, 0, true, t));
+                self.promotes.push(t);
+            }
+        }
+
+        /// Intervalos entre cada demote e a promoção seguinte.
+        fn retry_gaps(&self) -> Vec<u64> {
+            self.promotes
+                .iter()
+                .zip(self.demotes.iter())
+                .map(|(p, d)| p - d)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn decode_promo_backoff_ladder_over_thirty_synthetic_minutes_two_sessions() {
+        let hub = Hub::new(9_000, 40_000, 5, Arc::new(|| {})); // orçamento 28_000
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let _ = fake_peer(&hub, 2, selector_on(Layer::High, both_rates()), true, None);
+        let sel_a = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        let sel_b = hub.peers.lock().unwrap()[1].layer_sel.clone();
+        let t0 = Instant::now();
+        let mut a = PromoSim::new(sel_a);
+        let mut b = PromoSim::new(sel_b);
+        let mut t = 0u64;
+        while t <= 1_800_000 {
+            a.step(&hub, 1, t, t0);
+            if t >= 600_000 {
+                b.step(&hub, 2, t, t0);
+            }
+            t += 100;
+        }
+        // A: a primeira promoção sai pela prova normal (a alta
+        // inicial era admissão); daí em diante cada falha rápida
+        // (~2 s após a entrega) espaça a próxima tentativa pela
+        // escada inteira, com o teto de 300 s repetido até o fim
+        // dos 30 min -- tentativas seguem acontecendo, sem virar
+        // permanentes nem reverter ao ciclo rápido de ~20 s.
+        let gaps_a = a.retry_gaps();
+        assert!(
+            gaps_a.len() >= 7,
+            "tentativas possíveis em 30 min: {} intervalos {gaps_a:?}",
+            gaps_a.len()
+        );
+        for (gap, expected) in gaps_a[1..].iter().zip(
+            [30_000u64, 60_000, 120_000, 240_000]
+                .iter()
+                .chain(std::iter::repeat(&300_000u64)),
+        ) {
+            assert!(
+                (*expected..*expected + 1_000).contains(gap),
+                "intervalo {gap} ms (queria ~{expected} ms)"
+            );
+        }
+        // B entrou fresca aos 600 s, quando A já estava no teto:
+        // seus dois primeiros intervalos são os pisos da escada
+        // nova, sem herdar a penalidade da sessão A.
+        let gaps_b = b.retry_gaps();
+        assert!(gaps_b.len() >= 3, "B cicla por conta própria: {gaps_b:?}");
+        assert!(
+            (30_000..31_000).contains(&gaps_b[1]),
+            "primeiro retry de B: {} ms",
+            gaps_b[1]
+        );
+        assert!(
+            (60_000..61_000).contains(&gaps_b[2]),
+            "segundo retry de B: {} ms",
+            gaps_b[2]
+        );
+        assert!(b.demotes[0] >= 600_000, "B só existe a partir dos 600 s");
+        // IDRs: exatamente um pedido por transição observada, da
+        // camada da transição, nunca um a mais (sem sondagem
+        // temporizada por baixo do backoff).
+        for sim in [&a, &b] {
+            assert_eq!(
+                sim.keyframes.len(),
+                sim.demotes.len() + sim.promotes.len(),
+                "um IDR por transição"
+            );
+            for (t, layer) in &sim.keyframes {
+                assert!(
+                    sim.demotes.contains(t) && *layer == Layer::Low
+                        || sim.promotes.contains(t) && *layer == Layer::High,
+                    "IDR sem transição em {t}"
+                );
+            }
+        }
     }
 
     /// Sem sondagem temporizada nem teto: 16 ms de decode inalterados
@@ -8020,7 +8852,7 @@ mod tests {
         {
             let mut s = sel.lock().unwrap();
             assert_eq!(
-                apply_decode_pressure(&mut receiver, &mut s, on.text.as_bytes(), false),
+                apply_decode_pressure(&mut receiver, &mut s, on.text.as_bytes(), false, 2_000),
                 None,
                 "já na baixa: só arma o gate"
             );
@@ -8073,7 +8905,7 @@ mod tests {
         {
             let mut s = sel.lock().unwrap();
             assert_eq!(
-                apply_decode_pressure(&mut receiver, &mut s, off.text.as_bytes(), false),
+                apply_decode_pressure(&mut receiver, &mut s, off.text.as_bytes(), false, 7_210_100),
                 None,
                 "limpar o gate sozinho não troca nada"
             );
@@ -8121,7 +8953,7 @@ mod tests {
             fake_peer(&hub, 2, selector_on(Layer::High, both_rates()), true, None);
         let sel_a = hub.peers.lock().unwrap()[0].layer_sel.clone();
         assert_eq!(
-            sel_a.lock().unwrap().set_decode_pressure(true),
+            sel_a.lock().unwrap().set_decode_pressure(true, 0),
             Some(Layer::Low)
         );
         // Sob carga: fila de A cheia derruba até o IDR decodificável da
@@ -8176,10 +9008,10 @@ mod tests {
             low_kbps: Some(2_500),
         };
         let mut s = selector_on(Layer::Low, low_only);
-        assert_eq!(s.set_decode_pressure(true), None);
+        assert_eq!(s.set_decode_pressure(true, 0), None);
         assert!(s.decode_pressure);
         assert_eq!(s.effective(), Layer::Low);
-        assert_eq!(s.set_decode_pressure(false), None);
+        assert_eq!(s.set_decode_pressure(false, 0), None);
         // Só a alta existe: não há 720p30 para pedir — gate fica armado
         // sem troca, e quando a baixa aparece a avaliação a bloqueia.
         let high_only = LayerRates {
@@ -8187,7 +9019,7 @@ mod tests {
             low_kbps: None,
         };
         let mut s = selector_on(Layer::High, high_only);
-        assert_eq!(s.set_decode_pressure(true), None);
+        assert_eq!(s.set_decode_pressure(true, 0), None);
         assert!(s.decode_pressure);
         assert_eq!(
             s.effective(),
@@ -8201,11 +9033,11 @@ mod tests {
         );
         assert_eq!(s.effective(), Layer::Low);
         assert!(
-            !s.admit(Layer::High, 0, true),
+            !s.admit(Layer::High, 0, true, 0),
             "alta barrada até o AU decodificável da baixa"
         );
-        assert!(!s.admit(Layer::Low, 0, false), "P da baixa barrado");
-        assert!(s.admit(Layer::Low, 0, true));
+        assert!(!s.admit(Layer::Low, 0, false, 0), "P da baixa barrado");
+        assert!(s.admit(Layer::Low, 0, true, 0));
         assert_eq!(s.current(), Layer::Low);
     }
 
@@ -8252,7 +9084,7 @@ mod tests {
             let mut s = sel.lock().unwrap();
             assert_eq!((s.current(), s.pending), (Layer::High, Some(Layer::High)));
             assert_eq!(
-                s.set_decode_pressure(true),
+                s.set_decode_pressure(true, 0),
                 None,
                 "High-only: gate retido, pending inicial intacto"
             );
@@ -8334,7 +9166,7 @@ mod tests {
             "coorte da alta aberta pelo mate ainda conectando"
         );
         let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
-        assert_eq!(sel.lock().unwrap().set_decode_pressure(true), None);
+        assert_eq!(sel.lock().unwrap().set_decode_pressure(true, 0), None);
         hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
         assert!(
             seen.lock().unwrap().is_empty(),
@@ -8437,7 +9269,7 @@ mod tests {
         }
         // Pressão de decode posterior, sem baixa codificada: gate
         // retido; quando a baixa aparece, o retarget é do `set_rates`.
-        assert_eq!(sel.lock().unwrap().set_decode_pressure(true), None);
+        assert_eq!(sel.lock().unwrap().set_decode_pressure(true, 0), None);
         hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
         assert!(
             seen.lock().unwrap().is_empty(),
@@ -9340,6 +10172,7 @@ mod tests {
         sel: LayerSelector,
         receiver: DecodePressureReceiver,
         applied: Vec<bool>,
+        started: Instant,
     }
 
     impl PressureLoopbackPair {
@@ -9383,6 +10216,7 @@ mod tests {
                 sel: selector_on(Layer::High, both_rates()),
                 receiver: DecodePressureReceiver::default(),
                 applied: Vec::new(),
+                started: Instant::now(),
             }
         }
 
@@ -9477,8 +10311,14 @@ mod tests {
                     // (o retorno de `apply_decode_pressure` é o IDR
                     // devido, não o estado).
                     let was = self.sel.decode_pressure;
-                    let _ =
-                        apply_decode_pressure(&mut self.receiver, &mut self.sel, &d.data, d.binary);
+                    let now_ms = self.started.elapsed().as_millis() as u64;
+                    let _ = apply_decode_pressure(
+                        &mut self.receiver,
+                        &mut self.sel,
+                        &d.data,
+                        d.binary,
+                        now_ms,
+                    );
                     if self.sel.decode_pressure != was {
                         self.applied.push(self.sel.decode_pressure);
                     }
