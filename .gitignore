@@ -5,3 +5,4 @@ bench/results/kick_pid.txt
 /target
 .env
 .env.*
+.agents/tmp/
