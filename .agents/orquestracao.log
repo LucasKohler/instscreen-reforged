@@ -50,3 +50,6 @@
 2026-12-14 | 2.2-foco-pip-t4 | rejeitada | falhou | Windows 511 e Linux 606 verdes com correção MID, mas smoke LAN rejeita envelope SDP como texto. Viewer legado e controle físico em validação separada. | 4 | Pi ctx_049a5be32816 | Codex gpt-6.2-sol medium
 2026-12-14 | 2.1-regressão-MID | aceita | ok (just verify Windows/Linux + just clippy-windows + smoke Windows) | - | 1 | Pi ctx_75d26dcbc0f4 | Codex gpt-6.2-sol medium
 2026-12-14 | Revisão R1 mídia 2.1 e 2.2 | revisão | ok (git diff 91af00c...ae427bb) | - | 1 | agy ctx_a048015d5073 | Codex
+2026-12-14 | R1 mídia viewer/UI t1 | rejeitada | não rodou (rejeição no diff) | Reduzir a camada remove a proteção do foco e permite pausar a faixa focada. | 1 | pi ctx_e169a22f7a16 | Codex
+2026-12-14 | R1 mídia envio e encoders | aceita | ok (just verify Windows/Linux, just clippy-windows, OpenSpec strict) | - | 1 | pi ctx_d987c9ee14ae | Codex
+2026-12-14 | R1 mídia let-chain Clippy Linux | assumida | ok (just verify Linux) | correção pequena | 1 | - | Codex

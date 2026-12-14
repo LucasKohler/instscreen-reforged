@@ -161,13 +161,19 @@ enum Msg {
         source: SocketAddr,
         dest: SocketAddr,
     },
-    /// `(au, capture_time_100ns, keyframe, decodable)`: `decodable`
-    /// is the Hub-apurado IDR+SPS+PPS verdict for this AU, reused by
-    /// `run_peer`'s str0m-queue gate instead of rescanning the AU.
-    Video(Arc<[u8]>, i64, bool, bool),
-    /// Webcam-track twin of `Video` (same verdict semantics, its own
-    /// queue/selector/keyframe state in the peer loop).
-    WebcamVideo(Arc<[u8]>, i64, bool, bool),
+    /// `(au, capture_time_100ns, keyframe, decodable, layer)`:
+    /// `decodable` is the Hub-apurado IDR+SPS+PPS verdict for this
+    /// AU, reused by `run_peer`'s str0m-queue gate instead of
+    /// rescanning the AU; `layer` is the AU's REAL layer, recorded
+    /// by the hub at enqueue time. The peer loop's focus-delivery
+    /// correlation trusts this enqueue-time layer, never the shared
+    /// selector state it may read much later at write time (the
+    /// selector settles at enqueue, ahead of the queued AUs the
+    /// loop still has to write in order).
+    Video(Arc<[u8]>, i64, bool, bool, Layer),
+    /// Webcam-track twin of `Video` (same verdict/layer semantics,
+    /// its own queue/selector/keyframe state in the peer loop).
+    WebcamVideo(Arc<[u8]>, i64, bool, bool, Layer),
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     // fed by the audio capture backend; Linux one comes later
     Audio(Arc<[u8]>, u64),
@@ -1199,25 +1205,38 @@ pub(crate) struct FocusSenderPending {
 
 impl FocusSenderPending {
     /// A written AU (`rtp_ticks` = its shared raw RTP identity,
-    /// `settled_on_target` = the selector is settled on this
-    /// pending layer right now). Returns `(wait, rtp_ticks)` when
-    /// this AU qualifies as the generation's delivered AU:
-    /// settled continuity qualifies on the first AU of the layer
+    /// `au_layer` = the AU's real layer carried from the hub at
+    /// enqueue time). Returns `(wait, rtp_ticks)` when this AU
+    /// qualifies as the generation's delivered AU: settled
+    /// continuity qualifies on the first AU of the requested layer
     /// written after the ask (any AU -- the receiver's chain is
     /// already valid); a switch qualifies only on a decodable AU
     /// (`is_decodable_start`, enforced by the caller passing
     /// `decodable`); otherwise `None` and the pending ask stays.
-    /// If the selector moved off the target, continuity is broken
-    /// and a later delivery is judged as a switch.
+    ///
+    /// Qualification is keyed EXCLUSIVELY on the AU's own layer:
+    /// an AU of any other layer written ahead of the target AU
+    /// (a queued Low IDR written before the High IDR that settles
+    /// the shared selector at enqueue time) never qualifies and
+    /// never breaks the ask's settled snapshot. Reading the
+    /// shared selector at write time would invert both facts:
+    /// the selector already reads settled-on-target while the
+    /// queued wrong-layer AU is still being written, and reads
+    /// moved-off-target while a legitimately queued target AU
+    /// (admitted before the move, ahead in the queue) is written.
+    /// Queue order plus the hub's admission rules already make
+    /// every queued target AU a valid chain piece, so the
+    /// ask-time snapshot (`was_settled`) plus this AU's layer
+    /// and decodability decide -- the two classification cases
+    /// (settled continuity vs switch) are otherwise unchanged.
     pub(crate) fn on_written(
         &mut self,
+        au_layer: Layer,
         decodable: bool,
-        settled_on_target: bool,
         rtp_ticks: i64,
         delivered_at: Instant,
     ) -> Option<(crate::stats::FocusWait, i64)> {
-        if !settled_on_target {
-            self.was_settled = false;
+        if au_layer != self.layer {
             return None;
         }
         if !self.was_settled && !decodable {
@@ -1235,6 +1254,25 @@ impl FocusSenderPending {
     }
 }
 
+/// Whether a focus ask leaves a pending delivery generation on
+/// the sending path. Only an ask that is already settled on the
+/// target layer (continuity: the first written AU of that layer
+/// acks, single-layer fallback included) or that actually began
+/// (or retargeted) a switch (`begun`) may pend. A genuinely
+/// refused ask -- decode pressure, upload budget, or a layer that
+/// does not exist -- leaves NO generation behind: a later TWCC
+/// promotion (or any other switch) delivering a decodable AU
+/// must never complete a click the sender refused. Assigning
+/// the result (possibly `None`) replaces any previous pending
+/// generation for the track (newest click wins).
+pub(crate) fn focus_pending_slot(
+    was_settled: bool,
+    begun: Option<Layer>,
+    pending: FocusSenderPending,
+) -> Option<FocusSenderPending> {
+    (was_settled || begun.is_some()).then_some(pending)
+}
+
 /// Per-viewer layer selection with the network policy approved for 1.2:
 /// demote after 2 s of TWCC estimates below the high layer's bitrate;
 /// promote only after 10 s of fresh samples at >= 125% of that bitrate
@@ -1244,10 +1282,15 @@ impl FocusSenderPending {
 /// silent/stale estimate can neither demote on stale data nor promote
 /// on assumed headroom. All times are a caller-supplied monotonic ms
 /// clock (synthetic in tests). A switch completes only when the hub
-/// routes a decodable AU (IDR+SPS+PPS) of the target layer (`admit`);
-/// until then every AU is dropped for this peer, so the two bitstreams
-/// are never interleaved into one receiver and no headerless P-frame
-/// crosses a switch.
+/// routes a decodable AU (IDR+SPS+PPS) of the target layer (`admit`).
+/// While a promotion to High is pending the current Low layer keeps
+/// flowing (the focused source stays visible during the IDR-gate
+/// wait); the moment the decodable High AU commits, Low is
+/// superseded and dropped. While a demotion is pending the old
+/// layer's tail is dropped instead. Either way the two bitstreams
+/// are never interleaved into one receiver and no headerless
+/// P-frame crosses a switch: the target layer only ever enters at
+/// its decodable AU, in queue order.
 ///
 /// What counts as evidence is bounded by what the locked str0m
 /// 0.26.0 API actually offers (`bwe/api.rs`, `session.rs`
@@ -1291,7 +1334,9 @@ struct LayerSelector {
     rates: LayerRates,
     /// Layer whose bitstream this peer is actually decoding.
     current: Layer,
-    /// Switch in flight: only a decodable AU of this layer passes.
+    /// Switch in flight: only a decodable AU of this layer passes
+    /// to complete it (a pending promotion additionally keeps the
+    /// current Low flowing until that commit -- see `would_admit`).
     pending: Option<Layer>,
     /// Producer generation whose decodable AU completes `pending`
     /// (learned from the first AU of the target layer seen while
@@ -2027,12 +2072,15 @@ impl LayerSelector {
     /// adopt the new rates, retargeting an in-flight switch whose layer
     /// vanished. When the current layer still exists the switch is
     /// CANCELLED back to it -- but recovery is only complete at the
-    /// next decodable AU (IDR+SPS/PPS) of that layer: while the switch
-    /// was pending, `would_admit` dropped the current layer's tail
-    /// frames, breaking the receiver's reference chain, so the
-    /// overflow gate (`awaiting_decodable`) is armed and an IDR is
-    /// owed (`Some(current)`). P-frames must not resume on the mere
-    /// cancellation. Otherwise the switch is forced to the
+    /// next decodable AU (IDR+SPS/PPS) of that layer: the overflow
+    /// gate (`awaiting_decodable`) is armed and an IDR is owed
+    /// (`Some(current)`), so P-frames must not resume on the mere
+    /// cancellation. (On a cancelled demotion the old layer's tail
+    /// was dropped while pending, breaking the chain outright; on
+    /// a cancelled promotion Low kept flowing, and the gate is the
+    /// same conservative re-opening -- queued AUs ahead of the
+    /// recovery AU are preserved in order either way.) Otherwise
+    /// the switch is forced to the
     /// sole/preferred layer. Returns the target an IDR must be
     /// requested for, when one is owed.
     ///
@@ -2079,8 +2127,8 @@ impl LayerSelector {
         // budget recheck, its accounted rate jumping to the new high
         // unchecked. Cancel it safely while Low still exists: back to
         // Low with the same chain-recovery protocol as a cancelled
-        // switch below (while pending, Low tail frames were dropped,
-        // so only a decodable Low AU reopens; an IDR is owed), the
+        // switch below (only a decodable Low AU reopens new P-frames;
+        // an IDR is owed), the
         // reserved increase released at once, and a NEW TWCC proof +
         // budget authorization required for the new rate. Without Low
         // there is nowhere safe to cancel to: the pending switch
@@ -2208,9 +2256,19 @@ impl LayerSelector {
     /// true when this peer may receive it (the hub still has to pass
     /// its local queue limit before `commit_admit`). While a switch
     /// is pending only the target's decodable AU from the pending
-    /// producer passes; every other AU (old-layer tail, target
+    /// producer passes to complete it; every other AU (target
     /// P-frames, headerless keyframes, a straggler of the previous
-    /// producer) is dropped for this peer alone. With no switch
+    /// producer) is dropped for this peer alone -- with ONE
+    /// continuation exception: a pending PROMOTION (current Low,
+    /// pending High) keeps admitting the current Low layer, under
+    /// the ordinary settled producer rules, until the decodable
+    /// High AU actually commits the switch. The focused source
+    /// therefore stays visible on Low during the IDR-gate wait
+    /// instead of freezing; after the commit `current` is High
+    /// and superseded Low AUs are dropped like any other layer,
+    /// so no mixture is ever enqueued past the transition. A
+    /// pending demotion has no such exception: the old layer's
+    /// tail is dropped while its Low IDR is owed. With no switch
     /// pending, an AU of the current layer from a *different*
     /// producer than the one being decoded (the runtime-fallback
     /// substitute under the same tag) passes only when decodable
@@ -2222,16 +2280,29 @@ impl LayerSelector {
     /// blocks every non-decodable AU -- P-frames and headerless
     /// keyframes alike -- until a decodable AU of the effective
     /// layer is actually enqueued; a decodable AU still has to
-    /// pass the layer/pending/producer rules below to do so.
+    /// pass the layer/pending/producer rules below to do so. The
+    /// gate binds the Low continuation too: while it is armed only
+    /// a decodable Low AU reopens the chain (and `commit_admit`
+    /// then clears it without completing the pending promotion).
     fn would_admit(&self, layer: Layer, producer: u64, decodable: bool) -> bool {
         if self.awaiting_decodable && !decodable {
             return false;
         }
         if let Some(target) = self.pending {
-            if layer != target || !decodable {
-                return false;
+            if layer == target && decodable {
+                return producer == 0
+                    || self.pending_producer.is_none_or(|known| producer == known);
             }
-            return producer == 0 || self.pending_producer.is_none_or(|known| producer == known);
+            // Pending-promotion continuation: current Low keeps
+            // flowing until the decodable High AU commits.
+            if target == Layer::High && layer == Layer::Low && self.current == Layer::Low {
+                return match (producer, self.current_producer) {
+                    (0, _) | (_, None) => true,
+                    (producer, Some(current)) if producer == current => true,
+                    _ => decodable,
+                };
+            }
+            return false;
         }
         if layer != self.current {
             return false;
@@ -2245,9 +2316,13 @@ impl LayerSelector {
 
     /// Commit an AU the hub actually enqueued: completes a pending
     /// switch at its decodable target AU, tracks the producer, and
-    /// reopens the overflow gate. `now_ms` (peer's monotonic clock)
-    /// stamps High stints (`promo_first_au_ms` only for a begun
-    /// promotion); completing to Low ends the stint.
+    /// reopens the overflow gate. A Low AU admitted under the
+    /// pending-promotion continuation commits WITHOUT completing
+    /// the switch (it only tracks the current producer and may
+    /// clear the overflow gate); superseded Low AUs after the
+    /// High commit never reach here. `now_ms` (peer's monotonic
+    /// clock) stamps High stints (`promo_first_au_ms` only for a
+    /// begun promotion); completing to Low ends the stint.
     fn commit_admit(
         &mut self,
         layer: Layer,
@@ -2289,7 +2364,15 @@ impl LayerSelector {
             }
             return Some(layer);
         }
-        if self.pending.is_none() && layer == self.current && producer != 0 {
+        // Settled tracking, plus the pending-promotion
+        // continuation: a decodable Low AU of a NEW producer
+        // admitted while High is pending becomes the producer
+        // being decoded on Low, so its following P-frames pass
+        // the producer gate instead of waiting for the next IDR.
+        if (self.pending.is_none() || self.pending == Some(Layer::High))
+            && layer == self.current
+            && producer != 0
+        {
             self.current_producer = Some(producer);
         }
         if was_awaiting && decodable && layer == self.current {
@@ -3706,7 +3789,9 @@ impl Hub {
     /// One encoded AU of `layer` from producer generation `producer`
     /// to each peer whose selector admits it: peers on the other
     /// layer never see it (bitstream isolation), a peer mid-switch
-    /// sees only the target's decodable AU, and a peer already
+    /// sees only the target's decodable AU (plus, on a pending
+    /// promotion, the current Low continuing until that commit),
+    /// and a peer already
     /// decoding this layer from a previous producer (the runtime-
     /// fallback substitute under the same tag) sees only the new
     /// producer's decodable AU -- the producer change is identified
@@ -3842,9 +3927,11 @@ impl Hub {
             }
             queued.fetch_add(1, Relaxed);
             let msg = match track {
-                Track::Screen => Msg::Video(data.clone(), capture_time_100ns, keyframe, decodable),
+                Track::Screen => {
+                    Msg::Video(data.clone(), capture_time_100ns, keyframe, decodable, layer)
+                }
                 Track::Webcam => {
-                    Msg::WebcamVideo(data.clone(), capture_time_100ns, keyframe, decodable)
+                    Msg::WebcamVideo(data.clone(), capture_time_100ns, keyframe, decodable, layer)
                 }
             };
             if p.tx.send(msg).is_err() {
@@ -5494,13 +5581,25 @@ fn run_peer(
                                     Track::Screen => &mut focus_screen_pending,
                                     Track::Webcam => &mut focus_webcam_pending,
                                 };
-                                *pending_slot = Some(FocusSenderPending {
-                                    generation: msg.generation,
-                                    layer: msg.layer,
+                                // A genuinely refused ask (pressure/
+                                // budget/missing layer: not settled
+                                // and nothing begun) leaves no
+                                // generation behind -- a later TWCC
+                                // promotion must not complete it. The
+                                // settled case (incl. single-layer
+                                // fallback on its sole layer) keeps
+                                // its continuity ack.
+                                *pending_slot = focus_pending_slot(
                                     was_settled,
-                                    gate_open_at,
-                                    ask_at: Instant::now(),
-                                });
+                                    begun,
+                                    FocusSenderPending {
+                                        generation: msg.generation,
+                                        layer: msg.layer,
+                                        was_settled,
+                                        gate_open_at,
+                                        ask_at: Instant::now(),
+                                    },
+                                );
                                 if let Some(layer) = begun {
                                     match msg.track {
                                         Track::Screen => {
@@ -5837,7 +5936,7 @@ fn run_peer(
                             }
                         }
                     }
-                    Msg::Video(data, t, keyframe, decodable) => {
+                    Msg::Video(data, t, keyframe, decodable, au_layer) => {
                         queued_video.fetch_sub(1, Relaxed);
                         // Capture the FULL SPS before choosing (or
                         // re-choosing) the PT: only the emitted bytes
@@ -5938,19 +6037,24 @@ fn run_peer(
                                 }
                                 // Focus delivery (2.2), decided HERE on
                                 // the sending path: this AU was just
-                                // written. Settled continuity qualifies
-                                // on the first AU after the ask; a
-                                // switch only on its decodable AU. The
-                                // ack names THIS AU's identity, and the
-                                // wait classification is final now --
-                                // stale generations never match.
+                                // written to the screen MID. Settled
+                                // continuity qualifies on the first AU
+                                // of the requested layer after the ask;
+                                // a switch only on its decodable AU.
+                                // Correlation keys on THIS AU's real
+                                // layer (carried from enqueue) and its
+                                // delivered RTP identity -- never on
+                                // the shared selector, which settles
+                                // at enqueue and may already read
+                                // settled-on-target while a queued Low
+                                // AU ahead of the High IDR is written
+                                // first. The ack names THIS AU's
+                                // identity, and the wait classification
+                                // is final now -- stale generations
+                                // never match.
                                 let focus_ack = focus_screen_pending.as_mut().and_then(|p| {
-                                    let settled = {
-                                        let sel = layer_sel.lock().unwrap();
-                                        sel.pending.is_none() && sel.current == p.layer
-                                    };
                                     let (generation, layer) = (p.generation, p.layer);
-                                    p.on_written(decodable, settled, rtp_ticks, Instant::now())
+                                    p.on_written(au_layer, decodable, rtp_ticks, Instant::now())
                                         .map(|(wait, ticks)| (generation, layer, wait, ticks))
                                 });
                                 if let Some((generation, layer, wait, rtp_ticks)) = focus_ack {
@@ -5985,7 +6089,7 @@ fn run_peer(
                             needs_kf.store(true, Relaxed);
                         }
                     }
-                    Msg::WebcamVideo(data, t, keyframe, decodable) => {
+                    Msg::WebcamVideo(data, t, keyframe, decodable, au_layer) => {
                         queued_webcam.fetch_sub(1, Relaxed);
                         // Webcam twin of `Msg::Video`: same SPS-first
                         // PT lock, queue-shed and cohort anchoring,
@@ -6053,15 +6157,15 @@ fn run_peer(
                                     webcam_recovery.anchor(started.elapsed().as_millis() as u64);
                                 }
                                 // Focus delivery (2.2) twin: decided on
-                                // the sending path at write time, ack
-                                // names this AU's normalized identity.
+                                // the sending path at write time on
+                                // the webcam MID, keyed on this AU's
+                                // real layer + delivered identity
+                                // (never the shared selector, which
+                                // settles at enqueue); ack names this
+                                // AU's normalized identity.
                                 let focus_ack = focus_webcam_pending.as_mut().and_then(|p| {
-                                    let settled = {
-                                        let sel = webcam_sel.lock().unwrap();
-                                        sel.pending.is_none() && sel.current == p.layer
-                                    };
                                     let (generation, layer) = (p.generation, p.layer);
-                                    p.on_written(decodable, settled, rtp_ticks, Instant::now())
+                                    p.on_written(au_layer, decodable, rtp_ticks, Instant::now())
                                         .map(|(wait, ticks)| (generation, layer, wait, ticks))
                                 });
                                 if let Some((generation, layer, wait, rtp_ticks)) = focus_ack {
@@ -8763,6 +8867,42 @@ mod tests {
         assert_eq!(s.current(), Layer::Low);
     }
 
+    /// R1 (envio): com promoção pendente (baixa atual, troca para
+    /// a alta começada), a baixa CONTINUA sendo entregue -- P-
+    /// frames e IDR da cadeia atual -- até o AU decodificável da
+    /// alta efetivamente entrar; P-frames da alta seguem barrados
+    /// até lá. Após a transição a baixa superada é descartada
+    /// (nem decodificável) e a alta flui assentada: nenhuma
+    /// mistura de camadas é admitida. A descida pendente segue
+    /// sem continuação (asserções originais acima intactas).
+    #[test]
+    fn pending_promotion_keeps_low_flowing_until_decodable_high_then_drops_low() {
+        let mut s = selector_on_producer(Layer::Low, 7);
+        assert_eq!(s.begin_switch(Layer::High), Some(Layer::High));
+        // Baixa atual durante a espera pelo IDR da alta.
+        assert!(s.admit(Layer::Low, 7, false, 10), "P da baixa continua");
+        assert!(s.admit(Layer::Low, 7, true, 20), "IDR da baixa continua");
+        assert_eq!(s.current(), Layer::Low, "baixa não completa a promoção");
+        assert_eq!(s.pending, Some(Layer::High));
+        // Produtor novo na baixa: P barrado, decodificável reabre e
+        // passa a ser o produtor decodificado (P seguintes passam).
+        assert!(!s.admit(Layer::Low, 8, false, 30), "P de produtor novo");
+        assert!(s.admit(Layer::Low, 8, true, 40), "decodificável reabre");
+        assert!(s.admit(Layer::Low, 8, false, 50), "produtor novo rastreado");
+        // Alta só entra no decodificável do produtor pendente.
+        assert!(!s.admit(Layer::High, 9, false, 60), "P da alta barrado");
+        assert!(s.admit(Layer::High, 9, true, 70), "IDR+SPS+PPS completa");
+        assert_eq!(s.current(), Layer::High);
+        assert_eq!(s.pending, None);
+        // Transição feita: baixa superada nunca mais entra.
+        assert!(
+            !s.admit(Layer::Low, 8, true, 80),
+            "baixa superada descartada"
+        );
+        assert!(!s.admit(Layer::Low, 8, false, 90));
+        assert!(s.admit(Layer::High, 9, false, 100), "alta assentada flui");
+    }
+
     fn au_bytes(tag: u8, decodable: bool) -> Arc<[u8]> {
         let mut v = vec![0, 0, 0, 1, 0x41, tag];
         if decodable {
@@ -10158,7 +10298,7 @@ mod tests {
             ask_at: at(100),
         };
         assert_eq!(
-            settled.on_written(false, true, 7_500, at(117)),
+            settled.on_written(Layer::High, false, 7_500, at(117)),
             Some((FocusWait::Immediate, 7_500)),
             "continuidade assentada: imediato mesmo com gate fechado"
         );
@@ -10171,26 +10311,51 @@ mod tests {
             gate_open_at: Some(at(1_000)),
             ask_at: at(100),
         };
-        assert_eq!(switching.on_written(false, true, 7_500, at(117)), None);
         assert_eq!(
-            switching.on_written(true, true, 9_000, at(500)),
+            switching.on_written(Layer::High, false, 7_500, at(117)),
+            None
+        );
+        assert_eq!(
+            switching.on_written(Layer::High, true, 9_000, at(500)),
             Some((FocusWait::Immediate, 9_000)),
             "decodificável antes da janela: disponível, sem espera"
         );
-        // Não assentado no destino: nada qualifica, e a
-        // continuidade assentada se perde (volta a ser troca).
-        let mut broken = FocusSenderPending {
+        // Troca cujo decodificável só sai quando a janela abre:
+        // a classificação de espera real segue sendo limitador.
+        let mut limited = FocusSenderPending {
+            generation: 6,
+            layer: Layer::High,
+            was_settled: false,
+            gate_open_at: Some(at(1_000)),
+            ask_at: at(100),
+        };
+        assert_eq!(
+            limited.on_written(Layer::High, true, 10_500, at(1_200)),
+            Some((FocusWait::Limited, 10_500)),
+            "decodificável só na abertura: espera real pelo limitador"
+        );
+        // AU de OUTRA camada escrito antes do AU alvo (ex.: IDR
+        // Low enfileirado antes do IDR High, escrito depois que o
+        // seletor compartilhado já assentou na alta no enqueue):
+        // nunca qualifica -- nem decodificável -- e NÃO quebra a
+        // continuidade assentada fotografada no pedido; o P-frame
+        // alto seguinte qualifica como assentado.
+        let mut queued_low_first = FocusSenderPending {
             generation: 5,
             layer: Layer::High,
             was_settled: true,
             gate_open_at: Some(at(1_000)),
             ask_at: at(100),
         };
-        assert_eq!(broken.on_written(true, false, 9_000, at(200)), None);
         assert_eq!(
-            broken.on_written(true, true, 10_500, at(1_200)),
-            Some((FocusWait::Limited, 10_500)),
-            "após perder a continuidade, vale a espera do limitador"
+            queued_low_first.on_written(Layer::Low, true, 9_000, at(200)),
+            None,
+            "IDR Low anterior na fila nunca é o AU entregue da alta"
+        );
+        assert_eq!(
+            queued_low_first.on_written(Layer::High, false, 10_500, at(210)),
+            Some((FocusWait::Immediate, 10_500)),
+            "continuidade assentada sobrevive ao AU Low escrito antes"
         );
     }
 
@@ -10299,6 +10464,126 @@ mod tests {
             hub.try_focus_track(Track::Screen, 2, &sel, Layer::Low),
             Some(Layer::Low)
         );
+    }
+
+    /// R1 (foco): pedido recusado (orçamento cheio, que é o mesmo
+    /// `None` de pressão/camada ausente) não deixa geração pendurada
+    /// no caminho de entrega -- nem a já assentada é afetada. A
+    /// promoção TWCC posterior que viesse a entregar a alta não
+    /// completa a geração recusada (slot `None` no write), enquanto
+    /// o caso assentado mantém slot e confirma no primeiro AU.
+    #[test]
+    fn focus_refused_ask_leaves_no_generation_for_later_twcc_promotion() {
+        let mk = |generation: u64| FocusSenderPending {
+            generation,
+            layer: Layer::High,
+            was_settled: false,
+            gate_open_at: None,
+            ask_at: Instant::now(),
+        };
+        // Tabela do slot: recusado (nem assentado nem begun) ->
+        // nada pendurado; assentado preserva; begun pendura.
+        assert!(focus_pending_slot(false, None, mk(1)).is_none());
+        assert!(focus_pending_slot(true, None, mk(1)).is_some());
+        assert!(focus_pending_slot(false, Some(Layer::High), mk(1)).is_some());
+        // Orçamento cheio: o hub recusa de verdade.
+        let hub = Hub::new(9_000, 16_429, 5, Arc::new(|| {}));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let _ = fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        let sel_lo = hub.peers.lock().unwrap()[1].layer_sel.clone();
+        let was_settled = {
+            let s = sel_lo.lock().unwrap();
+            s.pending.is_none() && s.current == Layer::High
+        };
+        let begun = hub.try_focus_track(Track::Screen, 2, &sel_lo, Layer::High);
+        assert_eq!(begun, None, "orçamento cheio recusa");
+        let mut slot = focus_pending_slot(was_settled, begun, mk(7));
+        assert!(slot.is_none(), "recusado não pendura geração");
+        // O peer da alta sai: uma promoção TWCC FUTURA do mesmo
+        // peer começa e entrega o IDR da alta -- sem ACK obsoleto,
+        // porque o slot recusado não existe no caminho de entrega.
+        hub.peers
+            .lock()
+            .unwrap()
+            .retain(|p| p.info.lock().unwrap().id != 1);
+        make_promotion_ready(&hub, 0);
+        assert_eq!(hub.try_promote(2, &sel_lo, &|| 10_000), Some(Layer::High));
+        assert_eq!(sel_lo.lock().unwrap().pending, Some(Layer::High));
+        let ack = slot
+            .as_mut()
+            .and_then(|p| p.on_written(Layer::High, true, 9_000, Instant::now()));
+        assert_eq!(ack, None, "promoção futura não conclui geração recusada");
+        // Pressão de decode: mesmo `None`, mesmo slot vazio.
+        let mut gated = selector_on(Layer::Low, both_rates());
+        gated.decode_pressure = true;
+        assert_eq!(gated.request_layer_explicit(Layer::High), None);
+        assert!(focus_pending_slot(false, None, mk(8)).is_none());
+    }
+
+    /// R1 (foco): IDR Low enfileirado antes do IDR High é escrito
+    /// antes dele MESMO DEPOIS que o seletor compartilhado já
+    /// assentou na alta (o commit acontece no enqueue, no hub).
+    /// A correlação usa a camada real carregada no `Msg` e a
+    /// identidade RTP entregue pelo guarda: o Low nunca confirma
+    /// a geração, o High confirma nomeando o SEU timestamp
+    /// (bumpado pelo guarda, distinto do da baixa).
+    #[test]
+    fn focus_delivered_correlates_by_au_layer_despite_selector_settling_at_enqueue() {
+        use crate::stats::FocusWait;
+        let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+        let (rx, _q, _kf, _info) =
+            fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let sel_arc = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        // Pedido de foco começa a promoção (ainda não assentado).
+        assert_eq!(
+            sel_arc.lock().unwrap().request_layer_explicit(Layer::High),
+            Some(Layer::High)
+        );
+        let mut pending = FocusSenderPending {
+            generation: 9,
+            layer: Layer::High,
+            was_settled: false,
+            gate_open_at: None,
+            ask_at: Instant::now(),
+        };
+        // Mesmo instante de captura nas duas camadas.
+        let t = 1_000_000i64;
+        hub.send_video_layer(au_bytes(31, true), t, true, Layer::Low, 0);
+        {
+            let s = sel_arc.lock().unwrap();
+            assert_eq!(s.current(), Layer::Low, "baixa continua, promoção pendente");
+            assert_eq!(s.pending, Some(Layer::High));
+        }
+        hub.send_video_layer(au_bytes(32, true), t, true, Layer::High, 0);
+        {
+            let s = sel_arc.lock().unwrap();
+            assert_eq!(s.current(), Layer::High, "seletor assentou no enqueue");
+            assert_eq!(s.pending, None);
+        }
+        // Escrita em ordem de fila, como o `run_peer`: Low primeiro
+        // (apesar do seletor já assentado), High depois.
+        let mut guard = RtpTimestampGuard::default();
+        let mut acks = Vec::new();
+        let mut seen_layers = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let Msg::Video(_, ct, _key, decodable, au_layer) = msg else {
+                panic!("só vídeo neste canal");
+            };
+            seen_layers.push(au_layer);
+            let (_ticks, identity) = guard.stamp(rtp_ticks90(ct));
+            if let Some(ack) = pending.on_written(au_layer, decodable, identity, Instant::now()) {
+                acks.push(ack);
+            }
+        }
+        assert_eq!(seen_layers, vec![Layer::Low, Layer::High]);
+        // 1_000_000 em 100 ns = 9_000 ticks de 90 kHz; o High do
+        // mesmo quadro bumpa para 9_001 no guarda -- é esse o
+        // nome entregue, nunca o 9_000 da baixa.
+        assert_eq!(acks, vec![(FocusWait::Immediate, 9_001)]);
+        // Transição completa no enqueue: baixa posterior nem entra.
+        hub.send_video_layer(au_bytes(33, true), t + 1_667, true, Layer::Low, 0);
+        assert!(rx.try_recv().is_err(), "baixa superada descartada");
     }
 
     #[test]

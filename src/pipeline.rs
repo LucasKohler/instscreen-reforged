@@ -155,19 +155,41 @@ impl Drop for VideoPipeline {
 
 type SharedSink = Arc<Mutex<Box<dyn FnMut(&EncodedFrame) + Send>>>;
 
-/// Sink wrapper for one encoder thread: stats count only the usable layer
-/// (so fps/encode stats describe the sent stream), while every layer's
-/// access units reach the shared sink tagged with their layer.
+/// The layer whose frames the encode stats count: the High layer
+/// when a High encoder actually started, otherwise the sole
+/// started layer (a lone hardware Low, or the single software
+/// fallback). Keyed on what REALLY started, never on the plan:
+/// with only Low hardware up, counting planned-High would count
+/// nothing at all.
+fn stats_source_layer(started_layers: &[Layer]) -> Layer {
+    if started_layers.contains(&Layer::High) {
+        Layer::High
+    } else {
+        started_layers[0]
+    }
+}
+
+/// Sink wrapper for one encoder thread: stats count only the usable
+/// layer (so fps/encode stats describe the sent stream), while
+/// every layer's access units reach the shared sink tagged with
+/// their layer. The usable layer lives in a shared cell because
+/// the sinks are created while the encoders start, before which
+/// of them actually come up is known; the cell is set to
+/// [`stats_source_layer`] immediately after the start outcomes
+/// are known (no frames flow before capture starts), so each
+/// frame is counted at most once -- by the layer that really
+/// started as usable, High or the sole Low/fallback.
 fn encoder_sink(
     stats: Arc<Stats>,
-    usable: Layer,
+    usable: Arc<Mutex<Layer>>,
     shared: &SharedSink,
     producer_id: u64,
     generations: Arc<Mutex<ProducerGenerations>>,
 ) -> impl FnMut(EncodedFrame) + Send + 'static {
     let shared = shared.clone();
     move |mut f| {
-        if f.layer == usable {
+        let counted = usable.lock().map(|u| f.layer == *u).unwrap_or(false);
+        if counted {
             stats.on_encoded(f.data.len(), f.encode_ms, f.keyframe);
         }
         if let Ok(mut cb) = shared.lock() {
@@ -238,11 +260,17 @@ impl VideoPipeline {
         } else {
             preset.fps.max(1)
         };
+        // Planned usable layer, only the cell's initial value: the
+        // sinks are built during the start attempts below, but the
+        // cell is corrected to the layer that REALLY started
+        // (`stats_source_layer`) before capture ever flows -- with
+        // only Low hardware up, Low frames must be the counted ones.
         let hw_usable = hw_plan
             .iter()
             .find(|s| s.layer == Layer::High)
             .map(|s| s.layer)
             .unwrap_or(hw_plan[0].layer);
+        let stats_usable = Arc::new(Mutex::new(hw_usable));
         let shared_sink: SharedSink = Arc::new(Mutex::new(Box::new(sink)));
         let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
 
@@ -267,7 +295,7 @@ impl VideoPipeline {
                 spec.cfg,
                 encoder_sink(
                     stats.clone(),
-                    hw_usable,
+                    stats_usable.clone(),
                     &shared_sink,
                     next_producer_id(),
                     generations.clone(),
@@ -315,7 +343,7 @@ impl VideoPipeline {
                 spec.cfg,
                 encoder_sink(
                     stats.clone(),
-                    spec.layer,
+                    stats_usable.clone(),
                     &shared_sink,
                     next_producer_id(),
                     generations.clone(),
@@ -332,6 +360,11 @@ impl VideoPipeline {
             .position(|(s, _)| s.layer == Layer::High)
             .unwrap_or(0);
         let (usable_spec, encoder) = started[usable_idx].clone();
+        // Stats follow the layer that really started (High when
+        // up, else the sole Low hardware or software fallback),
+        // counted once per frame -- before capture can flow.
+        let started_layers: Vec<Layer> = started.iter().map(|(s, _)| s.layer).collect();
+        *stats_usable.lock().unwrap() = stats_source_layer(&started_layers);
         let (out_w, out_h) = (usable_spec.width(), usable_spec.height());
         let encoder_state = EncoderState::new(
             encoder.kind(),
@@ -542,5 +575,69 @@ impl VideoPipeline {
     /// the encoder to that layer's configured ceiling).
     pub fn set_bitrate(&self, bps: u32) {
         self.encoder.set_bitrate(bps);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    fn frame(layer: Layer) -> EncodedFrame {
+        EncodedFrame {
+            data: Arc::from(&[0u8, 0, 0, 1, 0x41, 9][..]),
+            capture_time: 0,
+            keyframe: false,
+            encode_ms: 1.0,
+            layer,
+            producer: 0,
+        }
+    }
+
+    /// R1 (stats Windows): a fonte dos contadores é a camada que
+    /// REALMENTE subiu -- alta quando as duas sobem, a baixa quando
+    /// só ela sobe (hardware ou fallback de software) -- e cada
+    /// quadro conta uma única vez, só na camada utilizável.
+    #[test]
+    fn stats_count_the_started_usable_layer_once() {
+        // Seleção a partir das camadas efetivamente iniciadas.
+        assert_eq!(
+            stats_source_layer(&[Layer::High, Layer::Low]),
+            Layer::High,
+            "duas camadas: alta"
+        );
+        assert_eq!(
+            stats_source_layer(&[Layer::Low]),
+            Layer::Low,
+            "só a baixa de hardware subiu: baixa"
+        );
+        assert_eq!(
+            stats_source_layer(&[Layer::High]),
+            Layer::High,
+            "só a alta subiu: alta"
+        );
+        // O sink conta só a camada da célula, uma vez por quadro.
+        let stats = Arc::new(Stats::default());
+        let usable = Arc::new(Mutex::new(Layer::High));
+        let shared: SharedSink = Arc::new(Mutex::new(Box::new(|_: &EncodedFrame| {})));
+        let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
+        let mut sink = encoder_sink(
+            stats.clone(),
+            usable.clone(),
+            &shared,
+            101,
+            generations.clone(),
+        );
+        sink(frame(Layer::High));
+        sink(frame(Layer::Low));
+        assert_eq!(stats.encoded.load(Relaxed), 1, "só a alta conta");
+        // Só a baixa subiu: a célula vira Low e os quadros dela
+        // passam a contar (uma vez), os da alta não contam mais.
+        *usable.lock().unwrap() = stats_source_layer(&[Layer::Low]);
+        sink(frame(Layer::Low));
+        sink(frame(Layer::Low));
+        sink(frame(Layer::High));
+        assert_eq!(stats.encoded.load(Relaxed), 3, "baixa conta, alta não");
+        assert_eq!(stats.bytes.load(Relaxed), 3 * 6, "bytes só dos contados");
     }
 }

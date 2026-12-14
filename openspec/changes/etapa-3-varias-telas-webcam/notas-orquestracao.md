@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
 Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Tratar os dois lotes da revisão R1 de mídia e validar o integrado; depois rodar revisão R2.
+Próxima tarefa: Conferir retry do viewer, rodar integrado, e pedir agy R2 sobre correções da mídia.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -27,6 +27,8 @@ Próxima tarefa: Tratar os dois lotes da revisão R1 de mídia e validar o integ
 - Foco Windows por chamada de Watch::focus_track em cópia instrumentada, uma tela sintética e C920e: classe imediata 109,1 / 224,4 / 221,9 / 54,4 ms, limitador 455,0 ms, baixa de tela 720p presente na amostra inicial e alta 1080p decodificada após a espera. Logs etapa3-2-2-t5-foco-duas-faixas-decode-windows; harness etapa3-2-3-focus-probe.ps1 em %TEMP%/instscreen-etapa2-implementacao. Sem clique físico nem matriz.
 - Windows webcam isolada: C920e e NVIDIA H.264 MFT, viewer nativo DXVA, faixa de tela ausente em todas as amostras, webcam 1920x1080 a 15,2 fps no encerramento após 8 s. Evidência etapa3-2-2-t5-webcam-isolada-decode-windows em %TEMP%/instscreen-etapa2-implementacao; apenas instrumentação CLI em cópia temporária.
 - agy R1 mídia ctx_a048015d5073 em 91af00c...ae427bb: 10 achados (6 altos, 3 médios, 1 baixo). 2.1 reaberta pelos encoders Linux/Windows; 2.2 segue em aceite. Lote envio/encoders: baixa durante espera, AU real no ACK, pedido recusado, VA-API Low e telemetria Windows só-Low. Lote recepção/UI: texturas, decode agregado, foco webcam-only, IDs e botão Focar. R2 revisará os commits de correção.
+- 55a27c4 registra revisão e reabertura da 2.1. Terminal agy liberado com transcript preservado.
+- Envio/encoders R1 ctx_d987c9ee14ae: Windows 519/4, Linux 616/12, clippy-windows, GTK e OpenSpec strict. Ajuste local pequeno de let-chain para Clippy Linux em src/platform/linux/pipeline.rs após falha collapsible_if; patch worker SHA256 6D75820F4727A484B1B6E8D0D5E88182FD31B6B580C69E1888AE95F8D9FAC51A, integrado D568D467F639D262F14AB1703575A3641A056478577F17A0F471614DABB50E56. Logs etapa3-r1-envio-*. Gates aprovados, R2 pendente.
 
 ## Preferências e correções do Lucas
 - Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos.
@@ -40,6 +42,7 @@ Próxima tarefa: Tratar os dois lotes da revisão R1 de mídia e validar o integ
 - Admissão R2 ctx_386cf29824b2: Windows 466/4, clippy-windows e OpenSpec strict verdes. Linux 560/1/12: o teste salta ao mesmo instante em que watchdog fecha, antes de confirmar persist bloqueado. Spawn do watchdog ainda precisa falhar fechado. Patch SHA256 A3D17787D19CF38E9C841513EFF76EB2114CD775E9D2878AAC9C1D51A302EE1D. Logs etapa3-admissao-achados-r2-*.
 - 2.2 t3 resolve correlação RTP, mas a tarefa segue aberta: a origem antes em foco conserva alta e na sala multi-origem a webcam com tela própria não põe a tela em PiP.
 - 2.2 t4 com correção MID: Windows 511/4, Linux 606/12, clippy-windows e GTK verdes, porém sinal real recusou oferta: viewer enviava propriedade sdp como string em vez do objeto SdpOffer. Revertido só o candidato 2.2 para validar MID isolado. Patch midia-integrada SHA256 069A6F5FE20E658CFA98B033A92E14F15CF14C1C94DD29E5F02CF82717000EEC. Logs etapa3-midia-integrada-*.
+- Viewer R1 ctx_e169a22f7a16: just verify do worker 524. Gate semântico: SharedFocus::reduce baixa desired para Low, budget_focus_kind deixa de proteger a faixa focada e ela pode pausar no próximo plano. Publicações por origem ainda podem divergir sobre o foco durante troca. Patch t1 SHA256 9A556F0087E46DB5BF7FFA4CA52C1043E4D966F992CEB62E6666AE8B68D0AB8F.
 
 ## Pendências e dúvidas abertas
 - 2.2 e 2.3. Windows com RTX 4070 Ti, Intel UHD 770 e uma câmera Logi C920e. Contêiner Linux sem /dev/dri e sem câmera. AMD e PC fraco dependem de bancada; ensaio simultâneo requer segunda webcam.
@@ -47,6 +50,6 @@ Próxima tarefa: Tratar os dois lotes da revisão R1 de mídia e validar o integ
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
-- task_b9b126414182: correções R1, envio e encoders.
-- task_361f19322515: correções R1, viewer e UI.
+- ctx_d987c9ee14ae / task_b9b126414182: entrega de envio e encoders recebida, D.3 após commit e evidência.
+- ctx_4b5a25819716 / task_90444b7870c9: Pi, retry semântico no mesmo filho etapa3-r1-midia-viewer com novo briefing; Orca recusou --retry-of para dispatch já sucedido.
 - Filho original da 2.2 preservado até aceite e D.3.
