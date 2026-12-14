@@ -144,25 +144,49 @@ pub(super) struct OwnerPresence {
     signer_hex: String,
 }
 
+/// Owner public-key anchor behind a persisted signer hex (empty only
+/// when no usable signer exists): the stable half of the snapshot
+/// binding next to the room pair.
+fn anchor_pubhex(signer_hex: &str) -> String {
+    crate::relay::pubkey_hex_from_private_hex(signer_hex).unwrap_or_default()
+}
+
 /// Admission authority config for an owner publisher of this profile:
 /// the persisted owner key and the grant snapshot the previous epoch
-/// wrote before emitting (missing snapshot = nothing outstanding).
-fn owner_authority_config(config_path: &std::path::Path, signer_hex: &str) -> OwnerAdmissionConfig {
+/// wrote before emitting, bound to this exact room pair + anchor (a
+/// snapshot of a rotated-away room seeds nothing here).
+fn owner_authority_config(
+    config_path: &std::path::Path,
+    signer_hex: &str,
+    room: &Room,
+) -> OwnerAdmissionConfig {
     let log = crate::config::admission_log_path(config_path);
-    // A snapshot that cannot prove the room empty (missing after
+    let anchor = anchor_pubhex(signer_hex);
+    // A snapshot that cannot prove THIS room empty (missing after
     // initialization, corrupt, unreadable) seeds nothing but carries
     // the maximum-validity quarantine floor — never an empty room.
     // First creation (no local evidence yet) establishes the empty
-    // snapshot and the initialized flag before the publisher starts.
-    let (seeded, blocked_until) = crate::config::admission_seed_at(
+    // bound snapshot and the initialized flag before the publisher
+    // starts; a foreign (previous-room) snapshot is replaced by this
+    // room's empty bound snapshot, again before anything is emitted.
+    let (seeded, blocked_until) = crate::config::admission_seed_for_room(
         config_path,
+        room,
+        &anchor,
         crate::platform::clock::now_secs(),
         crate::relay::ADMISSION_TTL_SECS,
         crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
     );
+    let persist_room = room.clone();
+    let persist_anchor = anchor.clone();
     let persist: crate::relay::AdmissionPersist =
         Arc::new(move |records: &[AdmissionGrantRecord]| {
-            crate::config::save_admission_snapshot(&log, records)
+            crate::config::save_admission_snapshot_for(
+                &log,
+                &persist_room,
+                &persist_anchor,
+                records,
+            )
         });
     OwnerAdmissionConfig {
         signer: crate::relay::signing_key_from_hex(signer_hex),
@@ -197,7 +221,7 @@ impl OwnerPresence {
         cfg.ensure_owner_signing_key_at(config_path)?;
         let signer_hex = cfg.owner_signing_key.clone().unwrap_or_default();
         let room = acquisition.room.clone();
-        let authority = owner_authority_config(config_path, &signer_hex);
+        let authority = owner_authority_config(config_path, &signer_hex, &room);
         let relay = Relay::start_with_presence_admission(
             relay_cfg.clone(),
             &room,
@@ -305,18 +329,24 @@ impl OwnerPresence {
         self.acquisition.rotate_at(cfg, &self.config_path)?;
         let room = self.acquisition.room.clone();
         // Retire the old publisher (its lease release writes the old
-        // room's final snapshot), then clear it: grants belonged to
-        // the revoked pair, so the new room starts empty (no quarantine).
+        // room's final bound snapshot), then establish the new room's
+        // empty bound snapshot: grants belonged to the revoked pair,
+        // so the new room starts empty (no quarantine). A crash or a
+        // failed clear here is harmless either way — the next seed for
+        // the new room reads the old room's binding as foreign and
+        // establishes the same empty bound snapshot before emitting.
         drop(self.relay.take());
-        let _ = crate::config::save_admission_snapshot(
+        let _ = crate::config::save_admission_snapshot_for(
             &crate::config::admission_log_path(&self.config_path),
+            &room,
+            &anchor_pubhex(&self.signer_hex),
             &[],
         );
         self.relay = Some(Relay::start_with_presence_admission(
             self.relay_cfg.clone(),
             &room,
             PresenceKind::Online,
-            owner_authority_config(&self.config_path, &self.signer_hex),
+            owner_authority_config(&self.config_path, &self.signer_hex, &room),
         )?);
         Ok(())
     }
@@ -348,11 +378,12 @@ impl OwnerPresence {
             drop(self.relay.take());
             let room = self.room().clone();
             self.relay_cfg = RelayConfig { brokers };
+            let authority = owner_authority_config(&self.config_path, &self.signer_hex, &room);
             self.relay = Some(Relay::start_with_presence_admission(
                 self.relay_cfg.clone(),
                 &room,
                 PresenceKind::Online,
-                owner_authority_config(&self.config_path, &self.signer_hex),
+                authority,
             )?);
         }
         self.relay_connected()
@@ -2281,6 +2312,47 @@ mod tests {
             retained_notice(&broker, &old_room.token).2,
             "o antigo continua retirado"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_binds_snapshot_to_new_room_and_admits_capture_immediately() {
+        // Rotação do publisher do dono: o snapshot passa a ser o da
+        // sala NOVA (vinculado a ela e à âncora do convite), o da
+        // sala antiga vira Foreign para ela, e a captura abre sem
+        // quarentena herdada das concessões da sala revogada.
+        let old_room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("rotation-bound", &old_room);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let mut owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        wait_kind(&broker, &old_room.token, PresenceKind::Online);
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &old_room.token, PresenceKind::Live);
+
+        owner.rotate(&mut cfg).unwrap();
+        let new_room = owner.room().clone();
+        assert_ne!(new_room, old_room);
+        let link = owner.invite_link(&new_room).expect("convite da sala nova");
+        let (joined, anchor) = crate::relay::parse_join_link(&link).expect("convite assinado");
+        assert_eq!(joined, new_room);
+
+        let log = crate::config::admission_log_path(&path);
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &new_room, &anchor),
+            crate::config::AdmissionSnapshotLoad::Matching(Vec::new()),
+            "snapshot vazio vinculado à sala nova"
+        );
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &old_room, &anchor),
+            crate::config::AdmissionSnapshotLoad::Foreign,
+            "snapshot da sala antiga não vale para a nova"
+        );
+        owner
+            .capture_preflight()
+            .expect("sala nova admite a captura sem quarentena herdada");
+        owner.capture_stopped();
+        drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

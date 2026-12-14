@@ -39,3 +39,5 @@
 2026-12-14 | 1.2-revisao-protocolo | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 1 | Pi ctx_6ce11292ab7e | Codex gpt-6.2-sol medium
 2026-12-14 | 2.1 | rejeitada | falhou | just verify Linux: start_inner sem uso no binário. Windows 441 e clippy-windows passaram. | 1 | Pi ctx_009eab13b804 | Codex gpt-6.2-sol medium
 2026-12-14 | 2.1 | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | Pi ctx_0757f8a15a8c | Codex gpt-6.2-sol medium
+2026-12-14 | 1.2-revisao-persistencia-lease | rejeitada | falhou | Linux falhou no teste com dois brokers (3 de 4), passou isolado. Janela reiniciada não prova sucessão de concessão e marcador gravado best effort pode reabrir a sala sem snapshot. | 1 | Pi ctx_8acea2ac98f4 | Codex gpt-6.2-sol medium
+2026-12-14 | 1.2-revisao-persistencia-lease | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | Pi ctx_a00365bfb80d | Codex gpt-6.2-sol medium

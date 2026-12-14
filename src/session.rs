@@ -875,7 +875,7 @@ impl Session {
                         )
                     })
                 },
-                owner_authority_config(cfg.room_acquisition.as_ref()),
+                owner_authority_config(&room, cfg.room_acquisition.as_ref()),
             ) {
                 Ok(r) => {
                     // Same gate atomic drives the hub (LAN HTTP and
@@ -1304,12 +1304,17 @@ fn local_owner_lease(
     acquisition: Option<&crate::config::RoomAcquisition>,
 ) -> Arc<crate::relay::CaptureLease> {
     let epoch = crate::relay::new_presence_instance();
-    let authority = Arc::new(crate::relay::OwnerAdmission::new(
+    // Snapshot seeding stays on the wall clock (restart semantics);
+    // in-life slot decisions run on the monotonic life clock, and
+    // the lease below reuses it.
+    let mut authority = crate::relay::OwnerAdmission::new(
         &room.id,
         epoch,
-        owner_authority_config(acquisition),
+        owner_authority_config(room, acquisition),
         crate::platform::clock::now_secs(),
-    ));
+    );
+    authority.install_monotonic_life_clock();
+    let authority = Arc::new(authority);
     let lease = crate::relay::CaptureLease::start(authority, Arc::new(AtomicBool::new(false)));
     hub.set_media_gate(lease.gate());
     let lost_hub = hub.clone();
@@ -1321,27 +1326,46 @@ fn local_owner_lease(
 }
 
 fn owner_authority_config(
+    room: &Room,
     acquisition: Option<&crate::config::RoomAcquisition>,
 ) -> crate::relay::OwnerAdmissionConfig {
     let signer = acquisition
         .and_then(|a| a.admission_signer_hex())
         .and_then(crate::relay::signing_key_from_hex);
-    // A snapshot that cannot prove the room empty (missing after
+    // Anchor of this authority: the owner public key behind the signer
+    // this session carries (empty only on the in-memory fallback).
+    let anchor = acquisition
+        .and_then(|a| a.admission_signer_hex())
+        .and_then(crate::relay::pubkey_hex_from_private_hex)
+        .unwrap_or_default();
+    // A snapshot that cannot prove THIS room empty (missing after
     // initialization, corrupt, unreadable) seeds nothing but carries
-    // the maximum-validity quarantine floor — never an empty room.
+    // the maximum-validity quarantine floor — never an empty room. A
+    // snapshot bound to a previous (rotated-away) room seeds nothing
+    // either, but without quarantine: that room's grants are not this
+    // room's to lend, and this room starts empty by binding.
     let (seeded, blocked_until, persist) = match acquisition {
         Some(a) if a.is_fixed() => match crate::config::path() {
             Some(p) => {
                 let log = crate::config::admission_log_path(&p);
-                let (seeded, blocked_until) = crate::config::admission_seed_at(
+                let (seeded, blocked_until) = crate::config::admission_seed_for_room(
                     &p,
+                    room,
+                    &anchor,
                     crate::platform::clock::now_secs(),
                     crate::relay::ADMISSION_TTL_SECS,
                     crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
                 );
+                let persist_room = room.clone();
+                let persist_anchor = anchor.clone();
                 let persist: crate::relay::AdmissionPersist =
                     Arc::new(move |records: &[crate::relay::AdmissionGrantRecord]| {
-                        crate::config::save_admission_snapshot(&log, records)
+                        crate::config::save_admission_snapshot_for(
+                            &log,
+                            &persist_room,
+                            &persist_anchor,
+                            records,
+                        )
                     });
                 (seeded, blocked_until, Some(persist))
             }
