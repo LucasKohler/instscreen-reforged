@@ -1534,18 +1534,12 @@ impl DecodeBudgetTracker {
             // session cycle normally invalidates it at removal;
             // this guards a missed cycle): a proven sample from
             // a different session can never be scaled against it.
-            if let (Some(baseline), Some(p)) = (&self.low_baseline, &focus.proven)
-                && baseline.identity.session != p.identity.session
-            {
-                self.low_baseline = None;
-                self.recovery_streak = 0;
-                // The presented sample is consumed, never
-                // un-marked: it may establish the new session's
-                // baseline below, but it cannot later reappear
-                // as a fresh credit of the old session either.
-                let key = p.sample_key();
-                self.consume_sample(&key);
-                self.recovery_credit_at = None;
+            let baseline_session_changed = matches!(
+                (&self.low_baseline, &focus.proven),
+                (Some(baseline), Some(p)) if baseline.identity.session != p.identity.session
+            );
+            if baseline_session_changed {
+                self.invalidate_sample_testimony();
             }
             // Establish the same-layer baseline once, from the
             // first PROVEN low sample decoded AFTER the reduction
@@ -1564,19 +1558,18 @@ impl DecodeBudgetTracker {
             // over, so entering over a low sample is judged
             // against a genuinely comparable low baseline.
             if self.low_baseline.is_none()
-                && matches!(
-                    &focus.proven,
-                    Some(p) if p.layer == crate::media::encoder::Layer::Low
-                        && p.stable_cost_per_sec().is_some()
-                )
+                && let Some(proven) = &focus.proven
+                && proven.layer == crate::media::encoder::Layer::Low
+                && proven.stable_cost_per_sec().is_some()
+                && !self.sample_consumed(proven)
             {
-                let proven = focus.proven.clone().expect("checked above");
-                let entry_sample = self.focus_ref.as_ref().and_then(|r| r.entry_sample.clone());
-                if entry_sample.as_ref() != Some(&proven.sample_key()) {
-                    let key = proven.sample_key();
-                    self.consume_sample(&key);
-                    self.low_baseline = Some(proven);
-                }
+                self.consume_sample(&proven.sample_key());
+                self.low_baseline = Some(proven.clone());
+            }
+            if baseline_session_changed && let Some(proven) = &focus.proven {
+                // A new session may set its baseline immediately, but it earns
+                // recovery credit only on subsequent samples.
+                self.consume_sample(&proven.sample_key());
             }
             let prospective = self.prospective_total(total, &focus, explicit_key.as_deref());
             // Sustained means fresh PROVEN evidence: re-publishing
@@ -4469,6 +4462,64 @@ mod tests {
             super::DecodeLevel::ThumbnailsPaused,
             "segunda prova nova consecutiva recupera"
         );
+    }
+
+    #[test]
+    fn low_baseline_after_absence_needs_an_unconsumed_sample() {
+        use crate::media::encoder::Layer;
+
+        for (entry_layer, old_cost) in [(Layer::High, 12.0), (Layer::High, 2.0), (Layer::Low, 20.0)]
+        {
+            let start = Instant::now();
+            let at = |second| start + Duration::from_secs(second);
+            let low = |cost, seq| {
+                [layered_cost(
+                    "tela",
+                    true,
+                    cost,
+                    30.0,
+                    Some(Layer::Low),
+                    seq,
+                )]
+            };
+            let mut budget = super::DecodeBudgetTracker::new(500.0);
+            let entered = if entry_layer == Layer::High {
+                [layered_cost("tela", true, 10.0, 60.0, Some(Layer::High), 1)]
+            } else {
+                low(old_cost, 1)
+            };
+            assert_eq!(
+                budget.evaluate_at(&entered, at(0)).level,
+                super::DecodeLevel::FocusReduced
+            );
+
+            let replay = if entry_layer == Layer::High {
+                budget.evaluate_at(&low(6.0, 2), at(1));
+                let sample = low(old_cost, 3);
+                budget.evaluate_at(&sample, at(2));
+                sample
+            } else {
+                entered
+            };
+            budget.evaluate_at(&[], at(3));
+            let replayed = budget.evaluate_at(&replay, at(4));
+            assert_eq!(replayed.level, super::DecodeLevel::FocusReduced);
+            assert!(
+                budget.low_baseline.is_none(),
+                "baseline recycled {entry_layer:?} at {old_cost} ms"
+            );
+
+            budget.evaluate_at(&low(5.5, 4), at(5));
+            assert_eq!(budget.low_baseline.as_ref().unwrap().sample_seq, 4);
+            assert_eq!(
+                budget.evaluate_at(&low(2.0, 5), at(6)).level,
+                super::DecodeLevel::FocusReduced
+            );
+            assert_eq!(
+                budget.evaluate_at(&low(2.0, 6), at(7)).level,
+                super::DecodeLevel::ThumbnailsPaused
+            );
+        }
     }
 
     #[test]
