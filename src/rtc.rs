@@ -1254,23 +1254,78 @@ impl FocusSenderPending {
     }
 }
 
+/// Outcome of one explicit focus ask, determined together with
+/// the selector mutation under the SAME selector guard that
+/// performs it: settled (already on the target layer with no
+/// switch pending when the mutation ran — continuity, first
+/// written target-layer AU acks), begun (a switch to the target
+/// was begun or retargeted — only its decodable AU acks), or
+/// refused (pressure/budget/missing layer: nothing begun).
+/// Snapshotting "settled" in a separate earlier lock acquisition
+/// races the commit of a pending IDR: settled between the
+/// snapshot and the mutation, the ask would misread as refused
+/// and lose its continuity ack. The outcome names settled-ness
+/// at mutation time; write-time correlation still keys only on
+/// the written AU's own layer/identity, never on a fresh
+/// selector read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusAskOutcome {
+    Settled,
+    Begun(Layer),
+    Refused,
+}
+
+impl FocusAskOutcome {
+    fn was_settled(self) -> bool {
+        matches!(self, FocusAskOutcome::Settled)
+    }
+
+    fn begun_layer(self) -> Option<Layer> {
+        match self {
+            FocusAskOutcome::Begun(layer) => Some(layer),
+            FocusAskOutcome::Settled | FocusAskOutcome::Refused => None,
+        }
+    }
+}
+
 /// Whether a focus ask leaves a pending delivery generation on
-/// the sending path. Only an ask that is already settled on the
-/// target layer (continuity: the first written AU of that layer
-/// acks, single-layer fallback included) or that actually began
-/// (or retargeted) a switch (`begun`) may pend. A genuinely
-/// refused ask -- decode pressure, upload budget, or a layer that
-/// does not exist -- leaves NO generation behind: a later TWCC
-/// promotion (or any other switch) delivering a decodable AU
-/// must never complete a click the sender refused. Assigning
-/// the result (possibly `None`) replaces any previous pending
-/// generation for the track (newest click wins).
+/// the sending path. Only a settled ask (continuity: the first
+/// written AU of that layer acks, single-layer fallback
+/// included) or one that actually began (or retargeted) a
+/// switch may pend. A genuinely refused ask -- decode pressure,
+/// upload budget, or a layer that does not exist -- leaves NO
+/// generation behind: a later TWCC promotion (or any other
+/// switch) delivering a decodable AU must never complete a
+/// click the sender refused. Assigning the result (possibly
+/// `None`) replaces any previous pending generation for the
+/// track (newest click wins).
 pub(crate) fn focus_pending_slot(
-    was_settled: bool,
-    begun: Option<Layer>,
+    outcome: FocusAskOutcome,
     pending: FocusSenderPending,
 ) -> Option<FocusSenderPending> {
-    (was_settled || begun.is_some()).then_some(pending)
+    match outcome {
+        FocusAskOutcome::Settled | FocusAskOutcome::Begun(_) => Some(pending),
+        FocusAskOutcome::Refused => None,
+    }
+}
+
+/// Retires one track's pending focus-delivery generation when
+/// decode pressure cancels its pending High ask or demotes it
+/// (`pressure_target` is the `set_decode_pressure` result: `Some`
+/// only on that cancel/demote edge, `None` when pressure merely
+/// holds the gate — a sole-layer pending High standing, a Low
+/// ask in flight, or no switch at all). A cancelled click must
+/// never be completed by a later TWCC promotion delivering a
+/// decodable High AU, so its generation leaves the sending path
+/// here. Callers pass only the affected track's slot: the other
+/// track's generation is untouched.
+pub(crate) fn clear_focus_pending_on_pressure(
+    slot: &mut Option<FocusSenderPending>,
+    pressure_target: Option<Layer>,
+) {
+    if pressure_target.is_some() && slot.as_ref().is_some_and(|p| p.layer == Layer::High) {
+        *slot = None;
+    }
 }
 
 /// Per-viewer layer selection with the network policy approved for 1.2:
@@ -2066,6 +2121,27 @@ impl LayerSelector {
             return Some(target);
         }
         self.begin_switch(target)
+    }
+
+    /// `request_layer_explicit` plus its settled/begun/refused
+    /// verdict, snapshot immediately before the mutation under
+    /// this same guard (callers hold it across both): a pending
+    /// IDR committing between a separate settled-read and this
+    /// mutation settles the selector first, so the ask reads
+    /// `Settled` (continuity) here instead of a stale `Refused`.
+    /// Settled wins over a refusal return (sole-layer pressure
+    /// hold): the layer is already being received, so its first
+    /// written AU still acks the generation.
+    fn request_layer_explicit_outcome(&mut self, target: Layer) -> FocusAskOutcome {
+        let was_settled = self.pending.is_none() && self.current == target;
+        let begun = self.request_layer_explicit(target);
+        if was_settled {
+            FocusAskOutcome::Settled
+        } else if let Some(layer) = begun {
+            FocusAskOutcome::Begun(layer)
+        } else {
+            FocusAskOutcome::Refused
+        }
     }
 
     /// Encoded layers changed (session start, runtime encoder fallback):
@@ -3200,16 +3276,27 @@ impl Hub {
     /// track now, and admission already priced the session); baixa
     /// always fits. The switch itself is begun by
     /// `LayerSelector::request_layer_explicit` under the selector
-    /// lock. Returns the layer an IDR is owed for, when begun.
-    fn try_focus_track(
+    /// lock, and returns the settled/begun/refused verdict
+    /// determined in the same selector-guard acquisition as the
+    /// mutation itself. Lock order is unchanged (hub budget:
+    /// peers -> reservations -> upload, then the target selector
+    /// last): the settled snapshot is taken under that final
+    /// guard and held across the budget/pressure checks and the
+    /// `request_layer_explicit` mutation, so a pending IDR
+    /// committing while the hub locks were being taken is seen
+    /// as settled here — continuity, never a stale refusal.
+    fn try_focus_track_outcome(
         &self,
         track: Track,
         peer_id: u64,
         sel: &Arc<Mutex<LayerSelector>>,
         target: Layer,
-    ) -> Option<Layer> {
+    ) -> FocusAskOutcome {
         if target == Layer::Low {
-            return sel.lock().unwrap().request_layer_explicit(Layer::Low);
+            return sel
+                .lock()
+                .unwrap()
+                .request_layer_explicit_outcome(Layer::Low);
         }
         let peers = self.peers.lock().unwrap();
         let reservations = self.reservations.lock().unwrap();
@@ -3241,24 +3328,52 @@ impl Hub {
                     + u64::from(p.webcam_sel.lock().unwrap().accounted_kbps());
             }
         }
-        if !found {
-            return None;
-        }
+        // From here the target guard is held continuously to the
+        // mutation; the settled snapshot cannot go stale inside
+        // it (a commit needs this same guard).
         let mut sel = sel.lock().unwrap();
+        let was_settled = sel.pending.is_none() && sel.current == target;
+        if !found {
+            // Not registered with the hub: no mutation (as before),
+            // but a selector settled on the target still reads as
+            // continuity under this guard, never as refused.
+            return if was_settled {
+                FocusAskOutcome::Settled
+            } else {
+                FocusAskOutcome::Refused
+            };
+        }
         if sel.decode_pressure {
-            return None;
+            return if was_settled {
+                FocusAskOutcome::Settled
+            } else {
+                FocusAskOutcome::Refused
+            };
         }
         if upload > 0 {
-            let high = sel.rates.high_kbps?;
+            let Some(high) = sel.rates.high_kbps else {
+                return if was_settled {
+                    FocusAskOutcome::Settled
+                } else {
+                    FocusAskOutcome::Refused
+                };
+            };
             // Already accounted at High (settled or pending): the
             // ask spends nothing new.
             let already_high = sel.pending == Some(Layer::High)
                 || (sel.pending.is_none() && sel.current == Layer::High);
             if !already_high && others + u64::from(high) > budget {
-                return None;
+                return FocusAskOutcome::Refused;
             }
         }
-        sel.request_layer_explicit(Layer::High)
+        let begun = sel.request_layer_explicit(target);
+        if was_settled {
+            FocusAskOutcome::Settled
+        } else if let Some(layer) = begun {
+            FocusAskOutcome::Begun(layer)
+        } else {
+            FocusAskOutcome::Refused
+        }
     }
 
     /// `(budget_kbps, accounted_kbps)` for stats: the 70% budget
@@ -5562,17 +5677,25 @@ fn run_peer(
                                     Track::Screen => &layer_sel,
                                     Track::Webcam => &webcam_sel,
                                 };
-                                let was_settled = {
-                                    let sel = sel_arc.lock().unwrap();
-                                    sel.pending.is_none() && sel.current == msg.layer
-                                };
-                                let begun = match hub.upgrade() {
-                                    Some(h) => {
-                                        h.try_focus_track(msg.track, peer_id, sel_arc, msg.layer)
-                                    }
-                                    None => {
-                                        sel_arc.lock().unwrap().request_layer_explicit(msg.layer)
-                                    }
+                                // Settled/begun/refused is decided
+                                // by the mutation itself, under the
+                                // same selector guard (hub budget
+                                // lock order preserved inside
+                                // `try_focus_track_outcome`): a
+                                // pending IDR committing while the
+                                // hub locks were taken settles the
+                                // selector first, so this ask reads
+                                // as continuity instead of a stale
+                                // refusal. No earlier separate read,
+                                // and no selector read at write time.
+                                let outcome = match hub.upgrade() {
+                                    Some(h) => h.try_focus_track_outcome(
+                                        msg.track, peer_id, sel_arc, msg.layer,
+                                    ),
+                                    None => sel_arc
+                                        .lock()
+                                        .unwrap()
+                                        .request_layer_explicit_outcome(msg.layer),
                                 };
                                 let gate_open_at = hub
                                     .upgrade()
@@ -5590,17 +5713,16 @@ fn run_peer(
                                 // fallback on its sole layer) keeps
                                 // its continuity ack.
                                 *pending_slot = focus_pending_slot(
-                                    was_settled,
-                                    begun,
+                                    outcome,
                                     FocusSenderPending {
                                         generation: msg.generation,
                                         layer: msg.layer,
-                                        was_settled,
+                                        was_settled: outcome.was_settled(),
                                         gate_open_at,
                                         ask_at: Instant::now(),
                                     },
                                 );
-                                if let Some(layer) = begun {
+                                if let Some(layer) = outcome.begun_layer() {
                                     match msg.track {
                                         Track::Screen => {
                                             request_layer(layer);
@@ -5643,6 +5765,15 @@ fn run_peer(
                                 now_ms,
                             )
                         };
+                        // Pressure cancelling a pending High ask
+                        // or demoting settled High (`Some` target)
+                        // retires that track's delivery generation:
+                        // a later TWCC promotion must not complete
+                        // the cancelled click. Each track clears
+                        // only its own slot; the other track's
+                        // generation is isolated.
+                        clear_focus_pending_on_pressure(&mut focus_screen_pending, target);
+                        clear_focus_pending_on_pressure(&mut focus_webcam_pending, wtarget);
                         // Direct gate ask only on the delivery split
                         // PLI/recovery already use: delivered, or
                         // initial cohort already consumed (`Done`,
@@ -10445,8 +10576,8 @@ mod tests {
         let _ = fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
         let sel_lo = hub.peers.lock().unwrap()[1].layer_sel.clone();
         assert_eq!(
-            hub.try_focus_track(Track::Screen, 2, &sel_lo, Layer::High),
-            None
+            hub.try_focus_track_outcome(Track::Screen, 2, &sel_lo, Layer::High),
+            FocusAskOutcome::Refused
         );
         assert_eq!(sel_lo.lock().unwrap().pending, None);
         // Sem o peer da alta, o mesmo pedido explícito começa a troca.
@@ -10455,14 +10586,14 @@ mod tests {
         let _ = fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
         let sel = hub.peers.lock().unwrap()[0].layer_sel.clone();
         assert_eq!(
-            hub.try_focus_track(Track::Screen, 2, &sel, Layer::High),
-            Some(Layer::High)
+            hub.try_focus_track_outcome(Track::Screen, 2, &sel, Layer::High),
+            FocusAskOutcome::Begun(Layer::High)
         );
         assert_eq!(sel.lock().unwrap().pending, Some(Layer::High));
         // Baixa explícita retargeta mesmo com orçamento cheio.
         assert_eq!(
-            hub.try_focus_track(Track::Screen, 2, &sel, Layer::Low),
-            Some(Layer::Low)
+            hub.try_focus_track_outcome(Track::Screen, 2, &sel, Layer::Low),
+            FocusAskOutcome::Begun(Layer::Low)
         );
     }
 
@@ -10481,24 +10612,21 @@ mod tests {
             gate_open_at: None,
             ask_at: Instant::now(),
         };
-        // Tabela do slot: recusado (nem assentado nem begun) ->
-        // nada pendurado; assentado preserva; begun pendura.
-        assert!(focus_pending_slot(false, None, mk(1)).is_none());
-        assert!(focus_pending_slot(true, None, mk(1)).is_some());
-        assert!(focus_pending_slot(false, Some(Layer::High), mk(1)).is_some());
+        // Tabela do slot: recusado -> nada pendurado; assentado
+        // preserva; begun pendura.
+        assert!(focus_pending_slot(FocusAskOutcome::Refused, mk(1)).is_none());
+        assert!(focus_pending_slot(FocusAskOutcome::Settled, mk(1)).is_some());
+        assert!(focus_pending_slot(FocusAskOutcome::Begun(Layer::High), mk(1)).is_some());
         // Orçamento cheio: o hub recusa de verdade.
         let hub = Hub::new(9_000, 16_429, 5, Arc::new(|| {}));
         hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
         let _ = fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
         let _ = fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
         let sel_lo = hub.peers.lock().unwrap()[1].layer_sel.clone();
-        let was_settled = {
-            let s = sel_lo.lock().unwrap();
-            s.pending.is_none() && s.current == Layer::High
-        };
-        let begun = hub.try_focus_track(Track::Screen, 2, &sel_lo, Layer::High);
-        assert_eq!(begun, None, "orçamento cheio recusa");
-        let mut slot = focus_pending_slot(was_settled, begun, mk(7));
+        let outcome = hub.try_focus_track_outcome(Track::Screen, 2, &sel_lo, Layer::High);
+        assert_eq!(outcome, FocusAskOutcome::Refused, "orçamento cheio recusa");
+        assert_eq!(outcome.begun_layer(), None);
+        let mut slot = focus_pending_slot(outcome, mk(7));
         assert!(slot.is_none(), "recusado não pendura geração");
         // O peer da alta sai: uma promoção TWCC FUTURA do mesmo
         // peer começa e entrega o IDR da alta -- sem ACK obsoleto,
@@ -10518,7 +10646,188 @@ mod tests {
         let mut gated = selector_on(Layer::Low, both_rates());
         gated.decode_pressure = true;
         assert_eq!(gated.request_layer_explicit(Layer::High), None);
-        assert!(focus_pending_slot(false, None, mk(8)).is_none());
+        assert_eq!(
+            gated.request_layer_explicit_outcome(Layer::High),
+            FocusAskOutcome::Refused
+        );
+        assert!(focus_pending_slot(FocusAskOutcome::Refused, mk(8)).is_none());
+    }
+
+    /// R2 (foco): a pressão que cancela a promoção pendente (ou
+    /// rebaixa a alta assentada) retira a geração de delivery da
+    /// faixa afetada — uma promoção TWCC nova, posterior, não
+    /// completa o clique cancelado. A outra faixa fica isolada e
+    /// pressão sem troca preserva o slot.
+    #[test]
+    fn decode_pressure_retires_cancelled_focus_generation_both_tracks() {
+        use crate::stats::FocusWait;
+        let mk = |generation: u64, layer: Layer, was_settled: bool| FocusSenderPending {
+            generation,
+            layer,
+            was_settled,
+            gate_open_at: None,
+            ask_at: Instant::now(),
+        };
+        for track in [Track::Screen, Track::Webcam] {
+            // Um slot por faixa, como no `run_peer`.
+            let mut screen_slot = Some(mk(70, Layer::High, false));
+            let mut webcam_slot = Some(mk(71, Layer::High, false));
+            let mut sel = selector_on(Layer::Low, both_rates());
+            // Pedido de alta pendente: clique begun, geração no slot.
+            assert_eq!(sel.request_layer_explicit(Layer::High), Some(Layer::High));
+            assert_eq!(sel.pending, Some(Layer::High));
+            // A pressão cancela a pendente de volta à baixa.
+            let target = sel.set_decode_pressure(true, 10_000);
+            assert_eq!(target, Some(Layer::Low), "pressão cancela a pendente");
+            assert_eq!(sel.pending, None, "pendente cancelada");
+            match track {
+                Track::Screen => clear_focus_pending_on_pressure(&mut screen_slot, target),
+                Track::Webcam => clear_focus_pending_on_pressure(&mut webcam_slot, target),
+            }
+            // Só a faixa afetada perde a geração; a outra segue dona
+            // da sua (isolamento entre faixas).
+            match track {
+                Track::Screen => {
+                    assert!(screen_slot.is_none());
+                    assert_eq!(webcam_slot.as_ref().unwrap().generation, 71);
+                }
+                Track::Webcam => {
+                    assert!(webcam_slot.is_none());
+                    assert_eq!(screen_slot.as_ref().unwrap().generation, 70);
+                }
+            }
+            let mut affected_slot = match track {
+                Track::Screen => screen_slot.clone(),
+                Track::Webcam => webcam_slot.clone(),
+            };
+            // Pressão alivia, prova TWCC nova completa e uma promoção
+            // NOVA começa, entregando o IDR da alta: sem ACK, porque
+            // a geração do clique cancelado saiu do caminho de entrega.
+            assert_eq!(sel.set_decode_pressure(false, 10_000), None);
+            assert_eq!(measurable(&mut sel, 12_000, 20_000), None);
+            assert_eq!(measurable(&mut sel, 12_000, 25_000), None);
+            assert_eq!(measurable(&mut sel, 12_000, 30_000), Some(Layer::High));
+            assert!(sel.promotion_ready);
+            assert_eq!(sel.begin_switch(Layer::High), Some(Layer::High));
+            let ack = affected_slot
+                .as_mut()
+                .and_then(|p| p.on_written(Layer::High, true, 9_000, Instant::now()));
+            assert_eq!(ack, None, "promoção nova não fecha clique cancelado");
+        }
+        // Rebaixar por pressão a alta já assentada também retira.
+        let mut sel = selector_on(Layer::High, both_rates());
+        let mut slot = Some(mk(72, Layer::High, true));
+        let target = sel.set_decode_pressure(true, 0);
+        assert_eq!(target, Some(Layer::Low));
+        clear_focus_pending_on_pressure(&mut slot, target);
+        assert!(slot.is_none(), "rebaixamento retira a geração");
+        // Sem troca nenhuma (já na baixa): pressão só segura o gate
+        // e a geração de baixa da faixa fica intacta.
+        let mut sel = selector_on(Layer::Low, both_rates());
+        let mut slot = Some(mk(73, Layer::Low, true));
+        assert_eq!(sel.set_decode_pressure(true, 0), None);
+        clear_focus_pending_on_pressure(&mut slot, None);
+        let ack = slot
+            .as_mut()
+            .unwrap()
+            .on_written(Layer::Low, false, 5_000, Instant::now());
+        assert_eq!(ack, Some((FocusWait::Immediate, 5_000)));
+    }
+
+    /// R2 (foco): o IDR pendente que assenta entre a leitura
+    /// separada antiga e o lock do pedido faz o pedido concorrente
+    /// sair `Settled` (continuidade), não `Refused` — com ACK
+    /// entregue pela MID da faixa, na camada e com a identidade
+    /// RTP do próprio AU da alta (nunca a da baixa enfileirada).
+    /// A baixa continua fluindo durante a pendência.
+    #[test]
+    fn focus_ask_racing_pending_idr_commit_reads_settled_and_acks_own_au() {
+        use crate::stats::FocusWait;
+        for track in [Track::Screen, Track::Webcam] {
+            let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+            hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+            let (rx, _q, _kf, _info) =
+                fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+            if track == Track::Webcam {
+                hub.peers.lock().unwrap()[0].webcam_sel =
+                    Arc::new(Mutex::new(selector_on(Layer::Low, both_rates())));
+            }
+            let sel_arc = match track {
+                Track::Screen => hub.peers.lock().unwrap()[0].layer_sel.clone(),
+                Track::Webcam => hub.peers.lock().unwrap()[0].webcam_sel.clone(),
+            };
+            // Promoção já pendente: o pedido novo ainda não assenta.
+            assert_eq!(
+                sel_arc.lock().unwrap().request_layer_explicit(Layer::High),
+                Some(Layer::High)
+            );
+            // A leitura separada antiga veria "não assentado" aqui e,
+            // combinada ao `None` pós-commit, perderia a geração.
+            let stale_was_settled = {
+                let s = sel_arc.lock().unwrap();
+                s.pending.is_none() && s.current == Layer::High
+            };
+            assert!(!stale_was_settled);
+            // O IDR pendente assenta no enqueue ANTES de o pedido
+            // obter o lock (baixa fluindo à frente durante a espera).
+            let t = 1_000_000i64;
+            hub.send_video_track(track, au_bytes(41, true), t, true, Layer::Low, 0);
+            hub.send_video_track(track, au_bytes(42, true), t, true, Layer::High, 0);
+            {
+                let s = sel_arc.lock().unwrap();
+                assert_eq!(s.current(), Layer::High, "seletor assentou no enqueue");
+                assert_eq!(s.pending, None);
+            }
+            let outcome = hub.try_focus_track_outcome(track, 1, &sel_arc, Layer::High);
+            assert_eq!(outcome, FocusAskOutcome::Settled);
+            assert_eq!(outcome.begun_layer(), None);
+            let mut slot = focus_pending_slot(
+                outcome,
+                FocusSenderPending {
+                    generation: 11,
+                    layer: Layer::High,
+                    was_settled: outcome.was_settled(),
+                    gate_open_at: None,
+                    ask_at: Instant::now(),
+                },
+            );
+            assert!(slot.is_some(), "continuidade pendura geração");
+            // Dreno em ordem de fila: MID da faixa certa, camada real
+            // de cada AU; a baixa à frente nunca confirma e a alta
+            // nomeia a SUA identidade (bump do guarda no mesmo tick).
+            let mut guard = RtpTimestampGuard::default();
+            let mut seen: Vec<(&str, Layer, bool)> = Vec::new();
+            let mut acks = Vec::new();
+            while let Ok(msg) = rx.try_recv() {
+                let (mid_name, au_layer, decodable, ct) = match msg {
+                    Msg::Video(_, ct, _key, decodable, layer) => ("tela", layer, decodable, ct),
+                    Msg::WebcamVideo(_, ct, _key, decodable, layer) => {
+                        ("webcam", layer, decodable, ct)
+                    }
+                    _ => panic!("só vídeo neste canal"),
+                };
+                seen.push((mid_name, au_layer, decodable));
+                let (_ticks, identity) = guard.stamp(rtp_ticks90(ct));
+                if let Some(ack) = slot
+                    .as_mut()
+                    .and_then(|p| p.on_written(au_layer, decodable, identity, Instant::now()))
+                {
+                    acks.push(ack);
+                }
+            }
+            let expected_mid = match track {
+                Track::Screen => "tela",
+                Track::Webcam => "webcam",
+            };
+            assert_eq!(
+                seen,
+                vec![
+                    (expected_mid, Layer::Low, true),
+                    (expected_mid, Layer::High, true)
+                ]
+            );
+            assert_eq!(acks, vec![(FocusWait::Immediate, 9_001)]);
+        }
     }
 
     /// R1 (foco): IDR Low enfileirado antes do IDR High é escrito

@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
 Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Conferir as correções R2 de estabilidade do orçamento, RTC e foco na janela.
+Próxima tarefa: Conferir a entrega de orçamento R2 e solicitar revisão agy dos dois lotes.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -56,4 +56,5 @@ Próxima tarefa: Conferir as correções R2 de estabilidade do orçamento, RTC e
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
-- task_e2e68a831525 e task_66d092d47d83: Pi, R2 em dois lotes disjuntos; dois filhos anteriores preservados para D.3 após aceite.
+- ctx_b546ff29e7a5 / task_e2e68a831525: Pi, orçamento, filho etapa3-r2-midia-budget.
+- ctx_aa248b147e4a / task_66d092d47d83: RTC/UI integrado, Windows 543/4, Linux 640/12, clippy-windows, GTK e OpenSpec strict verdes. Patch SHA256 4D2D3E0F55849B8847DF6E337581F4B20A1C1A4DFFD8530E0AE04677269423F4, logs etapa3-r2-rtc-ui-*. Filho preservado até aceite cruzado.

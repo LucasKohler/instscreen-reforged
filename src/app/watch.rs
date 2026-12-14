@@ -192,6 +192,34 @@ fn sender_focus_plan(
     asks
 }
 
+/// How a sync declares the visual focus to the shared decode
+/// budget. A plan carrying a new `Focus` ask declares it ONLY
+/// through `Watch::focus_track` (`ViaFocusTrack`): that single
+/// Watch operation swaps the budget key under the budget lock in
+/// the same critical section that unpauses the track and begins
+/// the click measurement/sender ask, so no plan computed in the
+/// window before the ask can apply to the new choice. A deduped
+/// plan (the focused pair is already the desired high — including
+/// while a budget restriction holds its effective layer low)
+/// declares the key alone (`KeyOnly`): publishing the key never
+/// enters a click, clears a restriction, or re-promotes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BudgetFocusPublish {
+    ViaFocusTrack,
+    KeyOnly,
+}
+
+fn budget_focus_publish(asks: &[SenderFocusAsk]) -> BudgetFocusPublish {
+    if asks
+        .iter()
+        .any(|ask| matches!(ask, SenderFocusAsk::Focus(_, _)))
+    {
+        BudgetFocusPublish::ViaFocusTrack
+    } else {
+        BudgetFocusPublish::KeyOnly
+    }
+}
+
 /// Split of the cells in Focus layout: the main cell, the optional
 /// automatic PiP inset, and the strip cells (main and PiP excluded,
 /// input order preserved).
@@ -248,18 +276,22 @@ fn pip_rect_over(main: Rect) -> Rect {
     )
 }
 
-/// Whether entering webcam-only focus (`focus`/`kind` just became
-/// the focused pair, `prev_pair` was focused before) mutes the
+/// Whether entering webcam-only focus (`cur_pair` just became
+/// the focused pair, `prev_pair` was focused before it) mutes the
 /// other origins by default: exactly the entry edge — re-clicking
 /// the already-focused webcam (e.g. after the user manually
-/// re-enabled an origin) never re-mutes.
+/// re-enabled an origin) never re-mutes. Pairs are identified by
+/// the origin's budget key, not its grid index: closing an origin
+/// before the focused one remaps indices while the focused pair
+/// stays the same entry, and closing the focused origin hands
+/// its index to a different origin — index identity would miss
+/// both edges, key identity names both correctly.
 fn webcam_only_mutes_others(
-    prev_pair: Option<(usize, TrackKind)>,
-    focus: usize,
-    kind: TrackKind,
+    prev_pair: Option<&(String, TrackKind)>,
+    cur_pair: &(String, TrackKind),
     screen_absent: bool,
 ) -> bool {
-    kind == TrackKind::Webcam && screen_absent && prev_pair != Some((focus, TrackKind::Webcam))
+    cur_pair.1 == TrackKind::Webcam && screen_absent && prev_pair != Some(cur_pair)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -582,8 +614,22 @@ impl App {
 
     /// Marks stream `i` as the focused stream without muting the other open screens.
     pub(super) fn set_focus(&mut self, i: usize) {
+        // Capture the really-focused pair BEFORE the index moves:
+        // the sync below can then only mute on a genuine entry
+        // edge (including into an origin whose webcam-only
+        // correction already landed while it was unfocused),
+        // never on a redundant re-focus of the same pair.
+        let prev_pair = self.focused_pair();
+        self.set_focus_from(i, prev_pair);
+    }
+
+    /// `set_focus` with the focused pair captured before the move
+    /// (by `close_stream`, where removal remaps indices before
+    /// the focus index is rewritten).
+    fn set_focus_from(&mut self, i: usize, prev_pair: Option<(String, TrackKind)>) {
         self.focus = i.min(self.watches.len().saturating_sub(1));
         self.sync_sender_focus();
+        self.mute_others_on_webcam_only_entry(prev_pair);
     }
 
     /// Asks the focused origin's emphasized track for its high layer
@@ -633,6 +679,9 @@ impl App {
         // screen emphasis untouched. When the correction lands on
         // the focused origin, this sync is the entry edge: the
         // other origins start muted (manually re-enableable).
+        // Identity (budget key + kind) of the pair focused at
+        // sync entry, before any correction below: the entry-edge
+        // comparison for the mute, stable across a close-remap.
         let prev_pair = self.focused_pair();
         let mut corrected_focused = false;
         for (i, s) in self.watches.iter_mut().enumerate() {
@@ -649,14 +698,18 @@ impl App {
             }
         }
         let focus_kind = self.watches[self.focus].focus_kind;
-        // R1: declare the single visual room focus to the shared
-        // decode budget — explicit and independent of the sender
-        // layers below (its reduction lowers only the effective
-        // layer, never this selection or the preference). Declared
-        // on EVERY sync, including the deduped no-ask case.
-        self.decode_budget.set_focus_key(Some(
-            self.watches[self.focus].watch.budget_track_key(focus_kind),
-        ));
+        // Plan FIRST, publish second: on the new-ask path the
+        // budget key is never pre-published before `focus_track`
+        // — that Watch operation swaps the key under the budget
+        // lock together with the unpause and the click
+        // measurement/sender ask, so no plan computed in the
+        // window before the ask can apply to the new choice. The
+        // deduped path declares the key alone (see
+        // `budget_focus_publish`): it is explicit and independent
+        // of the sender layers (its reduction lowers only the
+        // effective layer, never this selection or the
+        // preference), and it touches neither the restriction
+        // nor the measurement — no click is invented.
         let desired: Vec<[Option<crate::media::encoder::Layer>; 2]> = self
             .watches
             .iter()
@@ -667,7 +720,13 @@ impl App {
                 ]
             })
             .collect();
-        for ask in sender_focus_plan(self.focus, focus_kind, &desired) {
+        let asks = sender_focus_plan(self.focus, focus_kind, &desired);
+        if budget_focus_publish(&asks) == BudgetFocusPublish::KeyOnly {
+            self.decode_budget.set_focus_key(Some(
+                self.watches[self.focus].watch.budget_track_key(focus_kind),
+            ));
+        }
+        for ask in asks {
             match ask {
                 SenderFocusAsk::Focus(i, kind) => {
                     self.watches[i].watch.focus_track(kind);
@@ -682,11 +741,15 @@ impl App {
         }
     }
 
-    /// The currently focused origin/track pair, if any.
-    fn focused_pair(&self) -> Option<(usize, TrackKind)> {
+    /// The currently focused origin/track pair, if any, by
+    /// identity: the origin's budget track key for its emphasized
+    /// kind (unique per watch) plus that kind. Stable while grid
+    /// indices remap around a close; a different origin taking
+    /// the same index carries a different key.
+    fn focused_pair(&self) -> Option<(String, TrackKind)> {
         self.watches
             .get(self.focus)
-            .map(|s| (self.focus, s.focus_kind))
+            .map(|s| (s.watch.budget_track_key(s.focus_kind), s.focus_kind))
     }
 
     /// Mutes the other origins on entry into a webcam-only focus
@@ -694,16 +757,18 @@ impl App {
     /// they start muted, each manually re-enableable from its cell.
     /// Edge-triggered on the focused pair, so a manual re-enable
     /// is never overridden by a later render or re-click.
-    fn mute_others_on_webcam_only_entry(&mut self, prev_pair: Option<(usize, TrackKind)>) {
-        let Some((i, kind)) = self.focused_pair() else {
+    fn mute_others_on_webcam_only_entry(&mut self, prev_pair: Option<(String, TrackKind)>) {
+        let Some(cur_pair) = self.focused_pair() else {
             return;
         };
-        let screen_absent = self.watches[i].watch.screen_absent();
-        if !webcam_only_mutes_others(prev_pair, i, kind, screen_absent) {
+        let Some(focused) = self.watches.get(self.focus) else {
+            return;
+        };
+        if !webcam_only_mutes_others(prev_pair.as_ref(), &cur_pair, focused.watch.screen_absent()) {
             return;
         }
         for (j, o) in self.watches.iter_mut().enumerate() {
-            if j != i {
+            if j != self.focus {
                 o.muted = true;
             }
         }
@@ -732,6 +797,13 @@ impl App {
         if i >= self.watches.len() {
             return;
         }
+        // The pair focused BEFORE removal, by identity: closing
+        // the focused origin hands focus to its successor (a real
+        // entry edge, even when the successor was already
+        // webcam-corrected and lands on the same index), while
+        // closing any other origin remaps indices but keeps the
+        // same focused pair (no edge, manual unmute preserved).
+        let prev_pair = self.focused_pair();
         let s = self.watches.remove(i);
         for view in &s.views {
             view.clear();
@@ -742,7 +814,7 @@ impl App {
         } else {
             self.focus
         };
-        self.set_focus(f);
+        self.set_focus_from(f, prev_pair);
         if self.watches.len() <= 1 {
             self.watch_layout = WatchLayout::Grid;
         }
@@ -2347,8 +2419,9 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        CellMode, SenderFocusAsk, cell_interaction_id, compute_grid, focus_layout_plan,
-        grid_cell_rect, sender_focus_plan, webcam_only_focus_correction, webcam_only_mutes_others,
+        BudgetFocusPublish, CellMode, SenderFocusAsk, budget_focus_publish, cell_interaction_id,
+        compute_grid, focus_layout_plan, grid_cell_rect, sender_focus_plan,
+        webcam_only_focus_correction, webcam_only_mutes_others,
     };
     use crate::media::encoder::Layer;
     use crate::viewer::TrackKind;
@@ -2539,21 +2612,27 @@ mod tests {
     #[test]
     fn webcam_only_mute_is_entry_edge_only() {
         use TrackKind::{Screen, Webcam};
+        let a_screen = ("w0:tela".to_string(), Screen);
+        let a_webcam = ("w0:webcam".to_string(), Webcam);
+        let b_screen = ("w1:tela".to_string(), Screen);
+        let b_webcam = ("w1:webcam".to_string(), Webcam);
         // Entrada no foco de webcam sem tela: silencia as outras.
-        assert!(webcam_only_mutes_others(None, 1, Webcam, true));
-        assert!(webcam_only_mutes_others(Some((0, Screen)), 1, Webcam, true));
+        assert!(webcam_only_mutes_others(None, &b_webcam, true));
+        assert!(webcam_only_mutes_others(Some(&a_screen), &b_webcam, true));
         // Re-clique no par já focado (após reativação manual): não
         // silencia de novo.
-        assert!(!webcam_only_mutes_others(
-            Some((1, Webcam)),
-            1,
-            Webcam,
-            true
-        ));
+        assert!(!webcam_only_mutes_others(Some(&b_webcam), &b_webcam, true));
         // Com tela da mesma origem há PiP, não mute; e tela focada
         // nunca dispara a regra.
-        assert!(!webcam_only_mutes_others(None, 1, Webcam, false));
-        assert!(!webcam_only_mutes_others(None, 1, Screen, true));
+        assert!(!webcam_only_mutes_others(None, &b_webcam, false));
+        assert!(!webcam_only_mutes_others(None, &b_screen, true));
+        // Mesmo índice, outra origem (fechar a origem focada
+        // entrega o lugar à sucessora já corrigida para webcam):
+        // a chave muda, a aresta é real e dispara.
+        assert!(webcam_only_mutes_others(Some(&a_webcam), &b_webcam, true));
+        // Mesma origem remapeada por um fechamento anterior a ela:
+        // índice muda, chave não — sem aresta, mute manual vale.
+        assert!(!webcam_only_mutes_others(Some(&b_webcam), &b_webcam, true));
     }
 
     // ---- R1: IDs de célula por faixa, correção webcam-only e
@@ -2579,6 +2658,48 @@ mod tests {
         );
         apply_asks(&mut desired, &asks);
         assert_eq!(high_pairs(&desired), [(0, Screen)]);
+    }
+
+    #[test]
+    fn budget_focus_declares_via_focus_track_only_on_new_ask() {
+        use TrackKind::{Screen, Webcam};
+        // Mudança para a origem B: o plano carrega um pedido novo
+        // de foco — a chave do budget só pode sair dentro da
+        // operação única do Watch (troca + despausa + pedido),
+        // nunca pré-publicada antes dele, para nenhum plano
+        // pré-clique se aplicar à nova escolha.
+        let mut desired = vec![
+            [Some(Layer::High), Some(Layer::Low)],
+            [Some(Layer::Low), Some(Layer::Low)],
+        ];
+        let asks = sender_focus_plan(1, Screen, &desired);
+        assert_eq!(
+            budget_focus_publish(&asks),
+            BudgetFocusPublish::ViaFocusTrack
+        );
+        apply_asks(&mut desired, &asks);
+        assert_eq!(high_pairs(&desired), [(1, Screen)]);
+        // Sync deduplicado (par já é o desejado alto): nenhum
+        // pedido novo — a chave sai sozinha, sem clique inventado
+        // nem restrição desfeita.
+        let asks = sender_focus_plan(1, Screen, &desired);
+        assert!(asks.is_empty());
+        assert_eq!(budget_focus_publish(&asks), BudgetFocusPublish::KeyOnly);
+        // Preferência alta sob restrição do budget (reduzido): o
+        // plano não emite Focus para ela, só baixas para a origem
+        // recém-descoberta — ramo KeyOnly, restrição intacta.
+        let mut desired = vec![[Some(Layer::High), Some(Layer::Low)], [None, None]];
+        let asks = sender_focus_plan(0, Screen, &desired);
+        assert_eq!(budget_focus_publish(&asks), BudgetFocusPublish::KeyOnly);
+        apply_asks(&mut desired, &asks);
+        assert_eq!(high_pairs(&desired), [(0, Screen)]);
+        // Troca de faixa na mesma origem também é pedido novo.
+        desired = vec![[Some(Layer::High), Some(Layer::Low)]];
+        let asks = sender_focus_plan(0, Webcam, &desired);
+        assert_eq!(
+            budget_focus_publish(&asks),
+            BudgetFocusPublish::ViaFocusTrack
+        );
     }
 
     #[test]
@@ -2669,11 +2790,16 @@ mod tests {
         let plan = focus_layout_plan(&cells, 1, Webcam).expect("plano");
         assert_eq!(plan.main, (1, Webcam));
         assert_eq!(plan.pip, None, "webcam isolada: nenhum PiP");
-        assert!(webcam_only_mutes_others(Some((0, Screen)), 1, Webcam, true));
+        let origin0_screen = ("w0:tela".to_string(), Screen);
+        let origin1_webcam = ("w1:webcam".to_string(), Webcam);
+        assert!(webcam_only_mutes_others(
+            Some(&origin0_screen),
+            &origin1_webcam,
+            true
+        ));
         assert!(!webcam_only_mutes_others(
-            Some((1, Webcam)),
-            1,
-            Webcam,
+            Some(&origin1_webcam),
+            &origin1_webcam,
             true
         ));
     }
