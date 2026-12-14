@@ -65,3 +65,4 @@
 2026-12-14 | 2.2 R5 mídia/decode – primeira entrega | rejeitada | ok (Windows 581, Linux 678, clippy-windows, GTK, OpenSpec e smoke DXVA) | OpenH264 sem token de saída deixa a latência de foco sem conclusão e impede prova de orçamento. Recuperação também conserva prova barata em publicação quente dentro da janela. | 1 | pi ctx_68c6e9f3cd07 | Codex
 2026-12-14 | 2.2 R5.2 – saída efetiva OpenH264 e recuperação | pendente | ok (Windows 582, Linux 680, OpenH264 Linux, clippy-windows, GTK e OpenSpec strict) | Parecer agy R6 pendente em ctx_20566cd8b0de. | 2 | pi ctx_d89b9de7f042 | Codex
 2026-12-14 | Revisão R6 mídia 2.2 | revisão | ok (git diff 32b4d8e...4b02814) | - | 6 | agy ctx_20566cd8b0de | Codex
+2026-12-14 | 2.2 R6 – correção sobre base incorreta | rejeitada | não rodou (base incorreta no filho) | Orca abriu filho em 75812fe, sem o orçamento e os decoders da etapa 3. Implementação não integra o delta revisado. | 1 | pi ctx_a42af04bafe8 | Codex
