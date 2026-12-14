@@ -47,3 +47,5 @@
 2026-12-14 | 1.2-achados-R2 | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | Pi ctx_e925942fde18 | Codex gpt-6.2-sol medium
 2026-12-14 | revisão admissão R1: 8 achados, 8 corrigidos, 0 justificados | revisão | ok (just verify Windows/Linux + just clippy-windows) | - | 1 | antigravity ctx_e967238a42e5 | Codex gpt-6.2-sol medium
 2026-12-14 | revisão admissão R2: 5 achados, 5 corrigidos, 0 justificados | revisão | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | antigravity ctx_fdefde75eb6a | Codex gpt-6.2-sol medium
+2026-12-14 | 2.2-foco-pip-t4 | rejeitada | falhou | Windows 511 e Linux 606 verdes com correção MID, mas smoke LAN rejeita envelope SDP como texto. Viewer legado e controle físico em validação separada. | 4 | Pi ctx_049a5be32816 | Codex gpt-6.2-sol medium
+2026-12-14 | 2.1-regressão-MID | aceita | ok (just verify Windows/Linux + just clippy-windows + smoke Windows) | - | 1 | Pi ctx_75d26dcbc0f4 | Codex gpt-6.2-sol medium

@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
 Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Receber ajuste de foco e PiP com múltiplas origens, validar integrado e revisar mídia com agy.
+Próxima tarefa: Receber a oferta SDP estruturada, integrar 2.2, repetir os ensaios locais e revisar a mídia com agy.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -17,6 +17,9 @@ Próxima tarefa: Receber ajuste de foco e PiP com múltiplas origens, validar in
 - agy R2 ctx_fdefde75eb6a em 5f4fa29..07282de confirmou 1.1, relatou cinco achados: tentativa expirada reaparece; salto de parede mais reinício torna snapshot obsoleto; âncora ausente invalida vínculo; persistência bloqueia o fail-close do lease; corrida deny/watchdog repete on_lost. Manter 1.2 aberta até os cinco passarem nos gates.
 - 2.2 identidade RTP ctx_22b8a2c61cd3: usa timestamp de fio por faixa e trata wrap e perda inicial no loopback str0m. Diff d1f2daf + patch t3 validado em Windows 485/4, Linux 580/12, clippy-windows e GTK. Patch 2-2-t3 SHA256 2778490262587AC4FCF008C28D0C9BBB916FD9D84B8E26D9515EE580D8E9A2B1, logs etapa3-2-2-t3-*.
 - 1.2 aceita após R1/R2 agy. Correções da R2 e teste determinístico aceitos: just verify Windows 466/4 e Linux 561/12, clippy-windows, guarda GTK e OpenSpec strict. Asserções dos dez testes 1.1 preservadas. Patch admissao-r2-t2 SHA256 CF212229580405835C83D5C2C30702F9D9242853818C5E6571E8EED7A814DFB8, logs etapa3-admissao-r2-t2-*.
+- 7d17e22 aceito. D.3 executado após comparar conteúdo dos quatro arquivos com a entrega e conferir ausência de não rastreados. Orca removeu worktree e branch etapa3-admissao-achados-r2, transcript e patch preservados.
+- 2.2 t4 ctx_049a5be32816 aplicada sobre 7d17e22, just verify Windows 509/4 e Linux 604/12, clippy-windows e GTK verdes. Patch 2-2-t4 SHA256 0F566F1FE93C35854978C110EC45B3A15D22D5DD3694E473E712C3C8FCB25BAD, logs etapa3-2-2-t4-*. Aguardar regresso MID de tela para verificar o fluxo completo.
+- 2.1 MID ctx_75d26dcbc0f4 aceita isoladamente: 468 Windows/4 ignorados, 563 Linux/12 ignorados, clippy-windows, GTK. O loopback Hub recebeu ambas as faixas. Windows controle 1080p60 e cinco viewers legados simultâneos a 59,7–60,0 fps no segundo 12, todos sem travadas. Uma tela sintética e uma webcam física; o viewer legado recebe apenas tela. Logs etapa3-2-1-mid-*, patch 2-1-mid SHA256 264A41DB02971EA28FDE7E7E1C47DF3E4198A667E99B4B25E72098538A01D5B1.
 
 ## Preferências e correções do Lucas
 - Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos.
@@ -29,6 +32,7 @@ Próxima tarefa: Receber ajuste de foco e PiP com múltiplas origens, validar in
 - 2.2 ctx_136b68c45dfe: Windows 490/4, Linux 585/12 e clippy-windows verdes. Âncoras de primeiro AU divergiam com perda inicial. Patch 2-2-t2 SHA256 38A2EA32F71AA16C41CA88D68C2BB3C5E0C8F39F0FF3AC4C578065D914C700EB e logs etapa3-2-2-t2-integrado-*.
 - Admissão R2 ctx_386cf29824b2: Windows 466/4, clippy-windows e OpenSpec strict verdes. Linux 560/1/12: o teste salta ao mesmo instante em que watchdog fecha, antes de confirmar persist bloqueado. Spawn do watchdog ainda precisa falhar fechado. Patch SHA256 A3D17787D19CF38E9C841513EFF76EB2114CD775E9D2878AAC9C1D51A302EE1D. Logs etapa3-admissao-achados-r2-*.
 - 2.2 t3 resolve correlação RTP, mas a tarefa segue aberta: a origem antes em foco conserva alta e na sala multi-origem a webcam com tela própria não põe a tela em PiP.
+- 2.2 t4 com correção MID: Windows 511/4, Linux 606/12, clippy-windows e GTK verdes, porém sinal real recusou oferta: viewer enviava propriedade sdp como string em vez do objeto SdpOffer. Revertido só o candidato 2.2 para validar MID isolado. Patch midia-integrada SHA256 069A6F5FE20E658CFA98B033A92E14F15CF14C1C94DD29E5F02CF82717000EEC. Logs etapa3-midia-integrada-*.
 
 ## Pendências e dúvidas abertas
 - 2.2 e 2.3. Windows com RTX 4070 Ti, Intel UHD 770 e uma câmera Logi C920e. Contêiner Linux sem /dev/dri e sem câmera. AMD e PC fraco dependem de bancada; ensaio simultâneo requer segunda webcam.
@@ -37,4 +41,4 @@ Próxima tarefa: Receber ajuste de foco e PiP com múltiplas origens, validar in
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
-- 2.2 task_ba2302c58219 / ctx_049a5be32816, Pi Muse Ember max, filho etapa3-2-2-viewer-foco, briefing 2-2-foco-pip-entre-origens.
+- 2.2 SDP task_4239ab355f1c / ctx_d8b8b8ff6b52, Pi Muse Ember max, filho etapa3-2-2-viewer-foco. Alvo src/viewer.rs, briefing 2-2-corrigir-oferta-wire.

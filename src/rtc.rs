@@ -4496,6 +4496,25 @@ fn weak_initial_request_effective(
     }
 }
 
+/// Sender track a newly added video section (`Event::MediaAdded` in
+/// `run_peer`) feeds. An explicitly assigned MID always feeds its
+/// assigned track -- screen included, whenever the assignment map
+/// is non-empty (the normal labelled/two-track case). The legacy
+/// screen fallback applies only when the WHOLE assignment map is
+/// empty (a legacy offer the parser could not label): an MID absent
+/// from a non-empty map is a section this sender does not fill and
+/// feeds nothing, so it is never written. (This used to be one
+/// `Some(Screen) | None if map.is_empty()` arm, whose guard binds
+/// to BOTH alternatives -- an explicitly assigned screen MID could
+/// therefore never install `video_mid`.)
+fn media_added_video_track(track_mids: &[(Track, Mid)], mid: Mid) -> Option<Track> {
+    match track_mids.iter().find(|(_, m)| *m == mid) {
+        Some((track, _)) => Some(*track),
+        None if track_mids.is_empty() => Some(Track::Screen),
+        None => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_peer(
     mut rtc: Rtc,
@@ -4634,7 +4653,7 @@ fn run_peer(
                     }
                     Event::MediaAdded(m) => {
                         if m.kind == MediaKind::Video {
-                            match track_of_mid(m.mid) {
+                            match media_added_video_track(&track_mids, m.mid) {
                                 Some(Track::Webcam) => {
                                     // Webcam section: remember its MID
                                     // and negotiability only (PT waits
@@ -4643,7 +4662,7 @@ fn run_peer(
                                     webcam_mid = Some(m.mid);
                                     webcam_negotiable = has_negotiable_h264_pt(&mut rtc, m.mid);
                                 }
-                                Some(Track::Screen) | None if track_mids.is_empty() => {
+                                Some(Track::Screen) => {
                                     // SDP precedes the first frame: no SPS is observable
                                     // yet, so only remember the mid. The PT is picked
                                     // lazily from the first SPS-bearing AU in
@@ -5687,6 +5706,51 @@ mod tests {
         // JSON de sinalização com o SDP dentro do campo `sdp`.
         let json = serde_json::json!({ "type": "offer", "sdp": labelled }).to_string();
         assert_eq!(parse_offered_video(&json), parsed);
+    }
+
+    #[test]
+    fn media_added_video_track_explicit_screen_webcam_and_legacy() {
+        // Regressão do caminho de produção do `MediaAdded`: com o
+        // mapa de atribuição não vazio, o MID explicitamente
+        // atribuído à tela instala a tela (a guarda do antigo
+        // `Some(Screen) | None if map.is_empty()` valia para os dois
+        // padrões e nunca casava o `Some(Screen)`), a webcam
+        // explicitamente mapeada permanece webcam, e um MID fora do
+        // mapa nunca escreve. O fallback legado (tela) só vale com
+        // o mapa inteiro vazio.
+        let screen = Mid::from("0");
+        let webcam = Mid::from("1");
+        let unknown = Mid::from("2");
+        let assigned = [(Track::Screen, screen), (Track::Webcam, webcam)];
+        assert_eq!(
+            media_added_video_track(&assigned, screen),
+            Some(Track::Screen),
+            "MID atribuído à tela com mapa não vazio instala video_mid"
+        );
+        assert_eq!(
+            media_added_video_track(&assigned, webcam),
+            Some(Track::Webcam),
+            "webcam explicitamente mapeada permanece"
+        );
+        assert_eq!(
+            media_added_video_track(&assigned, unknown),
+            None,
+            "MID desconhecido com mapa não vazio jamais escreve"
+        );
+        // Sessão só-webcam: a seção da tela, não atribuída, não vira
+        // tela por fallback algum.
+        let webcam_only = [(Track::Webcam, webcam)];
+        assert_eq!(
+            media_added_video_track(&webcam_only, webcam),
+            Some(Track::Webcam)
+        );
+        assert_eq!(media_added_video_track(&webcam_only, screen), None);
+        // Legado: mapa inteiro vazio, a seção de vídeo é a tela.
+        assert_eq!(
+            media_added_video_track(&[], screen),
+            Some(Track::Screen),
+            "fallback legado preservado só com o mapa vazio"
+        );
     }
 
     #[test]
@@ -11874,6 +11938,310 @@ mod tests {
         assert!(!b.sel.decode_pressure);
         assert_eq!(b.sel.effective(), Layer::High);
         assert!(b.applied.is_empty());
+    }
+
+    /// Hub + `run_peer` (o caminho de produção do `MediaAdded`)
+    /// contra um viewer real em loopback UDP: ICE/DTLS reais, o
+    /// mapa de atribuição derivado da oferta real parseada, AUs
+    /// decodificáveis entrando pelo `Hub::send_video_track` e mídia
+    /// chegando ao `Rtc` do viewer pelas seções negociadas.
+    struct MediaAddedLoopback {
+        hub: Arc<Hub>,
+        viewer: Rtc,
+        viewer_sock: Arc<UdpSocket>,
+        screen_mid: Mid,
+        webcam_mid: Option<Mid>,
+        unknown_mid: Option<Mid>,
+        viewer_connected: bool,
+        received: Vec<(Mid, Vec<u8>)>,
+        next_t: i64,
+        peer_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MediaAddedLoopback {
+        fn new(video_sections: usize, legacy_empty_assignment: bool) -> Self {
+            let host_sock = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).unwrap());
+            let viewer_sock = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).unwrap());
+            viewer_sock.set_nonblocking(true).unwrap();
+            let mut viewer = crate::viewer::viewer_rtc_config().build(Instant::now());
+            viewer.add_local_candidate(
+                Candidate::host(viewer_sock.local_addr().unwrap(), "udp").unwrap(),
+            );
+            let mut vapi = viewer.sdp_api();
+            let mut video_mids = Vec::new();
+            for _ in 0..video_sections {
+                video_mids.push(vapi.add_media(
+                    MediaKind::Video,
+                    Direction::RecvOnly,
+                    None,
+                    None,
+                    None,
+                ));
+            }
+            vapi.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+            let (offer, pending) = vapi.apply().expect("viewer offer");
+            // A atribuição que `Hub::accept_offer` derivaria desta
+            // oferta real (parse + atribuição de produção), salvo no
+            // cenário legado, onde o mapa chega vazio a `run_peer`.
+            let offer_json = serde_json::to_string(&offer).unwrap();
+            let assignment = assign_offered_tracks(true, true, &parse_offered_video(&offer_json));
+            let track_mids: Vec<(Track, Mid)> = if legacy_empty_assignment {
+                Vec::new()
+            } else {
+                assignment
+                    .iter()
+                    .filter(|(_, mid)| !mid.is_empty())
+                    .map(|(t, mid)| (*t, Mid::from(mid.as_str())))
+                    .collect()
+            };
+            let mut host = host_rtc_config(9_000).build(Instant::now());
+            host.add_local_candidate(
+                Candidate::host(host_sock.local_addr().unwrap(), "udp").unwrap(),
+            );
+            let answer = host.sdp_api().accept_offer(offer).expect("host answer");
+            viewer
+                .sdp_api()
+                .accept_answer(pending, answer)
+                .expect("viewer accept answer");
+
+            let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
+            hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+            hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+            hub.set_sender_tracks(true, true);
+            let layer_sel = Arc::new(Mutex::new(LayerSelector::new_on(both_rates(), Layer::High)));
+            let webcam_sel = Arc::new(Mutex::new(LayerSelector::new_on(
+                webcam_rates(),
+                Layer::High,
+            )));
+            let (tx, rx) = channel::<Msg>();
+            let tx_readers = tx.clone();
+            let queued_video = Arc::new(AtomicUsize::new(0));
+            let queued_webcam = Arc::new(AtomicUsize::new(0));
+            let needs_kf = Arc::new(AtomicBool::new(false));
+            let needs_kf_webcam = Arc::new(AtomicBool::new(false));
+            let closed = Arc::new(AtomicBool::new(false));
+            let info = Arc::new(Mutex::new(PeerInfo {
+                id: 42,
+                name: "loopback".into(),
+                layer: Some(Layer::High.name().into()),
+                webcam_layer: Some(Layer::High.name().into()),
+                ..Default::default()
+            }));
+            let started = Instant::now();
+            hub.peers.lock().unwrap().push(Peer {
+                tx,
+                info: info.clone(),
+                queued_video: queued_video.clone(),
+                needs_kf: needs_kf.clone(),
+                closed: closed.clone(),
+                layer_sel: layer_sel.clone(),
+                webcam_sel: webcam_sel.clone(),
+                queued_webcam: queued_webcam.clone(),
+                needs_kf_webcam: needs_kf_webcam.clone(),
+                started,
+            });
+            hub.peer_count.store(1, Relaxed);
+            let sockets: Vec<Arc<UdpSocket>> = vec![host_sock];
+            spawn_udp_readers(&sockets, move |data, source, dest| {
+                tx_readers.send(Msg::Packet { data, source, dest }).is_ok()
+            })
+            .expect("udp readers");
+            let hub_weak = Arc::downgrade(&hub);
+            let qpc = hub.qpc;
+            let peer_thread = std::thread::Builder::new()
+                .name("instscreen-test-peer".into())
+                .spawn(move || {
+                    let _ = run_peer(
+                        host,
+                        sockets,
+                        rx,
+                        info,
+                        Arc::new(|| {}),
+                        qpc,
+                        queued_video,
+                        needs_kf,
+                        closed,
+                        42,
+                        hub_weak,
+                        layer_sel,
+                        started,
+                        track_mids,
+                        webcam_sel,
+                        queued_webcam,
+                        needs_kf_webcam,
+                    );
+                })
+                .expect("spawn run_peer");
+            Self {
+                hub,
+                viewer,
+                viewer_sock,
+                screen_mid: video_mids[0],
+                webcam_mid: video_mids.get(1).copied(),
+                unknown_mid: video_mids.get(2).copied(),
+                viewer_connected: false,
+                received: Vec::new(),
+                next_t: qpc_now_100ns(),
+                peer_thread: Some(peer_thread),
+            }
+        }
+
+        fn received_on(&self, mid: Mid) -> bool {
+            self.received
+                .iter()
+                .any(|(m, data)| *m == mid && !data.is_empty())
+        }
+
+        fn received_mids(&self) -> Vec<Mid> {
+            self.received.iter().map(|(m, _)| *m).collect()
+        }
+
+        fn send_au(&mut self, track: Track) {
+            let t = self.next_t;
+            self.next_t += 166_667; // ~60 fps em unidades de 100 ns
+            let tag = match track {
+                Track::Screen => 0x51,
+                Track::Webcam => 0x52,
+            };
+            self.hub
+                .send_video_track(track, au_bytes(tag, true), t, true, Layer::High, 1);
+        }
+
+        /// Reenvia AUs decodificáveis da faixa (como um encoder a
+        /// ~30 fps) bombeando o viewer até a mídia chegar no MID
+        /// esperado da faixa ou o prazo estourar.
+        fn wait_for_au(&mut self, track: Track) -> bool {
+            let target = match track {
+                Track::Screen => self.screen_mid,
+                Track::Webcam => self.webcam_mid.expect("seção de webcam negociada"),
+            };
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut last_send: Option<Instant> = None;
+            loop {
+                self.pump_viewer();
+                if self.received_on(target) {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return self.received_on(target);
+                }
+                let due = last_send.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
+                if self.viewer_connected && due {
+                    self.send_au(track);
+                    last_send = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn pump_for(&mut self, duration: Duration) {
+            let deadline = Instant::now() + duration;
+            while Instant::now() < deadline {
+                self.pump_viewer();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn close(&mut self) {
+            self.hub.close_all();
+            if let Some(thread) = self.peer_thread.take() {
+                let _ = thread.join();
+            }
+        }
+
+        fn pump_viewer(&mut self) {
+            let sock = self.viewer_sock.clone();
+            let mut buf = [0u8; 2048];
+            while let Ok((n, source)) = sock.recv_from(&mut buf) {
+                let dest = sock.local_addr().unwrap();
+                let contents = buf[..n].try_into().unwrap();
+                let input = Input::Receive(
+                    Instant::now(),
+                    Receive {
+                        proto: Protocol::Udp,
+                        source,
+                        destination: dest,
+                        contents,
+                    },
+                );
+                if self.viewer.accepts(&input) {
+                    let _ = self.viewer.handle_input(input);
+                }
+            }
+            let _ = self.viewer.handle_input(Input::Timeout(Instant::now()));
+            let mut events = Vec::new();
+            loop {
+                match self.viewer.poll_output() {
+                    Ok(Output::Transmit(t)) => {
+                        let _ = sock.send_to(&t.contents, t.destination);
+                    }
+                    Ok(Output::Timeout(_)) => break,
+                    Ok(Output::Event(e)) => events.push(e),
+                    Err(_) => break,
+                }
+            }
+            for e in events {
+                self.on_viewer_event(e);
+            }
+        }
+
+        fn on_viewer_event(&mut self, e: Event) {
+            match e {
+                Event::Connected => self.viewer_connected = true,
+                Event::MediaData(d) => self.received.push((d.mid, d.data.to_vec())),
+                _ => {}
+            }
+        }
+    }
+
+    impl Drop for MediaAddedLoopback {
+        fn drop(&mut self) {
+            self.hub.close_all();
+            if let Some(thread) = self.peer_thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Regressão ponta a ponta do bug do MID de tela atribuído
+    /// (Windows físico: viewer conectava, 0x0/0 fps nas duas
+    /// faixas, encoder a 60 fps): Hub -> `run_peer` -> UDP/ICE/DTLS
+    /// -> viewer real, com o mapa de atribuição não vazio derivado
+    /// da oferta. O AU de tela chega no MID da tela, o de webcam no
+    /// da webcam, a seção excedente não atribuída nunca recebe
+    /// mídia e, com o mapa vazio (legado), a única seção de vídeo
+    /// é a tela.
+    #[test]
+    fn hub_assigned_screen_and_webcam_mids_reach_viewer_loopback() {
+        let mut assigned = MediaAddedLoopback::new(3, false);
+        let unknown = assigned.unknown_mid.expect("terceira seção");
+        assert!(
+            assigned.wait_for_au(Track::Screen),
+            "AU de tela com MID atribuído nunca chegou ao viewer (recebidos: {:?}, conectado: {})",
+            assigned.received_mids(),
+            assigned.viewer_connected
+        );
+        assert!(
+            assigned.wait_for_au(Track::Webcam),
+            "AU de webcam com MID atribuído nunca chegou ao viewer (recebidos: {:?})",
+            assigned.received_mids()
+        );
+        assigned.pump_for(Duration::from_millis(250));
+        assert!(
+            !assigned.received_on(unknown),
+            "MID desconhecido com mapa não vazio recebeu mídia: {:?}",
+            assigned.received_mids()
+        );
+        assigned.close();
+
+        let mut legacy = MediaAddedLoopback::new(1, true);
+        assert!(
+            legacy.wait_for_au(Track::Screen),
+            "fallback legado (mapa vazio) perdeu a tela (recebidos: {:?}, conectado: {})",
+            legacy.received_mids(),
+            legacy.viewer_connected
+        );
+        legacy.close();
     }
 
     /// Compatibilidade do canal de pressão (1.4): o espectador nativo
