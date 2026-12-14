@@ -1,25 +1,27 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
-Sessão 2 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam — base código baf91fe (preparo equivalente e27b255 no worker), decisões ded218d; base etapa 2 e0ae5d8
-Próxima tarefa: Iniciar 2.1 em novo filho a partir do commit verde de 1.1/1.2. 2.2 depende do contrato de faixas e 2.3 mede o conjunto.
+Sessão 2 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
+Próxima tarefa: Lançar persistência/lease e corrigir gate Linux da 2.1. Reaceitar 1.2 após novas validações e agy.
 
 ## Decisões (com o porquê)
-- Dono ativo autentica a resposta por âncora no convite e concede/renova até quatro vagas; links antigos seguem aptos a assistir. Expiração independe de I/O MQTT; quarentena protege reinício quando a recuperação do snapshot é incerta.
-- Latência do clique ao primeiro quadro em alta: IDR disponível e espera do limitador com baixa visível. Ao focar webcam sem tela própria, outros áudios mudos por padrão com ativação manual. PiP automático só com tela da mesma origem.
-- 1.1/1.2 aceitas juntas com os dez testes 1.1 textualmente preservados. just verify: Windows 433 passaram/4 ignorados, Linux Arch 528 passaram/12 ignorados; just clippy-windows verde. gtk-guard verde em ambos, OpenSpec strict verde. O comando web do validador alternativo não se aplica: esta árvore não tem web/ nem tests/web_prop.test.mjs.
-- Logs %TEMP%/instscreen-etapa2-implementacao/etapa3-admissao-t3-*; candidato aceito %TEMP%/eng-fluxo-briefings/etapa-3-varias-telas-webcam-1-2-tentativa-3.patch SHA256 576513029C1FFB3ABF1DF0F3FEE217D41D79C1AA1BD6B40B215E8269C9767991.
-- O MCP não encontrava just no PATH; no Windows foi necessário executar just.exe do shim e incluir o usr/bin do Git no PATH para cygpath. Linux usa contêiner instscreen-bootstrap-gates, git -c core.autocrlf=false archive + patch, CARGO_TARGET_DIR=/tmp/instscreen-target.
+- Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
+- Latência clique ao primeiro quadro em alta: IDR disponível e espera do limitador com baixa visível. Webcam sem tela própria: outros áudios mudos inicialmente e ativáveis manualmente. PiP automático só com tela da mesma origem.
+- 5f4fa29: just verify Windows 433/4 e Linux 528/12, just clippy-windows, guarda GTK e OpenSpec strict. Dez testes 1.1 intactos. D.3 do filho original concluído.
+- agy ctx_e967238a42e5 revisou baf91fe...5f4fa29 e registrou oito achados. Reaberta apenas 1.2, com correções divididas em dois lotes.
+- Primeiro lote de revisão: Windows 439/4, Linux 534/12 e clippy-windows ok. Logs %TEMP%/instscreen-etapa2-implementacao/etapa3-revisao-protocolo-* e patch %TEMP%/eng-fluxo-briefings/etapa-3-varias-telas-webcam-revisao-protocolo.patch, SHA256 600AC7327EFD3C31E9A7427F57B7B2A63CFF727A3C3F7A575B69C6FE7AA60BE1.
+- Windows: just.exe explícito e Git usr/bin no PATH para cygpath. Linux: instscreen-bootstrap-gates, archive autocrlf=false + patch, CARGO_TARGET_DIR=/tmp/instscreen-target. O validador alternativo aponta para arquivo web ausente.
 
 ## Preferências e correções do Lucas
-- Sem push. Preservar evidências, revisão agy no conjunto, tasks apenas após aceite e D.3 após commits aceitos.
+- Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos.
 
 ## Tentativas rejeitadas (tarefa: motivo)
-- 1.2 ctx_3d9ce453d78a: renovação do dono, gate HTTP e release atrasado. Patch tentativa 1 preservado.
-- 1.2 ctx_2fc22ee81147: Linux 521/1/12; renovação do dono falhou e revisão identificou dependência de I/O no fechamento e recuperação de snapshot insegura. Patch e log da tentativa 2 preservados.
+- 1.2 ctx_3d9ce453d78a: renovação do dono, HTTP e liberação desancorada. ctx_2fc22ee81147: falha Linux no teste de renovação e falhas de proteção de prazo/snapshot. Patches em %TEMP%/eng-fluxo-briefings.
 
 ## Pendências e dúvidas abertas
-- Tarefas 2.1, 2.2 e 2.3. GPU desta máquina: NVIDIA RTX 4070 Ti e Intel UHD 770; contêiner Linux sem /dev/dri nem /dev/video detectados; matriz AMD e PC fraco ainda precisa de bancada ou decisão explícita de Lucas.
-- Revisão agy depois do conteúdo de mídia. Um release pode aguardar o I/O do broker, mas o watchdog fecha mídia independentemente; a vaga também expira na autoridade.
+- Persistência/lease: preservar chaves/marcador em config desatualizada, snapshot por sala e corrida entre fechamento e renovação. Cobrir ainda tentativa antiga inédita entregue fora de ordem contra tentativa ativa.
+- 2.1 tentativa inicial falhou no Clippy Linux por start_inner não usado em produção. Patch SHA256 840B8A134CDE5F1C8E60C5A4433645498BF93CE1C63D1048E53982810B3C2EC3, log etapa3-2-1-linux-verify.log.
+- 2.2 e 2.3. Windows com RTX 4070 Ti e Intel UHD 770; contêiner Linux sem /dev/dri ou /dev/video. AMD e PC fraco dependem de bancada.
 
 ## Workers em andamento (dispatch: tarefa)
-- 1.1 ctx_e6fa49164678 e 1.2 ctx_ad5861a23d64, aceitas. Ambas estão na worktree etapa3-1-1-testes-admissao até D.3.
-- 2.1 task_ca35c37c4082 registrada, briefing %TEMP%/eng-fluxo-briefings/etapa-3-varias-telas-webcam-2-1-webcam-independente.md.
+- 2.1 task_ca35c37c4082 / Pi ctx_009eab13b804, etapa3-2-1-webcam-independente a partir de 5f4fa29. Aguardando correção Linux.
+- Revisão protocolo task_9c6bdaf7e7e6 / Pi ctx_6ce11292ab7e, etapa3-revisao-admissao-protocolo, correções validadas.
+- Revisão persistência/lease task_0f398e31b41a, briefing etapa-3-varias-telas-webcam-revisao-admissao-persistencia-lease.md atualizado.

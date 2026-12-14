@@ -36,3 +36,4 @@
 2026-12-14 | 1.2 admissão — tentativa 2 | rejeitada | falhou | just verify Linux: 521 passaram, teste de renovação do dono falhou com 3 vagas em vez de 4; deadline do cliente ainda depende de I/O bloqueante. | 2 | pi ctx_2fc22ee81147 | codex
 2026-12-14 | 1.1 testes de admissão | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 1 | pi ctx_e6fa49164678 | codex
 2026-12-14 | 1.2 presença e admissão | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 3 | pi ctx_ad5861a23d64 | codex
+2026-12-14 | 1.2-revisao-protocolo | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 1 | Pi ctx_6ce11292ab7e | Codex gpt-6.2-sol medium
