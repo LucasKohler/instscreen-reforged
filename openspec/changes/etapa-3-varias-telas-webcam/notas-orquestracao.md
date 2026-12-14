@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
 Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Conferir retry do viewer, rodar integrado, e pedir agy R2 sobre correções da mídia.
+Próxima tarefa: Revisão agy R2 de mídia e aceite dos resultados antes de D.3.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -29,6 +29,9 @@ Próxima tarefa: Conferir retry do viewer, rodar integrado, e pedir agy R2 sobre
 - agy R1 mídia ctx_a048015d5073 em 91af00c...ae427bb: 10 achados (6 altos, 3 médios, 1 baixo). 2.1 reaberta pelos encoders Linux/Windows; 2.2 segue em aceite. Lote envio/encoders: baixa durante espera, AU real no ACK, pedido recusado, VA-API Low e telemetria Windows só-Low. Lote recepção/UI: texturas, decode agregado, foco webcam-only, IDs e botão Focar. R2 revisará os commits de correção.
 - 55a27c4 registra revisão e reabertura da 2.1. Terminal agy liberado com transcript preservado.
 - Envio/encoders R1 ctx_d987c9ee14ae: Windows 519/4, Linux 616/12, clippy-windows, GTK e OpenSpec strict. Ajuste local pequeno de let-chain para Clippy Linux em src/platform/linux/pipeline.rs após falha collapsible_if; patch worker SHA256 6D75820F4727A484B1B6E8D0D5E88182FD31B6B580C69E1888AE95F8D9FAC51A, integrado D568D467F639D262F14AB1703575A3641A056478577F17A0F471614DABB50E56. Logs etapa3-r1-envio-*. Gates aprovados, R2 pendente.
+- acde07a integra envio/encoders R1. Sonda Windows em cópia temporária: troca na classe limitador 483,3 ms sem travadas registradas, tela 720p acumulou novos quadros decodificados antes da alta 1080p; quatro classes imediatas 84,3 / 203,4 / 239,7 / 90,8 ms. Logs etapa3-r1-envio-foco-duas-faixas-decode-windows. Instrumentação CLI SHA256 1C737BA7EC846EA9EA1F29271F384EF55B83BF3BA77FE1C5DE940B6D5AC78853; amostra local, sem bancada completa.
+- D.3 de envio/encoders concluído após acde07a: patch do filho conferido com o SHA256 preservado, três arquivos conferidos com commit exceto let-chain esperada, zero arquivos não rastreados. Worktree e branch do filho removidas; transcript preservado.
+- Viewer R1 t3 ctx_479702c07d45 integrado sobre acde07a: Windows 540/4, Linux 637/12, clippy-windows, GTK e OpenSpec strict verdes. apply_plan valida sessão, sequência e época sob lock comum com troca de foco; preferências preservadas ao reduzir decoder. Patch t3 SHA256 6B0D79C73325E548611E754B965BB60FE487DEF6D3E0B122031E5056ED654D63, logs etapa3-r1-viewer-t3-*.
 
 ## Preferências e correções do Lucas
 - Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos.
@@ -43,13 +46,13 @@ Próxima tarefa: Conferir retry do viewer, rodar integrado, e pedir agy R2 sobre
 - 2.2 t3 resolve correlação RTP, mas a tarefa segue aberta: a origem antes em foco conserva alta e na sala multi-origem a webcam com tela própria não põe a tela em PiP.
 - 2.2 t4 com correção MID: Windows 511/4, Linux 606/12, clippy-windows e GTK verdes, porém sinal real recusou oferta: viewer enviava propriedade sdp como string em vez do objeto SdpOffer. Revertido só o candidato 2.2 para validar MID isolado. Patch midia-integrada SHA256 069A6F5FE20E658CFA98B033A92E14F15CF14C1C94DD29E5F02CF82717000EEC. Logs etapa3-midia-integrada-*.
 - Viewer R1 ctx_e169a22f7a16: just verify do worker 524. Gate semântico: SharedFocus::reduce baixa desired para Low, budget_focus_kind deixa de proteger a faixa focada e ela pode pausar no próximo plano. Publicações por origem ainda podem divergir sobre o foco durante troca. Patch t1 SHA256 9A556F0087E46DB5BF7FFA4CA52C1043E4D966F992CEB62E6666AE8B68D0AB8F.
+- Viewer R1 ctx_4b5a25819716: just verify do worker 530. Gate semântico: época de foco verificada fora da aplicação, permitindo pausa ou redução tardia concorrendo com novo foco; sync incidental volta a pedir alta e suprime nova redução. Patch t2 SHA256 D2C4624DF0403E7744FE6591DDDEEB410622B76F06E0FFD4BE1EA777D0E43955.
 
 ## Pendências e dúvidas abertas
-- 2.2 e 2.3. Windows com RTX 4070 Ti, Intel UHD 770 e uma câmera Logi C920e. Contêiner Linux sem /dev/dri e sem câmera. AMD e PC fraco dependem de bancada; ensaio simultâneo requer segunda webcam.
+- 2.1 e 2.2 aguardam agy R2. 2.3: Windows RTX 4070 Ti, Intel UHD 770 e uma C920e. Contêiner Linux sem /dev/dri/câmera; bancada requer segunda webcam, AMD e PC fraco.
 - Inventário auditável em %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-inventario-local.log. Matriz 2.3 ainda requer a bancada física definida no OpenSpec.
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
-- ctx_d987c9ee14ae / task_b9b126414182: entrega de envio e encoders recebida, D.3 após commit e evidência.
-- ctx_4b5a25819716 / task_90444b7870c9: Pi, retry semântico no mesmo filho etapa3-r1-midia-viewer com novo briefing; Orca recusou --retry-of para dispatch já sucedido.
+- ctx_479702c07d45 / task_4e10eca1248f: Pi, tentativa 3 de viewer/UI no mesmo filho, aplicação do orçamento sincronizada com a troca de foco.
 - Filho original da 2.2 preservado até aceite e D.3.

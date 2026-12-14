@@ -214,17 +214,10 @@ impl TrackKind {
         self.media_track().name()
     }
 
-    fn idx(self) -> usize {
+    pub(crate) fn idx(self) -> usize {
         match self {
             TrackKind::Screen => 0,
             TrackKind::Webcam => 1,
-        }
-    }
-
-    fn from_idx(idx: usize) -> Self {
-        match idx {
-            0 => TrackKind::Screen,
-            _ => TrackKind::Webcam,
         }
     }
 
@@ -322,7 +315,15 @@ impl FocusSink {
 /// re-registered by each new connection attempt.
 pub(crate) struct SharedFocus {
     generation: u64,
+    /// Visual preference per track (what `focus`/`set_low` ask
+    /// for), kept apart from the budget restriction below: a
+    /// budget-reduced focus track still prefers High here, so an
+    /// event sync dedupes against the preference and never
+    /// re-promotes it while the restriction stands.
     desired: [Option<crate::media::encoder::Layer>; 2],
+    /// Budget restriction per track: while set, the layer offered
+    /// to the sender is Low whatever the preference says.
+    restricted: [bool; 2],
     tracker: crate::stats::FocusLatencyTracker,
     sink: Option<Arc<Mutex<FocusSink>>>,
 }
@@ -332,20 +333,32 @@ impl SharedFocus {
         Self {
             generation: 0,
             desired: [None, None],
+            restricted: [false, false],
             tracker: crate::stats::FocusLatencyTracker::new(),
             sink: None,
         }
     }
 
+    /// The layer actually offered to the sender: the preference,
+    /// forced to Low while the budget restricts the track.
+    fn effective_layer(&self, kind: TrackKind) -> Option<crate::media::encoder::Layer> {
+        use crate::media::encoder::Layer;
+        if self.restricted[kind.idx()] {
+            Some(Layer::Low)
+        } else {
+            self.desired[kind.idx()]
+        }
+    }
+
     /// Registers the live session's sink and re-offers the current
-    /// desired layers (same generation, fresh session/seq).
+    /// effective layers (same generation, fresh session/seq).
     fn register_sink(&mut self, sink: Arc<Mutex<FocusSink>>) {
         self.sink = Some(sink.clone());
         let generation = self.generation;
         let mut sink = sink.lock().unwrap();
-        for (idx, layer) in self.desired.iter().enumerate() {
-            if let Some(layer) = layer {
-                sink.offer(generation.max(1), TrackKind::from_idx(idx), *layer);
+        for kind in [TrackKind::Screen, TrackKind::Webcam] {
+            if let Some(layer) = self.effective_layer(kind) {
+                sink.offer(generation.max(1), kind, layer);
             }
         }
     }
@@ -365,6 +378,9 @@ impl SharedFocus {
         self.generation = self.generation.saturating_add(1).max(1);
         self.desired[kind.other().idx()] = Some(Layer::Low);
         self.desired[kind.idx()] = Some(Layer::High);
+        // An explicit click supersedes any budget restriction: the
+        // next budget pass re-reduces if still over budget.
+        self.restricted = [false, false];
         self.tracker
             .begin(self.generation, kind.key(), Instant::now());
         if let Some(sink) = &self.sink {
@@ -385,14 +401,22 @@ impl SharedFocus {
     /// default high). Returns true when a new ask was entered.
     fn set_low(&mut self, kind: TrackKind) -> bool {
         use crate::media::encoder::Layer;
-        if self.desired[kind.idx()] == Some(Layer::Low) {
+        if self.desired[kind.idx()] == Some(Layer::Low) && !self.restricted[kind.idx()] {
             return false;
         }
-        self.generation = self.generation.saturating_add(1).max(1);
+        // A budget-restricted track is already effectively low:
+        // only the preference drops (silently, so a later recovery
+        // cannot resurrect it) and no ask is entered.
+        let was_effective_low = self.effective_layer(kind) == Some(Layer::Low);
         self.desired[kind.idx()] = Some(Layer::Low);
+        self.restricted[kind.idx()] = false;
         if self.tracker.pending_wait(kind.key()).is_some() {
             self.tracker.cancel_pending();
         }
+        if was_effective_low {
+            return false;
+        }
+        self.generation = self.generation.saturating_add(1).max(1);
         if let Some(sink) = &self.sink {
             sink.lock()
                 .unwrap()
@@ -401,20 +425,94 @@ impl SharedFocus {
         true
     }
 
-    /// Sender asked for the focus track's low layer by the decode
-    /// budget (last resort): fresh generation, no new measurement
-    /// (the pending high measurement is abandoned).
-    fn reduce(&mut self, kind: TrackKind) {
+    /// Decode-budget restriction (last resort): forces the
+    /// effective layer to Low at a fresh generation, abandoning
+    /// the pending click measurement. The visual preference is
+    /// untouched. IDEMPOTENT on the restriction flag: repeated
+    /// evaluations enter nothing, and once lifted a later
+    /// `FocusReduced` spell restricts again (re-evaluation).
+    /// Returns true when a new ask was entered.
+    fn reduce(&mut self, kind: TrackKind) -> bool {
         use crate::media::encoder::Layer;
+        if self.restricted[kind.idx()] || self.effective_layer(kind) == Some(Layer::Low) {
+            return false;
+        }
         self.generation = self.generation.saturating_add(1).max(1);
-        self.desired[kind.idx()] = Some(Layer::Low);
+        self.restricted[kind.idx()] = true;
         self.tracker.cancel_pending();
         if let Some(sink) = &self.sink {
             sink.lock()
                 .unwrap()
                 .offer(self.generation, kind, Layer::Low);
         }
+        true
     }
+
+    /// Budget recovery: lifts every restriction, re-offering the
+    /// preference (High) at a fresh generation where the
+    /// effective layer rises. No click measurement is begun or
+    /// replaced — recovery is not a click. Returns true when a
+    /// High ask was entered.
+    fn restore(&mut self) -> bool {
+        use crate::media::encoder::Layer;
+        let mut entered = false;
+        for kind in [TrackKind::Screen, TrackKind::Webcam] {
+            if !self.restricted[kind.idx()] {
+                continue;
+            }
+            self.restricted[kind.idx()] = false;
+            if self.desired[kind.idx()] == Some(Layer::High) {
+                self.generation = self.generation.saturating_add(1).max(1);
+                if let Some(sink) = &self.sink {
+                    sink.lock()
+                        .unwrap()
+                        .offer(self.generation, kind, Layer::High);
+                }
+                entered = true;
+            }
+        }
+        entered
+    }
+}
+
+/// Pause decision for one track of THIS watch under a room
+/// budget plan (R1): the explicit visual focus is never paused,
+/// and a plan computed before the last focus swap (`epoch_current`
+/// false — its epoch no longer matches the budget's) is obsolete:
+/// applying its pauses could freeze the newly focused track, so
+/// only the current-focus guard applies and every other track
+/// keeps its current flag until the next fresh publish.
+fn budget_pause_decision(
+    plan: &crate::stats::DecodePlan,
+    epoch_current: bool,
+    current_focus: Option<&str>,
+    own_key: &str,
+    currently_paused: bool,
+) -> bool {
+    if current_focus == Some(own_key) {
+        return false;
+    }
+    if !epoch_current {
+        return currently_paused;
+    }
+    plan.paused_keys.iter().any(|k| k == own_key)
+}
+
+/// Layer-reduction decision for one track of THIS watch (R1):
+/// only a fresh plan (same focus epoch) at `FocusReduced` may
+/// reduce, and only the track that is STILL the explicit visual
+/// focus — a stale plan must never lower the layer of whatever
+/// happens to be focused now, nor of a track focus already left.
+fn budget_reduce_decision(
+    plan: &crate::stats::DecodePlan,
+    epoch_current: bool,
+    current_focus: Option<&str>,
+    own_key: &str,
+) -> bool {
+    epoch_current
+        && plan.level == crate::stats::DecodeLevel::FocusReduced
+        && plan.reduce_focus
+        && current_focus == Some(own_key)
 }
 
 /// Per-track slots of a watch (2.2): the decoded picture, its own
@@ -428,6 +526,11 @@ pub struct TrackHandle {
     pub stats: Arc<Mutex<WatchStats>>,
     present: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    /// Keyframe needed: set when a paused track resumes (its AUs
+    /// were dropped while paused, so the decoder chain is stale)
+    /// and consumed by the network thread's PLI ask. Living on
+    /// the handle lets the UI focus swap request the IDR too.
+    need_kf: Arc<AtomicBool>,
 }
 
 impl TrackHandle {
@@ -437,6 +540,7 @@ impl TrackHandle {
             stats: Arc::default(),
             present: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
+            need_kf: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -447,6 +551,72 @@ impl TrackHandle {
     pub fn paused(&self) -> bool {
         self.paused.load(Relaxed)
     }
+}
+
+/// One focus switch on a watch's own tracks: sender asks via
+/// `SharedFocus::focus`, and a previously budget-paused newly
+/// focused track resumes at once, asking for a fresh keyframe
+/// (its paused AUs were discarded). Callers hold the budget lock
+/// (via `swap_focus`) so no plan application can interleave.
+fn focus_switch(focus_state: &Arc<Mutex<SharedFocus>>, tracks: &[TrackHandle; 2], kind: TrackKind) {
+    focus_state.lock().unwrap().focus(kind);
+    let track = &tracks[kind.idx()];
+    if track.paused.swap(false, Relaxed) {
+        track.need_kf.store(true, Relaxed);
+    }
+}
+
+/// Applies this watch's slice of a room plan atomically: the
+/// budget lock validates session + plan seq/epoch/key and runs
+/// the closure in the same critical section, so a focus swap
+/// either lands first (stale plan rejected whole: no pause, no
+/// reduction, no restore) or waits until the flags and the
+/// reduce/restore effect below are in. Returns whether applied.
+fn apply_budget_plan(
+    budget: &crate::stats::SharedDecodeBudget,
+    owner: &str,
+    session: u64,
+    plan: &crate::stats::DecodePlan,
+    tracks: &[TrackHandle; 2],
+    focus_state: &Arc<Mutex<SharedFocus>>,
+) -> bool {
+    let own_keys = [
+        format!("{owner}{}", TrackKind::Screen.key()),
+        format!("{owner}{}", TrackKind::Webcam.key()),
+    ];
+    budget.apply_plan(owner, session, plan, || {
+        for kind in [TrackKind::Screen, TrackKind::Webcam] {
+            let idx = kind.idx();
+            let should_pause = budget_pause_decision(
+                plan,
+                true,
+                plan.focus_key.as_deref(),
+                &own_keys[idx],
+                tracks[idx].paused.load(Relaxed),
+            );
+            if tracks[idx].paused.load(Relaxed) != should_pause {
+                tracks[idx].paused.store(should_pause, Relaxed);
+                if !should_pause {
+                    tracks[idx].need_kf.store(true, Relaxed);
+                }
+            }
+        }
+        let mut focus_state = focus_state.lock().unwrap();
+        if plan.level == crate::stats::DecodeLevel::FocusReduced {
+            for kind in [TrackKind::Screen, TrackKind::Webcam] {
+                if budget_reduce_decision(
+                    plan,
+                    true,
+                    plan.focus_key.as_deref(),
+                    &own_keys[kind.idx()],
+                ) {
+                    focus_state.reduce(kind);
+                }
+            }
+        } else {
+            focus_state.restore();
+        }
+    })
 }
 
 /// A running watch. Drop it to leave.
@@ -468,7 +638,14 @@ pub struct Watch {
     internet: bool,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Room-wide decode budget account (R1): the shared registry
+    /// this watch publishes its tracks into, keyed by `budget_owner`.
+    budget: Arc<crate::stats::SharedDecodeBudget>,
+    budget_owner: String,
 }
+
+/// Unique per-`Watch` budget owner ids (`"w<id>:"` prefixes).
+static NEXT_WATCH_BUDGET_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
@@ -486,7 +663,8 @@ impl Watch {
     /// Watch addressed to one discovered origin (2.2): a joiner
     /// transmitter target signals its demarcated host topic instead
     /// of the owner's (presence discovery itself lives in
-    /// `relay::OriginDiscovery`; this watch only connects).
+    /// `relay::OriginDiscovery`; this watch only connects). The
+    /// watch gets a budget of its own (standalone viewing).
     pub fn start_with_target(
         link: &str,
         name: &str,
@@ -495,11 +673,63 @@ impl Watch {
         repaint: Repaint,
         target: Option<OriginTarget>,
     ) -> Result<Self> {
+        // Standalone budget (no room): this single watch claims
+        // the screen track as its explicit budget focus up front
+        // (the app's room path passes a shared budget instead and
+        // declares the focus from its own visual selection).
+        Self::start_inner(
+            link,
+            name,
+            brokers,
+            volume,
+            repaint,
+            target,
+            Arc::new(crate::stats::SharedDecodeBudget::default()),
+            true,
+        )
+    }
+
+    /// Like [`Watch::start_with_target`], but publishing decode costs
+    /// into the caller's shared room budget (R1): every watch of one
+    /// room viewing passes the same `Arc`, so the 500 ms/s budget
+    /// sums all origins instead of applying per origin. Closing,
+    /// dropping or replacing this watch removes its accounts.
+    pub fn start_with_budget(
+        link: &str,
+        name: &str,
+        brokers: Vec<String>,
+        volume: f32,
+        repaint: Repaint,
+        target: Option<OriginTarget>,
+        budget: Arc<crate::stats::SharedDecodeBudget>,
+    ) -> Result<Self> {
+        Self::start_inner(link, name, brokers, volume, repaint, target, budget, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        link: &str,
+        name: &str,
+        brokers: Vec<String>,
+        volume: f32,
+        repaint: Repaint,
+        target: Option<OriginTarget>,
+        budget: Arc<crate::stats::SharedDecodeBudget>,
+        standalone: bool,
+    ) -> Result<Self> {
         let link = parse_link(link)?;
         let internet = matches!(link, Link::Internet { .. });
         let tracker = Arc::new(Mutex::new(crate::stats::FrameLatencyTracker::new()));
         tracker.lock().unwrap().started(Instant::now());
         let tracks = [TrackHandle::new(), TrackHandle::new()];
+        let budget_owner = format!("w{}:", NEXT_WATCH_BUDGET_ID.fetch_add(1, Relaxed));
+        if standalone {
+            // No UI selection will ever arrive: claim the primary
+            // track (screen; the worker corrects to webcam once
+            // the screen's absence is confirmed). The room path
+            // declares its focus from the visual selection instead.
+            budget.set_focus_key(Some(format!("{}{}", budget_owner, TrackKind::Screen.key())));
+        }
         let mut w = Self {
             phase: Arc::new(Mutex::new(Phase::Connecting("Preparando conexão…".into()))),
             stats: Arc::default(),
@@ -513,6 +743,8 @@ impl Watch {
             internet,
             stop: Arc::default(),
             thread: None,
+            budget: budget.clone(),
+            budget_owner: budget_owner.clone(),
         };
         let ctx = Ctx {
             phase: w.phase.clone(),
@@ -526,6 +758,9 @@ impl Watch {
             tracker,
             stop: w.stop.clone(),
             repaint,
+            budget,
+            budget_owner,
+            standalone,
         };
         let name = name.to_string();
         let thread = std::thread::Builder::new()
@@ -587,8 +822,22 @@ impl Watch {
     /// generation. On this track the low layer stays visible until
     /// the sender's delivery ack + first decoded high frame complete
     /// the measurement.
+    /// This watch's room-budget track key for `kind` (the unit
+    /// the budget's explicit focus selection names).
+    pub(crate) fn budget_track_key(&self, kind: TrackKind) -> String {
+        format!("{}{}", self.budget_owner, kind.key())
+    }
+
     pub fn focus_track(&self, kind: TrackKind) {
-        self.focus_state.lock().unwrap().focus(kind);
+        // Budget lock first, focus state inside it (`swap_focus`):
+        // a worker applying a plan either finished before this
+        // swap or sees the new epoch and rejects its stale plan.
+        // The app also declares the focus on every sync, covering
+        // the deduped no-ask case.
+        let key = self.budget_track_key(kind);
+        self.budget.swap_focus(Some(key), || {
+            focus_switch(&self.focus_state, &self.tracks, kind)
+        });
     }
 
     /// Asks the sender for this track's low layer (the origin is
@@ -600,7 +849,10 @@ impl Watch {
         self.focus_state.lock().unwrap().set_low(kind)
     }
 
-    /// Currently desired layer of a track (alta when focused).
+    /// Visual preference layer of a track (alta when focused),
+    /// ignoring any budget restriction: a reduced focus track
+    /// still reports High here, which is what keeps event syncs
+    /// from re-promoting it while the budget restricts it.
     pub fn desired_layer(&self, kind: TrackKind) -> Option<crate::media::encoder::Layer> {
         self.focus_state.lock().unwrap().desired[kind.idx()]
     }
@@ -635,6 +887,11 @@ impl Drop for Watch {
         // The thread sees `stop` at its next step and cleans up by itself.
         self.stop.store(true, Relaxed);
         self.thread.take();
+        // Room decode budget (R1): a closed/replaced watch leaves
+        // no accounts behind and its publish token is revoked, so
+        // the still-dying connection thread can never republish
+        // persistent entries (or reclaim the focus) after the drop.
+        self.budget.retire_owner(&self.budget_owner);
     }
 }
 
@@ -650,12 +907,35 @@ struct Ctx {
     screen_absent: Arc<AtomicBool>,
     focus_state: Arc<Mutex<SharedFocus>>,
     target: Option<OriginTarget>,
+    budget: Arc<crate::stats::SharedDecodeBudget>,
+    budget_owner: String,
+    /// Standalone watch (own budget, no UI selection): the worker
+    /// itself keeps the primary track protected.
+    standalone: bool,
 }
 
 impl Ctx {
     fn set(&self, p: Phase) {
         *self.phase.lock().unwrap() = p;
         (self.repaint)();
+    }
+
+    /// Standalone only: once the screen's absence is confirmed,
+    /// move the protected primary from screen to the webcam.
+    /// Room watches never self-declare (the UI owns the focus).
+    /// Returns true when the claim moved.
+    fn claim_webcam_primary(&self) -> bool {
+        if !self.standalone || !self.screen_absent.load(Relaxed) {
+            return false;
+        }
+        let key = format!("{}{}", self.budget_owner, TrackKind::Webcam.key());
+        if self.budget.focus_key().as_deref() == Some(key.as_str()) {
+            return false;
+        }
+        self.budget.swap_focus(Some(key), || {
+            focus_switch(&self.focus_state, &self.tracks, TrackKind::Webcam)
+        });
+        true
     }
 }
 
@@ -1639,7 +1919,6 @@ fn spawn_track_decoder(
     ctx: &Ctx,
     kind: TrackKind,
     rx: std::sync::mpsc::Receiver<AuItem>,
-    need_kf: Arc<AtomicBool>,
     flag: Arc<AtomicBool>,
     last_frame: Arc<Mutex<Option<Instant>>>,
     pressure_sink: Arc<Mutex<PressureSink>>,
@@ -1663,7 +1942,7 @@ fn spawn_track_decoder(
                 rx,
                 track_stats.clone(),
                 repaint,
-                need_kf,
+                handle.need_kf.clone(),
                 VIEWER_BUFFER_DELAY,
                 Some(pressure_sink),
                 Some(handle.paused.clone()),
@@ -1737,10 +2016,6 @@ fn run(
     // keyframe on that track. Capacity matches the timed buffer's
     // item bound (see VIDEO_CHANNEL_CAPACITY). Decode threads spawn
     // lazily on each track's first AU (see `spawn_track_decoder`).
-    let need_kf: [Arc<AtomicBool>; 2] = [
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    ];
     // (access unit, media-timeline ms): each decode thread spaces
     // releases by its track's media clock, not by arrival.
     let mut vtx: [Option<std::sync::mpsc::SyncSender<AuItem>>; 2] = [None, None];
@@ -1800,8 +2075,19 @@ fn run(
     // This connection attempt's focus session token (immutable in
     // the sink): stamped into every received AU's identity.
     let focus_session: Arc<str> = focus_link.sink.lock().unwrap().session.clone().into();
-    let mut decode_budget = crate::stats::DecodeBudgetTracker::default();
-    let mut prev_decode_level = crate::stats::DecodeLevel::Normal;
+    // Room decode budget (R1): this session publishes into the
+    // shared registry (see `Ctx::budget`); stale pauses from a
+    // previous session of this watch never carry over — the new
+    // decoders start unpaused and the first evaluation reapplies
+    // whatever the room plan says.
+    for track in &ctx.tracks {
+        track.paused.store(false, Relaxed);
+        track.need_kf.store(false, Relaxed);
+    }
+    // Session token (0 when the watch was already dropped): only
+    // publishes under the active token count, and a dropped
+    // watch's late begin never reactivates its account.
+    let budget_session = ctx.budget.begin_owner_session(&ctx.budget_owner);
     let mut mark = Instant::now();
     let mut last_gate_media = Instant::now() - Duration::from_secs(10);
     let result = loop {
@@ -1866,7 +2152,6 @@ fn run(
                                     ctx,
                                     *kind,
                                     rx_track,
-                                    need_kf[idx].clone(),
                                     frame_delivered_flag.clone(),
                                     last_frame_at.clone(),
                                     pressure_link.sink.clone(),
@@ -1882,7 +2167,7 @@ fn run(
                             }
                         }
                         if !d.contiguous && !decoder_dead[idx] {
-                            need_kf[idx].store(true, Relaxed);
+                            ctx.tracks[idx].need_kf.store(true, Relaxed);
                         }
                         if !decoder_dead[idx]
                             && let Some(tx_track) = vtx[idx].as_ref()
@@ -1902,10 +2187,12 @@ fn run(
                                 });
                             match tx_track.try_send((d.data, Some(media_ms), identity)) {
                                 Ok(()) => {}
-                                Err(TrySendError::Full(_)) => need_kf[idx].store(true, Relaxed),
+                                Err(TrySendError::Full(_)) => {
+                                    ctx.tracks[idx].need_kf.store(true, Relaxed)
+                                }
                                 Err(TrySendError::Disconnected(_)) => {
                                     decoder_dead[idx] = true;
-                                    need_kf[idx].store(false, Relaxed);
+                                    ctx.tracks[idx].need_kf.store(false, Relaxed);
                                 }
                             }
                         }
@@ -2101,12 +2388,12 @@ fn run(
             };
             if connected
                 && !decoder_dead[idx]
-                && need_kf[idx].load(Relaxed)
+                && ctx.tracks[idx].need_kf.load(Relaxed)
                 && last_kf[idx].elapsed() > Duration::from_millis(500)
                 && let Some(mut w) = rtc.writer(*mid)
                 && w.request_keyframe(None, KeyframeRequestKind::Pli).is_ok()
             {
-                need_kf[idx].store(false, Relaxed);
+                ctx.tracks[idx].need_kf.store(false, Relaxed);
                 last_kf[idx] = Instant::now();
             }
         }
@@ -2117,8 +2404,12 @@ fn run(
             && ctx.tracks[TrackKind::Webcam.idx()].present()
             && !ctx.tracks[TrackKind::Screen.idx()].present()
             && connected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
+            && !ctx.screen_absent.swap(true, Relaxed)
         {
-            ctx.screen_absent.store(true, Relaxed);
+            // First confirmation: a standalone watch moves its
+            // protected primary to the webcam (room watches are
+            // corrected by the UI sync instead).
+            ctx.claim_webcam_primary();
         }
         if mark.elapsed() >= Duration::from_secs(1) {
             let elapsed = mark.elapsed();
@@ -2129,25 +2420,32 @@ fn run(
                     (track_bytes[idx] as f64 * 8.0 / 1000.0 / elapsed.as_secs_f64()) as u32;
                 track_bytes[idx] = 0;
             }
-            // Aggregate decode budget (2.2): sum the tracks' decode
-            // costs; shed thumbnails first, reduce the focus only as
-            // the last resort (edge-triggered, so the low ask is sent
-            // once per entry into FocusReduced).
-            let focus_kind = {
-                let f = ctx.focus_state.lock().unwrap();
-                [TrackKind::Screen, TrackKind::Webcam]
-                    .into_iter()
-                    .find(|k| f.desired[k.idx()] == Some(crate::media::encoder::Layer::High))
-                    .unwrap_or(TrackKind::Screen)
-            };
+            // Room decode budget (R1, was per-watch 2.2): publish
+            // this origin's tracks into the shared registry — the
+            // plan sums every origin of the room view, sheds every
+            // thumbnail before the single explicitly focused pair,
+            // and only reduces that focus as the last resort. The
+            // protected track is the budget's explicit focus key
+            // (the UI's visual selection), NOT this watch's desired
+            // layers: after a budget reduction lowers the focused
+            // track to its low layer, a desired-derived protection
+            // would vanish on this next pass and the focused pair
+            // could be paused as a thumbnail. The budget applies
+            // the explicit key under its own lock at publish time
+            // (overriding the flag sent here), so a focus swap
+            // racing this pass is still honored atomically.
+            // A paused track decodes nothing and reports fps 0;
+            // the budget bills previously paused keys at their
+            // last real fps so the pause cannot fake recovery.
+            let own_key = |kind: TrackKind| format!("{}{}", ctx.budget_owner, kind.key());
             let costs: Vec<crate::stats::TrackCost> = [TrackKind::Screen, TrackKind::Webcam]
                 .into_iter()
                 .filter_map(|kind| {
                     let st = ctx.tracks[kind.idx()].stats.lock().unwrap();
                     (ctx.tracks[kind.idx()].present() || st.decoder_frames > 0).then(|| {
                         crate::stats::TrackCost {
-                            key: kind.key().to_string(),
-                            is_focus: kind == focus_kind,
+                            key: own_key(kind),
+                            is_focus: ctx.budget.is_focus_key(&own_key(kind)),
                             decode_ms: st
                                 .decode_latest
                                 .map(|d| d.as_secs_f64() * 1_000.0)
@@ -2157,23 +2455,19 @@ fn run(
                     })
                 })
                 .collect();
-            let plan = decode_budget.evaluate(&costs);
-            for kind in [TrackKind::Screen, TrackKind::Webcam] {
-                let idx = kind.idx();
-                let should_pause = plan.paused_keys.iter().any(|k| k == kind.key());
-                if ctx.tracks[idx].paused.load(Relaxed) != should_pause {
-                    ctx.tracks[idx].paused.store(should_pause, Relaxed);
-                    if !should_pause {
-                        // Resuming mid-chain: the decoder needs a
-                        // fresh keyframe to re-lock its references.
-                        need_kf[idx].store(true, Relaxed);
-                    }
-                }
-            }
-            if plan.reduce_focus && prev_decode_level != crate::stats::DecodeLevel::FocusReduced {
-                ctx.focus_state.lock().unwrap().reduce(focus_kind);
-            }
-            prev_decode_level = plan.level;
+            let plan = ctx.budget.publish(&ctx.budget_owner, budget_session, costs);
+            // Atomic apply: session/seq/epoch validated under the
+            // budget lock with the pauses and the reduce/restore
+            // effect inside the same transition. A stale plan is
+            // rejected whole; flags converge on the next publish.
+            let _ = apply_budget_plan(
+                &ctx.budget,
+                &ctx.budget_owner,
+                budget_session,
+                &plan,
+                &ctx.tracks,
+                &ctx.focus_state,
+            );
             // Aggregate stats mirror the primary (screen, else
             // webcam) track, preserving route/budget fields.
             let primary = if ctx.tracks[TrackKind::Screen.idx()].stats.lock().unwrap().w > 0 {
@@ -2280,6 +2574,18 @@ fn run(
         if let Some(d) = d.take() {
             let _ = d.join();
         }
+    }
+    // Session boundary (R1): this attempt's decode accounts leave
+    // the room registry and its publish token is revoked (a late
+    // publish from this dying attempt is ignored), and no pause
+    // outlives the session — a reconnect re-publishes and
+    // re-evaluates from zero instead of inheriting stale costs or
+    // a frozen thumbnail. The explicit focus claim is retained
+    // for the same watch's next session.
+    ctx.budget
+        .remove_owner_session(&ctx.budget_owner, budget_session);
+    for track in &ctx.tracks {
+        track.paused.store(false, Relaxed);
     }
     match result {
         Ok(()) => Ok(()),
@@ -2728,6 +3034,402 @@ fn decode_loop_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn plan_at(
+        level: crate::stats::DecodeLevel,
+        paused: &[&str],
+        focus_key: Option<&str>,
+        epoch: u64,
+    ) -> crate::stats::DecodePlan {
+        crate::stats::DecodePlan {
+            level,
+            paused_keys: paused.iter().map(|s| s.to_string()).collect(),
+            reduce_focus: level == crate::stats::DecodeLevel::FocusReduced,
+            total_ms_per_sec: 0.0,
+            focus_key: focus_key.map(str::to_string),
+            focus_epoch: epoch,
+            plan_seq: 0,
+        }
+    }
+
+    #[test]
+    fn budget_pause_decision_never_pauses_focus_from_stale_plan() {
+        use crate::stats::DecodeLevel;
+        // Plano computado quando A (w1:tela) era o foco: pausa B.
+        let stale = plan_at(
+            DecodeLevel::ThumbnailsPaused,
+            &["w2:tela"],
+            Some("w1:tela"),
+            1,
+        );
+        // A troca A→B já aconteceu (época 2, foco atual B) quando
+        // este plano obsoleto iria aplicar: B JAMAIS pausa por ele,
+        // mesmo ele listando B; A não-foco mantém a flag atual.
+        assert!(!budget_pause_decision(
+            &stale,
+            false,
+            Some("w2:tela"),
+            "w2:tela",
+            true
+        ));
+        assert!(!budget_pause_decision(
+            &stale,
+            false,
+            Some("w2:tela"),
+            "w2:tela",
+            false
+        ));
+        assert!(budget_pause_decision(
+            &stale,
+            false,
+            Some("w2:tela"),
+            "w1:tela",
+            true
+        ));
+        assert!(!budget_pause_decision(
+            &stale,
+            false,
+            Some("w2:tela"),
+            "w1:tela",
+            false
+        ));
+        // Plano fresco honra a lista, exceto o foco explícito —
+        // inclusive um plano que liste o foco por engano.
+        let fresh = plan_at(
+            DecodeLevel::ThumbnailsPaused,
+            &["w2:tela", "w1:tela"],
+            Some("w1:tela"),
+            2,
+        );
+        assert!(budget_pause_decision(
+            &fresh,
+            true,
+            Some("w1:tela"),
+            "w2:tela",
+            false
+        ));
+        assert!(!budget_pause_decision(
+            &fresh,
+            true,
+            Some("w1:tela"),
+            "w1:tela",
+            true
+        ));
+        // Sem foco explícito declarado, vale a lista do plano fresco.
+        let no_focus = plan_at(DecodeLevel::ThumbnailsPaused, &["w9:tela"], None, 3);
+        assert!(budget_pause_decision(
+            &no_focus, true, None, "w9:tela", false
+        ));
+    }
+
+    #[test]
+    fn budget_reduce_decision_requires_fresh_plan_and_true_focus() {
+        use crate::stats::DecodeLevel;
+        let reduced = plan_at(DecodeLevel::FocusReduced, &["w2:tela"], Some("w1:tela"), 4);
+        // Só o par explicitamente focado, e só com o plano fresco.
+        assert!(budget_reduce_decision(
+            &reduced,
+            true,
+            Some("w1:tela"),
+            "w1:tela"
+        ));
+        assert!(!budget_reduce_decision(
+            &reduced,
+            true,
+            Some("w1:tela"),
+            "w2:tela"
+        ));
+        assert!(!budget_reduce_decision(
+            &reduced,
+            false,
+            Some("w2:tela"),
+            "w2:tela"
+        ));
+        assert!(!budget_reduce_decision(
+            &reduced,
+            true,
+            Some("w2:tela"),
+            "w1:tela"
+        ));
+        // Fora de FocusReduced ninguém reduz por este caminho.
+        let shed = plan_at(DecodeLevel::ThumbnailsPaused, &[], Some("w1:tela"), 4);
+        assert!(!budget_reduce_decision(
+            &shed,
+            true,
+            Some("w1:tela"),
+            "w1:tela"
+        ));
+    }
+
+    #[test]
+    fn shared_focus_reduce_is_idempotent() {
+        use crate::media::encoder::Layer;
+        let mut f = SharedFocus::new();
+        f.focus(TrackKind::Screen);
+        assert_eq!(f.desired[TrackKind::Screen.idx()], Some(Layer::High));
+        let generation = f.generation;
+        // Primeiro reduce (orçamento, último recurso): entra o ask
+        // de baixa efetiva, mas a preferência visual segue alta.
+        assert!(f.reduce(TrackKind::Screen));
+        assert_eq!(f.desired[TrackKind::Screen.idx()], Some(Layer::High));
+        assert_eq!(
+            f.effective_layer(TrackKind::Screen),
+            Some(Layer::Low),
+            "efetiva é a baixa do orçamento"
+        );
+        assert!(f.generation > generation);
+        let gen_after = f.generation;
+        // Repetir sob o mesmo plano/época não entra nada de novo:
+        // sem bump de geração, sem novo ask ao remetente.
+        assert!(!f.reduce(TrackKind::Screen));
+        assert!(!f.reduce(TrackKind::Screen));
+        assert_eq!(f.generation, gen_after);
+        // Trocar o foco para a webcam (alta nela) volta a ser
+        // reduzível uma vez só.
+        f.focus(TrackKind::Webcam);
+        assert!(f.reduce(TrackKind::Webcam));
+        assert!(!f.reduce(TrackKind::Webcam));
+    }
+
+    fn test_watch(owner: &str, budget: Arc<crate::stats::SharedDecodeBudget>) -> Watch {
+        Watch {
+            phase: Arc::new(Mutex::new(Phase::Connecting(String::new()))),
+            stats: Arc::default(),
+            volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            tracks: [TrackHandle::new(), TrackHandle::new()],
+            screen_absent: Arc::new(AtomicBool::new(false)),
+            focus_state: Arc::new(Mutex::new(SharedFocus::new())),
+            target: None,
+            presence_state: Arc::new(Mutex::new(None)),
+            tracker: Arc::new(Mutex::new(crate::stats::FrameLatencyTracker::new())),
+            internet: false,
+            stop: Arc::default(),
+            thread: None,
+            budget,
+            budget_owner: owner.to_string(),
+        }
+    }
+
+    fn cost_at(owner: &str, kind: TrackKind, ms_per_sec: f64) -> crate::stats::TrackCost {
+        crate::stats::TrackCost {
+            key: format!("{owner}{}", kind.key()),
+            is_focus: false,
+            decode_ms: ms_per_sec / 60.0,
+            fps: 60.0,
+        }
+    }
+
+    #[test]
+    fn shared_focus_reduction_keeps_preference_and_restores_after_recovery() {
+        use crate::media::encoder::Layer;
+        fn drain(sink: &Arc<Mutex<FocusSink>>) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut sink = sink.lock().unwrap();
+            while let Some(p) = sink.pending() {
+                out.push(p.text.clone());
+                sink.mark_sent(&p);
+            }
+            out
+        }
+        let mut f = SharedFocus::new();
+        let sink = Arc::new(Mutex::new(FocusSink::new("0123456789ab".into())));
+        f.register_sink(sink.clone());
+        f.focus(TrackKind::Screen);
+        assert_eq!(
+            drain(&sink),
+            [
+                "ifc1 0123456789ab 1 1 tela alta",
+                "ifc1 0123456789ab 2 1 webcam baixa"
+            ]
+        );
+        assert!(f.tracker.pending_wait("tela").is_some());
+        // Orçamento reduz: baixa efetiva, preferência alta intacta
+        // (é ela que impede um sync por evento de re-promover).
+        assert!(f.reduce(TrackKind::Screen));
+        assert_eq!(drain(&sink), ["ifc1 0123456789ab 3 2 tela baixa"]);
+        assert_eq!(f.desired[TrackKind::Screen.idx()], Some(Layer::High));
+        assert_eq!(f.effective_layer(TrackKind::Screen), Some(Layer::Low));
+        assert!(f.tracker.pending_wait("tela").is_none());
+        assert!(!f.reduce(TrackKind::Screen));
+        assert!(drain(&sink).is_empty());
+        // Recuperação do orçamento: a preferência volta a valer
+        // sem iniciar nem substituir medição nenhuma.
+        assert!(f.restore());
+        assert_eq!(drain(&sink), ["ifc1 0123456789ab 4 3 tela alta"]);
+        assert!(f.tracker.pending_wait("tela").is_none());
+        assert_eq!(f.effective_layer(TrackKind::Screen), Some(Layer::High));
+        // Reavaliação legítima: novo FocusReduced restringe de novo.
+        assert!(f.reduce(TrackKind::Screen));
+        assert_eq!(drain(&sink), ["ifc1 0123456789ab 5 4 tela baixa"]);
+        // Tirar o foco enquanto restrito: a preferência cai sem
+        // ask novo (já está baixa) e a recuperação não ressuscita.
+        assert!(!f.set_low(TrackKind::Screen));
+        assert!(drain(&sink).is_empty());
+        assert_eq!(f.desired[TrackKind::Screen.idx()], Some(Layer::Low));
+        assert!(!f.restore());
+        assert!(drain(&sink).is_empty());
+    }
+
+    #[test]
+    fn stale_plan_after_focus_swap_cannot_pause_new_focus_or_reduce_old() {
+        use crate::media::encoder::Layer;
+        let budget = Arc::new(crate::stats::SharedDecodeBudget::default());
+        let wa = test_watch("w1:", budget.clone());
+        let wb = test_watch("w2:", budget.clone());
+        let sa = budget.begin_owner_session("w1:");
+        let sb = budget.begin_owner_session("w2:");
+        wa.focus_track(TrackKind::Screen);
+        budget.publish("w2:", sb, vec![cost_at("w2:", TrackKind::Screen, 300.0)]);
+        // Plano capturado com o foco em A: FocusReduced, B pausada.
+        let stale = budget.publish(
+            "w1:",
+            sa,
+            vec![
+                cost_at("w1:", TrackKind::Screen, 900.0),
+                cost_at("w1:", TrackKind::Webcam, 60.0),
+            ],
+        );
+        assert_eq!(stale.level, crate::stats::DecodeLevel::FocusReduced);
+        assert!(stale.paused_keys.contains(&"w2:tela".to_string()));
+        assert_eq!(stale.focus_key.as_deref(), Some("w1:tela"));
+        // Clique A->B entre o cálculo e a aplicação: B estava
+        // pausada; o clique a despausa e pede IDR (AUs descartados).
+        wb.tracks[TrackKind::Screen.idx()]
+            .paused
+            .store(true, Relaxed);
+        wb.focus_track(TrackKind::Screen);
+        assert!(!wb.tracks[TrackKind::Screen.idx()].paused());
+        assert!(wb.tracks[TrackKind::Screen.idx()].need_kf.load(Relaxed));
+        wa.set_low_layer(TrackKind::Screen);
+        let gen_a = wa.focus_state.lock().unwrap().generation;
+        // O plano obsoleto chega tarde nos dois caminhos.
+        assert!(!apply_budget_plan(
+            &budget,
+            "w2:",
+            sb,
+            &stale,
+            &wb.tracks,
+            &wb.focus_state
+        ));
+        assert!(
+            !wb.tracks[TrackKind::Screen.idx()].paused(),
+            "B segue despausada"
+        );
+        assert!(!apply_budget_plan(
+            &budget,
+            "w1:",
+            sa,
+            &stale,
+            &wa.tracks,
+            &wa.focus_state
+        ));
+        let fa = wa.focus_state.lock().unwrap();
+        assert_eq!(fa.generation, gen_a, "nenhum reduce obsoleto entrou");
+        assert_eq!(fa.effective_layer(TrackKind::Screen), Some(Layer::Low));
+        drop(fa);
+        assert_eq!(wa.desired_layer(TrackKind::Screen), Some(Layer::Low));
+        assert_eq!(wb.desired_layer(TrackKind::Screen), Some(Layer::High));
+    }
+
+    #[test]
+    fn outdated_plan_from_same_focus_evaluation_is_rejected() {
+        let budget = Arc::new(crate::stats::SharedDecodeBudget::default());
+        let wa = test_watch("w1:", budget.clone());
+        let wb = test_watch("w2:", budget.clone());
+        let sa = budget.begin_owner_session("w1:");
+        let sb = budget.begin_owner_session("w2:");
+        wa.focus_track(TrackKind::Screen);
+        budget.publish("w2:", sb, vec![cost_at("w2:", TrackKind::Screen, 300.0)]);
+        let costs_a = || {
+            vec![
+                cost_at("w1:", TrackKind::Screen, 300.0),
+                cost_at("w1:", TrackKind::Webcam, 300.0),
+            ]
+        };
+        let p1 = budget.publish("w1:", sa, costs_a());
+        let p2 = budget.publish("w1:", sa, costs_a());
+        assert_eq!(p1.focus_epoch, p2.focus_epoch, "mesmo foco");
+        assert!(p2.plan_seq > p1.plan_seq, "avaliações distintas");
+        assert_eq!(p1.level, crate::stats::DecodeLevel::ThumbnailsPaused);
+        // p1, já substituída por p2, não pausa mais nada.
+        assert!(!apply_budget_plan(
+            &budget,
+            "w2:",
+            sb,
+            &p1,
+            &wb.tracks,
+            &wb.focus_state
+        ));
+        assert!(!wb.tracks[TrackKind::Screen.idx()].paused());
+        // A vigente pausa a miniatura; a recuperação a retoma
+        // pedindo IDR.
+        assert!(apply_budget_plan(
+            &budget,
+            "w2:",
+            sb,
+            &p2,
+            &wb.tracks,
+            &wb.focus_state
+        ));
+        assert!(wb.tracks[TrackKind::Screen.idx()].paused());
+        let cool_a = vec![
+            cost_at("w1:", TrackKind::Screen, 60.0),
+            cost_at("w1:", TrackKind::Webcam, 60.0),
+        ];
+        let cool_b = vec![cost_at("w2:", TrackKind::Screen, 60.0)];
+        budget.publish("w1:", sa, cool_a);
+        budget.publish("w2:", sb, cool_b.clone());
+        let recovered = budget.publish("w2:", sb, cool_b);
+        assert_eq!(recovered.level, crate::stats::DecodeLevel::Normal);
+        assert!(apply_budget_plan(
+            &budget,
+            "w2:",
+            sb,
+            &recovered,
+            &wb.tracks,
+            &wb.focus_state
+        ));
+        assert!(!wb.tracks[TrackKind::Screen.idx()].paused());
+        assert!(
+            wb.tracks[TrackKind::Screen.idx()].need_kf.load(Relaxed),
+            "retomada após pausa pede IDR"
+        );
+    }
+
+    #[test]
+    fn standalone_primary_protects_screen_then_webcam_after_confirmed_absence() {
+        let mut ctx = ctx_1_4(false);
+        ctx.standalone = true;
+        // Espelha o claim inicial do standalone em start_inner.
+        ctx.budget.set_focus_key(Some("w0:tela".into()));
+        let session = ctx.budget.begin_owner_session("w0:");
+        let costs = || {
+            vec![
+                cost_at("w0:", TrackKind::Screen, 300.0),
+                cost_at("w0:", TrackKind::Webcam, 300.0),
+            ]
+        };
+        let plan = ctx.budget.publish("w0:", session, costs());
+        assert_eq!(plan.level, crate::stats::DecodeLevel::ThumbnailsPaused);
+        assert!(!plan.paused_keys.contains(&"w0:tela".to_string()));
+        assert!(plan.paused_keys.contains(&"w0:webcam".to_string()));
+        assert!(!ctx.claim_webcam_primary(), "sem ausência confirmada");
+        ctx.screen_absent.store(true, Relaxed);
+        assert!(ctx.claim_webcam_primary());
+        let epoch = ctx.budget.focus_epoch();
+        assert!(!ctx.claim_webcam_primary(), "idempotente");
+        assert_eq!(ctx.budget.focus_epoch(), epoch);
+        let plan = ctx.budget.publish("w0:", session, costs());
+        assert_eq!(plan.focus_key.as_deref(), Some("w0:webcam"));
+        assert!(plan.paused_keys.contains(&"w0:tela".to_string()));
+        assert!(!plan.paused_keys.contains(&"w0:webcam".to_string()));
+        // Watch de sala nunca se autodeclara: a seleção é da UI.
+        let room = ctx_1_4(false);
+        room.budget.set_focus_key(Some("w0:tela".into()));
+        room.screen_absent.store(true, Relaxed);
+        assert!(!room.claim_webcam_primary());
+        assert_eq!(room.budget.focus_key().as_deref(), Some("w0:tela"));
+    }
+
     #[test]
     fn links() {
         // Canonical intermediate invite: no published page, same fragment fields.
@@ -3440,6 +4142,9 @@ mod tests {
             screen_absent: Arc::new(AtomicBool::new(false)),
             focus_state: Arc::new(Mutex::new(SharedFocus::new())),
             target: None,
+            budget: Arc::new(crate::stats::SharedDecodeBudget::default()),
+            budget_owner: "w0:".into(),
+            standalone: false,
         }
     }
 

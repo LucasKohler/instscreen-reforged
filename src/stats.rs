@@ -756,6 +756,20 @@ pub(crate) struct DecodePlan {
     /// webcam) as the last resort.
     pub reduce_focus: bool,
     pub total_ms_per_sec: f64,
+    /// The explicit room focus this plan was computed for (the
+    /// single visually focused track key, set by the UI layer —
+    /// never derived from the sender layer asks). `None` until a
+    /// room focus is declared / after its owner retires.
+    pub focus_key: Option<String>,
+    /// Budget focus epoch the plan was computed at: bumped on
+    /// every explicit focus swap, so a caller holding an older
+    /// plan can tell it is stale and must not apply its pauses
+    /// (above all not to the newly focused track).
+    pub focus_epoch: u64,
+    /// Monotonic evaluation counter: bumped on every accepted
+    /// publish, so an older plan from ANOTHER evaluation at the
+    /// same focus epoch is still recognized as outdated.
+    pub plan_seq: u64,
 }
 
 /// Default aggregate decode budget: 500 ms of decode work per wall
@@ -791,6 +805,14 @@ impl DecodeBudgetTracker {
         }
     }
 
+    /// Back to a fresh tracker: no degradation level retained and no
+    /// recovery credit carried (the shared-budget reset when the
+    /// last contributing watch leaves the room view).
+    pub(crate) fn reset(&mut self) {
+        self.level = DecodeLevel::Normal;
+        self.recovery_streak = 0;
+    }
+
     fn plan(&self, tracks: &[TrackCost], total: f64) -> DecodePlan {
         let paused_keys = match self.level {
             DecodeLevel::Normal => Vec::new(),
@@ -805,6 +827,9 @@ impl DecodeBudgetTracker {
             paused_keys,
             reduce_focus: self.level == DecodeLevel::FocusReduced,
             total_ms_per_sec: total,
+            focus_key: None,
+            focus_epoch: 0,
+            plan_seq: 0,
         }
     }
 
@@ -815,10 +840,25 @@ impl DecodeBudgetTracker {
     /// rung at a time. The focused track is shed last: thumbnails
     /// pause whenever the SUM busts the budget, and the focus drops
     /// only when the focus track alone busts it.
+    fn cost_of(t: &TrackCost) -> f64 {
+        (t.decode_ms.max(0.0) * t.fps.max(0.0)).min(f64::MAX / 2.0)
+    }
+
+    /// The current level's plan over `tracks` WITHOUT advancing
+    /// recovery or degradation (a peek for stale publishers that
+    /// must be ignored without driving the ladder).
+    pub(crate) fn current_plan(&self, tracks: &[TrackCost]) -> DecodePlan {
+        let total: f64 = tracks.iter().map(Self::cost_of).sum();
+        self.plan(tracks, total)
+    }
+
     pub(crate) fn evaluate(&mut self, tracks: &[TrackCost]) -> DecodePlan {
-        let cost = |t: &TrackCost| (t.decode_ms.max(0.0) * t.fps.max(0.0)).min(f64::MAX / 2.0);
-        let total: f64 = tracks.iter().map(cost).sum();
-        let focus_cost: f64 = tracks.iter().filter(|t| t.is_focus).map(cost).sum();
+        let total: f64 = tracks.iter().map(Self::cost_of).sum();
+        let focus_cost: f64 = tracks
+            .iter()
+            .filter(|t| t.is_focus)
+            .map(Self::cost_of)
+            .sum();
         let over = total > self.budget_ms_per_sec;
         if over {
             self.recovery_streak = 0;
@@ -844,6 +884,316 @@ impl DecodeBudgetTracker {
             };
         }
         self.plan(tracks, total)
+    }
+}
+
+/// Room-wide aggregate decode budget (R1): ONE budget per room
+/// viewing, summing every track of every origin the viewer has
+/// open — not one budget per origin. Each watch publishes its own
+/// tracks under an owner prefix (`"w<id>:"`, track keys carry it);
+/// every publish re-evaluates the shared tracker over the latest
+/// entry of every owner, so the plan always reflects the whole
+/// room: thumbnails of every origin shed before the single
+/// explicitly focused pair, and the focus drops only when that
+/// focused track alone busts the budget.
+///
+/// The protected track is an EXPLICIT room selection
+/// (`set_focus_key`: the UI's visually focused origin/track),
+/// stored here and applied to every entry under the same lock as
+/// the evaluation — never derived from the per-track `is_focus`
+/// a publisher sends nor from the desired sender layer. That
+/// matters twice over: (a) the budget's last-resort layer
+/// reduction lowers the focused track's desired layer, after
+/// which a desired-derived protection would vanish and the
+/// visually focused pair could be paused as a thumbnail; and
+/// (b) between two origins' periodic publishes a stale
+/// per-origin `is_focus` could expose two protected tracks (or
+/// none) across a focus swap — here the swap rewrites every
+/// entry's protection atomically, in both publish orders. Each
+/// plan is stamped with the focus key/epoch it was computed at
+/// so a caller can refuse to apply an obsolete plan's pauses.
+///
+/// Accounts are session-scoped: a watch session publishes only
+/// under the token `begin_owner_session` issued it.
+/// `remove_owner_session` (session end) drops that session's
+/// entries but keeps the explicit focus (the same watch may
+/// reconnect and reclaim it); `retire_owner` (watch dropped:
+/// closed, replaced on reconnect, session over for good) drops
+/// everything of the owner AND clears its focus claim. A late
+/// publish from a retired/ended session is ignored wholesale —
+/// it cannot resurrect entries nor advance the tracker — while
+/// a fresh session of the same owner publishes under its new
+/// token. When the last owner leaves, the tracker resets so the
+/// next room viewing starts clean at `Normal` with no stale
+/// recovery credit. A standalone watch is the degenerate case:
+/// its entries are the whole registry, and the ladder behaves
+/// exactly like the per-watch tracker did.
+///
+/// Paused tracks decode nothing, so their real periodic entries
+/// report `fps = 0`: for a key the last plan paused, the budget
+/// substitutes the last reported fps (the cost the track would
+/// impose if resumed) instead of letting the pause itself zero
+/// the room total and manufacture recovery credit — under the
+/// same load the level then stays put (no pause/resume flap),
+/// and recovery still steps up when the measured costs
+/// genuinely fall.
+pub(crate) struct SharedDecodeBudget {
+    state: Mutex<SharedDecodeBudgetState>,
+}
+
+struct SharedDecodeBudgetState {
+    tracker: DecodeBudgetTracker,
+    entries: std::collections::BTreeMap<String, TrackCost>,
+    /// The single explicitly protected track key (room visual
+    /// focus), independent of any desired sender layer.
+    focus_key: Option<String>,
+    /// Bumped on every focus swap (including retire-clearing).
+    focus_epoch: u64,
+    /// Active publish token per owner (absent = retired/ended:
+    /// its publishes are ignored).
+    sessions: std::collections::BTreeMap<String, u64>,
+    /// Last session token issued per owner (monotonic, so a new
+    /// session never collides with a retired token).
+    owner_gens: std::collections::BTreeMap<String, u64>,
+    /// Last positive fps reported per track key (retained-fps
+    /// substitution for paused tracks, see type docs).
+    last_fps: std::collections::BTreeMap<String, f64>,
+    /// Paused keys of the last evaluated plan.
+    paused_keys: Vec<String>,
+    /// Accepted-evaluation counter stamped into every plan.
+    plan_seq: u64,
+    /// Owners retired for good (watch dropped): a late
+    /// `begin_owner_session` from their dying thread must never
+    /// reactivate the account (token `0` is never issued).
+    retired: std::collections::BTreeSet<String>,
+}
+
+impl Default for SharedDecodeBudget {
+    fn default() -> Self {
+        Self::new(DECODE_BUDGET_DEFAULT_MS_PER_SEC)
+    }
+}
+
+impl SharedDecodeBudget {
+    pub(crate) fn new(budget_ms_per_sec: f64) -> Self {
+        Self {
+            state: Mutex::new(SharedDecodeBudgetState {
+                tracker: DecodeBudgetTracker::new(budget_ms_per_sec),
+                entries: std::collections::BTreeMap::new(),
+                focus_key: None,
+                focus_epoch: 0,
+                sessions: std::collections::BTreeMap::new(),
+                owner_gens: std::collections::BTreeMap::new(),
+                last_fps: std::collections::BTreeMap::new(),
+                paused_keys: Vec::new(),
+                plan_seq: 0,
+                retired: std::collections::BTreeSet::new(),
+            }),
+        }
+    }
+
+    /// Opens a publish session for `owner` and returns its token.
+    /// Only publishes carrying the current token are accepted.
+    pub(crate) fn begin_owner_session(&self, owner: &str) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        if state.retired.contains(owner) {
+            // Watch already dropped (stop + retire raced ahead of
+            // this begin): never reactivate its account.
+            return 0;
+        }
+        let token_gen = state.owner_gens.get(owner).copied().unwrap_or(0) + 1;
+        state.owner_gens.insert(owner.to_string(), token_gen);
+        state.sessions.insert(owner.to_string(), token_gen);
+        token_gen
+    }
+
+    /// Atomically swaps the room's explicit protected track:
+    /// every stored entry's protection is rewritten under the
+    /// budget lock, so the next evaluation — whichever origin
+    /// publishes first after the swap — sees exactly this one
+    /// protected key and no other. Idempotent for the same key.
+    pub(crate) fn set_focus_key(&self, key: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        if state.focus_key == key {
+            return;
+        }
+        state.focus_key = key;
+        state.focus_epoch = state.focus_epoch.saturating_add(1);
+        Self::sync_entry_focus(&mut state);
+    }
+
+    /// Swaps the explicit focus (epoch bump when it changes) and
+    /// runs `apply` under the SAME lock, so a plan being applied
+    /// concurrently either lands entirely before the swap or is
+    /// rejected as stale after it — never in between. Lock order:
+    /// budget first, then whatever `apply` locks (the watch's
+    /// focus state); `apply` must not call back into the budget.
+    pub(crate) fn swap_focus<F>(&self, key: Option<String>, apply: F)
+    where
+        F: FnOnce(),
+    {
+        let mut state = self.state.lock().unwrap();
+        if state.focus_key != key {
+            state.focus_key = key;
+            state.focus_epoch = state.focus_epoch.saturating_add(1);
+            Self::sync_entry_focus(&mut state);
+        }
+        apply();
+    }
+
+    /// Runs `apply` under the budget lock only when `plan` is
+    /// still the current one: the owner's session token is the
+    /// active one and the plan's seq/epoch/key all match the
+    /// registry. A plan from an older evaluation (same focus or
+    /// not) or from before a focus swap is rejected whole.
+    pub(crate) fn apply_plan<F>(
+        &self,
+        owner: &str,
+        session: u64,
+        plan: &DecodePlan,
+        apply: F,
+    ) -> bool
+    where
+        F: FnOnce(),
+    {
+        let state = self.state.lock().unwrap();
+        if state.sessions.get(owner) != Some(&session)
+            || state.plan_seq != plan.plan_seq
+            || state.focus_epoch != plan.focus_epoch
+            || state.focus_key != plan.focus_key
+        {
+            return false;
+        }
+        apply();
+        true
+    }
+
+    pub(crate) fn focus_key(&self) -> Option<String> {
+        self.state.lock().unwrap().focus_key.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_epoch(&self) -> u64 {
+        self.state.lock().unwrap().focus_epoch
+    }
+
+    pub(crate) fn is_focus_key(&self, key: &str) -> bool {
+        self.state.lock().unwrap().focus_key.as_deref() == Some(key)
+    }
+
+    fn sync_entry_focus(state: &mut SharedDecodeBudgetState) {
+        let focus = state.focus_key.clone();
+        for entry in state.entries.values_mut() {
+            entry.is_focus = focus.as_deref() == Some(entry.key.as_str());
+        }
+    }
+
+    fn stamp(plan: &mut DecodePlan, state: &SharedDecodeBudgetState) {
+        plan.focus_key = state.focus_key.clone();
+        plan.focus_epoch = state.focus_epoch;
+        plan.plan_seq = state.plan_seq;
+    }
+
+    /// Replaces `owner`'s entries with `tracks` (keys must carry the
+    /// owner prefix) and evaluates the room total. The explicit
+    /// focus key overrides every entry's `is_focus` under this
+    /// lock. A publish whose `session` is not the owner's active
+    /// token (ended/retired connection) is ignored: no entry is
+    /// stored and the tracker is not advanced; the returned plan
+    /// merely peeks at the current registry. Re-publishing the
+    /// same costs returns the same plan, so callers can re-apply
+    /// the paused set on every pass without flapping.
+    pub(crate) fn publish(&self, owner: &str, session: u64, tracks: Vec<TrackCost>) -> DecodePlan {
+        let mut state = self.state.lock().unwrap();
+        if state.sessions.get(owner) != Some(&session) {
+            let all: Vec<TrackCost> = state.entries.values().cloned().collect();
+            let mut plan = state.tracker.current_plan(&all);
+            Self::stamp(&mut plan, &state);
+            return plan;
+        }
+        state.entries.retain(|key, _| !key.starts_with(owner));
+        let prev_paused = state.paused_keys.clone();
+        for mut track in tracks {
+            if track.fps > 0.0 {
+                state.last_fps.insert(track.key.clone(), track.fps);
+            } else if prev_paused.iter().any(|k| k == &track.key) {
+                // Paused last pass: this track decoded nothing, so
+                // fps 0 is the pause talking, not a load drop.
+                // Bill it at its last real fps (see type docs).
+                if let Some(fps) = state.last_fps.get(&track.key) {
+                    track.fps = *fps;
+                }
+            }
+            track.is_focus = state.focus_key.as_deref() == Some(track.key.as_str());
+            state.entries.insert(track.key.clone(), track);
+        }
+        let present: Vec<String> = state
+            .entries
+            .keys()
+            .filter(|key| key.starts_with(owner))
+            .cloned()
+            .collect();
+        state
+            .last_fps
+            .retain(|key, _| !key.starts_with(owner) || present.iter().any(|k| k == key));
+        let all: Vec<TrackCost> = state.entries.values().cloned().collect();
+        let mut plan = state.tracker.evaluate(&all);
+        state.plan_seq = state.plan_seq.saturating_add(1);
+        Self::stamp(&mut plan, &state);
+        state.paused_keys = plan.paused_keys.clone();
+        plan
+    }
+
+    /// Ends one publish session (connection attempt over): its
+    /// entries and retained-fps records leave, its token stops
+    /// being accepted. The explicit focus claim is KEPT — the
+    /// same watch reconnecting opens a new session and reclaims
+    /// the same visual focus without a UI round-trip. A call
+    /// with a stale token (already retired) is a no-op.
+    pub(crate) fn remove_owner_session(&self, owner: &str, session: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.sessions.get(owner) != Some(&session) {
+            return;
+        }
+        state.sessions.remove(owner);
+        Self::drop_owner_entries(&mut state, owner);
+    }
+
+    /// Retires `owner` for good (its watch was dropped: closed,
+    /// replaced on reconnect, or the session ended for good):
+    /// entries leave, the token is revoked so the old connection
+    /// can never republish persistent entries, and the explicit
+    /// focus claim is cleared (epoch bump) when it was this
+    /// owner's. When the last owner leaves, the tracker resets.
+    pub(crate) fn retire_owner(&self, owner: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.retired.insert(owner.to_string());
+        state.sessions.remove(owner);
+        Self::drop_owner_entries(&mut state, owner);
+        if state
+            .focus_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with(owner))
+        {
+            state.focus_key = None;
+            state.focus_epoch = state.focus_epoch.saturating_add(1);
+        }
+    }
+
+    fn drop_owner_entries(state: &mut SharedDecodeBudgetState, owner: &str) {
+        state.entries.retain(|key, _| !key.starts_with(owner));
+        state.last_fps.retain(|key, _| !key.starts_with(owner));
+        state.paused_keys.retain(|key| !key.starts_with(owner));
+        if state.entries.is_empty() && state.sessions.is_empty() {
+            state.tracker.reset();
+            state.paused_keys.clear();
+            state.last_fps.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.state.lock().unwrap().entries.len()
     }
 }
 
@@ -1395,6 +1745,465 @@ mod tests {
         let plan = b.evaluate(&tracks);
         assert_eq!(plan.level, super::DecodeLevel::Normal);
         assert_eq!(plan.total_ms_per_sec, 0.0);
+    }
+
+    // ---- Orçamento compartilhado da sala (R1): soma de todas as
+    // origens, miniaturas antes do único foco efetivo, sem fallback
+    // de foco para origem fora de foco, remoção/reconexão limpam. ----
+
+    fn room_cost(owner: &str, track: &str, focus: bool, ms_per_sec: f64) -> super::TrackCost {
+        // decode_ms x fps = a carga pedida (220 ms/s etc.).
+        super::TrackCost {
+            key: format!("{owner}:{track}"),
+            is_focus: focus,
+            decode_ms: ms_per_sec / 60.0,
+            fps: 60.0,
+        }
+    }
+
+    #[test]
+    fn room_budget_sums_all_origins_thumbnails_first_single_focus() {
+        // Cargas 220+220+220+50+50 = 760 ms/s > 500, vindas de três
+        // donos (origens): só degrada quando o dono da 3ª publica.
+        let budget = super::SharedDecodeBudget::default();
+        let s1 = budget.begin_owner_session("w1:");
+        let s2 = budget.begin_owner_session("w2:");
+        let s3 = budget.begin_owner_session("w3:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        let plan_a = budget.publish(
+            "w1:",
+            s1,
+            vec![
+                room_cost("w1", "tela", true, 220.0),
+                room_cost("w1", "webcam", false, 50.0),
+            ],
+        );
+        assert_eq!(plan_a.level, super::DecodeLevel::Normal, "270 cabe");
+        assert_eq!(plan_a.focus_key.as_deref(), Some("w1:tela"));
+        let plan_b = budget.publish("w2:", s2, vec![room_cost("w2", "tela", false, 220.0)]);
+        assert_eq!(plan_b.level, super::DecodeLevel::Normal, "490 cabe");
+        let plan = budget.publish(
+            "w3:",
+            s3,
+            vec![
+                room_cost("w3", "tela", false, 220.0),
+                room_cost("w3", "webcam", false, 50.0),
+            ],
+        );
+        assert!(
+            (plan.total_ms_per_sec - 760.0).abs() < 0.001,
+            "soma das cinco cargas: {}",
+            plan.total_ms_per_sec
+        );
+        assert_eq!(plan.level, super::DecodeLevel::ThumbnailsPaused);
+        assert!(
+            !plan.reduce_focus,
+            "foco sozinho (220) cabe: miniaturas primeiro"
+        );
+        assert_eq!(
+            plan.paused_keys,
+            vec!["w1:webcam", "w2:tela", "w3:tela", "w3:webcam"],
+            "todas as miniaturas de todas as origens, nunca o par focado"
+        );
+        assert!(!plan.paused_keys.contains(&"w1:tela".to_string()));
+        // Reaplicação idempotente: republicar o mesmo dono devolve o
+        // mesmo plano (pausas reaplicadas sem flap).
+        let again = budget.publish(
+            "w3:",
+            s3,
+            vec![
+                room_cost("w3", "tela", false, 220.0),
+                room_cost("w3", "webcam", false, 50.0),
+            ],
+        );
+        assert_eq!(again.level, plan.level);
+        assert_eq!(again.paused_keys, plan.paused_keys);
+        assert_eq!(budget.entry_count(), 5);
+    }
+
+    #[test]
+    fn room_budget_out_of_focus_origin_screen_is_not_immune() {
+        // Origem fora de foco não ganha foco por fallback: sem
+        // seleção explícita da sala, a tela dela pausa como qualquer
+        // miniatura e nada pede redução de foco — nem mesmo uma
+        // faixa que se declare `is_focus` manualmente (o orçamento
+        // ignora o flag do publicador e só honra a chave explícita).
+        let budget = super::SharedDecodeBudget::default();
+        let s9 = budget.begin_owner_session("w9:");
+        let plan = budget.publish(
+            "w9:",
+            s9,
+            vec![
+                room_cost("w9", "tela", true, 300.0),
+                room_cost("w9", "webcam", false, 300.0),
+            ],
+        );
+        assert_eq!(plan.level, super::DecodeLevel::ThumbnailsPaused);
+        assert!(!plan.reduce_focus);
+        assert!(plan.paused_keys.contains(&"w9:tela".to_string()));
+        assert!(plan.paused_keys.contains(&"w9:webcam".to_string()));
+    }
+
+    #[test]
+    fn room_budget_remove_owner_recovers_and_last_owner_resets() {
+        let budget = super::SharedDecodeBudget::default();
+        let s1 = budget.begin_owner_session("w1:");
+        let s2 = budget.begin_owner_session("w2:");
+        let s3 = budget.begin_owner_session("w3:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        budget.publish("w1:", s1, vec![room_cost("w1", "tela", true, 220.0)]);
+        budget.publish(
+            "w2:",
+            s2,
+            vec![
+                room_cost("w2", "tela", false, 220.0),
+                room_cost("w2", "webcam", false, 220.0),
+            ],
+        );
+        let hot = budget.publish("w3:", s3, vec![room_cost("w3", "tela", false, 220.0)]);
+        assert_eq!(hot.level, super::DecodeLevel::ThumbnailsPaused);
+        // Fechar uma origem remove as contas dela; a recuperação
+        // anda um degrau por avaliações confortáveis seguidas.
+        budget.remove_owner_session("w2:", s2);
+        assert_eq!(budget.entry_count(), 2);
+        // Publicar de novo (a origem restante reavalia com a soma
+        // nova: 440 > 60% de 500, sem crédito de recuperação).
+        let mid = budget.publish("w1:", s1, vec![room_cost("w1", "tela", true, 220.0)]);
+        assert_eq!(mid.level, super::DecodeLevel::ThumbnailsPaused);
+        budget.remove_owner_session("w3:", s3);
+        let cool1 = budget.publish("w1:", s1, vec![room_cost("w1", "tela", true, 220.0)]);
+        assert_eq!(cool1.level, super::DecodeLevel::ThumbnailsPaused, "1ª ok");
+        assert!(cool1.paused_keys.is_empty(), "só há o foco agora");
+        let cool2 = budget.publish("w1:", s1, vec![room_cost("w1", "tela", true, 220.0)]);
+        assert_eq!(cool2.level, super::DecodeLevel::Normal, "recuperou");
+        assert!(cool2.paused_keys.is_empty());
+        // Último dono sai: registro vazio zera o tracker — a próxima
+        // sala não herda nível nem crédito de recuperação.
+        let hot2_budget = super::SharedDecodeBudget::default();
+        let h1 = hot2_budget.begin_owner_session("w1:");
+        hot2_budget.set_focus_key(Some("w1:tela".to_string()));
+        hot2_budget.publish("w1:", h1, vec![room_cost("w1", "tela", true, 900.0)]);
+        let reduced = hot2_budget.publish("w1:", h1, vec![room_cost("w1", "tela", true, 900.0)]);
+        assert_eq!(reduced.level, super::DecodeLevel::FocusReduced);
+        hot2_budget.retire_owner("w1:");
+        assert_eq!(hot2_budget.entry_count(), 0);
+        let h2 = hot2_budget.begin_owner_session("w2:");
+        let fresh = hot2_budget.publish("w2:", h2, vec![room_cost("w2", "tela", true, 100.0)]);
+        assert_eq!(fresh.level, super::DecodeLevel::Normal);
+    }
+
+    #[test]
+    fn room_budget_standalone_single_watch_ladder_unchanged() {
+        // Uso standalone preservado: um único dono no registro e a
+        // escada conhecida (normal -> miniaturas -> foco reduzido).
+        let budget = super::SharedDecodeBudget::default();
+        let s1 = budget.begin_owner_session("w1:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        let normal = budget.publish(
+            "w1:",
+            s1,
+            vec![
+                room_cost("w1", "tela", true, 240.0),
+                room_cost("w1", "webcam", false, 60.0),
+            ],
+        );
+        assert_eq!(normal.level, super::DecodeLevel::Normal);
+        let shed = budget.publish(
+            "w1:",
+            s1,
+            vec![
+                room_cost("w1", "tela", true, 240.0),
+                room_cost("w1", "webcam", false, 360.0),
+            ],
+        );
+        assert_eq!(shed.level, super::DecodeLevel::ThumbnailsPaused);
+        assert_eq!(shed.paused_keys, vec!["w1:webcam"]);
+        let reduced = budget.publish(
+            "w1:",
+            s1,
+            vec![
+                room_cost("w1", "tela", true, 900.0),
+                room_cost("w1", "webcam", false, 60.0),
+            ],
+        );
+        assert_eq!(reduced.level, super::DecodeLevel::FocusReduced);
+        assert!(reduced.reduce_focus);
+    }
+
+    // ---- Regressão R1 (orquestrador): proteção vem da seleção
+    // visual explícita da sala, não da camada desejada nem do
+    // `is_focus` que cada origem publica. Todas as entradas abaixo
+    // publicam `is_focus = false` de propósito. ----
+
+    fn room_entry(key: &str, decode_ms: f64, fps: f64) -> super::TrackCost {
+        super::TrackCost {
+            key: key.to_string(),
+            is_focus: false,
+            decode_ms,
+            fps,
+        }
+    }
+
+    #[test]
+    fn explicit_focus_protection_survives_sender_layer_reduction() {
+        // Foco visual sobre o orçamento: a tela focada sozinha
+        // estoura (900 ms/s) e o plano reduz a camada dela (last
+        // resort). Na publicação seguinte ela já chega como camada
+        // baixa (custo menor, `is_focus` nenhum) — mas a seleção
+        // explícita continua a mesma e ela NÃO vira miniatura
+        // pausável, enquanto a miniatura quente da outra origem
+        // segue pausada.
+        let budget = super::SharedDecodeBudget::default();
+        let sa = budget.begin_owner_session("w1:");
+        let sb = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        budget.publish("w2:", sb, vec![room_entry("w2:tela", 8.0, 60.0)]); // 480
+        let hot = budget.publish(
+            "w1:",
+            sa,
+            vec![
+                room_entry("w1:tela", 15.0, 60.0), // 900: foco sozinho estoura
+                room_entry("w1:webcam", 1.0, 30.0),
+            ],
+        );
+        assert_eq!(hot.level, super::DecodeLevel::FocusReduced);
+        assert!(hot.reduce_focus);
+        assert_eq!(hot.focus_key.as_deref(), Some("w1:tela"));
+        assert!(
+            !hot.paused_keys.contains(&"w1:tela".to_string()),
+            "foco reduzido não é pausado"
+        );
+        // Camada baixa pedida e entregue: custo do foco cai para
+        // 60 ms/s, mas a soma segue > 500 pelas miniaturas.
+        let next = budget.publish(
+            "w1:",
+            sa,
+            vec![
+                room_entry("w1:tela", 2.0, 30.0), // camada baixa, sem flag
+                room_entry("w1:webcam", 1.0, 30.0),
+            ],
+        );
+        assert_eq!(next.level, super::DecodeLevel::ThumbnailsPaused);
+        assert!(
+            !next.paused_keys.contains(&"w1:tela".to_string()),
+            "a faixa visualmente focada continua protegida após o reduce"
+        );
+        assert!(next.paused_keys.contains(&"w2:tela".to_string()));
+        assert_eq!(next.focus_key.as_deref(), Some("w1:tela"));
+    }
+
+    #[test]
+    fn explicit_focus_swap_is_atomic_in_both_publish_orders() {
+        // Troca A→B: exatamente uma faixa protegida, não importa
+        // quem publica primeiro depois da troca — a troca reescreve
+        // a proteção das entradas já registradas sob o lock.
+        let budget = super::SharedDecodeBudget::default();
+        let sa = budget.begin_owner_session("w1:");
+        let sb = budget.begin_owner_session("w2:");
+        let a_entries = || {
+            vec![
+                room_entry("w1:tela", 5.0, 60.0), // 300
+                room_entry("w1:webcam", 1.0, 30.0),
+            ]
+        };
+        let b_entries = || vec![room_entry("w2:tela", 5.0, 60.0)]; // 300 → soma 630
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        budget.publish("w1:", sa, a_entries());
+        let plan = budget.publish("w2:", sb, b_entries());
+        assert_eq!(plan.level, super::DecodeLevel::ThumbnailsPaused);
+        assert!(!plan.paused_keys.contains(&"w1:tela".to_string()));
+        assert!(plan.paused_keys.contains(&"w2:tela".to_string()));
+        let epoch_a = plan.focus_epoch;
+        // Ordem 1: B publica primeiro logo após a troca. A entrada
+        // antiga de A (`is_focus` já reescrito) perde a proteção
+        // neste mesmo plano — nenhuma faixa dupla exposta.
+        budget.set_focus_key(Some("w2:tela".to_string()));
+        assert!(budget.focus_epoch() > epoch_a, "troca avança a época");
+        let plan = budget.publish("w2:", sb, b_entries());
+        assert_eq!(plan.focus_key.as_deref(), Some("w2:tela"));
+        assert!(
+            !plan.paused_keys.contains(&"w2:tela".to_string()),
+            "B é a única protegida"
+        );
+        assert!(
+            plan.paused_keys.contains(&"w1:tela".to_string()),
+            "A perde a proteção sem esperar republicar"
+        );
+        let plan = budget.publish("w1:", sa, a_entries());
+        assert!(!plan.paused_keys.contains(&"w2:tela".to_string()));
+        assert!(plan.paused_keys.contains(&"w1:tela".to_string()));
+        // Ordem 2: volta para A e A publica primeiro.
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        let plan = budget.publish("w1:", sa, a_entries());
+        assert!(!plan.paused_keys.contains(&"w1:tela".to_string()));
+        assert!(
+            plan.paused_keys.contains(&"w2:tela".to_string()),
+            "B perde a proteção já na publicação de A"
+        );
+        // Troca idempotente: mesma chave não avança a época.
+        let epoch = budget.focus_epoch();
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        assert_eq!(budget.focus_epoch(), epoch);
+    }
+
+    #[test]
+    fn retired_session_cannot_republish_but_new_session_can() {
+        // Fechar/reconectar: depois da remoção, a conexão antiga
+        // (token morto) não ressuscita entradas persistentes nem
+        // avança o tracker; uma nova sessão do mesmo dono publica
+        // normalmente e reconquista o foco visual retido.
+        let budget = super::SharedDecodeBudget::default();
+        let s1 = budget.begin_owner_session("w1:");
+        let s2 = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        budget.publish("w2:", s2, vec![room_entry("w2:tela", 4.0, 60.0)]);
+        let hot = budget.publish(
+            "w1:",
+            s1,
+            vec![
+                room_entry("w1:tela", 4.0, 60.0),
+                room_entry("w1:webcam", 4.0, 60.0),
+            ],
+        );
+        assert_eq!(hot.level, super::DecodeLevel::ThumbnailsPaused); // 720
+        // Fim da sessão (reconexão do mesmo watch): entradas fora,
+        // foco explícito retido para a próxima sessão reivindicá-lo.
+        budget.remove_owner_session("w1:", s1);
+        assert_eq!(budget.entry_count(), 1);
+        assert_eq!(budget.focus_key().as_deref(), Some("w1:tela"));
+        let stale = budget.publish(
+            "w1:",
+            s1,
+            vec![
+                room_entry("w1:tela", 4.0, 60.0),
+                room_entry("w1:webcam", 4.0, 60.0),
+            ],
+        );
+        assert_eq!(budget.entry_count(), 1, "sessão morta não republica");
+        // O plano devolvido é só uma espiada no registro atual: o
+        // tracker NÃO avançou (segue no nível anterior até uma
+        // publicação válida reavaliar a soma — 240 ms/s agora).
+        assert_eq!(stale.level, super::DecodeLevel::ThumbnailsPaused);
+        // Nova sessão do mesmo dono: publica e o foco retido vale.
+        let s1b = budget.begin_owner_session("w1:");
+        assert_ne!(s1b, s1);
+        let back = budget.publish(
+            "w1:",
+            s1b,
+            vec![
+                room_entry("w1:tela", 4.0, 60.0),
+                room_entry("w1:webcam", 4.0, 60.0),
+            ],
+        );
+        assert_eq!(back.level, super::DecodeLevel::ThumbnailsPaused);
+        assert!(!back.paused_keys.contains(&"w1:tela".to_string()));
+        assert!(back.paused_keys.contains(&"w1:webcam".to_string()));
+        // Drop do watch aposenta o dono: foco reivindicado some e
+        // nem a sessão então vigente republica.
+        budget.retire_owner("w1:");
+        assert_eq!(budget.focus_key(), None);
+        assert_eq!(budget.entry_count(), 1);
+        budget.publish("w1:", s1b, vec![room_entry("w1:tela", 4.0, 60.0)]);
+        assert_eq!(budget.entry_count(), 1, "dono aposentado não republica");
+        // Token inexistente idem.
+        budget.publish("w9:", 77, vec![room_entry("w9:tela", 4.0, 60.0)]);
+        assert_eq!(budget.entry_count(), 1);
+    }
+
+    #[test]
+    fn begin_after_retire_never_reactivates_account_or_focus() {
+        // Stop + retire (drop do watch) correndo na frente do
+        // `begin_owner_session` da thread moribunda: a conta não
+        // reativa e a seleção de outro watch fica intacta.
+        let budget = super::SharedDecodeBudget::default();
+        let s2 = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w2:tela".to_string()));
+        budget.publish("w2:", s2, vec![room_entry("w2:tela", 4.0, 60.0)]);
+        budget.retire_owner("w1:");
+        assert_eq!(budget.begin_owner_session("w1:"), 0, "token inválido");
+        budget.publish("w1:", 0, vec![room_entry("w1:tela", 4.0, 60.0)]);
+        assert_eq!(budget.entry_count(), 1, "conta morta não volta");
+        assert_eq!(budget.focus_key().as_deref(), Some("w2:tela"));
+        // Fim de sessão (reconexão do mesmo watch) NÃO aposenta:
+        // a próxima sessão do dono continua válida.
+        budget.remove_owner_session("w2:", s2);
+        assert_ne!(budget.begin_owner_session("w2:"), 0);
+    }
+
+    #[test]
+    fn periodic_paused_zero_fps_entries_do_not_flap_recovery() {
+        // Entradas periódicas reais: faixa pausada não decodifica,
+        // logo publica fps 0. Sob a MESMA carga o nível não pode
+        // alternar pausa/retomada: o custo retido (último fps real)
+        // mantém a soma quente e nenhum crédito de recuperação é
+        // fabricado pela própria pausa. Com carga genuinamente
+        // menor, a histerese recupera um degrau por vez.
+        let budget = super::SharedDecodeBudget::default();
+        let sa = budget.begin_owner_session("w1:");
+        let sb = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        // decode_ms tal que, a 60 fps, cada faixa custa 220 ms/s.
+        let hot_a = |paused_webcam: bool| {
+            vec![
+                room_entry("w1:tela", 220.0 / 60.0, 60.0),
+                room_entry(
+                    "w1:webcam",
+                    220.0 / 60.0,
+                    if paused_webcam { 0.0 } else { 60.0 },
+                ),
+            ]
+        };
+        let hot_b = |paused: bool| {
+            vec![
+                room_entry("w2:tela", 220.0 / 60.0, if paused { 0.0 } else { 60.0 }),
+                room_entry("w2:webcam", 220.0 / 60.0, if paused { 0.0 } else { 60.0 }),
+            ]
+        };
+        budget.publish("w1:", sa, hot_a(false));
+        let hot = budget.publish("w2:", sb, hot_b(false)); // 880 ms/s
+        assert_eq!(hot.level, super::DecodeLevel::ThumbnailsPaused);
+        assert_eq!(hot.paused_keys.len(), 3);
+        // Ciclos seguintes sob a mesma carga: pausadas com fps 0.
+        for _ in 0..6 {
+            budget.publish("w1:", sa, hot_a(true));
+            let plan = budget.publish("w2:", sb, hot_b(true));
+            assert_eq!(
+                plan.level,
+                super::DecodeLevel::ThumbnailsPaused,
+                "sem alternância pausa/retomada sob a mesma carga"
+            );
+            assert_eq!(plan.paused_keys.len(), 3);
+            assert!((plan.total_ms_per_sec - 880.0).abs() < 0.001);
+        }
+        // Carga menor de verdade (decode_ms /4 em todas; as pausadas
+        // seguem fps 0 e faturam pelo fps retido): 55x4 = 220 <= 300.
+        let cool_a = |paused_webcam: bool| {
+            vec![
+                room_entry("w1:tela", 55.0 / 60.0, 60.0),
+                room_entry(
+                    "w1:webcam",
+                    55.0 / 60.0,
+                    if paused_webcam { 0.0 } else { 60.0 },
+                ),
+            ]
+        };
+        let cool_b = |paused: bool| {
+            vec![
+                room_entry("w2:tela", 55.0 / 60.0, if paused { 0.0 } else { 60.0 }),
+                room_entry("w2:webcam", 55.0 / 60.0, if paused { 0.0 } else { 60.0 }),
+            ]
+        };
+        budget.publish("w1:", sa, cool_a(true));
+        let c1 = budget.publish("w2:", sb, cool_b(true));
+        assert_eq!(c1.level, super::DecodeLevel::ThumbnailsPaused, "1ª ok");
+        budget.publish("w1:", sa, cool_a(true));
+        let c2 = budget.publish("w2:", sb, cool_b(true));
+        assert_eq!(c2.level, super::DecodeLevel::Normal, "recuperou");
+        assert!(c2.paused_keys.is_empty());
+        // Retomadas decodificando na carga menor: fica normal.
+        budget.publish("w1:", sa, cool_a(false));
+        let resumed = budget.publish("w2:", sb, cool_b(false));
+        assert_eq!(resumed.level, super::DecodeLevel::Normal);
     }
 
     #[test]

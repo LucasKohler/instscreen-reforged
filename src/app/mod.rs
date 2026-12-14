@@ -116,7 +116,11 @@ pub(super) struct Stream {
     /// historic owner route of a manually pasted link).
     pub target: Option<crate::viewer::OriginTarget>,
     pub watch: Watch,
-    pub view: VideoView,
+    /// One render view per track (`[screen, webcam]`, R1): each
+    /// origin/track pair owns independent GL textures and frame
+    /// state, so a screen upload (or a paused/empty tick) on one
+    /// track can never paint over the other track's picture.
+    pub views: [VideoView; 2],
     /// Individual stream volume (0.0..=1.0), multiplied by `cfg.stream_volume`.
     pub volume: f32,
     /// Individual stream mute toggle.
@@ -127,6 +131,13 @@ pub(super) struct Stream {
     /// Emphasis before the last swap, so the webcam-over-screen PiP can
     /// return to the previous focus with one click.
     pub prev_kind: crate::viewer::TrackKind,
+}
+
+impl Stream {
+    /// The independent render view of one track (R1).
+    pub(super) fn view_for(&self, kind: crate::viewer::TrackKind) -> &VideoView {
+        &self.views[kind.idx()]
+    }
 }
 
 /// Keeps the player (and fullscreen) up: while Live, and also while an
@@ -503,7 +514,12 @@ pub struct App {
     pub(super) focus: usize,
     pub(super) watch_layout: WatchLayout,
     /// GL textures of closed streams, reused by the next one (they can't be freed off the GL thread).
-    pub(super) spare_views: Vec<VideoView>,
+    /// One `[screen, webcam]` pair per closed stream (R1).
+    pub(super) spare_views: Vec<[VideoView; 2]>,
+    /// Room-wide decode budget (R1): every watch opened in this
+    /// viewing shares it, so the 500 ms/s budget sums all origins'
+    /// tracks instead of applying per origin.
+    pub(super) decode_budget: std::sync::Arc<crate::stats::SharedDecodeBudget>,
     /// Our own stream, on the live page.
     pub(super) self_view: VideoView,
     /// Modal dialog over the live player to add another screen by link.
@@ -735,6 +751,7 @@ impl App {
             focus: 0,
             watch_layout: WatchLayout::Grid,
             spare_views: vec![],
+            decode_budget: std::sync::Arc::new(crate::stats::SharedDecodeBudget::default()),
             self_view: VideoView::default(),
             adding: false,
             adding_focus: false,
