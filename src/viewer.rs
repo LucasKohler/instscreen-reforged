@@ -250,6 +250,18 @@ pub(crate) struct FocusOut {
     pub text: String,
 }
 
+/// One pending budget-evidence query outbound (see
+/// `BudgetEvidence` in `rtc`): the viewer asks the sender, at
+/// publish cadence, to name the layer of the AU it most recently
+/// wrote per track. Own sequence space, same session token and
+/// the same send-only-when-open discipline as [`FocusOut`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BudgetQueryOut {
+    pub seq: u64,
+    pub track: TrackKind,
+    pub text: String,
+}
+
 /// Focus-ask state of ONE watch session (one peer connection):
 /// mirrors the sender `FocusReceiver` binding — one session token,
 /// strictly advancing seq, regenerated per connection attempt so a
@@ -260,6 +272,8 @@ pub(crate) struct FocusSink {
     session: String,
     next_seq: u64,
     queue: std::collections::VecDeque<FocusOut>,
+    next_budget_seq: u64,
+    budget_queue: std::collections::VecDeque<BudgetQueryOut>,
 }
 
 impl FocusSink {
@@ -268,6 +282,8 @@ impl FocusSink {
             session,
             next_seq: 1,
             queue: std::collections::VecDeque::new(),
+            next_budget_seq: 1,
+            budget_queue: std::collections::VecDeque::new(),
         }
     }
 
@@ -305,6 +321,37 @@ impl FocusSink {
             self.queue.pop_front();
         }
     }
+
+    /// Queues one budget-evidence query for `track` behind any
+    /// unsent ones. Queries are the renewable budget proof: the
+    /// sender answers each with the real layer + RTP identity of
+    /// the last AU it actually wrote, so a lost proof AU is
+    /// simply superseded by the next query's answer -- unlike a
+    /// click ack, nothing here is one-shot, and nothing here can
+    /// complete a click measurement.
+    pub(crate) fn offer_budget_query(&mut self, track: TrackKind) {
+        let text = crate::rtc::format_budget_query(
+            &self.session,
+            self.next_budget_seq,
+            track.media_track(),
+        );
+        self.budget_queue.push_back(BudgetQueryOut {
+            seq: self.next_budget_seq,
+            track,
+            text,
+        });
+        self.next_budget_seq = self.next_budget_seq.saturating_add(1);
+    }
+
+    pub(crate) fn pending_budget(&self) -> Option<BudgetQueryOut> {
+        self.budget_queue.front().cloned()
+    }
+
+    pub(crate) fn mark_budget_sent(&mut self, out: &BudgetQueryOut) {
+        if self.budget_queue.front().is_some_and(|p| p.seq == out.seq) {
+            self.budget_queue.pop_front();
+        }
+    }
 }
 
 /// Focus state shared by the UI thread (`Watch::focus_track`), the
@@ -326,31 +373,35 @@ pub(crate) struct SharedFocus {
     restricted: [bool; 2],
     tracker: crate::stats::FocusLatencyTracker,
     sink: Option<Arc<Mutex<FocusSink>>>,
-    /// Generation/layer of the last ask actually offered per track
-    /// (the sender only acks the exact generation it was asked).
-    asked_layer: [Option<(u64, crate::media::encoder::Layer)>; 2],
-    /// Sender-delivered AU identity per track, once its ack named
-    /// an exact AU for the current ask generation.
-    acked_layer: [Option<(u64, crate::stats::AuIdentity)>; 2],
-    /// Recently decoded AU identities per track, retained so an
-    /// ack arriving after its AU decoded still identifies the
-    /// observed layer (RTP overtaking SCTP, as in the tracker).
-    decoded_identities: [std::collections::VecDeque<crate::stats::AuIdentity>; 2],
-    /// Layer the viewer OBSERVED being decoded per track: the
-    /// layer of an ask whose sender-acked AU actually decoded.
-    /// This (never the desired/effective preference) is what the
-    /// periodic budget publish reports as `observed_layer`.
-    observed_layer: [Option<crate::media::encoder::Layer>; 2],
+    /// Recently decoded AU snapshots per track (cost + identity +
+    /// seq + fps bound to the AU that produced them, recorded by
+    /// the decode loop), retained so a budget-evidence answer
+    /// arriving after its AU decoded still pairs with that exact
+    /// snapshot (RTP overtaking SCTP, as in the click tracker).
+    decoded_snapshots: [std::collections::VecDeque<crate::stats::AuDecodeSnapshot>; 2],
+    /// Sender budget evidence per track: (exact AU identity, the
+    /// real layer of that AU as written, from the sender's
+    /// `Msg`). Retained so evidence arriving BEFORE its AU
+    /// decodes can pair when the snapshot appears. This -- never
+    /// the desired/effective layer, never the last explicit ask
+    /// generation, never a settled label -- is the only source
+    /// of layer provenance for a budget sample.
+    budget_evidence:
+        [std::collections::VecDeque<(crate::stats::AuIdentity, crate::media::encoder::Layer)>; 2],
     /// Highest generation ever offered (across sink registrations
     /// that re-offer under the current generation), so a fresh ask
     /// never reuses a generation an earlier ask already spent.
     last_asked_generation: u64,
 }
 
-/// How many decoded AU identities a track retains for a late
-/// layer-delivery ack (~2 s at 60 fps), mirroring the focus
-/// latency tracker's candidate bound.
-const DECODED_IDENTITIES_RETAINED: usize = 128;
+/// How many decoded AU snapshots (and, separately, budget
+/// evidence answers) a track retains for pairing in either
+/// arrival order (~2 s at 60 fps), mirroring the focus latency
+/// tracker's candidate bound. Both deques are hard-bounded:
+/// older entries evict first, and an evicted-or-lost proof AU is
+/// simply superseded by the next solicited answer.
+const DECODED_SNAPSHOTS_RETAINED: usize = 128;
+const BUDGET_EVIDENCE_RETAINED: usize = 128;
 
 impl SharedFocus {
     fn new() -> Self {
@@ -360,10 +411,8 @@ impl SharedFocus {
             restricted: [false, false],
             tracker: crate::stats::FocusLatencyTracker::new(),
             sink: None,
-            asked_layer: [None, None],
-            acked_layer: [None, None],
-            decoded_identities: Default::default(),
-            observed_layer: [None, None],
+            decoded_snapshots: Default::default(),
+            budget_evidence: Default::default(),
             last_asked_generation: 0,
         }
     }
@@ -392,21 +441,21 @@ impl SharedFocus {
     }
 
     /// Retires every piece of layer evidence for one track: the
-    /// observed layer, the sender-acked identity and the retained
-    /// decoded candidates. Evidence is bound to the ask and
-    /// session that produced it -- frames decoded before a new
-    /// ask (or in a previous sink session) name AUs of the old
-    /// request, so they must never resolve the new one, and the
-    /// previous observed layer must never be published against
-    /// samples decoded after the transition (a cheap low sample
-    /// labelled with the stale high layer would fabricate
-    /// recovery). Until the new ask's acked AU actually decodes,
-    /// the track's observed layer is honestly unknown.
+    /// retained decoded snapshots and the budget-evidence
+    /// answers. Evidence is bound to the ask and session that
+    /// produced it -- frames decoded before a new ask (or in a
+    /// previous sink session) name AUs of the old segment, so
+    /// they must never prove the new one, and a proven layer
+    /// from before the transition must never be published
+    /// against samples decoded after it (a cheap low sample
+    /// labelled with the stale high layer, or the reverse,
+    /// would fabricate recovery). Until a solicited answer
+    /// pairs with a snapshot decoded after the transition, the
+    /// track's proven sample is honestly absent.
     fn retire_track_evidence(&mut self, kind: TrackKind) {
         let idx = kind.idx();
-        self.observed_layer[idx] = None;
-        self.acked_layer[idx] = None;
-        self.decoded_identities[idx].clear();
+        self.decoded_snapshots[idx].clear();
+        self.budget_evidence[idx].clear();
     }
 
     fn retire_all_evidence(&mut self) {
@@ -415,85 +464,119 @@ impl SharedFocus {
         }
     }
 
-    /// Records one ask actually entered into the sink, so its
-    /// sender ack can later identify the observed layer. Every
+    /// Records one ask actually entered into the sink. Every
     /// entry retires the track's previous evidence first: the
-    /// new ask supersedes any ack, decoded candidate and
-    /// observed layer of the ask before it, whatever layer or
-    /// generation that was.
-    fn note_ask(&mut self, generation: u64, kind: TrackKind, layer: crate::media::encoder::Layer) {
+    /// new ask supersedes any paired snapshot/evidence of the
+    /// ask before it, whatever layer or generation that was.
+    /// The ask's layer itself is NEVER recorded as provenance:
+    /// only a solicited budget-evidence answer naming the exact
+    /// decoded AU can label a sample (see `proven_snapshot_of`).
+    fn note_ask(&mut self, generation: u64, kind: TrackKind, _layer: crate::media::encoder::Layer) {
         self.last_asked_generation = self.last_asked_generation.max(generation);
         self.retire_track_evidence(kind);
-        self.asked_layer[kind.idx()] = Some((generation, layer));
     }
 
-    /// The sender confirmed AU `identity` was written for the ask
-    /// `generation` on `kind`. When that AU already decoded (its
-    /// identity is retained), the observed layer resolves now;
-    /// otherwise it resolves when the frame decodes. Returns
-    /// false for stale generations/other tracks. Independent of
-    /// the click latency tracker: budget reduce/restore asks
-    /// carry no click measurement, but their acks still identify
-    /// what the viewer can observe.
-    pub(crate) fn note_layer_delivered(
+    /// One decoded AU snapshot (cost/identity/seq/fps from the
+    /// decode loop, produced with that AU's picture): retain it
+    /// for pairing with a budget-evidence answer in either
+    /// arrival order. Snapshots without RTP identity never
+    /// enter (nothing could ever prove them), and a repeated
+    /// identity keeps only the latest decoded AU carrying it.
+    pub(crate) fn note_decode_snapshot(
         &mut self,
-        generation: u64,
+        kind: TrackKind,
+        snapshot: crate::stats::AuDecodeSnapshot,
+    ) {
+        let Some(identity) = &snapshot.identity else {
+            return;
+        };
+        if identity.key != kind.key() {
+            return;
+        }
+        let idx = kind.idx();
+        let decoded = &mut self.decoded_snapshots[idx];
+        decoded.retain(|s| s.identity.as_ref() != Some(identity));
+        if decoded.len() >= DECODED_SNAPSHOTS_RETAINED {
+            decoded.pop_front();
+        }
+        decoded.push_back(snapshot);
+    }
+
+    /// The sender's budget-evidence answer: AU `identity` was
+    /// written to this viewer at `layer` (the real layer carried
+    /// on the sender's `Msg` for that AU -- the same answer
+    /// whether the switch that put it there was explicit, TWCC
+    /// or decode pressure). Retained for pairing with the
+    /// snapshot of that exact AU, decoded before or after this
+    /// answer. Fully independent of the click latency tracker:
+    /// an evidence answer can never complete a click measure,
+    /// and the click ack (`ifd1`) never labels a budget sample.
+    /// The session token is part of the identity itself, so an
+    /// answer from a dead session can never pair with this
+    /// session's snapshots (the caller also checks it against
+    /// the live sink's session). Returns false with no live sink
+    /// (a dead session's late answer is dropped, never retained)
+    /// or for other tracks.
+    pub(crate) fn note_budget_evidence(
+        &mut self,
         kind: TrackKind,
         identity: crate::stats::AuIdentity,
+        layer: crate::media::encoder::Layer,
     ) -> bool {
+        if self.sink.is_none() || identity.key != kind.key() {
+            return false;
+        }
         let idx = kind.idx();
-        let Some((asked_generation, layer)) = self.asked_layer[idx] else {
-            return false;
-        };
-        if asked_generation != generation || identity.key != kind.key() {
-            return false;
+        let evidence = &mut self.budget_evidence[idx];
+        evidence.retain(|(id, _)| id != &identity);
+        if evidence.len() >= BUDGET_EVIDENCE_RETAINED {
+            evidence.pop_front();
         }
-        if self.decoded_identities[idx]
-            .iter()
-            .any(|id| id == &identity)
-        {
-            self.observed_layer[idx] = Some(layer);
-        }
-        self.acked_layer[idx] = Some((generation, identity));
+        evidence.push_back((identity, layer));
         true
     }
 
-    /// A frame carrying `identity` was decoded on `kind`: retain
-    /// the identity for a late ack, and resolve the observed
-    /// layer when it is the AU the sender acked for the current
-    /// ask. Frames on paths without RTP identity (`None`) and
-    /// still-queued frames of the previous layer never resolve a
-    /// new ask they do not name.
-    pub(crate) fn note_layer_decoded(
-        &mut self,
-        kind: TrackKind,
-        identity: Option<&crate::stats::AuIdentity>,
-    ) {
-        let Some(identity) = identity else {
-            return;
-        };
-        let idx = kind.idx();
-        let decoded = &mut self.decoded_identities[idx];
-        decoded.retain(|id| id != identity);
-        if decoded.len() >= DECODED_IDENTITIES_RETAINED {
-            decoded.pop_front();
-        }
-        decoded.push_back(identity.clone());
-        if let Some((generation, acked)) = &self.acked_layer[idx]
-            && acked == identity
-            && self.asked_layer[idx].is_some_and(|(asked_gen, _)| asked_gen == *generation)
-        {
-            self.observed_layer[idx] = self.asked_layer[idx].map(|(_, layer)| layer);
-        }
-    }
-
-    /// Layer actually observed decoded on `kind` (see
-    /// `observed_layer` field), for the budget publish.
-    pub(crate) fn observed_layer_of(
+    /// The newest decoded snapshot on `kind` whose exact identity
+    /// a budget-evidence answer has proven, as one bound sample
+    /// (see `ProvenAuSample`): layer from the sender's answer for
+    /// THAT AU, cost/fps/seq from THAT AU's snapshot. `None` when
+    /// no retained snapshot is proven -- the budget then treats
+    /// the sample as unproven (it still counts measured load, it
+    /// never credits recovery).
+    pub(crate) fn proven_snapshot_of(
         &self,
         kind: TrackKind,
-    ) -> Option<crate::media::encoder::Layer> {
-        self.observed_layer[kind.idx()]
+    ) -> Option<crate::stats::ProvenAuSample> {
+        let idx = kind.idx();
+        for snapshot in self.decoded_snapshots[idx].iter().rev() {
+            let Some(identity) = &snapshot.identity else {
+                continue;
+            };
+            if let Some((_, layer)) = self.budget_evidence[idx]
+                .iter()
+                .find(|(evidence_id, _)| evidence_id == identity)
+            {
+                return Some(crate::stats::ProvenAuSample {
+                    identity: identity.clone(),
+                    layer: *layer,
+                    decode_ms: snapshot.cost.as_secs_f64() * 1_000.0,
+                    fps: snapshot.fps,
+                    sample_seq: snapshot.sample_seq,
+                });
+            }
+        }
+        None
+    }
+
+    /// The newest decoded snapshot on `kind`, proven or not: the
+    /// measured-cost source for the budget publish's total (its
+    /// cost is bound to a real decoded AU, unlike a 1-second
+    /// stats poll that could mix frames).
+    pub(crate) fn latest_snapshot_of(
+        &self,
+        kind: TrackKind,
+    ) -> Option<crate::stats::AuDecodeSnapshot> {
+        self.decoded_snapshots[kind.idx()].back().cloned()
     }
 
     /// Registers the live session's sink and re-offers the current
@@ -502,12 +585,11 @@ impl SharedFocus {
     /// session retires before anything is re-offered, so a
     /// delayed ack or a reused RTP timestamp from the old
     /// connection can never inherit proof in this one -- only
-    /// this session's acked AU, decoded in this session,
-    /// resolves a layer again. The click tracker is untouched
+    /// this session's budget evidence paired with an AU decoded
+    /// in this session, resolves a layer again. The click tracker is untouched
     /// (its by-AU correlation across a re-offer is intentional).
     fn register_sink(&mut self, sink: Arc<Mutex<FocusSink>>) {
         self.retire_all_evidence();
-        self.asked_layer = [None, None];
         self.sink = Some(sink.clone());
         let generation = self.generation;
         let mut sink = sink.lock().unwrap();
@@ -526,7 +608,6 @@ impl SharedFocus {
             // Session over: its asks can no longer be acked and
             // its evidence belongs to the dead connection.
             self.retire_all_evidence();
-            self.asked_layer = [None, None];
         }
     }
 
@@ -684,10 +765,9 @@ impl SharedFocus {
                 entered = true;
             } else if self.desired[kind.idx()].is_none() {
                 // No preference to re-offer: the old low ask is
-                // gone with the restriction, so its evidence and
-                // ask state retire with it.
+                // gone with the restriction, so its evidence
+                // retires with it.
                 self.retire_track_evidence(kind);
-                self.asked_layer[kind.idx()] = None;
             }
             // Desired Low: the effective layer stays Low under
             // the still-current low ask, evidence included.
@@ -2221,6 +2301,7 @@ fn spawn_track_decoder(
     std::thread::Builder::new()
         .name(format!("instscreen-decode-{}", kind.key()))
         .spawn(move || {
+            let snapshot_focus = focus_state.clone();
             decode_loop_inner(
                 rx,
                 track_stats.clone(),
@@ -2229,6 +2310,17 @@ fn spawn_track_decoder(
                 VIEWER_BUFFER_DELAY,
                 Some(pressure_sink),
                 Some(handle.paused.clone()),
+                move |snapshot| {
+                    // Per-AU decode snapshot (cost/identity/seq/fps
+                    // bound at decode time): retained by the focus
+                    // state for pairing with budget evidence in
+                    // either arrival order. Carries no layer claim
+                    // -- only the sender's evidence can prove one.
+                    snapshot_focus
+                        .lock()
+                        .unwrap()
+                        .note_decode_snapshot(kind, snapshot);
+                },
                 move |f, identity| {
                     if stop.load(Relaxed) {
                         return;
@@ -2246,14 +2338,12 @@ fn spawn_track_decoder(
                     // pending switch only when the sender's final
                     // classification and delivery ack name this
                     // exact AU -- low frames decoded during the
-                    // wait never match that identity. The same
-                    // decoded identity also resolves the budget's
-                    // observed layer for non-click asks (reduce/
-                    // restore/default claim), which the latency
-                    // tracker deliberately never completes.
+                    // wait never match that identity. Budget layer
+                    // provenance deliberately does NOT ride this
+                    // path: it comes from solicited budget evidence
+                    // paired with the decode snapshot (above).
                     {
                         let mut focus_state = focus_state.lock().unwrap();
-                        focus_state.note_layer_decoded(kind, identity.as_ref());
                         if let Some(rec) =
                             focus_state
                                 .tracker
@@ -2371,10 +2461,19 @@ fn run(
     // shared registry (see `Ctx::budget`); stale pauses from a
     // previous session of this watch never carry over — the new
     // decoders start unpaused and the first evaluation reapplies
-    // whatever the room plan says.
+    // whatever the room plan says. Presence and the measured-cost
+    // fields are likewise this attempt's alone: nothing from the
+    // dead session (its fps, latest cost or frame counter) may
+    // be republished before this session's own decode produces
+    // fresh snapshots.
     for track in &ctx.tracks {
         track.paused.store(false, Relaxed);
         track.need_kf.store(false, Relaxed);
+        track.present.store(false, Relaxed);
+        let mut st = track.stats.lock().unwrap();
+        st.decode_latest = None;
+        st.fps = 0.0;
+        st.decoder_frames = 0;
     }
     // Session token (0 when the watch was already dropped): only
     // publishes under the active token count, and a dropped
@@ -2565,6 +2664,32 @@ fn run(
                                         class.wait.as_str().to_string();
                                 }
                             }
+                        } else if let Some(ev) =
+                            crate::rtc::parse_budget_evidence(&d.data, d.binary)
+                            && ev.session == session_ok
+                        {
+                            // Budget evidence (renewable, solicited):
+                            // the sender names the real layer of the
+                            // last AU it actually wrote. Paired by
+                            // exact identity with the decode snapshot
+                            // of that AU (either arrival order) it
+                            // becomes the track's proven sample.
+                            // Deliberately NOT fed to the click
+                            // tracker: an evidence answer can never
+                            // complete (or widen) a click measure.
+                            let kind = match ev.track {
+                                crate::media::encoder::Track::Screen => TrackKind::Screen,
+                                crate::media::encoder::Track::Webcam => TrackKind::Webcam,
+                            };
+                            let identity = crate::stats::AuIdentity {
+                                session: Arc::from(ev.session.as_str()),
+                                key: kind.key(),
+                                rtp_ticks: ev.rtp_ticks,
+                            };
+                            ctx.focus_state
+                                .lock()
+                                .unwrap()
+                                .note_budget_evidence(kind, identity, ev.layer);
                         } else if let Some(del) =
                             crate::rtc::parse_focus_delivered(&d.data, d.binary)
                             && del.session == session_ok
@@ -2578,17 +2703,12 @@ fn run(
                                 key: kind.key(),
                                 rtp_ticks: del.rtp_ticks,
                             };
-                            // The ack also resolves the budget's
-                            // observed layer (retained decoded
-                            // candidate or the frame to come),
-                            // including for reduce/restore asks
-                            // that carry no click measurement.
+                            // Click ack ONLY: it completes (or not)
+                            // the latency measure via the tracker.
+                            // It deliberately does not label any
+                            // budget sample -- that provenance comes
+                            // solely from solicited budget evidence.
                             let mut focus_state = ctx.focus_state.lock().unwrap();
-                            focus_state.note_layer_delivered(
-                                del.generation,
-                                kind,
-                                identity.clone(),
-                            );
                             if let Some(rec) = focus_state.tracker.note_delivered(
                                 del.generation,
                                 kind.key(),
@@ -2634,6 +2754,23 @@ fn run(
                     break;
                 }
                 focus_link.sink.lock().unwrap().mark_sent(&out);
+            }
+            // Budget-evidence queries (1 Hz from the publish pass):
+            // same discipline, own queue/seq space. An old sender
+            // simply ignores them (unknown wire prefix), and this
+            // viewer then stays unproven -- conservative, never
+            // fabricated.
+            for _ in 0..8 {
+                let out = focus_link.sink.lock().unwrap().pending_budget();
+                let Some(out) = out else { break };
+                let accepted = match rtc.channel(focus_link.cid) {
+                    Some(mut ch) => ch.write(false, out.text.as_bytes()).unwrap_or(false),
+                    None => false,
+                };
+                if !accepted {
+                    break;
+                }
+                focus_link.sink.lock().unwrap().mark_budget_sent(&out);
             }
         }
         let Some(timeout) = timeout else {
@@ -2740,39 +2877,57 @@ fn run(
             // the budget bills previously paused keys at their
             // last real fps so the pause cannot fake recovery.
             let own_key = |kind: TrackKind| format!("{}{}", ctx.budget_owner, kind.key());
+            let mut queried_kinds: Vec<TrackKind> = Vec::new();
             let costs: Vec<crate::stats::TrackCost> = [TrackKind::Screen, TrackKind::Webcam]
                 .into_iter()
                 .filter_map(|kind| {
-                    // One coherent snapshot per track: the layer
-                    // actually observed decoded (sender-acked AU +
-                    // decoded frame, for the CURRENT ask/session)
-                    // and the cost/fps/frame-counter from the same
-                    // stats snapshot, read nested focus -> stats
-                    // so no decode can resolve a new layer between
-                    // the two reads. The budget lock is NOT taken
-                    // here: `publish` applies the explicit focus
-                    // key under its own lock after these guards are
-                    // dropped (lock order budget -> focus, never
-                    // the reverse), so `is_focus` is a placeholder
-                    // the budget overwrites.
+                    // One coherent read per track, nested focus ->
+                    // stats: the newest decoded AU snapshot (cost
+                    // bound to that AU at decode time) and its
+                    // proven pairing (sender budget evidence for
+                    // that exact AU identity) come from the SAME
+                    // focus-state read, so the published cost and
+                    // the published proof can never name different
+                    // frames -- the failure this replaces assembled
+                    // latest-cost and last-resolved-layer from
+                    // independent reads. The budget lock is NOT
+                    // taken here: `publish` applies the explicit
+                    // focus key under its own lock after these
+                    // guards are dropped (lock order budget ->
+                    // focus, never the reverse), so `is_focus` is a
+                    // placeholder the budget overwrites.
                     let focus_state = ctx.focus_state.lock().unwrap();
-                    let observed_layer = focus_state.observed_layer_of(kind);
+                    let proven = focus_state.proven_snapshot_of(kind);
+                    let latest = focus_state.latest_snapshot_of(kind);
                     let st = ctx.tracks[kind.idx()].stats.lock().unwrap();
                     (ctx.tracks[kind.idx()].present() || st.decoder_frames > 0).then(|| {
+                        queried_kinds.push(kind);
                         crate::stats::TrackCost {
                             key: own_key(kind),
                             is_focus: false,
-                            decode_ms: st
-                                .decode_latest
-                                .map(|d| d.as_secs_f64() * 1_000.0)
+                            decode_ms: latest
+                                .map(|s| s.cost.as_secs_f64() * 1_000.0)
+                                .or_else(|| st.decode_latest.map(|d| d.as_secs_f64() * 1_000.0))
                                 .unwrap_or(0.0),
                             fps: st.fps as f64,
-                            observed_layer,
-                            sample_seq: st.decoder_frames,
+                            proven,
                         }
                     })
                 })
                 .collect();
+            // Renewable budget proof: ask the sender (once per
+            // published track per publish pass, ~1 Hz) to name the
+            // layer of the last AU it actually wrote. The answer
+            // pairs with a decoded snapshot by exact identity in
+            // either arrival order; a lost answer or a lost proof
+            // AU is superseded by the next pass's answer instead
+            // of wedging recovery forever.
+            {
+                let mut sink = focus_link.sink.lock().unwrap();
+                for kind in &queried_kinds {
+                    sink.offer_budget_query(*kind);
+                }
+            }
             let plan = ctx.budget.publish(&ctx.budget_owner, budget_session, costs);
             // Atomic apply: session/seq/epoch validated under the
             // budget lock with the pauses and the reduce/restore
@@ -3177,6 +3332,9 @@ pub fn decode_loop(
         Duration::ZERO,
         None,
         None,
+        // Preview AUs carry no RTP identity, so no snapshot could
+        // ever be proven: the sink is a no-op sink.
+        |_snapshot| {},
         move |f, _identity| {
             *frame.lock().unwrap() = Some(f);
         },
@@ -3216,6 +3374,33 @@ fn note_decoder_snapshot(
     }
 }
 
+/// Segment-local fps estimate for one decoded-AU snapshot, from
+/// the media-timeline spacing of consecutive AUs of this track
+/// (the sender's own capture spacing, so it tracks the rate of
+/// the segment actually being decoded -- a layer switch shows
+/// up within a few AUs as the EMA below converges). The estimate
+/// is per snapshot loop invocation (one decode thread per track
+/// per session) and is reset by the caller on a frame-size
+/// change; a non-positive spacing (duplicate/resent media time)
+/// leaves the estimate untouched instead of dividing by zero.
+/// This fps never labels a layer -- it only makes the snapshot's
+/// own cost-per-second comparable to itself.
+fn snapshot_fps_after(
+    prev_media_ms: Option<i64>,
+    media_ms: Option<i64>,
+    current: Option<f64>,
+) -> Option<f64> {
+    let delta_ms = media_ms?.checked_sub(prev_media_ms?)?;
+    if delta_ms <= 0 {
+        return current;
+    }
+    let instant = 1_000.0 / delta_ms as f64;
+    Some(match current {
+        Some(f) => f * 0.75 + instant * 0.25,
+        None => instant,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_loop_inner(
     rx: std::sync::mpsc::Receiver<AuItem>,
@@ -3233,6 +3418,12 @@ fn decode_loop_inner(
     // picture stays in the slot. Resuming re-locks via the network
     // thread's keyframe ask. `None` (preview) never pauses.
     paused: Option<Arc<AtomicBool>>,
+    // Receives one snapshot per AU that produced a valid decode
+    // sample, built in this loop's decode iteration for that AU
+    // (identity + cost + seq + segment fps bound together).
+    // The remote path retains them for budget-evidence pairing;
+    // the preview path passes a no-op (no RTP identity there).
+    mut on_decode_snapshot: impl FnMut(crate::stats::AuDecodeSnapshot),
     // The deliver closure also receives the producing AU's
     // identity (`None` on the preview path), stamped at decode
     // time -- this is the instant the focus measurement reads.
@@ -3255,6 +3446,10 @@ fn decode_loop_inner(
     let (mut n, mut mark, mut last_frame) = (0u32, Instant::now(), Instant::now());
     let mut seen_any = false;
     let mut last_size = (0u32, 0u32);
+    // Per-AU snapshot fps state (see `snapshot_fps_after`): fresh
+    // per decode-loop call = per session, reset on a size change.
+    let mut snapshot_fps: Option<f64> = None;
+    let mut snapshot_last_media: Option<i64> = None;
     // Encoded frames pass through the timed buffer first (zero delay on the
     // preview path). Delivery to the slot, repaint and every metric below
     // still happen together, at decode time, exactly as before; on
@@ -3269,14 +3464,14 @@ fn decode_loop_inner(
         match rx.recv_timeout(buffer.wait_until_due(Instant::now())) {
             Ok((au, media_ms, identity)) => {
                 let size = au.len();
-                if !buffer.push(Instant::now(), (au, identity), size, media_ms) {
+                if !buffer.push(Instant::now(), (au, media_ms, identity), size, media_ms) {
                     need_kf.store(true, Relaxed);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => input_open = false,
         }
-        while let Some((au, identity)) = if input_open {
+        while let Some((au, au_media_ms, identity)) = if input_open {
             buffer.pop_due(Instant::now())
         } else {
             buffer.pop_oldest()
@@ -3288,6 +3483,11 @@ fn decode_loop_inner(
                 continue;
             }
             let mut identity = identity;
+            // The AU being decoded this iteration: its identity
+            // and media time bind the sample below to THIS AU's
+            // snapshot (the deliver closure consumes `identity`).
+            let au_identity = identity.clone();
+            let size_before_decode = last_size;
             let r = dec.decode(&au, |f| {
                 let now = Instant::now();
                 let freeze = seen_any
@@ -3332,6 +3532,28 @@ fn decode_loop_inner(
                         sink.lock().unwrap().offer(active);
                     }
                 }
+                // Budget snapshot for THIS AU, produced here with
+                // its picture -- not at the 1-second stats poll,
+                // where the latest cost could belong to a
+                // different frame than the latest proven layer.
+                // A fresh seq means this decode call delivered a
+                // picture with a valid segment (charged to its
+                // first picture), i.e. exactly this AU.
+                if last_size != size_before_decode {
+                    snapshot_fps = None;
+                    snapshot_last_media = None;
+                }
+                let fps = snapshot_fps_after(snapshot_last_media, au_media_ms, snapshot_fps);
+                snapshot_fps = fps;
+                if au_media_ms.is_some() {
+                    snapshot_last_media = au_media_ms;
+                }
+                on_decode_snapshot(crate::stats::AuDecodeSnapshot {
+                    identity: au_identity.clone(),
+                    cost,
+                    sample_seq: seq,
+                    fps: fps.unwrap_or(0.0),
+                });
             }
             let elapsed = mark.elapsed();
             if elapsed >= Duration::from_secs(1) {
@@ -3534,14 +3756,23 @@ mod tests {
             is_focus: false,
             decode_ms: ms_per_sec / 60.0,
             fps: 60.0,
-            observed_layer: None,
-            sample_seq: 0,
+            proven: None,
         }
     }
 
     /// One published entry exactly as the periodic publish loop
-    /// builds it: measured cost/fps, the layer the focus state
-    /// OBSERVED decoded, and the decoder frame counter.
+    /// builds it, simulating the production inputs it now reads:
+    /// one decoded AU snapshot with the given cost/fps/seq (the
+    /// decode thread's per-AU record), plus -- when the sender
+    /// has already proven a layer for this track -- the solicited
+    /// budget-evidence answer for that new AU at the same proven
+    /// layer (the sender still writing that layer, answering the
+    /// next query). A repeated `sample_seq` reuses the latest
+    /// snapshot's identity (the same sample re-published); a
+    /// placeholder snapshot left by `observe_layer` (seq 0) is
+    /// replaced in place by this AU's real cost/seq. The entry's
+    /// recovery testimony comes from the focus state's proven
+    /// pairing, never from a layer label carried alongside.
     fn observed_cost_at(
         ctx: &Ctx,
         kind: TrackKind,
@@ -3549,23 +3780,65 @@ mod tests {
         fps: f64,
         sample_seq: u64,
     ) -> crate::stats::TrackCost {
+        let proven = {
+            let mut focus_state = ctx.focus_state.lock().unwrap();
+            let current_layer = focus_state.proven_snapshot_of(kind).map(|p| p.layer);
+            let latest = focus_state.latest_snapshot_of(kind);
+            let identity = match &latest {
+                Some(s) if s.sample_seq == 0 || s.sample_seq == sample_seq => s
+                    .identity
+                    .clone()
+                    .expect("snapshots in tests always carry identity"),
+                Some(s) => {
+                    let prev = s.identity.clone().expect("identity");
+                    crate::stats::AuIdentity {
+                        session: prev.session.clone(),
+                        key: kind.key(),
+                        rtp_ticks: prev.rtp_ticks + 100,
+                    }
+                }
+                None => crate::stats::AuIdentity {
+                    session: "sessao-teste".into(),
+                    key: kind.key(),
+                    rtp_ticks: (sample_seq as i64).saturating_mul(1_500),
+                },
+            };
+            if let Some(layer) = current_layer {
+                focus_state.note_budget_evidence(kind, identity.clone(), layer);
+            }
+            focus_state.note_decode_snapshot(
+                kind,
+                crate::stats::AuDecodeSnapshot {
+                    identity: Some(identity),
+                    cost: Duration::from_secs_f64(decode_ms / 1_000.0),
+                    sample_seq,
+                    fps,
+                },
+            );
+            focus_state.proven_snapshot_of(kind)
+        };
         crate::stats::TrackCost {
             key: format!("{}{}", ctx.budget_owner, kind.key()),
             is_focus: false,
             decode_ms,
             fps,
-            observed_layer: ctx.focus_state.lock().unwrap().observed_layer_of(kind),
-            sample_seq,
+            proven,
         }
     }
 
-    /// Simulates one sender delivery ack + its decoded frame for
-    /// `generation`: the production path that identifies the
-    /// observed layer (never a bare desired/effective guess).
+    /// Simulates the sender's solicited budget-evidence answer
+    /// naming AU `rtp_ticks` at `expected`, pairing with a
+    /// placeholder decoded snapshot for that AU (cost/seq filled
+    /// in by the next `observed_cost_at` publish, which replaces
+    /// the placeholder in place): the production path that proves
+    /// a layer (never a bare desired/effective/ask guess, and
+    /// never the click ack). The generation argument is kept for
+    /// call-site readability of the simulated switch; provenance
+    /// deliberately does not read it.
     fn observe_layer(
         ctx: &Ctx,
         kind: TrackKind,
-        generation: u64,
+        _generation: u64,
         rtp_ticks: i64,
         expected: crate::media::encoder::Layer,
     ) {
@@ -3576,12 +3849,23 @@ mod tests {
         };
         let mut focus_state = ctx.focus_state.lock().unwrap();
         assert!(
-            focus_state.note_layer_delivered(generation, kind, identity.clone()),
-            "ack da geração {generation} em {}",
+            focus_state.note_budget_evidence(kind, identity.clone(), expected),
+            "evidência em {}",
             kind.key()
         );
-        focus_state.note_layer_decoded(kind, Some(&identity));
-        assert_eq!(focus_state.observed_layer_of(kind), Some(expected));
+        focus_state.note_decode_snapshot(
+            kind,
+            crate::stats::AuDecodeSnapshot {
+                identity: Some(identity),
+                cost: Duration::ZERO,
+                sample_seq: 0,
+                fps: 0.0,
+            },
+        );
+        assert_eq!(
+            focus_state.proven_snapshot_of(kind).map(|p| p.layer),
+            Some(expected)
+        );
     }
 
     fn drain_focus_sink(sink: &Arc<Mutex<FocusSink>>) -> Vec<String> {
@@ -3821,39 +4105,68 @@ mod tests {
     }
 
     #[test]
-    fn observed_layer_resolves_from_retained_decode_and_ignores_stale_generation() {
+    fn budget_proof_pairs_decode_snapshot_and_evidence_by_exact_au() {
         use crate::media::encoder::Layer;
         let au = |rtp_ticks: i64| crate::stats::AuIdentity {
             session: "sessao-teste".into(),
             key: "tela",
             rtp_ticks,
         };
+        let snap = |rtp_ticks: i64, ms: u64, seq: u64| crate::stats::AuDecodeSnapshot {
+            identity: Some(au(rtp_ticks)),
+            cost: Duration::from_millis(ms),
+            sample_seq: seq,
+            fps: 30.0,
+        };
+        let proven_layer =
+            |f: &SharedFocus| f.proven_snapshot_of(TrackKind::Screen).map(|p| p.layer);
         let mut f = SharedFocus::new();
         let sink = Arc::new(Mutex::new(FocusSink::new("0123456789ab".into())));
         f.register_sink(sink);
-        f.focus(TrackKind::Screen); // geração 1: tela alta pedida
-        assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
-        // O AU alto decodifica antes do ack (RTP ultrapassa SCTP):
-        // fica retido, mas só o ack da geração o identifica.
-        f.note_layer_decoded(TrackKind::Screen, Some(&au(9_000)));
-        assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
-        assert!(f.note_layer_delivered(1, TrackKind::Screen, au(9_000)));
+        f.focus(TrackKind::Screen);
+        assert_eq!(proven_layer(&f), None);
+        // Decode BEFORE evidence (RTP overtakes SCTP): retained,
+        // but a decoded identity alone proves no layer.
+        f.note_decode_snapshot(TrackKind::Screen, snap(9_000, 12, 1));
+        assert_eq!(proven_layer(&f), None);
+        assert!(f.note_budget_evidence(TrackKind::Screen, au(9_000), Layer::Low));
+        let p = f.proven_snapshot_of(TrackKind::Screen).expect("par criado");
+        assert_eq!(p.layer, Layer::Low);
+        assert_eq!(p.decode_ms, 12.0);
+        assert_eq!(p.sample_seq, 1);
+        assert_eq!(p.identity, au(9_000));
+        // Evidence BEFORE decode: retained until its AU decodes;
+        // the previously proven AU still reports meanwhile.
+        assert!(f.note_budget_evidence(TrackKind::Screen, au(9_500), Layer::High));
         assert_eq!(
-            f.observed_layer_of(TrackKind::Screen),
+            proven_layer(&f),
+            Some(Layer::Low),
+            "evidência sem decode ainda não prova"
+        );
+        f.note_decode_snapshot(TrackKind::Screen, snap(9_500, 4, 2));
+        let p = f.proven_snapshot_of(TrackKind::Screen).expect("par criado");
+        assert_eq!(p.layer, Layer::High);
+        assert_eq!(p.decode_ms, 4.0);
+        // An answer naming an AU that never decodes here (lost in
+        // transit) proves nothing new; the next decoded AU stays
+        // unproven until a later answer names IT (renewable, not
+        // wedged): the last proven pair keeps reporting meanwhile.
+        assert!(f.note_budget_evidence(TrackKind::Screen, au(9_800), Layer::Low));
+        f.note_decode_snapshot(TrackKind::Screen, snap(9_900, 6, 3));
+        assert_eq!(
+            proven_layer(&f),
             Some(Layer::High),
-            "decode retido + ack resolvem a camada observada"
+            "decode sem evidência correspondente não prova camada"
         );
-        // Novo clique (geração 2, tela baixa): ack velho não vale.
+        assert!(f.note_budget_evidence(TrackKind::Screen, au(9_900), Layer::Low));
+        assert_eq!(proven_layer(&f), Some(Layer::Low));
+        // A new ask retires provenance: snapshots/evidence from
+        // before it are dropped, and a late decoded AU alone
+        // (no evidence yet) proves nothing.
         f.focus(TrackKind::Webcam);
-        assert!(!f.note_layer_delivered(1, TrackKind::Screen, au(9_000)));
-        f.note_layer_decoded(TrackKind::Screen, Some(&au(9_500)));
-        assert_eq!(
-            f.observed_layer_of(TrackKind::Screen),
-            None,
-            "a transição aposenta a alta confirmada: até ack+decode da baixa a camada é desconhecida, nunca a antiga"
-        );
-        assert!(f.note_layer_delivered(2, TrackKind::Screen, au(9_500)));
-        assert_eq!(f.observed_layer_of(TrackKind::Screen), Some(Layer::Low));
+        assert_eq!(proven_layer(&f), None);
+        f.note_decode_snapshot(TrackKind::Screen, snap(10_100, 5, 4));
+        assert_eq!(proven_layer(&f), None);
     }
 
     #[test]
@@ -4075,14 +4388,17 @@ mod tests {
 
     // ---- R3 (1): evidência aposentada nas transições/sink ----
 
-    /// Alta confirmada, depois o orçamento reduz. A partir daí a
-    /// camada observada é desconhecida até o ack da baixa + o
-    /// frame nomeado decodificarem: baixa barata decodificando
-    /// com ack perdido, ou com ack nomeando um AU que nunca
-    /// decodifica, publica `observed_layer = None` e NUNCA
-    /// promove -- por mais amostras reais frescas que haja.
+    /// Alta comprovada, depois o orçamento reduz. A partir daí
+    /// nenhuma amostra está comprovada até uma evidência
+    /// solicitada nomear um AU efetivamente decodificado: baixa
+    /// barata decodificando sem evidência, ou evidência nomeando
+    /// um AU que nunca decodifica, publica amostra não comprovada
+    /// e NUNCA promove -- por mais amostras reais frescas que
+    /// haja. Mas a perda não trava: a próxima resposta nomeando
+    /// um AU decodificado posterior destrava a recuperação pelo
+    /// caminho honesto.
     #[test]
-    fn reduce_retires_confirmed_high_lost_ack_and_absent_frame_never_promote() {
+    fn reduce_retires_confirmed_high_lost_evidence_au_never_promotes_but_next_answer_recovers() {
         use crate::media::encoder::Layer;
         let mut ctx = ctx_1_4(false);
         ctx.standalone = true;
@@ -4128,46 +4444,42 @@ mod tests {
             drain_focus_sink(&sink),
             ["ifc1 0123456789ab 2 2 tela baixa"]
         );
-        // A alta recém-confirmada aposentou no instante do reduce:
+        // A alta recém-comprovada aposentou no instante do reduce:
         // nada do que decodificar agora pode usar o nome dela.
         assert_eq!(
             ctx.focus_state
                 .lock()
                 .unwrap()
-                .observed_layer_of(TrackKind::Screen),
+                .proven_snapshot_of(TrackKind::Screen),
             None,
             "transição aposenta a prova anterior"
         );
-        // Baixa barata decodifica com amostras reais frescas, mas o
-        // ack da baixa se perdeu: camada desconhecida, prospectivo
-        // na referência (600), nenhum restore, por >2 amostras.
-        for (seq, ticks) in [(2u64, 201i64), (3, 202)] {
-            ctx.focus_state
-                .lock()
-                .unwrap()
-                .note_layer_decoded(TrackKind::Screen, Some(&au(ticks)));
+        // Baixa barata decodifica com amostras reais frescas, mas
+        // nenhuma evidência respondeu (resposta perdida): amostra
+        // não comprovada, prospectivo na referência (600), nenhum
+        // restore, por >2 amostras. (Nenhum ack de clique é
+        // simulado em todo este teste: a recuperação abaixo,
+        // quando acontece, é só pela evidência.)
+        for seq in [2u64, 3] {
             let plan = publish(6.0, 30.0, seq);
             assert_eq!(
                 plan.level,
                 crate::stats::DecodeLevel::FocusReduced,
-                "seq {seq} sem ack"
+                "seq {seq} sem evidência"
             );
             assert!((plan.prospective_total_ms_per_sec - 600.0).abs() < 0.001);
             assert!(apply(&plan));
             assert!(drain_focus_sink(&sink).is_empty(), "seq {seq}: sem restore");
         }
-        // O ack chega nomeando o AU 200, que nunca decodifica
-        // (perdido): ack sozinho não prova camada nenhuma.
+        // A evidência chega nomeando o AU 200, que nunca decodifica
+        // (perdido em trânsito): evidência sem decode não prova
+        // camada nenhuma.
         {
             let mut f = ctx.focus_state.lock().unwrap();
-            assert!(f.note_layer_delivered(2, TrackKind::Screen, au(200)));
-            assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
+            assert!(f.note_budget_evidence(TrackKind::Screen, au(200), Layer::Low));
+            assert_eq!(f.proven_snapshot_of(TrackKind::Screen), None);
         }
-        for (seq, ticks) in [(4u64, 203i64), (5, 204), (6, 205)] {
-            ctx.focus_state
-                .lock()
-                .unwrap()
-                .note_layer_decoded(TrackKind::Screen, Some(&au(ticks)));
+        for seq in [4u64, 5, 6] {
             let plan = publish(6.0, 30.0, seq);
             assert_eq!(
                 plan.level,
@@ -4178,13 +4490,19 @@ mod tests {
             assert!(apply(&plan));
             assert!(drain_focus_sink(&sink).is_empty(), "seq {seq}: sem restore");
         }
-        // O AU nomeado decodifica afinal: só então a baixa está
-        // comprovada, e a recuperação volta a funcionar pelo
-        // caminho honesto (baseline da baixa + melhora sustentada).
+        // A próxima resposta nomeia um AU posterior que de fato
+        // decodificou (identidade do snapshot da seq 6: a primeira
+        // pós-reduce partiu de 3000 e cada publish andou 100): só
+        // então a baixa está comprovada, e a recuperação volta a
+        // funcionar pelo caminho honesto (baseline da baixa +
+        // melhora sustentada) -- a perda anterior não travou nada.
         {
             let mut f = ctx.focus_state.lock().unwrap();
-            f.note_layer_decoded(TrackKind::Screen, Some(&au(200)));
-            assert_eq!(f.observed_layer_of(TrackKind::Screen), Some(Layer::Low));
+            assert!(f.note_budget_evidence(TrackKind::Screen, au(3_300), Layer::Low));
+            assert_eq!(
+                f.proven_snapshot_of(TrackKind::Screen).map(|p| p.layer),
+                Some(Layer::Low)
+            );
         }
         let baseline = publish(6.0, 30.0, 7);
         assert_eq!(baseline.level, crate::stats::DecodeLevel::FocusReduced);
@@ -4198,13 +4516,79 @@ mod tests {
         assert_eq!(drain_focus_sink(&sink), ["ifc1 0123456789ab 3 3 tela alta"]);
     }
 
-    /// Reconexão: o ciclo do sink aposenta a prova da sessão
-    /// anterior. Um ack atrasado da sessão velha (mesma geração
-    /// reofertada, mesmos ticks RTP) não herda prova alguma --
+    /// Reconexão: o ciclo do sink aposenta prova e evidência da
+    /// sessão anterior. Uma evidência atrasada da sessão velha
+    /// (mesmos ticks RTP reutilizados) não herda prova alguma --
     /// e um quadro da sessão nova com os mesmos ticks não casa
-    /// com o ack velho. Só ack+decode da sessão nova resolvem.
+    /// com ela, porque a identidade inclui a sessão. Só
+    /// evidência+decode da sessão nova resolvem; repetir o RTP
+    /// da sessão nova sob a MESMA identidade também não prova
+    /// nada sem evidência nova nomeando aquele AU.
     #[test]
-    fn sink_reconnect_same_rtp_ticks_delayed_ack_inherits_no_proof() {
+    fn interleaved_high_12ms_then_low_never_baselines_on_stale_high() {
+        use crate::media::encoder::Layer;
+        let mut ctx = ctx_1_4(false);
+        ctx.standalone = true;
+        assert!(ctx.claim_standalone_default());
+        let sink = Arc::new(Mutex::new(FocusSink::new("0123456789ab".into())));
+        ctx.focus_state.lock().unwrap().register_sink(sink.clone());
+        assert_eq!(drain_focus_sink(&sink), ["ifc1 0123456789ab 1 1 tela alta"]);
+        let session = ctx.budget.begin_owner_session("w0:");
+        let publish = |decode_ms: f64, fps: f64, seq: u64| {
+            ctx.budget.publish(
+                "w0:",
+                session,
+                vec![observed_cost_at(
+                    &ctx,
+                    TrackKind::Screen,
+                    decode_ms,
+                    fps,
+                    seq,
+                )],
+            )
+        };
+        let apply = |plan: &crate::stats::DecodePlan| {
+            apply_budget_plan(
+                &ctx.budget,
+                &ctx.budget_owner,
+                session,
+                plan,
+                &ctx.tracks,
+                &ctx.focus_state,
+            )
+        };
+        // High comprovada a 12ms/frame: referência 12*60 = 720.
+        observe_layer(&ctx, TrackKind::Screen, 1, 100, Layer::High);
+        let hot = publish(12.0, 60.0, 1);
+        assert_eq!(hot.level, crate::stats::DecodeLevel::FocusReduced);
+        assert!((hot.prospective_total_ms_per_sec - 720.0).abs() < 0.001);
+        assert!(apply(&hot));
+        assert_eq!(
+            drain_focus_sink(&sink),
+            ["ifc1 0123456789ab 2 2 tela baixa"]
+        );
+        // Primeiro Low comprovado (6ms): a baseline nasce DELE,
+        // nunca do custo High de 12ms ainda presente no campo de
+        // último custo medido. Prospectivo segue 720 (6/6), não
+        // 720*(6/12)=360 nem 6ms*30fps como "melhora".
+        observe_layer(&ctx, TrackKind::Screen, 2, 200, Layer::Low);
+        let first_low = publish(6.0, 30.0, 2);
+        assert!((first_low.prospective_total_ms_per_sec - 720.0).abs() < 0.001);
+        assert!(apply(&first_low));
+        assert!(drain_focus_sink(&sink).is_empty());
+        // Low a 4ms: prospectivo 720*(4/6)=480 contra a baseline
+        // de 6ms. Com a baseline errada (12ms stale) seria 240.
+        let better_low = publish(4.0, 30.0, 3);
+        assert!((better_low.prospective_total_ms_per_sec - 480.0).abs() < 0.001);
+        assert!(apply(&better_low));
+        assert!(
+            drain_focus_sink(&sink).is_empty(),
+            "1 amostra melhorada: sem restore"
+        );
+    }
+
+    #[test]
+    fn sink_reconnect_same_rtp_ticks_delayed_evidence_inherits_no_proof() {
         use crate::media::encoder::Layer;
         let au = |session: &str, rtp_ticks: i64| crate::stats::AuIdentity {
             session: session.into(),
@@ -4215,45 +4599,60 @@ mod tests {
         let sink1 = Arc::new(Mutex::new(FocusSink::new("111111111111".into())));
         f.register_sink(sink1.clone());
         f.focus(TrackKind::Screen); // geração 1: tela alta
+        let snap = |identity: crate::stats::AuIdentity, seq: u64| crate::stats::AuDecodeSnapshot {
+            identity: Some(identity),
+            cost: Duration::from_millis(10),
+            sample_seq: seq,
+            fps: 60.0,
+        };
+        let proven = |f: &SharedFocus| f.proven_snapshot_of(TrackKind::Screen);
         let old = au("111111111111", 9_000);
-        f.note_layer_decoded(TrackKind::Screen, Some(&old));
-        assert!(f.note_layer_delivered(1, TrackKind::Screen, old.clone()));
-        assert_eq!(f.observed_layer_of(TrackKind::Screen), Some(Layer::High));
-        // Fim da sessão: prova e ask aposentados com ela.
+        f.note_decode_snapshot(TrackKind::Screen, snap(old.clone(), 1));
+        assert!(f.note_budget_evidence(TrackKind::Screen, old.clone(), Layer::High));
+        assert_eq!(proven(&f).map(|p| p.layer), Some(Layer::High));
+        // Fim da sessão: prova, evidência e snapshots aposentados
+        // com ela.
         f.unregister_sink(&sink1);
-        assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
+        assert_eq!(proven(&f), None);
         assert!(
-            !f.note_layer_delivered(1, TrackKind::Screen, old.clone()),
-            "sem sink vivo nenhum ack resolve camada"
+            !f.note_budget_evidence(TrackKind::Screen, old.clone(), Layer::High),
+            "sem sink vivo nenhuma evidência resolve camada"
         );
-        // Sessão nova reoferta a mesma geração 1 (alta pedida).
+        // Sessão nova (mesma geração reofertada em `focus`).
         let sink2 = Arc::new(Mutex::new(FocusSink::new("222222222222".into())));
         f.register_sink(sink2);
-        assert_eq!(
-            f.observed_layer_of(TrackKind::Screen),
-            None,
-            "reconexão não herda a alta confirmada"
-        );
-        // Ack atrasado da sessão velha: a geração casa com a
-        // reoferta, mas o AU nomeado é da conexão morta -- ack
-        // sozinho (candidatos aposentados) não resolve nada.
-        assert!(f.note_layer_delivered(1, TrackKind::Screen, old));
-        assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
-        // Quadro da sessão nova com os MESMOS ticks RTP: identidade
-        // de sessão diferente do ack velho, não casa com ele.
+        assert_eq!(proven(&f), None, "reconexão não herda a alta comprovada");
+        // Evidência atrasada da sessão velha, com os mesmos ticks:
+        // a identidade inclui a sessão morta, não casa com nada
+        // desta sessão.
+        assert!(f.note_budget_evidence(TrackKind::Screen, old, Layer::High));
+        assert_eq!(proven(&f), None);
+        // Decode da sessão nova com os MESMOS ticks RTP: sessão
+        // diferente da evidência velha, não casa com ela.
         let new_same_ticks = au("222222222222", 9_000);
-        f.note_layer_decoded(TrackKind::Screen, Some(&new_same_ticks));
+        f.note_decode_snapshot(TrackKind::Screen, snap(new_same_ticks.clone(), 2));
         assert_eq!(
-            f.observed_layer_of(TrackKind::Screen),
+            proven(&f),
             None,
-            "mesmo RTP em sessão nova não herda o ack atrasado"
+            "mesmo RTP em sessão nova não herda a evidência atrasada"
         );
-        // Prova genuína da sessão nova (ack + decode dela) resolve.
+        // Prova genuína da sessão nova (evidência + decode dela,
+        // em qualquer ordem) resolve.
         let genuine = au("222222222222", 9_500);
-        assert!(f.note_layer_delivered(1, TrackKind::Screen, genuine.clone()));
-        assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
-        f.note_layer_decoded(TrackKind::Screen, Some(&genuine));
-        assert_eq!(f.observed_layer_of(TrackKind::Screen), Some(Layer::High));
+        assert!(f.note_budget_evidence(TrackKind::Screen, genuine.clone(), Layer::High));
+        assert_eq!(proven(&f), None);
+        f.note_decode_snapshot(TrackKind::Screen, snap(genuine.clone(), 3));
+        assert_eq!(proven(&f).map(|p| p.layer), Some(Layer::High));
+        // Repetir o RTP sob a mesma identidade de sessão, sem
+        // evidência nova nomeando esse AU, também não prova: o
+        // snapshot repetido não é pareado.
+        let retained_valid = proven(&f).expect("prova genuína");
+        f.note_decode_snapshot(TrackKind::Screen, snap(au("222222222222", 9_000), 4));
+        assert_eq!(
+            proven(&f).map(|p| (p.layer, p.sample_seq)),
+            Some((retained_valid.layer, 3)),
+            "decode repetido sem evidência nova não prova nada novo"
+        );
     }
 
     #[test]

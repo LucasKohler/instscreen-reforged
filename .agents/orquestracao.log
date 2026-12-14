@@ -60,3 +60,4 @@
 2026-12-14 | Revisão R3 mídia 2.1 e 2.2 | revisão | ok (git diff 97673c8...61a936a) | - | 3 | agy ctx_6a329379c9ab | Codex
 2026-12-14 | 2.2 — R3 orçamento de decode | aceita | ok (just verify Windows/Linux, just clippy-windows, OpenSpec strict) | - | 1 | pi ctx_14458389da87 | Codex
 2026-12-14 | Revisão R4 mídia 2.2 | revisão | ok (git diff 826aabb...aa1a187) | - | 4 | agy ctx_be5b6af7a5a7 | Codex
+2026-12-14 | 2.2 — R4 proveniência do orçamento de decode | aceita | ok (just verify Windows/Linux, just clippy-windows, OpenSpec strict) | - | 1 | pi ctx_7720ad3ddccf | Codex

@@ -858,6 +858,12 @@ fn apply_decode_pressure(
 pub(crate) const FOCUS_REQUEST_WIRE_PREFIX: &str = "ifc1";
 pub(crate) const FOCUS_CLASS_WIRE_PREFIX: &str = "ifa1";
 pub(crate) const FOCUS_DELIVERED_WIRE_PREFIX: &str = "ifd1";
+/// Budget-evidence query (viewer -> sender) and its answer
+/// (sender -> viewer): a solicitable, renewable proof of the
+/// layer of the last AU actually written per track, independent
+/// of the click ack above (see `BudgetQueryMsg`).
+pub(crate) const BUDGET_QUERY_WIRE_PREFIX: &str = "ifq1";
+pub(crate) const BUDGET_EVIDENCE_WIRE_PREFIX: &str = "ife1";
 /// Hard bound on one focus-protocol message (all forms are short).
 pub(crate) const FOCUS_MAX_MESSAGE: usize = 96;
 
@@ -1070,6 +1076,168 @@ pub(crate) fn parse_focus_delivered(data: &[u8], binary: bool) -> Option<FocusDe
         layer,
         rtp_ticks,
     })
+}
+
+/// One validated budget-evidence query from a viewer: ask, for
+/// this track, which layer + RTP identity the most recently
+/// WRITTEN AU carried. Wire form:
+/// `ifq1 <session> <seq> <tela|webcam>`.
+///
+/// Contract (the smallest addition that makes budget proofs
+/// renewable): queries ride the existing optional control
+/// channel at the viewer's publish cadence (~1 Hz per published
+/// track -- two short texts per second per viewer at most, and
+/// only while a watch is publishing), carry their own strictly
+/// advancing seq space, and are answered at most once per query
+/// from the sender's last-written slot. No per-packet metadata:
+/// the RTCP/RTP media path is untouched, and an old sender simply
+/// ignores the unknown prefix (and an old viewer never queries,
+/// so never receives evidence). Scope is this peer connection
+/// only, exactly like the pressure and focus messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BudgetQueryMsg {
+    pub session: String,
+    pub seq: u64,
+    pub track: Track,
+}
+
+pub(crate) fn format_budget_query(session: &str, seq: u64, track: Track) -> String {
+    format!(
+        "{BUDGET_QUERY_WIRE_PREFIX} {session} {seq} {}",
+        track.name()
+    )
+}
+
+pub(crate) fn parse_budget_query(data: &[u8], binary: bool) -> Option<BudgetQueryMsg> {
+    if binary || data.is_empty() || data.len() > FOCUS_MAX_MESSAGE {
+        return None;
+    }
+    let text = std::str::from_utf8(data).ok()?;
+    let mut parts = text.split(' ');
+    if parts.next()? != BUDGET_QUERY_WIRE_PREFIX {
+        return None;
+    }
+    let session = parse_focus_session(parts.next()?)?.to_string();
+    let seq = parse_focus_num(parts.next()?)?;
+    let track = track_from_name(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(BudgetQueryMsg {
+        session,
+        seq,
+        track,
+    })
+}
+
+/// Budget evidence answer: the exact AU just named by a query --
+/// its REAL layer (the `au_layer` carried on the sender `Msg`
+/// when it was written, whatever caused the switch: explicit
+/// ask, TWCC, decode pressure) and the raw RTP timestamp
+/// actually transmitted for it on this peer. Wire form:
+/// `ife1 <session> <seq> <track> <layer> <rtp_ticks>` where
+/// `seq` echoes the query being answered (ordering/dedupe on
+/// the viewer is by the AU identity itself; a stale answer can
+/// only ever pair with the snapshot of the AU it names).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BudgetEvidenceMsg {
+    pub session: String,
+    pub seq: u64,
+    pub track: Track,
+    pub layer: Layer,
+    pub rtp_ticks: i64,
+}
+
+pub(crate) fn format_budget_evidence(msg: &BudgetEvidenceMsg) -> String {
+    format!(
+        "{BUDGET_EVIDENCE_WIRE_PREFIX} {} {} {} {} {}",
+        msg.session,
+        msg.seq,
+        msg.track.name(),
+        msg.layer.name(),
+        msg.rtp_ticks
+    )
+}
+
+pub(crate) fn parse_budget_evidence(data: &[u8], binary: bool) -> Option<BudgetEvidenceMsg> {
+    if binary || data.is_empty() || data.len() > FOCUS_MAX_MESSAGE {
+        return None;
+    }
+    let text = std::str::from_utf8(data).ok()?;
+    let mut parts = text.split(' ');
+    if parts.next()? != BUDGET_EVIDENCE_WIRE_PREFIX {
+        return None;
+    }
+    let session = parse_focus_session(parts.next()?)?.to_string();
+    let seq = parse_focus_num(parts.next()?)?;
+    let track = track_from_name(parts.next()?)?;
+    let layer = layer_from_name(parts.next()?)?;
+    let rtp_ticks = parse_focus_ticks(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(BudgetEvidenceMsg {
+        session,
+        seq,
+        track,
+        layer,
+        rtp_ticks,
+    })
+}
+
+/// Per-peer dedupe/binding for budget queries (same discipline
+/// as [`FocusReceiver`], its own sequence space shared by both
+/// tracks' queries from the one viewer sink): first accepted
+/// message binds the session; only strictly advancing `seq`
+/// applies. Answers are generated in query order, at most one
+/// pending query per track (a newer query replaces the older).
+#[derive(Debug, Default)]
+struct BudgetReceiver {
+    session: Option<String>,
+    last_seq: u64,
+}
+
+impl BudgetReceiver {
+    fn accept(&mut self, msg: &BudgetQueryMsg) -> bool {
+        if let Some(session) = &self.session {
+            if session != &msg.session {
+                return false;
+            }
+        } else {
+            self.session = Some(msg.session.clone());
+        }
+        if msg.seq <= self.last_seq {
+            return false;
+        }
+        self.last_seq = msg.seq;
+        true
+    }
+}
+
+/// Answers one pending budget query from the track's
+/// last-written slot (`(real Msg layer, actually-written RTP
+/// identity)`), clearing the slot. With nothing written yet the
+/// query stays pending (bounded: one per track) and a later
+/// flush answers it with the first AU written after it -- still
+/// a solicited proof, just naming a newer AU. This is the
+/// renewable half of the contract: losing the proof AU (or its
+/// answer) in transit blocks nothing, because the viewer's next
+/// query gets a fresh answer naming a newer written AU.
+pub(crate) fn budget_evidence_answer(
+    pending: &mut Option<BudgetQueryMsg>,
+    last_written: Option<(Layer, i64)>,
+) -> Option<String> {
+    let query = pending.as_ref()?;
+    let (layer, rtp_ticks) = last_written?;
+    let msg = BudgetEvidenceMsg {
+        session: query.session.clone(),
+        seq: query.seq,
+        track: query.track,
+        layer,
+        rtp_ticks,
+    };
+    *pending = None;
+    Some(format_budget_evidence(&msg))
 }
 
 /// Per-peer dedupe/binding for focus requests on one peer connection
@@ -5383,6 +5551,18 @@ fn run_peer(
     let mut focus_out: Vec<String> = Vec::new();
     let mut focus_screen_pending: Option<FocusSenderPending> = None;
     let mut focus_webcam_pending: Option<FocusSenderPending> = None;
+    // Budget-evidence queries (R4): own receiver/seq space, one
+    // pending query per track (newest replaces), answered after
+    // the media batch from the last-written slot below -- the
+    // real `Msg` layer + guard-stamped RTP of the newest AU
+    // actually written to this peer, whatever switch (explicit,
+    // TWCC, decode pressure) put it there.
+    let mut budget_receiver = BudgetReceiver::default();
+    let mut budget_out: Vec<String> = Vec::new();
+    let mut screen_budget_query: Option<BudgetQueryMsg> = None;
+    let mut webcam_budget_query: Option<BudgetQueryMsg> = None;
+    let mut screen_last_written: Option<(Layer, i64)> = None;
+    let mut webcam_last_written: Option<(Layer, i64)> = None;
     // Shared raw RTP timestamp guards (2.2): stamped on every AU
     // actually written to this peer, per track, so a focus ack
     // names the exact AU by the timestamp transmitted for it --
@@ -5731,6 +5911,22 @@ fn run_peer(
                                             request_webcam_layer(layer);
                                         }
                                     }
+                                }
+                            }
+                            continue;
+                        }
+                        // Budget-evidence query: solicited proof of
+                        // the last written AU's real layer (never
+                        // fed to any selector, never completing a
+                        // click -- answering it is deferred to the
+                        // post-batch flush, from the last-written
+                        // slot, so the answer names an AU this peer
+                        // loop has actually written).
+                        if let Some(msg) = parse_budget_query(&d.data, d.binary) {
+                            if budget_receiver.accept(&msg) {
+                                match msg.track {
+                                    Track::Screen => screen_budget_query = Some(msg),
+                                    Track::Webcam => webcam_budget_query = Some(msg),
                                 }
                             }
                             continue;
@@ -6158,6 +6354,14 @@ fn run_peer(
                                     rtp,
                                     data,
                                 )?;
+                                // Budget-evidence source: this AU
+                                // was just written -- remember its
+                                // REAL layer (carried on the `Msg`)
+                                // and the RTP identity transmitted
+                                // for it, for the next solicited
+                                // answer (explicit, TWCC and
+                                // pressure-driven writes alike).
+                                screen_last_written = Some((au_layer, rtp_ticks));
                                 if keyframe {
                                     sent_keyframe = true;
                                     // Cohort fulfillment delivered to
@@ -6283,6 +6487,9 @@ fn run_peer(
                                     rtp,
                                     data,
                                 )?;
+                                // Webcam twin of the budget-evidence
+                                // source above.
+                                webcam_last_written = Some((au_layer, rtp_ticks));
                                 if keyframe {
                                     webcam_sent_keyframe = true;
                                     webcam_recovery.anchor(started.elapsed().as_millis() as u64);
@@ -6382,6 +6589,32 @@ fn run_peer(
                 }
             } else {
                 focus_out.clear();
+            }
+        }
+        // Budget-evidence answers: generated HERE, after the media
+        // batch, from the last-written slots -- so an answer always
+        // names an AU this loop actually wrote (including writes
+        // from this batch), at its real `Msg` layer. Unanswered
+        // queries (nothing written yet) stay pending, bounded at
+        // one per track; a closed/absent channel drops answers
+        // exactly like focus acks (the next query renews proof).
+        if let Some(answer) = budget_evidence_answer(&mut screen_budget_query, screen_last_written)
+        {
+            budget_out.push(answer);
+        }
+        if let Some(answer) = budget_evidence_answer(&mut webcam_budget_query, webcam_last_written)
+        {
+            budget_out.push(answer);
+        }
+        if !budget_out.is_empty() {
+            if let Some(cid) = pressure_channel
+                && let Some(mut ch) = rtc.channel(cid)
+            {
+                for msg in budget_out.drain(..) {
+                    let _ = ch.write(false, msg.as_bytes());
+                }
+            } else {
+                budget_out.clear();
             }
         }
         if sent_mark.0.elapsed() >= Duration::from_secs(1) {
@@ -10284,6 +10517,108 @@ mod tests {
     }
 
     #[test]
+    fn budget_query_wire_roundtrips_and_rejects_malformed() {
+        let text = format_budget_query("0123456789ab", 7, Track::Webcam);
+        assert_eq!(text, "ifq1 0123456789ab 7 webcam");
+        assert_eq!(
+            parse_budget_query(text.as_bytes(), false),
+            Some(BudgetQueryMsg {
+                session: "0123456789ab".into(),
+                seq: 7,
+                track: Track::Webcam,
+            })
+        );
+        assert_eq!(parse_budget_query(text.as_bytes(), true), None, "binário");
+        for bad in [
+            "ifq1 0123456789ab 7",
+            "ifq1 0123456789ab 7 webcam extra",
+            "ifq1 0123 7 webcam",
+            "ifq1 0123456789ab -1 webcam",
+            "ifq1 0123456789ab 7 media",
+            "ife1 0123456789ab 7 webcam",
+            "",
+        ] {
+            assert_eq!(
+                parse_budget_query(bad.as_bytes(), false),
+                None,
+                "rejeita {bad:?}"
+            );
+        }
+        // Sessão/seq binds no receiver: estranha ou repetida/atrasada
+        // nunca aplica; a outra faixa consome o mesmo espaço de seq.
+        let mut rx = BudgetReceiver::default();
+        let q = |session: &str, seq: u64, track: Track| BudgetQueryMsg {
+            session: session.into(),
+            seq,
+            track,
+        };
+        assert!(rx.accept(&q("0123456789ab", 1, Track::Screen)));
+        assert!(
+            !rx.accept(&q("0123456789ab", 1, Track::Screen)),
+            "seq repetido"
+        );
+        assert!(
+            !rx.accept(&q("0123456789ab", 0, Track::Webcam)),
+            "seq atrasado"
+        );
+        assert!(
+            !rx.accept(&q("999999999999", 9, Track::Screen)),
+            "sessão estranha"
+        );
+        assert!(rx.accept(&q("0123456789ab", 2, Track::Webcam)));
+    }
+
+    #[test]
+    fn budget_evidence_wire_roundtrips_and_answers_from_last_written() {
+        let msg = BudgetEvidenceMsg {
+            session: "0123456789ab".into(),
+            seq: 3,
+            track: Track::Screen,
+            layer: Layer::Low,
+            rtp_ticks: 1_499,
+        };
+        let text = format_budget_evidence(&msg);
+        assert_eq!(text, "ife1 0123456789ab 3 tela baixa 1499");
+        assert_eq!(parse_budget_evidence(text.as_bytes(), false), Some(msg));
+        assert_eq!(parse_budget_evidence(text.as_bytes(), true), None);
+        for bad in [
+            "ife1 0123456789ab 3 tela baixa",
+            "ife1 0123456789ab 3 tela baixa 1499 extra",
+            "ife1 0123456789ab 3 tela baixa -1499",
+            "ife1 0123456789ab 3 tela media -1499",
+            "ife1 0123456789ab 3 tela baixa abc",
+            "ifq1 0123456789ab 3 tela baixa 1499",
+        ] {
+            assert_eq!(
+                parse_budget_evidence(bad.as_bytes(), false),
+                None,
+                "rejeita {bad:?}"
+            );
+        }
+        // Sem AU escrito a consulta fica pendente (bounded, uma por
+        // faixa); escrito o primeiro AU, o flush responde nomeando
+        // camada real + RTP dele e libera o slot.
+        let query = BudgetQueryMsg {
+            session: "0123456789ab".into(),
+            seq: 4,
+            track: Track::Screen,
+        };
+        let mut pending = Some(query.clone());
+        assert_eq!(budget_evidence_answer(&mut pending, None), None);
+        assert_eq!(pending, Some(query));
+        let answer = budget_evidence_answer(&mut pending, Some((Layer::High, 9_000)));
+        assert_eq!(
+            answer.as_deref(),
+            Some("ife1 0123456789ab 4 tela alta 9000")
+        );
+        assert_eq!(pending, None);
+        assert_eq!(
+            budget_evidence_answer(&mut pending, Some((Layer::Low, 9_500))),
+            None
+        );
+    }
+
+    #[test]
     fn focus_receiver_binds_session_and_needs_fresh_seq() {
         let mut recv = FocusReceiver::default();
         let msg = |session: &str, seq: u64| FocusRequestMsg {
@@ -13808,12 +14143,17 @@ mod tests {
         unknown_mid: Option<Mid>,
         viewer_connected: bool,
         received: Vec<(Mid, Vec<u8>)>,
+        received_time: Vec<(Mid, i64)>,
+        control_cid: Option<str0m::channel::ChannelId>,
+        control_open: bool,
+        control_data: Vec<String>,
+        layer_sel: Arc<Mutex<LayerSelector>>,
         next_t: i64,
         peer_thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl MediaAddedLoopback {
-        fn new(video_sections: usize, legacy_empty_assignment: bool) -> Self {
+        fn new(video_sections: usize, legacy_empty_assignment: bool, with_channel: bool) -> Self {
             let host_sock = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).unwrap());
             let viewer_sock = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).unwrap());
             viewer_sock.set_nonblocking(true).unwrap();
@@ -13833,6 +14173,8 @@ mod tests {
                 ));
             }
             vapi.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+            let control_cid =
+                with_channel.then(|| vapi.add_channel(DECODE_PRESSURE_CHANNEL_LABEL.into()));
             let (offer, pending) = vapi.apply().expect("viewer offer");
             // A atribuição que `Hub::accept_offer` derivaria desta
             // oferta real (parse + atribuição de produção), salvo no
@@ -13901,6 +14243,7 @@ mod tests {
             })
             .expect("udp readers");
             let hub_weak = Arc::downgrade(&hub);
+            let harness_layer_sel = layer_sel.clone();
             let qpc = hub.qpc;
             let peer_thread = std::thread::Builder::new()
                 .name("instscreen-test-peer".into())
@@ -13935,6 +14278,11 @@ mod tests {
                 unknown_mid: video_mids.get(2).copied(),
                 viewer_connected: false,
                 received: Vec::new(),
+                received_time: Vec::new(),
+                control_cid,
+                control_open: false,
+                control_data: Vec::new(),
+                layer_sel: harness_layer_sel,
                 next_t: qpc_now_100ns(),
                 peer_thread: Some(peer_thread),
             }
@@ -13951,6 +14299,10 @@ mod tests {
         }
 
         fn send_au(&mut self, track: Track) {
+            self.send_au_layer(track, Layer::High);
+        }
+
+        fn send_au_layer(&mut self, track: Track, layer: Layer) {
             let t = self.next_t;
             self.next_t += 166_667; // ~60 fps em unidades de 100 ns
             let tag = match track {
@@ -13958,7 +14310,38 @@ mod tests {
                 Track::Webcam => 0x52,
             };
             self.hub
-                .send_video_track(track, au_bytes(tag, true), t, true, Layer::High, 1);
+                .send_video_track(track, au_bytes(tag, true), t, true, layer, 1);
+        }
+
+        fn wait_until(&mut self, timeout: Duration, mut done: impl FnMut(&Self) -> bool) -> bool {
+            let deadline = Instant::now() + timeout;
+            loop {
+                self.pump_viewer();
+                if done(self) {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return done(self);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn write_control(&mut self, text: &str) -> bool {
+            let Some(cid) = self.control_cid else {
+                return false;
+            };
+            match self.viewer.channel(cid) {
+                Some(mut ch) => ch.write(false, text.as_bytes()).unwrap_or(false),
+                None => false,
+            }
+        }
+
+        fn evidences(&self) -> Vec<BudgetEvidenceMsg> {
+            self.control_data
+                .iter()
+                .filter_map(|t| parse_budget_evidence(t.as_bytes(), false))
+                .collect()
         }
 
         /// Reenvia AUs decodificáveis da faixa (como um encoder a
@@ -14042,7 +14425,20 @@ mod tests {
         fn on_viewer_event(&mut self, e: Event) {
             match e {
                 Event::Connected => self.viewer_connected = true,
-                Event::MediaData(d) => self.received.push((d.mid, d.data.to_vec())),
+                Event::MediaData(d) => {
+                    self.received.push((d.mid, d.data.to_vec()));
+                    self.received_time.push((d.mid, d.time.numer() as i64));
+                }
+                Event::ChannelOpen(id, _) if Some(id) == self.control_cid => {
+                    self.control_open = true;
+                }
+                Event::ChannelData(d) if Some(d.id) == self.control_cid => {
+                    if !d.binary
+                        && let Ok(text) = std::str::from_utf8(&d.data)
+                    {
+                        self.control_data.push(text.to_string());
+                    }
+                }
                 _ => {}
             }
         }
@@ -14067,7 +14463,7 @@ mod tests {
     /// é a tela.
     #[test]
     fn hub_assigned_screen_and_webcam_mids_reach_viewer_loopback() {
-        let mut assigned = MediaAddedLoopback::new(3, false);
+        let mut assigned = MediaAddedLoopback::new(3, false, false);
         let unknown = assigned.unknown_mid.expect("terceira seção");
         assert!(
             assigned.wait_for_au(Track::Screen),
@@ -14088,7 +14484,7 @@ mod tests {
         );
         assigned.close();
 
-        let mut legacy = MediaAddedLoopback::new(1, true);
+        let mut legacy = MediaAddedLoopback::new(1, true, false);
         assert!(
             legacy.wait_for_au(Track::Screen),
             "fallback legado (mapa vazio) perdeu a tela (recebidos: {:?}, conectado: {})",
@@ -14096,6 +14492,92 @@ mod tests {
             legacy.viewer_connected
         );
         legacy.close();
+    }
+
+    /// R4: a evidência de orçamento atravessa SCTP real de loopback
+    /// e nomeia o último AU ESCRITO pelo `run_peer` de produção --
+    /// camada real carregada no `Msg` (aqui: hub passando a enviar
+    /// a baixa, como TWCC/pressão fariam) e o timestamp RTP
+    /// efetivamente transmitido (presente entre os tempos
+    /// recebidos pelo viewer naquela faixa). Uma segunda consulta
+    /// renova a prova nomeando um AU mais novo; nenhuma mensagem
+    /// de clique (`ifc1`/`ifa1`/`ifd1`) trafega neste caminho.
+    #[test]
+    fn budget_evidence_travels_real_sctp_loopback_from_last_written_au() {
+        let mut lb = MediaAddedLoopback::new(2, false, true);
+        assert!(
+            lb.wait_until(Duration::from_secs(15), |lb| lb.control_open
+                && lb.viewer_connected),
+            "canal de controle não abriu em loopback (aberto: {}, conectado: {})",
+            lb.control_open,
+            lb.viewer_connected
+        );
+        assert!(lb.wait_for_au(Track::Screen), "AU de tela nunca chegou");
+        // Consulta 1: resposta nomeia um AU alto escrito, com o
+        // RTP transmitido dele.
+        assert!(lb.write_control(&format_budget_query("5e5510000001", 1, Track::Screen)));
+        assert!(
+            lb.wait_until(Duration::from_secs(15), |lb| {
+                lb.evidences().iter().any(|e| {
+                    e.track == Track::Screen
+                        && e.layer == Layer::High
+                        && lb
+                            .received_time
+                            .iter()
+                            .any(|(m, t)| *m == lb.screen_mid && *t == e.rtp_ticks)
+                })
+            }),
+            "evidência alta com RTP transmitido nunca chegou: {:?}",
+            lb.control_data
+        );
+        let first = lb
+            .evidences()
+            .into_iter()
+            .find(|e| e.track == Track::Screen && e.layer == Layer::High)
+            .expect("evidência alta");
+        assert_eq!(first.session, "5e5510000001");
+        assert_eq!(first.seq, 1);
+        // Troca real da camada escrita, dirigida pela pressão de
+        // decode como em produção (o seletor do peer despromove;
+        // o hub passa a admitir o decodificável da baixa; o
+        // `run_peer` o escreve com a camada do `Msg`): a próxima
+        // consulta é respondida com a baixa de um AU novo.
+        lb.layer_sel
+            .lock()
+            .unwrap()
+            .set_decode_pressure(true, 1_000);
+        for _ in 0..3 {
+            lb.send_au_layer(Track::Screen, Layer::Low);
+            lb.pump_for(Duration::from_millis(60));
+        }
+        assert!(lb.write_control(&format_budget_query("5e5510000001", 2, Track::Screen)));
+        assert!(
+            lb.wait_until(Duration::from_secs(15), |lb| {
+                lb.evidences().iter().any(|e| {
+                    e.seq == 2
+                        && e.layer == Layer::Low
+                        && e.rtp_ticks != first.rtp_ticks
+                        && lb
+                            .received_time
+                            .iter()
+                            .any(|(m, t)| *m == lb.screen_mid && *t == e.rtp_ticks)
+                })
+            }),
+            "evidência baixa renovada nunca chegou: {:?}",
+            lb.control_data
+        );
+        // O ack de clique permanece intocado: nada de
+        // ifc1/ifa1/ifd1 neste caminho (nem asks foram feitos).
+        assert!(
+            lb.control_data
+                .iter()
+                .all(|t| !t.starts_with(FOCUS_DELIVERED_WIRE_PREFIX)
+                    && !t.starts_with(FOCUS_CLASS_WIRE_PREFIX)
+                    && !t.starts_with(FOCUS_REQUEST_WIRE_PREFIX)),
+            "canal de clique contaminado: {:?}",
+            lb.control_data
+        );
+        lb.close();
     }
 
     /// Compatibilidade do canal de pressão (1.4): o espectador nativo

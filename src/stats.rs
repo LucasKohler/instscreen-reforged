@@ -491,6 +491,76 @@ pub(crate) struct AuIdentity {
     pub rtp_ticks: i64,
 }
 
+/// One decode-cost observation bound to the exact AU that was
+/// decoded to measure it, produced by the decode loop in the same
+/// iteration that delivered that AU's picture (never assembled at
+/// publish time from independent latest-cost/latest-layer reads,
+/// which could name different frames). `identity` is `None` only
+/// on paths without RTP identity (local preview): such a sample
+/// can feed decode pressure but can never become budget proof.
+/// `fps` is the decode loop's segment-local estimate at that AU
+/// (media-timeline spacing of recent AUs of this track/session,
+/// reset on a segment/size change), so a cost-per-second derived
+/// from this snapshot never inherits another layer's or session's
+/// rate. `sample_seq` is the decoder's lifetime valid-sample
+/// counter at that AU (only advances on a real valid sample).
+#[derive(Clone, Debug)]
+pub(crate) struct AuDecodeSnapshot {
+    pub identity: Option<AuIdentity>,
+    pub cost: Duration,
+    pub sample_seq: u64,
+    pub fps: f64,
+}
+
+/// Full identity of one counted sample for freshness/baseline
+/// comparisons: session token + decoder sample counter + raw RTP
+/// ticks. A reconnected session legitimately repeats both the
+/// counter (a fresh decoder restarts it) and the raw ticks (a
+/// fresh sender clock starts over), so neither alone can tell a
+/// new session's sample from the old session's -- the triple can.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SampleKey {
+    pub session: std::sync::Arc<str>,
+    pub seq: u64,
+    pub rtp_ticks: i64,
+}
+
+/// A decode sample the SENDER has proven belongs to one layer:
+/// the budget evidence named this exact AU identity (session +
+/// track + raw RTP ticks actually written), and the snapshot
+/// above was produced by decoding that same AU. Cost and fps are
+/// that snapshot's own -- never the latest publish-time cost
+/// paired with a layer resolved for some other frame, and never
+/// a layer inferred from the last explicit ask, the desired
+/// layer or a settled label. Autonomous sender changes (TWCC
+/// demotion/promotion, decode pressure) reach this proof through
+/// the same evidence, keyed on the layer of the AU actually
+/// written (carried on the sender's `Msg`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProvenAuSample {
+    pub identity: AuIdentity,
+    pub layer: crate::media::encoder::Layer,
+    pub decode_ms: f64,
+    pub fps: f64,
+    pub sample_seq: u64,
+}
+
+impl ProvenAuSample {
+    pub(crate) fn sample_key(&self) -> SampleKey {
+        SampleKey {
+            session: self.identity.session.clone(),
+            seq: self.sample_seq,
+            rtp_ticks: self.identity.rtp_ticks,
+        }
+    }
+
+    /// Cost per wall second from THIS snapshot's own cost and fps
+    /// (the same AU both numbers were measured on).
+    pub(crate) fn cost_per_sec(&self) -> f64 {
+        (self.decode_ms.max(0.0) * self.fps.max(0.0)).min(f64::MAX / 2.0)
+    }
+}
+
 /// One completed focus measurement: click (`begin`) to the decoded
 /// instant of the exact AU the sender confirmed delivered (see
 /// [`FocusLatencyTracker`]). The latency is stamped at that AU's
@@ -734,23 +804,29 @@ pub(crate) enum DecodeLevel {
 
 /// One track's current decode cost for [`DecodeBudgetTracker`]:
 /// `key` identifies the track, `is_focus` marks the (single)
-/// protected track, `decode_ms` is the latest measured decode cost
-/// per decoded frame in milliseconds (`0.0` = no valid sample yet).
+/// protected track. `decode_ms`/`fps` are the LATEST decoded
+/// snapshot's per-frame cost and window fps (the measured load
+/// used to shed thumbnails; `0.0` = no valid sample yet) -- they
+/// carry no layer claim by themselves.
 ///
-/// `observed_layer` is the layer of the picture that sample was
-/// actually decoded from (`None` when no sender-confirmed +
-/// decoded AU has identified it), and `sample_seq` is the
-/// decoder's decoded-frame counter at sample time: it only
-/// advances when a frame was really decoded, so re-publishing a
-/// stale `decode_latest` never counts as fresh evidence.
+/// `proven` is the newest snapshot the sender has proven belongs
+/// to a layer (a budget-evidence answer naming that exact AU,
+/// paired with the snapshot produced by decoding it; see
+/// [`ProvenAuSample`]). ALL recovery testimony -- the recorded
+/// high reference, the same-layer baseline and every fresh-sample
+/// credit in `FocusReduced` -- is read exclusively from `proven`:
+/// an unproven (`None`) sample still counts its measured load
+/// toward the total, but it never establishes a baseline and
+/// never credits an improvement. Layer is never derived from
+/// resolution/fps either: modes of the two layers may coincide,
+/// so only the sender's written-AU evidence labels a sample.
 #[derive(Clone, Debug)]
 pub(crate) struct TrackCost {
     pub key: String,
     pub is_focus: bool,
     pub decode_ms: f64,
     pub fps: f64,
-    pub observed_layer: Option<crate::media::encoder::Layer>,
-    pub sample_seq: u64,
+    pub proven: Option<ProvenAuSample>,
 }
 
 /// The degradation plan computed for this evaluation.
@@ -811,7 +887,7 @@ const DECODE_RECOVERY_EVALUATIONS: u32 = 2;
 struct FocusHighRef {
     key: String,
     entry_cost_per_sec: f64,
-    entry_sample_seq: Option<u64>,
+    entry_sample: Option<SampleKey>,
 }
 
 #[derive(Default)]
@@ -819,8 +895,7 @@ struct FocusAgg {
     key: Option<String>,
     cost: f64,
     decode_ms: f64,
-    observed_layer: Option<crate::media::encoder::Layer>,
-    sample_seq: Option<u64>,
+    proven: Option<ProvenAuSample>,
 }
 
 #[derive(Debug)]
@@ -835,11 +910,17 @@ pub(crate) struct DecodeBudgetTracker {
     /// same-layer baseline improvements are measured against;
     /// it never moves down, so the reduction's own first cheap
     /// samples cannot become their own evidence of improvement).
-    low_baseline_decode_ms: Option<f64>,
-    /// `sample_seq` of the last fresh focus sample counted toward
-    /// FocusReduced recovery (repeated publishes of one stale
-    /// sample count once, never as sustained evidence).
-    recovery_sample_seq: Option<u64>,
+    /// The whole proven sample is kept (identity + fps too): the
+    /// baseline is only comparable to a later sample of the SAME
+    /// session and layer, and a new session's first low sample
+    /// must re-establish it instead of inheriting this one.
+    low_baseline: Option<ProvenAuSample>,
+    /// Identity of the last fresh proven focus sample counted
+    /// toward FocusReduced recovery (repeated publishes of one
+    /// stale sample count once, never as sustained evidence;
+    /// the session inside the key stops a restarted decoder
+    /// counter / repeated raw RTP ticks from looking fresh).
+    recovery_sample: Option<SampleKey>,
     /// Explicit visual focus key this tracker is bound to (the
     /// room selection, set authoritatively by the shared budget
     /// or derived from a present focus entry by `evaluate`).
@@ -866,8 +947,8 @@ impl DecodeBudgetTracker {
             level: DecodeLevel::Normal,
             recovery_streak: 0,
             focus_ref: None,
-            low_baseline_decode_ms: None,
-            recovery_sample_seq: None,
+            low_baseline: None,
+            recovery_sample: None,
             bound_focus_key: None,
             bound_focus_known: false,
         }
@@ -903,8 +984,43 @@ impl DecodeBudgetTracker {
 
     fn clear_focus_prospective(&mut self) {
         self.focus_ref = None;
-        self.low_baseline_decode_ms = None;
-        self.recovery_sample_seq = None;
+        self.low_baseline = None;
+        self.recovery_sample = None;
+    }
+
+    /// Invalidates every piece of per-sample testimony while
+    /// KEEPING the recorded high reference (its cost per second
+    /// is the prospective yardstick for the same visual focus):
+    /// recovery streak, counted sample, same-layer baseline and
+    /// the reference's entry-sample identity all die at once.
+    /// Called the moment the focus owner's session ends -- even
+    /// if no publish happens during the absence -- so a reconnect
+    /// can never inherit a streak earned on the dead session's
+    /// samples, replay a baseline measured under its costs, or
+    /// mistake its restarted sample counter / repeated raw RTP
+    /// ticks for fresh evidence. Recovery must be re-earned with
+    /// proven samples of the new session.
+    pub(crate) fn invalidate_sample_testimony(&mut self) {
+        self.recovery_streak = 0;
+        self.low_baseline = None;
+        self.recovery_sample = None;
+        if let Some(reference) = &mut self.focus_ref {
+            reference.entry_sample = None;
+        }
+    }
+
+    /// Session-cycle invalidation scoped to the reduced focus:
+    /// only a reference belonging to `owner` loses its sample
+    /// testimony when that owner's session ends (another owner's
+    /// session cycle cannot touch a focus it does not own).
+    pub(crate) fn invalidate_sample_testimony_for_owner(&mut self, owner: &str) {
+        if self
+            .focus_ref
+            .as_ref()
+            .is_some_and(|r| r.key.starts_with(owner))
+        {
+            self.invalidate_sample_testimony();
+        }
     }
 
     /// Drops the prospective record of a focus whose owner retired
@@ -948,22 +1064,18 @@ impl DecodeBudgetTracker {
     }
 
     /// Aggregate of the (single) focused entry: its key, measured
-    /// cost, per-frame cost and observed-layer/sample identity.
-    /// With no focus entry the cost is 0 and identity is `None`;
-    /// multiple focus entries (never in production) only keep an
-    /// observed layer when they all agree.
+    /// cost, per-frame cost and proven sample. With no focus entry
+    /// the cost is 0 and the proven sample is `None`; multiple
+    /// focus entries (never in production) only keep a proven
+    /// sample when they all carry the identical one.
     fn focus_agg(tracks: &[TrackCost]) -> FocusAgg {
         let mut agg = FocusAgg::default();
         for t in tracks.iter().filter(|t| t.is_focus) {
             if agg.key.is_none() {
                 agg.key = Some(t.key.clone());
-                agg.observed_layer = t.observed_layer;
-                agg.sample_seq = Some(t.sample_seq);
-            } else {
-                if agg.observed_layer != t.observed_layer {
-                    agg.observed_layer = None;
-                }
-                agg.sample_seq = Some(agg.sample_seq.unwrap_or(0).max(t.sample_seq));
+                agg.proven = t.proven.clone();
+            } else if agg.proven != t.proven {
+                agg.proven = None;
             }
             agg.cost += Self::cost_of(t);
             agg.decode_ms += t.decode_ms.max(0.0);
@@ -971,21 +1083,52 @@ impl DecodeBudgetTracker {
         agg
     }
 
+    /// The high reference recorded at reduction entry: a proven
+    /// high snapshot bills at ITS OWN cost-per-second (snapshot
+    /// cost x snapshot fps -- the same AU measured both), so the
+    /// reference never inherits the publish-time window fps of
+    /// whatever frame happens to be latest. Any other entry
+    /// (proven low, or no proof at all) falls back to the entry's
+    /// measured cost, exactly as before, so entering over a low
+    /// or unproven sample cannot wedge the level. The entry
+    /// sample identity (when proven) is what the later baseline
+    /// must differ from.
+    fn entry_reference(focus: &FocusAgg) -> Option<FocusHighRef> {
+        let key = focus.key.clone()?;
+        let entry_cost_per_sec = match &focus.proven {
+            Some(p) if p.layer == crate::media::encoder::Layer::High && p.cost_per_sec() > 0.0 => {
+                p.cost_per_sec()
+            }
+            _ => focus.cost,
+        };
+        Some(FocusHighRef {
+            key,
+            entry_cost_per_sec,
+            entry_sample: focus.proven.as_ref().map(|p| p.sample_key()),
+        })
+    }
+
     /// What the focus would cost if the high layer were restored
     /// now, under the recorded reference, bound to the explicit
-    /// focus `explicit_key`: a genuinely observed high sample
-    /// bills at its measured cost; an observed low sample bills
-    /// at the reference scaled by its per-frame improvement
-    /// against the same-layer baseline (clamped to the
-    /// reference -- scaled from the baseline onward, never
-    /// crediting the entry-to-baseline transition itself, and
-    /// equally applicable when the reduction was entered over a
-    /// low sample, so a low entry cannot wedge the level);
-    /// anything else bills at the full reference. A bound focus
-    /// temporarily absent from the entries still bills at the
-    /// full reference (its hypothetical restore cost), never at
-    /// zero. Without a reference bound to this focus the
-    /// measured cost is the only estimate available.
+    /// focus `explicit_key`: a proven high sample bills at that
+    /// snapshot's own cost-per-second; a proven low sample bills
+    /// at the reference scaled by its PROVEN per-frame improvement
+    /// against the same-layer baseline (clamped to the reference
+    /// -- scaled from the baseline onward, never crediting the
+    /// entry-to-baseline transition itself, and equally applicable
+    /// when the reduction was entered over a low sample, so a low
+    /// entry cannot wedge the level); anything else -- no proof,
+    /// or a baseline from another session -- bills at the full
+    /// reference. The low scaling is deliberately fps-free: both
+    /// samples are proven low-layer snapshots of the same session,
+    /// so their per-frame ratio is the comparable quantity and
+    /// the layer's own frame rate cancels; fps enters only where
+    /// a cost-per-second is formed, always from the one snapshot
+    /// being billed (see [`ProvenAuSample::cost_per_sec`]). A
+    /// bound focus temporarily absent from the entries still
+    /// bills at the full reference (its hypothetical restore
+    /// cost), never at zero. Without a reference bound to this
+    /// focus the measured cost is the only estimate available.
     fn prospective_focus_cost(&self, focus: &FocusAgg, explicit_key: Option<&str>) -> f64 {
         let Some(reference) = &self.focus_ref else {
             return focus.cost;
@@ -996,11 +1139,15 @@ impl DecodeBudgetTracker {
         if focus.key.as_deref() != Some(reference.key.as_str()) {
             return reference.entry_cost_per_sec;
         }
-        match focus.observed_layer {
-            Some(crate::media::encoder::Layer::High) => focus.cost,
-            Some(crate::media::encoder::Layer::Low) => match self.low_baseline_decode_ms {
-                Some(baseline) if baseline > 0.0 && focus.decode_ms > 0.0 => {
-                    reference.entry_cost_per_sec * (focus.decode_ms / baseline).min(1.0)
+        match &focus.proven {
+            Some(p) if p.layer == crate::media::encoder::Layer::High => p.cost_per_sec(),
+            Some(p) if p.layer == crate::media::encoder::Layer::Low => match &self.low_baseline {
+                Some(baseline)
+                    if baseline.identity.session == p.identity.session
+                        && baseline.decode_ms > 0.0
+                        && p.decode_ms > 0.0 =>
+                {
+                    reference.entry_cost_per_sec * (p.decode_ms / baseline.decode_ms).min(1.0)
                 }
                 _ => reference.entry_cost_per_sec,
             },
@@ -1050,11 +1197,12 @@ impl DecodeBudgetTracker {
     /// level holds indefinitely, with exactly one downgrade. It
     /// steps up only after the prospective total stays under the
     /// recovery fraction for [`DECODE_RECOVERY_EVALUATIONS`]
-    /// evaluations carrying FRESH focus samples (advancing
-    /// `sample_seq`: frames actually decoded since the last count),
-    /// which requires either genuinely observed high samples or a
-    /// sustained per-frame improvement under the same low layer
-    /// against its baseline.
+    /// evaluations carrying FRESH PROVEN focus samples (a sample
+    /// identity not counted before: session + decoder counter +
+    /// raw RTP ticks of the actually decoded AU), which requires
+    /// either genuinely proven high samples or a sustained
+    /// per-frame improvement under the same low layer against
+    /// its baseline. Unproven samples never count.
     #[cfg_attr(not(test), allow(dead_code))] // direct-tracker tests drive this seam
     pub(crate) fn evaluate(&mut self, tracks: &[TrackCost]) -> DecodePlan {
         self.evaluate_inner(tracks, None)
@@ -1126,19 +1274,16 @@ impl DecodeBudgetTracker {
                 // judge, the level steps down one rung and the
                 // next evaluations re-decide from measured costs.
                 self.recovery_streak = 0;
-                self.recovery_sample_seq = None;
+                self.recovery_sample = None;
                 let present_matches =
                     explicit_key.is_some() && focus.key.as_deref() == explicit_key.as_deref();
                 if present_matches && focus.cost > self.budget_ms_per_sec {
-                    self.focus_ref = Some(FocusHighRef {
-                        key: focus.key.clone().expect("present focus has a key"),
-                        entry_cost_per_sec: focus.cost,
-                        entry_sample_seq: focus.sample_seq,
-                    });
-                    self.low_baseline_decode_ms = None;
+                    self.focus_ref = Self::entry_reference(&focus);
+                    self.low_baseline = None;
                     // The entry sample is testimony for the
                     // reference, never a recovery sample.
-                    self.recovery_sample_seq = focus.sample_seq;
+                    self.recovery_sample =
+                        self.focus_ref.as_ref().and_then(|r| r.entry_sample.clone());
                 } else {
                     self.level = DecodeLevel::ThumbnailsPaused;
                 }
@@ -1156,80 +1301,91 @@ impl DecodeBudgetTracker {
                 // same-layer baseline reset, so a reconnect must
                 // re-earn recovery with fresh samples in the new
                 // session. Nothing here can count toward recovery.
-                self.recovery_streak = 0;
-                self.recovery_sample_seq = None;
-                self.low_baseline_decode_ms = None;
+                self.invalidate_sample_testimony();
                 let prospective = self.prospective_total(total, &focus, explicit_key.as_deref());
                 return self.plan(tracks, total, prospective);
             }
+            // A baseline recorded under a dead session (the
+            // session cycle normally invalidates it at removal;
+            // this guards a missed cycle): a proven sample from
+            // a different session can never be scaled against it.
+            if let (Some(baseline), Some(p)) = (&self.low_baseline, &focus.proven)
+                && baseline.identity.session != p.identity.session
+            {
+                self.low_baseline = None;
+                self.recovery_streak = 0;
+                self.recovery_sample = None;
+            }
             // Establish the same-layer baseline once, from the
-            // first low sample decoded AFTER the reduction was
-            // entered (its `sample_seq` differs from the entry
-            // sample's): samples from the entry pass and the
-            // decoder transition still in flight count for
-            // nothing, and the baseline itself yields scale 1.
-            // This holds whatever layer the reduction was entered
+            // first PROVEN low sample decoded AFTER the reduction
+            // was entered (its full sample identity differs from
+            // the entry sample's): samples from the entry pass,
+            // the decoder transition still in flight and every
+            // unproven cheap sample count for nothing, and the
+            // baseline itself yields scale 1. Its cost is the
+            // proven snapshot's own per-frame cost -- a stale
+            // high-layer cost still sitting in the latest-cost
+            // field can never become the low baseline. This
+            // holds whatever layer the reduction was entered
             // over, so entering over a low sample is judged
             // against a genuinely comparable low baseline.
-            if self.low_baseline_decode_ms.is_none()
-                && focus.observed_layer == Some(crate::media::encoder::Layer::Low)
-                && focus.decode_ms > 0.0
+            if self.low_baseline.is_none()
+                && matches!(
+                    &focus.proven,
+                    Some(p) if p.layer == crate::media::encoder::Layer::Low && p.decode_ms > 0.0
+                )
             {
-                let entry_seq = self.focus_ref.as_ref().and_then(|r| r.entry_sample_seq);
-                let fresh = match (focus.sample_seq, entry_seq) {
-                    (Some(seq), Some(entry)) => seq > 0 && seq != entry,
-                    (Some(seq), None) => seq > 0,
-                    _ => false,
-                };
-                if fresh {
-                    self.low_baseline_decode_ms = Some(focus.decode_ms);
-                    self.recovery_sample_seq = focus.sample_seq;
+                let proven = focus.proven.clone().expect("checked above");
+                let entry_sample = self.focus_ref.as_ref().and_then(|r| r.entry_sample.clone());
+                if entry_sample.as_ref() != Some(&proven.sample_key()) {
+                    self.recovery_sample = Some(proven.sample_key());
+                    self.low_baseline = Some(proven);
                 }
             }
             let prospective = self.prospective_total(total, &focus, explicit_key.as_deref());
-            if prospective <= self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION {
-                // Sustained means fresh evidence: re-publishing
-                // the same decoded sample (interleaved publishes
-                // from other owners included) never advances the
-                // streak, and a sample with no decoded frame
-                // (`sample_seq` 0) never counts at all.
-                let fresh = matches!(
-                    focus.sample_seq,
-                    Some(seq) if seq > 0 && self.recovery_sample_seq != Some(seq)
-                );
-                if fresh {
-                    self.recovery_streak = self.recovery_streak.saturating_add(1);
-                    self.recovery_sample_seq = focus.sample_seq;
+            // Sustained means fresh PROVEN evidence: re-publishing
+            // the same decoded sample (interleaved publishes from
+            // other owners included) never advances the streak,
+            // and an unproven sample never credits an improvement
+            // at all -- it resets the streak like an over-budget
+            // pass, even when the reference itself sits under the
+            // recovery fraction.
+            let fresh_proven = match &focus.proven {
+                Some(p) if p.sample_seq > 0 => {
+                    Some(&p.sample_key()) != self.recovery_sample.as_ref()
                 }
+                _ => false,
+            };
+            if prospective <= self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION && fresh_proven {
+                self.recovery_streak = self.recovery_streak.saturating_add(1);
+                self.recovery_sample = focus.proven.as_ref().map(|p| p.sample_key());
                 if self.recovery_streak >= DECODE_RECOVERY_EVALUATIONS {
                     self.recovery_streak = 0;
                     self.level = DecodeLevel::ThumbnailsPaused;
                     self.clear_focus_prospective();
                 }
-            } else {
+            } else if focus.proven.is_none()
+                || prospective > self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION
+            {
                 self.recovery_streak = 0;
-                self.recovery_sample_seq = None;
+                self.recovery_sample = None;
             }
             return self.plan(tracks, total, prospective);
         }
         let prospective = self.prospective_total(total, &focus, explicit_key.as_deref());
         if total > self.budget_ms_per_sec {
             self.recovery_streak = 0;
-            self.recovery_sample_seq = None;
+            self.recovery_sample = None;
             if focus.cost > self.budget_ms_per_sec {
                 self.level = DecodeLevel::FocusReduced;
                 // Record the per-focus prospective reference at
                 // entry (thumbnails first is preserved above: a
                 // focus that fits alone never reaches this rung).
-                self.focus_ref = focus.key.as_ref().map(|key| FocusHighRef {
-                    key: key.clone(),
-                    entry_cost_per_sec: focus.cost,
-                    entry_sample_seq: focus.sample_seq,
-                });
-                self.low_baseline_decode_ms = None;
+                self.focus_ref = Self::entry_reference(&focus);
+                self.low_baseline = None;
                 // The entry sample is testimony for the
                 // reference, never the first recovery sample.
-                self.recovery_sample_seq = focus.sample_seq;
+                self.recovery_sample = self.focus_ref.as_ref().and_then(|r| r.entry_sample.clone());
             } else {
                 self.level = DecodeLevel::ThumbnailsPaused;
                 self.clear_focus_prospective();
@@ -1299,12 +1455,15 @@ impl DecodeBudgetTracker {
 ///
 /// Paused tracks decode nothing, so their real periodic entries
 /// report `fps = 0`: for a key the last plan paused, the budget
-/// substitutes the last reported fps (the cost the track would
-/// impose if resumed) instead of letting the pause itself zero
-/// the room total and manufacture recovery credit — under the
-/// same load the level then stays put (no pause/resume flap),
-/// and recovery still steps up when the measured costs
-/// genuinely fall.
+/// substitutes an fps only when it is COMPARABLE to the entry
+/// being billed -- the proven snapshot's own fps when there is
+/// one, else the retained fps recorded under the same proven
+/// layer and session (an fps inherited from another layer or a
+/// dead session is never billed). That keeps the cost the track
+/// would impose if resumed from zeroing the room total and
+/// manufacturing recovery credit -- under the same load the
+/// level then stays put (no pause/resume flap), and recovery
+/// still steps up when the measured costs genuinely fall.
 ///
 /// The same anti-fabrication applies to a reduced focus (R2):
 /// the tracker records a per-focus prospective reference at
@@ -1319,6 +1478,38 @@ impl DecodeBudgetTracker {
 /// connection reconnecting reclaims both.
 pub(crate) struct SharedDecodeBudget {
     state: Mutex<SharedDecodeBudgetState>,
+}
+
+/// Retained fps for the paused-track substitution, tagged with
+/// the proven layer/session it was recorded under so it can only
+/// ever be billed to an entry proven to be the same (see the
+/// substitution rule in `publish`).
+struct RetainedFps {
+    fps: f64,
+    layer: Option<crate::media::encoder::Layer>,
+    session: std::sync::Arc<str>,
+}
+
+impl RetainedFps {
+    fn of(track: &TrackCost) -> Self {
+        let (layer, session) = match &track.proven {
+            Some(p) => (Some(p.layer), p.identity.session.clone()),
+            None => (None, std::sync::Arc::from("")),
+        };
+        Self {
+            fps: track.fps,
+            layer,
+            session,
+        }
+    }
+
+    fn compatible_with(&self, track: &TrackCost) -> bool {
+        let (layer, session) = match &track.proven {
+            Some(p) => (Some(p.layer), p.identity.session.clone()),
+            None => (None, std::sync::Arc::from("")),
+        };
+        self.layer == layer && self.session == session
+    }
 }
 
 struct SharedDecodeBudgetState {
@@ -1337,7 +1528,7 @@ struct SharedDecodeBudgetState {
     owner_gens: std::collections::BTreeMap<String, u64>,
     /// Last positive fps reported per track key (retained-fps
     /// substitution for paused tracks, see type docs).
-    last_fps: std::collections::BTreeMap<String, f64>,
+    last_fps: std::collections::BTreeMap<String, RetainedFps>,
     /// Paused keys of the last evaluated plan.
     paused_keys: Vec<String>,
     /// Accepted-evaluation counter stamped into every plan.
@@ -1383,6 +1574,16 @@ impl SharedDecodeBudget {
         }
         let token_gen = state.owner_gens.get(owner).copied().unwrap_or(0) + 1;
         state.owner_gens.insert(owner.to_string(), token_gen);
+        if state.sessions.contains_key(owner) {
+            // A live session replaced without its removal ever
+            // landing: the old session's entries, retained fps
+            // and sample testimony die with it right here (the
+            // recorded reference for the same visual focus is
+            // kept), so the new session's first publish can
+            // never bill or credit anything from its predecessor.
+            state.tracker.invalidate_sample_testimony_for_owner(owner);
+            Self::drop_owner_entries(&mut state, owner, false);
+        }
         state.sessions.insert(owner.to_string(), token_gen);
         token_gen
     }
@@ -1495,13 +1696,24 @@ impl SharedDecodeBudget {
         let prev_paused = state.paused_keys.clone();
         for mut track in tracks {
             if track.fps > 0.0 {
-                state.last_fps.insert(track.key.clone(), track.fps);
+                state
+                    .last_fps
+                    .insert(track.key.clone(), RetainedFps::of(&track));
             } else if prev_paused.iter().any(|k| k == &track.key) {
                 // Paused last pass: this track decoded nothing, so
                 // fps 0 is the pause talking, not a load drop.
-                // Bill it at its last real fps (see type docs).
-                if let Some(fps) = state.last_fps.get(&track.key) {
-                    track.fps = *fps;
+                // Bill it at a comparable fps only (see type
+                // docs): its proven snapshot's own fps first,
+                // else the retained fps recorded under the same
+                // proven layer/session.
+                if let Some(p) = &track.proven
+                    && p.fps > 0.0
+                {
+                    track.fps = p.fps;
+                } else if let Some(retained) = state.last_fps.get(&track.key)
+                    && retained.compatible_with(&track)
+                {
+                    track.fps = retained.fps;
                 }
             }
             track.is_focus = state.focus_key.as_deref() == Some(track.key.as_str());
@@ -1529,10 +1741,14 @@ impl SharedDecodeBudget {
 
     /// Ends one publish session (connection attempt over): its
     /// entries and retained-fps records leave, its token stops
-    /// being accepted. The explicit focus claim (and the recorded
-    /// prospective reference) is KEPT — the same watch
-    /// reconnecting opens a new session and reclaims the same
-    /// visual focus without a UI round-trip. Removing a session
+    /// being accepted, and its sample testimony (baseline,
+    /// counted sample, streak) is invalidated at once -- even
+    /// if nothing publishes during the absence. The explicit
+    /// focus claim (and the recorded prospective reference
+    /// cost) is KEPT — the same watch reconnecting opens a new
+    /// session and reclaims the same visual focus without a UI
+    /// round-trip, re-earning recovery from new-session samples.
+    /// Removing a session
     /// bumps `plan_seq`, so a plan computed before the removal
     /// and still in transit is rejected by `apply_plan` at once,
     /// with no republish needed to supersede it. A call with a
@@ -1544,6 +1760,12 @@ impl SharedDecodeBudget {
         }
         state.sessions.remove(owner);
         state.plan_seq = state.plan_seq.saturating_add(1);
+        // The dead session's sample testimony dies NOW, even if
+        // nobody publishes during the absence: baseline, counted
+        // sample, streak and the reference's entry identity are
+        // invalidated at once, while the reference cost itself
+        // (and the explicit focus) survives for the reconnect.
+        state.tracker.invalidate_sample_testimony_for_owner(owner);
         // A session removal is a temporary absence, not a
         // departure: even when this was the registry's last
         // entry the tracker (level, bound focus and recorded
@@ -2063,11 +2285,14 @@ mod tests {
             is_focus: focus,
             decode_ms: ms,
             fps,
-            observed_layer: None,
-            sample_seq: 0,
+            proven: None,
         }
     }
 
+    /// A proven sample on the default test session: raw RTP ticks
+    /// derive from `sample_seq`, so re-publishing the same seq is
+    /// the same sample (same identity) and a fresh seq is a fresh
+    /// AU -- exactly the production identity discipline.
     fn layered_cost(
         key: &str,
         focus: bool,
@@ -2076,13 +2301,50 @@ mod tests {
         observed_layer: Option<crate::media::encoder::Layer>,
         sample_seq: u64,
     ) -> super::TrackCost {
+        layered_cost_in(
+            key,
+            focus,
+            ms,
+            fps,
+            observed_layer,
+            sample_seq,
+            "sessao-teste",
+            1_500,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layered_cost_in(
+        key: &str,
+        focus: bool,
+        ms: f64,
+        fps: f64,
+        observed_layer: Option<crate::media::encoder::Layer>,
+        sample_seq: u64,
+        session: &str,
+        rtp_step: i64,
+    ) -> super::TrackCost {
+        let track_key: &'static str = if key.ends_with("webcam") {
+            "webcam"
+        } else {
+            "tela"
+        };
         super::TrackCost {
             key: key.into(),
             is_focus: focus,
             decode_ms: ms,
             fps,
-            observed_layer,
-            sample_seq,
+            proven: observed_layer.map(|layer| super::ProvenAuSample {
+                identity: super::AuIdentity {
+                    session: session.into(),
+                    key: track_key,
+                    rtp_ticks: (sample_seq as i64).saturating_mul(rtp_step),
+                },
+                layer,
+                decode_ms: ms,
+                fps,
+                sample_seq,
+            }),
         }
     }
 
@@ -2208,8 +2470,7 @@ mod tests {
             is_focus: focus,
             decode_ms: ms_per_sec / 60.0,
             fps: 60.0,
-            observed_layer: None,
-            sample_seq: 0,
+            proven: None,
         }
     }
 
@@ -2393,8 +2654,7 @@ mod tests {
             is_focus: false,
             decode_ms,
             fps,
-            observed_layer: None,
-            sample_seq: 0,
+            proven: None,
         }
     }
 
@@ -3098,6 +3358,184 @@ mod tests {
         );
         assert_eq!(back.level, super::DecodeLevel::FocusReduced);
         assert!((back.prospective_total_ms_per_sec - 600.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn reconnect_without_interim_publish_kills_stale_testimony_keeps_reference() {
+        use crate::media::encoder::Layer;
+        // R4: a sessão morre com baseline da baixa estabelecido e
+        // streak = 1 já ganho (1ª amostra melhorada). NENHUMA
+        // publicação acontece durante a ausência. A reconexão
+        // repete contador de amostras E ticks RTP crus da sessão
+        // velha -- mesmo assim nada do testimony velho pode
+        // contar: a referência (600) fica, baseline/streak/sample
+        // renascem das amostras provadas da sessão nova.
+        let budget = super::SharedDecodeBudget::default();
+        let sa = budget.begin_owner_session("w1:");
+        let sb = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        let thumb = || vec![layered_cost("w2:tela", false, 100.0 / 60.0, 60.0, None, 0)];
+        budget.publish("w2:", sb, thumb());
+        let sess = |ms: f64, fps: f64, layer: Layer, seq: u64, session: &str| {
+            vec![layered_cost_in(
+                "w1:tela",
+                true,
+                ms,
+                fps,
+                Some(layer),
+                seq,
+                session,
+                1_500,
+            )]
+        };
+        let reduced = budget.publish("w1:", sa, sess(10.0, 60.0, Layer::High, 1, "sessao-a"));
+        assert_eq!(reduced.level, super::DecodeLevel::FocusReduced);
+        // Baseline da baixa (6 ms) + 1ª amostra melhorada (1,5 ms):
+        // streak 1 na sessão velha.
+        let base = budget.publish("w1:", sa, sess(6.0, 30.0, Layer::Low, 2, "sessao-a"));
+        assert_eq!(base.level, super::DecodeLevel::FocusReduced);
+        let first = budget.publish("w1:", sa, sess(1.5, 30.0, Layer::Low, 3, "sessao-a"));
+        assert_eq!(first.level, super::DecodeLevel::FocusReduced, "1ª fresca");
+        assert!(first.prospective_total_ms_per_sec <= 300.0);
+        // Sessão morre e NADA publica na ausência.
+        budget.remove_owner_session("w1:", sa);
+        assert_eq!(budget.focus_key().as_deref(), Some("w1:tela"));
+        let sa2 = budget.begin_owner_session("w1:");
+        // Mesmos seq (2, 3) e mesmos ticks da sessão velha, mas
+        // sessão nova: a 1ª amostra baixa só ESTABELECE a baseline
+        // nova (escala 1, prospectivo na referência 700=600+100);
+        // se o streak/baseline velhos sobrevivessem, esta seria a
+        // 2ª fresca e recuperaria na hora.
+        let back = budget.publish("w1:", sa2, sess(6.0, 30.0, Layer::Low, 2, "sessao-b"));
+        assert_eq!(
+            back.level,
+            super::DecodeLevel::FocusReduced,
+            "baseline velha não pode fabricar a 2ª evidência"
+        );
+        assert!(
+            (back.prospective_total_ms_per_sec - 700.0).abs() < 0.001,
+            "referência conservada, escala 1 na baseline nova: {}",
+            back.prospective_total_ms_per_sec
+        );
+        // Melhora sustentada NOVO: 1ª fresca conta 1 -- não recupera;
+        // repetir a mesma identidade não conta; a próxima sobe.
+        let improved = budget.publish("w1:", sa2, sess(1.5, 30.0, Layer::Low, 3, "sessao-b"));
+        assert_eq!(
+            improved.level,
+            super::DecodeLevel::FocusReduced,
+            "só a 1ª da sessão nova"
+        );
+        assert!((improved.prospective_total_ms_per_sec - 250.0).abs() < 0.001);
+        let repeated = budget.publish("w1:", sa2, sess(1.5, 30.0, Layer::Low, 3, "sessao-b"));
+        assert_eq!(
+            repeated.level,
+            super::DecodeLevel::FocusReduced,
+            "repetida não conta"
+        );
+        let recovered = budget.publish("w1:", sa2, sess(1.5, 30.0, Layer::Low, 4, "sessao-b"));
+        assert_eq!(recovered.level, super::DecodeLevel::ThumbnailsPaused);
+    }
+
+    #[test]
+    fn unproven_samples_never_establish_baseline_or_credit_recovery() {
+        use crate::media::encoder::Layer;
+        // R4: custo barato SEM prova (camada desconhecida) nunca
+        // vira baseline nem crédito -- nem mesmo quando a
+        // referência, sozinha, já cabe no limiar. A primeira
+        // amostra PROVADA baixa estabelece a baseline nela mesma
+        // (escala 1), e só a melhora sustentada depois dela sobe.
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let hot = vec![layered_cost("tela", true, 10.0, 60.0, Some(Layer::High), 1)];
+        assert_eq!(b.evaluate(&hot).level, super::DecodeLevel::FocusReduced);
+        // Barato e fresco, mas sem prova: prospectivo na referência.
+        for seq in 2..5u64 {
+            let cheap_unknown = vec![cost("tela", true, 1.0, 30.0)];
+            let plan = b.evaluate(&cheap_unknown);
+            assert_eq!(plan.level, super::DecodeLevel::FocusReduced, "seq {seq}");
+            assert!(
+                (plan.prospective_total_ms_per_sec - 600.0).abs() < 0.001,
+                "desconhecida fatura na referência: {}",
+                plan.prospective_total_ms_per_sec
+            );
+            let _ = seq;
+        }
+        // Primeira provada baixa JÁ barata (1,5 ms): vira baseline
+        // (escala 1) -- o barato pré-prova não a precedeu.
+        let proven_cheap = vec![layered_cost("tela", true, 1.5, 30.0, Some(Layer::Low), 5)];
+        let base = b.evaluate(&proven_cheap);
+        assert_eq!(base.level, super::DecodeLevel::FocusReduced);
+        assert!((base.prospective_total_ms_per_sec - 600.0).abs() < 0.001);
+        // Progresso real contra ESSA baseline: 1ª conta, repetida
+        // não, próxima sobe um degrau.
+        let better = vec![layered_cost("tela", true, 0.75, 30.0, Some(Layer::Low), 6)];
+        assert_eq!(b.evaluate(&better).level, super::DecodeLevel::FocusReduced);
+        assert_eq!(b.evaluate(&better).level, super::DecodeLevel::FocusReduced);
+        let better2 = vec![layered_cost("tela", true, 0.75, 30.0, Some(Layer::Low), 7)];
+        assert_eq!(
+            b.evaluate(&better2).level,
+            super::DecodeLevel::ThumbnailsPaused
+        );
+    }
+
+    #[test]
+    fn proven_high_bills_at_snapshot_fps_not_latest_window_fps() {
+        use crate::media::encoder::Layer;
+        // R4 (fps comparável): a amostra provada alta traz seu
+        // próprio fps do snapshot (30); o fps de janela da
+        // publicação (60, herdado da taxa corrente) só entra no
+        // total medido que DISPARA a redução. A referência é o
+        // custo/s do snapshot provado (10x30=300) e a recuperação
+        // em alta genuína projeta 300, nunca 600.
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let entry = vec![super::TrackCost {
+            key: "tela".into(),
+            is_focus: true,
+            decode_ms: 10.0,
+            fps: 60.0,
+            proven: Some(super::ProvenAuSample {
+                identity: super::AuIdentity {
+                    session: "sessao-teste".into(),
+                    key: "tela",
+                    rtp_ticks: 1_500,
+                },
+                layer: Layer::High,
+                decode_ms: 10.0,
+                fps: 30.0,
+                sample_seq: 1,
+            }),
+        }];
+        assert_eq!(b.evaluate(&entry).level, super::DecodeLevel::FocusReduced);
+        let high = |seq: u64| {
+            vec![super::TrackCost {
+                key: "tela".into(),
+                is_focus: true,
+                decode_ms: 10.0,
+                fps: 60.0,
+                proven: Some(super::ProvenAuSample {
+                    identity: super::AuIdentity {
+                        session: "sessao-teste".into(),
+                        key: "tela",
+                        rtp_ticks: (seq as i64) * 1_500,
+                    },
+                    layer: Layer::High,
+                    decode_ms: 10.0,
+                    fps: 30.0,
+                    sample_seq: seq,
+                }),
+            }]
+        };
+        let first = b.evaluate(&high(2));
+        assert!(
+            (first.prospective_total_ms_per_sec - 300.0).abs() < 0.001,
+            "prospectivo do snapshot provado: {}",
+            first.prospective_total_ms_per_sec
+        );
+        assert_eq!(first.level, super::DecodeLevel::FocusReduced, "1ª fresca");
+        assert_eq!(b.evaluate(&high(2)).level, super::DecodeLevel::FocusReduced);
+        assert_eq!(
+            b.evaluate(&high(3)).level,
+            super::DecodeLevel::ThumbnailsPaused
+        );
     }
 
     #[test]
