@@ -69,3 +69,5 @@
 2026-12-14 | 2.2 R6 – correção dos cinco achados | pendente | ok (Windows 588, Linux 685, clippy-windows, GTK e OpenSpec strict) | Parecer agy R7 em ctx_99db765e093c. | 2 | pi ctx_4c26a66be692 | Codex
 2026-12-14 | Revisão R7 mídia 2.2 | revisão | ok (git diff 4b02814...8d154a5) | - | 7 | agy ctx_99db765e093c | Codex
 2026-12-14 | 2.2 R7 – amostra nova para baseline | pendente | ok (Windows 589, Linux 686, clippy-windows, GTK e OpenSpec strict) | Ajuste local pontual; revisão independente R8 em ctx_fc2af84dfa1f. | 1 | Codex | Codex
+2026-12-14 | Revisão R8 mídia 2.2 | revisão | ok (git diff 8d154a5...dc5fc53; aceite técnico 2.2) | - | 8 | agy ctx_fc2af84dfa1f | Codex
+2026-12-14 | 2.2 viewer, foco, áudio, PiP e orçamento | aceita | ok (Windows 589, Linux 686, clippy-windows, GTK e OpenSpec strict; revisão R8) | - | 8 | pi ctx_4c26a66be692 | Codex
