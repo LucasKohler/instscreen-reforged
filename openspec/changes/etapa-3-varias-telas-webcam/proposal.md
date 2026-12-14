@@ -34,11 +34,11 @@ Implementação da feature 4.1, superfícies Neon Arena e interface de recupera�
 
 Depende de `etapa-2-mini-sfu` e do contrato de presença de `etapa-1-sala-fixa` por transitividade. O item 8 do redesign exige esta etapa e o item 9 exige as medições das Etapas 2–3. `audio-por-aplicativo` é um change independente.
 
-## Perguntas em aberto
+## Decisões aprovadas
 
-- Como arbitrar a quarta vaga quando dois peers pedem para transmitir juntos com presença divergente ou partição entre brokers públicos?
-- Qual IDR/camada disponível define o cenário de medição de foco abaixo de 1 s quando o limitador de IDR já foi consumido?
-- Quando o foco é uma webcam de alguém que transmite só câmera, qual deve ser a política de reprodução dos outros áudios e de PiP?
+- A instância ativa do dono da sala concede até quatro vagas, com prazo e renovação. Quando ela não responde, novos pedidos aguardam, inclusive com divergência ou partição entre brokers.
+- A medição de foco vai do clique ao primeiro quadro em alta. O ensaio separa a disponibilidade imediata de quadro-chave decodificável em alta da espera imposta pelo limitador. Durante a espera, a baixa continua visível.
+- Ao focar uma webcam sem tela do mesmo transmissor, os áudios dos outros transmissores ficam mudos por padrão, com ativação manual disponível. O PiP automático só abre quando existe uma tela do mesmo transmissor.
 
 ## Referências
 
