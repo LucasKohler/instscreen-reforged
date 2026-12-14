@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
 Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Revisão agy da mídia e aceitação da 2.2. Medição local parcial das duas faixas e dos cenários de foco.
+Próxima tarefa: Tratar os dois lotes da revisão R1 de mídia e validar o integrado; depois rodar revisão R2.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -23,6 +23,10 @@ Próxima tarefa: Revisão agy da mídia e aceitação da 2.2. Medição local pa
 - D.3 do MID executado após 8ad88b0, conferidos blob src/rtc.rs e zero arquivos não rastreados. Worktree e branch removidas; transcript do Pi e patch preservados.
 - 2.2 t5 ctx_d8b8b8ff6b52 corrigiu objeto SDP que o sender espera, sem alterar pending. Integrado sobre 8ad88b0: Windows 515/4, Linux 610/12, clippy-windows, guarda GTK e OpenSpec strict verdes; dez testes 1.1 preservados. Patch integrado SHA256 2AAE38EA6B0B730F3D1CDAE161571AE99F88A2B241758C65851A29A43D56C680, logs etapa3-2-2-t5-*.
 - 2.3 parcial Windows NVIDIA: tela sintética mais 1 C920e, cinco espectadores nativos de uma origem, todos com vídeo e zero travadas registradas no segundo 12. Dois em 1080p ~60 fps e três em 720p ~30 fps. Controle de tela 59,9 fps em 1080p aos 8 s. Logs etapa3-2-2-t5-{tela-controle,cinco-viewers}-decode-windows; este smoke não mede cliques nem a matriz.
+- ae427bb integra o viewer. Revisão agy gemini-4-neon high em 91af00c...ae427bb, ctx_a048015d5073, task_617b8d18495c. Patch final do filho SHA256 50FE7139FBD15F0854C28C7375F54F5743B47B96BB052126D3773CC2424383DF.
+- Foco Windows por chamada de Watch::focus_track em cópia instrumentada, uma tela sintética e C920e: classe imediata 109,1 / 224,4 / 221,9 / 54,4 ms, limitador 455,0 ms, baixa de tela 720p presente na amostra inicial e alta 1080p decodificada após a espera. Logs etapa3-2-2-t5-foco-duas-faixas-decode-windows; harness etapa3-2-3-focus-probe.ps1 em %TEMP%/instscreen-etapa2-implementacao. Sem clique físico nem matriz.
+- Windows webcam isolada: C920e e NVIDIA H.264 MFT, viewer nativo DXVA, faixa de tela ausente em todas as amostras, webcam 1920x1080 a 15,2 fps no encerramento após 8 s. Evidência etapa3-2-2-t5-webcam-isolada-decode-windows em %TEMP%/instscreen-etapa2-implementacao; apenas instrumentação CLI em cópia temporária.
+- agy R1 mídia ctx_a048015d5073 em 91af00c...ae427bb: 10 achados (6 altos, 3 médios, 1 baixo). 2.1 reaberta pelos encoders Linux/Windows; 2.2 segue em aceite. Lote envio/encoders: baixa durante espera, AU real no ACK, pedido recusado, VA-API Low e telemetria Windows só-Low. Lote recepção/UI: texturas, decode agregado, foco webcam-only, IDs e botão Focar. R2 revisará os commits de correção.
 
 ## Preferências e correções do Lucas
 - Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos.
@@ -39,7 +43,10 @@ Próxima tarefa: Revisão agy da mídia e aceitação da 2.2. Medição local pa
 
 ## Pendências e dúvidas abertas
 - 2.2 e 2.3. Windows com RTX 4070 Ti, Intel UHD 770 e uma câmera Logi C920e. Contêiner Linux sem /dev/dri e sem câmera. AMD e PC fraco dependem de bancada; ensaio simultâneo requer segunda webcam.
-- Inventário auditável em %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-inventario-local.log. Medições dos dois cenários aguardam a 2.2.
+- Inventário auditável em %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-inventario-local.log. Matriz 2.3 ainda requer a bancada física definida no OpenSpec.
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
+- task_b9b126414182: correções R1, envio e encoders.
+- task_361f19322515: correções R1, viewer e UI.
+- Filho original da 2.2 preservado até aceite e D.3.
