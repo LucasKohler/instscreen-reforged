@@ -57,4 +57,4 @@ Próxima tarefa: Revisão agy dos três achados de orçamento corrigidos.
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
-- Pi ctx_14458389da87 / task_65ffca0c1acd entregou orçamento R3, sete regressões. Gates integrados Windows 559/4, Linux 656/12, clippy-windows, GTK e OpenSpec strict. Patch SHA256 B0A4D46FDFB6272E162AA477780A65EE8EBD040B806E22681DBA6213D31FEEF8, logs etapa3-r3-budget-*. Filhos aguardam parecer e D.3.
+- Pi ctx_14458389da87 / task_65ffca0c1acd entregou orçamento R3, sete regressões. Gates integrados Windows 559/4, Linux 656/12, clippy-windows, GTK e OpenSpec strict. Patch SHA256 B0A4D46FDFB6272E162AA477780A65EE8EBD040B806E22681DBA6213D31FEEF8, logs etapa3-r3-budget-*. Filhos aguardam parecer e D.3. Commit aa1a187 em revisão por agy ctx_be5b6af7a5a7 / task_72030548e35c, gemini-4-neon high.
