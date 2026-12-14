@@ -390,7 +390,9 @@ pub struct App {
     /// Our live shares (several screens at once); `cur` is the one the Transmitir tab shows.
     pub(super) sessions: Vec<Session>,
     /// Exact capture source of each live session (parallel to `sessions`, for "Novo link").
-    pub(super) session_sources: Vec<Source>,
+    /// `(screen, webcam)` per live session (etapa 3, 2.1), parallel
+    /// to `sessions`: what a rotation restart must reproduce.
+    pub(super) session_sources: Vec<(Option<Source>, Option<Source>)>,
     pub(super) cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     pub(super) adding_share: bool,
@@ -825,13 +827,41 @@ impl App {
         }
     }
 
+    /// The configured accompanying webcam (etapa 3, 2.1), resolved
+    /// by the persisted name against the connected cameras (falling
+    /// back to the first, like a webcam-only pick). `None` when no
+    /// accompaniment is configured or no camera is connected.
+    pub(super) fn accompanying_webcam(&self) -> Option<Source> {
+        let name = self.cfg.webcam.as_ref()?;
+        self.webcams
+            .iter()
+            .find(|c| c.label() == *name)
+            .or(self.webcams.first())
+            .cloned()
+    }
+
+    /// Resolve the configured source into independent tracks
+    /// (etapa 3, 2.1): a webcam pick is webcam-only; a screen pick
+    /// gains the configured accompanying webcam, if any.
+    pub(super) fn resolve_tracks(&self) -> Result<(Option<Source>, Option<Source>), String> {
+        let source = self.resolve_source()?;
+        Ok(self.split_tracks(source))
+    }
+
+    fn split_tracks(&self, source: Source) -> (Option<Source>, Option<Source>) {
+        match source {
+            Source::Webcam { .. } => (None, Some(source)),
+            screen => (Some(screen), self.accompanying_webcam()),
+        }
+    }
+
     /// Starts one more share (the others keep going).
     pub(super) fn start(&mut self) {
-        let source = match self.resolve_source() {
-            Ok(s) => s,
+        let (screen, webcam) = match self.resolve_tracks() {
+            Ok(t) => t,
             Err(e) => return self.error = Some(e),
         };
-        self.start_with_source(source);
+        self.start_with_room_intent(screen, webcam, RoomIntent::Resolve);
     }
 
     /// Windows: starts right away. Linux: asks the portal first (without blocking the UI) and
@@ -839,19 +869,33 @@ impl App {
     pub(super) fn start_with_source(&mut self, source: Source) {
         // No room decision here: `Resolve` decides in `start_source_now`, when
         // the share really starts (on Linux, after the portal answers).
-        self.start_with_room_intent(source, RoomIntent::Resolve);
+        let (screen, webcam) = self.split_tracks(source);
+        self.start_with_room_intent(screen, webcam, RoomIntent::Resolve);
     }
 
-    pub(super) fn start_with_room_intent(&mut self, source: Source, intent: RoomIntent) {
+    pub(super) fn start_with_room_intent(
+        &mut self,
+        screen: Option<Source>,
+        webcam: Option<Source>,
+        intent: RoomIntent,
+    ) {
         // On Linux the portal may take over the start (the intent — including
         // a transferred fixed-room possession — then waits inside the pending
-        // share) or hand it straight back for a synchronous start.
+        // share) or hand it straight back for a synchronous start. A
+        // webcam-only share has no screen to ask the portal for and
+        // starts synchronously; with a screen, the accompanying
+        // webcam waits inside the pending share (etapa 3, 2.1).
         #[cfg(target_os = "linux")]
-        if let Some(intent) = self.begin_portal_share(&source, intent) {
-            self.start_source_now(source, intent);
+        match &screen {
+            Some(source) => {
+                if let Some(intent) = self.begin_portal_share(source, intent, webcam.clone()) {
+                    self.start_source_now(screen, webcam, intent);
+                }
+            }
+            None => self.start_source_now(screen, webcam, intent),
         }
         #[cfg(not(target_os = "linux"))]
-        self.start_source_now(source, intent);
+        self.start_source_now(screen, webcam, intent);
     }
 
     /// Builds the joiner acquisition for the share screen's draft invite:
@@ -883,7 +927,12 @@ impl App {
         ))
     }
 
-    pub(super) fn start_source_now(&mut self, source: Source, mut intent: RoomIntent) {
+    pub(super) fn start_source_now(
+        &mut self,
+        screen: Option<Source>,
+        webcam: Option<Source>,
+        mut intent: RoomIntent,
+    ) {
         self.error = None;
         // A draft invite in the share screen turns this start into a
         // joiner start: no fixed-room lease is taken and no media flows
@@ -1026,7 +1075,8 @@ impl App {
             }
         }
         let cfg = SessionConfig {
-            source: source.clone(),
+            screen: screen.clone(),
+            webcam: webcam.clone(),
             preset: self.preset(),
             audio,
             upload_kbps: (self.cfg.upload_mbps * 1000.0) as u32 / (self.sessions.len() as u32 + 1),
@@ -1082,7 +1132,7 @@ impl App {
                 s.hub.set_private(self.cfg.private_stream);
                 self.hist.clear();
                 self.sessions.push(s);
-                self.session_sources.push(source);
+                self.session_sources.push((screen, webcam));
                 self.show_share(self.sessions.len() - 1);
                 self.split_upload();
                 self.adding_share = false;
@@ -1140,7 +1190,7 @@ impl App {
         let Some(i) = self.sessions.iter().position(|s| &s.room == target) else {
             return;
         };
-        let Some(source) = self.session_sources.get(i).cloned() else {
+        let Some((screen, webcam)) = self.session_sources.get(i).cloned() else {
             return;
         };
         // Fixed share of the GUI owner: rotate under the owner's lease — the
@@ -1188,7 +1238,7 @@ impl App {
                 return;
             }
             self.stop_share(i);
-            self.start_with_room_intent(source, RoomIntent::Resolve);
+            self.start_with_room_intent(screen, webcam, RoomIntent::Resolve);
             return;
         }
         // Take the target session's acquisition out first: for the fixed
@@ -1231,7 +1281,7 @@ impl App {
             }
         };
         self.stop_share(i);
-        self.start_with_room_intent(source, RoomIntent::Exact(acquisition));
+        self.start_with_room_intent(screen, webcam, RoomIntent::Exact(acquisition));
     }
 
     /// 1-click Smart Game Share: grabs the active foreground window (+ process audio) and copies link.

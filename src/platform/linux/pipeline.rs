@@ -15,7 +15,7 @@ pub(crate) use crate::media::pipeline::*;
 use crate::capture::{Capture, CaptureTarget, Source};
 use crate::encoder::{
     Backend, EncodedFrame, Encoder, EncoderState, Layer, LayerInfo, LayerRuntime, LayerSpec,
-    ProducerGenerations, UsableLayer, next_producer_id,
+    ProducerGenerations, Track, UsableLayer, next_producer_id, software_low_config,
 };
 use crate::gpu::Gpu;
 use crate::gst::Frame;
@@ -180,16 +180,55 @@ impl VideoPipeline {
         cursor: bool,
         sink: impl FnMut(&EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
-        Self::start_inner(gpu, src, preset, cursor, None, sink)
+        Self::start_for(gpu, src, preset, cursor, Track::Screen, false, sink)
     }
 
-    /// `ov`: explicit encoder backend override (tests); `None` honours `INSTSCREEN_ENCODER`.
+    /// One independent track's pipeline (etapa 3, 2.1; Windows twin
+    /// has the same API): `track` picks the layer plan (screen preset
+    /// plan vs webcam best-mode/360p30 plan) and `secondary` marks
+    /// the webcam riding beside an already-running screen pipeline.
+    /// A secondary claims its low VA layer first and never falls
+    /// back to OpenH264: a refused fourth session keeps only the
+    /// real 360p30 low layer (explicit log), and no hardware layer
+    /// at all fails the track loudly.
+    pub fn start_for(
+        gpu: Arc<Gpu>,
+        src: &Source,
+        preset: Preset,
+        cursor: bool,
+        track: Track,
+        secondary: bool,
+        sink: impl FnMut(&EncodedFrame) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_inner_for(gpu, src, preset, cursor, None, track, secondary, sink)
+    }
+
+    /// `ov`: explicit encoder backend override (tests only); `None`
+    /// honours `INSTSCREEN_ENCODER`. Test-only API: production entry
+    /// points are `start` / `start_for` above, which call
+    /// `start_inner_for` directly — keeping this wrapper out of the
+    /// binary is what removes the dead-code redundancy.
+    #[cfg(test)]
     pub(crate) fn start_inner(
         gpu: Arc<Gpu>,
         src: &Source,
         preset: Preset,
         cursor: bool,
         ov: Option<Override>,
+        sink: impl FnMut(&EncodedFrame) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_inner_for(gpu, src, preset, cursor, ov, Track::Screen, false, sink)
+    }
+
+    #[allow(clippy::too_many_arguments)] // one knob per pipeline dimension, like the Windows twin
+    fn start_inner_for(
+        gpu: Arc<Gpu>,
+        src: &Source,
+        preset: Preset,
+        cursor: bool,
+        ov: Option<Override>,
+        track: Track,
+        secondary: bool,
         sink: impl FnMut(&EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
         let stats = Arc::new(Stats::default());
@@ -202,20 +241,37 @@ impl VideoPipeline {
         if src_w < 2 || src_h < 2 {
             anyhow::bail!("A janela está minimizada ou sem tamanho válido.");
         }
-        let fps = preset.fps.max(1);
         // Selection-time backend decision: with no VA encoder available
         // (probe or forced software) the plan collapses to the single
         // capped software layer; otherwise both hardware layers derive
-        // from the same capture.
-        let use_software_plan = match ov {
-            Some(Override::Software) => true,
-            Some(Override::Vaapi) => false,
-            _ => crate::encoder::probe_backend() == Backend::OpenH264,
-        };
-        let plan = if use_software_plan {
+        // from the same capture. A secondary track never takes the
+        // software plan: it is hardware-only (see `start_for`), so
+        // forcing the hardware plan here makes a VA-less machine fail
+        // its first start below into the explicit secondary refusal.
+        let use_software_plan = !secondary
+            && match ov {
+                Some(Override::Software) => true,
+                Some(Override::Vaapi) => false,
+                _ => crate::encoder::probe_backend() == Backend::OpenH264,
+            };
+        let plan = if secondary || track == Track::Webcam {
+            preset.webcam_layer_plan(src_w, src_h)
+        } else if use_software_plan {
             preset.software_layer_plan(src_w, src_h)
         } else {
             preset.layer_plan(src_w, src_h)
+        };
+        // The webcam is an independent track (2.1): its capture runs
+        // at the webcam plan's own rate (30 fps), never at the screen
+        // preset's chosen fps, so a low screen rate cannot drag the
+        // webcam low below 30 when the camera can deliver it.
+        let fps = if secondary || track == Track::Webcam {
+            plan.iter()
+                .map(|s| s.fps())
+                .max()
+                .unwrap_or_else(|| preset.fps.max(1))
+        } else {
+            preset.fps.max(1)
         };
         // The capture scales to the high layer when there is one (else the
         // sole layer); scaled-down layers scale from those frames encoder-side.
@@ -229,7 +285,20 @@ impl VideoPipeline {
         let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
         let mut started: Vec<(LayerSpec, Arc<Encoder>)> = Vec::new();
         if use_software_plan {
-            let spec = plan[0];
+            // Screen: the software plan's sole capped layer. Webcam:
+            // the plan's real low rendition (360p30, or the single
+            // collapsed Low) capped as software — never the high
+            // plan running on OpenH264 (mirrors the Windows twin's
+            // hardware-failure fallback below).
+            let spec = if track == Track::Webcam {
+                let base = plan
+                    .iter()
+                    .find(|s| s.layer == Layer::Low)
+                    .unwrap_or(&plan[0]);
+                LayerSpec::new(Layer::Low, software_low_config(base.cfg))
+            } else {
+                plan[0]
+            };
             let enc = Encoder::start_with_input(
                 Override::Software,
                 spec.cfg,
@@ -247,13 +316,24 @@ impl VideoPipeline {
             )?;
             started.push((spec, Arc::new(enc)));
         } else {
-            // Hardware plan: the primary (high) encoder first. The probe
-            // only proves VA elements exist; the real init below is the
-            // authority — an OpenH264 backend here means VA refused, and
-            // the high plan must never run on software.
+            // Hardware plan: the primary (high) encoder first; a
+            // secondary track claims its LOW layer first instead, so
+            // a refused fourth session degrades it to low-only (see
+            // `start_for`). The probe only proves VA elements exist;
+            // the real init below is the authority — an OpenH264
+            // backend here means VA refused, and the hardware plan
+            // must never run on software.
+            let first_spec = if secondary {
+                plan.iter()
+                    .find(|s| s.layer == Layer::Low)
+                    .copied()
+                    .unwrap_or(plan[0])
+            } else {
+                plan[0]
+            };
             let first = Encoder::start_with_input(
                 ov.unwrap_or_else(Override::from_env),
-                plan[0].cfg,
+                first_spec.cfg,
                 None,
                 false,
                 None,
@@ -269,7 +349,7 @@ impl VideoPipeline {
             match first {
                 Ok(enc) if matches!(enc.backend(), Backend::VaApi { .. }) => {
                     let first = Arc::new(enc);
-                    started.push((plan[0], first.clone()));
+                    started.push((first_spec, first.clone()));
                     // Siblings are best-effort: a low layer whose VA init
                     // refuses is omitted (healthy high is preserved and
                     // reported as the only effective layer, never as
@@ -283,7 +363,7 @@ impl VideoPipeline {
                     // own pre-created soft flag (shared with the encoder
                     // worker) is part of the suppression set.
                     let high_soft = first.soft_flag();
-                    for spec in &plan[1..] {
+                    for spec in plan.iter().filter(|s| **s != first_spec) {
                         let input_size = ((spec.width(), spec.height()) != (cap_w, cap_h))
                             .then_some((cap_w, cap_h));
                         let own_soft = Arc::new(AtomicBool::new(false));
@@ -321,35 +401,92 @@ impl VideoPipeline {
                     }
                 }
                 first => {
-                    // Real VA refusal at startup (probe-detected but init
-                    // failed, forced Vaapi without VA, or a start error):
-                    // discard whatever came up and restart as the single
-                    // capped software-low layer.
-                    let why = match first {
-                        Ok(enc) => {
-                            drop(enc);
-                            "sem encoder de GPU ao iniciar".to_string()
+                    if secondary {
+                        // No software fallback for a secondary track:
+                        // try the high VA layer alone (explicit log),
+                        // else fail the track loudly — the screen
+                        // pipeline beside it keeps running untouched.
+                        let why = match first {
+                            Ok(enc) => {
+                                drop(enc);
+                                "sem encoder de GPU ao iniciar".to_string()
+                            }
+                            Err(e) => format!("encoder de GPU recusou ao iniciar: {e:#}"),
+                        };
+                        let high_spec = plan.iter().find(|s| s.layer == Layer::High).copied();
+                        let started_high = match high_spec {
+                            Some(spec) if spec != first_spec => Encoder::start_with_input(
+                                Override::Vaapi,
+                                spec.cfg,
+                                None,
+                                true,
+                                Some(Arc::new(AtomicBool::new(false))),
+                                encoder_sink(
+                                    stats.clone(),
+                                    true,
+                                    &shared_sink,
+                                    vec![],
+                                    next_producer_id(),
+                                    generations.clone(),
+                                ),
+                            )
+                            .ok()
+                            .filter(|enc| matches!(enc.backend(), Backend::VaApi { .. }))
+                            .map(|enc| (spec, Arc::new(enc))),
+                            _ => None,
+                        };
+                        match started_high {
+                            Some((spec, enc)) => {
+                                eprintln!(
+                                    "[pipeline] webcam: camada baixa indisponível ({why}); seguindo só na alta"
+                                );
+                                started.push((spec, enc));
+                            }
+                            None => {
+                                anyhow::bail!(
+                                    "webcam: nenhum encoder de hardware disponível para a faixa (sem fallback de software): {why}"
+                                )
+                            }
                         }
-                        Err(e) => format!("encoder de GPU recusou ao iniciar: {e:#}"),
-                    };
-                    eprintln!("[pipeline] {why}; usando software H.264 até 720p30");
-                    let spec = preset.software_layer_plan(src_w, src_h)[0];
-                    let enc = Encoder::start_with_input(
-                        Override::Software,
-                        spec.cfg,
-                        None,
-                        false,
-                        None,
-                        encoder_sink(
-                            stats.clone(),
-                            true,
-                            &shared_sink,
-                            vec![],
-                            next_producer_id(),
-                            generations.clone(),
-                        ),
-                    )?;
-                    started.push((spec, Arc::new(enc)));
+                    } else {
+                        // Real VA refusal at startup (probe-detected but init
+                        // failed, forced Vaapi without VA, or a start error):
+                        // discard whatever came up and restart as the single
+                        // capped software-low layer.
+                        let why = match first {
+                            Ok(enc) => {
+                                drop(enc);
+                                "sem encoder de GPU ao iniciar".to_string()
+                            }
+                            Err(e) => format!("encoder de GPU recusou ao iniciar: {e:#}"),
+                        };
+                        eprintln!("[pipeline] {why}; usando software H.264 até 720p30");
+                        let spec = if track == Track::Webcam {
+                            let base = plan
+                                .iter()
+                                .find(|s| s.layer == Layer::Low)
+                                .unwrap_or(&plan[0]);
+                            LayerSpec::new(Layer::Low, software_low_config(base.cfg))
+                        } else {
+                            preset.software_layer_plan(src_w, src_h)[0]
+                        };
+                        let enc = Encoder::start_with_input(
+                            Override::Software,
+                            spec.cfg,
+                            None,
+                            false,
+                            None,
+                            encoder_sink(
+                                stats.clone(),
+                                true,
+                                &shared_sink,
+                                vec![],
+                                next_producer_id(),
+                                generations.clone(),
+                            ),
+                        )?;
+                        started.push((spec, Arc::new(enc)));
+                    }
                 }
             }
         }
@@ -400,14 +537,17 @@ impl VideoPipeline {
         let has_high = started.iter().any(|(s, _)| s.layer == Layer::High);
         let layer_rts: Vec<LayerRt> = started
             .iter()
-            .map(|(spec, enc)| LayerRt {
+            .enumerate()
+            .map(|(idx, (spec, enc))| LayerRt {
                 encoder: enc.clone(),
                 shared: Arc::new(Mutex::new(LayerShared {
                     last: None,
                     cadence: Cadence::new(spec.fps()),
                 })),
                 soft: enc.soft_flag(),
-                retire_when_soft: spec.layer == Layer::Low && has_high,
+                // The titular (first started) is never retired: on a
+                // secondary pipeline that is the low layer itself.
+                retire_when_soft: idx > 0 && spec.layer == Layer::Low && has_high,
             })
             .collect();
         let high_soft = started

@@ -24,6 +24,38 @@ impl Layer {
     }
 }
 
+/// Explicit role of one independently-negotiated video track in a
+/// session (etapa 3, 2.1): the screen share and the webcam are
+/// separate tracks under the same identity/slot, never alternatives
+/// feeding one sender. Layer selection, keyframe protection and
+/// pressure are kept per track (see `rtc::Hub`); the screen track
+/// alone carries the PC Opus audio, the webcam track never does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Track {
+    Screen,
+    Webcam,
+}
+
+#[allow(dead_code)] // contract surface for the 2.2 viewer/UI work (labels in logs and negotiation)
+impl Track {
+    /// Stable short name for logs/UI state and negotiation labels
+    /// (`"tela"` / `"webcam"`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Track::Screen => "tela",
+            Track::Webcam => "webcam",
+        }
+    }
+
+    /// The other track role.
+    pub fn other(self) -> Track {
+        match self {
+            Track::Screen => Track::Webcam,
+            Track::Webcam => Track::Screen,
+        }
+    }
+}
+
 /// Height ceiling of the software fallback layer (H.264 in software is
 /// only offered up to 720p30 when no GPU encoder is available).
 pub const SOFTWARE_MAX_HEIGHT: u32 = 720;

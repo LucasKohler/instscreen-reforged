@@ -180,6 +180,10 @@ pub(super) enum PostStart {
 pub(super) struct PendingShare {
     rx: Receiver<Result<PortalStream, ScreencastError>>,
     source: Source,
+    /// Accompanying webcam resolved at start time (etapa 3, 2.1):
+    /// waits across the portal picker like the room intent, then
+    /// starts beside the picked screen.
+    webcam: Option<Source>,
     /// Room intent carried across the portal wait. `Exact` (a confirmed
     /// rotation) is used as-is; `Resolve` decides the fixed room's occupation
     /// only in `start_source_now`, when the portal has answered and the share
@@ -207,6 +211,7 @@ impl App {
         &mut self,
         source: &Source,
         intent: RoomIntent,
+        webcam: Option<Source>,
     ) -> Option<RoomIntent> {
         if self.pending_share.is_some() {
             return None;
@@ -221,6 +226,7 @@ impl App {
         self.pending_share = Some(PendingShare {
             rx,
             source: source.clone(),
+            webcam,
             room_intent: intent,
             fresh: true,
             preset: self.cfg.preset,
@@ -289,7 +295,7 @@ impl App {
         let before = self.sessions.len();
         // Moves the intent (and any transferred possession) into the start:
         // on success it lives in the new session, on failure it drops there.
-        self.start_source_now(p.source, p.room_intent);
+        self.start_source_now(Some(p.source), p.webcam, p.room_intent);
         // A start that failed before reaching the pipeline must not leave a stale stream behind.
         capture::clear_portal_stream();
         self.cfg.preset = current.0;

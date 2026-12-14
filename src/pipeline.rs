@@ -22,8 +22,8 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC}
 
 use crate::capture::{Capture, Source};
 use crate::encoder::{
-    EncodedFrame, Encoder, EncoderState, Layer, LayerSpec, ProducerGenerations, UsableLayer,
-    next_producer_id,
+    EncodedFrame, Encoder, EncoderState, Layer, LayerSpec, ProducerGenerations, Track, UsableLayer,
+    next_producer_id, software_low_config,
 };
 use crate::gpu::{Converter, Gpu, SendCom};
 use crate::media::vdec::copy_nv12_staging;
@@ -191,13 +191,53 @@ impl VideoPipeline {
         cursor: bool,
         sink: impl FnMut(&EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
+        Self::start_for(gpu, src, preset, cursor, Track::Screen, false, sink)
+    }
+
+    /// One independent track's pipeline (etapa 3, 2.1): `track` picks
+    /// the layer plan (screen preset plan vs webcam best-mode/360p30
+    /// plan) and `secondary` marks the webcam riding beside an
+    /// already-running screen pipeline. A secondary starts its low
+    /// hardware layer first and never falls back to a software
+    /// encoder: when the fourth encoder session is refused the
+    /// webcam keeps only its real 360p30 low layer (explicit log),
+    /// and when no hardware layer starts at all the track fails
+    /// loudly instead of silently spending CPU. A primary keeps the
+    /// established explicit software fallback when no GPU encoder
+    /// serves it.
+    pub fn start_for(
+        gpu: Arc<Gpu>,
+        src: &Source,
+        preset: Preset,
+        cursor: bool,
+        track: Track,
+        secondary: bool,
+        sink: impl FnMut(&EncodedFrame) + Send + 'static,
+    ) -> Result<Self> {
         let stats = Arc::new(Stats::default());
         let (src_w, src_h) = crate::capture::source_size(src)?;
         if src_w < 2 || src_h < 2 {
             anyhow::bail!("A janela está minimizada ou sem tamanho válido.");
         }
-        let fps = preset.fps.max(1);
-        let hw_plan = preset.layer_plan(src_w, src_h);
+        let hw_plan = if track == Track::Webcam {
+            preset.webcam_layer_plan(src_w, src_h)
+        } else {
+            preset.layer_plan(src_w, src_h)
+        };
+        // The webcam is an independent track (2.1): its capture runs
+        // at the webcam plan's own rate (30 fps), never at the screen
+        // preset's chosen fps, so a low screen rate cannot drag the
+        // webcam low below 30 when the camera can deliver it. The
+        // screen track keeps the preset rate (adaptive FPS included).
+        let fps = if track == Track::Webcam {
+            hw_plan
+                .iter()
+                .map(|s| s.fps())
+                .max()
+                .unwrap_or_else(|| preset.fps.max(1))
+        } else {
+            preset.fps.max(1)
+        };
         let hw_usable = hw_plan
             .iter()
             .find(|s| s.layer == Layer::High)
@@ -206,63 +246,86 @@ impl VideoPipeline {
         let shared_sink: SharedSink = Arc::new(Mutex::new(Box::new(sink)));
         let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
 
-        // Hardware first for every planned layer; the low sibling is
-        // best-effort (a session with only the high layer still works).
-        // If even the primary hardware encoder refuses, fall back to the
-        // single capped software layer (sync MFT, system-memory input).
+        // Hardware first for every planned layer, each best-effort
+        // after the first success (a session with only one layer still
+        // works). A secondary track attempts its LOW layer first, so
+        // a refused fourth encoder session degrades the webcam to
+        // its real low layer instead of eliminating it. Only a
+        // primary with no hardware layer at all takes the established
+        // explicit software fallback (single capped layer); a
+        // secondary fails loudly instead (see `start_for`).
+        let mut attempt_order: Vec<usize> = (0..hw_plan.len()).collect();
+        if secondary {
+            attempt_order.sort_by_key(|&i| hw_plan[i].layer != Layer::Low);
+        }
         let mut started: Vec<(LayerSpec, Arc<Encoder>)> = Vec::new();
-        match Encoder::start(
-            &gpu.device,
-            hw_plan[0].cfg,
-            encoder_sink(
-                stats.clone(),
-                hw_usable,
-                &shared_sink,
-                next_producer_id(),
-                generations.clone(),
-            ),
-        ) {
-            Ok(first) => {
-                let first = Arc::new(first);
-                started.push((hw_plan[0], first));
-                for spec in &hw_plan[1..] {
-                    match Encoder::start(
-                        &gpu.device,
-                        spec.cfg,
-                        encoder_sink(
-                            stats.clone(),
-                            hw_usable,
-                            &shared_sink,
-                            next_producer_id(),
-                            generations.clone(),
-                        ),
-                    ) {
-                        Ok(enc) => started.push((*spec, Arc::new(enc))),
-                        Err(e) => eprintln!(
+        let mut hw_err: Option<anyhow::Error> = None;
+        for idx in attempt_order {
+            let spec = hw_plan[idx];
+            match Encoder::start(
+                &gpu.device,
+                spec.cfg,
+                encoder_sink(
+                    stats.clone(),
+                    hw_usable,
+                    &shared_sink,
+                    next_producer_id(),
+                    generations.clone(),
+                ),
+            ) {
+                Ok(enc) => started.push((spec, Arc::new(enc))),
+                Err(e) => {
+                    if secondary && spec.layer == Layer::High {
+                        eprintln!(
+                            "[pipeline] webcam: sessão de encoder indisponível para a alta; seguindo só na baixa 360p30: {e:#}"
+                        );
+                    } else {
+                        eprintln!(
                             "[pipeline] camada {} indisponível, seguindo sem ela: {e:#}",
                             spec.layer.name()
-                        ),
+                        );
                     }
+                    hw_err = Some(e);
                 }
             }
-            Err(hw_err) => {
-                let spec = preset.software_layer_plan(src_w, src_h)[0];
-                eprintln!(
-                    "[pipeline] sem encoder de GPU ({hw_err:#}); usando software H.264 até 720p30"
-                );
-                let enc = Encoder::start_software(
-                    spec.cfg,
-                    encoder_sink(
-                        stats.clone(),
-                        spec.layer,
-                        &shared_sink,
-                        next_producer_id(),
-                        generations.clone(),
-                    ),
-                )?;
-                started.push((spec, Arc::new(enc)));
-            }
         }
+        if started.is_empty() {
+            if secondary {
+                anyhow::bail!(
+                    "webcam: nenhum encoder de hardware disponível para a faixa (sem fallback de software)"
+                );
+            }
+            let spec = if track == Track::Webcam {
+                let base = hw_plan
+                    .iter()
+                    .find(|s| s.layer == Layer::Low)
+                    .unwrap_or(&hw_plan[0]);
+                LayerSpec::new(Layer::Low, software_low_config(base.cfg))
+            } else {
+                preset.software_layer_plan(src_w, src_h)[0]
+            };
+            eprintln!(
+                "[pipeline] sem encoder de GPU ({:#}); usando software H.264 até 720p30",
+                hw_err
+                    .as_ref()
+                    .map(|e| format!("{e:#}"))
+                    .unwrap_or_default()
+            );
+            let enc = Encoder::start_software(
+                spec.cfg,
+                encoder_sink(
+                    stats.clone(),
+                    spec.layer,
+                    &shared_sink,
+                    next_producer_id(),
+                    generations.clone(),
+                ),
+            )?;
+            started.push((spec, Arc::new(enc)));
+        }
+        // Plan order (high first, the usable layer) regardless of the
+        // order the hardware sessions were claimed in.
+        started.sort_by_key(|(s, _)| s.layer == Layer::Low);
 
         let usable_idx = started
             .iter()

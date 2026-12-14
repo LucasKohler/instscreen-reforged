@@ -1,6 +1,6 @@
 //! A live share: video pipeline + (optional) audio + WebRTC hub + signaling + stats loop.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::capture::Source;
-use crate::encoder::{Encoder, EncoderKind, EncoderState, Layer, LayerRuntime, UsableLayer};
+use crate::encoder::{Encoder, EncoderKind, EncoderState, Layer, LayerRuntime, Track, UsableLayer};
 use crate::gpu::Gpu;
 use crate::pipeline::{Preset, VideoPipeline};
 use crate::rtc::Hub;
@@ -18,7 +18,13 @@ use crate::stats::{Sampler, Snapshot};
 // No `Clone`/`Debug`: the config moves the room possession handle, which can
 // be neither cloned (a lease is owned, not copied) nor printed.
 pub struct SessionConfig {
-    pub source: Source,
+    /// Screen source (`None` for a webcam-only share, etapa 3, 2.1:
+    /// screen and webcam are independent tracks under the same
+    /// identity/slot, never alternatives for one sender).
+    pub screen: Option<Source>,
+    /// Accompanying webcam source (`Some` beside a screen, or alone
+    /// for a webcam-only share). `None` = no webcam track.
+    pub webcam: Option<Source>,
     pub preset: Preset,
     pub audio: crate::audio::AudioMode,
     pub upload_kbps: u32,
@@ -34,6 +40,25 @@ pub struct SessionConfig {
     /// lease handle for the fixed room (released only when the session is
     /// torn down); `None` is a session started without an acquisition.
     pub room_acquisition: Option<crate::config::RoomAcquisition>,
+}
+
+impl SessionConfig {
+    pub fn tracks(&self) -> (bool, bool) {
+        (self.screen.is_some(), self.webcam.is_some())
+    }
+}
+
+/// Audio policy per track combination (etapa 3, 2.1): Opus belongs
+/// to the SCREEN track's PC audio. A webcam-only share never starts
+/// audio capture (the webcam track itself carries no microphone),
+/// whatever the caller configured; with a screen present the
+/// configured mode applies unchanged.
+fn session_audio(has_screen: bool, audio: crate::audio::AudioMode) -> crate::audio::AudioMode {
+    if has_screen {
+        audio
+    } else {
+        crate::audio::AudioMode::Off
+    }
 }
 
 /// A fixed room: an indivisible id/token pair. Serialized whole (both fields
@@ -307,6 +332,178 @@ pub(crate) fn titular_applied_kbps(
     next_encoder_bitrate(current_kbps, desired).map(|_| desired)
 }
 
+/// Per-track control state (etapa 3, 2.1): the control loop's
+/// titular/applied-rate machine, duplicated per pipeline so screen
+/// and webcam layer sets, applied rates and FPS adaptation never
+/// share state. `gate` is `Some` only for the primary pipeline (the
+/// preview's usable-layer gate); a secondary webcam routes purely
+/// through the hub's per-peer selectors.
+struct TrackCtl {
+    pipeline: Arc<Mutex<Option<VideoPipeline>>>,
+    track: Track,
+    gate: Option<Arc<UsableLayer>>,
+    titular_layer: Layer,
+    current: u32,
+    identity: Option<TitularIdentity>,
+    sent_nominal: Vec<(Layer, u32)>,
+    base_fps: u32,
+    cur_fps: u32,
+    low_bw_streak: u32,
+    high_bw_streak: u32,
+    adapt_fps: bool,
+}
+
+struct TrackTick {
+    gone: bool,
+    source_closed: bool,
+    snapshot: Option<Snapshot>,
+}
+
+/// One 1 s control tick for one track's pipeline: exactly the
+/// established primary-track behaviour (runtime-fallback snapshot,
+/// applied-rate hysteresis, adaptive FPS, stats sample), published
+/// to that track's hub fields and priced from that track's encoder
+/// ceiling (`target_kbps` for the screen, the combined-budget
+/// `webcam_target_kbps` for the webcam). `sampler` is `Some` only
+/// for the primary (the CSV/snapshot stream stays screen-shaped).
+fn control_track_tick(
+    hub: &Hub,
+    ctl: &mut TrackCtl,
+    sampler: Option<&mut Sampler>,
+    preview_kf: &AtomicBool,
+) -> TrackTick {
+    let (snapshot, source_closed) = {
+        let guard = ctl.pipeline.lock().unwrap();
+        let Some(p) = guard.as_ref() else {
+            return TrackTick {
+                gone: true,
+                source_closed: false,
+                snapshot: None,
+            };
+        };
+        if ctl.gate.is_some() && preview_kf.swap(false, Relaxed) {
+            p.force_keyframe();
+        }
+        let live = state_from_encoders(&p.encoders);
+        let live_nominal_layers = nominal_layers(&live);
+        let live_titular = titular_info(&live);
+        let live_identity = live_titular.map(|info| titular_identity(&live, &info));
+        if live_nominal_layers != ctl.sent_nominal
+            || (live_identity.is_some() && live_identity != ctl.identity)
+        {
+            ctl.sent_nominal = live_nominal_layers.clone();
+            if let (Some(info), Some(identity)) = (live_titular, &live_identity) {
+                ctl.current = titular_current_after_change(
+                    ctl.identity.as_ref(),
+                    ctl.current,
+                    identity,
+                    &info,
+                );
+                ctl.titular_layer = info.layer;
+                ctl.identity = Some(identity.clone());
+            }
+            match ctl.track {
+                Track::Screen => hub.set_available_layers_with_applied(
+                    &live_nominal_layers,
+                    Some((ctl.titular_layer, ctl.current)),
+                ),
+                Track::Webcam => hub.set_webcam_available_layers_with_applied(
+                    &live_nominal_layers,
+                    Some((ctl.titular_layer, ctl.current)),
+                ),
+            }
+        }
+        if let Some(gate) = &ctl.gate
+            && let Some(target) = live.usable_layer()
+            && gate.get() != target
+            && gate.pending() != Some(target)
+        {
+            p.arm_usable_switch(gate, target);
+            p.force_keyframe();
+        }
+        let target = match ctl.track {
+            Track::Screen => hub.target_kbps(),
+            Track::Webcam => hub.webcam_target_kbps(),
+        };
+        if let Some(info) = live_titular
+            && let Some(applied) = titular_applied_kbps(ctl.current, target, info.nominal_kbps)
+        {
+            p.set_bitrate(applied.saturating_mul(1000));
+            ctl.current = applied;
+            hub.set_applied_titular_kbps_track(ctl.track, info.layer, applied);
+        }
+        if ctl.adapt_fps && ctl.base_fps > 30 {
+            if target < 2000 {
+                ctl.low_bw_streak += 1;
+                ctl.high_bw_streak = 0;
+                if ctl.low_bw_streak >= 3 && ctl.cur_fps > 30 {
+                    ctl.cur_fps = 30;
+                    p.set_fps(30);
+                }
+            } else if target >= 2800 {
+                ctl.high_bw_streak += 1;
+                ctl.low_bw_streak = 0;
+                if ctl.high_bw_streak >= 4 && ctl.cur_fps != ctl.base_fps {
+                    ctl.cur_fps = ctl.base_fps;
+                    p.set_fps(ctl.base_fps);
+                }
+            } else {
+                ctl.low_bw_streak = 0;
+                ctl.high_bw_streak = 0;
+            }
+        }
+        let snapshot = sampler.map(|s| {
+            let viewers = hub.len();
+            let (upload_budget_kbps, accounted_kbps) = hub.budget_snapshot();
+            s.sample_with_budget(
+                &p.stats,
+                p.dropped(),
+                viewers,
+                ctl.current,
+                upload_budget_kbps,
+                accounted_kbps,
+            )
+        });
+        (snapshot, p.source_closed())
+    };
+    TrackTick {
+        gone: false,
+        source_closed,
+        snapshot,
+    }
+}
+
+impl TrackCtl {
+    fn new(
+        pipeline: Arc<Mutex<Option<VideoPipeline>>>,
+        track: Track,
+        state: &EncoderState,
+        fallback_kbps: u32,
+        gate: Option<Arc<UsableLayer>>,
+        adapt_fps: bool,
+    ) -> Self {
+        let initial = titular_info(state).unwrap_or(TitularInfo {
+            layer: state.usable_layer().unwrap_or(Layer::High),
+            nominal_kbps: fallback_kbps.max(1),
+            initial_kbps: fallback_kbps.max(1),
+        });
+        Self {
+            pipeline,
+            track,
+            gate,
+            titular_layer: initial.layer,
+            current: initial.initial_kbps,
+            identity: Some(titular_identity(state, &initial)),
+            sent_nominal: nominal_layers(state),
+            base_fps: 0,
+            cur_fps: 0,
+            low_bw_streak: 0,
+            high_bw_streak: 0,
+            adapt_fps,
+        }
+    }
+}
+
 pub struct Session {
     /// Room pair this session admitted viewers with (identifies the share in the UI).
     pub room: Room,
@@ -358,6 +555,16 @@ pub struct Session {
     relay_connected: Option<Arc<Mutex<Vec<bool>>>>,
     audio: Option<crate::audio::AudioCapture>,
     pipeline: Arc<Mutex<Option<VideoPipeline>>>,
+    /// Secondary webcam pipeline (etapa 3, 2.1): `Some` only when a
+    /// screen+webcam session actually started the webcam track
+    /// (a refused fourth encoder session can still stop it at
+    /// start — then this stays `None` and the session runs
+    /// screen-only, loudly logged). A webcam-only session's
+    /// pipeline is `pipeline` above.
+    webcam_pipeline: Arc<Mutex<Option<VideoPipeline>>>,
+    /// Start-time snapshot of the webcam pipeline, fallback for
+    /// `webcam_encoder_state()` when its encoders are gone.
+    webcam_enc_state: Option<EncoderState>,
     /// Our own stream decoded back, as friends see it (only while `preview_on`; lazy-started).
     pub preview: Arc<Mutex<Option<crate::decoder::Nv12>>>,
     preview_on: Arc<AtomicBool>,
@@ -397,11 +604,26 @@ impl Session {
         owner_media_gate: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         let timer = crate::prio::HighResTimer::acquire();
+        // Track combination (etapa 3, 2.1): screen and webcam are
+        // independent tracks under this one identity/slot. The
+        // primary pipeline is the screen when present, else the
+        // webcam; a webcam beside a screen starts as a secondary.
+        let (has_screen, has_webcam_cfg) = cfg.tracks();
+        if !has_screen && !has_webcam_cfg {
+            bail!("nenhuma fonte (tela ou webcam) para transmitir");
+        }
+        let primary_track = if has_screen {
+            Track::Screen
+        } else {
+            Track::Webcam
+        };
+        let primary_source = cfg.screen.as_ref().or(cfg.webcam.as_ref()).unwrap();
         // Every effective layer's encoder (set once the pipeline is up, as
         // weak handles — see `encoder_keyframe_callback`): a viewer's
         // PLI/FIR forces an IDR on all layers, each coalesced by its own
         // gate (at most one IDR/s per layer).
         let layer_encoders: Arc<OnceLock<Vec<Weak<Encoder>>>> = Arc::new(OnceLock::new());
+        let webcam_encoders_cell: Arc<OnceLock<Vec<Weak<Encoder>>>> = Arc::new(OnceLock::new());
         let hub = Hub::new(
             cfg.preset.kbps,
             cfg.upload_kbps,
@@ -425,36 +647,45 @@ impl Session {
         // `select_initial` below).
         let usable_gate = Arc::new(UsableLayer::new_unselected());
         let gate2 = usable_gate.clone();
-        let pipeline = VideoPipeline::start(gpu, &cfg.source, cfg.preset, cfg.cursor, move |f| {
-            // Both encoded layers go to the RTC router, which selects
-            // per viewer (a peer mid-switch only ever sees its target's
-            // decodable AU -- the bitstreams are never interleaved).
-            h2.send_video_layer(
-                f.data.clone(),
-                f.capture_time,
-                f.keyframe,
-                f.layer,
-                f.producer,
-            );
-            // The local preview keeps decoding the ONE usable layer
-            // stream (gate semantics unchanged, incl. runtime fallback).
-            if !gate2.accept_frame(f) {
-                return;
-            }
-            if on.load(Relaxed)
-                && let Ok(mut guard) = ptx_slot.lock()
-                && let Some(ptx) = guard.as_ref()
-            {
-                match ptx.try_send((f.data.clone(), None)) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => kf.store(true, Relaxed),
-                    Err(TrySendError::Disconnected(_)) => {
-                        *guard = None;
-                        on.store(false, Relaxed);
+        let pipeline = VideoPipeline::start_for(
+            gpu.clone(),
+            primary_source,
+            cfg.preset,
+            cfg.cursor,
+            primary_track,
+            false,
+            move |f| {
+                // Both encoded layers go to the RTC router, which selects
+                // per viewer (a peer mid-switch only ever sees its target's
+                // decodable AU -- the bitstreams are never interleaved).
+                h2.send_video_track(
+                    primary_track,
+                    f.data.clone(),
+                    f.capture_time,
+                    f.keyframe,
+                    f.layer,
+                    f.producer,
+                );
+                // The local preview keeps decoding the ONE usable layer
+                // stream (gate semantics unchanged, incl. runtime fallback).
+                if !gate2.accept_frame(f) {
+                    return;
+                }
+                if on.load(Relaxed)
+                    && let Ok(mut guard) = ptx_slot.lock()
+                    && let Some(ptx) = guard.as_ref()
+                {
+                    match ptx.try_send((f.data.clone(), None)) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => kf.store(true, Relaxed),
+                        Err(TrySendError::Disconnected(_)) => {
+                            *guard = None;
+                            on.store(false, Relaxed);
+                        }
                     }
                 }
-            }
-        })
+            },
+        )
         .context("falha ao iniciar captura/encoder")?;
         let _ = layer_encoders.set(
             pipeline
@@ -467,11 +698,28 @@ impl Session {
         // and the titular's real initial rate, atomically, and teach
         // it the per-layer IDR ask; the control loop refreshes this
         // when a runtime encoder fallback changes the set/producer.
-        hub.set_available_layers_with_applied(
-            &nominal_layers(&pipeline.encoder_state),
-            titular_info(&pipeline.encoder_state).map(|info| (info.layer, info.initial_kbps)),
-        );
-        hub.set_on_keyframe_layer(encoder_layer_keyframe_callback(layer_encoders.clone()));
+        // Published to the PRIMARY track's hub fields (etapa 3, 2.1):
+        // a webcam-only session populates the webcam fields and
+        // leaves the screen fields at their preset defaults, which
+        // admission never prices (no screen MID is assigned).
+        match primary_track {
+            Track::Screen => hub.set_available_layers_with_applied(
+                &nominal_layers(&pipeline.encoder_state),
+                titular_info(&pipeline.encoder_state).map(|info| (info.layer, info.initial_kbps)),
+            ),
+            Track::Webcam => hub.set_webcam_available_layers_with_applied(
+                &nominal_layers(&pipeline.encoder_state),
+                titular_info(&pipeline.encoder_state).map(|info| (info.layer, info.initial_kbps)),
+            ),
+        }
+        match primary_track {
+            Track::Screen => {
+                hub.set_on_keyframe_layer(encoder_layer_keyframe_callback(layer_encoders.clone()))
+            }
+            Track::Webcam => hub.set_on_keyframe_webcam_layer(encoder_layer_keyframe_callback(
+                layer_encoders.clone(),
+            )),
+        }
         usable_gate.select_initial(pipeline.encoder_state.usable_layer().unwrap_or(Layer::High));
         // The first decodable AU may already have been dropped while the
         // gate was unselected: force the next one so the stream starts
@@ -483,7 +731,68 @@ impl Session {
             pipeline.encoders.iter().map(Arc::downgrade).collect();
         let out_size = (pipeline.out_w, pipeline.out_h);
 
-        let audio = match crate::audio::AudioCapture::start(cfg.audio.clone(), hub.clone()) {
+        // Secondary webcam track (etapa 3, 2.1): starts beside the
+        // screen under the same identity/slot. Hardware-only by
+        // contract (`start_for(secondary = true)`): a refused fourth
+        // encoder session keeps only its real 360p30 low layer
+        // inside the pipeline; no hardware layer at all fails HERE
+        // and the session continues screen-only — loudly, never as a
+        // silent software webcam.
+        let mut webcam_pipeline_started: Option<VideoPipeline> = None;
+        if has_screen && has_webcam_cfg {
+            let h3 = hub.clone();
+            match VideoPipeline::start_for(
+                gpu.clone(),
+                cfg.webcam.as_ref().unwrap(),
+                cfg.preset,
+                cfg.cursor,
+                Track::Webcam,
+                true,
+                move |f| {
+                    h3.send_video_track(
+                        Track::Webcam,
+                        f.data.clone(),
+                        f.capture_time,
+                        f.keyframe,
+                        f.layer,
+                        f.producer,
+                    );
+                },
+            ) {
+                Ok(wp) => {
+                    let _ = webcam_encoders_cell
+                        .set(wp.encoders.iter().map(Arc::downgrade).collect::<Vec<_>>());
+                    hub.set_webcam_available_layers_with_applied(
+                        &nominal_layers(&wp.encoder_state),
+                        titular_info(&wp.encoder_state).map(|info| (info.layer, info.initial_kbps)),
+                    );
+                    hub.set_on_keyframe_webcam_layer(encoder_layer_keyframe_callback(
+                        webcam_encoders_cell.clone(),
+                    ));
+                    wp.force_keyframe();
+                    webcam_pipeline_started = Some(wp);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[webcam] faixa secundária indisponível, seguindo só com a tela: {e:#}"
+                    );
+                }
+            }
+        }
+        let has_webcam_effective =
+            webcam_pipeline_started.is_some() || primary_track == Track::Webcam;
+        hub.set_sender_tracks(has_screen, has_webcam_effective);
+        let webcam_enc_state = webcam_pipeline_started
+            .as_ref()
+            .map(|wp| wp.encoder_state.clone());
+
+        // Opus só com tela (etapa 3, 2.1): webcam isolada não abre
+        // captura de áudio alguma, mesmo que a UI tenha pedido.
+        let audio_mode = session_audio(has_screen, cfg.audio.clone());
+        if !has_screen && !matches!(cfg.audio, crate::audio::AudioMode::Off) {
+            eprintln!("[audio] desativado: webcam não envia áudio");
+        }
+        let audio = match crate::audio::AudioCapture::start(audio_mode, hub.clone()) {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("[audio] desativado: {e:#}");
@@ -638,11 +947,18 @@ impl Session {
                         room: room.clone(),
                         owner_pubhex: seat.owner_pubhex.clone(),
                         identity_key: Arc::new(identity_key),
-                        sources: vec![if matches!(cfg.source, Source::Webcam { .. }) {
-                            crate::relay::TransmitterSource::Webcam
-                        } else {
-                            crate::relay::TransmitterSource::Screen
-                        }],
+                        // Both tracks register under this one identity
+                        // (etapa 3, 2.1): one slot, two sources.
+                        sources: {
+                            let mut v = Vec::new();
+                            if has_screen {
+                                v.push(crate::relay::TransmitterSource::Screen);
+                            }
+                            if has_webcam_effective {
+                                v.push(crate::relay::TransmitterSource::Webcam);
+                            }
+                            v
+                        },
                         on_granted: Arc::new(|| {}),
                         on_lost,
                         request_retry: Duration::from_secs(5),
@@ -658,11 +974,12 @@ impl Session {
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let end_reason = Arc::new(Mutex::new(None));
         let last = Arc::new(Mutex::new(Snapshot::default()));
-        let closed_msg = if matches!(cfg.source, Source::Webcam { .. }) {
+        let closed_msg = if primary_track == Track::Webcam {
             "A câmera foi desconectada."
         } else {
             "A janela transmitida foi fechada."
         };
+        let webcam_closed_msg = "A câmera foi desconectada.";
         // Applied-rate state starts at the TITULAR producer's real
         // INITIAL rate (e.g. sole software Low = 2_500), never at the
         // preset and never at a fallback titular's nominal ceiling:
@@ -672,24 +989,62 @@ impl Session {
         // recover up to, and the titular identity lets later ticks
         // tell an unchanged producer (preserve applied) from a
         // fallback substitute (rebase on its initial rate).
-        let initial_nominal_layers = nominal_layers(&enc_state);
-        let initial_titular = titular_info(&enc_state).unwrap_or(TitularInfo {
-            layer: enc_state.usable_layer().unwrap_or(Layer::High),
-            nominal_kbps: cfg.preset.kbps.max(1),
-            initial_kbps: cfg.preset.kbps.max(1),
-        });
-        let initial_identity = titular_identity(&enc_state, &initial_titular);
         let base_fps = cfg.preset.fps.max(1);
+        // Adaptive-FPS base per track: the SCREEN track adapts around
+        // the preset rate; a webcam primary instead anchors on its
+        // own plan rate (30 fps), so the screen preset chosen can
+        // neither drag the webcam capture down nor bounce it back up
+        // to the screen rate under congestion/recovery (2.1).
+        let primary_base_fps = if primary_track == Track::Webcam {
+            enc_state
+                .layers
+                .iter()
+                .map(|l| l.fps)
+                .max()
+                .unwrap_or(base_fps)
+                .max(1)
+        } else {
+            base_fps
+        };
+        let webcam_pipeline = Arc::new(Mutex::new(webcam_pipeline_started));
+        let mut primary_ctl = TrackCtl::new(
+            pipeline.clone(),
+            primary_track,
+            &enc_state,
+            cfg.preset.kbps,
+            Some(usable_gate.clone()),
+            true,
+        );
+        primary_ctl.base_fps = primary_base_fps;
+        primary_ctl.cur_fps = primary_base_fps;
+        let secondary_ctl = webcam_enc_state.as_ref().map(|ws| {
+            let mut ctl = TrackCtl::new(
+                webcam_pipeline.clone(),
+                Track::Webcam,
+                ws,
+                cfg.preset.kbps,
+                None,
+                false,
+            );
+            let webcam_fps = ws
+                .layers
+                .iter()
+                .map(|l| l.fps)
+                .max()
+                .unwrap_or(base_fps)
+                .max(1);
+            ctl.base_fps = webcam_fps;
+            ctl.cur_fps = webcam_fps;
+            ctl
+        });
         let control = {
-            let (hub, pipeline, stopped, stop_signal, end_reason, last, preview_kf, gate_ctl) = (
+            let (hub, stopped, stop_signal, end_reason, last, preview_kf) = (
                 hub.clone(),
-                pipeline.clone(),
                 stopped.clone(),
                 stop_signal.clone(),
                 end_reason.clone(),
                 last.clone(),
                 preview_kf.clone(),
-                usable_gate.clone(),
             );
             let csv = cfg.stats_csv.clone();
             std::thread::Builder::new()
@@ -703,13 +1058,8 @@ impl Session {
                             Sampler::new(None).unwrap()
                         }
                     };
-                    let (mut titular_layer, mut current) =
-                        (initial_titular.layer, initial_titular.initial_kbps);
-                    let mut titular_identity_state = Some(initial_identity);
-                    let mut sent_nominal_layers = initial_nominal_layers;
-                    let mut cur_fps = base_fps;
-                    let mut low_bw_streak = 0u32;
-                    let mut high_bw_streak = 0u32;
+                    let mut primary_ctl = primary_ctl;
+                    let mut secondary_ctl = secondary_ctl;
                     while !stopped.load(Relaxed) {
                         let (lock, cv) = &*stop_signal;
                         let g = lock.lock().unwrap();
@@ -719,164 +1069,44 @@ impl Session {
                         if stopped.load(Relaxed) {
                             break;
                         }
-                        let (snap, source_closed) = {
-                            let guard = pipeline.lock().unwrap();
-                            let Some(p) = guard.as_ref() else { break };
-                            if preview_kf.swap(false, Relaxed) {
-                                // Coalesced by each encoder's IDR gate with viewers'
-                                // PLI/FIR: at most one IDR per second per layer.
-                                p.force_keyframe();
-                            }
-                            // Runtime encoder fallback (Linux VA-API -> software low):
-                            // arm the sending gate's switch to the new usable layer
-                            // and force its IDR — the gate only forwards from the
-                            // first decodable low keyframe (IDR+SPS/PPS), dropping
-                            // tail high frames and low P-frames before it, so the
-                            // two bitstreams are never interleaved. Arming goes
-                            // through the pipeline (`arm_usable_switch`): it is
-                            // serialized on the shared-sink delivery lock (and,
-                            // on Linux, only lands once the titular's fallback
-                            // flag is raised), so a low-sibling AU already in
-                            // flight can neither satisfy the armed switch nor be
-                            // interleaved after it — only the substitute
-                            // producer's first decodable AU completes it.
-                            let live = state_from_encoders(&p.encoders);
-                            // Keep the RTC router's layer set current: a
-                            // runtime encoder fallback (e.g. VA-API ->
-                            // software low) retargets every peer onto the
-                            // sole remaining layer with deduped IDR asks.
-                            // This ~1 s update never undoes the producer
-                            // gate the router arms on delivery itself
-                            // (first AU of the substitute producer,
-                            // stamped under the pipeline delivery lock):
-                            // a peer already on Low keeps that gate until
-                            // the substitute's decodable AU, even though
-                            // the layer tag never changed.
-                            let live_nominal_layers = nominal_layers(&live);
-                            let live_titular = titular_info(&live);
-                            let live_identity =
-                                live_titular.map(|info| titular_identity(&live, &info));
-                            // Publish a new layers snapshot only when
-                            // the nominal set/ceilings changed OR the
-                            // titular producer identity changed (a
-                            // fallback substitute under the same layer
-                            // tag and nominal ceiling still resets the
-                            // effective rate to its real initial rate).
-                            // The effective titular rate carried into
-                            // that ONE atomic Hub snapshot is decided
-                            // against the PREVIOUS tick's identity:
-                            // unchanged producer (sister retired beside
-                            // a healthy titular) preserves the applied
-                            // rate -- no nominal overwrite, no redundant
-                            // encoder request below; changed producer
-                            // rebases on its real INITIAL rate, never
-                            // its nominal ceiling. Nominal and applied
-                            // in the snapshot come from this same live
-                            // state/tick, and the Hub fires any owed
-                            // IDR asks only after its locks drop.
-                            if live_nominal_layers != sent_nominal_layers
-                                || (live_identity.is_some()
-                                    && live_identity != titular_identity_state)
-                            {
-                                sent_nominal_layers = live_nominal_layers.clone();
-                                if let (Some(info), Some(identity)) = (live_titular, &live_identity)
-                                {
-                                    current = titular_current_after_change(
-                                        titular_identity_state.as_ref(),
-                                        current,
-                                        identity,
-                                        &info,
-                                    );
-                                    titular_layer = info.layer;
-                                    titular_identity_state = Some(identity.clone());
-                                }
-                                hub.set_available_layers_with_applied(
-                                    &live_nominal_layers,
-                                    Some((titular_layer, current)),
-                                );
-                            }
-                            if let Some(target) = live.usable_layer()
-                                && gate_ctl.get() != target
-                                && gate_ctl.pending() != Some(target)
-                            {
-                                p.arm_usable_switch(&gate_ctl, target);
-                                p.force_keyframe();
-                            }
-                            // Global encoder ceiling: nominal rate capped
-                            // by the TOTAL 70% upload budget -- never
-                            // divided among viewers, so a peer admitted
-                            // on Low cannot reduce the high layer's
-                            // effective rate (admission and promotion
-                            // enforce the budget by layer). Read AFTER
-                            // the fallback update above, so this same
-                            // tick already prices the new layers.
-                            let target = hub.target_kbps();
-                            // Only touch the titular encoder on >10%
-                            // changes (rate-control resets cost quality),
-                            // clamped to that layer's nominal ceiling,
-                            // and publish exactly what was requested:
-                            // hub accounting/BWE/CSV follow the applied
-                            // rate this same tick; the sister layer is
-                            // untouched.
-                            // `p.set_bitrate` reaches the pipeline's
-                            // designated usable encoder in both twins
-                            // (the same object across the Linux in-place
-                            // VA-API -> software fallback, which is the
-                            // substitute titular producer then) -- the
-                            // titular encoder, never the sister.
-                            if let Some(info) = live_titular
-                                && let Some(applied) =
-                                    titular_applied_kbps(current, target, info.nominal_kbps)
-                            {
-                                p.set_bitrate(applied.saturating_mul(1000));
-                                current = applied;
-                                hub.set_applied_titular_kbps(info.layer, applied);
-                            }
-                            // Adaptive FPS fallback: under sustained heavy congestion (<2 Mbps), drop
-                            // 60 -> 30 fps so each frame keeps 2x bits/pixel instead of turning blocky.
-                            if base_fps > 30 {
-                                if target < 2000 {
-                                    low_bw_streak += 1;
-                                    high_bw_streak = 0;
-                                    if low_bw_streak >= 3 && cur_fps > 30 {
-                                        cur_fps = 30;
-                                        p.set_fps(30);
-                                    }
-                                } else if target >= 2800 {
-                                    high_bw_streak += 1;
-                                    low_bw_streak = 0;
-                                    if high_bw_streak >= 4 && cur_fps != base_fps {
-                                        cur_fps = base_fps;
-                                        p.set_fps(base_fps);
-                                    }
-                                } else {
-                                    low_bw_streak = 0;
-                                    high_bw_streak = 0;
-                                }
-                            }
-                            // Budget/accounted snapshot AFTER the
-                            // fallback + applied updates above: the
-                            // CSV line emitted in the tick that detects
-                            // a fallback already reflects it (no 1-tick
-                            // stale accounted/target after the switch).
-                            let viewers = hub.len();
-                            let (upload_budget_kbps, accounted_kbps) = hub.budget_snapshot();
-                            (
-                                sampler.sample_with_budget(
-                                    &p.stats,
-                                    p.dropped(),
-                                    viewers,
-                                    current,
-                                    upload_budget_kbps,
-                                    accounted_kbps,
-                                ),
-                                p.source_closed(),
-                            )
-                        };
-                        *last.lock().unwrap() = snap;
-                        if source_closed {
+                        // Primary tick (the established behaviour,
+                        // see `control_track_tick`): runtime-fallback
+                        // snapshot, applied-rate hysteresis, adaptive
+                        // FPS and the stats sample, all for the
+                        // primary track.
+                        let tick = control_track_tick(
+                            &hub,
+                            &mut primary_ctl,
+                            Some(&mut sampler),
+                            &preview_kf,
+                        );
+                        if tick.gone {
+                            break;
+                        }
+                        if let Some(snap) = tick.snapshot {
+                            *last.lock().unwrap() = snap;
+                        }
+                        if tick.source_closed {
                             *end_reason.lock().unwrap() = Some(closed_msg.into());
                             stopped.store(true, Relaxed);
+                            break;
+                        }
+                        // Secondary webcam tick (etapa 3, 2.1): same
+                        // titular machine against the webcam fields
+                        // and its combined-budget ceiling, no sampler.
+                        // A closed camera ends the session like a
+                        // closed window does (the track cannot be
+                        // renegotiated away mid-share).
+                        if let Some(wctl) = secondary_ctl.as_mut() {
+                            let wtick = control_track_tick(&hub, wctl, None, &preview_kf);
+                            if wtick.gone {
+                                break;
+                            }
+                            if wtick.source_closed {
+                                *end_reason.lock().unwrap() = Some(webcam_closed_msg.into());
+                                stopped.store(true, Relaxed);
+                                break;
+                            }
                         }
                     }
                 })?
@@ -906,6 +1136,8 @@ impl Session {
             relay_connected: owner_connected,
             audio,
             pipeline,
+            webcam_pipeline,
+            webcam_enc_state,
             preview,
             preview_on,
             preview_kf,
@@ -928,6 +1160,20 @@ impl Session {
     /// fallback updates layers/software_fallback/usable together —
     /// the session then sends only the capped low layer, starting at
     /// its first decodable keyframe (see the control loop's switch).
+    /// Effective encoder state of the SECONDARY webcam track
+    /// (etapa 3, 2.1), rebuilt live like `encoder_state()`;
+    /// `None` when this session has no webcam pipeline (screen-only,
+    /// or the secondary failed to start). A webcam-only session's
+    /// webcam state is `encoder_state()` (it is the primary).
+    #[allow(dead_code)] // read by the 2.2 viewer/UI work; the start-time snapshot fallback lives here
+    pub fn webcam_encoder_state(&self) -> Option<EncoderState> {
+        let guard = self.webcam_pipeline.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|p| state_from_encoders(&p.encoders))
+            .or_else(|| self.webcam_enc_state.clone())
+    }
+
     pub fn encoder_state(&self) -> EncoderState {
         let alive: Vec<Arc<Encoder>> = self
             .layer_encoders
@@ -1123,7 +1369,8 @@ mod tests {
     fn encoder_label_is_lock_free_while_pipeline_is_locked() {
         let gpu = Arc::new(Gpu::new().expect("linux gpu"));
         let cfg = SessionConfig {
-            source: crate::capture::test_source::source(320, 180),
+            screen: Some(crate::capture::test_source::source(320, 180)),
+            webcam: None,
             preset: Preset {
                 height: 180,
                 fps: 15,
@@ -1189,12 +1436,31 @@ impl Drop for Session {
             let _ = c.join();
         }
         self.pipeline.lock().unwrap().take();
+        self.webcam_pipeline.lock().unwrap().take();
     }
 }
 
 #[cfg(test)]
 mod room_rotation_tests {
     use super::*;
+
+    #[test]
+    fn audio_only_with_screen_webcam_alone_is_silent() {
+        // Etapa 3, 2.1: Opus é da tela; webcam isolada nunca abre
+        // áudio, mesmo com o chamador pedindo; com tela, intacto.
+        use crate::audio::AudioMode;
+        assert_eq!(
+            session_audio(true, AudioMode::System),
+            AudioMode::System,
+            "com tela, o modo configurado vale"
+        );
+        assert_eq!(
+            session_audio(false, AudioMode::System),
+            AudioMode::Off,
+            "webcam sozinha: sem microfone, sem Opus"
+        );
+        assert_eq!(session_audio(false, AudioMode::Off), AudioMode::Off);
+    }
 
     // Caminho real de configuração (sem GPU): preset -> Hub (capacidade) ->
     // alvo em kbps -> bps que o loop de controle manda ao encoder. Com

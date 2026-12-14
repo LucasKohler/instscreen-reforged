@@ -136,6 +136,20 @@ fn pick_source(a: &Args) -> Result<Source> {
         .with_context(|| format!("monitor {idx} não existe"))
 }
 
+/// First connected webcam when `--webcam`/`--webcam-only` is given
+/// (etapa 3, 2.1): accompaniment beside the screen, or the share's
+/// only track. `None` without either flag.
+fn pick_webcam(a: &Args) -> Result<Option<Source>> {
+    if !a.flag("--webcam") && !a.flag("--webcam-only") {
+        return Ok(None);
+    }
+    webcam::list()
+        .into_iter()
+        .next()
+        .with_context(|| "nenhuma webcam encontrada")
+        .map(Some)
+}
+
 pub(crate) fn validate_preset(height: u32, fps: u32, kbps: u32) -> Result<Preset> {
     if !(144..=4320).contains(&height) {
         bail!("--height deve estar entre 144 e 4320");
@@ -292,7 +306,15 @@ fn bench(a: &Args) -> Result<()> {
 fn serve(a: &Args) -> Result<()> {
     let mut app_cfg = config::AppConfig::load();
     stun::set_servers(app_cfg.stun_servers.clone());
-    let src = pick_source(a)?;
+    // Track combination (etapa 3, 2.1): screen (default) plus the
+    // first webcam with `--webcam`, or webcam alone with
+    // `--webcam-only` (which never starts audio — the session
+    // forces it off itself).
+    let (screen, webcam) = if a.flag("--webcam-only") {
+        (None, pick_webcam(a)?)
+    } else {
+        (Some(pick_source(a)?), pick_webcam(a)?)
+    };
     let p = preset(a)?;
     let http_port = a.num("--port", app_cfg.http_port as u32)?;
     if !(1024..=65520).contains(&http_port) {
@@ -334,7 +356,8 @@ fn serve(a: &Args) -> Result<()> {
     let room = acquisition.room.clone();
     let gpu = Arc::new(gpu::Gpu::new()?);
     let cfg = session::SessionConfig {
-        source: src.clone(),
+        screen,
+        webcam,
         preset: p,
         audio: if a.flag("--no-audio") {
             audio::AudioMode::Off
@@ -373,6 +396,12 @@ fn serve(a: &Args) -> Result<()> {
         room,
         room_acquisition: Some(acquisition),
     };
+    let tracks_label = match (&cfg.screen, &cfg.webcam) {
+        (Some(s), Some(w)) => format!("{} + {}", s.label(), w.label()),
+        (Some(s), None) => s.label(),
+        (None, Some(w)) => w.label(),
+        (None, None) => "sem fonte".into(),
+    };
     println!("áudio: {}", cfg.audio.label());
     let s = session::Session::start(gpu, cfg)?;
     if a.flag("--private") || app_cfg.private_stream {
@@ -382,8 +411,7 @@ fn serve(a: &Args) -> Result<()> {
     let (width, height) = s.out_size();
     println!(
         "AO VIVO: {} -> {width}x{height} via {}",
-        src.label(),
-        s.encoder_name
+        tracks_label, s.encoder_name
     );
     for l in &s.lan_links {
         println!("  rede local: {l}");
@@ -669,7 +697,7 @@ fn main() -> Result<()> {
         Some("help") | Some("--help") | Some("-h") => {
             println!(
                 "instscreen [--gui] [<link>]\n\
-                 instscreen serve [--monitor N | --window TITULO] [--height 1080] [--fps 60] [--kbps 9000 em 1080p60] [--port 8787] [--private] [--no-audio | --audio-system | --audio-app EXE] [--no-internet] [--join LINK] [--seconds N]\n\
+                 instscreen serve [--monitor N | --window TITULO] [--webcam | --webcam-only] [--height 1080] [--fps 60] [--kbps 9000 em 1080p60] [--port 8787] [--private] [--no-audio | --audio-system | --audio-app EXE] [--no-internet] [--join LINK] [--seconds N]  (--webcam: primeira webcam junto da tela; --webcam-only: só webcam, sem áudio)\n\
                  instscreen watch <link> | watch-test <link> [--name NOME] [--seconds N]\n\
                  instscreen bench [--seconds 30] [--out f.h264] [--stats-csv f.csv] | loadgen [--seconds 30]\n\
                  instscreen list | upload-test | relay-test <link> | --license"

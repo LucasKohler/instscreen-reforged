@@ -25,6 +25,14 @@ pub enum AudioChoice {
 #[serde(default)]
 pub struct AppConfig {
     pub source: SourceChoice,
+    /// Accompanying webcam BY NAME (etapa 3, 2.1): when the chosen
+    /// source is a screen and this names a connected webcam, the
+    /// share sends screen+webcam as two tracks under one identity;
+    /// `None` = no accompanying webcam. Absent in older configs
+    /// (serde default). Ignored while the source itself is the
+    /// webcam (webcam-only share).
+    #[serde(default)]
+    pub webcam: Option<String>,
     pub audio: AudioChoice,
     pub preset: usize,
     /// 0 = unknown (BWE only).
@@ -234,6 +242,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             source: SourceChoice::Monitor(0),
+            webcam: None,
             audio: AudioChoice::Auto,
             preset: 2, // 1080p60
             upload_mbps: 0.0,
@@ -966,6 +975,27 @@ mod tests {
         assert!(back.private_stream);
         assert_eq!(back.viewer_name, "sala-sintetica");
         assert_eq!(back.max_viewers, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webcam_accompaniment_defaults_absent_and_roundtrips() {
+        // Etapa 3, 2.1: configs written before the field existed load
+        // without an accompanying webcam; a named one roundtrips.
+        let legacy: AppConfig =
+            serde_json::from_str("{\"source\":{\"Monitor\":0}}").unwrap_or_default();
+        // (parse_with_migration is the real ingestion path; a bare
+        // deserialize of partial JSON also fills serde defaults.)
+        assert_eq!(legacy.webcam, None);
+        let dir = temp_config_dir("webcam-roundtrip");
+        let p = dir.join("config.json");
+        let c = AppConfig {
+            webcam: Some("FaceCam 4K".into()),
+            ..Default::default()
+        };
+        c.save_to(&p);
+        let back = AppConfig::load_from(&p);
+        assert_eq!(back.webcam.as_deref(), Some("FaceCam 4K"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
