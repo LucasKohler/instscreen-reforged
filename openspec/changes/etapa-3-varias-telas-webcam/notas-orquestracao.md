@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
-Sessão 2 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Pedir agy R2 sobre as correções da admissão. 1.2 só volta a ser marcada após aceite. Receber 2.2.
+Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
+Próxima tarefa: Receber ajuste de foco e PiP com múltiplas origens, validar integrado e revisar mídia com agy.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -13,6 +13,10 @@ Próxima tarefa: Pedir agy R2 sobre as correções da admissão. 1.2 só volta a
 - 2.1 aceita no integrado: Windows 449/4, Linux 544/12, clippy-windows e guarda GTK. Patch %TEMP%/eng-fluxo-briefings/etapa-3-varias-telas-webcam-2-1-t2.patch SHA256 C066772DC6A5D5828404C5C7FD262162F0E965AEF95BDD17DD9249E7E0EBCA65. Logs %TEMP%/instscreen-etapa2-implementacao/etapa3-2-1-integrado-*.
 - 2.1 commit d1f2daf. D.3 executado após conferir os 11 arquivos entregues com o commit. Retiradas a worktree e branch da 2.1. OpenSpec strict verde.
 - Persistência tentativa 2 aceita no gate integrado: Windows 460/4, Linux 555/12, clippy-windows, GTK e OpenSpec strict. Dez testes originais comparados com patch 1.1 sem alterar asserções. Logs %TEMP%/instscreen-etapa2-implementacao/etapa3-revisao-persistencia-t2-*; patch em %TEMP%/eng-fluxo-briefings/etapa-3-varias-telas-webcam-revisao-persistencia-t2.patch SHA256 94485E6323317E24E17A4F47619F01DA93807F7CF0464CBB8B5805E1652B51E9.
+- Correções persistência/lease em 07282de. D.3 concluído após aceite, evidência local e conferência do delta. Worktree de persistência e branch do worker removidas.
+- agy R2 ctx_fdefde75eb6a em 5f4fa29..07282de confirmou 1.1, relatou cinco achados: tentativa expirada reaparece; salto de parede mais reinício torna snapshot obsoleto; âncora ausente invalida vínculo; persistência bloqueia o fail-close do lease; corrida deny/watchdog repete on_lost. Manter 1.2 aberta até os cinco passarem nos gates.
+- 2.2 identidade RTP ctx_22b8a2c61cd3: usa timestamp de fio por faixa e trata wrap e perda inicial no loopback str0m. Diff d1f2daf + patch t3 validado em Windows 485/4, Linux 580/12, clippy-windows e GTK. Patch 2-2-t3 SHA256 2778490262587AC4FCF008C28D0C9BBB916FD9D84B8E26D9515EE580D8E9A2B1, logs etapa3-2-2-t3-*.
+- 1.2 aceita após R1/R2 agy. Correções da R2 e teste determinístico aceitos: just verify Windows 466/4 e Linux 561/12, clippy-windows, guarda GTK e OpenSpec strict. Asserções dos dez testes 1.1 preservadas. Patch admissao-r2-t2 SHA256 CF212229580405835C83D5C2C30702F9D9242853818C5E6571E8EED7A814DFB8, logs etapa3-admissao-r2-t2-*.
 
 ## Preferências e correções do Lucas
 - Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos.
@@ -21,11 +25,16 @@ Próxima tarefa: Pedir agy R2 sobre as correções da admissão. 1.2 só volta a
 - 1.2 ctx_3d9ce453d78a: renovação do dono, HTTP e liberação desancorada. ctx_2fc22ee81147: falha Linux no teste de renovação e falhas de proteção de prazo/snapshot. Patches em %TEMP%/eng-fluxo-briefings.
 - 2.1 ctx_009eab13b804: Clippy Linux rejeitou start_inner sem uso no binário. Windows 441/4, guarda GTK e clippy-windows passaram.
 - Persistência ctx_8acea2ac98f4: Windows 458/4 e clippy-windows verdes; Linux 552/1/12 (teste MQTT obteve 3 em vez de 4, rerun isolada verde). Janela reiniciada não prova sucessão; primeira criação abriu com marcador best effort. Patch preservado em %TEMP%/eng-fluxo-briefings/etapa-3-varias-telas-webcam-revisao-persistencia-lease.patch SHA256 E2E2969953FCDDB94A278F0F0526B38337BAC980A446371914BFBC0F9E9CC6DF. Logs etapa3-revisao-persistencia-*.
+- 2.2 ctx_24f7a8c37cfb: Windows 483/4, Linux 578/12, clippy-windows e GTK verdes. Rejeitada no gate semântico: ACK armazena camada pedida mas não identifica o AU alto decodificado; janela de IDR aberta não prova um quadro decodificável disponível. Patch %TEMP%/eng-fluxo-briefings/etapa-3-varias-telas-webcam-2-2.patch SHA256 69D2032B2ABF70B8FC9EA7A20E6C095A49D9A023024B32D148E1F5CD1322B45D; logs etapa3-2-2-integrado-*.
+- 2.2 ctx_136b68c45dfe: Windows 490/4, Linux 585/12 e clippy-windows verdes. Âncoras de primeiro AU divergiam com perda inicial. Patch 2-2-t2 SHA256 38A2EA32F71AA16C41CA88D68C2BB3C5E0C8F39F0FF3AC4C578065D914C700EB e logs etapa3-2-2-t2-integrado-*.
+- Admissão R2 ctx_386cf29824b2: Windows 466/4, clippy-windows e OpenSpec strict verdes. Linux 560/1/12: o teste salta ao mesmo instante em que watchdog fecha, antes de confirmar persist bloqueado. Spawn do watchdog ainda precisa falhar fechado. Patch SHA256 A3D17787D19CF38E9C841513EFF76EB2114CD775E9D2878AAC9C1D51A302EE1D. Logs etapa3-admissao-achados-r2-*.
+- 2.2 t3 resolve correlação RTP, mas a tarefa segue aberta: a origem antes em foco conserva alta e na sala multi-origem a webcam com tela própria não põe a tela em PiP.
 
 ## Pendências e dúvidas abertas
-- 1.2 segue aberta até revisão R2 do agy, com relatório R1 em %TEMP%/eng-fluxo-briefings/etapa-3-varias-telas-webcam-admissao-agy-r1.md.
 - 2.2 e 2.3. Windows com RTX 4070 Ti, Intel UHD 770 e uma câmera Logi C920e. Contêiner Linux sem /dev/dri e sem câmera. AMD e PC fraco dependem de bancada; ensaio simultâneo requer segunda webcam.
 - Inventário auditável em %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-inventario-local.log. Medições dos dois cenários aguardam a 2.2.
+- Aferir 2.2 com AU alto real por geração e proteger contra reordenação SCTP/RTP. Benchmark 2.3 depende da correção.
+- 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
-- 2.2 task_c16c90bf26f1 / Pi ctx_24f7a8c37cfb na etapa3-2-2-viewer-foco a partir de d1f2daf.
+- 2.2 task_ba2302c58219 / ctx_049a5be32816, Pi Muse Ember max, filho etapa3-2-2-viewer-foco, briefing 2-2-foco-pip-entre-origens.

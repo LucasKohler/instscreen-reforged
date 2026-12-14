@@ -1345,6 +1345,16 @@ fn owner_authority_config(
     // either, but without quarantine: that room's grants are not this
     // room's to lend, and this room starts empty by binding.
     let (seeded, blocked_until, persist) = match acquisition {
+        // Sala fixa sem âncora derivável do signer (chave ausente/
+        // inutilizável): nunca é evidência de rotação. O snapshot
+        // nem é lido como Foreign nem sobrescrito — época inteira
+        // fechada e persist que falha (rollback, nada emitido) até
+        // a identidade comprovada voltar no próximo epoch.
+        Some(a) if a.is_fixed() && anchor.is_empty() => {
+            let persist: crate::relay::AdmissionPersist =
+                Arc::new(|_| Err(anyhow::anyhow!("âncora do dono não comprovada")));
+            (Vec::new(), u64::MAX, Some(persist))
+        }
         Some(a) if a.is_fixed() => match crate::config::path() {
             Some(p) => {
                 let log = crate::config::admission_log_path(&p);

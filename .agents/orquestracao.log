@@ -41,3 +41,9 @@
 2026-12-14 | 2.1 | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | Pi ctx_0757f8a15a8c | Codex gpt-6.2-sol medium
 2026-12-14 | 1.2-revisao-persistencia-lease | rejeitada | falhou | Linux falhou no teste com dois brokers (3 de 4), passou isolado. Janela reiniciada não prova sucessão de concessão e marcador gravado best effort pode reabrir a sala sem snapshot. | 1 | Pi ctx_8acea2ac98f4 | Codex gpt-6.2-sol medium
 2026-12-14 | 1.2-revisao-persistencia-lease | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | Pi ctx_a00365bfb80d | Codex gpt-6.2-sol medium
+2026-12-14 | 2.2 | rejeitada | ok (just verify Windows/Linux + just clippy-windows) | Confirmação SCTP não correlaciona quadro alto decodificado e classificador confunde janela aberta com IDR decodificável disponível. | 1 | Pi ctx_24f7a8c37cfb | Codex gpt-6.2-sol medium
+2026-12-14 | 2.2 | rejeitada | ok (just verify Windows/Linux + just clippy-windows) | Perder o primeiro AU faz as âncoras RTP do remetente e do viewer divergirem. Medição pode faltar ou atribuir quadro incorreto. | 2 | Pi ctx_136b68c45dfe | Codex gpt-6.2-sol medium
+2026-12-14 | 1.2-achados-R2 | rejeitada | falhou | Linux 560/1/12: corrida no teste de persistência. Spawn do watchdog não falhava fechado. Windows 466/4 e clippy-windows ok. | 1 | Pi ctx_386cf29824b2 | Codex gpt-6.2-sol medium
+2026-12-14 | 1.2-achados-R2 | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | Pi ctx_e925942fde18 | Codex gpt-6.2-sol medium
+2026-12-14 | revisão admissão R1: 8 achados, 8 corrigidos, 0 justificados | revisão | ok (just verify Windows/Linux + just clippy-windows) | - | 1 | antigravity ctx_e967238a42e5 | Codex gpt-6.2-sol medium
+2026-12-14 | revisão admissão R2: 5 achados, 5 corrigidos, 0 justificados | revisão | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | antigravity ctx_fdefde75eb6a | Codex gpt-6.2-sol medium

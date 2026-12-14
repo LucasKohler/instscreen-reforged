@@ -162,6 +162,24 @@ fn owner_authority_config(
 ) -> OwnerAdmissionConfig {
     let log = crate::config::admission_log_path(config_path);
     let anchor = anchor_pubhex(signer_hex);
+    // Missing/unusable owner anchor on the fixed room is never
+    // rotation evidence: do not seed from (or overwrite) the
+    // snapshot at all — the epoch stays closed (`u64::MAX`) and
+    // persistence fails (rollback, nothing emitted) until a proven
+    // identity is derivable again. The config layer enforces the
+    // same guard for a same-room/different-anchor snapshot.
+    if anchor.is_empty() {
+        return OwnerAdmissionConfig {
+            signer: crate::relay::signing_key_from_hex(signer_hex),
+            seeded: Vec::new(),
+            blocked_until: u64::MAX,
+            persist: Some(Arc::new(|_| {
+                Err(anyhow::anyhow!("âncora do dono não comprovada"))
+            })),
+            ttl_secs: crate::relay::ADMISSION_TTL_SECS,
+            clock_margin_secs: crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
+        };
+    }
     // A snapshot that cannot prove THIS room empty (missing after
     // initialization, corrupt, unreadable) seeds nothing but carries
     // the maximum-validity quarantine floor — never an empty room.

@@ -466,6 +466,21 @@ pub(crate) fn save_admission_snapshot_for(
     anchor_pubhex: &str,
     records: &[crate::relay::AdmissionGrantRecord],
 ) -> anyhow::Result<()> {
+    // Âncora ausente/inutilizável ou divergente NESTA sala jamais
+    // sobrescreve o snapshot: sem identidade comprovada, persistir
+    // apagaria a evidência (ou ligaria o binding a uma chave
+    // errada) e reabriria as vagas. O chamador trata o erro como
+    // persistência falhada (rollback, nada emitido) até a
+    // identidade comprovada voltar; uma sala nova de verdade
+    // (Foreign) continua gravável, que é a rotação válida.
+    if anchor_pubhex.is_empty()
+        || matches!(
+            load_admission_snapshot_bound(path, room, anchor_pubhex),
+            AdmissionSnapshotLoad::AnchorMismatch(_)
+        )
+    {
+        anyhow::bail!("snapshot de admissão preservado: âncora não comprovada");
+    }
     let bound = BoundAdmissionSnapshot {
         v: 1,
         room_binding: admission_binding(room, anchor_pubhex),
@@ -490,6 +505,12 @@ pub(crate) enum AdmissionSnapshotLoad {
     /// Bound to a different room/anchor (a rotated-away pair): its
     /// grants belong to that room alone and seed nothing here.
     Foreign,
+    /// Bound to THIS room pair under a DIFFERENT owner anchor (key
+    /// lost/regenerated, signer unusable at startup): the snapshot
+    /// proves this room, but the current identity is unproven —
+    /// never rotation evidence. The file is preserved untouched and
+    /// the gate stays closed until the proven identity returns.
+    AnchorMismatch(Vec<crate::relay::AdmissionGrantRecord>),
     /// No snapshot file there.
     Missing,
     /// Present but unreadable/corrupt/unrecognizable: proves nothing.
@@ -518,6 +539,14 @@ pub(crate) fn load_admission_snapshot_bound(
                 && bound.anchor == anchor_pubhex =>
         {
             AdmissionSnapshotLoad::Matching(bound.records)
+        }
+        Ok(bound)
+            if bound.v == 1 && bound.room_binding == admission_binding(room, &bound.anchor) =>
+        {
+            // O binding casa com ESTA sala sob a âncora gravada no
+            // arquivo, mas não com a âncora corrente: mesma sala,
+            // identidade do dono não comprovada — não é rotação.
+            AdmissionSnapshotLoad::AnchorMismatch(bound.records)
         }
         Ok(bound) if bound.v == 1 => AdmissionSnapshotLoad::Foreign,
         _ => AdmissionSnapshotLoad::Unusable,
@@ -550,7 +579,21 @@ pub(crate) fn admission_seed_for_room(
 ) -> (Vec<crate::relay::AdmissionGrantRecord>, u64) {
     let max_blocked = now.saturating_add(ttl_secs).saturating_add(margin_secs);
     let log = admission_log_path(config_path);
+    // Âncora ausente/inutilizável na sala fixa nunca é evidência de
+    // rotação: nada se lê como Foreign, nada se sobrescreve (nem o
+    // marcador se toca) e o gate fica fechado a época inteira até a
+    // identidade comprovada voltar a ser derivável do signer.
+    if anchor_pubhex.is_empty() {
+        return (Vec::new(), u64::MAX);
+    }
     match load_admission_snapshot_bound(&log, room, anchor_pubhex) {
+        AdmissionSnapshotLoad::AnchorMismatch(records) => {
+            // Mesma sala sob outra âncora: as concessões seguem
+            // ocupando as vagas e o arquivo fica intocado; a época
+            // inteira fechada (`u64::MAX`) até a âncora comprovada
+            // voltar — nunca semear vazio como "sala rotacionada".
+            (records, u64::MAX)
+        }
         AdmissionSnapshotLoad::Matching(records) => {
             if !admission_authority_initialized_at(config_path)
                 && !mark_admission_authority_initialized_at(config_path)
@@ -2424,6 +2467,108 @@ mod tests {
             blocked,
             4_000 + 90 + 120,
             "perda pós-confirmação quarentena"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_anchor_never_counts_as_rotation_and_preserves_snapshot() {
+        // Achado R2 (3): chave do dono ausente/inutilizável deriva
+        // âncora vazia na sala fixa. Isso jamais é evidência de
+        // rotação: o snapshot vinculado continua intacto no disco
+        // (nem Foreign substituído, nem persist com âncora vazia) e
+        // o gate fica fechado até a identidade comprovada voltar.
+        let dir = temp_config_dir("anchor-missing");
+        let p = dir.join("config.json");
+        let room = crate::session::Room::generate();
+        let anchor = "ancora-sintetica-do-dono";
+        let record = synthetic_grant_record();
+        let log = crate::config::admission_log_path(&p);
+        crate::config::save_admission_snapshot_for(
+            &log,
+            &room,
+            anchor,
+            std::slice::from_ref(&record),
+        )
+        .unwrap();
+        let before = std::fs::read(&log).unwrap();
+
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room, "", 1_000, 90, 120);
+        assert!(seeded.is_empty());
+        assert_eq!(blocked, u64::MAX, "sem âncora comprovada o gate não abre");
+        assert_eq!(
+            std::fs::read(&log).unwrap(),
+            before,
+            "snapshot preservado byte a byte, nunca substituído como rotação"
+        );
+        assert!(
+            crate::config::save_admission_snapshot_for(&log, &room, "", &[]).is_err(),
+            "persist com âncora vazia é recusado (rollback no dono)"
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room, anchor),
+            crate::config::AdmissionSnapshotLoad::Matching(vec![record.clone()]),
+            "identidade original continua comprovável no snapshot"
+        );
+        // Restabelecida a âncora, a semeadura volta ao caminho normal.
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room, anchor, 2_000, 90, 120);
+        assert_eq!(seeded, vec![record]);
+        assert_eq!(blocked, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_room_different_anchor_is_not_rotation_but_real_room_change_is() {
+        // Achado R2 (3), contraste: mesma sala sob OUTRA âncora
+        // (chave perdida/regenerada) não é rotação — preserva o
+        // snapshot e fecha o gate. Já uma sala nova de verdade sob
+        // a MESMA âncora comprovada continua Foreign: a rotação
+        // válida estabelece o snapshot vazio da sala nova.
+        let dir = temp_config_dir("anchor-mismatch");
+        let p = dir.join("config.json");
+        let room_a = crate::session::Room::generate();
+        let anchor_old = "ancora-sintetica-do-dono";
+        let anchor_new = "outra-ancora-sintetica-do-dono";
+        let record = synthetic_grant_record();
+        let log = crate::config::admission_log_path(&p);
+        crate::config::save_admission_snapshot_for(
+            &log,
+            &room_a,
+            anchor_old,
+            std::slice::from_ref(&record),
+        )
+        .unwrap();
+        let before = std::fs::read(&log).unwrap();
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room_a, anchor_new),
+            crate::config::AdmissionSnapshotLoad::AnchorMismatch(vec![record.clone()]),
+            "binding prova ESTA sala sob a âncora antiga"
+        );
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room_a, anchor_new, 1_000, 90, 120);
+        assert_eq!(seeded, vec![record.clone()], "vagas seguem ocupadas");
+        assert_eq!(blocked, u64::MAX, "gate fechado até a identidade voltar");
+        assert_eq!(std::fs::read(&log).unwrap(), before, "snapshot intocado");
+        assert!(
+            crate::config::save_admission_snapshot_for(&log, &room_a, anchor_new, &[]).is_err(),
+            "persist sob âncora divergente na mesma sala é recusado"
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+        // Diferença real de sala, mesma âncora: rotação válida.
+        let room_b = crate::session::Room::generate();
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room_b, anchor_old, 2_000, 90, 120);
+        assert!(
+            seeded.is_empty() && blocked == 0,
+            "rotação válida não herda nada"
+        );
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room_b, anchor_old),
+            crate::config::AdmissionSnapshotLoad::Matching(Vec::new()),
+            "snapshot vazio vinculado estabelecido para a sala nova"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
