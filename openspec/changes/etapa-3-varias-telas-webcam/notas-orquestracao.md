@@ -34,6 +34,7 @@ Próxima tarefa: Conferir a entrega de orçamento R2 e solicitar revisão agy do
 - Viewer R1 t3 ctx_479702c07d45 integrado sobre acde07a: Windows 540/4, Linux 637/12, clippy-windows, GTK e OpenSpec strict verdes. apply_plan valida sessão, sequência e época sob lock comum com troca de foco; preferências preservadas ao reduzir decoder. Patch t3 SHA256 6B0D79C73325E548611E754B965BB60FE487DEF6D3E0B122031E5056ED654D63, logs etapa3-r1-viewer-t3-*.
 - 97673c8 integra viewer/UI t3. Sonda Windows integrada em duas faixas: classe imediata 87,9 / 209,0 / 204,9 / 104,1 ms; limitador 468,7 ms com tela 720p decodificando durante a espera, alta 1080p e zero travadas no foco. Webcam isolada 1080p a 15,1 fps sem faixa de tela. Logs etapa3-r1-viewer-t3-{foco-duas-faixas,webcam-isolada}-decode-windows.
 - agy R2 ctx_c9cba992ff2d em ae427bb...97673c8: 8 achados (2 altos, 4 médios, 2 baixos). Orçamento: restore prematuro acima do teto, crédito artificial abaixo do limiar, planos válidos após saída, standalone sem restore. RTC/UI: foco publicado antes do clique, geração sobrevive à pressão, snapshot de settled fora da guarda, mute em foco herdado de webcam-only.
+- ctx_aa248b147e4a / task_66d092d47d83: RTC/UI integrado no commit f4d5b8f, Windows 543/4, Linux 640/12, clippy-windows, GTK e OpenSpec strict verdes. Patch SHA256 4D2D3E0F55849B8847DF6E337581F4B20A1C1A4DFFD8530E0AE04677269423F4, logs etapa3-r2-rtc-ui-*. Dois blobs conferidos com o commit e nenhum arquivo não rastreado; D.3 concluído, terminal liberado com transcript e worktree e branch removidas.
 
 ## Preferências e correções do Lucas
 - Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos.
@@ -52,9 +53,8 @@ Próxima tarefa: Conferir a entrega de orçamento R2 e solicitar revisão agy do
 
 ## Pendências e dúvidas abertas
 - 2.1 e 2.2 aguardam correções R2. 2.3: Windows RTX 4070 Ti, Intel UHD 770 e uma C920e. Contêiner Linux sem /dev/dri/câmera; bancada requer segunda webcam, AMD e PC fraco.
-- Inventário auditável em %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-inventario-local.log. Matriz 2.3 ainda requer a bancada física definida no OpenSpec.
+- Inventário auditável em %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-inventario-local.log. Matriz 2.3 ainda requer a bancada física definida no OpenSpec. Smoke Intel em Windows: a sonda temporária selecionou Intel UHD 770 e codificou C920e isolada com Quick Sync, decodificada em 1920x1080 a 15,1 fps. Logs etapa3-r2-intel-webcam-isolada-decode-windows. Na mesma sonda Intel, tela sintética e C920e no Quick Sync, 101,1 ms com alta disponível e 512,5 ms sob limitador, baixa 720p visível e alta 1080p, sem travadas registradas. Foco invocado pelo caminho da aplicação, sem clique físico. Logs etapa3-r2-intel-foco-duas-faixas-decode-windows.
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
 - ctx_b546ff29e7a5 / task_e2e68a831525: Pi, orçamento, filho etapa3-r2-midia-budget.
-- ctx_aa248b147e4a / task_66d092d47d83: RTC/UI integrado, Windows 543/4, Linux 640/12, clippy-windows, GTK e OpenSpec strict verdes. Patch SHA256 4D2D3E0F55849B8847DF6E337581F4B20A1C1A4DFFD8530E0AE04677269423F4, logs etapa3-r2-rtc-ui-*. Filho preservado até aceite cruzado.
