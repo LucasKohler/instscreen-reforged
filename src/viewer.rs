@@ -391,19 +391,40 @@ impl SharedFocus {
         self.generation
     }
 
+    /// Retires every piece of layer evidence for one track: the
+    /// observed layer, the sender-acked identity and the retained
+    /// decoded candidates. Evidence is bound to the ask and
+    /// session that produced it -- frames decoded before a new
+    /// ask (or in a previous sink session) name AUs of the old
+    /// request, so they must never resolve the new one, and the
+    /// previous observed layer must never be published against
+    /// samples decoded after the transition (a cheap low sample
+    /// labelled with the stale high layer would fabricate
+    /// recovery). Until the new ask's acked AU actually decodes,
+    /// the track's observed layer is honestly unknown.
+    fn retire_track_evidence(&mut self, kind: TrackKind) {
+        let idx = kind.idx();
+        self.observed_layer[idx] = None;
+        self.acked_layer[idx] = None;
+        self.decoded_identities[idx].clear();
+    }
+
+    fn retire_all_evidence(&mut self) {
+        for kind in [TrackKind::Screen, TrackKind::Webcam] {
+            self.retire_track_evidence(kind);
+        }
+    }
+
     /// Records one ask actually entered into the sink, so its
-    /// sender ack can later identify the observed layer. A new
-    /// generation supersedes any ack still pending for the track.
+    /// sender ack can later identify the observed layer. Every
+    /// entry retires the track's previous evidence first: the
+    /// new ask supersedes any ack, decoded candidate and
+    /// observed layer of the ask before it, whatever layer or
+    /// generation that was.
     fn note_ask(&mut self, generation: u64, kind: TrackKind, layer: crate::media::encoder::Layer) {
         self.last_asked_generation = self.last_asked_generation.max(generation);
-        let idx = kind.idx();
-        if self.acked_layer[idx]
-            .as_ref()
-            .is_some_and(|(asked_gen, _)| *asked_gen != generation)
-        {
-            self.acked_layer[idx] = None;
-        }
-        self.asked_layer[idx] = Some((generation, layer));
+        self.retire_track_evidence(kind);
+        self.asked_layer[kind.idx()] = Some((generation, layer));
     }
 
     /// The sender confirmed AU `identity` was written for the ask
@@ -476,8 +497,17 @@ impl SharedFocus {
     }
 
     /// Registers the live session's sink and re-offers the current
-    /// effective layers (same generation, fresh session/seq).
+    /// effective layers (same generation, fresh session/seq). A
+    /// new sink is a new session: evidence from the previous
+    /// session retires before anything is re-offered, so a
+    /// delayed ack or a reused RTP timestamp from the old
+    /// connection can never inherit proof in this one -- only
+    /// this session's acked AU, decoded in this session,
+    /// resolves a layer again. The click tracker is untouched
+    /// (its by-AU correlation across a re-offer is intentional).
     fn register_sink(&mut self, sink: Arc<Mutex<FocusSink>>) {
+        self.retire_all_evidence();
+        self.asked_layer = [None, None];
         self.sink = Some(sink.clone());
         let generation = self.generation;
         let mut sink = sink.lock().unwrap();
@@ -493,6 +523,10 @@ impl SharedFocus {
     fn unregister_sink(&mut self, sink: &Arc<Mutex<FocusSink>>) {
         if self.sink.as_ref().is_some_and(|s| Arc::ptr_eq(s, sink)) {
             self.sink = None;
+            // Session over: its asks can no longer be acked and
+            // its evidence belongs to the dead connection.
+            self.retire_all_evidence();
+            self.asked_layer = [None, None];
         }
     }
 
@@ -508,14 +542,20 @@ impl SharedFocus {
         // An explicit click supersedes any budget restriction: the
         // next budget pass re-reduces if still over budget.
         self.restricted = [false, false];
+        // Both tracks change ask below: previous observed/acked
+        // evidence retires now (also when no sink is live to
+        // enter the asks into).
+        self.retire_all_evidence();
         self.tracker.begin(generation, kind.key(), Instant::now());
         if let Some(sink) = self.sink.clone() {
             let mut sink = sink.lock().unwrap();
             sink.offer(generation, kind, Layer::High);
-            self.note_ask(generation, kind, Layer::High);
             sink.offer(generation, kind.other(), Layer::Low);
-            self.note_ask(generation, kind.other(), Layer::Low);
         }
+        // The ask state is recorded with or without a live sink,
+        // so no stale generation can ack-match after the click.
+        self.note_ask(generation, kind, Layer::High);
+        self.note_ask(generation, kind.other(), Layer::Low);
     }
 
     /// Standalone default claim (no UI click will ever arrive):
@@ -539,16 +579,19 @@ impl SharedFocus {
         }
         self.desired[kind.idx()] = Some(Layer::High);
         self.restricted = [false, false];
+        self.retire_all_evidence();
         self.tracker.cancel_pending();
+        let generation = self.alloc_generation();
         if let Some(sink) = self.sink.clone() {
-            let generation = self.alloc_generation();
             let mut sink = sink.lock().unwrap();
             sink.offer(generation, kind, Layer::High);
-            self.note_ask(generation, kind, Layer::High);
             if self.desired[kind.other().idx()].is_some() {
                 sink.offer(generation, kind.other(), Layer::Low);
-                self.note_ask(generation, kind.other(), Layer::Low);
             }
+        }
+        self.note_ask(generation, kind, Layer::High);
+        if self.desired[kind.other().idx()].is_some() {
+            self.note_ask(generation, kind.other(), Layer::Low);
         }
     }
 
@@ -576,13 +619,17 @@ impl SharedFocus {
             self.tracker.cancel_pending();
         }
         if was_effective_low {
+            // The effective layer and its ask did not change
+            // (still the budget's low ask): its evidence, if any
+            // resolved, still names the current request.
             return false;
         }
+        self.retire_track_evidence(kind);
         let generation = self.alloc_generation();
         if let Some(sink) = &self.sink {
             sink.lock().unwrap().offer(generation, kind, Layer::Low);
-            self.note_ask(generation, kind, Layer::Low);
         }
+        self.note_ask(generation, kind, Layer::Low);
         true
     }
 
@@ -598,13 +645,19 @@ impl SharedFocus {
         if self.restricted[kind.idx()] || self.effective_layer(kind) == Some(Layer::Low) {
             return false;
         }
+        // Retire the pre-reduction observation (often a
+        // confirmed High) before the low ask exists: published
+        // samples from here on are the low layer's, and must
+        // never carry the old layer's name -- even if this
+        // ask's ack is lost or its named AU never decodes.
+        self.retire_track_evidence(kind);
         let generation = self.alloc_generation();
         self.restricted[kind.idx()] = true;
         self.tracker.cancel_pending();
         if let Some(sink) = &self.sink {
             sink.lock().unwrap().offer(generation, kind, Layer::Low);
-            self.note_ask(generation, kind, Layer::Low);
         }
+        self.note_ask(generation, kind, Layer::Low);
         true
     }
 
@@ -622,13 +675,22 @@ impl SharedFocus {
             }
             self.restricted[kind.idx()] = false;
             if self.desired[kind.idx()] == Some(Layer::High) {
+                self.retire_track_evidence(kind);
                 let generation = self.alloc_generation();
                 if let Some(sink) = &self.sink {
                     sink.lock().unwrap().offer(generation, kind, Layer::High);
-                    self.note_ask(generation, kind, Layer::High);
                 }
+                self.note_ask(generation, kind, Layer::High);
                 entered = true;
+            } else if self.desired[kind.idx()].is_none() {
+                // No preference to re-offer: the old low ask is
+                // gone with the restriction, so its evidence and
+                // ask state retire with it.
+                self.retire_track_evidence(kind);
+                self.asked_layer[kind.idx()] = None;
             }
+            // Desired Low: the effective layer stays Low under
+            // the still-current low ask, evidence included.
         }
         entered
     }
@@ -1111,14 +1173,18 @@ impl Ctx {
             return false;
         }
         let key = format!("{}{}", self.budget_owner, TrackKind::Screen.key());
-        {
+        // Lock order is budget -> focus everywhere: the two
+        // probes run sequentially, each released before the next
+        // lock is taken, never budget-inside-focus (a focus swap
+        // holds budget while taking focus, so the reverse order
+        // could deadlock).
+        let already_bound = self.budget.focus_key().as_deref() == Some(key.as_str());
+        let already_desired = {
             use crate::media::encoder::Layer;
-            let focus_state = self.focus_state.lock().unwrap();
-            if self.budget.focus_key().as_deref() == Some(key.as_str())
-                && focus_state.desired[TrackKind::Screen.idx()] == Some(Layer::High)
-            {
-                return false;
-            }
+            self.focus_state.lock().unwrap().desired[TrackKind::Screen.idx()] == Some(Layer::High)
+        };
+        if already_bound && already_desired {
+            return false;
         }
         let focus_state = self.focus_state.clone();
         let tracks = self.tracks.clone();
@@ -2677,18 +2743,25 @@ fn run(
             let costs: Vec<crate::stats::TrackCost> = [TrackKind::Screen, TrackKind::Webcam]
                 .into_iter()
                 .filter_map(|kind| {
-                    // Layer actually observed decoded (sender-acked
-                    // AU + decoded frame) and the decoder frame
-                    // counter: the budget only credits fresh
-                    // same-layer evidence from samples a real
-                    // decoded frame produced, never from this
-                    // periodic re-publication of the latest sample.
-                    let observed_layer = ctx.focus_state.lock().unwrap().observed_layer_of(kind);
+                    // One coherent snapshot per track: the layer
+                    // actually observed decoded (sender-acked AU +
+                    // decoded frame, for the CURRENT ask/session)
+                    // and the cost/fps/frame-counter from the same
+                    // stats snapshot, read nested focus -> stats
+                    // so no decode can resolve a new layer between
+                    // the two reads. The budget lock is NOT taken
+                    // here: `publish` applies the explicit focus
+                    // key under its own lock after these guards are
+                    // dropped (lock order budget -> focus, never
+                    // the reverse), so `is_focus` is a placeholder
+                    // the budget overwrites.
+                    let focus_state = ctx.focus_state.lock().unwrap();
+                    let observed_layer = focus_state.observed_layer_of(kind);
                     let st = ctx.tracks[kind.idx()].stats.lock().unwrap();
                     (ctx.tracks[kind.idx()].present() || st.decoder_frames > 0).then(|| {
                         crate::stats::TrackCost {
                             key: own_key(kind),
-                            is_focus: ctx.budget.is_focus_key(&own_key(kind)),
+                            is_focus: false,
                             decode_ms: st
                                 .decode_latest
                                 .map(|d| d.as_secs_f64() * 1_000.0)
@@ -3776,8 +3849,8 @@ mod tests {
         f.note_layer_decoded(TrackKind::Screen, Some(&au(9_500)));
         assert_eq!(
             f.observed_layer_of(TrackKind::Screen),
-            Some(Layer::High),
-            "baixo ainda não ackado/decodificado como tal: segue o último observado"
+            None,
+            "a transição aposenta a alta confirmada: até ack+decode da baixa a camada é desconhecida, nunca a antiga"
         );
         assert!(f.note_layer_delivered(2, TrackKind::Screen, au(9_500)));
         assert_eq!(f.observed_layer_of(TrackKind::Screen), Some(Layer::Low));
@@ -3998,6 +4071,189 @@ mod tests {
             publish(2.5, 60.0, 11).level,
             crate::stats::DecodeLevel::Normal
         );
+    }
+
+    // ---- R3 (1): evidência aposentada nas transições/sink ----
+
+    /// Alta confirmada, depois o orçamento reduz. A partir daí a
+    /// camada observada é desconhecida até o ack da baixa + o
+    /// frame nomeado decodificarem: baixa barata decodificando
+    /// com ack perdido, ou com ack nomeando um AU que nunca
+    /// decodifica, publica `observed_layer = None` e NUNCA
+    /// promove -- por mais amostras reais frescas que haja.
+    #[test]
+    fn reduce_retires_confirmed_high_lost_ack_and_absent_frame_never_promote() {
+        use crate::media::encoder::Layer;
+        let mut ctx = ctx_1_4(false);
+        ctx.standalone = true;
+        assert!(ctx.claim_standalone_default());
+        let sink = Arc::new(Mutex::new(FocusSink::new("0123456789ab".into())));
+        ctx.focus_state.lock().unwrap().register_sink(sink.clone());
+        assert_eq!(drain_focus_sink(&sink), ["ifc1 0123456789ab 1 1 tela alta"]);
+        let session = ctx.budget.begin_owner_session("w0:");
+        observe_layer(&ctx, TrackKind::Screen, 1, 100, Layer::High);
+        let au = |rtp_ticks: i64| crate::stats::AuIdentity {
+            session: "sessao-teste".into(),
+            key: TrackKind::Screen.key(),
+            rtp_ticks,
+        };
+        let publish = |decode_ms: f64, fps: f64, seq: u64| {
+            ctx.budget.publish(
+                "w0:",
+                session,
+                vec![observed_cost_at(
+                    &ctx,
+                    TrackKind::Screen,
+                    decode_ms,
+                    fps,
+                    seq,
+                )],
+            )
+        };
+        let apply = |plan: &crate::stats::DecodePlan| {
+            apply_budget_plan(
+                &ctx.budget,
+                &ctx.budget_owner,
+                session,
+                plan,
+                &ctx.tracks,
+                &ctx.focus_state,
+            )
+        };
+        // 600 sozinho estoura: um único reduce para a baixa (gen 2).
+        let hot = publish(10.0, 60.0, 1);
+        assert_eq!(hot.level, crate::stats::DecodeLevel::FocusReduced);
+        assert!(apply(&hot));
+        assert_eq!(
+            drain_focus_sink(&sink),
+            ["ifc1 0123456789ab 2 2 tela baixa"]
+        );
+        // A alta recém-confirmada aposentou no instante do reduce:
+        // nada do que decodificar agora pode usar o nome dela.
+        assert_eq!(
+            ctx.focus_state
+                .lock()
+                .unwrap()
+                .observed_layer_of(TrackKind::Screen),
+            None,
+            "transição aposenta a prova anterior"
+        );
+        // Baixa barata decodifica com amostras reais frescas, mas o
+        // ack da baixa se perdeu: camada desconhecida, prospectivo
+        // na referência (600), nenhum restore, por >2 amostras.
+        for (seq, ticks) in [(2u64, 201i64), (3, 202)] {
+            ctx.focus_state
+                .lock()
+                .unwrap()
+                .note_layer_decoded(TrackKind::Screen, Some(&au(ticks)));
+            let plan = publish(6.0, 30.0, seq);
+            assert_eq!(
+                plan.level,
+                crate::stats::DecodeLevel::FocusReduced,
+                "seq {seq} sem ack"
+            );
+            assert!((plan.prospective_total_ms_per_sec - 600.0).abs() < 0.001);
+            assert!(apply(&plan));
+            assert!(drain_focus_sink(&sink).is_empty(), "seq {seq}: sem restore");
+        }
+        // O ack chega nomeando o AU 200, que nunca decodifica
+        // (perdido): ack sozinho não prova camada nenhuma.
+        {
+            let mut f = ctx.focus_state.lock().unwrap();
+            assert!(f.note_layer_delivered(2, TrackKind::Screen, au(200)));
+            assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
+        }
+        for (seq, ticks) in [(4u64, 203i64), (5, 204), (6, 205)] {
+            ctx.focus_state
+                .lock()
+                .unwrap()
+                .note_layer_decoded(TrackKind::Screen, Some(&au(ticks)));
+            let plan = publish(6.0, 30.0, seq);
+            assert_eq!(
+                plan.level,
+                crate::stats::DecodeLevel::FocusReduced,
+                "seq {seq}: AU nomeado ausente não prova baixa"
+            );
+            assert!((plan.prospective_total_ms_per_sec - 600.0).abs() < 0.001);
+            assert!(apply(&plan));
+            assert!(drain_focus_sink(&sink).is_empty(), "seq {seq}: sem restore");
+        }
+        // O AU nomeado decodifica afinal: só então a baixa está
+        // comprovada, e a recuperação volta a funcionar pelo
+        // caminho honesto (baseline da baixa + melhora sustentada).
+        {
+            let mut f = ctx.focus_state.lock().unwrap();
+            f.note_layer_decoded(TrackKind::Screen, Some(&au(200)));
+            assert_eq!(f.observed_layer_of(TrackKind::Screen), Some(Layer::Low));
+        }
+        let baseline = publish(6.0, 30.0, 7);
+        assert_eq!(baseline.level, crate::stats::DecodeLevel::FocusReduced);
+        assert!(apply(&baseline));
+        let improved = publish(1.5, 30.0, 8);
+        assert_eq!(improved.level, crate::stats::DecodeLevel::FocusReduced);
+        assert!(apply(&improved));
+        let recovered = publish(1.5, 30.0, 9);
+        assert_eq!(recovered.level, crate::stats::DecodeLevel::ThumbnailsPaused);
+        assert!(apply(&recovered));
+        assert_eq!(drain_focus_sink(&sink), ["ifc1 0123456789ab 3 3 tela alta"]);
+    }
+
+    /// Reconexão: o ciclo do sink aposenta a prova da sessão
+    /// anterior. Um ack atrasado da sessão velha (mesma geração
+    /// reofertada, mesmos ticks RTP) não herda prova alguma --
+    /// e um quadro da sessão nova com os mesmos ticks não casa
+    /// com o ack velho. Só ack+decode da sessão nova resolvem.
+    #[test]
+    fn sink_reconnect_same_rtp_ticks_delayed_ack_inherits_no_proof() {
+        use crate::media::encoder::Layer;
+        let au = |session: &str, rtp_ticks: i64| crate::stats::AuIdentity {
+            session: session.into(),
+            key: TrackKind::Screen.key(),
+            rtp_ticks,
+        };
+        let mut f = SharedFocus::new();
+        let sink1 = Arc::new(Mutex::new(FocusSink::new("111111111111".into())));
+        f.register_sink(sink1.clone());
+        f.focus(TrackKind::Screen); // geração 1: tela alta
+        let old = au("111111111111", 9_000);
+        f.note_layer_decoded(TrackKind::Screen, Some(&old));
+        assert!(f.note_layer_delivered(1, TrackKind::Screen, old.clone()));
+        assert_eq!(f.observed_layer_of(TrackKind::Screen), Some(Layer::High));
+        // Fim da sessão: prova e ask aposentados com ela.
+        f.unregister_sink(&sink1);
+        assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
+        assert!(
+            !f.note_layer_delivered(1, TrackKind::Screen, old.clone()),
+            "sem sink vivo nenhum ack resolve camada"
+        );
+        // Sessão nova reoferta a mesma geração 1 (alta pedida).
+        let sink2 = Arc::new(Mutex::new(FocusSink::new("222222222222".into())));
+        f.register_sink(sink2);
+        assert_eq!(
+            f.observed_layer_of(TrackKind::Screen),
+            None,
+            "reconexão não herda a alta confirmada"
+        );
+        // Ack atrasado da sessão velha: a geração casa com a
+        // reoferta, mas o AU nomeado é da conexão morta -- ack
+        // sozinho (candidatos aposentados) não resolve nada.
+        assert!(f.note_layer_delivered(1, TrackKind::Screen, old));
+        assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
+        // Quadro da sessão nova com os MESMOS ticks RTP: identidade
+        // de sessão diferente do ack velho, não casa com ele.
+        let new_same_ticks = au("222222222222", 9_000);
+        f.note_layer_decoded(TrackKind::Screen, Some(&new_same_ticks));
+        assert_eq!(
+            f.observed_layer_of(TrackKind::Screen),
+            None,
+            "mesmo RTP em sessão nova não herda o ack atrasado"
+        );
+        // Prova genuína da sessão nova (ack + decode dela) resolve.
+        let genuine = au("222222222222", 9_500);
+        assert!(f.note_layer_delivered(1, TrackKind::Screen, genuine.clone()));
+        assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
+        f.note_layer_decoded(TrackKind::Screen, Some(&genuine));
+        assert_eq!(f.observed_layer_of(TrackKind::Screen), Some(Layer::High));
     }
 
     #[test]

@@ -811,7 +811,6 @@ const DECODE_RECOVERY_EVALUATIONS: u32 = 2;
 struct FocusHighRef {
     key: String,
     entry_cost_per_sec: f64,
-    entry_observed_layer: Option<crate::media::encoder::Layer>,
     entry_sample_seq: Option<u64>,
 }
 
@@ -841,6 +840,17 @@ pub(crate) struct DecodeBudgetTracker {
     /// FocusReduced recovery (repeated publishes of one stale
     /// sample count once, never as sustained evidence).
     recovery_sample_seq: Option<u64>,
+    /// Explicit visual focus key this tracker is bound to (the
+    /// room selection, set authoritatively by the shared budget
+    /// or derived from a present focus entry by `evaluate`).
+    /// The prospective reference is only valid while the bound
+    /// key stays the reference's key: a swap re-decides the new
+    /// focus by its current costs, while a temporary absence of
+    /// the bound focus (entry missing from one evaluation) keeps
+    /// the reference and discards only frame/session testimony
+    /// (recovery streak, counted sample and low baseline).
+    bound_focus_key: Option<String>,
+    bound_focus_known: bool,
 }
 
 impl Default for DecodeBudgetTracker {
@@ -858,6 +868,8 @@ impl DecodeBudgetTracker {
             focus_ref: None,
             low_baseline_decode_ms: None,
             recovery_sample_seq: None,
+            bound_focus_key: None,
+            bound_focus_known: false,
         }
     }
 
@@ -868,6 +880,25 @@ impl DecodeBudgetTracker {
         self.level = DecodeLevel::Normal;
         self.recovery_streak = 0;
         self.clear_focus_prospective();
+        self.bound_focus_key = None;
+        self.bound_focus_known = false;
+    }
+
+    /// Binds the tracker to an explicitly swapped visual focus:
+    /// recovery credit and the prospective record of the previous
+    /// focus are retired at once, so the next evaluation decides
+    /// the new focus by its current costs (a hot new focus gains
+    /// its own reference there; one that fits alone is not
+    /// reduced). A session removal of the bound focus does NOT
+    /// call this (the visual key is unchanged), so its reference
+    /// survives the absence and a reconnect reclaims it.
+    pub(crate) fn note_explicit_focus(&mut self, key: Option<&str>) {
+        if self.bound_focus_known && self.bound_focus_key.as_deref() != key {
+            self.recovery_streak = 0;
+            self.clear_focus_prospective();
+        }
+        self.bound_focus_key = key.map(str::to_string);
+        self.bound_focus_known = true;
     }
 
     fn clear_focus_prospective(&mut self) {
@@ -941,39 +972,44 @@ impl DecodeBudgetTracker {
     }
 
     /// What the focus would cost if the high layer were restored
-    /// now, under the recorded reference: a genuinely observed
-    /// high sample bills at its measured cost; an observed low
-    /// sample bills at the reference scaled by its per-frame
-    /// improvement against the same-layer baseline (clamped to
-    /// the reference, and never below it when the reference was
-    /// itself recorded from a low sample); anything else bills
-    /// at the full reference. Without a reference for this focus
-    /// the measured cost is the only estimate available.
-    fn prospective_focus_cost(&self, focus: &FocusAgg) -> f64 {
+    /// now, under the recorded reference, bound to the explicit
+    /// focus `explicit_key`: a genuinely observed high sample
+    /// bills at its measured cost; an observed low sample bills
+    /// at the reference scaled by its per-frame improvement
+    /// against the same-layer baseline (clamped to the
+    /// reference -- scaled from the baseline onward, never
+    /// crediting the entry-to-baseline transition itself, and
+    /// equally applicable when the reduction was entered over a
+    /// low sample, so a low entry cannot wedge the level);
+    /// anything else bills at the full reference. A bound focus
+    /// temporarily absent from the entries still bills at the
+    /// full reference (its hypothetical restore cost), never at
+    /// zero. Without a reference bound to this focus the
+    /// measured cost is the only estimate available.
+    fn prospective_focus_cost(&self, focus: &FocusAgg, explicit_key: Option<&str>) -> f64 {
         let Some(reference) = &self.focus_ref else {
             return focus.cost;
         };
-        if focus.key.as_deref() != Some(reference.key.as_str()) {
+        if explicit_key != Some(reference.key.as_str()) {
             return focus.cost;
+        }
+        if focus.key.as_deref() != Some(reference.key.as_str()) {
+            return reference.entry_cost_per_sec;
         }
         match focus.observed_layer {
             Some(crate::media::encoder::Layer::High) => focus.cost,
-            Some(crate::media::encoder::Layer::Low)
-                if reference.entry_observed_layer != Some(crate::media::encoder::Layer::Low) =>
-            {
-                match self.low_baseline_decode_ms {
-                    Some(baseline) if baseline > 0.0 && focus.decode_ms > 0.0 => {
-                        reference.entry_cost_per_sec * (focus.decode_ms / baseline).min(1.0)
-                    }
-                    _ => reference.entry_cost_per_sec,
+            Some(crate::media::encoder::Layer::Low) => match self.low_baseline_decode_ms {
+                Some(baseline) if baseline > 0.0 && focus.decode_ms > 0.0 => {
+                    reference.entry_cost_per_sec * (focus.decode_ms / baseline).min(1.0)
                 }
-            }
+                _ => reference.entry_cost_per_sec,
+            },
             _ => reference.entry_cost_per_sec,
         }
     }
 
-    fn prospective_total(&self, total: f64, focus: &FocusAgg) -> f64 {
-        (total - focus.cost + self.prospective_focus_cost(focus)).max(0.0)
+    fn prospective_total(&self, total: f64, focus: &FocusAgg, explicit_key: Option<&str>) -> f64 {
+        (total - focus.cost + self.prospective_focus_cost(focus, explicit_key)).max(0.0)
     }
 
     /// The current level's plan over `tracks` WITHOUT advancing
@@ -982,7 +1018,16 @@ impl DecodeBudgetTracker {
     pub(crate) fn current_plan(&self, tracks: &[TrackCost]) -> DecodePlan {
         let total: f64 = tracks.iter().map(Self::cost_of).sum();
         let focus = Self::focus_agg(tracks);
-        let prospective = self.prospective_total(total, &focus);
+        let explicit_key: Option<&str> = match (&focus.key, self.bound_focus_known) {
+            (Some(key), _) => Some(key),
+            (None, true) => self.bound_focus_key.as_deref(),
+            (None, false) => None,
+        };
+        // A peek must not resurrect a reference the bound focus
+        // has swapped away from: when a focus entry is present it
+        // IS the derived explicit key, so a stale reference for
+        // another key bills measured costs here.
+        let prospective = self.prospective_total(total, &focus, explicit_key);
         self.plan(tracks, total, prospective)
     }
 
@@ -1010,20 +1055,112 @@ impl DecodeBudgetTracker {
     /// which requires either genuinely observed high samples or a
     /// sustained per-frame improvement under the same low layer
     /// against its baseline.
+    #[cfg_attr(not(test), allow(dead_code))] // direct-tracker tests drive this seam
     pub(crate) fn evaluate(&mut self, tracks: &[TrackCost]) -> DecodePlan {
+        self.evaluate_inner(tracks, None)
+    }
+
+    /// [`DecodeBudgetTracker::evaluate`] bound to the shared
+    /// budget's explicit visual focus: `Some(key)` is the room's
+    /// protected track (kept across a session removal, so a
+    /// temporary absence of its entry retains -- but never
+    /// advances -- the recorded reference), `None` is an
+    /// explicitly unclaimed focus. A key different from the
+    /// previously bound one is a swap: the old reference and
+    /// recovery credit retire and the new focus is decided by
+    /// its current costs in this same evaluation.
+    pub(crate) fn evaluate_with_explicit_focus(
+        &mut self,
+        tracks: &[TrackCost],
+        explicit_key: Option<&str>,
+    ) -> DecodePlan {
+        self.evaluate_inner(tracks, Some(explicit_key))
+    }
+
+    fn evaluate_inner(
+        &mut self,
+        tracks: &[TrackCost],
+        explicit_override: Option<Option<&str>>,
+    ) -> DecodePlan {
         let total: f64 = tracks.iter().map(Self::cost_of).sum();
         let focus = Self::focus_agg(tracks);
+        // The explicit focus for this evaluation: authoritative
+        // from the shared budget when given, else derived from a
+        // present focus entry, else the previously bound key (a
+        // tracks snapshot without the focus entry is a temporary
+        // absence, not a swap to nobody).
+        let explicit_key: Option<String> = match explicit_override {
+            Some(key) => key.map(str::to_string),
+            None => match &focus.key {
+                Some(key) => Some(key.clone()),
+                None if self.bound_focus_known => self.bound_focus_key.clone(),
+                None => None,
+            },
+        };
+        if self.bound_focus_known && explicit_key != self.bound_focus_key {
+            // Focus swap: previous-focus testimony (reference,
+            // baseline, counted sample, streak) retires here;
+            // the reduction below re-decides the new focus.
+            self.recovery_streak = 0;
+            self.clear_focus_prospective();
+        }
+        self.bound_focus_key = explicit_key.clone();
+        self.bound_focus_known = true;
         if self.level == DecodeLevel::FocusReduced {
-            // A different (or vanished) focus invalidates the
-            // recorded reference: the reduced track is gone, so
-            // the measured costs are the estimate again -- but the
-            // level itself still only recovers through the streak.
-            let stale_ref = self
+            let ref_matches = self
                 .focus_ref
                 .as_ref()
-                .is_some_and(|reference| focus.key.as_deref() != Some(reference.key.as_str()));
-            if stale_ref {
+                .is_some_and(|reference| explicit_key.as_deref() == Some(reference.key.as_str()));
+            if self.focus_ref.is_some() && !ref_matches {
                 self.clear_focus_prospective();
+            }
+            if self.focus_ref.is_none() {
+                // No reference bound to the current focus (a swap
+                // just retired the previous one, or it was
+                // cleared when its owner retired): decide THIS
+                // focus by its current measured cost. A hot new
+                // focus gains its own reference at its current
+                // cost; one that fits alone is not reduced, even
+                // when the room total still busts the budget
+                // through the thumbnails. With no focus entry to
+                // judge, the level steps down one rung and the
+                // next evaluations re-decide from measured costs.
+                self.recovery_streak = 0;
+                self.recovery_sample_seq = None;
+                let present_matches =
+                    explicit_key.is_some() && focus.key.as_deref() == explicit_key.as_deref();
+                if present_matches && focus.cost > self.budget_ms_per_sec {
+                    self.focus_ref = Some(FocusHighRef {
+                        key: focus.key.clone().expect("present focus has a key"),
+                        entry_cost_per_sec: focus.cost,
+                        entry_sample_seq: focus.sample_seq,
+                    });
+                    self.low_baseline_decode_ms = None;
+                    // The entry sample is testimony for the
+                    // reference, never a recovery sample.
+                    self.recovery_sample_seq = focus.sample_seq;
+                } else {
+                    self.level = DecodeLevel::ThumbnailsPaused;
+                }
+                let prospective = self.prospective_total(total, &focus, explicit_key.as_deref());
+                return self.plan(tracks, total, prospective);
+            }
+            let focus_present =
+                explicit_key.is_some() && focus.key.as_deref() == explicit_key.as_deref();
+            if !focus_present {
+                // Temporary absence of the bound focus (its
+                // session was removed, another owner publishes):
+                // the reference survives because the visual key
+                // did not change, but frame/session testimony
+                // does not -- streak, counted sample and the
+                // same-layer baseline reset, so a reconnect must
+                // re-earn recovery with fresh samples in the new
+                // session. Nothing here can count toward recovery.
+                self.recovery_streak = 0;
+                self.recovery_sample_seq = None;
+                self.low_baseline_decode_ms = None;
+                let prospective = self.prospective_total(total, &focus, explicit_key.as_deref());
+                return self.plan(tracks, total, prospective);
             }
             // Establish the same-layer baseline once, from the
             // first low sample decoded AFTER the reduction was
@@ -1031,35 +1168,35 @@ impl DecodeBudgetTracker {
             // sample's): samples from the entry pass and the
             // decoder transition still in flight count for
             // nothing, and the baseline itself yields scale 1.
-            if self.focus_ref.is_some()
-                && self.low_baseline_decode_ms.is_none()
+            // This holds whatever layer the reduction was entered
+            // over, so entering over a low sample is judged
+            // against a genuinely comparable low baseline.
+            if self.low_baseline_decode_ms.is_none()
                 && focus.observed_layer == Some(crate::media::encoder::Layer::Low)
                 && focus.decode_ms > 0.0
             {
                 let entry_seq = self.focus_ref.as_ref().and_then(|r| r.entry_sample_seq);
                 let fresh = match (focus.sample_seq, entry_seq) {
-                    (Some(seq), Some(entry)) => seq != entry,
-                    (Some(_), None) => true,
+                    (Some(seq), Some(entry)) => seq > 0 && seq != entry,
+                    (Some(seq), None) => seq > 0,
                     _ => false,
                 };
                 if fresh {
                     self.low_baseline_decode_ms = Some(focus.decode_ms);
-                    self.recovery_sample_seq = None;
+                    self.recovery_sample_seq = focus.sample_seq;
                 }
             }
-        }
-        let prospective = self.prospective_total(total, &focus);
-        if self.level == DecodeLevel::FocusReduced {
+            let prospective = self.prospective_total(total, &focus, explicit_key.as_deref());
             if prospective <= self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION {
                 // Sustained means fresh evidence: re-publishing
                 // the same decoded sample (interleaved publishes
                 // from other owners included) never advances the
-                // streak. With no focus entry there is no sample
-                // to wait for and evaluations count as before.
-                let fresh = match focus.sample_seq {
-                    Some(seq) => self.recovery_sample_seq != Some(seq),
-                    None => true,
-                };
+                // streak, and a sample with no decoded frame
+                // (`sample_seq` 0) never counts at all.
+                let fresh = matches!(
+                    focus.sample_seq,
+                    Some(seq) if seq > 0 && self.recovery_sample_seq != Some(seq)
+                );
                 if fresh {
                     self.recovery_streak = self.recovery_streak.saturating_add(1);
                     self.recovery_sample_seq = focus.sample_seq;
@@ -1075,6 +1212,7 @@ impl DecodeBudgetTracker {
             }
             return self.plan(tracks, total, prospective);
         }
+        let prospective = self.prospective_total(total, &focus, explicit_key.as_deref());
         if total > self.budget_ms_per_sec {
             self.recovery_streak = 0;
             self.recovery_sample_seq = None;
@@ -1086,10 +1224,12 @@ impl DecodeBudgetTracker {
                 self.focus_ref = focus.key.as_ref().map(|key| FocusHighRef {
                     key: key.clone(),
                     entry_cost_per_sec: focus.cost,
-                    entry_observed_layer: focus.observed_layer,
                     entry_sample_seq: focus.sample_seq,
                 });
                 self.low_baseline_decode_ms = None;
+                // The entry sample is testimony for the
+                // reference, never the first recovery sample.
+                self.recovery_sample_seq = focus.sample_seq;
             } else {
                 self.level = DecodeLevel::ThumbnailsPaused;
                 self.clear_focus_prospective();
@@ -1147,9 +1287,13 @@ impl DecodeBudgetTracker {
 /// publish from a retired/ended session is ignored wholesale —
 /// it cannot resurrect entries nor advance the tracker — while
 /// a fresh session of the same owner publishes under its new
-/// token. When the last owner leaves, the tracker resets so the
-/// next room viewing starts clean at `Normal` with no stale
-/// recovery credit. A standalone watch is the degenerate case:
+/// token. When the last owner is retired for good, the tracker
+/// resets so the next room viewing starts clean at `Normal`
+/// with no stale recovery credit; a mere session removal (the
+/// same watch reconnecting, with the visual focus key
+/// unchanged) keeps the tracker, reference included, even
+/// while the registry is momentarily empty. A standalone watch
+/// is the degenerate case:
 /// its entries are the whole registry, and the ladder behaves
 /// exactly like the per-watch tracker did.
 ///
@@ -1256,6 +1400,8 @@ impl SharedDecodeBudget {
         state.focus_key = key;
         state.focus_epoch = state.focus_epoch.saturating_add(1);
         Self::sync_entry_focus(&mut state);
+        let bound = state.focus_key.clone();
+        state.tracker.note_explicit_focus(bound.as_deref());
     }
 
     /// Swaps the explicit focus (epoch bump when it changes) and
@@ -1273,6 +1419,8 @@ impl SharedDecodeBudget {
             state.focus_key = key;
             state.focus_epoch = state.focus_epoch.saturating_add(1);
             Self::sync_entry_focus(&mut state);
+            let bound = state.focus_key.clone();
+            state.tracker.note_explicit_focus(bound.as_deref());
         }
         apply();
     }
@@ -1311,10 +1459,6 @@ impl SharedDecodeBudget {
     #[cfg(test)]
     pub(crate) fn focus_epoch(&self) -> u64 {
         self.state.lock().unwrap().focus_epoch
-    }
-
-    pub(crate) fn is_focus_key(&self, key: &str) -> bool {
-        self.state.lock().unwrap().focus_key.as_deref() == Some(key)
     }
 
     fn sync_entry_focus(state: &mut SharedDecodeBudgetState) {
@@ -1373,7 +1517,10 @@ impl SharedDecodeBudget {
             .last_fps
             .retain(|key, _| !key.starts_with(owner) || present.iter().any(|k| k == key));
         let all: Vec<TrackCost> = state.entries.values().cloned().collect();
-        let mut plan = state.tracker.evaluate(&all);
+        let bound = state.focus_key.clone();
+        let mut plan = state
+            .tracker
+            .evaluate_with_explicit_focus(&all, bound.as_deref());
         state.plan_seq = state.plan_seq.saturating_add(1);
         Self::stamp(&mut plan, &state);
         state.paused_keys = plan.paused_keys.clone();
@@ -1397,7 +1544,13 @@ impl SharedDecodeBudget {
         }
         state.sessions.remove(owner);
         state.plan_seq = state.plan_seq.saturating_add(1);
-        Self::drop_owner_entries(&mut state, owner);
+        // A session removal is a temporary absence, not a
+        // departure: even when this was the registry's last
+        // entry the tracker (level, bound focus and recorded
+        // reference) is kept, so the same watch reconnecting
+        // reclaims its reduction judgement instead of starting
+        // from a fabricated Normal.
+        Self::drop_owner_entries(&mut state, owner, false);
     }
 
     /// Retires `owner` for good (its watch was dropped: closed,
@@ -1424,21 +1577,22 @@ impl SharedDecodeBudget {
         state.retired.insert(owner.to_string());
         state.sessions.remove(owner);
         state.tracker.clear_focus_prospective_for_owner(owner);
-        Self::drop_owner_entries(&mut state, owner);
+        Self::drop_owner_entries(&mut state, owner, true);
         if had_focus {
             state.focus_key = None;
             state.focus_epoch = state.focus_epoch.saturating_add(1);
+            state.tracker.note_explicit_focus(None);
         }
         if !already_retired || had_session || had_entries || had_focus {
             state.plan_seq = state.plan_seq.saturating_add(1);
         }
     }
 
-    fn drop_owner_entries(state: &mut SharedDecodeBudgetState, owner: &str) {
+    fn drop_owner_entries(state: &mut SharedDecodeBudgetState, owner: &str, reset_if_empty: bool) {
         state.entries.retain(|key, _| !key.starts_with(owner));
         state.last_fps.retain(|key, _| !key.starts_with(owner));
         state.paused_keys.retain(|key| !key.starts_with(owner));
-        if state.entries.is_empty() && state.sessions.is_empty() {
+        if reset_if_empty && state.entries.is_empty() && state.sessions.is_empty() {
             state.tracker.reset();
             state.paused_keys.clear();
             state.last_fps.clear();
@@ -2557,6 +2711,393 @@ mod tests {
             super::DecodeLevel::ThumbnailsPaused,
             "280 prospectivos sustentados sobem"
         );
+    }
+
+    // ---- R3 (2): redução que começa sobre a baixa não trava ----
+    // Entrada já em Low custando >500: a referência é o custo de
+    // entrada (conservadora) e a baseline é a primeira baixa
+    // fresca DEPOIS da entrada (seq != seq de entrada, escala 1
+    // nela mesma -- a transição não se credita). Melhora
+    // sustentada na mesma baixa (2 amostras frescas) recupera
+    // um degrau sem flapping; repetir a mesma amostra não conta.
+
+    #[test]
+    fn decode_budget_entry_over_low_recovers_on_sustained_same_low_improvement() {
+        use crate::media::encoder::Layer;
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let low = |ms: f64, fps: f64, seq: u64| {
+            vec![layered_cost("tela", true, ms, fps, Some(Layer::Low), seq)]
+        };
+        // Entrada sobre a baixa: 20 ms/quadro @30 = 600 ms/s sozinho.
+        let entry = b.evaluate(&low(20.0, 30.0, 1));
+        assert_eq!(entry.level, super::DecodeLevel::FocusReduced);
+        assert!(entry.reduce_focus);
+        // Baseline comparável: primeira baixa fresca após a
+        // entrada, mesma carga -- prospectivo segue na referência.
+        let baseline = b.evaluate(&low(20.0, 30.0, 2));
+        assert_eq!(baseline.level, super::DecodeLevel::FocusReduced);
+        assert!((baseline.prospective_total_ms_per_sec - 600.0).abs() < 0.001);
+        // Melhora sustentada na mesma baixa: 5 ms/quadro é 1/4 da
+        // baseline, prospectivo 150 <= 300. A 1ª amostra fresca
+        // conta; repetir a MESMA `sample_seq` não; a próxima sobe.
+        let improved = b.evaluate(&low(5.0, 30.0, 3));
+        assert_eq!(
+            improved.level,
+            super::DecodeLevel::FocusReduced,
+            "1ª fresca"
+        );
+        assert!((improved.prospective_total_ms_per_sec - 150.0).abs() < 0.001);
+        assert_eq!(
+            b.evaluate(&low(5.0, 30.0, 3)).level,
+            super::DecodeLevel::FocusReduced,
+            "amostra repetida não sustenta recuperação"
+        );
+        assert_eq!(
+            b.evaluate(&low(5.0, 30.0, 4)).level,
+            super::DecodeLevel::ThumbnailsPaused,
+            "2ª fresca na mesma baixa recupera um degrau"
+        );
+        // Sem flapping: a alta restaurada medindo o prospectivo
+        // (300 ms/s) segue para Normal, nunca volta a reduzir.
+        let high = |seq: u64| {
+            vec![layered_cost(
+                "tela",
+                true,
+                5.0,
+                60.0,
+                Some(Layer::High),
+                seq,
+            )]
+        };
+        assert_eq!(
+            b.evaluate(&high(5)).level,
+            super::DecodeLevel::ThumbnailsPaused
+        );
+        assert_eq!(b.evaluate(&high(6)).level, super::DecodeLevel::Normal);
+    }
+
+    // ---- R3 (3): redução/referência vinculadas ao foco ----
+
+    #[test]
+    fn room_focus_swap_to_hot_focus_gains_its_own_reference() {
+        use crate::media::encoder::Layer;
+        let budget = super::SharedDecodeBudget::default();
+        let sa = budget.begin_owner_session("w1:");
+        let sb = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        // B entra como miniatura (350) antes da troca.
+        budget.publish(
+            "w2:",
+            sb,
+            vec![layered_cost(
+                "w2:tela",
+                false,
+                350.0 / 60.0,
+                60.0,
+                Some(Layer::High),
+                1,
+            )],
+        );
+        // A em foco estoura sozinho (600): reduz com referência de A.
+        let reduced_a = budget.publish(
+            "w1:",
+            sa,
+            vec![layered_cost(
+                "w1:tela",
+                true,
+                10.0,
+                60.0,
+                Some(Layer::High),
+                1,
+            )],
+        );
+        assert_eq!(reduced_a.level, super::DecodeLevel::FocusReduced);
+        // Troca A->B: quem decide agora é B pelos custos atuais.
+        budget.set_focus_key(Some("w2:tela".to_string()));
+        let hot_b = budget.publish(
+            "w2:",
+            sb,
+            vec![layered_cost(
+                "w2:tela",
+                true,
+                10.0,
+                60.0,
+                Some(Layer::High),
+                2,
+            )],
+        );
+        assert_eq!(
+            hot_b.level,
+            super::DecodeLevel::FocusReduced,
+            "B quente reduz"
+        );
+        assert!(hot_b.reduce_focus);
+        assert_eq!(hot_b.focus_key.as_deref(), Some("w2:tela"));
+        assert!(!hot_b.paused_keys.contains(&"w2:tela".to_string()));
+        assert!(hot_b.paused_keys.contains(&"w1:tela".to_string()));
+        // A referência nova é a de B (600), não a aposentada de A:
+        // a baixa estacionária de B nunca promove, por mais
+        // amostras frescas baratas que se publiquem.
+        budget.publish("w1:", sa, Vec::new());
+        for seq in 3..6u64 {
+            let plan = budget.publish(
+                "w2:",
+                sb,
+                vec![layered_cost(
+                    "w2:tela",
+                    true,
+                    6.0,
+                    30.0,
+                    Some(Layer::Low),
+                    seq,
+                )],
+            );
+            assert_eq!(plan.level, super::DecodeLevel::FocusReduced, "seq {seq}");
+            assert!(
+                (plan.prospective_total_ms_per_sec - 600.0).abs() < 0.001,
+                "prospectivo na referência de B: {}",
+                plan.prospective_total_ms_per_sec
+            );
+        }
+        // E a melhora sustentada sob a baixa de B tem baseline
+        // própria: recupera um degrau com 2 amostras frescas.
+        let improved = |seq: u64| {
+            budget.publish(
+                "w2:",
+                sb,
+                vec![layered_cost(
+                    "w2:tela",
+                    true,
+                    1.5,
+                    30.0,
+                    Some(Layer::Low),
+                    seq,
+                )],
+            )
+        };
+        assert_eq!(improved(6).level, super::DecodeLevel::FocusReduced);
+        assert_eq!(
+            improved(6).level,
+            super::DecodeLevel::FocusReduced,
+            "repetida não conta"
+        );
+        assert_eq!(improved(7).level, super::DecodeLevel::ThumbnailsPaused);
+    }
+
+    #[test]
+    fn room_focus_swap_to_fitting_focus_does_not_reduce() {
+        use crate::media::encoder::Layer;
+        let budget = super::SharedDecodeBudget::default();
+        let sa = budget.begin_owner_session("w1:");
+        let sb = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        budget.publish(
+            "w2:",
+            sb,
+            vec![layered_cost(
+                "w2:tela",
+                false,
+                350.0 / 60.0,
+                60.0,
+                Some(Layer::High),
+                1,
+            )],
+        );
+        let reduced_a = budget.publish(
+            "w1:",
+            sa,
+            vec![layered_cost(
+                "w1:tela",
+                true,
+                10.0,
+                60.0,
+                Some(Layer::High),
+                1,
+            )],
+        );
+        assert_eq!(reduced_a.level, super::DecodeLevel::FocusReduced);
+        // Troca para B, que cabe sozinho (350): com miniaturas em
+        // 200 a soma estoura (550 > 500), mas B NÃO reduz -- quem
+        // shed é a miniatura, como sempre.
+        budget.set_focus_key(Some("w2:tela".to_string()));
+        let plan = budget.publish(
+            "w1:",
+            sa,
+            vec![layered_cost("w1:tela", false, 200.0 / 60.0, 60.0, None, 1)],
+        );
+        assert_eq!(plan.level, super::DecodeLevel::ThumbnailsPaused);
+        assert!(
+            !plan.reduce_focus,
+            "B 350 ms/s com miniaturas 200 não reduz"
+        );
+        assert!((plan.total_ms_per_sec - 550.0).abs() < 0.001);
+        assert!((plan.prospective_total_ms_per_sec - 550.0).abs() < 0.001);
+        assert_eq!(plan.paused_keys, vec!["w1:tela".to_string()]);
+        // Republicar não reintroduz a redução de A sobre B.
+        let again = budget.publish(
+            "w2:",
+            sb,
+            vec![layered_cost(
+                "w2:tela",
+                true,
+                350.0 / 60.0,
+                60.0,
+                Some(Layer::High),
+                2,
+            )],
+        );
+        assert_eq!(again.level, super::DecodeLevel::ThumbnailsPaused);
+        assert!(!again.reduce_focus);
+    }
+
+    #[test]
+    fn room_temporary_absence_other_publish_reconnect_keeps_reference() {
+        use crate::media::encoder::Layer;
+        let budget = super::SharedDecodeBudget::default();
+        let sa = budget.begin_owner_session("w1:");
+        let sb = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        let thumb = || vec![layered_cost("w2:tela", false, 100.0 / 60.0, 60.0, None, 0)];
+        budget.publish("w2:", sb, thumb());
+        let reduced = budget.publish(
+            "w1:",
+            sa,
+            vec![layered_cost(
+                "w1:tela",
+                true,
+                10.0,
+                60.0,
+                Some(Layer::High),
+                1,
+            )],
+        );
+        assert_eq!(reduced.level, super::DecodeLevel::FocusReduced);
+        assert!((reduced.prospective_total_ms_per_sec - 700.0).abs() < 0.001);
+        // Ausência temporária do dono focado (reconexão a caminho):
+        // a chave visual não muda e a referência de A sobrevive,
+        // inclusive faturando o prospectivo enquanto A some.
+        budget.remove_owner_session("w1:", sa);
+        assert_eq!(budget.focus_key().as_deref(), Some("w1:tela"));
+        let during = budget.publish("w2:", sb, thumb());
+        assert_eq!(
+            during.level,
+            super::DecodeLevel::FocusReduced,
+            "ausência não reduz"
+        );
+        assert!(
+            (during.prospective_total_ms_per_sec - 700.0).abs() < 0.001,
+            "referência de A faturada na ausência: {}",
+            during.prospective_total_ms_per_sec
+        );
+        assert_eq!(during.paused_keys, vec!["w2:tela".to_string()]);
+        // Sessão velha não republica nem com baixa barata.
+        budget.publish(
+            "w1:",
+            sa,
+            vec![layered_cost(
+                "w1:tela",
+                true,
+                1.0,
+                30.0,
+                Some(Layer::Low),
+                99,
+            )],
+        );
+        assert_eq!(budget.entry_count(), 1, "só a miniatura de w2");
+        // Reconexão (nova sessão, mesmo dono/foco): a referência
+        // continua a mesma e a retomada re-earned com amostras
+        // frescas da sessão nova -- baseline se refaz, streak não
+        // herda nada da sessão velha.
+        let sa2 = budget.begin_owner_session("w1:");
+        let back = budget.publish(
+            "w1:",
+            sa2,
+            vec![layered_cost(
+                "w1:tela",
+                true,
+                6.0,
+                30.0,
+                Some(Layer::Low),
+                2,
+            )],
+        );
+        assert_eq!(back.level, super::DecodeLevel::FocusReduced);
+        assert!(
+            (back.prospective_total_ms_per_sec - 700.0).abs() < 0.001,
+            "referência conservada na reconexão: {}",
+            back.prospective_total_ms_per_sec
+        );
+        let improved = |seq: u64| {
+            budget.publish(
+                "w1:",
+                sa2,
+                vec![layered_cost(
+                    "w1:tela",
+                    true,
+                    1.5,
+                    30.0,
+                    Some(Layer::Low),
+                    seq,
+                )],
+            )
+        };
+        assert_eq!(
+            improved(3).level,
+            super::DecodeLevel::FocusReduced,
+            "1ª fresca da sessão nova"
+        );
+        assert_eq!(
+            improved(3).level,
+            super::DecodeLevel::FocusReduced,
+            "repetida não conta"
+        );
+        assert_eq!(
+            improved(4).level,
+            super::DecodeLevel::ThumbnailsPaused,
+            "retomada funciona após a ausência"
+        );
+    }
+
+    #[test]
+    fn room_session_removal_alone_keeps_reference_for_reconnect() {
+        use crate::media::encoder::Layer;
+        let budget = super::SharedDecodeBudget::default();
+        let sa = budget.begin_owner_session("w1:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        let reduced = budget.publish(
+            "w1:",
+            sa,
+            vec![layered_cost(
+                "w1:tela",
+                true,
+                10.0,
+                60.0,
+                Some(Layer::High),
+                1,
+            )],
+        );
+        assert_eq!(reduced.level, super::DecodeLevel::FocusReduced);
+        // Único dono sai de sessão: registro vazio não zera o
+        // tracker -- remoção de sessão é ausência temporária,
+        // não aposentadoria (aposentar é `retire_owner`).
+        budget.remove_owner_session("w1:", sa);
+        assert_eq!(budget.entry_count(), 0);
+        assert_eq!(budget.focus_key().as_deref(), Some("w1:tela"));
+        let sa2 = budget.begin_owner_session("w1:");
+        let back = budget.publish(
+            "w1:",
+            sa2,
+            vec![layered_cost(
+                "w1:tela",
+                true,
+                6.0,
+                30.0,
+                Some(Layer::Low),
+                2,
+            )],
+        );
+        assert_eq!(back.level, super::DecodeLevel::FocusReduced);
+        assert!((back.prospective_total_ms_per_sec - 600.0).abs() < 0.001);
     }
 
     #[test]
