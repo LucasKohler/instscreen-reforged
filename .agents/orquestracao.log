@@ -67,3 +67,5 @@
 2026-12-14 | Revisão R6 mídia 2.2 | revisão | ok (git diff 32b4d8e...4b02814) | - | 6 | agy ctx_20566cd8b0de | Codex
 2026-12-14 | 2.2 R6 – correção sobre base incorreta | rejeitada | não rodou (base incorreta no filho) | Orca abriu filho em 75812fe, sem o orçamento e os decoders da etapa 3. Implementação não integra o delta revisado. | 1 | pi ctx_a42af04bafe8 | Codex
 2026-12-14 | 2.2 R6 – correção dos cinco achados | pendente | ok (Windows 588, Linux 685, clippy-windows, GTK e OpenSpec strict) | Parecer agy R7 em ctx_99db765e093c. | 2 | pi ctx_4c26a66be692 | Codex
+2026-12-14 | Revisão R7 mídia 2.2 | revisão | ok (git diff 4b02814...8d154a5) | - | 7 | agy ctx_99db765e093c | Codex
+2026-12-14 | 2.2 R7 – amostra nova para baseline | pendente | ok (Windows 589, Linux 686, clippy-windows, GTK e OpenSpec strict) | Ajuste local pontual; revisão independente R8 em ctx_fc2af84dfa1f. | 1 | Codex | Codex
