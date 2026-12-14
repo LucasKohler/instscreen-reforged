@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
 Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Receber a oferta SDP estruturada, integrar 2.2, repetir os ensaios locais e revisar a mídia com agy.
+Próxima tarefa: Revisão agy da mídia e aceitação da 2.2. Medição local parcial das duas faixas e dos cenários de foco.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -20,6 +20,9 @@ Próxima tarefa: Receber a oferta SDP estruturada, integrar 2.2, repetir os ensa
 - 7d17e22 aceito. D.3 executado após comparar conteúdo dos quatro arquivos com a entrega e conferir ausência de não rastreados. Orca removeu worktree e branch etapa3-admissao-achados-r2, transcript e patch preservados.
 - 2.2 t4 ctx_049a5be32816 aplicada sobre 7d17e22, just verify Windows 509/4 e Linux 604/12, clippy-windows e GTK verdes. Patch 2-2-t4 SHA256 0F566F1FE93C35854978C110EC45B3A15D22D5DD3694E473E712C3C8FCB25BAD, logs etapa3-2-2-t4-*. Aguardar regresso MID de tela para verificar o fluxo completo.
 - 2.1 MID ctx_75d26dcbc0f4 aceita isoladamente: 468 Windows/4 ignorados, 563 Linux/12 ignorados, clippy-windows, GTK. O loopback Hub recebeu ambas as faixas. Windows controle 1080p60 e cinco viewers legados simultâneos a 59,7–60,0 fps no segundo 12, todos sem travadas. Uma tela sintética e uma webcam física; o viewer legado recebe apenas tela. Logs etapa3-2-1-mid-*, patch 2-1-mid SHA256 264A41DB02971EA28FDE7E7E1C47DF3E4198A667E99B4B25E72098538A01D5B1.
+- D.3 do MID executado após 8ad88b0, conferidos blob src/rtc.rs e zero arquivos não rastreados. Worktree e branch removidas; transcript do Pi e patch preservados.
+- 2.2 t5 ctx_d8b8b8ff6b52 corrigiu objeto SDP que o sender espera, sem alterar pending. Integrado sobre 8ad88b0: Windows 515/4, Linux 610/12, clippy-windows, guarda GTK e OpenSpec strict verdes; dez testes 1.1 preservados. Patch integrado SHA256 2AAE38EA6B0B730F3D1CDAE161571AE99F88A2B241758C65851A29A43D56C680, logs etapa3-2-2-t5-*.
+- 2.3 parcial Windows NVIDIA: tela sintética mais 1 C920e, cinco espectadores nativos de uma origem, todos com vídeo e zero travadas registradas no segundo 12. Dois em 1080p ~60 fps e três em 720p ~30 fps. Controle de tela 59,9 fps em 1080p aos 8 s. Logs etapa3-2-2-t5-{tela-controle,cinco-viewers}-decode-windows; este smoke não mede cliques nem a matriz.
 
 ## Preferências e correções do Lucas
 - Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos.
@@ -37,8 +40,6 @@ Próxima tarefa: Receber a oferta SDP estruturada, integrar 2.2, repetir os ensa
 ## Pendências e dúvidas abertas
 - 2.2 e 2.3. Windows com RTX 4070 Ti, Intel UHD 770 e uma câmera Logi C920e. Contêiner Linux sem /dev/dri e sem câmera. AMD e PC fraco dependem de bancada; ensaio simultâneo requer segunda webcam.
 - Inventário auditável em %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-inventario-local.log. Medições dos dois cenários aguardam a 2.2.
-- Aferir 2.2 com AU alto real por geração e proteger contra reordenação SCTP/RTP. Benchmark 2.3 depende da correção.
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
-- 2.2 SDP task_4239ab355f1c / ctx_d8b8b8ff6b52, Pi Muse Ember max, filho etapa3-2-2-viewer-foco. Alvo src/viewer.rs, briefing 2-2-corrigir-oferta-wire.

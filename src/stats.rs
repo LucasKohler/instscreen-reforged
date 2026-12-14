@@ -431,6 +431,422 @@ impl DecodePressureTracker {
     }
 }
 
+/// Why a focus switch to the high layer may have to wait for its first
+/// high frame, as classified by the SENDER on the sending path when
+/// the qualifying AU is actually written (the only side that knows
+/// both its IDR gate state and whether a decodable AU became
+/// available without waiting for the gate): `Immediate` is "alta sem
+/// espera pelo limitador" -- the peer was already settled on the
+/// layer (its decode chain is valid, no IDR owed), a decodable AU
+/// was available before the gate window opened, or the window was
+/// already open at ask time so an IDR could be forced at once;
+/// `Limited` is "limitador" -- a switch that really had to wait for
+/// the 1 s gate window to open before its decodable AU could be
+/// emitted. The viewer never infers this locally: it only records
+/// the classification the sender echoes back for the exact focus
+/// generation (and AU identity) it asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusWait {
+    Immediate,
+    Limited,
+}
+
+impl FocusWait {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            FocusWait::Immediate => "imediato",
+            FocusWait::Limited => "limitador",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "imediato" => Some(FocusWait::Immediate),
+            "limitador" => Some(FocusWait::Limited),
+            _ => None,
+        }
+    }
+}
+
+/// Observable identity of one access unit, shared by sender and
+/// viewer: the per-session focus token, the track key, and the
+/// AU's raw RTP timestamp (90 kHz ticks mod 2^32, zero-extended
+/// -- the transported value itself, with no per-side anchor for
+/// a lost AU to shift; see `RtpTimestampGuard` in `rtc` and
+/// `MediaCursor` in `viewer`). The delivery ack names exactly
+/// one AU by this identity and the decoded frame carries the
+/// same identity, so the two halves of the measurement can be
+/// combined in either arrival order and a still-queued low frame
+/// can never be mistaken for the high one. The sender guard
+/// keeps the transmitted timestamp unambiguous per peer/track
+/// (a layer switch reusing a capture bumps instead of
+/// repeating); the pending generation, checked on the ack and
+/// classification, bounds the identity to this click, so the
+/// 2^32 wrap (~13 h at 90 kHz) can never resurrect a stale
+/// candidate from the retained recent history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AuIdentity {
+    pub session: std::sync::Arc<str>,
+    pub key: &'static str,
+    pub rtp_ticks: i64,
+}
+
+/// One completed focus measurement: click (`begin`) to the decoded
+/// instant of the exact AU the sender confirmed delivered (see
+/// [`FocusLatencyTracker`]). The latency is stamped at that AU's
+/// decoded/displayable instant, never at the ack's arrival.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FocusRecord {
+    pub generation: u64,
+    pub key: String,
+    pub latency: Duration,
+    pub wait: Option<FocusWait>,
+    /// Raw RTP timestamp (mod 2^32) of the AU that completed the measure.
+    pub rtp_ticks: i64,
+}
+
+struct PendingFocus {
+    generation: u64,
+    key: String,
+    at: Instant,
+    wait: Option<FocusWait>,
+    /// Identity of the AU the sender confirmed was written for
+    /// this generation, once its ack has arrived.
+    delivered: Option<AuIdentity>,
+    /// Bounded FIFO of decoded-frame identities seen while this
+    /// switch is pending, with their decoded instants. The acked AU
+    /// may decode before its ack arrives (RTP overtaking SCTP), so
+    /// candidates are retained and matched by identity.
+    decoded: std::collections::VecDeque<(AuIdentity, Instant)>,
+}
+
+/// How many decoded-frame candidates a pending switch retains for
+/// a late delivery ack (~2 s at 60 fps). Only the acked identity
+/// can complete the measure; older candidates evict first.
+const FOCUS_DECODED_CANDIDATES: usize = 128;
+
+/// Click-to-first-high-frame measurement for viewer focus switches
+/// (etapa 3, 2.2). A switch is identified by (generation, track key):
+/// `begin` supersedes any pending switch, so successive focus clicks
+/// can never attribute a late frame (or a late sender ack) of an old
+/// generation to the new one. Completion additionally requires ALL
+/// of: the sender's final wait classification for this generation,
+/// its delivered confirmation naming one exact AU identity, and a
+/// decoded frame carrying that same identity. The three can arrive
+/// in any order (the ack may overtake queued low frames, or the
+/// high frame may decode before the ack lands); whichever arrives
+/// last completes the measurement, but the latency is always the
+/// decoded instant of the acked AU minus the click — never the
+/// ack's arrival. Frames of the still-visible low layer, stale
+/// generations, and AUs written before the ask never complete it.
+/// The sender's classification is recorded verbatim and kept
+/// apart: [`last_immediate`](Self::last_immediate) is the
+/// no-limiter-wait bucket (meta <1 s),
+/// [`last_limited`](Self::last_limited) the separate limiter-wait
+/// bucket.
+#[derive(Default)]
+pub(crate) struct FocusLatencyTracker {
+    pending: Option<PendingFocus>,
+    last_immediate: Option<Duration>,
+    last_limited: Option<Duration>,
+    last: Option<FocusRecord>,
+}
+
+impl FocusLatencyTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// A focus click asking generation `generation` for `key`'s high
+    /// layer at `at`. Any previous pending switch is superseded: its
+    /// acks and frames stop matching from here on.
+    pub(crate) fn begin(&mut self, generation: u64, key: &str, at: Instant) {
+        self.pending = Some(PendingFocus {
+            generation,
+            key: key.to_string(),
+            at,
+            wait: None,
+            delivered: None,
+            decoded: std::collections::VecDeque::new(),
+        });
+    }
+
+    fn pending_matches(&self, generation: u64, key: &str) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.generation == generation && p.key == key)
+    }
+
+    /// The sender classified the wait for this generation at
+    /// delivery time on the sending path (see `FocusWait`). Stale
+    /// generations and other tracks are ignored. Returns the
+    /// completed record when this classification was the last of
+    /// the three inputs the pending switch was waiting for.
+    pub(crate) fn note_classified(
+        &mut self,
+        generation: u64,
+        key: &str,
+        wait: FocusWait,
+    ) -> Option<FocusRecord> {
+        if !self.pending_matches(generation, key) {
+            return None;
+        }
+        if let Some(p) = self.pending.as_mut() {
+            p.wait = Some(wait);
+        }
+        self.try_complete()
+    }
+
+    /// Whether a classification for (generation, key) would be
+    /// accepted right now (lets callers update pending UI state
+    /// without completing the measure themselves).
+    pub(crate) fn accepts_classified(&self, generation: u64, key: &str) -> bool {
+        self.pending_matches(generation, key)
+    }
+
+    /// The sender confirmed the exact AU `identity` was written to
+    /// this viewer for this generation. The identity's track must
+    /// be the pending switch's track; the decoded frame carrying
+    /// it may already be retained or may arrive later. Returns the
+    /// completed record when this ack was the last missing input.
+    pub(crate) fn note_delivered(
+        &mut self,
+        generation: u64,
+        key: &str,
+        identity: AuIdentity,
+    ) -> Option<FocusRecord> {
+        if !self.pending_matches(generation, key) || identity.key != key {
+            return None;
+        }
+        if let Some(p) = self.pending.as_mut() {
+            p.delivered = Some(identity);
+        }
+        self.try_complete()
+    }
+
+    /// A frame was decoded on `key` at `at`, carrying the identity
+    /// of the AU that produced it (`None` on paths without RTP
+    /// identity, e.g. local preview -- those never complete a
+    /// remote focus measure). The candidate is retained by
+    /// identity; completion happens only when the acked AU's
+    /// identity matches a retained candidate, so low-layer frames
+    /// decoded during the wait -- before or after the ack --
+    /// never complete the high-layer measurement.
+    pub(crate) fn on_decoded_frame(
+        &mut self,
+        key: &str,
+        identity: Option<AuIdentity>,
+        at: Instant,
+    ) -> Option<FocusRecord> {
+        let identity = identity?;
+        if identity.key != key {
+            return None;
+        }
+        let p = self.pending.as_mut()?;
+        if p.key != key {
+            return None;
+        }
+        // The same raw timestamp decoded again means a second AU
+        // carried it (another layer's AU of the same captured
+        // frame, from a sender without the timestamp guard): the
+        // older candidate is superseded by the latest decoded AU
+        // with that identity, never matched first-in.
+        p.decoded.retain(|(id, _)| id != &identity);
+        if p.decoded.len() >= FOCUS_DECODED_CANDIDATES {
+            p.decoded.pop_front();
+        }
+        p.decoded.push_back((identity, at));
+        self.try_complete()
+    }
+
+    /// Completes (and clears) the pending switch when classification,
+    /// delivered identity, and a decoded candidate with that exact
+    /// identity are all present. Latency runs from the click to the
+    /// candidate's decoded instant -- whichever input arrived last
+    /// triggers this, but the ack's arrival never moves the stamp.
+    fn try_complete(&mut self) -> Option<FocusRecord> {
+        let p = self.pending.as_ref()?;
+        let delivered = p.delivered.as_ref()?;
+        let wait = p.wait?;
+        let decoded_at = p
+            .decoded
+            .iter()
+            .find(|(id, _)| id == delivered)
+            .map(|(_, at)| *at)?;
+        let (generation, key, begin_at, rtp_ticks) =
+            (p.generation, p.key.clone(), p.at, delivered.rtp_ticks);
+        let _ = self.pending.take().expect("checked above");
+        let record = FocusRecord {
+            generation,
+            key,
+            latency: decoded_at.saturating_duration_since(begin_at),
+            wait: Some(wait),
+            rtp_ticks,
+        };
+        match wait {
+            FocusWait::Immediate => self.last_immediate = Some(record.latency),
+            FocusWait::Limited => self.last_limited = Some(record.latency),
+        }
+        self.last = Some(record.clone());
+        Some(record)
+    }
+
+    /// Wait classification of the pending switch for `key`, if one is
+    /// in flight (inner `None` = sender has not classified yet).
+    pub(crate) fn pending_wait(&self, key: &str) -> Option<Option<FocusWait>> {
+        let p = self.pending.as_ref()?;
+        (p.key == key).then_some(p.wait)
+    }
+
+    pub(crate) fn last_immediate(&self) -> Option<Duration> {
+        self.last_immediate
+    }
+
+    pub(crate) fn last_limited(&self) -> Option<Duration> {
+        self.last_limited
+    }
+
+    /// Abandons the pending switch without completing it (its
+    /// generation will never ack again — e.g. the decode budget
+    /// reduced the focus to the low layer). Completed buckets stay.
+    pub(crate) fn cancel_pending(&mut self) {
+        self.pending = None;
+    }
+}
+
+/// Aggregate decode-cost budget across every received track (etapa 3,
+/// 2.2): the sum of per-track decode costs (`decode_ms` per decoded
+/// frame × its fps = ms of decode work per wall second) must fit a
+/// budget; over budget, degradation walks down a fixed ladder —
+/// thumbnails lose frames / pause FIRST, and only when the focused
+/// track alone still busts the budget does the focus itself drop
+/// (the sender's low layer, 720p30 for a screen share, requested as
+/// the last resort). Recovery walks back up one rung at a time and
+/// only after consecutive evaluations comfortably under the budget,
+/// so a borderline load cannot flap pause/resume every second.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DecodeLevel {
+    #[default]
+    Normal,
+    ThumbnailsPaused,
+    FocusReduced,
+}
+
+/// One track's current decode cost for [`DecodeBudgetTracker`]:
+/// `key` identifies the track, `is_focus` marks the (single)
+/// protected track, `decode_ms` is the latest measured decode cost
+/// per decoded frame in milliseconds (`0.0` = no valid sample yet).
+#[derive(Clone, Debug)]
+pub(crate) struct TrackCost {
+    pub key: String,
+    pub is_focus: bool,
+    pub decode_ms: f64,
+    pub fps: f64,
+}
+
+/// The degradation plan computed for this evaluation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DecodePlan {
+    pub level: DecodeLevel,
+    /// Non-focus track keys to pause (empty unless thumbnails are
+    /// being shed). The focused track is never in this list.
+    pub paused_keys: Vec<String>,
+    /// True only at [`DecodeLevel::FocusReduced`]: ask the sender
+    /// for the focus track's low layer (720p30 screen / 360p30
+    /// webcam) as the last resort.
+    pub reduce_focus: bool,
+    pub total_ms_per_sec: f64,
+}
+
+/// Default aggregate decode budget: 500 ms of decode work per wall
+/// second summed over every decoded track. One 1080p60 hardware
+/// decode costs a few ms/frame (≤ ~360 ms/s); software or weak-GPU
+/// multi-track viewing crosses this quickly, which is exactly when
+/// thumbnails must shed before the focus does.
+pub(crate) const DECODE_BUDGET_DEFAULT_MS_PER_SEC: f64 = 500.0;
+/// Recovery needs the total under this fraction of the budget for
+/// this many consecutive evaluations before stepping back up.
+const DECODE_RECOVERY_FRACTION: f64 = 0.6;
+const DECODE_RECOVERY_EVALUATIONS: u32 = 2;
+
+#[derive(Debug)]
+pub(crate) struct DecodeBudgetTracker {
+    budget_ms_per_sec: f64,
+    level: DecodeLevel,
+    recovery_streak: u32,
+}
+
+impl Default for DecodeBudgetTracker {
+    fn default() -> Self {
+        Self::new(DECODE_BUDGET_DEFAULT_MS_PER_SEC)
+    }
+}
+
+impl DecodeBudgetTracker {
+    pub(crate) fn new(budget_ms_per_sec: f64) -> Self {
+        Self {
+            budget_ms_per_sec: budget_ms_per_sec.max(1.0),
+            level: DecodeLevel::Normal,
+            recovery_streak: 0,
+        }
+    }
+
+    fn plan(&self, tracks: &[TrackCost], total: f64) -> DecodePlan {
+        let paused_keys = match self.level {
+            DecodeLevel::Normal => Vec::new(),
+            _ => tracks
+                .iter()
+                .filter(|t| !t.is_focus)
+                .map(|t| t.key.clone())
+                .collect(),
+        };
+        DecodePlan {
+            level: self.level,
+            paused_keys,
+            reduce_focus: self.level == DecodeLevel::FocusReduced,
+            total_ms_per_sec: total,
+        }
+    }
+
+    /// One evaluation over the current per-track costs. Upgrades are
+    /// immediate (over budget sheds this pass); downgrades need
+    /// [`DECODE_RECOVERY_EVALUATIONS`] consecutive evaluations under
+    /// [`DECODE_RECOVERY_FRACTION`] of the budget and step up one
+    /// rung at a time. The focused track is shed last: thumbnails
+    /// pause whenever the SUM busts the budget, and the focus drops
+    /// only when the focus track alone busts it.
+    pub(crate) fn evaluate(&mut self, tracks: &[TrackCost]) -> DecodePlan {
+        let cost = |t: &TrackCost| (t.decode_ms.max(0.0) * t.fps.max(0.0)).min(f64::MAX / 2.0);
+        let total: f64 = tracks.iter().map(cost).sum();
+        let focus_cost: f64 = tracks.iter().filter(|t| t.is_focus).map(cost).sum();
+        let over = total > self.budget_ms_per_sec;
+        if over {
+            self.recovery_streak = 0;
+            self.level = if focus_cost > self.budget_ms_per_sec {
+                DecodeLevel::FocusReduced
+            } else {
+                DecodeLevel::ThumbnailsPaused
+            };
+            return self.plan(tracks, total);
+        }
+        // At or under budget: count recovery toward the next rung up.
+        if total <= self.budget_ms_per_sec * DECODE_RECOVERY_FRACTION {
+            self.recovery_streak = self.recovery_streak.saturating_add(1);
+        } else {
+            self.recovery_streak = 0;
+        }
+        if self.recovery_streak >= DECODE_RECOVERY_EVALUATIONS {
+            self.recovery_streak = 0;
+            self.level = match self.level {
+                DecodeLevel::Normal => DecodeLevel::Normal,
+                DecodeLevel::ThumbnailsPaused => DecodeLevel::Normal,
+                DecodeLevel::FocusReduced => DecodeLevel::ThumbnailsPaused,
+            };
+        }
+        self.plan(tracks, total)
+    }
+}
+
 /// First-image and resume latencies for a watch: stamped only when a decoded
 /// frame is delivered to the viewer slot, never on ICE or first packet.
 pub(crate) struct FrameLatencyTracker {
@@ -591,6 +1007,394 @@ mod tests {
         assert_eq!(row[11], "7000", "upload_budget_kbps");
         assert_eq!(row[12], "9500", "accounted_kbps");
         assert!(lines.next().is_none(), "uma única linha de dados");
+    }
+
+    // ---- Foco: clique -> primeiro quadro em alta (etapa 3, 2.2) ----
+    // Classificação final vem do sender no caminho de envio;
+    // conclusão exige ack nomeando a identidade do AU alto + quadro
+    // decodificado com a MESMA identidade, em qualquer ordem de
+    // chegada. Foco sucessivo invalida ack e candidatos antigos.
+
+    fn au(key: &'static str, rtp_ticks: i64) -> super::AuIdentity {
+        super::AuIdentity {
+            session: "sessao0001".into(),
+            key,
+            rtp_ticks,
+        }
+    }
+
+    #[test]
+    fn focus_latency_immediate_bucket_and_low_frames_never_complete() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut tr = super::FocusLatencyTracker::new();
+        tr.begin(1, "tela", at(0));
+        assert_eq!(tr.pending_wait("tela"), Some(None));
+        assert!(tr.accepts_classified(1, "tela"));
+        // ACK adiantado (SCTP ultrapassa o RTP): nomeia o AU alto
+        // de ticks 9000, ainda não decodificado. A baixa já
+        // enfileirada decodifica DEPOIS do ack (ticks 4500) e não
+        // pode completar a troca -- identidade diferente.
+        assert_eq!(
+            tr.note_delivered(1, "tela", au("tela", 9_000)),
+            None,
+            "sem classificação final nem quadro alto ainda"
+        );
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 4_500)), at(300)),
+            None,
+            "baixa já enfileirada nunca completa, mesmo pós-ack"
+        );
+        assert_eq!(
+            tr.note_classified(1, "tela", super::FocusWait::Immediate),
+            None,
+            "falta o quadro alto decodificado"
+        );
+        assert_eq!(
+            tr.pending_wait("tela"),
+            Some(Some(super::FocusWait::Immediate))
+        );
+        // Outra faixa decodificada não completa a troca desta.
+        assert_eq!(
+            tr.on_decoded_frame("webcam", Some(au("webcam", 9_000)), at(500)),
+            None
+        );
+        // O AU alto nomeado decodifica em 800 ms: instante real de
+        // saída, não o da chegada tardia/adiantada do ACK.
+        let rec = tr
+            .on_decoded_frame("tela", Some(au("tela", 9_000)), at(800))
+            .expect("completa");
+        assert_eq!(rec.latency, Duration::from_millis(800));
+        assert!(rec.latency < Duration::from_secs(1), "meta <1 s (2.3)");
+        assert_eq!(rec.wait, Some(super::FocusWait::Immediate));
+        assert_eq!(rec.rtp_ticks, 9_000);
+        assert_eq!(tr.last_immediate(), Some(Duration::from_millis(800)));
+        assert_eq!(tr.last_limited(), None);
+        // Quadro seguinte não re-completa a mesma troca.
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 10_500)), at(900)),
+            None
+        );
+    }
+
+    #[test]
+    fn focus_high_decoded_before_ack_completes_at_decoded_instant() {
+        // RTP alto chega antes do ACK: o quadro decodifica em
+        // 300 ms, o ACK só desembarca em 900 ms. A latência é a do
+        // quadro (300 ms), não a da chegada tardia do ACK.
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut tr = super::FocusLatencyTracker::new();
+        tr.begin(1, "tela", at(0));
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 9_000)), at(300)),
+            None,
+            "sem ack/classificação o candidato só fica retido"
+        );
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 4_500)), at(350)),
+            None,
+            "baixa tardia também não completa"
+        );
+        assert_eq!(
+            tr.note_classified(1, "tela", super::FocusWait::Immediate),
+            None,
+            "ainda falta o ack de entrega"
+        );
+        let rec = tr
+            .note_delivered(1, "tela", au("tela", 9_000))
+            .expect("ack completa com o candidato retido");
+        assert_eq!(
+            rec.latency,
+            Duration::from_millis(300),
+            "instante real de saída do quadro, não do ACK aos 900 ms"
+        );
+        assert_eq!(tr.last_immediate(), Some(Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn focus_latency_limited_bucket_is_recorded_separately() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut tr = super::FocusLatencyTracker::new();
+        tr.begin(7, "webcam", at(1_000));
+        assert_eq!(
+            tr.note_classified(7, "webcam", super::FocusWait::Limited),
+            None
+        );
+        assert_eq!(tr.note_delivered(7, "webcam", au("webcam", 20_000)), None);
+        let rec = tr
+            .on_decoded_frame("webcam", Some(au("webcam", 20_000)), at(2_600))
+            .expect("completa");
+        assert_eq!(rec.latency, Duration::from_millis(1_600));
+        assert_eq!(tr.last_limited(), Some(Duration::from_millis(1_600)));
+        assert_eq!(
+            tr.last_immediate(),
+            None,
+            "espera de limitador não contamina o bucket imediato"
+        );
+    }
+
+    #[test]
+    fn focus_duplicate_rtp_timestamp_from_layer_switch_matches_latest_au() {
+        // Origem sem a guarda de timestamp: baixa e alta do mesmo
+        // quadro capturado chegam com o MESMO timestamp cru (9000).
+        // As duas decodificam antes do ack; o ack nomeia 9000 e a
+        // medida é a da alta (a mais recente), nunca a da baixa
+        // retida primeiro.
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut tr = super::FocusLatencyTracker::new();
+        tr.begin(1, "tela", at(0));
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 9_000)), at(300)),
+            None,
+            "baixa com o timestamp repetido decodifica primeiro"
+        );
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 9_000)), at(800)),
+            None,
+            "alta com o mesmo timestamp decodifica depois, sem ack ainda"
+        );
+        assert_eq!(
+            tr.note_classified(1, "tela", super::FocusWait::Immediate),
+            None
+        );
+        let rec = tr
+            .note_delivered(1, "tela", au("tela", 9_000))
+            .expect("ack completa com o AU mais recente daquele timestamp");
+        assert_eq!(
+            rec.latency,
+            Duration::from_millis(800),
+            "alta aos 800 ms, não a baixa aos 300 ms"
+        );
+        assert_eq!(rec.rtp_ticks, 9_000);
+        assert_eq!(tr.last_immediate(), Some(Duration::from_millis(800)));
+    }
+
+    #[test]
+    fn focus_rtp_wrap_keeps_recent_frames_distinct() {
+        // Histórico recente através do wrap de 32 bits: o AU em
+        // u32::MAX e o primeiro pós-wrap (1499) são candidatos
+        // distintos; o ack pós-wrap casa só com o dele, no
+        // instante decodificado dele.
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut tr = super::FocusLatencyTracker::new();
+        tr.begin(3, "tela", at(0));
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 4_294_967_295)), at(100)),
+            None
+        );
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 1_499)), at(200)),
+            None
+        );
+        assert_eq!(
+            tr.note_delivered(3, "tela", au("tela", 1_499)),
+            None,
+            "sem classificação ainda"
+        );
+        let rec = tr
+            .note_classified(3, "tela", super::FocusWait::Limited)
+            .expect("só o pós-wrap completa");
+        assert_eq!(rec.latency, Duration::from_millis(200));
+        assert_eq!(rec.rtp_ticks, 1_499);
+        assert_eq!(tr.last_limited(), Some(Duration::from_millis(200)));
+        assert_eq!(tr.last_immediate(), None);
+    }
+
+    #[test]
+    fn focus_successive_clicks_never_attribute_stale_generation() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut tr = super::FocusLatencyTracker::new();
+        tr.begin(1, "tela", at(0));
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 9_000)), at(50)),
+            None
+        );
+        // Segundo clique supersede: ack/quadro da geração 1 não valem
+        // nem como candidatos da geração 2.
+        tr.begin(2, "webcam", at(100));
+        assert_eq!(
+            tr.note_delivered(1, "tela", au("tela", 9_000)),
+            None,
+            "geração antiga ignorada"
+        );
+        assert_eq!(
+            tr.note_classified(1, "tela", super::FocusWait::Limited),
+            None
+        );
+        assert!(!tr.accepts_classified(1, "tela"));
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 9_000)), at(200)),
+            None,
+            "quadro antigo não é candidato da webcam/gen 2"
+        );
+        assert_eq!(
+            tr.on_decoded_frame("webcam", Some(au("webcam", 30_000)), at(200)),
+            None,
+            "sem ack da gen 2"
+        );
+        assert_eq!(
+            tr.note_classified(2, "webcam", super::FocusWait::Limited),
+            None
+        );
+        let rec = tr
+            .note_delivered(2, "webcam", au("webcam", 30_000))
+            .expect("gen 2 completa com o candidato retido");
+        assert_eq!(rec.generation, 2);
+        assert_eq!(rec.latency, Duration::from_millis(100));
+        assert_eq!(tr.last_limited(), Some(Duration::from_millis(100)));
+        assert_eq!(tr.last_immediate(), None, "gen 1 nunca completou");
+    }
+
+    #[test]
+    fn focus_successive_click_same_track_old_au_never_matches_new_ack() {
+        // Mesmo track, clique sucessivo: o AU alto antigo (ticks
+        // 9000) decodifica depois do novo clique, mas o ACK da
+        // gen 2 nomeia o AU novo (ticks 12000) -- só ele completa.
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut tr = super::FocusLatencyTracker::new();
+        tr.begin(1, "tela", at(0));
+        tr.begin(2, "tela", at(200));
+        assert_eq!(tr.note_delivered(2, "tela", au("tela", 12_000)), None);
+        assert_eq!(
+            tr.note_classified(2, "tela", super::FocusWait::Immediate),
+            None
+        );
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 9_000)), at(250)),
+            None,
+            "AU da geração antiga não casa com o ack novo"
+        );
+        let rec = tr
+            .on_decoded_frame("tela", Some(au("tela", 12_000)), at(600))
+            .expect("AU novo completa a gen 2");
+        assert_eq!(rec.generation, 2);
+        assert_eq!(rec.latency, Duration::from_millis(400));
+        assert_eq!(rec.rtp_ticks, 12_000);
+    }
+
+    #[test]
+    fn focus_tracker_cancel_pending_never_completes() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut tr = super::FocusLatencyTracker::new();
+        tr.begin(1, "tela", at(0));
+        tr.note_classified(1, "tela", super::FocusWait::Immediate);
+        tr.note_delivered(1, "tela", au("tela", 9_000));
+        // O orçamento de decode reduziu o foco: a troca pendente é
+        // abandonada e o quadro seguinte não completa nada.
+        tr.cancel_pending();
+        assert_eq!(tr.pending_wait("tela"), None);
+        assert_eq!(
+            tr.on_decoded_frame("tela", Some(au("tela", 9_000)), at(10)),
+            None
+        );
+        assert_eq!(tr.last_immediate(), None);
+    }
+
+    // ---- Orçamento agregado de decode (etapa 3, 2.2) ----
+
+    fn cost(key: &str, focus: bool, ms: f64, fps: f64) -> super::TrackCost {
+        super::TrackCost {
+            key: key.into(),
+            is_focus: focus,
+            decode_ms: ms,
+            fps,
+        }
+    }
+
+    #[test]
+    fn decode_budget_under_budget_stays_normal() {
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let tracks = vec![
+            cost("tela", true, 4.0, 60.0),
+            cost("webcam", false, 2.0, 30.0),
+        ];
+        let plan = b.evaluate(&tracks); // 240 + 60 = 300 <= 500
+        assert_eq!(plan.level, super::DecodeLevel::Normal);
+        assert!(plan.paused_keys.is_empty());
+        assert!(!plan.reduce_focus);
+    }
+
+    #[test]
+    fn decode_budget_sheds_thumbnails_before_focus() {
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        // Foco 240 ms/s sozinho cabe; soma com miniaturas estoura.
+        let tracks = vec![
+            cost("tela", true, 4.0, 60.0),
+            cost("webcam-a", false, 6.0, 30.0),
+            cost("tela-b", false, 6.0, 30.0),
+        ];
+        let plan = b.evaluate(&tracks); // 240+180+180=600 > 500
+        assert_eq!(plan.level, super::DecodeLevel::ThumbnailsPaused);
+        assert_eq!(plan.paused_keys, vec!["webcam-a", "tela-b"]);
+        assert!(
+            !plan.paused_keys.contains(&"tela".to_string()),
+            "foco nunca pausa primeiro"
+        );
+        assert!(!plan.reduce_focus, "foco só reduz como último recurso");
+    }
+
+    #[test]
+    fn decode_budget_reduces_focus_only_when_focus_alone_busts() {
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let tracks = vec![
+            cost("tela", true, 15.0, 60.0),
+            cost("webcam", false, 1.0, 30.0),
+        ];
+        let plan = b.evaluate(&tracks); // foco sozinho: 900 > 500
+        assert_eq!(plan.level, super::DecodeLevel::FocusReduced);
+        assert!(plan.reduce_focus);
+        assert_eq!(
+            plan.paused_keys,
+            vec!["webcam"],
+            "miniaturas seguem pausadas junto"
+        );
+    }
+
+    #[test]
+    fn decode_budget_recovers_one_rung_at_a_time_without_flapping() {
+        let mut b = super::DecodeBudgetTracker::new(500.0);
+        let hot = vec![cost("tela", true, 15.0, 60.0)];
+        assert_eq!(b.evaluate(&hot).level, super::DecodeLevel::FocusReduced);
+        let warm = vec![cost("tela", true, 4.0, 60.0), cost("web", false, 4.0, 30.0)]; // 360
+        // 360 > 60% de 500 (300): sem crédito de recuperação, não sobe.
+        assert_eq!(b.evaluate(&warm).level, super::DecodeLevel::FocusReduced);
+        assert_eq!(b.evaluate(&warm).level, super::DecodeLevel::FocusReduced);
+        let cool = vec![cost("tela", true, 2.0, 60.0)]; // 120 <= 300
+        assert_eq!(
+            b.evaluate(&cool).level,
+            super::DecodeLevel::FocusReduced,
+            "1ª avaliação ok"
+        );
+        assert_eq!(
+            b.evaluate(&cool).level,
+            super::DecodeLevel::ThumbnailsPaused,
+            "sobe 1 degrau"
+        );
+        assert_eq!(
+            b.evaluate(&cool).level,
+            super::DecodeLevel::ThumbnailsPaused,
+            "precisa re-ganhar"
+        );
+        assert_eq!(b.evaluate(&cool).level, super::DecodeLevel::Normal);
+    }
+
+    #[test]
+    fn decode_budget_no_samples_never_sheds() {
+        let mut b = super::DecodeBudgetTracker::default();
+        let tracks = vec![
+            cost("tela", true, 0.0, 60.0),
+            cost("webcam", false, 0.0, 30.0),
+        ];
+        let plan = b.evaluate(&tracks);
+        assert_eq!(plan.level, super::DecodeLevel::Normal);
+        assert_eq!(plan.total_ms_per_sec, 0.0);
     }
 
     #[test]

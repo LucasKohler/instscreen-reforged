@@ -105,13 +105,28 @@ pub(super) struct Sample {
 pub(super) type DeviceLists = Vec<(String, String)>;
 
 pub(super) struct Stream {
+    /// Display/dedup key: the pasted link for a manual watch, the
+    /// discovered origin key (`owner` or a joiner identity) for one
+    /// opened by room discovery (etapa 3, 2.2).
     pub link: String,
+    /// Link actually used to (re)connect: the pasted link, or the
+    /// canonical room link for a discovered origin.
+    pub room_link: String,
+    /// Discovered origin this watch is addressed to (`None` = the
+    /// historic owner route of a manually pasted link).
+    pub target: Option<crate::viewer::OriginTarget>,
     pub watch: Watch,
     pub view: VideoView,
     /// Individual stream volume (0.0..=1.0), multiplied by `cfg.stream_volume`.
     pub volume: f32,
     /// Individual stream mute toggle.
     pub muted: bool,
+    /// Track currently emphasized for this origin (high layer asked):
+    /// its screen, or its webcam when the webcam is in focus/PiP-swapped.
+    pub focus_kind: crate::viewer::TrackKind,
+    /// Emphasis before the last swap, so the webcam-over-screen PiP can
+    /// return to the previous focus with one click.
+    pub prev_kind: crate::viewer::TrackKind,
 }
 
 /// Keeps the player (and fullscreen) up: while Live, and also while an
@@ -477,6 +492,14 @@ pub struct App {
     // native viewer
     /// Every screen being watched; shown simultaneously in Grid mode, or `focus` big in Focus mode.
     pub(super) watches: Vec<Stream>,
+    /// Room presence discovery (2.2): live transmitter origins of the
+    /// room named by the last pasted link, opened automatically as
+    /// watches. Presence is discovery only — media still requires
+    /// each origin to admit the direct offer.
+    pub(super) discovery: Option<crate::relay::OriginDiscovery>,
+    /// Canonical room link the running discovery (and its watches)
+    /// belong to; `None` when no discovery is running.
+    pub(super) discovery_link: Option<String>,
     pub(super) focus: usize,
     pub(super) watch_layout: WatchLayout,
     /// GL textures of closed streams, reused by the next one (they can't be freed off the GL thread).
@@ -707,6 +730,8 @@ impl App {
             hist: VecDeque::with_capacity(60),
             hist_at: Instant::now(),
             watches: vec![],
+            discovery: None,
+            discovery_link: None,
             focus: 0,
             watch_layout: WatchLayout::Grid,
             spare_views: vec![],

@@ -1615,6 +1615,275 @@ pub(crate) fn topic_transmitter_presence(token: &str, identity: &str) -> String 
     format!("instscreen/v2/{}/p", hex(&h[..8]))
 }
 
+/// Wildcard every room-presence topic shares (`instscreen/v2/<tag>/p`):
+/// the owner's room-presence topic and each joiner transmitter's
+/// per-identity topic both match. A discovery subscription opens each
+/// publish with the room key and the publish's own topic as AAD, so
+/// only notices sealed for THIS room pass — other rooms' publishes on
+/// the wildcard never open and are dropped before they can group.
+pub(crate) const PRESENCE_WILDCARD: &str = "instscreen/v2/+/p";
+
+/// Grouping key of the room owner in an [`OriginRegistry`]: the owner
+/// publishes from an ephemeral per-epoch instance id, so all owner
+/// epochs group under one slot (a restart supersedes the previous
+/// epoch's entry instead of leaving a phantom second owner).
+pub(crate) const OWNER_ORIGIN_KEY: &str = "owner";
+
+/// One discovered transmitter origin of a room (etapa 3, 2.2): the
+/// owner (grouped under [`OWNER_ORIGIN_KEY`]) or one joiner identity
+/// (its public key). `identity` is the sealed notice's instance. A
+/// notice grants nothing by itself — presence is discovery only;
+/// media still requires a direct offer the origin admits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiscoveredOrigin {
+    pub key: String,
+    pub identity: String,
+    pub owner: bool,
+    pub live: bool,
+    pub expires_at: u64,
+    pub revision: u64,
+    pub connection: u64,
+}
+
+/// Host topic an offer to this origin must be published on: the
+/// owner's v2 host topic, or the joiner's demarcated transmitter
+/// host topic derived from its identity. Computed for the signaling
+/// day at offer time (topics rotate daily).
+pub(crate) fn origin_host_topic(token: &str, day: u64, owner: bool, identity: &str) -> String {
+    if owner {
+        topic_host_v2(token, day)
+    } else {
+        topic_transmitter_host_v2(token, day, identity)
+    }
+}
+
+/// Deduplicated, expiring registry of one room's transmitter origins,
+/// fed from every broker at once (the same notice arriving retained
+/// and live on several brokers collapses to ONE entry). Pure policy
+/// over a caller-supplied `now` (epoch seconds): a notice is accepted
+/// only while unexpired and at least as new as the entry it would
+/// replace (presence order key: epoch, revision, instance); an
+/// offline/Will tombstones its (origin, connection) generation so a
+/// delayed duplicate can never resurrect it; expired entries purge on
+/// read. `Online` notices register the origin as known-but-not-live:
+/// discovery records them, media offers go only to `live` origins.
+#[derive(Default)]
+pub(crate) struct OriginRegistry {
+    by_key: std::collections::BTreeMap<String, DiscoveredOrigin>,
+    dead: std::collections::HashMap<String, u64>,
+}
+
+impl OriginRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn key_for(owner: bool, instance: &str) -> String {
+        if owner {
+            OWNER_ORIGIN_KEY.to_string()
+        } else {
+            instance.to_string()
+        }
+    }
+
+    /// Applies one authenticated notice. Returns true when the stored
+    /// entry changed (new origin, or a strictly newer notice won).
+    pub(crate) fn note(&mut self, owner: bool, notice: &PresenceNotice, now: u64) -> bool {
+        if now > notice.expires_at {
+            return false;
+        }
+        let key = Self::key_for(owner, &notice.instance);
+        if self.dead.get(&key).is_some_and(|&c| notice.connection <= c) {
+            return false;
+        }
+        let fresh = DiscoveredOrigin {
+            key: key.clone(),
+            identity: notice.instance.clone(),
+            owner,
+            live: notice.kind == PresenceKind::Live,
+            expires_at: notice.expires_at,
+            revision: notice.revision,
+            connection: notice.connection,
+        };
+        match self.by_key.get(&key) {
+            Some(old)
+                if Self::is_current(old, now)
+                    && presence_order_key(notice) < presence_order_key(&old_notice(old)) =>
+            {
+                false
+            }
+            Some(old) if old.identity == fresh.identity && old.revision == fresh.revision => {
+                // Renewal/duplicate of the same notice: only a later
+                // expiry moves the entry (idempotent across brokers).
+                if fresh.expires_at <= old.expires_at && fresh.live == old.live {
+                    return false;
+                }
+                let entry = self.by_key.get_mut(&key).expect("checked above");
+                entry.expires_at = entry.expires_at.max(fresh.expires_at);
+                entry.live = entry.live || fresh.live;
+                entry.connection = fresh.connection;
+                true
+            }
+            _ => {
+                self.by_key.insert(key, fresh);
+                true
+            }
+        }
+    }
+
+    fn is_current(entry: &DiscoveredOrigin, now: u64) -> bool {
+        now <= entry.expires_at
+    }
+
+    /// A Will / graceful-offline for one (origin, connection): removes
+    /// the entry only when it still carries that exact generation and
+    /// tombstones the generation against delayed duplicates. Returns
+    /// true when an entry was removed.
+    pub(crate) fn note_offline(&mut self, owner: bool, instance: &str, connection: u64) -> bool {
+        let key = Self::key_for(owner, instance);
+        let dead = self.dead.entry(key.clone()).or_insert(connection);
+        *dead = (*dead).max(connection);
+        match self.by_key.get(&key) {
+            Some(e) if e.identity == instance && e.connection == connection => {
+                self.by_key.remove(&key);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drops every entry whose sealed lifetime has passed at `now`.
+    pub(crate) fn purge(&mut self, now: u64) {
+        self.by_key.retain(|_, e| now <= e.expires_at);
+    }
+
+    /// Every unexpired discovered origin, owner first, then by
+    /// identity — the grouping order the viewer lays cells out in.
+    pub(crate) fn origins(&mut self, now: u64) -> Vec<DiscoveredOrigin> {
+        self.purge(now);
+        let mut out: Vec<DiscoveredOrigin> = self.by_key.values().cloned().collect();
+        out.sort_by(|a, b| {
+            b.owner
+                .cmp(&a.owner)
+                .then_with(|| a.identity.cmp(&b.identity))
+        });
+        out
+    }
+
+    /// Unexpired origins currently announcing `Live` — the only ones
+    /// an offer may be sent to. Presence alone still grants no media:
+    /// the origin's hub admits or refuses the offer itself.
+    pub(crate) fn live_origins(&mut self, now: u64) -> Vec<DiscoveredOrigin> {
+        self.origins(now).into_iter().filter(|o| o.live).collect()
+    }
+}
+
+fn old_notice(entry: &DiscoveredOrigin) -> PresenceNotice {
+    PresenceNotice {
+        instance: entry.identity.clone(),
+        connection: entry.connection,
+        revision: entry.revision,
+        kind: if entry.live {
+            PresenceKind::Live
+        } else {
+            PresenceKind::Online
+        },
+        expires_at: entry.expires_at,
+    }
+}
+
+/// Long-lived per-room origin discovery (etapa 3, 2.2): one thread per
+/// broker subscribes the presence wildcard and feeds the shared
+/// [`OriginRegistry`] with every notice this room's key opens
+/// (owner + joiner transmitters), reconnecting on dropout until
+/// stopped. Retained notices seed the registry at subscribe time, so
+/// already-live origins appear without waiting for a renewal.
+/// Dropping the handle stops the threads (they notice within a read
+/// timeout and exit; nothing joins them on the UI thread).
+pub(crate) struct OriginDiscovery {
+    pub registry: Arc<Mutex<OriginRegistry>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl OriginDiscovery {
+    pub(crate) fn start(brokers: &[String], token: &str) -> Self {
+        let registry = Arc::new(Mutex::new(OriginRegistry::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let owner_topic = topic_presence(token);
+        for broker in brokers {
+            let (registry, stop, token, owner_topic, broker) = (
+                registry.clone(),
+                stop.clone(),
+                token.to_string(),
+                owner_topic.clone(),
+                broker.clone(),
+            );
+            std::thread::Builder::new()
+                .name("instscreen-discover".into())
+                .spawn(move || {
+                    let key = key_for(&token);
+                    while !stop.load(Relaxed) {
+                        let mut conn = match Conn::open(&broker, &[PRESENCE_WILDCARD.to_string()]) {
+                            Ok(c) => c,
+                            Err(_) => {
+                                // Reconnect cadence without ever
+                                // blocking shutdown for long.
+                                let until = Instant::now() + Duration::from_secs(2);
+                                while !stop.load(Relaxed) && Instant::now() < until {
+                                    std::thread::sleep(Duration::from_millis(100));
+                                }
+                                continue;
+                            }
+                        };
+                        loop {
+                            if stop.load(Relaxed) {
+                                return;
+                            }
+                            match conn.read_packet() {
+                                Ok(Some((3, flags, body))) => {
+                                    let Some((topic, payload)) = mqtt_parse_publish(flags, &body)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some((notice, will, offline)) =
+                                        open_presence_notice(&key, &topic, &payload)
+                                    else {
+                                        continue;
+                                    };
+                                    let owner = topic == owner_topic;
+                                    let mut reg = registry.lock().unwrap();
+                                    if will || offline {
+                                        reg.note_offline(
+                                            owner,
+                                            &notice.instance,
+                                            notice.connection,
+                                        );
+                                    } else {
+                                        reg.note(owner, &notice, now_secs());
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                })
+                .expect("spawn origin discovery thread");
+        }
+        Self { registry, stop }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+impl Drop for OriginDiscovery {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Production admission authority of one owner epoch: wraps the arbiter
 /// with signing, persist-before-emit and restart quarantine. `Pending`
 /// means "emit nothing" (quarantined, or the snapshot could not be
@@ -5284,19 +5553,57 @@ pub(crate) fn viewer_request_with_gate(
     cancel: Option<&AtomicBool>,
     gate: Arc<Mutex<PresenceGate>>,
 ) -> Result<serde_json::Value> {
+    viewer_request_target(
+        url, room, token, vid, ts, body, timeout, cancel, gate, None, true, true,
+    )
+}
+
+/// Request addressed to ONE discovered origin (etapa 3, 2.2):
+/// `host_topic` overrides the owner's v2 host topic (a joiner
+/// transmitter's demarcated topic, computed by the caller for this
+/// attempt's day); `subscribe_presence` keeps the owner-presence
+/// gate feeding/prompt-retry (owner targets only — an owner going
+/// Live must never abort an offer addressed to a joiner);
+/// `allow_v1` keeps the legacy v1 fallback (owner route only: a
+/// demarcated transmitter topic has no v1 twin, and falling back
+/// could be answered by the wrong origin). `None`/`true`/`true`
+/// reproduces the historic owner request exactly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn viewer_request_target(
+    url: &str,
+    room: &str,
+    token: &str,
+    vid: &str,
+    ts: u64,
+    body: serde_json::Value,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    gate: Arc<Mutex<PresenceGate>>,
+    host_topic: Option<String>,
+    subscribe_presence: bool,
+    allow_v1: bool,
+) -> Result<serde_json::Value> {
     if cancel.is_some_and(|c| c.load(Relaxed)) {
         bail!("cancelado");
     }
     let key = key_for(token);
     let day = utc_day(ts);
-    let t_v2_h = topic_host_v2(token, day);
+    let t_v2_h = host_topic.unwrap_or_else(|| topic_host_v2(token, day));
     let t_v2_v = topic_viewer_v2(token, day, vid);
     let t_v1_h = topic_host(room);
     let t_v1_v = topic_viewer(room, vid);
     // Stable presence topic: retained hints and Wills stay reachable across
     // UTC midnights (signaling topics above remain daily-rotating).
-    let presence_topics = [topic_presence(token)];
-    let topics = [t_v2_v.clone(), t_v1_v.clone(), presence_topics[0].clone()];
+    let presence_topics: Vec<String> = if subscribe_presence {
+        vec![topic_presence(token)]
+    } else {
+        Vec::new()
+    };
+    let mut topics = vec![t_v2_v.clone()];
+    if allow_v1 {
+        topics.push(t_v1_v.clone());
+    }
+    topics.extend(presence_topics.iter().cloned());
     let mut c = Conn::open(url, &topics)?;
     if cancel.is_some_and(|c| c.load(Relaxed)) {
         bail!("cancelado");
@@ -5320,7 +5627,7 @@ pub(crate) fn viewer_request_with_gate(
             bail!("cancelado");
         }
         // Only fall back to legacy v1 if an older host did not respond to v2 within 4 seconds.
-        if !fell_back_v1 && started.elapsed() >= Duration::from_secs(4) {
+        if allow_v1 && !fell_back_v1 && started.elapsed() >= Duration::from_secs(4) {
             fell_back_v1 = true;
             let _ = c.ws.send(Message::binary(mqtt_publish(
                 &t_v1_h,
@@ -5395,6 +5702,110 @@ pub fn viewer_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // ---- Descoberta de origens 2.2: registro deduplicado ----
+
+    fn notice(
+        instance: &str,
+        revision: u64,
+        kind: PresenceKind,
+        expires_at: u64,
+    ) -> PresenceNotice {
+        PresenceNotice {
+            instance: instance.into(),
+            connection: 1,
+            revision,
+            kind,
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn origin_registry_dedups_across_brokers_and_groups_by_transmitter() {
+        let mut reg = super::OriginRegistry::new();
+        let now = 1_000u64;
+        let owner_live = notice("epoca-1-instance", 2, PresenceKind::Live, now + 60);
+        assert!(reg.note(true, &owner_live, now));
+        // Duplicata (outro broker, mesmo aviso): sem mudança.
+        assert!(!reg.note(true, &owner_live, now));
+        // Joiner: identidade = instance; agrupado separado do dono.
+        let tx = notice("identidade-joiner", 1, PresenceKind::Live, now + 60);
+        assert!(reg.note(false, &tx, now));
+        let all = reg.origins(now);
+        assert_eq!(all.len(), 2, "uma entrada por transmissor, sem duplicatas");
+        assert!(all[0].owner, "dono primeiro na ordem de agrupamento");
+        assert_eq!(all[1].identity, "identidade-joiner");
+        assert_eq!(reg.live_origins(now).len(), 2);
+        // Renovação estende o prazo sem duplicar.
+        let renewed = notice("identidade-joiner", 1, PresenceKind::Live, now + 120);
+        assert!(reg.note(false, &renewed, now));
+        assert_eq!(reg.origins(now).len(), 2);
+        assert_eq!(
+            reg.live_origins(now + 90).len(),
+            1,
+            "só o joiner renovado segue"
+        );
+    }
+
+    #[test]
+    fn origin_registry_expires_and_offline_tombstones_generation() {
+        let mut reg = super::OriginRegistry::new();
+        let now = 5_000u64;
+        let tx = notice("tx-a", 3, PresenceKind::Live, now + 60);
+        assert!(reg.note(false, &tx, now));
+        assert_eq!(
+            reg.live_origins(now + 61).len(),
+            0,
+            "expirado some da descoberta"
+        );
+        // Offline da geração corrente remove na hora...
+        let tx2 = notice("tx-a", 4, PresenceKind::Live, now + 60);
+        assert!(reg.note(false, &tx2, now));
+        assert!(reg.note_offline(false, "tx-a", 1));
+        assert!(reg.origins(now).is_empty());
+        // ...e duplicata atrasada da mesma geração não ressuscita.
+        assert!(!reg.note(false, &tx2, now));
+        assert!(reg.origins(now).is_empty());
+    }
+
+    #[test]
+    fn origin_registry_online_is_discovered_but_not_live_and_owner_epochs_supersede() {
+        let mut reg = super::OriginRegistry::new();
+        let now = 10_000u64;
+        let online = notice("epoca-antiga----1", 1, PresenceKind::Online, now + 60);
+        assert!(reg.note(true, &online, now));
+        assert_eq!(reg.origins(now).len(), 1, "Online é descoberta registrada");
+        assert!(
+            reg.live_origins(now).is_empty(),
+            "mas presença sozinha não concede mídia"
+        );
+        // Nova época do dono (instance nova) substitui a antiga no slot único.
+        let live = notice("epoca-nova------2", 1, PresenceKind::Live, now + 60);
+        assert!(reg.note(true, &live, now));
+        let all = reg.origins(now);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].identity, "epoca-nova------2");
+        assert!(all[0].live);
+    }
+
+    #[test]
+    fn origin_host_topics_split_owner_and_joiner() {
+        let token = "token-da-sala";
+        let day = 20_000u64;
+        assert_eq!(
+            super::origin_host_topic(token, day, true, "epoca-1"),
+            super::topic_host_v2(token, day)
+        );
+        assert_eq!(
+            super::origin_host_topic(token, day, false, "identidade-joiner"),
+            super::topic_transmitter_host_v2(token, day, "identidade-joiner")
+        );
+        assert_ne!(
+            super::origin_host_topic(token, day, true, "epoca-1"),
+            super::origin_host_topic(token, day, false, "identidade-joiner"),
+            "oferta ao joiner nunca cai na topic do dono"
+        );
+    }
+
     #[test]
     fn crypto_roundtrip() {
         let k = key_for("abc");

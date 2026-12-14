@@ -336,8 +336,8 @@ proptest! {
         prop_assert!(t.device_ms > 0 && t.device_ms <= t.target_ms && t.target_ms < t.max_ms);
 
         // Build sources with wrapped VecDeque ring buffers (push + pop_front history).
-        let mut srcs_fast: Vec<Src> = (0..4).map(|id| Src { id: id as u32, ..Default::default() }).collect();
-        let mut srcs_ref: Vec<Src> = (0..4).map(|id| Src { id: id as u32, ..Default::default() }).collect();
+        let mut srcs_fast: Vec<Src> = (0..4).map(|id| Src { id: id as u32, gain: 1.0, ..Default::default() }).collect();
+        let mut srcs_ref: Vec<Src> = (0..4).map(|id| Src { id: id as u32, gain: 1.0, ..Default::default() }).collect();
         for (idx, chunk, pre_drain) in push_ops {
             srcs_fast[idx].q.extend(&chunk);
             srcs_ref[idx].q.extend(&chunk);

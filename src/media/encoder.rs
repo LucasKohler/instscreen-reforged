@@ -549,7 +549,7 @@ impl UsableLayer {
             return false;
         }
         fn decodable(frame: &EncodedFrame) -> bool {
-            frame.keyframe && has_idr(&frame.data) && has_sps(&frame.data) && has_pps(&frame.data)
+            is_decodable_start(frame.keyframe, &frame.data)
         }
         if let Some(target) = s.pending {
             if frame.layer == target && decodable(frame) {
@@ -810,6 +810,17 @@ pub(crate) fn has_pps(data: &[u8]) -> bool {
     nals(data).any(|(t, _)| t == 8)
 }
 
+/// True when this AU can start decoding a bitstream from scratch:
+/// flagged keyframe AND carrying an IDR slice plus SPS and PPS.
+/// A high-layer P-frame without this start is NOT a decodable
+/// initial picture for a receiver switching from the low layer
+/// (its reference chain is missing), so it must never count as
+/// "high already available" -- the hub's focus classification and
+/// routing share this one definition.
+pub(crate) fn is_decodable_start(keyframe: bool, data: &[u8]) -> bool {
+    keyframe && has_idr(data) && has_sps(data) && has_pps(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,6 +958,26 @@ mod tests {
         g.note_emitted(600, false); // keyframe genérico, não-IDR
         assert!(!g.poll(999), "o relógio continua o do IDR de t=0");
         assert!(g.poll(1_000), "pedido segue pendente e sai na janela");
+    }
+
+    #[test]
+    fn is_decodable_start_requires_idr_sps_and_pps_together() {
+        // IDR + SPS + PPS + flag de chave: início decodificável real.
+        let full: &[u8] = &[
+            0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 1, 0, 0, 0, 1, 0x65, 9,
+        ];
+        assert!(is_decodable_start(true, full));
+        // Sem a flag, o mesmo AU não é um início forçado aceito.
+        assert!(!is_decodable_start(false, full));
+        // IDR sem SPS/PPS, SPS/PPS sem IDR e P-frame comum: nenhum
+        // deles abre decodificação do zero para quem troca de camada.
+        assert!(!is_decodable_start(true, &[0, 0, 0, 1, 0x65, 9]));
+        assert!(!is_decodable_start(
+            true,
+            &[0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 1]
+        ));
+        assert!(!is_decodable_start(true, &[0, 0, 0, 1, 0x41, 9]));
+        assert!(!is_decodable_start(true, &[]));
     }
 
     #[test]
