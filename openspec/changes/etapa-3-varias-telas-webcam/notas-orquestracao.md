@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
 Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Conferir a entrega de orçamento R2 e solicitar revisão agy dos dois lotes.
+Próxima tarefa: Revisão cruzada agy dos commits de correção R2 de mídia.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -26,8 +26,7 @@ Próxima tarefa: Conferir a entrega de orçamento R2 e solicitar revisão agy do
 - ae427bb integra o viewer. Revisão agy gemini-4-neon high em 91af00c...ae427bb, ctx_a048015d5073, task_617b8d18495c. Patch final do filho SHA256 50FE7139FBD15F0854C28C7375F54F5743B47B96BB052126D3773CC2424383DF.
 - Foco Windows por chamada de Watch::focus_track em cópia instrumentada, uma tela sintética e C920e: classe imediata 109,1 / 224,4 / 221,9 / 54,4 ms, limitador 455,0 ms, baixa de tela 720p presente na amostra inicial e alta 1080p decodificada após a espera. Logs etapa3-2-2-t5-foco-duas-faixas-decode-windows; harness etapa3-2-3-focus-probe.ps1 em %TEMP%/instscreen-etapa2-implementacao. Sem clique físico nem matriz.
 - Windows webcam isolada: C920e e NVIDIA H.264 MFT, viewer nativo DXVA, faixa de tela ausente em todas as amostras, webcam 1920x1080 a 15,2 fps no encerramento após 8 s. Evidência etapa3-2-2-t5-webcam-isolada-decode-windows em %TEMP%/instscreen-etapa2-implementacao; apenas instrumentação CLI em cópia temporária.
-- agy R1 mídia ctx_a048015d5073 em 91af00c...ae427bb: 10 achados (6 altos, 3 médios, 1 baixo). 2.1 reaberta pelos encoders Linux/Windows; 2.2 segue em aceite. Lote envio/encoders: baixa durante espera, AU real no ACK, pedido recusado, VA-API Low e telemetria Windows só-Low. Lote recepção/UI: texturas, decode agregado, foco webcam-only, IDs e botão Focar. R2 revisará os commits de correção.
-- 55a27c4 registra revisão e reabertura da 2.1. Terminal agy liberado com transcript preservado.
+- agy R1 mídia ctx_a048015d5073 em 91af00c...ae427bb: 10 achados (6 altos, 3 médios, 1 baixo). 2.1 reaberta pelos encoders Linux/Windows; 2.2 segue em aceite. Lote envio/encoders: baixa durante espera, AU real no ACK, pedido recusado, VA-API Low e telemetria Windows só-Low. Lote recepção/UI: texturas, decode agregado, foco webcam-only, IDs e botão Focar. R2 revisará os commits de correção. 55a27c4 registra revisão e reabertura da 2.1. Terminal agy liberado com transcript preservado.
 - Envio/encoders R1 ctx_d987c9ee14ae: Windows 519/4, Linux 616/12, clippy-windows, GTK e OpenSpec strict. Ajuste local pequeno de let-chain para Clippy Linux em src/platform/linux/pipeline.rs após falha collapsible_if; patch worker SHA256 6D75820F4727A484B1B6E8D0D5E88182FD31B6B580C69E1888AE95F8D9FAC51A, integrado D568D467F639D262F14AB1703575A3641A056478577F17A0F471614DABB50E56. Logs etapa3-r1-envio-*. Gates aprovados, R2 pendente.
 - acde07a integra envio/encoders R1. Sonda Windows em cópia temporária: troca na classe limitador 483,3 ms sem travadas registradas, tela 720p acumulou novos quadros decodificados antes da alta 1080p; quatro classes imediatas 84,3 / 203,4 / 239,7 / 90,8 ms. Logs etapa3-r1-envio-foco-duas-faixas-decode-windows. Instrumentação CLI SHA256 1C737BA7EC846EA9EA1F29271F384EF55B83BF3BA77FE1C5DE940B6D5AC78853; amostra local, sem bancada completa.
 - D.3 de envio/encoders concluído após acde07a: patch do filho conferido com o SHA256 preservado, três arquivos conferidos com commit exceto let-chain esperada, zero arquivos não rastreados. Worktree e branch do filho removidas; transcript preservado.
@@ -35,6 +34,7 @@ Próxima tarefa: Conferir a entrega de orçamento R2 e solicitar revisão agy do
 - 97673c8 integra viewer/UI t3. Sonda Windows integrada em duas faixas: classe imediata 87,9 / 209,0 / 204,9 / 104,1 ms; limitador 468,7 ms com tela 720p decodificando durante a espera, alta 1080p e zero travadas no foco. Webcam isolada 1080p a 15,1 fps sem faixa de tela. Logs etapa3-r1-viewer-t3-{foco-duas-faixas,webcam-isolada}-decode-windows.
 - agy R2 ctx_c9cba992ff2d em ae427bb...97673c8: 8 achados (2 altos, 4 médios, 2 baixos). Orçamento: restore prematuro acima do teto, crédito artificial abaixo do limiar, planos válidos após saída, standalone sem restore. RTC/UI: foco publicado antes do clique, geração sobrevive à pressão, snapshot de settled fora da guarda, mute em foco herdado de webcam-only.
 - ctx_aa248b147e4a / task_66d092d47d83: RTC/UI integrado no commit f4d5b8f, Windows 543/4, Linux 640/12, clippy-windows, GTK e OpenSpec strict verdes. Patch SHA256 4D2D3E0F55849B8847DF6E337581F4B20A1C1A4DFFD8530E0AE04677269423F4, logs etapa3-r2-rtc-ui-*. Dois blobs conferidos com o commit e nenhum arquivo não rastreado; D.3 concluído, terminal liberado com transcript e worktree e branch removidas.
+- Orçamento R2 ctx_b546ff29e7a5 integrado sobre f4d5b8f com ambos os lotes: Windows 552/4, Linux 649/12, clippy-windows, GTK e OpenSpec strict verdes. Patch normalizado SHA256 AE8E4FDBAD9C6CEC43579B559899AD75E7148F0B3827EB3BC7A1DAE4562C6AA0, logs etapa3-r2-budget-*.
 
 ## Preferências e correções do Lucas
 - Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos.
@@ -57,4 +57,4 @@ Próxima tarefa: Conferir a entrega de orçamento R2 e solicitar revisão agy do
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
-- ctx_b546ff29e7a5 / task_e2e68a831525: Pi, orçamento, filho etapa3-r2-midia-budget.
+- Filho etapa3-r2-midia-budget, task_e2e68a831525, preservado para D.3 após conferência do commit.

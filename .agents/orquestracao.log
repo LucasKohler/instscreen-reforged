@@ -56,3 +56,4 @@
 2026-12-14 | R1 mídia viewer/UI t2 | rejeitada | não rodou (rejeição no diff) | A validação da época não serializa a pausa nem a redução com a troca de foco. | 2 | pi ctx_4b5a25819716 | Codex
 2026-12-14 | Revisão R2 mídia 2.1 e 2.2 | revisão | ok (git diff ae427bb...97673c8) | - | 2 | agy ctx_c9cba992ff2d | Codex
 2026-12-14 | 2.2 — R2 RTC e interface | aceita | ok (just verify Windows/Linux, just clippy-windows, OpenSpec strict) | - | 1 | pi ctx_aa248b147e4a | Codex
+2026-12-14 | 2.2 — R2 orçamento de decode | aceita | ok (just verify Windows/Linux, just clippy-windows, OpenSpec strict) | - | 1 | pi ctx_b546ff29e7a5 | Codex

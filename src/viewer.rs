@@ -326,7 +326,31 @@ pub(crate) struct SharedFocus {
     restricted: [bool; 2],
     tracker: crate::stats::FocusLatencyTracker,
     sink: Option<Arc<Mutex<FocusSink>>>,
+    /// Generation/layer of the last ask actually offered per track
+    /// (the sender only acks the exact generation it was asked).
+    asked_layer: [Option<(u64, crate::media::encoder::Layer)>; 2],
+    /// Sender-delivered AU identity per track, once its ack named
+    /// an exact AU for the current ask generation.
+    acked_layer: [Option<(u64, crate::stats::AuIdentity)>; 2],
+    /// Recently decoded AU identities per track, retained so an
+    /// ack arriving after its AU decoded still identifies the
+    /// observed layer (RTP overtaking SCTP, as in the tracker).
+    decoded_identities: [std::collections::VecDeque<crate::stats::AuIdentity>; 2],
+    /// Layer the viewer OBSERVED being decoded per track: the
+    /// layer of an ask whose sender-acked AU actually decoded.
+    /// This (never the desired/effective preference) is what the
+    /// periodic budget publish reports as `observed_layer`.
+    observed_layer: [Option<crate::media::encoder::Layer>; 2],
+    /// Highest generation ever offered (across sink registrations
+    /// that re-offer under the current generation), so a fresh ask
+    /// never reuses a generation an earlier ask already spent.
+    last_asked_generation: u64,
 }
+
+/// How many decoded AU identities a track retains for a late
+/// layer-delivery ack (~2 s at 60 fps), mirroring the focus
+/// latency tracker's candidate bound.
+const DECODED_IDENTITIES_RETAINED: usize = 128;
 
 impl SharedFocus {
     fn new() -> Self {
@@ -336,6 +360,11 @@ impl SharedFocus {
             restricted: [false, false],
             tracker: crate::stats::FocusLatencyTracker::new(),
             sink: None,
+            asked_layer: [None, None],
+            acked_layer: [None, None],
+            decoded_identities: Default::default(),
+            observed_layer: [None, None],
+            last_asked_generation: 0,
         }
     }
 
@@ -350,6 +379,102 @@ impl SharedFocus {
         }
     }
 
+    /// Allocates the next ask generation: strictly past every
+    /// generation ever offered, including sink re-offers that
+    /// spend `generation.max(1)` without allocating.
+    fn alloc_generation(&mut self) -> u64 {
+        self.generation = self
+            .generation
+            .max(self.last_asked_generation)
+            .saturating_add(1)
+            .max(1);
+        self.generation
+    }
+
+    /// Records one ask actually entered into the sink, so its
+    /// sender ack can later identify the observed layer. A new
+    /// generation supersedes any ack still pending for the track.
+    fn note_ask(&mut self, generation: u64, kind: TrackKind, layer: crate::media::encoder::Layer) {
+        self.last_asked_generation = self.last_asked_generation.max(generation);
+        let idx = kind.idx();
+        if self.acked_layer[idx]
+            .as_ref()
+            .is_some_and(|(asked_gen, _)| *asked_gen != generation)
+        {
+            self.acked_layer[idx] = None;
+        }
+        self.asked_layer[idx] = Some((generation, layer));
+    }
+
+    /// The sender confirmed AU `identity` was written for the ask
+    /// `generation` on `kind`. When that AU already decoded (its
+    /// identity is retained), the observed layer resolves now;
+    /// otherwise it resolves when the frame decodes. Returns
+    /// false for stale generations/other tracks. Independent of
+    /// the click latency tracker: budget reduce/restore asks
+    /// carry no click measurement, but their acks still identify
+    /// what the viewer can observe.
+    pub(crate) fn note_layer_delivered(
+        &mut self,
+        generation: u64,
+        kind: TrackKind,
+        identity: crate::stats::AuIdentity,
+    ) -> bool {
+        let idx = kind.idx();
+        let Some((asked_generation, layer)) = self.asked_layer[idx] else {
+            return false;
+        };
+        if asked_generation != generation || identity.key != kind.key() {
+            return false;
+        }
+        if self.decoded_identities[idx]
+            .iter()
+            .any(|id| id == &identity)
+        {
+            self.observed_layer[idx] = Some(layer);
+        }
+        self.acked_layer[idx] = Some((generation, identity));
+        true
+    }
+
+    /// A frame carrying `identity` was decoded on `kind`: retain
+    /// the identity for a late ack, and resolve the observed
+    /// layer when it is the AU the sender acked for the current
+    /// ask. Frames on paths without RTP identity (`None`) and
+    /// still-queued frames of the previous layer never resolve a
+    /// new ask they do not name.
+    pub(crate) fn note_layer_decoded(
+        &mut self,
+        kind: TrackKind,
+        identity: Option<&crate::stats::AuIdentity>,
+    ) {
+        let Some(identity) = identity else {
+            return;
+        };
+        let idx = kind.idx();
+        let decoded = &mut self.decoded_identities[idx];
+        decoded.retain(|id| id != identity);
+        if decoded.len() >= DECODED_IDENTITIES_RETAINED {
+            decoded.pop_front();
+        }
+        decoded.push_back(identity.clone());
+        if let Some((generation, acked)) = &self.acked_layer[idx]
+            && acked == identity
+            && self.asked_layer[idx].is_some_and(|(asked_gen, _)| asked_gen == *generation)
+        {
+            self.observed_layer[idx] = self.asked_layer[idx].map(|(_, layer)| layer);
+        }
+    }
+
+    /// Layer actually observed decoded on `kind` (see
+    /// `observed_layer` field), for the budget publish.
+    pub(crate) fn observed_layer_of(
+        &self,
+        kind: TrackKind,
+    ) -> Option<crate::media::encoder::Layer> {
+        self.observed_layer[kind.idx()]
+    }
+
     /// Registers the live session's sink and re-offers the current
     /// effective layers (same generation, fresh session/seq).
     fn register_sink(&mut self, sink: Arc<Mutex<FocusSink>>) {
@@ -358,7 +483,9 @@ impl SharedFocus {
         let mut sink = sink.lock().unwrap();
         for kind in [TrackKind::Screen, TrackKind::Webcam] {
             if let Some(layer) = self.effective_layer(kind) {
-                sink.offer(generation.max(1), kind, layer);
+                let generation = generation.max(1);
+                sink.offer(generation, kind, layer);
+                self.note_ask(generation, kind, layer);
             }
         }
     }
@@ -375,18 +502,53 @@ impl SharedFocus {
     /// superseded inside the tracker.
     fn focus(&mut self, kind: TrackKind) {
         use crate::media::encoder::Layer;
-        self.generation = self.generation.saturating_add(1).max(1);
+        let generation = self.alloc_generation();
         self.desired[kind.other().idx()] = Some(Layer::Low);
         self.desired[kind.idx()] = Some(Layer::High);
         // An explicit click supersedes any budget restriction: the
         // next budget pass re-reduces if still over budget.
         self.restricted = [false, false];
-        self.tracker
-            .begin(self.generation, kind.key(), Instant::now());
-        if let Some(sink) = &self.sink {
+        self.tracker.begin(generation, kind.key(), Instant::now());
+        if let Some(sink) = self.sink.clone() {
             let mut sink = sink.lock().unwrap();
-            sink.offer(self.generation, kind, Layer::High);
-            sink.offer(self.generation, kind.other(), Layer::Low);
+            sink.offer(generation, kind, Layer::High);
+            self.note_ask(generation, kind, Layer::High);
+            sink.offer(generation, kind.other(), Layer::Low);
+            self.note_ask(generation, kind.other(), Layer::Low);
+        }
+    }
+
+    /// Standalone default claim (no UI click will ever arrive):
+    /// `kind` becomes the recoverable High preference that a
+    /// later budget `reduce` only restricts and a `restore`
+    /// returns to High. The displaced track drops to Low only
+    /// when it already held a preference (the webcam-fallback
+    /// case): at startup the other track keeps the sender
+    /// default, preserving initialization exactly as before.
+    /// Unlike `focus` this fabricates NO click sample: the
+    /// latency tracker is cleared, never begun, so no focus
+    /// latency is measured for a selection nobody clicked. With
+    /// a live sink the asks are entered at a fresh generation (a
+    /// webcam-fallback claim mid-session switches the sender);
+    /// without one they are stored and re-offered by
+    /// `register_sink`.
+    fn claim_default(&mut self, kind: TrackKind) {
+        use crate::media::encoder::Layer;
+        if self.desired[kind.other().idx()].is_some() {
+            self.desired[kind.other().idx()] = Some(Layer::Low);
+        }
+        self.desired[kind.idx()] = Some(Layer::High);
+        self.restricted = [false, false];
+        self.tracker.cancel_pending();
+        if let Some(sink) = self.sink.clone() {
+            let generation = self.alloc_generation();
+            let mut sink = sink.lock().unwrap();
+            sink.offer(generation, kind, Layer::High);
+            self.note_ask(generation, kind, Layer::High);
+            if self.desired[kind.other().idx()].is_some() {
+                sink.offer(generation, kind.other(), Layer::Low);
+                self.note_ask(generation, kind.other(), Layer::Low);
+            }
         }
     }
 
@@ -416,11 +578,10 @@ impl SharedFocus {
         if was_effective_low {
             return false;
         }
-        self.generation = self.generation.saturating_add(1).max(1);
+        let generation = self.alloc_generation();
         if let Some(sink) = &self.sink {
-            sink.lock()
-                .unwrap()
-                .offer(self.generation, kind, Layer::Low);
+            sink.lock().unwrap().offer(generation, kind, Layer::Low);
+            self.note_ask(generation, kind, Layer::Low);
         }
         true
     }
@@ -437,13 +598,12 @@ impl SharedFocus {
         if self.restricted[kind.idx()] || self.effective_layer(kind) == Some(Layer::Low) {
             return false;
         }
-        self.generation = self.generation.saturating_add(1).max(1);
+        let generation = self.alloc_generation();
         self.restricted[kind.idx()] = true;
         self.tracker.cancel_pending();
         if let Some(sink) = &self.sink {
-            sink.lock()
-                .unwrap()
-                .offer(self.generation, kind, Layer::Low);
+            sink.lock().unwrap().offer(generation, kind, Layer::Low);
+            self.note_ask(generation, kind, Layer::Low);
         }
         true
     }
@@ -462,11 +622,10 @@ impl SharedFocus {
             }
             self.restricted[kind.idx()] = false;
             if self.desired[kind.idx()] == Some(Layer::High) {
-                self.generation = self.generation.saturating_add(1).max(1);
+                let generation = self.alloc_generation();
                 if let Some(sink) = &self.sink {
-                    sink.lock()
-                        .unwrap()
-                        .offer(self.generation, kind, Layer::High);
+                    sink.lock().unwrap().offer(generation, kind, Layer::High);
+                    self.note_ask(generation, kind, Layer::High);
                 }
                 entered = true;
             }
@@ -560,6 +719,23 @@ impl TrackHandle {
 /// (via `swap_focus`) so no plan application can interleave.
 fn focus_switch(focus_state: &Arc<Mutex<SharedFocus>>, tracks: &[TrackHandle; 2], kind: TrackKind) {
     focus_state.lock().unwrap().focus(kind);
+    let track = &tracks[kind.idx()];
+    if track.paused.swap(false, Relaxed) {
+        track.need_kf.store(true, Relaxed);
+    }
+}
+
+/// Standalone default claim on a watch's own tracks: the same
+/// unpause/keyframe care as a focus switch, but through
+/// `SharedFocus::claim_default` -- recoverable preferences with
+/// no fabricated click measurement. Callers hold the budget lock
+/// (via `swap_focus`).
+fn default_switch(
+    focus_state: &Arc<Mutex<SharedFocus>>,
+    tracks: &[TrackHandle; 2],
+    kind: TrackKind,
+) {
+    focus_state.lock().unwrap().claim_default(kind);
     let track = &tracks[kind.idx()];
     if track.paused.swap(false, Relaxed) {
         track.need_kf.store(true, Relaxed);
@@ -723,13 +899,6 @@ impl Watch {
         tracker.lock().unwrap().started(Instant::now());
         let tracks = [TrackHandle::new(), TrackHandle::new()];
         let budget_owner = format!("w{}:", NEXT_WATCH_BUDGET_ID.fetch_add(1, Relaxed));
-        if standalone {
-            // No UI selection will ever arrive: claim the primary
-            // track (screen; the worker corrects to webcam once
-            // the screen's absence is confirmed). The room path
-            // declares its focus from the visual selection instead.
-            budget.set_focus_key(Some(format!("{}{}", budget_owner, TrackKind::Screen.key())));
-        }
         let mut w = Self {
             phase: Arc::new(Mutex::new(Phase::Connecting("Preparando conexão…".into()))),
             stats: Arc::default(),
@@ -762,6 +931,16 @@ impl Watch {
             budget_owner,
             standalone,
         };
+        if standalone {
+            // No UI selection will ever arrive: claim the primary
+            // track (screen; the worker corrects to webcam once
+            // the screen's absence is confirmed) together with
+            // its recoverable preference, so a budget reduction
+            // of the default focus restores to High on recovery
+            // alone. The room path declares its focus from the
+            // visual selection instead (see `focus_track`).
+            ctx.claim_standalone_default();
+        }
         let name = name.to_string();
         let thread = std::thread::Builder::new()
             .name("instscreen-watch".into())
@@ -920,10 +1099,42 @@ impl Ctx {
         (self.repaint)();
     }
 
+    /// Standalone only: claim the screen as the protected
+    /// primary at startup, TOGETHER with the recoverable
+    /// preference behind it (`SharedFocus::claim_default`), so a
+    /// later budget reduction of the default focus can be
+    /// restored to High by `restore` alone -- no click ever
+    /// registers the preference. Room watches never self-declare
+    /// (the UI owns the focus). Returns true when claimed.
+    fn claim_standalone_default(&self) -> bool {
+        if !self.standalone {
+            return false;
+        }
+        let key = format!("{}{}", self.budget_owner, TrackKind::Screen.key());
+        {
+            use crate::media::encoder::Layer;
+            let focus_state = self.focus_state.lock().unwrap();
+            if self.budget.focus_key().as_deref() == Some(key.as_str())
+                && focus_state.desired[TrackKind::Screen.idx()] == Some(Layer::High)
+            {
+                return false;
+            }
+        }
+        let focus_state = self.focus_state.clone();
+        let tracks = self.tracks.clone();
+        self.budget.swap_focus(Some(key), || {
+            default_switch(&focus_state, &tracks, TrackKind::Screen)
+        });
+        true
+    }
+
     /// Standalone only: once the screen's absence is confirmed,
     /// move the protected primary from screen to the webcam.
     /// Room watches never self-declare (the UI owns the focus).
-    /// Returns true when the claim moved.
+    /// The move is a default claim like the startup one (same
+    /// unpause/keyframe care, recoverable High preference) but
+    /// registers no click measurement. Returns true when the
+    /// claim moved.
     fn claim_webcam_primary(&self) -> bool {
         if !self.standalone || !self.screen_absent.load(Relaxed) {
             return false;
@@ -933,7 +1144,7 @@ impl Ctx {
             return false;
         }
         self.budget.swap_focus(Some(key), || {
-            focus_switch(&self.focus_state, &self.tracks, TrackKind::Webcam)
+            default_switch(&self.focus_state, &self.tracks, TrackKind::Webcam)
         });
         true
     }
@@ -1844,6 +2055,12 @@ fn session_inner(
     let track_mids = assign_answer_tracks(&sections, [screen_mid, webcam_mid]);
     if answer_sections_screen_absent(&sections) {
         ctx.screen_absent.store(true, Relaxed);
+        // SDP-confirmed absence is the earliest fallback trigger:
+        // move the standalone claim before the sink registers, so
+        // the webcam is offered (and budget-protected) as primary
+        // from the first session ask, not only after 3 s in `run`
+        // (whose first-confirmation edge this store already took).
+        ctx.claim_webcam_primary();
     }
     ctx.set(Phase::Connecting("Abrindo conexão direta…".into()));
     // Register this session's focus sink: desired layers from any
@@ -1963,13 +2180,22 @@ fn spawn_track_decoder(
                     // pending switch only when the sender's final
                     // classification and delivery ack name this
                     // exact AU -- low frames decoded during the
-                    // wait never match that identity.
-                    if let Some(rec) = focus_state.lock().unwrap().tracker.on_decoded_frame(
-                        kind.key(),
-                        identity,
-                        now,
-                    ) {
-                        apply_focus_record(&track_stats, &rec);
+                    // wait never match that identity. The same
+                    // decoded identity also resolves the budget's
+                    // observed layer for non-click asks (reduce/
+                    // restore/default claim), which the latency
+                    // tracker deliberately never completes.
+                    {
+                        let mut focus_state = focus_state.lock().unwrap();
+                        focus_state.note_layer_decoded(kind, identity.as_ref());
+                        if let Some(rec) =
+                            focus_state
+                                .tracker
+                                .on_decoded_frame(kind.key(), identity, now)
+                        {
+                            drop(focus_state);
+                            apply_focus_record(&track_stats, &rec);
+                        }
                     }
                     let (entry, resume) = {
                         let t = tracker.lock().unwrap();
@@ -2286,13 +2512,23 @@ fn run(
                                 key: kind.key(),
                                 rtp_ticks: del.rtp_ticks,
                             };
-                            if let Some(rec) = ctx
-                                .focus_state
-                                .lock()
-                                .unwrap()
-                                .tracker
-                                .note_delivered(del.generation, kind.key(), identity)
-                            {
+                            // The ack also resolves the budget's
+                            // observed layer (retained decoded
+                            // candidate or the frame to come),
+                            // including for reduce/restore asks
+                            // that carry no click measurement.
+                            let mut focus_state = ctx.focus_state.lock().unwrap();
+                            focus_state.note_layer_delivered(
+                                del.generation,
+                                kind,
+                                identity.clone(),
+                            );
+                            if let Some(rec) = focus_state.tracker.note_delivered(
+                                del.generation,
+                                kind.key(),
+                                identity,
+                            ) {
+                                drop(focus_state);
                                 apply_focus_record(&ctx.tracks[kind.idx()].stats, &rec);
                             }
                         }
@@ -2441,6 +2677,13 @@ fn run(
             let costs: Vec<crate::stats::TrackCost> = [TrackKind::Screen, TrackKind::Webcam]
                 .into_iter()
                 .filter_map(|kind| {
+                    // Layer actually observed decoded (sender-acked
+                    // AU + decoded frame) and the decoder frame
+                    // counter: the budget only credits fresh
+                    // same-layer evidence from samples a real
+                    // decoded frame produced, never from this
+                    // periodic re-publication of the latest sample.
+                    let observed_layer = ctx.focus_state.lock().unwrap().observed_layer_of(kind);
                     let st = ctx.tracks[kind.idx()].stats.lock().unwrap();
                     (ctx.tracks[kind.idx()].present() || st.decoder_frames > 0).then(|| {
                         crate::stats::TrackCost {
@@ -2451,6 +2694,8 @@ fn run(
                                 .map(|d| d.as_secs_f64() * 1_000.0)
                                 .unwrap_or(0.0),
                             fps: st.fps as f64,
+                            observed_layer,
+                            sample_seq: st.decoder_frames,
                         }
                     })
                 })
@@ -3045,6 +3290,7 @@ mod tests {
             paused_keys: paused.iter().map(|s| s.to_string()).collect(),
             reduce_focus: level == crate::stats::DecodeLevel::FocusReduced,
             total_ms_per_sec: 0.0,
+            prospective_total_ms_per_sec: 0.0,
             focus_key: focus_key.map(str::to_string),
             focus_epoch: epoch,
             plan_seq: 0,
@@ -3215,7 +3461,64 @@ mod tests {
             is_focus: false,
             decode_ms: ms_per_sec / 60.0,
             fps: 60.0,
+            observed_layer: None,
+            sample_seq: 0,
         }
+    }
+
+    /// One published entry exactly as the periodic publish loop
+    /// builds it: measured cost/fps, the layer the focus state
+    /// OBSERVED decoded, and the decoder frame counter.
+    fn observed_cost_at(
+        ctx: &Ctx,
+        kind: TrackKind,
+        decode_ms: f64,
+        fps: f64,
+        sample_seq: u64,
+    ) -> crate::stats::TrackCost {
+        crate::stats::TrackCost {
+            key: format!("{}{}", ctx.budget_owner, kind.key()),
+            is_focus: false,
+            decode_ms,
+            fps,
+            observed_layer: ctx.focus_state.lock().unwrap().observed_layer_of(kind),
+            sample_seq,
+        }
+    }
+
+    /// Simulates one sender delivery ack + its decoded frame for
+    /// `generation`: the production path that identifies the
+    /// observed layer (never a bare desired/effective guess).
+    fn observe_layer(
+        ctx: &Ctx,
+        kind: TrackKind,
+        generation: u64,
+        rtp_ticks: i64,
+        expected: crate::media::encoder::Layer,
+    ) {
+        let identity = crate::stats::AuIdentity {
+            session: "sessao-teste".into(),
+            key: kind.key(),
+            rtp_ticks,
+        };
+        let mut focus_state = ctx.focus_state.lock().unwrap();
+        assert!(
+            focus_state.note_layer_delivered(generation, kind, identity.clone()),
+            "ack da geração {generation} em {}",
+            kind.key()
+        );
+        focus_state.note_layer_decoded(kind, Some(&identity));
+        assert_eq!(focus_state.observed_layer_of(kind), Some(expected));
+    }
+
+    fn drain_focus_sink(sink: &Arc<Mutex<FocusSink>>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut sink = sink.lock().unwrap();
+        while let Some(p) = sink.pending() {
+            out.push(p.text.clone());
+            sink.mark_sent(&p);
+        }
+        out
     }
 
     #[test]
@@ -3399,8 +3702,22 @@ mod tests {
     fn standalone_primary_protects_screen_then_webcam_after_confirmed_absence() {
         let mut ctx = ctx_1_4(false);
         ctx.standalone = true;
-        // Espelha o claim inicial do standalone em start_inner.
-        ctx.budget.set_focus_key(Some("w0:tela".into()));
+        // O claim inicial de produção do standalone (start_inner):
+        // foco explícito de tela E preferência recuperável alta,
+        // sem clique medido fabricado.
+        assert!(ctx.claim_standalone_default());
+        assert!(!ctx.claim_standalone_default(), "claim inicial idempotente");
+        {
+            use crate::media::encoder::Layer;
+            let f = ctx.focus_state.lock().unwrap();
+            assert_eq!(f.desired[TrackKind::Screen.idx()], Some(Layer::High));
+            // A outra faixa segue no padrão do remetente na
+            // inicialização (sem preferência até um claim mover).
+            assert_eq!(f.desired[TrackKind::Webcam.idx()], None);
+            assert!(f.tracker.pending_wait("tela").is_none());
+            assert_eq!(f.tracker.last_immediate(), None);
+            assert_eq!(f.tracker.last_limited(), None);
+        }
         let session = ctx.budget.begin_owner_session("w0:");
         let costs = || {
             vec![
@@ -3428,6 +3745,259 @@ mod tests {
         room.screen_absent.store(true, Relaxed);
         assert!(!room.claim_webcam_primary());
         assert_eq!(room.budget.focus_key().as_deref(), Some("w0:tela"));
+    }
+
+    #[test]
+    fn observed_layer_resolves_from_retained_decode_and_ignores_stale_generation() {
+        use crate::media::encoder::Layer;
+        let au = |rtp_ticks: i64| crate::stats::AuIdentity {
+            session: "sessao-teste".into(),
+            key: "tela",
+            rtp_ticks,
+        };
+        let mut f = SharedFocus::new();
+        let sink = Arc::new(Mutex::new(FocusSink::new("0123456789ab".into())));
+        f.register_sink(sink);
+        f.focus(TrackKind::Screen); // geração 1: tela alta pedida
+        assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
+        // O AU alto decodifica antes do ack (RTP ultrapassa SCTP):
+        // fica retido, mas só o ack da geração o identifica.
+        f.note_layer_decoded(TrackKind::Screen, Some(&au(9_000)));
+        assert_eq!(f.observed_layer_of(TrackKind::Screen), None);
+        assert!(f.note_layer_delivered(1, TrackKind::Screen, au(9_000)));
+        assert_eq!(
+            f.observed_layer_of(TrackKind::Screen),
+            Some(Layer::High),
+            "decode retido + ack resolvem a camada observada"
+        );
+        // Novo clique (geração 2, tela baixa): ack velho não vale.
+        f.focus(TrackKind::Webcam);
+        assert!(!f.note_layer_delivered(1, TrackKind::Screen, au(9_000)));
+        f.note_layer_decoded(TrackKind::Screen, Some(&au(9_500)));
+        assert_eq!(
+            f.observed_layer_of(TrackKind::Screen),
+            Some(Layer::High),
+            "baixo ainda não ackado/decodificado como tal: segue o último observado"
+        );
+        assert!(f.note_layer_delivered(2, TrackKind::Screen, au(9_500)));
+        assert_eq!(f.observed_layer_of(TrackKind::Screen), Some(Layer::Low));
+    }
+
+    #[test]
+    fn standalone_screen_default_reduces_stationary_then_restores_without_click() {
+        use crate::media::encoder::Layer;
+        let mut ctx = ctx_1_4(false);
+        ctx.standalone = true;
+        assert!(ctx.claim_standalone_default());
+        let sink = Arc::new(Mutex::new(FocusSink::new("0123456789ab".into())));
+        ctx.focus_state.lock().unwrap().register_sink(sink.clone());
+        assert_eq!(
+            drain_focus_sink(&sink),
+            ["ifc1 0123456789ab 1 1 tela alta"],
+            "só a alta do foco default; a outra faixa segue o padrão do remetente"
+        );
+        // Nenhum clique foi registrado pelo claim default.
+        {
+            let f = ctx.focus_state.lock().unwrap();
+            assert!(f.tracker.pending_wait("tela").is_none());
+            assert_eq!(f.tracker.last_immediate(), None);
+            assert_eq!(f.tracker.last_limited(), None);
+        }
+        let session = ctx.budget.begin_owner_session("w0:");
+        observe_layer(&ctx, TrackKind::Screen, 1, 100, Layer::High);
+        let publish = |screen_ms: f64, screen_fps: f64, screen_seq: u64, webcam_fps: f64| {
+            ctx.budget.publish(
+                "w0:",
+                session,
+                vec![
+                    observed_cost_at(&ctx, TrackKind::Screen, screen_ms, screen_fps, screen_seq),
+                    observed_cost_at(&ctx, TrackKind::Webcam, 100.0 / 60.0, webcam_fps, 1),
+                ],
+            )
+        };
+        let apply = |plan: &crate::stats::DecodePlan| {
+            apply_budget_plan(
+                &ctx.budget,
+                &ctx.budget_owner,
+                session,
+                plan,
+                &ctx.tracks,
+                &ctx.focus_state,
+            )
+        };
+        // 600 + 100: o foco sozinho estoura — um único reduce.
+        let hot = publish(10.0, 60.0, 1, 60.0);
+        assert_eq!(hot.level, crate::stats::DecodeLevel::FocusReduced);
+        assert!(apply(&hot));
+        assert_eq!(
+            drain_focus_sink(&sink),
+            ["ifc1 0123456789ab 2 2 tela baixa"]
+        );
+        {
+            let f = ctx.focus_state.lock().unwrap();
+            assert_eq!(f.desired[TrackKind::Screen.idx()], Some(Layer::High));
+            assert_eq!(f.effective_layer(TrackKind::Screen), Some(Layer::Low));
+        }
+        observe_layer(&ctx, TrackKind::Screen, 2, 200, Layer::Low);
+        // Baixa estacionária 180 + 100 (miniatura pausada, fps 0
+        // faturado pelo retido): prospectivo segue 700, nenhum
+        // restore e nenhum ask novo, por mais publicações.
+        for seq in 2..8u64 {
+            let plan = publish(6.0, 30.0, seq, 0.0);
+            assert_eq!(
+                plan.level,
+                crate::stats::DecodeLevel::FocusReduced,
+                "seq {seq}"
+            );
+            assert!((plan.total_ms_per_sec - 280.0).abs() < 0.001);
+            assert!((plan.prospective_total_ms_per_sec - 700.0).abs() < 0.001);
+            assert!(apply(&plan));
+            assert!(
+                drain_focus_sink(&sink).is_empty(),
+                "seq {seq}: sem novo ask"
+            );
+        }
+        // Melhora sustentada sob a mesma baixa (1,5 ms/quadro):
+        // prospectivo 150+100=250; amostra repetida não conta.
+        let improved = publish(1.5, 30.0, 8, 0.0);
+        assert_eq!(improved.level, crate::stats::DecodeLevel::FocusReduced);
+        assert!((improved.prospective_total_ms_per_sec - 250.0).abs() < 0.001);
+        assert!(apply(&improved));
+        let repeated = publish(1.5, 30.0, 8, 0.0);
+        assert_eq!(repeated.level, crate::stats::DecodeLevel::FocusReduced);
+        assert!(apply(&repeated));
+        assert!(drain_focus_sink(&sink).is_empty());
+        let recovered = publish(1.5, 30.0, 9, 0.0);
+        assert_eq!(recovered.level, crate::stats::DecodeLevel::ThumbnailsPaused);
+        assert!(apply(&recovered));
+        // Restore devolve a alta efetiva pela preferência do claim
+        // default — sem clique nem amostra de latência fabricados.
+        assert_eq!(drain_focus_sink(&sink), ["ifc1 0123456789ab 3 3 tela alta"]);
+        {
+            let f = ctx.focus_state.lock().unwrap();
+            assert_eq!(f.effective_layer(TrackKind::Screen), Some(Layer::High));
+            assert!(f.tracker.pending_wait("tela").is_none());
+            assert_eq!(f.tracker.last_immediate(), None);
+            assert_eq!(f.tracker.last_limited(), None);
+        }
+        observe_layer(&ctx, TrackKind::Screen, 3, 300, Layer::High);
+        // Alta restaurada medindo o prospectivo: Normal sem flap.
+        let mid = publish(2.5, 60.0, 10, 60.0);
+        assert_eq!(mid.level, crate::stats::DecodeLevel::ThumbnailsPaused);
+        assert!(apply(&mid));
+        let normal = publish(2.5, 60.0, 11, 0.0);
+        assert_eq!(normal.level, crate::stats::DecodeLevel::Normal);
+        assert!(apply(&normal));
+        assert!(!ctx.tracks[TrackKind::Webcam.idx()].paused());
+    }
+
+    #[test]
+    fn standalone_webcam_only_default_fallback_reduce_and_restore_without_click() {
+        use crate::media::encoder::Layer;
+        let mut ctx = ctx_1_4(false);
+        ctx.standalone = true;
+        assert!(ctx.claim_standalone_default());
+        let sink = Arc::new(Mutex::new(FocusSink::new("0123456789ab".into())));
+        ctx.focus_state.lock().unwrap().register_sink(sink.clone());
+        assert_eq!(drain_focus_sink(&sink), ["ifc1 0123456789ab 1 1 tela alta"]);
+        assert!(!ctx.claim_webcam_primary(), "sem ausência confirmada");
+        // Ausência de tela confirmada: o claim muda para a webcam
+        // (fallback preservado), ainda sem clique medido.
+        ctx.screen_absent.store(true, Relaxed);
+        assert!(ctx.claim_webcam_primary());
+        assert_eq!(
+            drain_focus_sink(&sink),
+            [
+                "ifc1 0123456789ab 2 2 webcam alta",
+                "ifc1 0123456789ab 3 2 tela baixa"
+            ]
+        );
+        {
+            let f = ctx.focus_state.lock().unwrap();
+            assert_eq!(f.desired[TrackKind::Webcam.idx()], Some(Layer::High));
+            assert_eq!(f.desired[TrackKind::Screen.idx()], Some(Layer::Low));
+            assert!(f.tracker.pending_wait("webcam").is_none());
+        }
+        let session = ctx.budget.begin_owner_session("w0:");
+        observe_layer(&ctx, TrackKind::Webcam, 2, 100, Layer::High);
+        let publish = |decode_ms: f64, fps: f64, seq: u64| {
+            ctx.budget.publish(
+                "w0:",
+                session,
+                vec![observed_cost_at(
+                    &ctx,
+                    TrackKind::Webcam,
+                    decode_ms,
+                    fps,
+                    seq,
+                )],
+            )
+        };
+        let apply = |plan: &crate::stats::DecodePlan| {
+            apply_budget_plan(
+                &ctx.budget,
+                &ctx.budget_owner,
+                session,
+                plan,
+                &ctx.tracks,
+                &ctx.focus_state,
+            )
+        };
+        // Webcam focada 600 estoura sozinha: reduce único.
+        let hot = publish(10.0, 60.0, 1);
+        assert_eq!(hot.level, crate::stats::DecodeLevel::FocusReduced);
+        assert_eq!(hot.focus_key.as_deref(), Some("w0:webcam"));
+        assert!(apply(&hot));
+        assert_eq!(
+            drain_focus_sink(&sink),
+            ["ifc1 0123456789ab 4 3 webcam baixa"]
+        );
+        observe_layer(&ctx, TrackKind::Webcam, 3, 200, Layer::Low);
+        for seq in 2..8u64 {
+            let plan = publish(6.0, 30.0, seq);
+            assert_eq!(
+                plan.level,
+                crate::stats::DecodeLevel::FocusReduced,
+                "seq {seq}"
+            );
+            assert!((plan.prospective_total_ms_per_sec - 600.0).abs() < 0.001);
+            assert!(apply(&plan));
+            assert!(drain_focus_sink(&sink).is_empty());
+        }
+        // Melhora sustentada sob a mesma baixa restaura a alta da
+        // webcam pela preferência do claim — sem clique fabricado.
+        assert_eq!(
+            publish(1.5, 30.0, 8).level,
+            crate::stats::DecodeLevel::FocusReduced
+        );
+        assert_eq!(
+            publish(1.5, 30.0, 8).level,
+            crate::stats::DecodeLevel::FocusReduced
+        );
+        let recovered = publish(1.5, 30.0, 9);
+        assert_eq!(recovered.level, crate::stats::DecodeLevel::ThumbnailsPaused);
+        assert!(apply(&recovered));
+        assert_eq!(
+            drain_focus_sink(&sink),
+            ["ifc1 0123456789ab 5 4 webcam alta"]
+        );
+        {
+            let f = ctx.focus_state.lock().unwrap();
+            assert_eq!(f.effective_layer(TrackKind::Webcam), Some(Layer::High));
+            assert_eq!(f.desired[TrackKind::Webcam.idx()], Some(Layer::High));
+            assert!(f.tracker.pending_wait("webcam").is_none());
+            assert_eq!(f.tracker.last_immediate(), None);
+            assert_eq!(f.tracker.last_limited(), None);
+        }
+        observe_layer(&ctx, TrackKind::Webcam, 4, 300, Layer::High);
+        assert_eq!(
+            publish(2.5, 60.0, 10).level,
+            crate::stats::DecodeLevel::ThumbnailsPaused
+        );
+        assert_eq!(
+            publish(2.5, 60.0, 11).level,
+            crate::stats::DecodeLevel::Normal
+        );
     }
 
     #[test]
