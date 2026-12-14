@@ -246,11 +246,21 @@ struct CohortState {
     pending: Vec<u64>,
     /// Peers whose initial request already fired (or was served by a mate).
     done: Vec<u64>,
+    /// Admitted peers expired out of `waiting` by a cohort cap fire
+    /// before ever asking: forgotten AS BLOCKERS of this layer (never
+    /// in `waiting`, so the next cohort never pays the old cap behind
+    /// them), but still distinguished from `done` -- admitted yet
+    /// unserved, never consumed. A retarget to another layer migrates
+    /// one into `waiting` there; its own first ask clears the marker
+    /// here; `gone` clears it too, so a departed peer never resurrects.
+    forgotten: Vec<u64>,
     /// Cohort deadline (ms); `Some` only while a cohort is open.
     deadline_ms: Option<u64>,
 }
 
 impl CohortState {
+    /// Active-cohort registration (`waiting`/`pending`/`done`).
+    /// `forgotten` is deliberately excluded: it blocks nobody.
     fn contains(&self, id: u64) -> bool {
         self.waiting.contains(&id) || self.pending.contains(&id) || self.done.contains(&id)
     }
@@ -261,6 +271,7 @@ impl CohortState {
         self.waiting.retain(|p| *p != id);
         self.pending.retain(|p| *p != id);
         self.done.retain(|p| *p != id);
+        self.forgotten.retain(|p| *p != id);
         if self.pending.is_empty() {
             self.deadline_ms = None;
         }
@@ -271,13 +282,15 @@ impl CohortState {
     ///
     /// Peers still `waiting` when the cohort fires are leftovers of this
     /// expired cohort generation (e.g. a dead peer that never got ICE):
-    /// they are forgotten as blockers so the NEXT cohort of ready peers
-    /// is released at once instead of paying another full deferral cap
+    /// they move to `forgotten` so the NEXT cohort of ready peers is
+    /// released at once instead of paying another full deferral cap
     /// behind a peer that already missed its cohort. Forgetting is not
-    /// `done`: a leftover that becomes ready later is unknown to
-    /// `request` and so fires (or joins the then-open) cohort with its
-    /// own initial IDR, exactly like a fresh admission. This changes
-    /// only coalescing, never the ICE timeout or slot reservation.
+    /// `done`: a leftover that becomes ready later fires (or joins the
+    /// then-open) cohort with its own initial IDR, exactly like a fresh
+    /// admission, and `retargeted` still recognises the marker (it was
+    /// admitted and never served) instead of classifying it `Unknown`.
+    /// This changes only coalescing, never the ICE timeout or slot
+    /// reservation.
     fn fire_cohort(&mut self) -> Initial {
         for id in self.pending.drain(..) {
             if !self.done.contains(&id) {
@@ -285,7 +298,11 @@ impl CohortState {
             }
         }
         self.deadline_ms = None;
-        self.waiting.clear();
+        for id in self.waiting.drain(..) {
+            if !self.done.contains(&id) && !self.forgotten.contains(&id) {
+                self.forgotten.push(id);
+            }
+        }
         Initial::Fire
     }
 }
@@ -317,14 +334,20 @@ fn other_layer(layer: Layer) -> Layer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RetargetOutcome {
     /// Cohort still in progress (waiting/pending, no initial IDR
-    /// consumed): registration migrated to `waiting` in the new
-    /// layer; the peer loop re-asks with the new effective layer.
+    /// consumed), or an expired-cohort leftover still unserved
+    /// (`forgotten`): registration migrated to `waiting` in the new
+    /// layer (a forgotten peer retargeted to its own expired layer
+    /// keeps its `forgotten` marker there instead -- see
+    /// `retargeted`); the peer loop re-asks with the new effective
+    /// layer. No hub direct ask is owed.
     Migrated,
     /// Initial IDR already consumed (`done` in either layer):
     /// detached with NO ghost registration in the new layer.
     Consumed,
-    /// Unknown here (never admitted, or a forgotten leftover of an
-    /// expired cohort): nothing migrated.
+    /// Unknown here (never admitted, or already `gone`): nothing
+    /// migrated. Unlike a `forgotten` leftover, no unserved admission
+    /// is remembered, so a served peer absent from the coalescer may
+    /// never re-ask and the hub assumes the reacquisition.
     Unknown,
 }
 
@@ -350,6 +373,7 @@ impl InitialIdrCoalescer {
     fn admitted(&mut self, id: u64, layer: Layer) {
         self.cohort_mut(other_layer(layer)).detach(id);
         let cohort = self.cohort_mut(layer);
+        cohort.forgotten.retain(|p| *p != id);
         if !cohort.contains(id) {
             cohort.waiting.push(id);
         }
@@ -359,28 +383,66 @@ impl InitialIdrCoalescer {
     /// revalidation after STUN/SDP, or a forced retarget in
     /// `set_available_layers`): migrate its registration so it neither
     /// blocks the old layer's cohort nor is served by the old layer's
-    /// IDR. Unknown ids (never admitted) stay unknown. A peer still
-    /// connecting/pending (pre-ICE migration, no initial IDR consumed
-    /// yet) (re)joins `new_layer` as still-connecting, so its next real
-    /// request is what opens/joins that layer's cohort. A peer whose
-    /// initial IDR was already consumed (`done` in either layer) is
-    /// NOT resurrected as a `waiting` ghost in the new layer: done in
-    /// `new_layer` keeps that state, done only in the other layer
-    /// detaches there and stays unknown here -- its next request (if
-    /// its loop asks again for the new layer) fires/joins that cohort
-    /// on its own, exactly like a forgotten leftover, and meanwhile
-    /// it cannot delay the next peer's first IDR by a deferral cap.
+    /// IDR. Unknown ids (never admitted, or already `gone`) stay
+    /// unknown. A peer still connecting/pending (pre-ICE migration, no
+    /// initial IDR consumed yet) (re)joins `new_layer` as
+    /// still-connecting, so its next real request is what opens/joins
+    /// that layer's cohort.
+    ///
+    /// The same holds for a `forgotten` leftover: admitted, expired
+    /// out of `waiting` when its old layer's cohort fired at the cap,
+    /// but never asked and never served -- it is NOT `Unknown`.
+    /// Migrating it to a different layer joins `waiting` there (a
+    /// fresh destination generation: its next real request opens or
+    /// joins that cohort), while migrating it to its OWN expired
+    /// layer keeps the `forgotten` marker there instead of
+    /// resurrecting a `waiting` blocker behind the old cap (e.g.
+    /// insertion revalidation confirming the reserved layer).
+    /// Either way the outcome is `Migrated`, so no hub direct ask is
+    /// owed for a peer that has no first IDR yet: its eligible
+    /// request -- never a pre-ICE hub ask spending the destination
+    /// gate's window -- is what fires. `gone` clears the marker too,
+    /// so a departed forgotten peer retargeted afterwards is
+    /// `Unknown`, never a resurrected ghost.
+    ///
+    /// A peer whose initial IDR was already consumed (`done` in either
+    /// layer) is NOT resurrected as a `waiting` ghost in the new
+    /// layer: done in `new_layer` keeps that state, done only in the
+    /// other layer detaches there and stays unknown here -- its next
+    /// request (if its loop asks again for the new layer) fires/joins
+    /// that cohort on its own, exactly like a forgotten leftover's
+    /// request, and meanwhile it cannot delay the next peer's first
+    /// IDR by a deferral cap.
     fn retargeted(&mut self, id: u64, new_layer: Layer) -> RetargetOutcome {
-        if !self.cohort_ref(Layer::High).contains(id) && !self.cohort_ref(Layer::Low).contains(id) {
+        let forgotten_in_new = self.cohort_ref(new_layer).forgotten.contains(&id);
+        let forgotten_in_other = self
+            .cohort_ref(other_layer(new_layer))
+            .forgotten
+            .contains(&id);
+        if !self.cohort_ref(Layer::High).contains(id)
+            && !self.cohort_ref(Layer::Low).contains(id)
+            && !forgotten_in_new
+            && !forgotten_in_other
+        {
             return RetargetOutcome::Unknown;
         }
         let done_in_new = self.cohort_ref(new_layer).done.contains(&id);
         let done_in_other = self.cohort_ref(other_layer(new_layer)).done.contains(&id);
         self.cohort_mut(other_layer(new_layer)).detach(id);
         if done_in_new || done_in_other {
+            // Consumed wins over any stray forgotten marker: served
+            // peers are never unserved leftovers.
+            self.cohort_mut(new_layer).forgotten.retain(|p| *p != id);
             return RetargetOutcome::Consumed;
         }
+        if forgotten_in_new && !self.cohort_ref(new_layer).contains(id) {
+            // Same expired layer: the marker (untouched by the detach
+            // above, which only cleared the other layer) stays, and
+            // no `waiting` ghost is resurrected behind the old cap.
+            return RetargetOutcome::Migrated;
+        }
         let cohort = self.cohort_mut(new_layer);
+        cohort.forgotten.retain(|p| *p != id);
         if !cohort.contains(id) {
             cohort.waiting.push(id);
         }
@@ -406,6 +468,11 @@ impl InitialIdrCoalescer {
         }
         self.cohort_mut(other_layer(layer)).detach(id);
         let cohort = self.cohort_mut(layer);
+        // First real ask (same layer, or the layer a retarget moved
+        // this peer to): the unserved-leftover marker is spent -- from
+        // here the peer is pending/done on this layer, so a later
+        // retarget classifies by those states, never as forgotten.
+        cohort.forgotten.retain(|p| *p != id);
         cohort.waiting.retain(|p| *p != id);
         if !cohort.pending.contains(&id) {
             if cohort.deadline_ms.is_none() {
@@ -2161,7 +2228,11 @@ impl Hub {
                     // `Consumed` cannot re-ask (loop already `Done`)
                     // and `Unknown` may be a served peer absent from
                     // the coalescer that likewise never re-asks, so
-                    // for both the hub owes the direct IDR.
+                    // for both the hub owes the direct IDR. A
+                    // `forgotten` peer is neither: admitted but never
+                    // asked or served, it classifies `Migrated`, so
+                    // no pre-ICE direct ask is fired for it here --
+                    // its eligible loop ask fires the destination IDR.
                     outcome != RetargetOutcome::Migrated
                 })
             };
@@ -4858,6 +4929,110 @@ mod tests {
         assert_eq!(info2.lock().unwrap().layer.as_deref(), Some("baixa"));
     }
 
+    /// Peer esquecido pelo teto, pré-ICE, retratado por fallback
+    /// Low-only: dois admitidos na alta; o primeiro conecta e o cap
+    /// de 250 ms libera a coorte esquecendo o segundo (ainda sem
+    /// pedido). O primeiro SAI, então qualquer pedido direto da
+    /// baixa só poderia vir da classificação errada do segundo:
+    /// esquecido é `Migrated` (nunca `Unknown`), logo o hub NÃO
+    /// dispara IDR pré-ICE; ao conectar, o pedido elegível do loop
+    /// dispara a baixa uma vez e o fluxo decodificável abre.
+    //
+    /// (Com o primeiro ainda registrado e já `Done` na alta, o
+    /// pedido direto da baixa seria legítimo -- caminho `Consumed`
+    /// coberto em `initial_cohort_consumed_before_retarget_...`.)
+    #[test]
+    fn forgotten_pre_ice_peer_low_only_no_premature_idr_recovers_on_connect() {
+        let hub = Hub::new(9_000, 20_000, 5, Arc::new(|| {}));
+        let seen: Arc<Mutex<Vec<Layer>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        hub.set_on_keyframe_layer(Arc::new(move |l: Layer| seen_cb.lock().unwrap().push(l)));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(
+            &hub,
+            1,
+            LayerSelector::new_on(both_rates(), Layer::High),
+            false,
+            None,
+        );
+        let (rx2, q2, _kf2, info2) = fake_peer(
+            &hub,
+            2,
+            LayerSelector::new_on(both_rates(), Layer::High),
+            false,
+            None,
+        );
+        hub.initial_admitted(1, Layer::High);
+        hub.initial_admitted(2, Layer::High);
+        let sel2 = hub.peers.lock().unwrap()[1].layer_sel.clone();
+        // Primeiro conecta; o teto libera e esquece o segundo pré-ICE
+        // (relógio sintético do coalescer, como nos testes de coorte).
+        {
+            let mut c = hub.initial_idr.lock().unwrap();
+            assert_eq!(c.request(1, Layer::High, 1_000), Initial::Pending);
+            assert_eq!(c.request(1, Layer::High, 1_250), Initial::Fire);
+            assert!(c.cohort_ref(Layer::High).waiting.is_empty());
+            assert_eq!(c.cohort_ref(Layer::High).forgotten, vec![2]);
+            assert!(c.cohort_ref(Layer::High).done.contains(&1));
+        }
+        // O primeiro sai (registro + lista de peers, como na saída da
+        // thread): isolado o segundo, nenhum direto legítimo resta.
+        hub.initial_gone(1);
+        {
+            let mut peers = hub.peers.lock().unwrap();
+            peers.retain(|p| p.info.lock().unwrap().id != 1);
+            hub.peer_count.store(peers.len(), Relaxed);
+        }
+        // Fallback forçado Low-only antes de o segundo conectar.
+        hub.set_available_layers(&[(Layer::Low, 2_500)]);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "peer esquecido pré-ICE não gasta o gate da baixa no ato"
+        );
+        {
+            let c = hub.initial_idr.lock().unwrap();
+            assert_eq!(c.cohort_ref(Layer::Low).waiting, vec![2]);
+            assert!(c.cohort_ref(Layer::Low).forgotten.is_empty());
+            assert!(c.cohort_ref(Layer::High).forgotten.is_empty());
+            assert!(!c.cohort_ref(Layer::High).contains(2));
+        }
+        assert_eq!(sel2.lock().unwrap().effective(), Layer::Low);
+        assert_eq!(sel2.lock().unwrap().pending, Some(Layer::Low));
+        // Repetição Low-only: sem pedido direto nem registro duplicado.
+        hub.set_available_layers(&[(Layer::Low, 2_500)]);
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(
+            hub.initial_idr
+                .lock()
+                .unwrap()
+                .cohort_ref(Layer::Low)
+                .waiting,
+            vec![2]
+        );
+        // Conecta: o pedido elegível do loop dispara a coorte da baixa
+        // (no loop real, o `Fire` chama `request_layer` aqui).
+        assert_eq!(
+            hub.initial_request_effective(2, &sel2),
+            (Layer::Low, Initial::Fire)
+        );
+        assert!(hub.request_layer_keyframe(Layer::Low));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Layer::Low],
+            "IDR da baixa só no momento elegível, uma vez"
+        );
+        // Recuperação ao conectar: alta e P da baixa barrados; só o
+        // decodificável da baixa abre o peer esquecido.
+        hub.send_video_layer(au_bytes(91, true), 100, true, Layer::High, 0);
+        hub.send_video_layer(au_bytes(92, false), 100, false, Layer::Low, 0);
+        assert!(drain_video(&rx2).is_empty());
+        q2.store(0, Relaxed);
+        let lo_dec = au_bytes(93, true);
+        hub.send_video_layer(lo_dec.clone(), 100, true, Layer::Low, 0);
+        assert_eq!(drain_video(&rx2), vec![lo_dec.to_vec()]);
+        assert_eq!(info2.lock().unwrap().layer.as_deref(), Some("baixa"));
+    }
+
     /// R1-1: peers admitted CONCURRENTLY on different layers (1.3:
     /// High fits the budget for one, only Low for the other) must
     /// each get their OWN layer's cohort IDR. A Low fire must not
@@ -4949,6 +5124,115 @@ mod tests {
         // E o próprio peer retratado, se pedir a nova camada, pede o
         // IDR dela por conta própria (a alta não o serviu ali).
         assert_eq!(c.request(1, Layer::Low, 1_020), Initial::Fire);
+    }
+
+    /// Peer esquecido pelo teto: dois admitidos na alta, o primeiro
+    /// conecta e a coorte dispara no cap de 250 ms -- o segundo,
+    /// ainda pré-ICE e sem nenhum pedido, sai de `waiting` para
+    /// `forgotten` (não `done`). Ele não prolonga o cap antigo (a
+    /// próxima coorte da alta dispara já; retrato para a PRÓPRIA alta
+    /// mantém o marcador, sem ressuscitar `waiting`), mas um retrato
+    /// forçado para a baixa o migra como `waiting` lá -- `Migrated`,
+    /// nunca `Unknown` -- e seu pedido elegível recebe o IDR da baixa
+    /// coalescido. Servido, vira `Consumed` de novo.
+    #[test]
+    fn forgotten_peer_migrates_to_new_layer_without_prolonging_old_cap() {
+        let mut c = InitialIdrCoalescer::default();
+        c.admitted(1, Layer::High);
+        c.admitted(2, Layer::High); // pré-ICE, nunca pede
+        assert_eq!(c.request(1, Layer::High, 1_000), Initial::Pending);
+        assert_eq!(
+            c.request(1, Layer::High, 1_250),
+            Initial::Fire,
+            "cap libera a coorte da alta"
+        );
+        assert!(c.cohort_ref(Layer::High).waiting.is_empty());
+        assert_eq!(
+            c.cohort_ref(Layer::High).forgotten,
+            vec![2],
+            "admitido sem primeiro pedido: esquecido, não consumido"
+        );
+        assert!(c.cohort_ref(Layer::High).done.contains(&1));
+        assert!(!c.cohort_ref(Layer::High).done.contains(&2));
+        // A próxima coorte da alta não paga o cap antigo atrás dele.
+        c.admitted(3, Layer::High);
+        assert_eq!(c.request(3, Layer::High, 1_300), Initial::Fire);
+        // Retrato para a própria camada expirada: continua esquecido
+        // (repetido, sem duplicar nem virar `waiting` fantasma).
+        assert_eq!(c.retargeted(2, Layer::High), RetargetOutcome::Migrated);
+        assert_eq!(c.retargeted(2, Layer::High), RetargetOutcome::Migrated);
+        assert_eq!(c.cohort_ref(Layer::High).forgotten, vec![2]);
+        assert!(c.cohort_ref(Layer::High).waiting.is_empty());
+        // Retrato forçado para a baixa (fallback Low-only): migra como
+        // `waiting` na geração nova, sem marcador esquecido residual.
+        assert_eq!(c.retargeted(2, Layer::Low), RetargetOutcome::Migrated);
+        assert_eq!(c.cohort_ref(Layer::Low).waiting, vec![2]);
+        assert!(c.cohort_ref(Layer::High).forgotten.is_empty());
+        assert!(c.cohort_ref(Layer::Low).forgotten.is_empty());
+        assert_eq!(c.retargeted(2, Layer::Low), RetargetOutcome::Migrated);
+        assert_eq!(
+            c.cohort_ref(Layer::Low).waiting,
+            vec![2],
+            "repetição do retrato não duplica o registro"
+        );
+        // Momento elegível: a coorte da baixa coalesce os dois e o
+        // peer esquecido recebe o IDR dela no próprio pedido.
+        c.admitted(4, Layer::Low);
+        assert_eq!(c.request(4, Layer::Low, 2_000), Initial::Pending);
+        assert_eq!(c.request(2, Layer::Low, 2_100), Initial::Fire);
+        assert_eq!(c.request(4, Layer::Low, 2_110), Initial::Done);
+        // Já servido na baixa, novo retrato é `Consumed`, sem ghost.
+        assert_eq!(c.retargeted(2, Layer::High), RetargetOutcome::Consumed);
+        assert!(!c.cohort_ref(Layer::High).contains(2));
+        assert!(!c.cohort_ref(Layer::Low).contains(2));
+        assert!(c.cohort_ref(Layer::High).forgotten.is_empty());
+        assert!(c.cohort_ref(Layer::Low).forgotten.is_empty());
+    }
+
+    /// Saída e repetição sem fantasma: peer esquecido migrado (ida e
+    /// volta entre camadas, sem duplicar) que SAI (`gone`) tem o
+    /// marcador esquecido limpo -- retratá-lo depois é `Unknown`, não
+    /// ressurreição como `waiting`, e o próximo peer da baixa dispara
+    /// já. Peer já servido e ausente (pós-`gone`) também é `Unknown`:
+    /// só o esquecido ainda presente é `Migrated`.
+    #[test]
+    fn forgotten_peer_gone_and_repeated_retarget_leave_no_ghost() {
+        let mut c = InitialIdrCoalescer::default();
+        c.admitted(5, Layer::High);
+        c.admitted(6, Layer::High);
+        assert_eq!(c.request(5, Layer::High, 3_000), Initial::Pending);
+        assert_eq!(c.request(5, Layer::High, 3_250), Initial::Fire);
+        assert_eq!(c.cohort_ref(Layer::High).forgotten, vec![6]);
+        // Ida e volta com repetição: sempre um único `waiting`, na
+        // camada de destino, e nada na outra.
+        assert_eq!(c.retargeted(6, Layer::Low), RetargetOutcome::Migrated);
+        assert_eq!(c.cohort_ref(Layer::Low).waiting, vec![6]);
+        assert_eq!(c.retargeted(6, Layer::High), RetargetOutcome::Migrated);
+        assert_eq!(c.cohort_ref(Layer::High).waiting, vec![6]);
+        assert!(c.cohort_ref(Layer::Low).waiting.is_empty());
+        assert_eq!(c.retargeted(6, Layer::High), RetargetOutcome::Migrated);
+        assert_eq!(c.cohort_ref(Layer::High).waiting, vec![6]);
+        // Saiu: nenhum estado em camada alguma.
+        c.gone(6);
+        for layer in [Layer::High, Layer::Low] {
+            let cohort = c.cohort_ref(layer);
+            assert!(!cohort.waiting.contains(&6));
+            assert!(!cohort.pending.contains(&6));
+            assert!(!cohort.done.contains(&6));
+            assert!(!cohort.forgotten.contains(&6));
+        }
+        assert_eq!(c.retargeted(6, Layer::Low), RetargetOutcome::Unknown);
+        assert!(!c.cohort_ref(Layer::Low).contains(6));
+        assert!(c.cohort_ref(Layer::Low).forgotten.is_empty());
+        // Próximo peer da baixa: sem teto fantasma atrás do 6.
+        c.admitted(7, Layer::Low);
+        assert_eq!(c.request(7, Layer::Low, 4_000), Initial::Fire);
+        // Servido e depois ausente (`gone`): `Unknown` preservado.
+        c.admitted(8, Layer::High);
+        assert_eq!(c.request(8, Layer::High, 5_000), Initial::Fire);
+        c.gone(8);
+        assert_eq!(c.retargeted(8, Layer::Low), RetargetOutcome::Unknown);
+        assert!(!c.cohort_ref(Layer::Low).contains(8));
     }
 
     #[test]
