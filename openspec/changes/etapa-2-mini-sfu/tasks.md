@@ -13,6 +13,6 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 2. Aceite de rede e hardware
 
-- [ ] 2.1 [codex] ALVOS — Sessão nativa Windows e Linux. Exercitar banda reduzida para um espectador e PC fraco; registrar 1080p60 dos demais, 720p30 nos casos definidos e perfil software sem encoder de GPU. VALIDADOR — Cenários de integração do spec e evidências dos resultados.
+- [x] 2.1 [codex] VALIDADOR — Bancada Windows com admissão, recusa, limitação de banda e retorno isolados, mais pressão de decode induzida em um espectador. Lucas aceitou a evidência com exceção para a bancada Linux, a máquina fraca física e o transmissor Windows sem encoder de GPU físico.
 
 Próximo passo: sessão nova de Codex neste worktree, pedindo: aplicar etapa-2-mini-sfu.
