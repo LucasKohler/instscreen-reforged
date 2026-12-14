@@ -382,6 +382,24 @@ struct Worker {
 }
 
 impl Worker {
+    /// Moves a queued mailbox request into the gate (and a keyframe ask
+    /// into the IdrGate). Called once per worker tick before encoding.
+    fn drain_pending(&self, gate: &mut BitrateGate) {
+        if self.has_pending.swap(false, Acquire)
+            && let Ok(mut p) = self.pending.lock()
+        {
+            let p = std::mem::take(&mut *p);
+            if let Some(b) = p.bitrate {
+                gate.request(b);
+            }
+            if p.keyframe
+                && let Ok(mut g) = self.idr.lock()
+            {
+                g.request();
+            }
+        }
+    }
+
     /// VA-API gave up (`poll_error`/stalled): switch this encoder to
     /// the capped software-low config at the current rate — never a
     /// software engine at the high config. The fallback's INITIAL
@@ -402,9 +420,39 @@ impl Worker {
     /// both rates. Returns the fallback config (initial rate, for
     /// the caller to build the engine at) and the nominal ceiling
     /// (the worker's future-request clamp).
-    fn adopt_software_fallback(&self, cur_bps: u32) -> (EncoderConfig, u32) {
+    ///
+    /// The cutover also discards every VA-era rate still in flight:
+    /// the value retained in `gate` under the VA 2 s window and any
+    /// bitrate sitting in the `pending` mailbox. Both fallbacks call
+    /// this with their gate, so neither `poll_error` nor `stalled`
+    /// can apply an obsolete rate to the software engine on the next
+    /// tick while `cur_bps`/`effective` still report the initial
+    /// rate. Requests linearized after the cutover are preserved
+    /// (see the lock comment below).
+    fn adopt_software_fallback(
+        &self,
+        cur_bps: u32,
+        gate: &mut BitrateGate,
+    ) -> (EncoderConfig, u32) {
         let fb = software_fallback_config(self.cfg, cur_bps);
         let ceiling_bps = software_fallback_nominal_bps(self.cfg);
+        // Cutover is atomic against producers: holding the mailbox
+        // lock across publication makes a producer's `set_bitrate`
+        // linearize either before this block (its bitrate sits in
+        // the mailbox or was already drained into the gate: VA-era,
+        // discarded here) or after it (clamped to the new ceiling,
+        // read under the same lock in `set_bitrate`, and kept for
+        // the next tick). Lock order pending -> effective/idr
+        // matches `drain_pending`.
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        pending.bitrate = None;
+        // A pre-cutover keyframe ask is not lost: it is folded into
+        // the unconditional fallback IDR requested below (the new
+        // OpenH264 encoder starts with an IDR in any case). Leaving
+        // it in the mailbox would only buy a second, spurious IDR
+        // when the next tick drains it again.
+        pending.keyframe = false;
+        self.has_pending.store(false, Release);
         if let Ok(mut eff) = self.effective.lock() {
             *eff = LayerInfo {
                 layer: fb.layer,
@@ -416,6 +464,12 @@ impl Worker {
             };
         }
         self.max_bitrate.store(ceiling_bps.max(1), Release);
+        // Rebuild the gate instead of merely zeroing its interval: a
+        // fresh gate also drops the retained pending rate and its
+        // last-apply time, so the next tick applies nothing and a
+        // fresh post-fallback request is not throttled by the VA
+        // window either (the software path is unthrottled).
+        *gate = BitrateGate::new(0);
         if let Ok(mut g) = self.idr.lock() {
             g.request();
         }
@@ -443,7 +497,8 @@ impl Worker {
         // after a runtime fallback (independent of the fallback's
         // real initial rate in `cur_bps`, so recovery up to the
         // ceiling stays possible; requests queued before the switch
-        // are clamped to it below, never past it).
+        // are discarded with the VA-era gate/mailbox at the cutover,
+        // and later ones clamp to it below, never past it).
         let mut eff_ceiling_bps = cfg.bitrate;
         // After a fallback to a lower fps, decimate pushed frames to the
         // new cadence on the shared capture clock (timestamps of the
@@ -459,33 +514,20 @@ impl Worker {
             if self.stop.load(Relaxed) {
                 break;
             }
-            if self.has_pending.swap(false, Acquire)
-                && let Ok(mut p) = self.pending.lock()
-            {
-                let p = std::mem::take(&mut *p);
-                if let Some(b) = p.bitrate {
-                    gate.request(b);
-                }
-                if p.keyframe
-                    && let Ok(mut g) = self.idr.lock()
-                {
-                    g.request();
-                }
-            }
+            self.drain_pending(&mut gate);
             if let Engine::Va(va) = &mut engine
                 && let Some(err) = va.poll_error()
             {
                 eprintln!(
                     "[encoder] erro no pipeline VA-API: {err}; usando OpenH264 (baixa até 720p30)"
                 );
-                let (fb, ceiling_bps) = self.adopt_software_fallback(cur_bps);
+                let (fb, ceiling_bps) = self.adopt_software_fallback(cur_bps, &mut gate);
                 engine = Engine::Soft(Box::new(SoftEngine::new(&fb)));
                 eff_ceiling_bps = ceiling_bps;
                 cur_bps = fb.bitrate;
                 if fb.fps < cfg.fps {
                     fb_cadence = Some(crate::media::pipeline::Cadence::new(fb.fps));
                 }
-                gate.set_interval(0);
             }
             let (frame, ct) = match msg {
                 Some(Msg::Stop) => break,
@@ -506,11 +548,12 @@ impl Worker {
             // bypass when the IDR gate approved a force for this frame.
             let force_idr = self.idr.lock().map(|mut g| g.poll(now_ms)).unwrap_or(false);
             if let Some(bps) = gate.poll(now_ms, force_idr) {
-                // Clamp to the live config's NOMINAL ceiling: a request
-                // queued just before a runtime fallback must not push
-                // the software low past its cap, and a later recovery
-                // request may climb all the way to that ceiling (not
-                // just to the fallback's initial rate).
+                // Clamp to the live config's NOMINAL ceiling: a fresh
+                // request must not push the software low past its cap,
+                // and a later recovery request may climb all the way to
+                // that ceiling (not just to the fallback's initial
+                // rate). (A request queued before a runtime fallback
+                // never reaches here: the cutover discards it.)
                 let bps = bps.min(eff_ceiling_bps.max(1));
                 cur_bps = bps;
                 match &mut engine {
@@ -535,14 +578,13 @@ impl Worker {
                     }
                     if va.stalled() {
                         eprintln!("[encoder] VA-API sem saída; usando OpenH264 (baixa até 720p30)");
-                        let (fb, ceiling_bps) = self.adopt_software_fallback(cur_bps);
+                        let (fb, ceiling_bps) = self.adopt_software_fallback(cur_bps, &mut gate);
                         engine = Engine::Soft(Box::new(SoftEngine::new(&fb)));
                         eff_ceiling_bps = ceiling_bps;
                         cur_bps = fb.bitrate;
                         if fb.fps < cfg.fps {
                             fb_cadence = Some(crate::media::pipeline::Cadence::new(fb.fps));
                         }
-                        gate.set_interval(0);
                     }
                 }
                 Engine::Soft(s) => match s.encode(&frame, ct) {
@@ -1350,7 +1392,8 @@ mod tests {
             idr: Arc::new(Mutex::new(IdrGate::new())),
             idr_t0: Instant::now(),
         };
-        let (fb, ceiling) = worker.adopt_software_fallback(9_000_000);
+        let mut gate = BitrateGate::new(BITRATE_GATE_MS);
+        let (fb, ceiling) = worker.adopt_software_fallback(9_000_000, &mut gate);
         assert_eq!((fb.width, fb.height, fb.fps), (1280, 720, 30));
         assert_eq!(fb.bitrate, 2_500_000);
         assert_eq!(ceiling, 2_500_000);
@@ -1369,7 +1412,7 @@ mod tests {
         // Taxa atual ABAIXO do teto: preservada como inicial (nunca
         // ampliada), mas o teto nominal NÃO desce com ela -- um pedido
         // futuro de recuperação clampado ao teto segue até 2,5 Mbps.
-        let (fb, ceiling) = worker.adopt_software_fallback(1_000_000);
+        let (fb, ceiling) = worker.adopt_software_fallback(1_000_000, &mut gate);
         assert_eq!(fb.bitrate, 1_000_000, "inicial real clampada");
         assert_eq!(ceiling, 2_500_000, "teto nominal independente");
         assert_eq!(
@@ -1388,6 +1431,240 @@ mod tests {
             (1_000_000, 2_500_000),
             "snapshot separa inicial aplicada do teto nominal"
         );
+    }
+
+    /// Fixture sintético (sem GPU/GStreamer) da transição VA -> OpenH264:
+    /// um `Worker` parado (a thread nunca roda) e um `Encoder` manuais
+    /// partilhando mailbox/teto/snapshot, para exercitar os produtores
+    /// reais (`set_bitrate`/`force_keyframe` do `Encoder`) e o dreno real
+    /// (`Worker::drain_pending`) sem pipeline VA. É o teste de TRANSIÇÃO
+    /// dos dois sítios de fallback (`poll_error` e `stalled` chamam o
+    /// mesmo `adopt_software_fallback` com o gate); não é o Arch sintético
+    /// (software puro do dia a dia) nem a GPU física (`va_smoke`, ignorado).
+    struct FallbackFixture {
+        worker: Worker,
+        enc: Arc<Encoder>,
+        pending: Arc<Mutex<Pending>>,
+        has_pending: Arc<AtomicBool>,
+        max_bitrate: Arc<AtomicU32>,
+        effective: Arc<Mutex<LayerInfo>>,
+        soft: Arc<AtomicBool>,
+        idr: Arc<Mutex<IdrGate>>,
+    }
+
+    fn fallback_fixture() -> FallbackFixture {
+        let hi = cfg(1920, 1080, 9_000_000);
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let has_pending = Arc::new(AtomicBool::new(false));
+        let effective = Arc::new(Mutex::new(LayerInfo::from(LayerSpec::new(Layer::High, hi))));
+        let max_bitrate = Arc::new(AtomicU32::new(9_000_000));
+        let soft = Arc::new(AtomicBool::new(false));
+        let idr = Arc::new(Mutex::new(IdrGate::new()));
+        let (_tx, rx) = channel::<Msg>();
+        let out: Output = Arc::new(Mutex::new(
+            Box::new(|_| {}) as Box<dyn FnMut(EncodedFrame) + Send>
+        ));
+        let worker = Worker {
+            cfg: hi,
+            rx,
+            queued: Arc::new(AtomicUsize::new(0)),
+            pending: pending.clone(),
+            has_pending: has_pending.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            soft: soft.clone(),
+            effective: effective.clone(),
+            max_bitrate: max_bitrate.clone(),
+            out,
+            idr: idr.clone(),
+            idr_t0: Instant::now(),
+        };
+        let enc = Arc::new(Encoder {
+            tx: None,
+            queued: Arc::new(AtomicUsize::new(0)),
+            pending: pending.clone(),
+            has_pending: has_pending.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            backend: Backend::VaApi {
+                element: "vah264enc",
+            },
+            max_bitrate: max_bitrate.clone(),
+            effective: effective.clone(),
+            soft: soft.clone(),
+            name: "VA-API H.264 (vah264enc)".into(),
+            dropped: Default::default(),
+        });
+        FallbackFixture {
+            worker,
+            enc,
+            pending,
+            has_pending,
+            max_bitrate,
+            effective,
+            soft,
+            idr,
+        }
+    }
+
+    impl FallbackFixture {
+        /// (bitrate, keyframe, has_pending) ainda na mailbox.
+        fn mailbox(&self) -> (Option<u32>, bool, bool) {
+            let p = self.pending.lock().unwrap();
+            (p.bitrate, p.keyframe, self.has_pending.load(Acquire))
+        }
+
+        /// Gate VA de 2 s com `applied` já aplicado em t=0, pelo caminho
+        /// real: produtor -> mailbox -> dreno -> poll.
+        fn va_gate_with_applied(&self, applied: u32) -> BitrateGate {
+            let mut gate = BitrateGate::new(BITRATE_GATE_MS);
+            self.enc.set_bitrate(applied);
+            self.worker.drain_pending(&mut gate);
+            assert_eq!(gate.poll(0, false), Some(applied));
+            gate
+        }
+
+        /// Põe `bps` na mailbox, drena para o gate e confirma que a
+        /// janela VA de 2 s ainda o retém em t=100 ms.
+        fn queue_retained(&self, gate: &mut BitrateGate, bps: u32) {
+            self.enc.set_bitrate(bps);
+            self.worker.drain_pending(gate);
+            assert_eq!(gate.poll(100, false), None, "janela VA retém");
+        }
+
+        fn effective_rates(&self) -> (u32, u32) {
+            let eff = self.effective.lock().unwrap();
+            (eff.bitrate, eff.nominal_bitrate)
+        }
+    }
+
+    /// Reprodução do parecer: 1400 aplicada, 2500 pendente sob a janela
+    /// VA de 2 s, fallback para 1400 — o próximo tick não pode aplicar
+    /// a 2500 obsoleta (com `set_interval(0)` ela sairia já). Nem a
+    /// cópia ainda só na mailbox pode reaparecer. `cur_bps` inicial,
+    /// `effective` e a taxa real (o `SoftEngine` nasce em `fb.bitrate`
+    /// nos dois sítios) ficam todos em 1400.
+    #[test]
+    fn fallback_no_stale_pending_next_tick_1400_applied() {
+        let f = fallback_fixture();
+        let mut gate = f.va_gate_with_applied(1_400_000);
+        f.queue_retained(&mut gate, 2_500_000);
+        f.enc.set_bitrate(2_500_000);
+        assert_eq!(f.mailbox(), (Some(2_500_000), false, true));
+
+        let (fb, ceiling) = f.worker.adopt_software_fallback(1_400_000, &mut gate);
+
+        assert_eq!(fb.bitrate, 1_400_000, "inicial do fallback");
+        assert_eq!(ceiling, 2_500_000, "teto nominal");
+        assert_eq!(f.effective_rates(), (1_400_000, 2_500_000));
+        assert_eq!(f.max_bitrate.load(Relaxed), 2_500_000);
+        assert!(f.soft.load(Acquire));
+        assert_eq!(
+            f.mailbox(),
+            (None, false, false),
+            "mailbox da geração VA descartada"
+        );
+
+        f.worker.drain_pending(&mut gate);
+        assert_eq!(gate.poll(100, false), None, "próximo tick quieto");
+        assert_eq!(gate.poll(10_000, false), None, "nem tarde");
+    }
+
+    /// Caso inverso: 2500 aplicada, 1400 pendente — o fallback para
+    /// 2500 (inicial == teto aqui) e a 1400 obsoleta não pode arrastar
+    /// o encoder para baixo. Um pedido válido DEPOIS da publicação,
+    /// esse sim, aplica já (sem a janela VA antiga).
+    #[test]
+    fn fallback_discards_inverse_pending_then_applies_fresh_request() {
+        let f = fallback_fixture();
+        let mut gate = f.va_gate_with_applied(2_500_000);
+        f.queue_retained(&mut gate, 1_400_000);
+        f.enc.set_bitrate(1_400_000);
+
+        let (fb, ceiling) = f.worker.adopt_software_fallback(2_500_000, &mut gate);
+        assert_eq!((fb.bitrate, ceiling), (2_500_000, 2_500_000));
+        assert_eq!(f.effective_rates(), (2_500_000, 2_500_000));
+
+        f.worker.drain_pending(&mut gate);
+        assert_eq!(gate.poll(100, false), None, "1400 obsoleta não aplica");
+        assert_eq!(gate.poll(10_000, false), None);
+
+        f.enc.set_bitrate(1_400_000);
+        f.worker.drain_pending(&mut gate);
+        assert_eq!(gate.poll(200, false), Some(1_400_000));
+    }
+
+    /// Recuperação até o teto nominal: um pedido posterior acima do
+    /// teto é clampado pelo produtor (`max_bitrate`) ao teto de
+    /// software e aplica — a inicial menor (1400) não congela a taxa.
+    #[test]
+    fn fallback_fresh_request_climbs_to_nominal_ceiling() {
+        let f = fallback_fixture();
+        let mut gate = f.va_gate_with_applied(1_400_000);
+        let (fb, ceiling) = f.worker.adopt_software_fallback(1_400_000, &mut gate);
+        assert_eq!((fb.bitrate, ceiling), (1_400_000, 2_500_000));
+
+        f.enc.set_bitrate(9_000_000);
+        assert_eq!(
+            f.mailbox(),
+            (Some(2_500_000), false, true),
+            "produtor clampado ao teto"
+        );
+        f.worker.drain_pending(&mut gate);
+        let applied = gate.poll(100, false).expect("pedido posterior aplica");
+        assert_eq!(applied, ceiling);
+    }
+
+    /// Ordem concorrente/publicação (determinística): produtor noutra
+    /// thread DEPOIS da publicação escreve na mailbox partilhada e o
+    /// pedido não se perde. (Antes da publicação, ver a mailbox
+    /// descartada nos testes acima: a linearização é a aquisição do
+    /// lock da mailbox, que o corte mantém durante a publicação.)
+    #[test]
+    fn fallback_keeps_request_from_thread_after_publication() {
+        let f = fallback_fixture();
+        let mut gate = f.va_gate_with_applied(1_400_000);
+        f.queue_retained(&mut gate, 2_500_000);
+        let _ = f.worker.adopt_software_fallback(1_400_000, &mut gate);
+
+        let enc = f.enc.clone();
+        let producer = std::thread::spawn(move || enc.set_bitrate(2_500_000));
+        producer.join().expect("produtor");
+
+        f.worker.drain_pending(&mut gate);
+        assert_eq!(gate.poll(100, false), Some(2_500_000));
+    }
+
+    /// IDR: o pedido pré-fallback na mailbox é dobrado no IDR
+    /// incondicional do fallback (aprovado uma vez, sem ressuscitar no
+    /// dreno seguinte); um `force_keyframe` posterior à publicação
+    /// chega ao `IdrGate` pela mailbox e não se perde.
+    #[test]
+    fn fallback_folds_pending_keyframe_and_keeps_later_ones() {
+        let f = fallback_fixture();
+        let mut gate = f.va_gate_with_applied(1_400_000);
+        f.queue_retained(&mut gate, 2_500_000);
+        f.enc.force_keyframe();
+        assert_eq!(f.mailbox(), (None, true, true));
+
+        let _ = f.worker.adopt_software_fallback(1_400_000, &mut gate);
+
+        assert_eq!(f.mailbox(), (None, false, false));
+        {
+            let mut idr = f.idr.lock().unwrap();
+            assert!(idr.poll(0), "IDR do fallback/pedido dobrado");
+            idr.note_emitted(0, true);
+        }
+        f.worker.drain_pending(&mut gate);
+        {
+            let mut idr = f.idr.lock().unwrap();
+            assert!(!idr.poll(100), "sem segundo IDR");
+        }
+
+        f.enc.force_keyframe();
+        f.worker.drain_pending(&mut gate);
+        let mut idr = f.idr.lock().unwrap();
+        assert!(!idr.poll(500), "coalescido na janela de 1 s");
+        assert!(idr.poll(1_000), "pedido posterior não perdido");
     }
 
     /// Recusa de VA no startup depois do probe (determinística sem VA:
