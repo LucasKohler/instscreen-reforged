@@ -37,6 +37,12 @@
 //! incompatible or wedged query cannot recreate a per-frame stall — delivery continues
 //! through the staging `Map` exactly as it did before this evidence existed, with the
 //! absence of a sample reported as `Unavailable`, distinct from a measured fast decode.
+//! Entering that absence (timeout into cooldown, hard error into dead) also invalidates
+//! the retained decode window: the snapshot and `latest_decode_sample` stop publishing
+//! the previous valid series as current until the next observed completion starts a
+//! fresh window (the lifetime sample sequence is not reset, and no sample is fabricated
+//! in its place; transfer metrics are untouched — see
+//! `DecMetricsTracker::invalidate_decode_window` in `media::decoder`).
 //! The MF software engine decodes synchronously inside `ProcessOutput`, so its sample
 //! remains that call (plus the same-call `ProcessInput`).
 //!
@@ -882,6 +888,30 @@ fn dxva_completion(
     }
 }
 
+/// Syncs the retained decode window with one picture's evidence outcome:
+/// `Observed` leaves the window untouched (the caller appends its sample,
+/// so a window cleared when unavailability began restarts from that first
+/// new valid observation), while `TimedOut` (into `CoolingDown`) and
+/// `Failed` (into `Dead`) invalidate it — the previous valid series must
+/// not keep being published (p95/origin/latest) as current evidence while
+/// no completion is being observed. `Unavailable` invalidates idempotently:
+/// during cooldown/dead the window is already empty, and this also covers
+/// `Dead` entered just before the poll in `signal_completion` (lazy query
+/// recreation failure at a retest), whose first outcome is `Unavailable`.
+/// The lifetime decode sequence and the transfer window are not touched
+/// (see `DecMetricsTracker::invalidate_decode_window`).
+fn invalidate_decode_window_for_unavailable_outcome(
+    metrics: &mut DecMetricsTracker,
+    outcome: DxvaCompletion,
+) {
+    if matches!(
+        outcome,
+        DxvaCompletion::TimedOut | DxvaCompletion::Failed | DxvaCompletion::Unavailable
+    ) {
+        metrics.invalidate_decode_window();
+    }
+}
+
 struct DxvaDecoder {
     // Field order = drop order: MFT first, then the manager/device, `_mf` (MFShutdown) last.
     mft: IMFTransform,
@@ -1234,10 +1264,19 @@ impl DxvaDecoder {
     /// cooldown of delivered pictures (`DxvaEvidence`): a wedged query is
     /// never re-polled (a stale late signal cannot become the next frame's
     /// evidence) and the bounded wait is not re-bought per frame. A hard
-    /// error disables evidence for good. Polling sleeps between `GetData`
-    /// calls (see [`wait_for_dxva_event`]) — no per-frame spin.
+    /// error disables evidence for good. Either unavailability (timeout,
+    /// hard error, or a gate already closed) also invalidates the retained
+    /// decode window in `metrics` (see
+    /// [`invalidate_decode_window_for_unavailable_outcome`]), so the last
+    /// valid series is not published as current during the outage; the
+    /// next observed completion starts a fresh window. Polling sleeps
+    /// between `GetData` calls (see [`wait_for_dxva_event`]) — no per-frame spin.
     /// <https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-getdata>
-    fn poll_completion(&mut self, output_started: Instant) -> Option<Duration> {
+    fn poll_completion(
+        &mut self,
+        output_started: Instant,
+        metrics: &mut DecMetricsTracker,
+    ) -> Option<Duration> {
         let armed = self.event_armed;
         self.event_armed = false;
         let query = self.event_query.clone();
@@ -1287,6 +1326,7 @@ impl DxvaDecoder {
                 )
             },
         );
+        invalidate_decode_window_for_unavailable_outcome(metrics, outcome);
         match outcome {
             DxvaCompletion::Observed(cost) => Some(cost),
             DxvaCompletion::TimedOut => {
@@ -1424,7 +1464,9 @@ impl DxvaDecoder {
         // inside it, the staging copy/`Map` below does not. `None` = no evidence
         // obtained (gate closed, no query, timeout, API error), so the staging
         // `Map` still synchronizes as it always did — but no decode sample is
-        // fabricated from submission time or from the wait's elapsed time either.
+        // fabricated from submission time or from the wait's elapsed time either,
+        // and the poll invalidates the retained window while evidence is
+        // unavailable (see `invalidate_decode_window_for_unavailable_outcome`).
         self.signal_completion();
         unsafe {
             self._gpu.context.CopySubresourceRegion(
@@ -1439,7 +1481,7 @@ impl DxvaDecoder {
             );
             self._gpu.context.Flush();
         }
-        let completion = self.poll_completion(output_started);
+        let completion = self.poll_completion(output_started, metrics);
         // Download: the staging copy plus the `Map` that synchronizes it — the
         // effective GPU->RAM transfer, timed apart from the CPU plane copy below.
         // Its clock starts when the completion evidence resolved (the signal
@@ -1834,6 +1876,164 @@ mod tests {
         );
         assert_eq!(outcome, DxvaCompletion::Unavailable);
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn dxva_timeout_cooldown_and_failure_invalidate_retained_decode_window() {
+        // Amostras validas -> timeout/cooldown -> retomada, e erro duro:
+        // a serie retida nao pode seguir publicada como atual
+        // (DxvaGpuCompletion/p95/latest) enquanto a evidencia esta
+        // indisponivel, e a retomada comeca janela nova sem resetar o
+        // seq que o viewer usa nem forjar amostra durante a ausencia.
+        // O par dxva_completion + invalidate_..._outcome e exatamente o
+        // que poll_completion roda por quadro; note_frame abaixo
+        // representa a entrega que segue durante a indisponibilidade.
+        fn seeded_tracker() -> DecMetricsTracker {
+            let mut t = DecMetricsTracker::new(DecBackend::Dxva, Some(DecBackend::Dxva));
+            for _ in 0..20 {
+                t.note_frame(
+                    true,
+                    TransferTimings {
+                        download: Duration::from_micros(900),
+                        plane_copy: Duration::from_micros(100),
+                    },
+                );
+                t.note_decode_sample(Duration::from_millis(20));
+            }
+            t
+        }
+        let transfer = TransferTimings {
+            download: Duration::from_micros(900),
+            plane_copy: Duration::from_micros(100),
+        };
+
+        // --- Timeout -> cooldown -> retomada ---
+        let mut tracker = seeded_tracker();
+        let mut evidence = DxvaEvidence::new(true);
+        let s = tracker.snapshot();
+        assert_eq!(s.decode_origin, DecodeCostOrigin::DxvaGpuCompletion);
+        assert_eq!(s.decode_p95, Duration::from_millis(20));
+        assert_eq!(s.decode_latest, Some(Duration::from_millis(20)));
+        assert_eq!(
+            tracker.latest_decode_sample(),
+            Some((20, Duration::from_millis(20)))
+        );
+        let outcome = dxva_completion(
+            &mut evidence,
+            Instant::now(),
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            || DxvaEventPoll::Pending,
+        );
+        assert_eq!(outcome, DxvaCompletion::TimedOut);
+        invalidate_decode_window_for_unavailable_outcome(&mut tracker, outcome);
+        let s = tracker.snapshot();
+        assert_eq!(s.decode_origin, DecodeCostOrigin::Unavailable);
+        assert_eq!(s.decode_samples, 0);
+        assert_eq!(s.decode_latest, None);
+        assert_eq!(s.decode_p95, Duration::ZERO);
+        assert_eq!(tracker.latest_decode_sample(), None);
+        assert_eq!(s.decode_seq, 20, "seq nao reseta: sem amostra forjada");
+        assert_eq!(s.fallbacks, 0, "invalidacao nao e fallback");
+        assert_eq!(s.samples, 20, "transferencia intacta");
+        assert_eq!(s.download_origin, DownloadOrigin::GpuToRam);
+        assert_eq!(s.download_p95, Duration::from_micros(900));
+        assert_eq!(s.transfer_p95, Duration::from_micros(1000));
+        // Cooldown inteiro: quadros entregues nao polam, nao amostram
+        // decode e nao ressuscitam a janela antiga; seq segue parado.
+        let mut polls = 0u32;
+        for _ in 0..DXVA_COMPLETION_TIMEOUT_COOLDOWN_FRAMES {
+            let outcome = dxva_completion(
+                &mut evidence,
+                Instant::now(),
+                Duration::from_secs(5),
+                Duration::from_millis(1),
+                || {
+                    polls += 1;
+                    DxvaEventPoll::Ready
+                },
+            );
+            assert_eq!(outcome, DxvaCompletion::Unavailable);
+            invalidate_decode_window_for_unavailable_outcome(&mut tracker, outcome);
+            tracker.note_frame(true, transfer);
+        }
+        assert_eq!(polls, 0, "cooldown nao pola o evento");
+        let s = tracker.snapshot();
+        assert_eq!(s.decode_origin, DecodeCostOrigin::Unavailable);
+        assert_eq!(s.decode_latest, None);
+        assert_eq!(s.decode_seq, 20);
+        assert_eq!(
+            s.frames,
+            20 + u64::from(DXVA_COMPLETION_TIMEOUT_COOLDOWN_FRAMES)
+        );
+        assert!(evidence.should_poll(), "expirado o cooldown, retesta");
+        // Retomada: a primeira observacao valida inicia janela nova —
+        // uma unica amostra (a observada agora), seq incrementado.
+        let outcome = dxva_completion(
+            &mut evidence,
+            Instant::now(),
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            || DxvaEventPoll::Ready,
+        );
+        invalidate_decode_window_for_unavailable_outcome(&mut tracker, outcome);
+        let DxvaCompletion::Observed(cost) = outcome else {
+            panic!("retomada deve observar conclusao: {outcome:?}");
+        };
+        if let Some(sample) = gpu_completion_decode_sample(Duration::ZERO, Some(cost)) {
+            tracker.note_decode_sample(sample);
+        }
+        let s = tracker.snapshot();
+        assert_eq!(s.decode_origin, DecodeCostOrigin::DxvaGpuCompletion);
+        assert_eq!(s.decode_samples, 1, "janela reiniciada, sem a serie antiga");
+        assert_eq!(s.decode_latest, Some(cost));
+        assert_eq!(s.decode_p95, cost);
+        assert_eq!(s.decode_seq, 21);
+        assert_eq!(tracker.latest_decode_sample(), Some((21, cost)));
+
+        // --- Erro duro -> morto ---
+        let mut tracker = seeded_tracker();
+        let mut evidence = DxvaEvidence::new(true);
+        let outcome = dxva_completion(
+            &mut evidence,
+            Instant::now(),
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            || DxvaEventPoll::Failed,
+        );
+        assert_eq!(outcome, DxvaCompletion::Failed);
+        invalidate_decode_window_for_unavailable_outcome(&mut tracker, outcome);
+        let s = tracker.snapshot();
+        assert_eq!(evidence.gate, DxvaEvidenceGate::Dead);
+        assert_eq!(s.decode_origin, DecodeCostOrigin::Unavailable);
+        assert_eq!(s.decode_samples, 0);
+        assert_eq!(s.decode_latest, None);
+        assert_eq!(s.decode_p95, Duration::ZERO);
+        assert_eq!(tracker.latest_decode_sample(), None);
+        assert_eq!(s.decode_seq, 20, "seq nao reseta no erro duro");
+        assert_eq!(s.fallbacks, 0);
+        assert_eq!(s.transfer_p95, Duration::from_micros(1000));
+        let mut polls = 0u32;
+        for _ in 0..10 {
+            let outcome = dxva_completion(
+                &mut evidence,
+                Instant::now(),
+                Duration::from_secs(5),
+                Duration::from_millis(1),
+                || {
+                    polls += 1;
+                    DxvaEventPoll::Ready
+                },
+            );
+            assert_eq!(outcome, DxvaCompletion::Unavailable);
+            invalidate_decode_window_for_unavailable_outcome(&mut tracker, outcome);
+            tracker.note_frame(true, transfer);
+        }
+        assert_eq!(polls, 0, "evidencia morta nunca volta a polar");
+        let s = tracker.snapshot();
+        assert_eq!(s.decode_origin, DecodeCostOrigin::Unavailable);
+        assert_eq!(s.decode_seq, 20);
+        assert_eq!(s.frames, 30);
     }
 
     #[test]

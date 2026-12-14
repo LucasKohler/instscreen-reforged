@@ -245,7 +245,10 @@ pub enum DownloadOrigin {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DecodeCostOrigin {
     /// No valid decode sample retained (no picture yet, only pictures
-    /// without a valid decode segment, or right after a fallback).
+    /// without a valid decode segment, right after a fallback, or — on
+    /// DXVA — after the retained window was invalidated because the
+    /// completion evidence became unavailable; see
+    /// [`DecMetricsTracker::invalidate_decode_window`]).
     #[default]
     Unavailable,
     /// MF software `ProcessOutput` (+ same-call `ProcessInput`) segment.
@@ -373,6 +376,26 @@ impl DecMetricsTracker {
         self.decode_samples.back().map(|c| (self.decode_seq, *c))
     }
 
+    /// Invalidates the retained decode-cost window only: the DXVA
+    /// completion evidence became unavailable (a bounded wait timed out
+    /// into cooldown, or a hard error killed it), so the last valid series
+    /// must stop being published as current. Drops retained samples —
+    /// snapshot goes to `DecodeCostOrigin::Unavailable` with zero p95 and
+    /// no latest, and `latest_decode_sample` returns `None` — without
+    /// fabricating a replacement sample. The lifetime `decode_seq` is
+    /// deliberately NOT reset (same rule as `note_fallback`), so a poller
+    /// neither re-feeds the pre-invalidation sample nor misses the next
+    /// valid one, which arrives with an incremented seq into a fresh
+    /// window. Transfer samples, backend/attempted, accelerated proof
+    /// and lifetime frame/fallback counters are all untouched: this is
+    /// evidence invalidation within the same backend, not a fallback.
+    /// Only the DXVA engine calls this (on the other platforms/backends
+    /// it is dead code outside tests, hence the allowance below).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn invalidate_decode_window(&mut self) {
+        self.decode_samples.clear();
+    }
+
     /// The accelerated engine was refused (at init or mid-stream) and the software engine
     /// is in effect from now on. The caller returns an error for the current access unit
     /// so the viewer asks for a fresh IDR on the software path. Retained transfer
@@ -489,7 +512,9 @@ fn retained_download_origin(
 /// effect like [`retained_download_origin`]: every `note_decode_sample`
 /// site is fed by that decoder's current engine and `note_fallback`
 /// clears the window on an engine change, so retained samples always
-/// describe the current backend. An empty window reports `Unavailable`.
+/// describe the current backend. An empty window reports `Unavailable`
+/// (including a DXVA window invalidated while its evidence is
+/// unavailable; see [`DecMetricsTracker::invalidate_decode_window`]).
 fn retained_decode_origin(backend: DecBackend, samples: &VecDeque<Duration>) -> DecodeCostOrigin {
     if samples.is_empty() {
         return DecodeCostOrigin::Unavailable;
@@ -1090,6 +1115,80 @@ mod tests {
             Some((1002, Duration::from_millis(5)))
         );
         assert_eq!(t.snapshot().decode_origin, DecodeCostOrigin::SyncDecodeCall);
+    }
+
+    #[test]
+    fn dxva_decode_window_invalidation_drops_evidence_but_keeps_seq_and_transfer() {
+        // Serie valida de DXVA publicada como atual, depois a evidencia
+        // fica indisponivel (timeout/cooldown ou erro duro no motor): a
+        // janela de decode invalida some do snapshot (origem Unavailable,
+        // sem latest/p95 herdados), o seq de vida NAO reseta (o viewer
+        // nao realimenta a amostra pre-invalicacao nem perde a proxima),
+        // e a primeira observacao valida recomeca uma janela nova so com
+        // amostras dela. Transferencia e contadores-nao-decode intactos:
+        // invalidar evidencia nao e fallback nem fabrica amostra.
+        let mut t = DecMetricsTracker::new(DecBackend::Dxva, Some(DecBackend::Dxva));
+        for _ in 0..20 {
+            t.note_frame(
+                true,
+                TransferTimings {
+                    download: us(900),
+                    plane_copy: us(100),
+                },
+            );
+            t.note_decode_sample(ms(20));
+        }
+        let s = t.snapshot();
+        assert_eq!(s.decode_origin, DecodeCostOrigin::DxvaGpuCompletion);
+        assert_eq!(s.decode_p95, ms(20));
+        assert_eq!(s.decode_latest, Some(ms(20)));
+        assert_eq!(s.decode_seq, 20);
+        assert_eq!(t.latest_decode_sample(), Some((20, ms(20))));
+        let mut seen_seq = 20u64; // o que o viewer ja viu/realimentou
+
+        t.invalidate_decode_window();
+        let s = t.snapshot();
+        assert_eq!(s.decode_origin, DecodeCostOrigin::Unavailable);
+        assert_eq!(s.decode_samples, 0);
+        assert_eq!(s.decode_latest, None);
+        assert_eq!(s.decode_p95, Duration::ZERO);
+        assert_eq!(t.latest_decode_sample(), None);
+        assert_eq!(s.decode_seq, 20, "seq de vida nao reseta na invalidacao");
+        assert_eq!(seen_seq, 20);
+        // So a janela de decode caiu: transferencia, backend e prova
+        // acelerada seguem publicados como estavam.
+        assert_eq!(s.backend, DecBackend::Dxva);
+        assert_eq!(s.attempted, Some(DecBackend::Dxva));
+        assert!(s.accelerated_proven && s.is_accelerated());
+        assert_eq!(s.fallbacks, 0, "invalidacao nao e fallback");
+        assert_eq!(s.frames, 20);
+        assert_eq!(s.samples, 20);
+        assert_eq!(s.download_origin, DownloadOrigin::GpuToRam);
+        assert_eq!(s.download_p95, us(900));
+        assert_eq!(s.copy_p95, us(100));
+        assert_eq!(s.transfer_p95, us(1000));
+        // Idempotente enquanto durar a indisponibilidade (quadros de
+        // cooldown repetem a invalidacao sobre janela ja vazia).
+        t.invalidate_decode_window();
+        assert_eq!(t.snapshot().decode_origin, DecodeCostOrigin::Unavailable);
+        assert_eq!(t.snapshot().decode_seq, 20);
+        assert_eq!(t.latest_decode_sample(), None);
+
+        // Retomada: a primeira amostra valida pos-invalicacao e
+        // reconhecida como nova pelo seq incrementado e e a unica da
+        // janela reiniciada (p95 de 4 ms, sem os 20 ms da serie antiga).
+        t.note_decode_sample(ms(4));
+        let s = t.snapshot();
+        assert_eq!(s.decode_origin, DecodeCostOrigin::DxvaGpuCompletion);
+        assert_eq!(s.decode_samples, 1);
+        assert_eq!(s.decode_p95, ms(4));
+        assert_eq!(s.decode_latest, Some(ms(4)));
+        assert_eq!(s.decode_seq, 21);
+        let (seq, cost) = t.latest_decode_sample().expect("amostra retomada");
+        assert_eq!((seq, cost), (21, ms(4)));
+        assert_ne!(seq, seen_seq, "viewer reconhece a amostra como nova");
+        seen_seq = seq;
+        assert_eq!(seen_seq, 21);
     }
 
     #[test]
