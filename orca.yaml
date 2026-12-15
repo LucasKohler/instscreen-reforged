@@ -1,6 +1,6 @@
 # Orca: roda a cada worktree nova, para o worker já nascer com dependências e .env (setup v10).
-# O script vem do checkout principal: a branch da worktree nova pode ainda não ter o .agents/preparar-worktree.ps1.
+# Usa o script da própria worktree; se a branch ainda não o tiver, o do checkout principal.
 scripts:
-  setup: 'powershell -NoProfile -ExecutionPolicy Bypass -Command "& (Join-Path (Split-Path (git rev-parse --path-format=absolute --git-common-dir)) ''.agents/preparar-worktree.ps1'')"'
+  setup: 'powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = ''.agents/preparar-worktree.ps1''; if (-not (Test-Path $s)) { $s = Join-Path (Split-Path (git rev-parse --path-format=absolute --git-common-dir)) $s }; & $s"'
 # O agente só começa depois do preparo: sem isso o worker roda o validador antes do npm ci terminar.
 setupAgentStartupPolicy: wait-for-setup
