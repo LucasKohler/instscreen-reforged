@@ -84,3 +84,4 @@
 2026-12-15 | etapa-4 1.4 classificação LAN | assumida | ok (just verify e just clippy-windows) | correção pequena | 1 | - | codex
 2026-12-15 | etapa-4 1.4 | aceita | ok (just verify e just clippy-windows) | - | 2 | pi ctx_17d18170c6a3 | codex
 2026-12-15 | etapa-4 1.2 | aceita | ok (just verify e just clippy-windows) | - | 2 | pi ctx_bbb2cfd2079f | codex
+2026-12-15 | etapa-4 1.1 compatibilidade XML no Linux | assumida | ok (just verify Linux e just clippy-windows) | correção pequena | 1 | - | codex

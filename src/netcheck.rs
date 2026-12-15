@@ -1121,7 +1121,7 @@ fn resolve_upnp_url(base: Option<&UpnpUrl>, raw: &str, gateway: Ipv4Addr) -> Opt
 fn resolve_xml_ref(reference: &quick_xml::events::BytesRef<'_>) -> Option<char> {
     match reference.resolve_char_ref() {
         Ok(Some(ch)) => Some(ch),
-        Ok(None) => match reference.as_ref() {
+        Ok(None) => match &reference[..] {
             b"amp" => Some('&'),
             b"lt" => Some('<'),
             b"gt" => Some('>'),
