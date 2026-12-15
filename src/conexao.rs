@@ -1,0 +1,542 @@
+//! Pure diagnostic and retry state for direct WebRTC connections.
+//!
+//! No clock, threads, sockets or UI live here: the caller supplies the
+//! observed event and the `Instant` it happened, then asks `poll` (automatic
+//! schedule) or `manual_retry` (user action) what to start next. ICE failures
+//! after authenticated SDP are initial before the first delivered frame and
+//! reconnection after it. Waiting without a transmitter and errors before
+//! authenticated SDP never become ICE failures. The first delivered frame
+//! establishes the session and resets the backoff.
+
+use std::time::{Duration, Instant};
+
+/// Backoff after failed attempt `attempt` (1-based).
+///
+/// Same shape as `viewer::internet_reconnect_delay`: 2/4/8/16/30 s, then 30 s.
+pub(crate) fn retry_delay(attempt: u64) -> Duration {
+    let exp = attempt.saturating_sub(1).min(4);
+    Duration::from_secs((2u64 << exp).min(30))
+}
+
+/// Whether the ICE failure happened before or after the first delivered frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    /// ICE failed after authenticated SDP and before the first delivered frame.
+    Initial,
+    /// ICE failed after the first delivered frame.
+    Reconnection,
+}
+
+/// Stable ICE diagnostic code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IceCode {
+    /// ICE did not establish a usable candidate pair before timing out/failing.
+    Timeout,
+}
+
+impl IceCode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "ICE-TIMEOUT",
+        }
+    }
+}
+
+/// Diagnostic consumed by the connection error surface (3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Diagnostic {
+    pub(crate) kind: FailureKind,
+    pub(crate) code: IceCode,
+    /// User-facing pt-BR reason for the network limitation.
+    pub(crate) reason: &'static str,
+    /// Failed attempt in this streak (1-based, saturating).
+    pub(crate) attempt: u64,
+}
+
+/// Outcome observed by the connection state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// No transmitter available: keep waiting, without an error.
+    NoTransmitter,
+    /// Transient error before authenticated SDP (not an ICE failure).
+    BeforeSdp,
+    /// ICE failed after authenticated SDP; flags describe IPv6 availability.
+    IceFailed { local_v6: bool, remote_v6: bool },
+    /// First frame reached the viewer slot: establishes the session, resets backoff.
+    FirstFrame,
+}
+
+/// ICE failure plus its scheduled automatic retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScheduledRetry {
+    pub(crate) diagnostic: Diagnostic,
+    pub(crate) delay: Duration,
+    pub(crate) next_at: Instant,
+}
+
+/// Observable state consumed by the connection loop and UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum State {
+    /// Waiting without a transmitter; no error and no retry scheduled.
+    NoTransmitter,
+    /// Signaling error before authenticated SDP; not an ICE failure.
+    BeforeSdp,
+    /// One attempt is in progress; no parallel attempt may start.
+    Trying { attempt: u64 },
+    /// ICE failure diagnostic with an automatic retry scheduled.
+    Retrying(ScheduledRetry),
+    /// First frame delivered; session established, backoff reset.
+    Established,
+}
+
+/// What the caller should do now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryAction {
+    None,
+    Start { attempt: u64 },
+}
+
+/// Pure state machine for direct-connection diagnostics and retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Connection {
+    state: State,
+    established: bool,
+    /// Failed attempts in the current streak; reset by `FirstFrame`.
+    failures: u64,
+}
+
+impl Default for Connection {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Connection {
+    /// Starts attempt 1 in progress.
+    pub(crate) fn new() -> Self {
+        Self {
+            state: State::Trying { attempt: 1 },
+            established: false,
+            failures: 0,
+        }
+    }
+
+    pub(crate) fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub(crate) fn diagnostic(&self) -> Option<&Diagnostic> {
+        match &self.state {
+            State::Retrying(retry) => Some(&retry.diagnostic),
+            _ => None,
+        }
+    }
+
+    /// Applies an observed event at `now`.
+    pub(crate) fn observe(&mut self, event: Event, now: Instant) {
+        match event {
+            Event::NoTransmitter => self.state = State::NoTransmitter,
+            Event::BeforeSdp => self.state = State::BeforeSdp,
+            Event::FirstFrame => {
+                self.established = true;
+                self.failures = 0;
+                self.state = State::Established;
+            }
+            Event::IceFailed {
+                local_v6,
+                remote_v6,
+            } => {
+                self.failures = self.failures.saturating_add(1);
+                let diagnostic = Diagnostic {
+                    kind: if self.established {
+                        FailureKind::Reconnection
+                    } else {
+                        FailureKind::Initial
+                    },
+                    code: IceCode::Timeout,
+                    reason: ice_reason(local_v6, remote_v6),
+                    attempt: self.failures,
+                };
+                let delay = retry_delay(self.failures);
+                self.state = State::Retrying(ScheduledRetry {
+                    diagnostic,
+                    delay,
+                    next_at: now + delay,
+                });
+            }
+        }
+    }
+
+    /// Automatic schedule: starts the retry once `now` reaches its deadline.
+    pub(crate) fn poll(&mut self, now: Instant) -> RetryAction {
+        let due = matches!(
+            &self.state,
+            State::Retrying(retry) if now >= retry.next_at
+        );
+        if due {
+            self.start_retry()
+        } else {
+            RetryAction::None
+        }
+    }
+
+    /// Manual action: advances the pending retry immediately, once.
+    ///
+    /// Idempotent while an attempt is active: repeated calls return `None`
+    /// until another ICE failure schedules a new retry.
+    pub(crate) fn manual_retry(&mut self) -> RetryAction {
+        if matches!(&self.state, State::Retrying(_)) {
+            self.start_retry()
+        } else {
+            RetryAction::None
+        }
+    }
+
+    fn start_retry(&mut self) -> RetryAction {
+        let State::Retrying(retry) = &self.state else {
+            return RetryAction::None;
+        };
+        let attempt = retry.diagnostic.attempt.saturating_add(1);
+        self.state = State::Trying { attempt };
+        RetryAction::Start { attempt }
+    }
+}
+
+/// pt-BR reason matching the IPv6 availability flags (same wording as viewer).
+fn ice_reason(local_v6: bool, remote_v6: bool) -> &'static str {
+    match (local_v6, remote_v6) {
+        (true, true) => {
+            "A conexão direta entre as duas redes foi bloqueada (firewall do Windows, antivírus ou firewall IPv6 do roteador, mesmo com IPv6 nos dois lados). Confira o firewall nos dois PCs."
+        }
+        (false, true) => {
+            "Seu PC/roteador está sem IPv6 (quem transmite tem), e o CGNAT/NAT da operadora bloqueou a conexão direta por IPv4. Ative o IPv6 no seu roteador."
+        }
+        (true, false) => {
+            "Quem transmite está sem IPv6 (seu PC tem), e o CGNAT/NAT da operadora bloqueou a conexão direta por IPv4. Quem transmite precisa ativar o IPv6 no roteador."
+        }
+        (false, false) => {
+            "Nenhum dos dois lados tem IPv6, e a conexão direta por IPv4 foi bloqueada (CGNAT, firewall ou NAT restritivo). Os dois lados precisam ativar o IPv6 no roteador."
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn retrying(connection: &Connection) -> &ScheduledRetry {
+        match connection.state() {
+            State::Retrying(retry) => retry,
+            other => panic!("expected Retrying, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn initial_state_is_attempt_one_in_progress() {
+        let t0 = Instant::now();
+        let mut connection = Connection::new();
+        assert_eq!(connection.state(), &State::Trying { attempt: 1 });
+        assert_eq!(connection.diagnostic(), None);
+        assert_eq!(connection.poll(t0 + secs(60)), RetryAction::None);
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+    }
+
+    #[test]
+    fn backoff_steps_follow_2_4_8_16_30_and_saturate() {
+        assert_eq!(retry_delay(0), secs(2));
+        assert_eq!(retry_delay(1), secs(2));
+        assert_eq!(retry_delay(2), secs(4));
+        assert_eq!(retry_delay(3), secs(8));
+        assert_eq!(retry_delay(4), secs(16));
+        assert_eq!(retry_delay(5), secs(30));
+        assert_eq!(retry_delay(6), secs(30));
+        assert_eq!(retry_delay(1_024), secs(30));
+        assert_eq!(retry_delay(u64::MAX), secs(30));
+    }
+
+    #[test]
+    fn initial_ice_failure_before_frame_has_diagnostic_and_schedules_2s() {
+        let t0 = Instant::now();
+        let mut connection = Connection::new();
+        connection.observe(
+            Event::IceFailed {
+                local_v6: false,
+                remote_v6: false,
+            },
+            t0,
+        );
+        let retry = retrying(&connection);
+        assert_eq!(retry.diagnostic.kind, FailureKind::Initial);
+        assert_eq!(retry.diagnostic.code, IceCode::Timeout);
+        assert_eq!(retry.diagnostic.code.as_str(), "ICE-TIMEOUT");
+        assert_eq!(retry.diagnostic.attempt, 1);
+        assert!(
+            retry
+                .diagnostic
+                .reason
+                .contains("Nenhum dos dois lados tem IPv6")
+        );
+        assert!(retry.diagnostic.reason.contains("CGNAT"));
+        assert_eq!(retry.delay, secs(2));
+        assert_eq!(retry.next_at, t0 + secs(2));
+        assert_eq!(connection.diagnostic(), Some(&retry.diagnostic));
+        assert_eq!(
+            connection.poll(t0 + Duration::from_millis(1_999)),
+            RetryAction::None
+        );
+    }
+
+    #[test]
+    fn automatic_retry_starts_once_at_deadline_without_parallel_attempt() {
+        let t0 = Instant::now();
+        let mut connection = Connection::new();
+        let failed = Event::IceFailed {
+            local_v6: false,
+            remote_v6: false,
+        };
+        connection.observe(failed, t0);
+        assert_eq!(
+            connection.poll(t0 + secs(2)),
+            RetryAction::Start { attempt: 2 }
+        );
+        assert_eq!(connection.state(), &State::Trying { attempt: 2 });
+        for at in [secs(2), secs(3), secs(100)] {
+            assert_eq!(connection.poll(t0 + at), RetryAction::None);
+            assert_eq!(connection.manual_retry(), RetryAction::None);
+        }
+        assert_eq!(connection.state(), &State::Trying { attempt: 2 });
+
+        connection.observe(failed, t0 + secs(100));
+        let retry = retrying(&connection);
+        assert_eq!(retry.diagnostic.attempt, 2);
+        assert_eq!(retry.delay, secs(4));
+        assert_eq!(retry.next_at, t0 + secs(104));
+    }
+
+    #[test]
+    fn manual_retry_advances_once_and_is_idempotent_while_active() {
+        let t0 = Instant::now();
+        let mut connection = Connection::new();
+        let failed = Event::IceFailed {
+            local_v6: true,
+            remote_v6: true,
+        };
+        connection.observe(failed, t0);
+        assert_eq!(retrying(&connection).next_at, t0 + secs(2));
+
+        assert_eq!(connection.manual_retry(), RetryAction::Start { attempt: 2 });
+        assert_eq!(connection.state(), &State::Trying { attempt: 2 });
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+        assert_eq!(connection.poll(t0 + secs(10)), RetryAction::None);
+        assert_eq!(connection.state(), &State::Trying { attempt: 2 });
+
+        connection.observe(failed, t0 + secs(10));
+        let retry = retrying(&connection);
+        assert_eq!(retry.diagnostic.attempt, 2);
+        assert_eq!(retry.delay, secs(4));
+        assert_eq!(retry.next_at, t0 + secs(14));
+        assert_eq!(connection.manual_retry(), RetryAction::Start { attempt: 3 });
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+        assert_eq!(connection.state(), &State::Trying { attempt: 3 });
+    }
+
+    #[test]
+    fn manual_retry_is_noop_outside_pending_retry() {
+        let t0 = Instant::now();
+        let mut connection = Connection::new();
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+        connection.observe(Event::NoTransmitter, t0);
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+        connection.observe(Event::BeforeSdp, t0);
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+        connection.observe(Event::FirstFrame, t0);
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+    }
+
+    #[test]
+    fn attempts_and_delays_grow_until_30s_cap() {
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut connection = Connection::new();
+        let expected = [
+            (1u64, 2u64),
+            (2, 4),
+            (3, 8),
+            (4, 16),
+            (5, 30),
+            (6, 30),
+            (7, 30),
+        ];
+        for (attempt, delay_s) in expected {
+            connection.observe(
+                Event::IceFailed {
+                    local_v6: false,
+                    remote_v6: false,
+                },
+                now,
+            );
+            let retry = retrying(&connection);
+            assert_eq!(retry.diagnostic.kind, FailureKind::Initial);
+            assert_eq!(retry.diagnostic.code.as_str(), "ICE-TIMEOUT");
+            assert_eq!(retry.diagnostic.attempt, attempt);
+            assert_eq!(retry.delay, secs(delay_s));
+            assert_eq!(retry.next_at, now + secs(delay_s));
+            if attempt < 7 {
+                assert_eq!(
+                    connection.manual_retry(),
+                    RetryAction::Start {
+                        attempt: attempt + 1
+                    }
+                );
+            }
+            now += secs(100);
+        }
+    }
+
+    #[test]
+    fn first_frame_establishes_session_and_resets_backoff_after_cap() {
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut connection = Connection::new();
+        let failed = Event::IceFailed {
+            local_v6: false,
+            remote_v6: false,
+        };
+        for _ in 0..5 {
+            connection.observe(failed, now);
+            assert!(matches!(
+                connection.manual_retry(),
+                RetryAction::Start { .. }
+            ));
+            now += secs(1);
+        }
+        connection.observe(failed, now);
+        assert_eq!(retrying(&connection).diagnostic.attempt, 6);
+        assert_eq!(retrying(&connection).delay, secs(30));
+
+        let frame_at = now + secs(1);
+        connection.observe(Event::FirstFrame, frame_at);
+        assert_eq!(connection.state(), &State::Established);
+        assert_eq!(connection.diagnostic(), None);
+        assert_eq!(connection.poll(frame_at + secs(60)), RetryAction::None);
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+
+        let later = frame_at + secs(60);
+        connection.observe(failed, later);
+        let retry = retrying(&connection);
+        assert_eq!(retry.diagnostic.kind, FailureKind::Reconnection);
+        assert_eq!(retry.diagnostic.attempt, 1);
+        assert_eq!(retry.delay, secs(2));
+        assert_eq!(retry.next_at, later + secs(2));
+
+        connection.observe(Event::FirstFrame, later + secs(1));
+        assert_eq!(connection.state(), &State::Established);
+    }
+
+    #[test]
+    fn waiting_without_transmitter_has_no_error_or_attempt_consumption() {
+        let t0 = Instant::now();
+        let mut connection = Connection::new();
+        connection.observe(Event::NoTransmitter, t0);
+        assert_eq!(connection.state(), &State::NoTransmitter);
+        assert_eq!(connection.diagnostic(), None);
+        assert_eq!(connection.poll(t0 + secs(30)), RetryAction::None);
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+
+        let failed = Event::IceFailed {
+            local_v6: false,
+            remote_v6: false,
+        };
+        connection.observe(failed, t0 + secs(30));
+        assert_eq!(retrying(&connection).diagnostic.kind, FailureKind::Initial);
+        assert_eq!(retrying(&connection).diagnostic.attempt, 1);
+        assert_eq!(retrying(&connection).delay, secs(2));
+
+        // Waiting after a failure mid-retry clears the error without consuming a new attempt.
+        assert_eq!(connection.manual_retry(), RetryAction::Start { attempt: 2 });
+        connection.observe(Event::NoTransmitter, t0 + secs(31));
+        assert_eq!(connection.state(), &State::NoTransmitter);
+        assert_eq!(connection.diagnostic(), None);
+        assert_eq!(connection.poll(t0 + secs(100)), RetryAction::None);
+        connection.observe(failed, t0 + secs(100));
+        assert_eq!(retrying(&connection).diagnostic.attempt, 2);
+        assert_eq!(retrying(&connection).delay, secs(4));
+    }
+
+    #[test]
+    fn errors_before_authenticated_sdp_are_not_ice_failures() {
+        let t0 = Instant::now();
+        let mut connection = Connection::new();
+        connection.observe(Event::BeforeSdp, t0);
+        assert_eq!(connection.state(), &State::BeforeSdp);
+        assert_eq!(connection.diagnostic(), None);
+        assert_eq!(connection.poll(t0 + secs(60)), RetryAction::None);
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+
+        let failed = Event::IceFailed {
+            local_v6: true,
+            remote_v6: false,
+        };
+        connection.observe(failed, t0 + secs(1));
+        let retry = retrying(&connection);
+        assert_eq!(retry.diagnostic.kind, FailureKind::Initial);
+        assert_eq!(retry.diagnostic.attempt, 1);
+        assert!(
+            retry
+                .diagnostic
+                .reason
+                .contains("Quem transmite está sem IPv6")
+        );
+
+        // A pre-SDP error between retries also does not consume an attempt.
+        assert_eq!(connection.manual_retry(), RetryAction::Start { attempt: 2 });
+        connection.observe(Event::BeforeSdp, t0 + secs(2));
+        assert_eq!(connection.state(), &State::BeforeSdp);
+        assert_eq!(connection.diagnostic(), None);
+        connection.observe(failed, t0 + secs(3));
+        assert_eq!(retrying(&connection).diagnostic.attempt, 2);
+
+        // After the first frame, a pre-SDP error is still not ICE; next ICE failure is reconnection.
+        connection.observe(Event::FirstFrame, t0 + secs(4));
+        connection.observe(Event::BeforeSdp, t0 + secs(5));
+        assert_eq!(connection.state(), &State::BeforeSdp);
+        assert_eq!(connection.diagnostic(), None);
+        connection.observe(failed, t0 + secs(6));
+        let retry = retrying(&connection);
+        assert_eq!(retry.diagnostic.kind, FailureKind::Reconnection);
+        assert_eq!(retry.diagnostic.attempt, 1);
+    }
+
+    #[test]
+    fn ice_code_is_stable_and_reason_covers_ipv6_combinations() {
+        let t0 = Instant::now();
+        let cases = [
+            (true, true, "firewall"),
+            (false, true, "Seu PC/roteador está sem IPv6"),
+            (true, false, "Quem transmite está sem IPv6"),
+            (false, false, "Nenhum dos dois lados tem IPv6"),
+        ];
+        for (local_v6, remote_v6, needle) in cases {
+            let mut connection = Connection::new();
+            connection.observe(
+                Event::IceFailed {
+                    local_v6,
+                    remote_v6,
+                },
+                t0,
+            );
+            let retry = retrying(&connection);
+            assert_eq!(retry.diagnostic.code, IceCode::Timeout);
+            assert_eq!(retry.diagnostic.code.as_str(), "ICE-TIMEOUT");
+            assert!(
+                retry.diagnostic.reason.contains(needle),
+                "reason {:?} missing {needle:?}",
+                retry.diagnostic.reason
+            );
+        }
+    }
+}

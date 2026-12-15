@@ -1,6 +1,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
+#[allow(dead_code)]
+mod conexao;
 mod config;
 mod loadgen;
 mod media;
