@@ -25,5 +25,5 @@ Próxima tarefa: Conferir 1.2 e a correção da 1.4, revisar código 1.2–1.4 c
 - As duas rodadas de revisão da 1.1 foram tratadas. Não solicitar terceira rodada para a 1.1.
 
 ## Workers em andamento (dispatch: tarefa)
-- 1.2 Pi ctx_382ec05b99a6 / task_643f5c3c2a32, etapa4-1-2. Reserva ConnectMQ. Após 31 min sem sinal, solicitado andamento e conclusão (msg_dd257804448b).
+- 1.2 Pi ctx_382ec05b99a6 / task_643f5c3c2a32, etapa4-1-2. Worker respondeu que a implementação está pronta e corrige o teste novo que esperava oferta na reserva antes do gatilho. Sem bloqueio externo. Aguarda just verify, just clippy-windows e worker_done.
 - 1.4 correção Pi ctx_17d18170c6a3 / task_5937d3b6e2d6, etapa4-1-4 existente. Distinguir timeout ICE de vídeo travado e validar política do caminho de produção.
