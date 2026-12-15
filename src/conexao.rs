@@ -103,6 +103,10 @@ pub(crate) struct Connection {
     established: bool,
     /// Failed attempts in the current streak; reset by `FirstFrame`.
     failures: u64,
+    /// Last ICE failure diagnostic, preserved while the next attempt is
+    /// `Trying` until a first frame, absence of transmitter or pre-SDP
+    /// transition clears it.
+    last_diagnostic: Option<Diagnostic>,
 }
 
 impl Default for Connection {
@@ -118,6 +122,7 @@ impl Connection {
             state: State::Trying { attempt: 1 },
             established: false,
             failures: 0,
+            last_diagnostic: None,
         }
     }
 
@@ -125,23 +130,33 @@ impl Connection {
         &self.state
     }
 
-    #[allow(dead_code)] // Pure API used by tests and state inspection.
+    /// Last ICE failure diagnostic. While `Retrying` it belongs to the
+    /// scheduled retry; while `Trying` it is the failed attempt that started
+    /// this active attempt, kept visible until `FirstFrame` (session reset),
+    /// `NoTransmitter` (absence clears the error) or a pre-SDP transition.
     pub(crate) fn diagnostic(&self) -> Option<&Diagnostic> {
         match &self.state {
             State::Retrying(retry) => Some(&retry.diagnostic),
-            _ => None,
+            _ => self.last_diagnostic.as_ref(),
         }
     }
 
     /// Applies an observed event at `now`.
     pub(crate) fn observe(&mut self, event: Event, now: Instant) {
         match event {
-            Event::NoTransmitter => self.state = State::NoTransmitter,
-            Event::BeforeSdp => self.state = State::BeforeSdp,
+            Event::NoTransmitter => {
+                self.state = State::NoTransmitter;
+                self.last_diagnostic = None;
+            }
+            Event::BeforeSdp => {
+                self.state = State::BeforeSdp;
+                self.last_diagnostic = None;
+            }
             Event::FirstFrame => {
                 self.established = true;
                 self.failures = 0;
                 self.state = State::Established;
+                self.last_diagnostic = None;
             }
             Event::IceFailed {
                 local_v6,
@@ -159,6 +174,7 @@ impl Connection {
                     attempt: self.failures,
                 };
                 let delay = retry_delay(self.failures);
+                self.last_diagnostic = Some(diagnostic.clone());
                 self.state = State::Retrying(ScheduledRetry {
                     diagnostic,
                     delay,
@@ -566,6 +582,65 @@ mod tests {
             }
         }
         assert!(ice_reason(true, true).contains("candidatos IPv6 nos dois lados"));
+    }
+
+    #[test]
+    fn diagnostic_persists_while_next_attempt_is_trying_until_frame_or_absence() {
+        let t0 = Instant::now();
+        let failed = Event::IceFailed {
+            local_v6: false,
+            remote_v6: false,
+        };
+        let mut connection = Connection::new();
+        connection.observe(failed, t0);
+        assert_eq!(retrying(&connection).diagnostic.attempt, 1);
+        // Automatic retry: the failed diagnostic and its attempt stay
+        // visible during the new active attempt, with no manual retry.
+        assert_eq!(
+            connection.poll(t0 + secs(2)),
+            RetryAction::Start { attempt: 2 }
+        );
+        assert_eq!(connection.state(), &State::Trying { attempt: 2 });
+        let diag = connection.diagnostic().expect("diagnostic during Trying");
+        assert_eq!(diag.kind, FailureKind::Initial);
+        assert_eq!(diag.code, IceCode::Timeout);
+        assert_eq!(diag.attempt, 1);
+        assert!(diag.reason.contains("CGNAT"));
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+        assert_eq!(connection.poll(t0 + secs(100)), RetryAction::None);
+        assert_eq!(connection.begin_attempt(), RetryAction::None);
+        assert_eq!(connection.state(), &State::Trying { attempt: 2 });
+        assert_eq!(connection.diagnostic().map(|d| d.attempt), Some(1));
+
+        // A second failure replaces the diagnostic and schedules 4s; manual
+        // retry brings the state to Trying 3 while keeping the failed attempt 2.
+        connection.observe(failed, t0 + secs(100));
+        assert_eq!(retrying(&connection).diagnostic.attempt, 2);
+        assert_eq!(connection.manual_retry(), RetryAction::Start { attempt: 3 });
+        assert_eq!(connection.state(), &State::Trying { attempt: 3 });
+        assert_eq!(connection.diagnostic().map(|d| d.attempt), Some(2));
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+
+        // First frame resets the diagnostics and the backoff streak.
+        connection.observe(Event::FirstFrame, t0 + secs(101));
+        assert_eq!(connection.state(), &State::Established);
+        assert_eq!(connection.diagnostic(), None);
+
+        // After a reconnection failure, absence of transmitter clears the
+        // preserved diagnostic instead of keeping a stale ICE error.
+        connection.observe(failed, t0 + secs(200));
+        assert_eq!(
+            retrying(&connection).diagnostic.kind,
+            FailureKind::Reconnection
+        );
+        assert_eq!(connection.manual_retry(), RetryAction::Start { attempt: 2 });
+        assert_eq!(
+            connection.diagnostic().map(|d| d.kind),
+            Some(FailureKind::Reconnection)
+        );
+        connection.observe(Event::NoTransmitter, t0 + secs(201));
+        assert_eq!(connection.state(), &State::NoTransmitter);
+        assert_eq!(connection.diagnostic(), None);
     }
 
     #[test]

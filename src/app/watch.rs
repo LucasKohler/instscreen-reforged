@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use super::theme::*;
 use super::widgets::*;
 use super::{App, Stream, Tab};
-use crate::viewer::{OriginTarget, Phase, TrackKind, Watch};
+use crate::conexao::{Diagnostic, State as ConnectionState};
+use crate::viewer::{ConnectionStatus, OriginTarget, Phase, TrackKind, Watch};
 
 /// Canonical `instscreen://sala/<room>#t=<token>` form of a pasted
 /// Internet link (the link discovered-origin watches reconnect
@@ -22,6 +23,84 @@ fn canonical_room_link(link: &str) -> Option<String> {
             Some(format!("instscreen://sala/{room}#t={token}"))
         }
         _ => None,
+    }
+}
+
+/// UI copy for a connecting cell that either has a pending retry or is
+/// already running the next attempt while preserving the failed diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectingNotice {
+    pub(crate) full_summary: String,
+    pub(crate) compact_summary: String,
+    pub(crate) reason: Option<String>,
+    pub(crate) can_retry: bool,
+    pub(crate) active_attempt: Option<u64>,
+}
+
+/// Derives the visible notice from ONE connection snapshot. A manual retry is
+/// offered only while `Retrying` is pending; during `Trying` the failed
+/// attempt/diagnostic remain visible and the active attempt is announced
+/// without repeating the button.
+pub(crate) fn connecting_notice(status: &ConnectionStatus) -> Option<ConnectingNotice> {
+    let diag: &Diagnostic = status.diagnostic.as_ref()?;
+    match &status.state {
+        ConnectionState::Retrying(retry) => Some(ConnectingNotice {
+            full_summary: format!(
+                "{} · tentativa {} · {}s",
+                diag.code.as_str(),
+                diag.attempt,
+                retry.delay.as_secs()
+            ),
+            compact_summary: format!(
+                "{} · t{} · {}s",
+                diag.code.as_str(),
+                diag.attempt,
+                retry.delay.as_secs()
+            ),
+            reason: Some(diag.reason.to_string()),
+            can_retry: true,
+            active_attempt: None,
+        }),
+        ConnectionState::Trying { attempt } => Some(ConnectingNotice {
+            full_summary: format!(
+                "{} · tentativa {} falhou · tentativa {} em andamento",
+                diag.code.as_str(),
+                diag.attempt,
+                attempt
+            ),
+            compact_summary: format!(
+                "{} · t{} falhou · t{} ativa",
+                diag.code.as_str(),
+                diag.attempt,
+                attempt
+            ),
+            reason: Some(diag.reason.to_string()),
+            can_retry: false,
+            active_attempt: Some(*attempt),
+        }),
+        _ => None,
+    }
+}
+
+/// Accessible hover/assistive text for the compact notice: keeps the full
+/// reason available even when the cell only has room for the short line.
+pub(crate) fn connecting_tooltip(notice: &ConnectingNotice) -> String {
+    let mut text = notice.full_summary.clone();
+    if let Some(attempt) = notice.active_attempt {
+        text.push_str(&format!("\nTentativa {attempt} em andamento"));
+    }
+    if let Some(reason) = &notice.reason {
+        text.push('\n');
+        text.push_str(reason);
+    }
+    text
+}
+
+pub(crate) fn retry_action_label(compact: bool) -> &'static str {
+    if compact {
+        "\u{E72C}  Tentar"
+    } else {
+        "\u{E72C}  Tentar de novo"
     }
 }
 
@@ -897,7 +976,8 @@ impl App {
         }
         // One state capture supplies both the diagnostic and the retry delay,
         // so a deadline transition cannot pair values from two different reads.
-        let connection = self.focused().map(|s| s.watch.connection_state());
+        let connection = self.focused().map(|s| s.watch.connection_status());
+        let connecting_notice = connection.as_ref().and_then(connecting_notice);
         // An empty "monitor" in the middle; the form (or the spinner) sits inside it.
         let area = ui.available_rect_before_wrap().shrink(24.0);
         let w = area.width().min(820.0);
@@ -938,28 +1018,18 @@ impl App {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| {
                 if let Some(Phase::Connecting(msg)) = &phase {
-                    let retry = match &connection {
-                        Some(crate::conexao::State::Retrying(retry)) => Some(retry),
-                        _ => None,
-                    };
                     ui.vertical_centered(|ui| {
                         ui.add(egui::Spinner::new().size(34.0).color(acc()));
                         ui.add_space(6.0);
                         ui.label(dt(msg, 19.0));
-                        if let Some(retry) = retry {
-                            let diag = &retry.diagnostic;
-                            ui.label(muted(
-                                format!(
-                                    "{} · tentativa {} · {}s",
-                                    diag.code.as_str(),
-                                    diag.attempt,
-                                    retry.delay.as_secs()
-                                ),
-                                12.5,
-                            ));
-                            ui.label(muted(diag.reason, 12.5));
+                        if let Some(notice) = &connecting_notice {
+                            ui.label(muted(&notice.full_summary, 12.5));
+                            if let Some(reason) = &notice.reason {
+                                ui.label(muted(reason, 12.5));
+                            }
                             ui.add_space(4.0);
-                            if ghost(ui, "Tentar de novo", 32.0).clicked()
+                            if notice.can_retry
+                                && ghost(ui, retry_action_label(false), 32.0).clicked()
                                 && let Some(s) = self.focused()
                             {
                                 s.watch.retry_now();
@@ -1691,7 +1761,8 @@ impl App {
         let count = self.watches.len();
         let phase = s.watch.phase();
         // Diagnostic and retry delay come from the same state capture.
-        let connection = s.watch.connection_state();
+        let connection = s.watch.connection_status();
+        let connecting_notice = connecting_notice(&connection);
         // Per-track stats, with the aggregate route/latency/budget
         // fields the watch mirrors onto its aggregate snapshot.
         let agg = s.watch.stats.lock().unwrap().clone();
@@ -1755,10 +1826,6 @@ impl App {
             Phase::Connecting(msg) => {
                 let compact = mode == CellMode::Strip || rect.height() < 160.0;
                 let inner = rect.shrink(if compact { 8.0 } else { 18.0 });
-                let retry = match &connection {
-                    crate::conexao::State::Retrying(retry) => Some(retry),
-                    _ => None,
-                };
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.vertical_centered(|ui| {
                         let pad =
@@ -1778,40 +1845,48 @@ impl App {
                             )
                             .truncate(),
                         );
-                        if let Some(retry) = retry {
-                            let diag = &retry.diagnostic;
-                            if !compact {
+                        if let Some(notice) = &connecting_notice {
+                            if compact {
+                                let tooltip = connecting_tooltip(notice);
+                                ui.add_space(2.0);
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&notice.compact_summary)
+                                                .size(10.5)
+                                                .color(tx()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(tooltip.clone());
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Label,
+                                        true,
+                                        tooltip.clone(),
+                                    )
+                                });
+                            } else {
                                 ui.add_space(2.0);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!(
-                                            "{} · tentativa {} · {}s",
-                                            diag.code.as_str(),
-                                            diag.attempt,
-                                            retry.delay.as_secs()
-                                        ))
-                                        .size(11.5)
-                                        .color(tx()),
+                                        RichText::new(&notice.full_summary).size(11.5).color(tx()),
                                     )
                                     .truncate(),
                                 );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(diag.reason).size(11.0).color(mut_()),
-                                    )
-                                    .wrap(),
-                                );
+                                if let Some(reason) = &notice.reason {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(reason).size(11.0).color(mut_()),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                             }
-                            if ghost(
-                                ui,
-                                if compact {
-                                    "\u{E72C}"
-                                } else {
-                                    "\u{E72C}  Tentar de novo"
-                                },
-                                28.0,
-                            )
-                            .clicked()
+                            if notice.can_retry
+                                && ghost(ui, retry_action_label(compact), 28.0)
+                                    .on_hover_text("Tentar de novo agora")
+                                    .clicked()
                             {
                                 actions.push(StreamAction::ManualRetry(i));
                             }
@@ -2499,12 +2574,91 @@ impl App {
 mod tests {
     use super::{
         BudgetFocusPublish, CellMode, SenderFocusAsk, budget_focus_publish, cell_interaction_id,
-        compute_grid, focus_layout_plan, grid_cell_rect, sender_focus_plan,
-        webcam_only_focus_correction, webcam_only_mutes_others,
+        compute_grid, connecting_notice, connecting_tooltip, focus_layout_plan, grid_cell_rect,
+        retry_action_label, sender_focus_plan, webcam_only_focus_correction,
+        webcam_only_mutes_others,
+    };
+    use crate::conexao::{
+        Diagnostic, FailureKind, IceCode, ScheduledRetry, State as ConnectionState,
     };
     use crate::media::encoder::Layer;
-    use crate::viewer::TrackKind;
+    use crate::viewer::{ConnectionStatus, TrackKind};
     use eframe::egui::{Rect, pos2, vec2};
+    use std::time::{Duration, Instant};
+
+    fn diagnostic_1_4(attempt: u64) -> Diagnostic {
+        Diagnostic {
+            kind: FailureKind::Initial,
+            code: IceCode::Timeout,
+            reason: "Nenhum dos dois lados tem IPv6; NAT restritivo ou firewall bloqueou a conexão direta (CGNAT).",
+            attempt,
+        }
+    }
+
+    #[test]
+    fn compact_and_full_notices_expose_diagnostic_and_single_retry_action() {
+        let diag = diagnostic_1_4(1);
+        let retrying = ConnectionStatus {
+            state: ConnectionState::Retrying(ScheduledRetry {
+                diagnostic: diag.clone(),
+                delay: Duration::from_secs(2),
+                next_at: Instant::now() + Duration::from_secs(2),
+            }),
+            diagnostic: Some(diag.clone()),
+        };
+        let notice = connecting_notice(&retrying).expect("retrying notice");
+        assert!(notice.can_retry);
+        assert_eq!(notice.active_attempt, None);
+        assert!(notice.full_summary.contains("ICE-TIMEOUT"));
+        assert!(notice.full_summary.contains("tentativa 1"));
+        assert!(notice.full_summary.contains("2s"));
+        assert!(notice.compact_summary.contains("ICE-TIMEOUT"));
+        assert!(notice.compact_summary.contains("t1"));
+        assert!(notice.compact_summary.contains("2s"));
+        let tooltip = connecting_tooltip(&notice);
+        assert!(tooltip.contains("ICE-TIMEOUT"));
+        assert!(tooltip.contains(diag.reason));
+        let compact_label = retry_action_label(true);
+        assert!(
+            compact_label.contains("Tentar"),
+            "compact action is labelled"
+        );
+        assert_ne!(compact_label.trim(), "\u{E72C}");
+        assert!(retry_action_label(false).contains("Tentar de novo"));
+
+        // New attempt in progress: failed diagnostic/attempt stay visible,
+        // the active attempt is announced, and the retry button disappears.
+        let trying = ConnectionStatus {
+            state: ConnectionState::Trying { attempt: 2 },
+            diagnostic: Some(diag.clone()),
+        };
+        let notice = connecting_notice(&trying).expect("trying notice");
+        assert!(!notice.can_retry);
+        assert_eq!(notice.active_attempt, Some(2));
+        assert!(notice.full_summary.contains("ICE-TIMEOUT"));
+        assert!(notice.full_summary.contains("tentativa 1 falhou"));
+        assert!(notice.full_summary.contains("tentativa 2 em andamento"));
+        assert!(notice.compact_summary.contains("ICE-TIMEOUT"));
+        assert!(notice.compact_summary.contains("t1 falhou"));
+        assert!(notice.compact_summary.contains("t2 ativa"));
+        assert_eq!(notice.reason.as_deref(), Some(diag.reason));
+        let tooltip = connecting_tooltip(&notice);
+        assert!(tooltip.contains(diag.reason));
+        assert!(tooltip.contains("Tentativa 2 em andamento"));
+
+        // First frame / absence / pre-SDP clear the diagnostic: no notice and
+        // no retry action.
+        let cleared = ConnectionStatus {
+            state: ConnectionState::Trying { attempt: 2 },
+            diagnostic: None,
+        };
+        assert_eq!(connecting_notice(&cleared), None);
+        let absent = ConnectionStatus {
+            state: ConnectionState::NoTransmitter,
+            diagnostic: None,
+        };
+        assert_eq!(connecting_notice(&absent), None);
+    }
 
     #[test]
     fn multi_screen_grid_layout() {
