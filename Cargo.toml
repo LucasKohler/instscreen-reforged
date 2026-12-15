@@ -6,10 +6,12 @@ edition = "2024"
 [dependencies]
 aes-gcm = "0.11.1"
 anyhow = "1"
+chunked_transfer = "1.5.0"
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard", "wayland", "x11"] }
 if-addrs = "0.15.0"
 native-tls = "0.2.18"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "sha256", "std"] }
+quick-xml = "0.41.0"
 rand = "0.10.4"
 rusty-opus = "1.2.1"
 serde = { version = "1.0.229", features = ["derive"] }

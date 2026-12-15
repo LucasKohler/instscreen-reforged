@@ -7,9 +7,14 @@
 //! and keeps both Windows and Linux builds on the same dependency graph.
 
 use anyhow::{Context, Result, bail};
-use std::io::{ErrorKind, Read, Write};
+use chunked_transfer::Decoder as ChunkedDecoder;
+use quick_xml::Reader as XmlReader;
+use quick_xml::events::Event as XmlEvent;
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
+};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -21,10 +26,21 @@ const BYTES: usize = 8 * 1024 * 1024;
 /// the mapping, and explicitly removed when the guard is dropped (close, error or cancellation).
 pub(crate) const MAPPING_LEASE: Duration = Duration::from_secs(3600);
 /// Total budget for router discovery + mapping on one socket. The STUN fallback has its own
-/// bounded budget and only runs when no valid mapping was obtained.
-pub(crate) const MAPPING_TIMEOUT: Duration = Duration::from_millis(900);
-/// Longest a single UDP protocol reply (NAT-PMP/PCP) or SSDP/HTTP step may wait.
+/// bounded budget and only runs when no valid mapping was obtained. This explicit
+/// deadline covers the fast NAT-PMP/PCP probes, the full SSDP MX window and the
+/// separate HTTP control budget even when the gateway never answers.
+pub(crate) const MAPPING_TIMEOUT: Duration = Duration::from_millis(3500);
+/// Longest a single UDP protocol reply (NAT-PMP/PCP) or SOAP step may wait.
 const PROTOCOL_STEP_TIMEOUT: Duration = Duration::from_millis(250);
+/// SSDP M-SEARCH advertises `MX: 1`, so discovery must allow at least one full second
+/// after the quick NAT-PMP/PCP probes.
+const SSDP_WINDOW: Duration = Duration::from_secs(1);
+/// Separate budget reserved for UPnP description/SOAP HTTP control exchanges.
+const UPNP_HTTP_BUDGET: Duration = Duration::from_secs(2);
+/// Minimum delay between PCP retries/renewals (RFC 6887).
+const PCP_MIN_RETRY: Duration = Duration::from_secs(4);
+/// At most one initial external port plus three alternatives on UPnP error 718.
+const MAX_UPNP_PORT_ATTEMPTS: u16 = 4;
 const RELEASE_TIMEOUT: Duration = Duration::from_millis(180);
 const MAX_HTTP_BYTES: usize = 256 * 1024;
 const NAT_PMP_PORT: u16 = 5351;
@@ -76,6 +92,11 @@ pub(crate) trait MappingBackend: Send + Sync {
     fn renew(&self) -> bool;
     /// Remove/release the mapping. Best effort and bounded.
     fn release(&self);
+    /// Delay before the next renewal attempt. `None` stops renewing permanently
+    /// (for example after the granted endpoint changed and the lease was cleaned).
+    fn renewal_delay(&self, fallback: Duration) -> Option<Duration> {
+        Some(fallback)
+    }
 }
 
 /// RAII owner of a port mapping. Keeps the mapping alive (renewal thread) while the ICE session
@@ -107,18 +128,22 @@ impl PortMappingGuard {
             .checked_div(2)
             .unwrap_or(lease)
             .max(Duration::from_millis(50));
+        let initial_wait = backend.renewal_delay(interval).unwrap_or(interval);
         let thread_backend = backend.clone();
         let thread_stop = stop.clone();
         let handle = std::thread::Builder::new()
             .name("instscreen-portmap".into())
             .spawn(move || {
                 let (lock, cv) = &*thread_stop;
-                let mut stopped = match lock.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
-                let mut wait = interval;
-                while !*stopped {
+                let mut wait = initial_wait.max(Duration::from_millis(1));
+                loop {
+                    let mut stopped = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    if *stopped {
+                        break;
+                    }
                     let (next, _) = match cv.wait_timeout(stopped, wait) {
                         Ok(v) => v,
                         Err(_) => return,
@@ -129,17 +154,18 @@ impl PortMappingGuard {
                     }
                     drop(stopped);
                     let renewed = thread_backend.renew();
-                    wait = if renewed {
-                        interval
+                    let next_delay = if renewed {
+                        thread_backend.renewal_delay(interval)
                     } else {
-                        interval
+                        let backoff = wait
                             .min(Duration::from_secs(30))
-                            .max(Duration::from_millis(100))
+                            .max(Duration::from_millis(100));
+                        thread_backend.renewal_delay(backoff)
                     };
-                    stopped = match lock.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
+                    let Some(next_delay) = next_delay else {
+                        break;
                     };
+                    wait = next_delay.max(Duration::from_millis(1));
                 }
             })
             .ok();
@@ -189,26 +215,52 @@ pub(crate) fn map_udp_port(local: SocketAddr, timeout: Duration) -> Option<PortM
     map_udp_port_via_gateway(local, gateway, timeout)
 }
 
-/// Tries NAT-PMP, PCP and UPnP-IGD in that order, each inside the shared time budget.
+fn is_transient_socket_error(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            | ErrorKind::Interrupted
+            | ErrorKind::ConnectionReset
+    )
+}
+
+fn lease_renewal_interval(lifetime_secs: u32) -> Duration {
+    let lifetime = Duration::from_secs(u64::from(lifetime_secs.max(1)));
+    lifetime
+        .checked_div(2)
+        .unwrap_or(lifetime)
+        .max(Duration::from_millis(50))
+}
+
+fn pcp_renewal_interval(lifetime_secs: u32) -> Duration {
+    lease_renewal_interval(lifetime_secs).max(PCP_MIN_RETRY)
+}
+
+/// Tries NAT-PMP, PCP and UPnP-IGD sequentially inside one explicit deadline.
+/// The quick NAT-PMP/PCP probes never compete for the same lease; UPnP gets a
+/// full SSDP MX window plus separate HTTP control time from the remaining budget.
 fn map_udp_port_via_gateway(
     local: SocketAddr,
     gateway: Ipv4Addr,
     timeout: Duration,
 ) -> Option<PortMappingGuard> {
-    let start = Instant::now();
-    let remaining = |start: Instant| timeout.saturating_sub(start.elapsed());
+    let deadline = Instant::now() + timeout;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
     let pmp_gateway = SocketAddr::new(IpAddr::V4(gateway), NAT_PMP_PORT);
-    let step = PROTOCOL_STEP_TIMEOUT.min(timeout);
-    if let Some(g) = nat_pmp_map(local, pmp_gateway, step) {
-        return Some(g);
-    }
-    let rem = remaining(start);
-    if !rem.is_zero()
-        && let Some(g) = pcp_map(local, pmp_gateway, PROTOCOL_STEP_TIMEOUT.min(rem))
+    let pmp_timeout = PROTOCOL_STEP_TIMEOUT.min(remaining());
+    if !pmp_timeout.is_zero()
+        && let Some(g) = nat_pmp_map(local, pmp_gateway, pmp_timeout)
     {
         return Some(g);
     }
-    let rem = remaining(start);
+    let pcp_timeout = PROTOCOL_STEP_TIMEOUT.min(remaining());
+    if !pcp_timeout.is_zero()
+        && let Some(g) = pcp_map(local, pmp_gateway, pcp_timeout)
+    {
+        return Some(g);
+    }
+    let rem = remaining();
     if rem.is_zero() {
         return None;
     }
@@ -297,6 +349,8 @@ struct NatPmpBackend {
     gateway: SocketAddr,
     external_port: AtomicU16,
     timeout: Duration,
+    stopped: AtomicBool,
+    next_delay_ms: AtomicU64,
 }
 
 impl NatPmpBackend {
@@ -318,21 +372,33 @@ impl NatPmpBackend {
                     }
                     return Some(buf[..n].to_vec());
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue;
-                }
+                Err(e) if is_transient_socket_error(e.kind()) => continue,
                 Err(_) => break,
             }
         }
         None
     }
 
+    fn note_success(&self, lifetime_secs: u32) {
+        let delay = lease_renewal_interval(lifetime_secs);
+        self.next_delay_ms
+            .store(delay.as_millis().min(u128::from(u64::MAX)) as u64, Relaxed);
+    }
+
+    fn note_failure(&self) {
+        self.next_delay_ms.store(0, Relaxed);
+    }
+
+    fn cleanup_and_stop(&self) {
+        if !self.stopped.swap(true, AcqRel) {
+            self.delete_mapping();
+        }
+    }
+
     fn send_map(&self, external_port: u16, lifetime_secs: u32) -> bool {
+        if self.stopped.load(Acquire) {
+            return false;
+        }
         let mut req = [0u8; 12];
         req[1] = 1; // UDP mapping opcode
         let internal = self.local.port();
@@ -340,37 +406,45 @@ impl NatPmpBackend {
         req[6..8].copy_from_slice(&external_port.to_be_bytes());
         req[8..12].copy_from_slice(&lifetime_secs.to_be_bytes());
         let Some(resp) = self.exchange(&req, self.timeout) else {
+            self.note_failure();
             return false;
         };
         if resp.len() < 16 || resp[0] != 0 || resp[1] != 129 {
+            self.note_failure();
             return false;
         }
         let result = u16::from_be_bytes([resp[2], resp[3]]);
         if result != 0 {
+            self.note_failure();
             return false;
         }
         let internal_resp = u16::from_be_bytes([resp[8], resp[9]]);
         let external_resp = u16::from_be_bytes([resp[10], resp[11]]);
         let lifetime_resp = u32::from_be_bytes([resp[12], resp[13], resp[14], resp[15]]);
-        if internal_resp != internal || lifetime_resp == 0 {
+        if internal_resp != internal {
+            self.note_failure();
             return false;
         }
-        if external_resp != external_port {
-            // The router granted a different endpoint; release that new lease
-            // explicitly instead of losing the only reference to it.
-            self.delete_port(external_resp);
+        if external_resp != external_port || lifetime_resp == 0 {
+            // The granted endpoint changed (the SDP is now stale) or the
+            // router dropped the lease. Clean our mapping once and stop
+            // renewing instead of recreating it in a loop.
+            self.cleanup_and_stop();
             return false;
         }
+        self.note_success(lifetime_resp);
         true
     }
 
-    fn delete_port(&self, external_port: u16) {
+    fn delete_mapping(&self) {
         let mut req = [0u8; 12];
         req[1] = 1;
         let internal = self.local.port();
         req[4..6].copy_from_slice(&internal.to_be_bytes());
-        req[6..8].copy_from_slice(&external_port.to_be_bytes());
-        // lifetime remains 0: delete mapping.
+        // RFC 6886 §3.4: external port 0 and lifetime 0 delete the mapping
+        // for this internal port/protocol while keeping the internal port.
+        req[6..8].copy_from_slice(&0u16.to_be_bytes());
+        req[8..12].copy_from_slice(&0u32.to_be_bytes());
         let _ = self.exchange(&req, self.timeout.min(RELEASE_TIMEOUT));
     }
 }
@@ -384,7 +458,21 @@ impl MappingBackend for NatPmpBackend {
     }
 
     fn release(&self) {
-        self.delete_port(self.external_port.load(Relaxed));
+        if !self.stopped.swap(true, AcqRel) {
+            self.delete_mapping();
+        }
+    }
+
+    fn renewal_delay(&self, fallback: Duration) -> Option<Duration> {
+        if self.stopped.load(Acquire) {
+            return None;
+        }
+        let ms = self.next_delay_ms.load(Relaxed);
+        if ms > 0 {
+            Some(Duration::from_millis(ms))
+        } else {
+            Some(fallback)
+        }
     }
 }
 
@@ -412,14 +500,7 @@ fn nat_pmp_external_ip(
                 return None;
             }
             Ok(_) => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
-                ) =>
-            {
-                continue;
-            }
+            Err(e) if is_transient_socket_error(e.kind()) => continue,
             Err(_) => break,
         }
     }
@@ -465,18 +546,15 @@ pub(crate) fn nat_pmp_map(
                         mapped = Some((external, lifetime));
                         break;
                     }
+                    let mut del = [0u8; 12];
+                    del[1] = 1;
+                    del[4..6].copy_from_slice(&local.port().to_be_bytes());
+                    let _ = sock.send_to(&del, gateway);
                     return None;
                 }
             }
             Ok(_) => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
-                ) =>
-            {
-                continue;
-            }
+            Err(e) if is_transient_socket_error(e.kind()) => continue,
             Err(_) => break,
         }
     }
@@ -486,6 +564,12 @@ pub(crate) fn nat_pmp_map(
         gateway,
         external_port: AtomicU16::new(external_port),
         timeout: timeout.min(PROTOCOL_STEP_TIMEOUT),
+        stopped: AtomicBool::new(false),
+        next_delay_ms: AtomicU64::new(
+            lease_renewal_interval(lifetime_secs)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64,
+        ),
     });
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -521,20 +605,20 @@ fn decode_pcp_ip(bytes: &[u8]) -> Option<IpAddr> {
         return None;
     }
     if bytes[..10].iter().all(|b| *b == 0) && bytes[10] == 0xff && bytes[11] == 0xff {
-        return Some(IpAddr::V4(Ipv4Addr::new(
-            bytes[12], bytes[13], bytes[14], bytes[15],
-        )));
+        let ip = Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]);
+        return (!ip.is_unspecified()).then_some(IpAddr::V4(ip));
     }
     let octets: [u8; 16] = bytes[..16].try_into().ok()?;
     let ip = Ipv6Addr::from(octets);
     (!ip.is_unspecified()).then_some(IpAddr::V6(ip))
 }
 
-fn pcp_map_packet(
+fn pcp_map_packet_full(
     local_ip: Ipv4Addr,
     nonce: &[u8; 12],
     internal_port: u16,
     external_port: u16,
+    suggested_external_ip: Option<Ipv4Addr>,
     lifetime_secs: u32,
 ) -> [u8; 60] {
     let mut p = [0u8; 60];
@@ -546,7 +630,28 @@ fn pcp_map_packet(
     p[36] = 17; // UDP
     p[40..42].copy_from_slice(&internal_port.to_be_bytes());
     p[42..44].copy_from_slice(&external_port.to_be_bytes());
+    if let Some(ip) = suggested_external_ip {
+        p[44..60].copy_from_slice(&ipv4_mapped_v6(ip));
+    }
     p
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn pcp_map_packet(
+    local_ip: Ipv4Addr,
+    nonce: &[u8; 12],
+    internal_port: u16,
+    external_port: u16,
+    lifetime_secs: u32,
+) -> [u8; 60] {
+    pcp_map_packet_full(
+        local_ip,
+        nonce,
+        internal_port,
+        external_port,
+        Some(Ipv4Addr::UNSPECIFIED),
+        lifetime_secs,
+    )
 }
 
 struct PcpResult {
@@ -572,7 +677,7 @@ fn parse_pcp_map_response(buf: &[u8], nonce: &[u8; 12], local_port: u16) -> Opti
     }
     let internal_port = u16::from_be_bytes([buf[40], buf[41]]);
     let external_port = u16::from_be_bytes([buf[42], buf[43]]);
-    if internal_port != local_port || external_port == 0 || lifetime_secs == 0 {
+    if internal_port != local_port || external_port == 0 {
         return None;
     }
     let external_ip = decode_pcp_ip(&buf[44..60])?;
@@ -590,41 +695,77 @@ struct PcpBackend {
     external_ip: IpAddr,
     external_port: AtomicU16,
     timeout: Duration,
+    stopped: AtomicBool,
+    next_delay_ms: AtomicU64,
 }
 
 impl PcpBackend {
+    fn note_success(&self, lifetime_secs: u32) {
+        let delay = pcp_renewal_interval(lifetime_secs);
+        self.next_delay_ms
+            .store(delay.as_millis().min(u128::from(u64::MAX)) as u64, Relaxed);
+    }
+
+    fn note_failure(&self) {
+        self.next_delay_ms.store(0, Relaxed);
+    }
+
+    fn cleanup_and_stop(&self) {
+        if !self.stopped.swap(true, AcqRel) {
+            self.delete_mapping();
+        }
+    }
+
     fn send_map(&self, lifetime_secs: u32) -> bool {
+        if self.stopped.load(Acquire) {
+            return false;
+        }
         let IpAddr::V4(local_ip) = self.local.ip() else {
+            self.note_failure();
+            return false;
+        };
+        let IpAddr::V4(external_ip) = self.external_ip else {
+            self.note_failure();
             return false;
         };
         let external_port = self.external_port.load(Relaxed);
-        let req = pcp_map_packet(
+        let req = pcp_map_packet_full(
             local_ip,
             &self.nonce,
             self.local.port(),
             external_port,
+            Some(external_ip),
             lifetime_secs,
         );
         let Some(resp) = pcp_exchange(self.local, self.gateway, &req, self.timeout) else {
+            self.note_failure();
             return false;
         };
         let Some(parsed) = parse_pcp_map_response(&resp, &self.nonce, self.local.port()) else {
+            self.note_failure();
             return false;
         };
-        if parsed.external_port != external_port || parsed.external_ip != self.external_ip {
-            // PCP granted a different endpoint; delete the new lease by its
-            // granted port instead of dropping the only reference to it.
-            self.delete_port(parsed.external_port);
+        let endpoint_matches = matches!(parsed.external_ip, IpAddr::V4(ip) if !ip.is_unspecified())
+            && parsed.external_ip == self.external_ip
+            && parsed.external_port == external_port
+            && parsed.lifetime_secs > 0;
+        if !endpoint_matches {
+            // The granted endpoint/family changed or the lease vanished, so
+            // the announced SDP is stale. Clean our mapping once and stop.
+            self.cleanup_and_stop();
             return false;
         }
+        self.note_success(parsed.lifetime_secs);
         true
     }
 
-    fn delete_port(&self, external_port: u16) {
+    fn delete_mapping(&self) {
         let IpAddr::V4(local_ip) = self.local.ip() else {
             return;
         };
-        let req = pcp_map_packet(local_ip, &self.nonce, self.local.port(), external_port, 0);
+        // RFC 6887 §15.1: delete sends lifetime 0 with all-zero external
+        // address and port, keeping internal port, protocol and nonce.
+        let req = pcp_map_packet_full(local_ip, &self.nonce, self.local.port(), 0, None, 0);
         let _ = pcp_exchange(
             self.local,
             self.gateway,
@@ -640,7 +781,22 @@ impl MappingBackend for PcpBackend {
     }
 
     fn release(&self) {
-        self.delete_port(self.external_port.load(Relaxed));
+        if !self.stopped.swap(true, AcqRel) {
+            self.delete_mapping();
+        }
+    }
+
+    fn renewal_delay(&self, fallback: Duration) -> Option<Duration> {
+        if self.stopped.load(Acquire) {
+            return None;
+        }
+        let ms = self.next_delay_ms.load(Relaxed);
+        let delay = if ms > 0 {
+            Duration::from_millis(ms)
+        } else {
+            fallback
+        };
+        Some(delay.max(PCP_MIN_RETRY))
     }
 }
 
@@ -664,14 +820,7 @@ fn pcp_exchange(
                 return Some(buf[..n].to_vec());
             }
             Ok(_) => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
-                ) =>
-            {
-                continue;
-            }
+            Err(e) if is_transient_socket_error(e.kind()) => continue,
             Err(_) => break,
         }
     }
@@ -691,15 +840,23 @@ pub(crate) fn pcp_map(
     let IpAddr::V4(local_ip) = local.ip() else {
         return None;
     };
-    let req = pcp_map_packet(
+    let req = pcp_map_packet_full(
         local_ip,
         &nonce,
         local.port(),
         local.port(),
+        Some(Ipv4Addr::UNSPECIFIED),
         MAPPING_LEASE.as_secs() as u32,
     );
     let resp = pcp_exchange(local, gateway, &req, timeout)?;
     let parsed = parse_pcp_map_response(&resp, &nonce, local.port())?;
+    if parsed.lifetime_secs == 0
+        || !matches!(parsed.external_ip, IpAddr::V4(ip) if !ip.is_unspecified())
+    {
+        let delete = pcp_map_packet_full(local_ip, &nonce, local.port(), 0, None, 0);
+        let _ = pcp_exchange(local, gateway, &delete, timeout.min(RELEASE_TIMEOUT));
+        return None;
+    }
     let backend = Arc::new(PcpBackend {
         local,
         gateway,
@@ -707,6 +864,12 @@ pub(crate) fn pcp_map(
         external_ip: parsed.external_ip,
         external_port: AtomicU16::new(parsed.external_port),
         timeout: timeout.min(PROTOCOL_STEP_TIMEOUT),
+        stopped: AtomicBool::new(false),
+        next_delay_ms: AtomicU64::new(
+            pcp_renewal_interval(parsed.lifetime_secs)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64,
+        ),
     });
     let lease = Duration::from_secs(u64::from(parsed.lifetime_secs.max(1)));
     PortMappingGuard::from_backend(
@@ -789,9 +952,23 @@ fn header_value(message: &str, name: &str) -> Option<String> {
 }
 
 fn ssdp_location(local: Ipv4Addr, gateway: Ipv4Addr, timeout: Duration) -> Option<String> {
-    let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(local), 0)).ok()?;
-    set_multicast_if(&sock, local);
     let dest: SocketAddr = SSDP_ADDR.parse().ok()?;
+    ssdp_location_to(local, gateway, dest, timeout)
+}
+
+fn ssdp_location_to(
+    local: Ipv4Addr,
+    gateway: Ipv4Addr,
+    dest: SocketAddr,
+    timeout: Duration,
+) -> Option<String> {
+    if timeout.is_zero() {
+        return None;
+    }
+    let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(local), 0)).ok()?;
+    if dest.ip().is_multicast() {
+        set_multicast_if(&sock, local);
+    }
     let _ = sock.send_to(SSDP_SEARCH.as_bytes(), dest);
     let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 2048];
@@ -811,14 +988,7 @@ fn ssdp_location(local: Ipv4Addr, gateway: Ipv4Addr, timeout: Duration) -> Optio
                 }
             }
             Ok(_) => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
-                ) =>
-            {
-                continue;
-            }
+            Err(e) if is_transient_socket_error(e.kind()) => continue,
             Err(_) => break,
         }
     }
@@ -865,6 +1035,7 @@ fn normalize_path(path: &str) -> String {
         Some((p, q)) => (p, Some(q)),
         None => (path, None),
     };
+    let trailing_slash = path_only.ends_with('/');
     let mut parts = Vec::new();
     for part in path_only.split('/') {
         match part {
@@ -876,6 +1047,9 @@ fn normalize_path(path: &str) -> String {
         }
     }
     let mut out = format!("/{}", parts.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
     if let Some(q) = query {
         out.push('?');
         out.push_str(q);
@@ -901,7 +1075,11 @@ fn resolve_relative_path(base_path: &str, reference: &str) -> String {
 /// authority; absolute URLs may use the same IP with a different port.
 fn resolve_upnp_url(base: Option<&UpnpUrl>, raw: &str, gateway: Ipv4Addr) -> Option<UpnpUrl> {
     let raw = raw.trim();
-    if raw.is_empty() {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
+    {
         return None;
     }
     if let Some(rest) = raw.strip_prefix("http://") {
@@ -939,15 +1117,55 @@ fn resolve_upnp_url(base: Option<&UpnpUrl>, raw: &str, gateway: Ipv4Addr) -> Opt
     }
 }
 
-fn tag_value(xml: &str, tag: &str) -> Option<String> {
-    let lower = xml.to_ascii_lowercase();
-    let open = format!("<{}>", tag.to_ascii_lowercase());
-    let close = format!("</{}>", tag.to_ascii_lowercase());
-    let start = lower.find(&open)? + open.len();
-    let end = start + lower[start..].find(&close)?;
-    Some(decode_xml_entities(xml.get(start..end)?.trim()).unwrap_or_default())
+fn xml_decode(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    quick_xml::escape::unescape(&text)
+        .map(|decoded| decoded.into_owned())
+        .unwrap_or_else(|_| text.into_owned())
 }
 
+fn tag_value(xml: &str, tag: &str) -> Option<String> {
+    let wanted = tag.as_bytes();
+    let mut reader = XmlReader::from_str(xml);
+    let mut depth = 0usize;
+    let mut target_depth: Option<usize> = None;
+    let mut out = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(e)) => {
+                depth += 1;
+                if target_depth.is_none() && e.local_name().as_ref().eq_ignore_ascii_case(wanted) {
+                    target_depth = Some(depth);
+                    out.clear();
+                }
+            }
+            Ok(XmlEvent::Empty(e)) => {
+                if target_depth.is_none() && e.local_name().as_ref().eq_ignore_ascii_case(wanted) {
+                    return Some(String::new());
+                }
+            }
+            Ok(XmlEvent::Text(e)) if target_depth.is_some() => {
+                out.push_str(&xml_decode(e.as_ref()));
+            }
+            Ok(XmlEvent::CData(e)) if target_depth.is_some() => {
+                out.push_str(&xml_decode(e.as_ref()));
+            }
+            Ok(XmlEvent::End(_)) => {
+                if let Some(td) = target_depth
+                    && depth == td
+                {
+                    return Some(out.trim().to_string());
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(XmlEvent::Eof) => return None,
+            Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn decode_xml_entities(text: &str) -> Option<String> {
     Some(
         text.replace("&amp;", "&")
@@ -958,34 +1176,175 @@ fn decode_xml_entities(text: &str) -> Option<String> {
     )
 }
 
-fn parse_igd_service(xml: &str) -> Option<IgdService> {
-    let lower = xml.to_ascii_lowercase();
-    let mut pos = 0usize;
-    let mut ppp_fallback: Option<IgdService> = None;
-    while let Some(rel) = lower[pos..].find("<service>") {
-        let start = pos + rel;
-        let Some(end_rel) = lower[start..].find("</service>") else {
-            break;
-        };
-        let end = start + end_rel + "</service>".len();
-        let block = &xml[start..end];
-        let service_type = tag_value(block, "serviceType").unwrap_or_default();
-        let control_url = tag_value(block, "controlURL").unwrap_or_default();
-        if !control_url.is_empty() {
-            let service = IgdService {
-                service_type: service_type.clone(),
-                control_url,
-            };
-            if service_type.contains("WANIPConnection") {
-                return Some(service);
+type IgdDescription = (Option<String>, Vec<IgdService>);
+
+fn parse_igd_description(xml: &str) -> Option<IgdDescription> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut depth = 0usize;
+    let mut text_buf: Vec<String> = Vec::new();
+    let mut url_base: Option<String> = None;
+    let mut services = Vec::new();
+    let mut in_service = false;
+    let mut service_type = String::new();
+    let mut control_url = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(e)) => {
+                depth += 1;
+                let local = e.local_name();
+                if local.as_ref().eq_ignore_ascii_case(b"service") {
+                    in_service = true;
+                    service_type.clear();
+                    control_url.clear();
+                }
+                text_buf.push(String::new());
             }
-            if service_type.contains("WANPPPConnection") && ppp_fallback.is_none() {
-                ppp_fallback = Some(service);
+            Ok(XmlEvent::Empty(_)) => {}
+            Ok(XmlEvent::Text(e)) => {
+                if let Some(buf) = text_buf.last_mut() {
+                    buf.push_str(&xml_decode(e.as_ref()));
+                }
+            }
+            Ok(XmlEvent::CData(e)) => {
+                if let Some(buf) = text_buf.last_mut() {
+                    buf.push_str(&xml_decode(e.as_ref()));
+                }
+            }
+            Ok(XmlEvent::End(e)) => {
+                let local = e.local_name();
+                let name = local.as_ref();
+                let text = text_buf.pop().unwrap_or_default().trim().to_string();
+                if name.eq_ignore_ascii_case(b"URLBase") {
+                    if url_base.is_none() && !text.is_empty() {
+                        url_base = Some(text);
+                    }
+                } else if in_service && name.eq_ignore_ascii_case(b"serviceType") {
+                    service_type = text;
+                } else if in_service && name.eq_ignore_ascii_case(b"controlURL") {
+                    control_url = text;
+                } else if name.eq_ignore_ascii_case(b"service") {
+                    if !service_type.is_empty() || !control_url.is_empty() {
+                        services.push(IgdService {
+                            service_type: service_type.clone(),
+                            control_url: control_url.clone(),
+                        });
+                    }
+                    in_service = false;
+                    service_type.clear();
+                    control_url.clear();
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(XmlEvent::Eof) => break,
+            Err(_) => return None,
+            _ => {}
+        }
+    }
+    let _ = depth;
+    Some((url_base, services))
+}
+
+fn eligible_igd_services(services: Vec<IgdService>) -> Vec<IgdService> {
+    let mut wanip = Vec::new();
+    let mut wanppp = Vec::new();
+    for service in services {
+        if service.control_url.trim().is_empty() {
+            continue;
+        }
+        let valid_service = |prefix| {
+            service
+                .service_type
+                .strip_prefix(prefix)
+                .is_some_and(|version| {
+                    !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        };
+        if valid_service("urn:schemas-upnp-org:service:WANIPConnection:") {
+            wanip.push(service);
+        } else if valid_service("urn:schemas-upnp-org:service:WANPPPConnection:") {
+            wanppp.push(service);
+        }
+    }
+    wanip.extend(wanppp);
+    wanip
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_igd_service(xml: &str) -> Option<IgdService> {
+    let (_, services) = parse_igd_description(xml)?;
+    eligible_igd_services(services).into_iter().next()
+}
+
+struct HttpReader {
+    stream: TcpStream,
+    deadline: Instant,
+    max_bytes: usize,
+    read_bytes: usize,
+}
+
+impl Read for HttpReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.read_bytes >= self.max_bytes {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "http response exceeds limit",
+            ));
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "http deadline"));
+        }
+        self.stream
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+        let cap = (self.max_bytes - self.read_bytes).min(buf.len());
+        loop {
+            match self.stream.read(&mut buf[..cap]) {
+                Ok(n) => {
+                    self.read_bytes += n;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
         }
-        pos = end;
     }
-    ppp_fallback
+}
+
+struct StrictChunkReader<R> {
+    inner: R,
+    saw_eof: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for StrictChunkReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            self.saw_eof.store(true, Relaxed);
+            return Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "truncated chunked response",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn has_chunked_encoding(head: &str) -> bool {
+    head.lines().skip(1).any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+    })
 }
 
 fn http_exchange(
@@ -1010,53 +1369,36 @@ fn http_exchange(
         return None;
     }
     let _ = stream.set_write_timeout(Some(write_timeout));
-    let _ = stream.set_read_timeout(Some(write_timeout));
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n{extra_headers}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).ok()?;
     let _ = stream.flush();
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
+    let reader = HttpReader {
+        stream,
+        deadline,
+        max_bytes: MAX_HTTP_BYTES,
+        read_bytes: 0,
+    };
+    let mut reader = BufReader::new(reader);
+    let mut head_bytes = Vec::new();
+    let mut byte = [0u8; 1];
     loop {
-        if buf.len() >= MAX_HTTP_BYTES {
-            break;
-        }
-        let rem = remaining();
-        if rem.is_zero() {
-            break;
-        }
-        let _ = stream.set_read_timeout(Some(rem.max(Duration::from_millis(1))));
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if let Some((head, body)) = split_http(&buf)
-                    && let Some(len) = content_length(head)
-                    && body.len() >= len
-                {
+        match reader.read(&mut byte) {
+            Ok(0) => return None,
+            Ok(_) => {
+                head_bytes.push(byte[0]);
+                if head_bytes.len() >= 4 && head_bytes[head_bytes.len() - 4..] == *b"\r\n\r\n" {
                     break;
                 }
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                break;
-            }
-            Err(_) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         }
     }
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body) = text.split_once("\r\n\r\n")?;
-    if let Some(len) = content_length(head)
-        && body.len() < len
-    {
-        return None;
-    }
+    let head_text = std::str::from_utf8(&head_bytes).ok()?;
+    let head = head_text.strip_suffix("\r\n\r\n").unwrap_or(head_text);
     let code = head
         .lines()
         .next()?
@@ -1064,9 +1406,64 @@ fn http_exchange(
         .nth(1)?
         .parse::<u16>()
         .ok()?;
-    Some((code, body.to_string()))
+    if has_chunked_encoding(head) {
+        let saw_eof = Arc::new(AtomicBool::new(false));
+        let strict = StrictChunkReader {
+            inner: reader,
+            saw_eof: saw_eof.clone(),
+        };
+        let mut decoder = ChunkedDecoder::new(strict);
+        let mut body = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match decoder.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if body.len().saturating_add(n) > MAX_HTTP_BYTES {
+                        return None;
+                    }
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        if saw_eof.load(Acquire) {
+            return None;
+        }
+        return Some((code, String::from_utf8_lossy(&body).into_owned()));
+    }
+    if let Some(len) = content_length(head) {
+        if len > MAX_HTTP_BYTES || head_bytes.len().saturating_add(len) > MAX_HTTP_BYTES {
+            return None;
+        }
+        let mut body = vec![0u8; len];
+        if reader.read_exact(&mut body).is_err() {
+            return None;
+        }
+        return Some((code, String::from_utf8_lossy(&body).into_owned()));
+    }
+    // No explicit framing: read until the server closes; timeouts and the
+    // byte limit are truncation errors, not a successful partial response.
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if body.len().saturating_add(n) > MAX_HTTP_BYTES {
+                    return None;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some((code, String::from_utf8_lossy(&body).into_owned()))
 }
 
+#[allow(dead_code)]
 fn split_http(buf: &[u8]) -> Option<(&str, &str)> {
     let text = std::str::from_utf8(buf).ok()?;
     text.split_once("\r\n\r\n")
@@ -1082,6 +1479,13 @@ fn content_length(head: &str) -> Option<usize> {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SoapReply {
+    Ok(String),
+    UpnpError(u16),
+    Failed,
+}
+
 fn soap_call(
     addr: SocketAddr,
     host_header: &str,
@@ -1090,7 +1494,7 @@ fn soap_call(
     action: &str,
     body_xml: &str,
     timeout: Duration,
-) -> Option<String> {
+) -> SoapReply {
     let envelope = format!(
         concat!(
             "<?xml version=\"1.0\"?>",
@@ -1105,7 +1509,7 @@ fn soap_call(
     let headers = format!(
         "Content-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"{service_type}#{action}\"\r\n"
     );
-    let (code, body) = http_exchange(
+    let Some((code, body)) = http_exchange(
         addr,
         host_header,
         "POST",
@@ -1113,11 +1517,18 @@ fn soap_call(
         &headers,
         &envelope,
         timeout,
-    )?;
-    if code != 200 || body.contains("UPnPError") || body.contains("<errorCode>") {
-        return None;
+    ) else {
+        return SoapReply::Failed;
+    };
+    if let Some(error_code) =
+        tag_value(&body, "errorCode").and_then(|s| s.trim().parse::<u16>().ok())
+    {
+        return SoapReply::UpnpError(error_code);
     }
-    Some(body)
+    if code != 200 || body.contains("UPnPError") {
+        return SoapReply::Failed;
+    }
+    SoapReply::Ok(body)
 }
 
 struct UpnpBackend {
@@ -1141,8 +1552,10 @@ impl UpnpBackend {
         ))
     }
 
-    fn soap(&self, action: &str, body: &str, timeout: Duration) -> Option<String> {
-        let (addr, host_header, path) = self.target()?;
+    fn soap_reply(&self, action: &str, body: &str, timeout: Duration) -> SoapReply {
+        let Some((addr, host_header, path)) = self.target() else {
+            return SoapReply::Failed;
+        };
         soap_call(
             addr,
             host_header,
@@ -1152,6 +1565,14 @@ impl UpnpBackend {
             body,
             timeout,
         )
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn soap(&self, action: &str, body: &str, timeout: Duration) -> Option<String> {
+        match self.soap_reply(action, body, timeout) {
+            SoapReply::Ok(body) => Some(body),
+            _ => None,
+        }
     }
 
     fn add_mapping_body(&self) -> String {
@@ -1164,8 +1585,16 @@ impl UpnpBackend {
         )
     }
 
+    fn add_mapping_reply(&self, timeout: Duration) -> SoapReply {
+        self.soap_reply("AddPortMapping", &self.add_mapping_body(), timeout)
+    }
+
+    #[allow(dead_code)]
     fn add_mapping(&self, timeout: Duration) -> Option<String> {
-        self.soap("AddPortMapping", &self.add_mapping_body(), timeout)
+        match self.add_mapping_reply(timeout) {
+            SoapReply::Ok(body) => Some(body),
+            _ => None,
+        }
     }
 
     fn get_external_ip(&self, timeout: Duration) -> Option<String> {
@@ -1187,7 +1616,7 @@ impl UpnpBackend {
 
 impl MappingBackend for UpnpBackend {
     fn renew(&self) -> bool {
-        self.add_mapping(self.timeout).is_some()
+        matches!(self.add_mapping_reply(self.timeout), SoapReply::Ok(_))
     }
 
     fn release(&self) {
@@ -1199,9 +1628,14 @@ fn upnp_map(local: SocketAddr, gateway: Ipv4Addr, timeout: Duration) -> Option<P
     let IpAddr::V4(local_ip) = local.ip() else {
         return None;
     };
-    let start = Instant::now();
-    let remaining = || timeout.saturating_sub(start.elapsed());
-    let location = ssdp_location(local_ip, gateway, remaining().min(timeout / 2))?;
+    if timeout.is_zero() {
+        return None;
+    }
+    let deadline = Instant::now() + timeout;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    // Give SSDP a full MX window; anything left (including the reserved HTTP
+    // budget) is then used for description/SOAP control.
+    let location = ssdp_location(local_ip, gateway, remaining().min(SSDP_WINDOW))?;
     let rem = remaining();
     if rem.is_zero() {
         return None;
@@ -1222,8 +1656,8 @@ fn upnp_map_from_location(
     let IpAddr::V4(_) = local.ip() else {
         return None;
     };
-    let start = Instant::now();
-    let remaining = || timeout.saturating_sub(start.elapsed());
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
+    let remaining = || deadline.saturating_duration_since(Instant::now());
     let location = resolve_upnp_url(None, location, gateway)?;
     let rem = remaining();
     if rem.is_zero() {
@@ -1236,51 +1670,95 @@ fn upnp_map_from_location(
         &location.path,
         "",
         "",
-        rem.min(timeout / 2),
+        rem.min(UPNP_HTTP_BUDGET),
     )?;
     if code != 200 {
         return None;
     }
-    let service = parse_igd_service(&desc)?;
-    let control = resolve_upnp_url(Some(&location), &service.control_url, gateway)?;
-    let backend_template = UpnpBackend {
-        local,
-        gateway,
-        control,
-        service_type: service.service_type.clone(),
-        external_port: local.port(),
-        timeout: PROTOCOL_STEP_TIMEOUT,
-    };
-    let rem = remaining();
-    if rem.is_zero() {
+    let (url_base, services) = parse_igd_description(&desc)?;
+    let mut base = location.clone();
+    if let Some(raw_base) = url_base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        base = resolve_upnp_url(Some(&location), raw_base, gateway)?;
+    }
+    for service in eligible_igd_services(services) {
+        let Some(control) = resolve_upnp_url(Some(&base), &service.control_url, gateway) else {
+            continue;
+        };
+        let rem = remaining();
+        if rem.is_zero() {
+            break;
+        }
+        if let Some(guard) =
+            negotiate_upnp_service(local, gateway, control, &service.service_type, rem)
+        {
+            return Some(guard);
+        }
+    }
+    None
+}
+
+fn negotiate_upnp_service(
+    local: SocketAddr,
+    gateway: Ipv4Addr,
+    control: UpnpUrl,
+    service_type: &str,
+    timeout: Duration,
+) -> Option<PortMappingGuard> {
+    if timeout.is_zero() {
         return None;
     }
-    // Only after this AddPortMapping succeeds is there a lease owned by the app;
-    // failures before it (including a conflict with a pre-existing mapping) must
-    // never issue DeletePortMapping.
-    backend_template.add_mapping(rem.min(PROTOCOL_STEP_TIMEOUT))?;
+    let deadline = Instant::now() + timeout;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    // On SOAP 718 (conflict) try a bounded number of alternative external
+    // ports while keeping the same local socket/internal port. No Delete is
+    // issued unless one of our AddPortMapping calls actually succeeded.
+    let mut selected: Option<UpnpBackend> = None;
+    for attempt in 0..MAX_UPNP_PORT_ATTEMPTS {
+        let rem = remaining();
+        if rem.is_zero() {
+            break;
+        }
+        let external_port = local.port().wrapping_add(attempt);
+        if external_port == 0 {
+            continue;
+        }
+        let backend = UpnpBackend {
+            local,
+            gateway,
+            control: control.clone(),
+            service_type: service_type.to_string(),
+            external_port,
+            timeout: PROTOCOL_STEP_TIMEOUT,
+        };
+        match backend.add_mapping_reply(rem.min(PROTOCOL_STEP_TIMEOUT)) {
+            SoapReply::Ok(_) => {
+                selected = Some(backend);
+                break;
+            }
+            SoapReply::UpnpError(718) => continue,
+            _ => return None,
+        }
+    }
+    let backend = selected?;
     let rem = remaining();
     if rem.is_zero() {
-        backend_template.delete_mapping();
+        backend.delete_mapping();
         return None;
     }
-    let Some(body) = backend_template.get_external_ip(rem.min(PROTOCOL_STEP_TIMEOUT)) else {
-        backend_template.delete_mapping();
+    let Some(body) = backend.get_external_ip(rem.min(PROTOCOL_STEP_TIMEOUT)) else {
+        backend.delete_mapping();
         return None;
     };
-    let Some(external_ip) =
-        tag_value(&body, "NewExternalIPAddress").and_then(|s| s.parse::<IpAddr>().ok())
+    let Some(IpAddr::V4(external_ip)) =
+        tag_value(&body, "NewExternalIPAddress").and_then(|s| s.trim().parse::<IpAddr>().ok())
     else {
-        backend_template.delete_mapping();
+        backend.delete_mapping();
         return None;
     };
-    if !external_ip.is_ipv4() {
-        backend_template.delete_mapping();
-        return None;
-    }
-    let backend = Arc::new(backend_template);
+    let external_port = backend.external_port;
+    let backend = Arc::new(backend);
     PortMappingGuard::from_backend(
-        SocketAddr::new(external_ip, local.port()),
+        SocketAddr::new(IpAddr::V4(external_ip), external_port),
         "UPnP-IGD",
         backend,
         MAPPING_LEASE,
@@ -1295,7 +1773,7 @@ mod tests {
 
     struct FakeRouter {
         addr: SocketAddr,
-        release_rx: mpsc::Receiver<(u16, u32)>,
+        release_rx: mpsc::Receiver<(u16, u16, u32)>,
         map_count: Arc<AtomicUsize>,
     }
 
@@ -1324,12 +1802,13 @@ mod tests {
                         // request/delete, 2 bytes for External Address.
                         1 if n == 12 => {
                             let internal = u16::from_be_bytes([buf[4], buf[5]]);
+                            let requested = u16::from_be_bytes([buf[6], buf[7]]);
                             let lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
                             if internal != internal_expected {
                                 continue;
                             }
                             if lifetime == 0 {
-                                let _ = tx.send((internal, lifetime));
+                                let _ = tx.send((internal, requested, lifetime));
                                 // keep waiting for possible other tests' release? break after this test's
                                 break;
                             }
@@ -1365,11 +1844,12 @@ mod tests {
         assert!(guard.renew_now(), "renewal keeps the mapping valid");
         assert_eq!(router.map_count.load(Relaxed), 2);
         drop(guard);
-        let (internal, lifetime) = router
+        let (internal, requested, lifetime) = router
             .release_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("release packet");
         assert_eq!(internal, local.port());
+        assert_eq!(requested, 0, "delete uses external port zero");
         assert_eq!(lifetime, 0);
     }
 
@@ -1400,7 +1880,7 @@ mod tests {
 
     struct ChangingNatPmpRouter {
         addr: SocketAddr,
-        deletes_rx: mpsc::Receiver<(u16, u16)>,
+        deletes_rx: mpsc::Receiver<(u16, u16, u32)>,
     }
 
     impl ChangingNatPmpRouter {
@@ -1430,7 +1910,7 @@ mod tests {
                                 continue;
                             }
                             if lifetime == 0 {
-                                let _ = tx.send((internal, requested));
+                                let _ = tx.send((internal, requested, lifetime));
                                 let mut resp = [0u8; 16];
                                 resp[1] = 129;
                                 resp[8..10].copy_from_slice(&internal.to_be_bytes());
@@ -1456,7 +1936,7 @@ mod tests {
     }
 
     #[test]
-    fn nat_pmp_renewal_with_new_port_releases_new_lease() {
+    fn nat_pmp_renewal_with_new_port_cleans_lease_and_stops() {
         let ice = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         let local = ice.local_addr().unwrap();
         let router = ChangingNatPmpRouter::start(local.port());
@@ -1466,23 +1946,43 @@ mod tests {
             !guard.renew_now(),
             "endpoint change is not reported as a successful renewal"
         );
-        let (internal, deleted) = router
+        let (internal, deleted, lifetime) = router
             .deletes_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("new granted lease released");
+            .expect("changed lease cleaned");
         assert_eq!(internal, local.port());
-        assert_eq!(deleted, 45001, "delete targets the newly granted port");
+        assert_eq!(deleted, 0, "NAT-PMP delete uses external port zero");
+        assert_eq!(lifetime, 0);
+        assert!(!guard.renew_now(), "stopped mapping is not recreated");
+        assert!(
+            router
+                .deletes_rx
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "no recreation or second delete loop"
+        );
         drop(guard);
-        let (_, old) = router
-            .deletes_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("old lease released on drop");
-        assert_eq!(old, 45000);
+        assert!(
+            router
+                .deletes_rx
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "already cleaned lease is not deleted again on drop"
+        );
+    }
+
+    #[derive(Debug)]
+    struct PcpDelete {
+        internal: u16,
+        external_port: u16,
+        lifetime: u32,
+        external_ip: [u8; 16],
+        nonce: [u8; 12],
     }
 
     struct ChangingPcpRouter {
         addr: SocketAddr,
-        deletes_rx: mpsc::Receiver<u16>,
+        deletes_rx: mpsc::Receiver<PcpDelete>,
     }
 
     impl ChangingPcpRouter {
@@ -1509,7 +2009,14 @@ mod tests {
                     resp[36] = 17;
                     resp[40..42].copy_from_slice(&internal.to_be_bytes());
                     if lifetime == 0 {
-                        let _ = tx.send(requested);
+                        let external_ip: [u8; 16] = buf[44..60].try_into().unwrap();
+                        let _ = tx.send(PcpDelete {
+                            internal,
+                            external_port: requested,
+                            lifetime,
+                            external_ip,
+                            nonce,
+                        });
                         resp[42..44].copy_from_slice(&requested.to_be_bytes());
                         let _ = sock.send_to(&resp, src);
                         continue;
@@ -1526,7 +2033,7 @@ mod tests {
     }
 
     #[test]
-    fn pcp_renewal_with_new_port_releases_new_lease() {
+    fn pcp_renewal_with_new_port_cleans_lease_and_stops() {
         let ice = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         let local = ice.local_addr().unwrap();
         let router = ChangingPcpRouter::start();
@@ -1536,17 +2043,37 @@ mod tests {
             !guard.renew_now(),
             "endpoint change is not reported as a successful renewal"
         );
-        let deleted = router
+        let delete = router
             .deletes_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("new granted lease released");
-        assert_eq!(deleted, 45001, "delete targets the newly granted port");
+            .expect("changed lease cleaned");
+        assert_eq!(delete.internal, local.port());
+        assert_eq!(
+            delete.external_port, 0,
+            "PCP delete uses external port zero"
+        );
+        assert_eq!(delete.lifetime, 0);
+        assert_eq!(
+            delete.external_ip, [0u8; 16],
+            "PCP delete uses zero address"
+        );
+        assert_ne!(delete.nonce, [0u8; 12], "delete keeps the mapping nonce");
+        assert!(!guard.renew_now(), "stopped mapping is not recreated");
+        assert!(
+            router
+                .deletes_rx
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "no recreation or second delete loop"
+        );
         drop(guard);
-        let old = router
-            .deletes_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("old lease released on drop");
-        assert_eq!(old, 45000);
+        assert!(
+            router
+                .deletes_rx
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "already cleaned lease is not deleted again on drop"
+        );
     }
 
     #[test]
@@ -1556,11 +2083,12 @@ mod tests {
         let router = FakeRouter::start(local.port(), 45000, [192, 168, 1, 10]);
         let guard = nat_pmp_map(local, router.addr, Duration::from_millis(500));
         assert!(guard.is_none(), "private mapped address must be discarded");
-        let (internal, lifetime) = router
+        let (internal, requested, lifetime) = router
             .release_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("invalid mapping released");
         assert_eq!(internal, local.port());
+        assert_eq!(requested, 0);
         assert_eq!(lifetime, 0);
     }
 
@@ -1625,6 +2153,7 @@ mod tests {
     #[test]
     fn upnp_description_prefers_wanipconnection_and_resolves_relative_control() {
         let xml = r#"<root><device><serviceList>
+            <service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:2&#10;invalid</serviceType><controlURL>/invalid</controlURL></service>
             <service><serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType><controlURL>/ppp</controlURL></service>
             <service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType><controlURL>/ctl/IPConn</controlURL></service>
         </serviceList></device></root>"#;
@@ -1671,6 +2200,7 @@ mod tests {
             resolve_upnp_url(None, "http://router.local:5000/rootDesc.xml", gateway).is_none(),
             "hostnames are rejected without DNS"
         );
+        assert!(resolve_upnp_url(Some(&base), "/invalid\r\npath", gateway).is_none());
     }
 
     struct FakeIgd {
@@ -1987,6 +2517,719 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(360),
             "deadline must cover the whole exchange, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn ssdp_accepts_delayed_response_inside_mx_window_and_has_http_budget() {
+        assert!(SSDP_WINDOW >= Duration::from_secs(1));
+        assert!(MAPPING_TIMEOUT >= PROTOCOL_STEP_TIMEOUT * 2 + SSDP_WINDOW + UPNP_HTTP_BUDGET);
+        let responder = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let dest = responder.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let (n, src) = responder.recv_from(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(request.contains("MX: 1"), "request: {request}");
+            std::thread::sleep(Duration::from_millis(650));
+            let response = "HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:9/rootDesc.xml\r\n\r\n";
+            let _ = responder.send_to(response.as_bytes(), src);
+        });
+        let start = Instant::now();
+        let location =
+            ssdp_location_to(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, dest, SSDP_WINDOW)
+                .expect("delayed SSDP response inside MX");
+        assert_eq!(location, "http://127.0.0.1:9/rootDesc.xml");
+        assert!(start.elapsed() >= Duration::from_millis(600));
+        assert!(start.elapsed() < Duration::from_millis(1100));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn mapping_collection_honors_explicit_deadline_when_gateway_is_silent() {
+        let ice = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let local = ice.local_addr().unwrap();
+        let start = Instant::now();
+        let guard =
+            map_udp_port_via_gateway(local, Ipv4Addr::LOCALHOST, Duration::from_millis(150));
+        assert!(guard.is_none());
+        assert!(
+            start.elapsed() < Duration::from_millis(600),
+            "explicit total deadline must bound silent gateway: {:?}",
+            start.elapsed()
+        );
+    }
+
+    struct StrictPcpRouter {
+        addr: SocketAddr,
+        seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl StrictPcpRouter {
+        fn start() -> Self {
+            let sock = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+            let addr = sock.local_addr().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_t = seen.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                let mut maps = 0u32;
+                while let Ok((n, src)) = sock.recv_from(&mut buf) {
+                    if n < 4 || buf[0] != 2 || buf[1] != 1 {
+                        continue;
+                    }
+                    seen_t.lock().unwrap().push(buf[..n].to_vec());
+                    let lifetime = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    let nonce: [u8; 12] = buf[24..36].try_into().unwrap();
+                    let internal = u16::from_be_bytes([buf[40], buf[41]]);
+                    let mut resp = [0u8; 60];
+                    resp[0] = 2;
+                    resp[1] = 0x81;
+                    resp[24..36].copy_from_slice(&nonce);
+                    resp[36] = 17;
+                    resp[40..42].copy_from_slice(&internal.to_be_bytes());
+                    let granted_lifetime: u32 = if lifetime == 0 {
+                        0
+                    } else {
+                        maps += 1;
+                        match maps {
+                            1 => 3600,
+                            2 => 120,
+                            _ => 4,
+                        }
+                    };
+                    resp[4..8].copy_from_slice(&granted_lifetime.to_be_bytes());
+                    if granted_lifetime > 0 {
+                        resp[42..44].copy_from_slice(&45000u16.to_be_bytes());
+                        resp[44..60].copy_from_slice(&ipv4_mapped_v6(Ipv4Addr::new(8, 8, 8, 8)));
+                    }
+                    let _ = sock.send_to(&resp, src);
+                }
+            });
+            Self { addr, seen }
+        }
+    }
+
+    #[test]
+    fn pcp_wire_uses_ipv4_suggestion_and_strict_renewal_delete_fields() {
+        let ice = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let local = ice.local_addr().unwrap();
+        let router = StrictPcpRouter::start();
+        let guard = pcp_map(local, router.addr, Duration::from_millis(500)).expect("mapped");
+        assert_eq!(guard.external(), "8.8.8.8:45000".parse().unwrap());
+        let initial_delay = guard
+            .backend
+            .renewal_delay(Duration::from_secs(1800))
+            .expect("active");
+        assert_eq!(initial_delay, Duration::from_secs(1800));
+        assert!(guard.renew_now());
+        let shortened = guard
+            .backend
+            .renewal_delay(Duration::from_secs(1800))
+            .expect("active");
+        assert_eq!(shortened, Duration::from_secs(60), "uses granted 120s");
+        assert!(guard.renew_now());
+        let minimum = guard
+            .backend
+            .renewal_delay(Duration::from_secs(1800))
+            .expect("active");
+        assert_eq!(minimum, PCP_MIN_RETRY, "PCP retry floor is 4s");
+        drop(guard);
+
+        let seen = router.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 4, "initial + 2 renewals + delete");
+        let nonce: [u8; 12] = seen[0][24..36].try_into().unwrap();
+        let local_ip = Ipv4Addr::LOCALHOST;
+        for req in &seen[..3] {
+            assert_eq!(req[0], 2);
+            assert_eq!(req[1], 1);
+            assert_eq!(req[36], 17);
+            assert_eq!(u16::from_be_bytes([req[40], req[41]]), local.port());
+            assert_eq!(&req[24..36], &nonce);
+            assert_eq!(&req[8..24], &ipv4_mapped_v6(local_ip));
+        }
+        assert_eq!(
+            &seen[0][44..60],
+            &ipv4_mapped_v6(Ipv4Addr::UNSPECIFIED),
+            "initial MAP suggests ::ffff:0.0.0.0"
+        );
+        assert_eq!(u16::from_be_bytes([seen[1][42], seen[1][43]]), 45000);
+        assert_eq!(
+            &seen[1][44..60],
+            &ipv4_mapped_v6(Ipv4Addr::new(8, 8, 8, 8)),
+            "renewal reports granted IPv4"
+        );
+        let delete = &seen[3];
+        assert_eq!(
+            u32::from_be_bytes([delete[4], delete[5], delete[6], delete[7]]),
+            0
+        );
+        assert_eq!(u16::from_be_bytes([delete[42], delete[43]]), 0);
+        assert_eq!(&delete[44..60], &[0u8; 16]);
+        assert_eq!(u16::from_be_bytes([delete[40], delete[41]]), local.port());
+        assert_eq!(&delete[24..36], &nonce);
+    }
+
+    #[test]
+    fn pcp_incompatible_family_is_released_and_not_advertised() {
+        let sock = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let gateway = sock.local_addr().unwrap();
+        let deletes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let deletes_t = deletes.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok((n, src)) = sock.recv_from(&mut buf) {
+                if n < 44 || buf[0] != 2 || buf[1] != 1 {
+                    continue;
+                }
+                let lifetime = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                let nonce: [u8; 12] = buf[24..36].try_into().unwrap();
+                let internal = u16::from_be_bytes([buf[40], buf[41]]);
+                let mut resp = [0u8; 60];
+                resp[0] = 2;
+                resp[1] = 0x81;
+                resp[24..36].copy_from_slice(&nonce);
+                resp[36] = 17;
+                resp[40..42].copy_from_slice(&internal.to_be_bytes());
+                if lifetime == 0 {
+                    deletes_t.lock().unwrap().push(buf[..n].to_vec());
+                } else {
+                    resp[4..8].copy_from_slice(&3600u32.to_be_bytes());
+                    resp[42..44].copy_from_slice(&45000u16.to_be_bytes());
+                    let ipv6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+                    resp[44..60].copy_from_slice(&ipv6.octets());
+                }
+                let _ = sock.send_to(&resp, src);
+            }
+        });
+        let ice = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let local = ice.local_addr().unwrap();
+        assert!(
+            pcp_map(local, gateway, Duration::from_millis(500)).is_none(),
+            "incompatible IPv6 grant must not be advertised"
+        );
+        let deletes = deletes.lock().unwrap().clone();
+        assert_eq!(deletes.len(), 1, "incompatible grant is deleted");
+        let delete = &deletes[0];
+        assert_eq!(
+            u32::from_be_bytes([delete[4], delete[5], delete[6], delete[7]]),
+            0
+        );
+        assert_eq!(u16::from_be_bytes([delete[42], delete[43]]), 0);
+        assert_eq!(&delete[44..60], &[0u8; 16]);
+        assert_eq!(u16::from_be_bytes([delete[40], delete[41]]), local.port());
+    }
+
+    #[test]
+    fn http_exchange_chunked_fragmented_terminates_without_eof() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .unwrap();
+            stream.flush().unwrap();
+            for piece in [
+                b"5\r\nhe".as_slice(),
+                b"llo\r\n6\r\n world\r\n".as_slice(),
+                b"0\r\n\r\n".as_slice(),
+            ] {
+                stream.write_all(piece).unwrap();
+                stream.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Keep the connection open beyond the client deadline: the client
+            // must stop at the chunk terminator instead of waiting for EOF.
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let start = Instant::now();
+        let (code, body) = http_exchange(
+            addr,
+            "127.0.0.1",
+            "GET",
+            "/",
+            "",
+            "",
+            Duration::from_millis(260),
+        )
+        .expect("chunked response");
+        assert_eq!(code, 200);
+        assert_eq!(body, "hello world");
+        assert!(
+            start.elapsed() < Duration::from_millis(220),
+            "must terminate at chunk terminator, took {:?}",
+            start.elapsed()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_exchange_chunked_accepts_close_after_terminator() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndone\r\n0\r\n\r\n",
+                )
+                .unwrap();
+            let _ = stream.flush();
+        });
+        let (code, body) = http_exchange(
+            addr,
+            "127.0.0.1",
+            "GET",
+            "/",
+            "",
+            "",
+            Duration::from_millis(500),
+        )
+        .expect("complete chunked response");
+        assert_eq!(code, 200);
+        assert_eq!(body, "done");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_exchange_rejects_truncated_responses_and_oversized_length() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let responses: [&[u8]; 3] = [
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n",
+            ];
+            for response in responses {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(response);
+                    let _ = stream.flush();
+                }
+            }
+        });
+        for _ in 0..3 {
+            let result = http_exchange(
+                addr,
+                "127.0.0.1",
+                "GET",
+                "/",
+                "",
+                "",
+                Duration::from_millis(300),
+            );
+            assert!(result.is_none(), "truncated/oversized response rejected");
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_exchange_reads_close_delimited_body() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclose body");
+            let _ = stream.flush();
+        });
+        let (code, body) = http_exchange(
+            addr,
+            "127.0.0.1",
+            "GET",
+            "/",
+            "",
+            "",
+            Duration::from_millis(500),
+        )
+        .expect("close-delimited body");
+        assert_eq!(code, 200);
+        assert_eq!(body, "close body");
+    }
+
+    #[test]
+    fn upnp_namespace_urlbase_and_wanip_falls_back_to_wanppp() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let actions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let actions_t = actions.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut header_end = None;
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        content_len = content_length(&head).unwrap_or(0);
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let Some(end) = header_end else { continue };
+                let head = String::from_utf8_lossy(&raw[..end]).to_string();
+                let body = String::from_utf8_lossy(&raw[end..]).to_string();
+                let first = head.lines().next().unwrap_or_default();
+                let method = if first.starts_with("GET ") {
+                    "GET"
+                } else {
+                    "POST"
+                };
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                let action = if method == "GET" {
+                    "GET"
+                } else if body.contains("AddPortMapping") {
+                    "AddPortMapping"
+                } else if body.contains("GetExternalIPAddress") {
+                    "GetExternalIPAddress"
+                } else if body.contains("DeletePortMapping") {
+                    "DeletePortMapping"
+                } else {
+                    "unknown"
+                };
+                actions_t
+                    .lock()
+                    .unwrap()
+                    .push(format!("{method} {path} {action}"));
+                let (code, response_body) = if method == "GET" {
+                    (
+                        200,
+                        format!(
+                            r#"<ns:root xmlns:ns="urn:schemas-upnp-org:device-1-0"><ns:device><ns:URLBase>http://{addr}/base/</ns:URLBase><ns:serviceList><ns:service><ns:serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</ns:serviceType><ns:controlURL>ctl/ip</ns:controlURL></ns:service><ns:service><ns:serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</ns:serviceType><ns:controlURL>ppp</ns:controlURL></ns:service></ns:serviceList></ns:device></ns:root>"#
+                        ),
+                    )
+                } else if path == "/base/ctl/ip" && action == "AddPortMapping" {
+                    (
+                        500,
+                        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><e:errorCode xmlns:e="urn:schemas-upnp-org:control-1-0">501</e:errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#
+                            .to_string(),
+                    )
+                } else if action == "GetExternalIPAddress" {
+                    (
+                        200,
+                        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:u="urn:schemas-upnp-org:service:WANPPPConnection:1"><s:Body><u:GetExternalIPAddressResponse><u:NewExternalIPAddress>8.8.8.8</u:NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"#
+                            .to_string(),
+                    )
+                } else if action == "AddPortMapping" {
+                    (
+                        200,
+                        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:u="urn:schemas-upnp-org:service:WANPPPConnection:1"><s:Body><u:AddPortMappingResponse/></s:Body></s:Envelope>"#
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:Response/></s:Body></s:Envelope>"#
+                            .to_string(),
+                    )
+                };
+                let status = if code == 200 {
+                    "200 OK"
+                } else {
+                    "500 Internal Server Error"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let local = UdpSocket::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let location = format!("http://{addr}/rootDesc.xml");
+        let guard = upnp_map_from_location(
+            local,
+            &location,
+            Ipv4Addr::LOCALHOST,
+            Duration::from_secs(2),
+        )
+        .expect("WANPPP fallback after inactive WANIP");
+        assert_eq!(guard.protocol(), "UPnP-IGD");
+        assert_eq!(
+            guard.external(),
+            SocketAddr::new("8.8.8.8".parse().unwrap(), local.port())
+        );
+        drop(guard);
+        let actions = actions.lock().unwrap().clone();
+        assert!(
+            actions.iter().any(|a| a == "GET /rootDesc.xml GET"),
+            "actions: {actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a == "POST /base/ctl/ip AddPortMapping"),
+            "URLBase plus relative controlURL: {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|a| a == "POST /base/ppp AddPortMapping"),
+            "WANPPP mapping after WANIP failure: {actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a == "POST /base/ppp GetExternalIPAddress"),
+            "actions: {actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a == "POST /base/ppp DeletePortMapping"),
+            "actions: {actions:?}"
+        );
+    }
+
+    struct ConflictOnceIgd {
+        addr: SocketAddr,
+        bodies: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ConflictOnceIgd {
+        fn start(conflicts: usize, fail_get_ip: bool) -> Self {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+            let bodies_t = bodies.clone();
+            std::thread::spawn(move || {
+                let mut add_calls = 0usize;
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut content_len = 0usize;
+                    let mut header_end = None;
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&buf[..n]),
+                        }
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            content_len = content_length(&head).unwrap_or(0);
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let Some(end) = header_end else { continue };
+                    let head = String::from_utf8_lossy(&raw[..end]).to_string();
+                    let body = String::from_utf8_lossy(&raw[end..]).to_string();
+                    bodies_t.lock().unwrap().push(body.clone());
+                    let first = head.lines().next().unwrap_or_default();
+                    let method = if first.starts_with("GET ") {
+                        "GET"
+                    } else {
+                        "POST"
+                    };
+                    let (code, response_body) = if method == "GET" {
+                        (
+                            200,
+                            r#"<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>"#
+                                .to_string(),
+                        )
+                    } else if body.contains("AddPortMapping") {
+                        add_calls += 1;
+                        if add_calls <= conflicts {
+                            (
+                                500,
+                                r#"<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode xmlns:u="urn:schemas-upnp-org:control-1-0">718</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                200,
+                                r#"<s:Envelope><s:Body><u:AddPortMappingResponse/></s:Body></s:Envelope>"#
+                                    .to_string(),
+                            )
+                        }
+                    } else if body.contains("GetExternalIPAddress") {
+                        if fail_get_ip {
+                            (
+                                500,
+                                r#"<s:Envelope><s:Body><s:Fault><detail><UPnPError><e:errorCode>501</e:errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                200,
+                                r#"<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>8.8.8.8</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"#
+                                    .to_string(),
+                            )
+                        }
+                    } else {
+                        (
+                            200,
+                            r#"<s:Envelope><s:Body><u:Response/></s:Body></s:Envelope>"#
+                                .to_string(),
+                        )
+                    };
+                    let status = if code == 200 {
+                        "200 OK"
+                    } else {
+                        "500 Internal Server Error"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                        response_body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            Self { addr, bodies }
+        }
+    }
+
+    #[test]
+    fn upnp_soap_718_tries_alternative_port_and_cleans_only_own_lease() {
+        let local = UdpSocket::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let alt = {
+            let next = local.port().wrapping_add(1);
+            if next == 0 {
+                local.port().wrapping_add(2)
+            } else {
+                next
+            }
+        };
+        let igd = ConflictOnceIgd::start(1, false);
+        let location = format!("http://{}/rootDesc.xml", igd.addr);
+        let guard = upnp_map_from_location(
+            local,
+            &location,
+            Ipv4Addr::LOCALHOST,
+            Duration::from_secs(2),
+        )
+        .expect("mapping on alternative external port");
+        assert_eq!(
+            guard.external(),
+            SocketAddr::new("8.8.8.8".parse().unwrap(), alt)
+        );
+        drop(guard);
+        let bodies = igd.bodies.lock().unwrap().clone();
+        let adds: Vec<_> = bodies
+            .iter()
+            .filter(|b| b.contains("AddPortMapping"))
+            .collect();
+        assert_eq!(adds.len(), 2, "one 718 attempt plus one success");
+        for body in &adds {
+            assert!(
+                body.contains(&format!(
+                    "<NewInternalPort>{}</NewInternalPort>",
+                    local.port()
+                )),
+                "same internal port: {body}"
+            );
+        }
+        assert!(adds[0].contains(&format!(
+            "<NewExternalPort>{}</NewExternalPort>",
+            local.port()
+        )));
+        assert!(adds[1].contains(&format!("<NewExternalPort>{alt}</NewExternalPort>")));
+        let deletes: Vec<_> = bodies
+            .iter()
+            .filter(|b| b.contains("DeletePortMapping"))
+            .collect();
+        assert_eq!(deletes.len(), 1);
+        assert!(
+            deletes[0].contains(&format!("<NewExternalPort>{alt}</NewExternalPort>")),
+            "delete uses the lease we created: {}",
+            deletes[0]
+        );
+
+        // Alternative port picked, then GetExternalIPAddress fails: cleanup
+        // must delete only the alternative lease we just created.
+        let local2 = UdpSocket::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let alt2 = {
+            let next = local2.port().wrapping_add(1);
+            if next == 0 {
+                local2.port().wrapping_add(2)
+            } else {
+                next
+            }
+        };
+        let igd2 = ConflictOnceIgd::start(1, true);
+        let location2 = format!("http://{}/rootDesc.xml", igd2.addr);
+        assert!(
+            upnp_map_from_location(
+                local2,
+                &location2,
+                Ipv4Addr::LOCALHOST,
+                Duration::from_secs(2)
+            )
+            .is_none()
+        );
+        let bodies2 = igd2.bodies.lock().unwrap().clone();
+        let deletes2: Vec<_> = bodies2
+            .iter()
+            .filter(|b| b.contains("DeletePortMapping"))
+            .collect();
+        assert_eq!(deletes2.len(), 1);
+        assert!(deletes2[0].contains(&format!("<NewExternalPort>{alt2}</NewExternalPort>")));
+
+        // All attempts conflict: no lease belongs to the app, so no Delete.
+        let local3 = UdpSocket::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let igd3 = ConflictOnceIgd::start(100, false);
+        let location3 = format!("http://{}/rootDesc.xml", igd3.addr);
+        assert!(
+            upnp_map_from_location(
+                local3,
+                &location3,
+                Ipv4Addr::LOCALHOST,
+                Duration::from_secs(2)
+            )
+            .is_none()
+        );
+        let bodies3 = igd3.bodies.lock().unwrap().clone();
+        let adds3 = bodies3
+            .iter()
+            .filter(|b| b.contains("AddPortMapping"))
+            .count();
+        assert_eq!(adds3, MAX_UPNP_PORT_ATTEMPTS as usize);
+        assert!(
+            bodies3.iter().all(|b| !b.contains("DeletePortMapping")),
+            "must not delete a pre-existing lease on 718"
         );
     }
 }
