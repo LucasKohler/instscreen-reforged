@@ -6,6 +6,54 @@ use super::encoder::{
 };
 use super::gpu::fit_size;
 
+/// Webcam high layer ceiling: the camera's best mode up to 1080p
+/// (see `crate::media::webcam::pick_best_mode`).
+pub const WEBCAM_MAX_HEIGHT: u32 = 1080;
+/// Webcam high frame-rate ceiling: talking-head video at 30 fps.
+pub const WEBCAM_MAX_FPS: u32 = 30;
+/// Webcam high bitrate at 1080p30 (scaled down for smaller modes).
+pub const WEBCAM_HIGH_KBPS: u32 = 2500;
+/// Webcam low layer: a real 360p30 rendition of the same capture.
+pub const WEBCAM_LOW_HEIGHT: u32 = 360;
+pub const WEBCAM_LOW_FPS: u32 = 30;
+pub const WEBCAM_LOW_KBPS: u32 = 600;
+
+/// Webcam high bitrate (kbps) for a mode of `width`x`height`: the
+/// 1080p30 reference scaled by pixel area, clamped to a sane floor
+/// and ceiling so a small camera never claims the full rate.
+pub fn webcam_high_kbps(width: u32, height: u32) -> u32 {
+    let area = u64::from(width) * u64::from(height);
+    let full = 1920u64 * 1080;
+    let scaled = u64::from(WEBCAM_HIGH_KBPS) * area / full.max(1);
+    (scaled as u32).clamp(400, WEBCAM_HIGH_KBPS)
+}
+
+/// Layers actually started for a SECONDARY webcam pipeline (screen
+/// already running), given which hardware encoder starts succeeded.
+/// The low layer is attempted first so the fourth-session limit
+/// (screen high+low, webcam high+low needed) degrades the webcam to
+/// its low layer alone instead of eliminating it, and a missing low
+/// layer is never papered over with a software encoder here (the
+/// caller fails the track loudly). Returned in plan order (high
+/// first) like every other plan. Test-only: the twins claim sessions
+/// inline and tests pin this decision table.
+#[cfg(test)]
+pub fn secondary_started_layers(
+    low_ok: bool,
+    high_ok: bool,
+    low: super::encoder::LayerSpec,
+    high: super::encoder::LayerSpec,
+) -> Vec<super::encoder::LayerSpec> {
+    let mut out = Vec::new();
+    if high_ok {
+        out.push(high);
+    }
+    if low_ok {
+        out.push(low);
+    }
+    out
+}
+
 /// Static screen: repeat the last frame at 5 fps (200 ms in 100 ns units).
 pub const HEARTBEAT_100NS: i64 = 2_000_000;
 
@@ -100,6 +148,46 @@ impl Preset {
                 layer: Layer::Low,
             },
         );
+        vec![high, low]
+    }
+
+    /// The webcam track's two layers (etapa 3, 2.1): high is the
+    /// camera's best mode capped at 1080p30 (`WEBCAM_MAX_HEIGHT` /
+    /// `WEBCAM_MAX_FPS`, bitrate scaled by area) and low is a real
+    /// 360p30 rendition of the same capture. The webcam is an
+    /// independent track: both rates are fixed at 30 fps here, so
+    /// the SCREEN preset's chosen fps never drags the webcam (low
+    /// included) below 30 when the camera can deliver it. A camera
+    /// whose best mode already fits inside the low cap collapses to
+    /// ONE layer tagged `Low` (the low rendition itself): selectable
+    /// as the thumbnails'/fallback layer without encoding the same
+    /// picture twice.
+    pub fn webcam_layer_plan(&self, src_w: u32, src_h: u32) -> Vec<LayerSpec> {
+        let (hi_w, hi_h) = fit_size(src_w, src_h, WEBCAM_MAX_HEIGHT);
+        let high = LayerSpec::new(
+            Layer::High,
+            EncoderConfig {
+                width: hi_w,
+                height: hi_h,
+                fps: WEBCAM_MAX_FPS,
+                bitrate: webcam_high_kbps(hi_w, hi_h).saturating_mul(1000),
+                layer: Layer::High,
+            },
+        );
+        let (low_w, low_h) = fit_size(src_w, src_h, WEBCAM_LOW_HEIGHT);
+        let low = LayerSpec::new(
+            Layer::Low,
+            EncoderConfig {
+                width: low_w,
+                height: low_h,
+                fps: WEBCAM_LOW_FPS,
+                bitrate: WEBCAM_LOW_KBPS.saturating_mul(1000),
+                layer: Layer::Low,
+            },
+        );
+        if (low_w, low_h) == (hi_w, hi_h) {
+            return vec![low];
+        }
         vec![high, low]
     }
 
@@ -273,6 +361,128 @@ mod tests {
             (sw720[0].width(), sw720[0].height(), sw720[0].fps()),
             (1280, 720, 30)
         );
+    }
+
+    #[test]
+    fn webcam_plan_high_is_best_mode_up_to_1080p30_and_low_is_real_360p30() {
+        // Preset 1080p60 não vaza para a webcam: alta é o melhor modo
+        // até 1080p a no máximo 30 fps; baixa é 360p30 de verdade
+        // (tamanho e cadência do encoder, não só rótulo).
+        let p = Preset::ALL[2].1;
+        let plan = p.webcam_layer_plan(1920, 1080);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].layer, Layer::High);
+        assert_eq!(
+            (plan[0].width(), plan[0].height(), plan[0].fps()),
+            (1920, 1080, 30)
+        );
+        assert_eq!(plan[0].cfg.bitrate, 2_500_000);
+        assert_eq!(plan[1].layer, Layer::Low);
+        assert_eq!(
+            (plan[1].width(), plan[1].height(), plan[1].fps()),
+            (640, 360, 30)
+        );
+        assert_eq!(plan[1].cfg.bitrate, WEBCAM_LOW_KBPS * 1000);
+        // Câmera 720p: alta fica no tamanho dela (sem upscale), taxa escala.
+        let plan = p.webcam_layer_plan(1280, 720);
+        assert_eq!((plan[0].width(), plan[0].height()), (1280, 720));
+        assert_eq!(plan[0].cfg.bitrate, webcam_high_kbps(1280, 720) * 1000);
+        assert!(
+            plan[0].cfg.bitrate < 2_500_000,
+            "720p não cobra taxa de 1080p"
+        );
+        // Câmera 4K: alta capa em 1080p (melhor modo até 1080p).
+        let plan = p.webcam_layer_plan(3840, 2160);
+        assert_eq!((plan[0].width(), plan[0].height()), (1920, 1080));
+        // Câmera 360p30: uma camada só (baixa == alta).
+        let plan = p.webcam_layer_plan(640, 360);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].fps(), 30);
+        assert_eq!(webcam_high_kbps(1920, 1080), WEBCAM_HIGH_KBPS);
+        assert_eq!(webcam_high_kbps(320, 180), 400, "piso da taxa alta");
+    }
+
+    #[test]
+    fn secondary_fourth_session_failure_keeps_only_real_low() {
+        // Quarta sessão de encoder indisponível: a webcam secundária
+        // degrada para só a baixa 360p30 (nunca some, nunca vira
+        // software), mantendo a ordem do plano (alta primeiro).
+        let p = Preset::ALL[2].1;
+        let plan = p.webcam_layer_plan(1920, 1080);
+        let (high, low) = (plan[0], plan[1]);
+        let started = secondary_started_layers(true, false, low, high);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].layer, Layer::Low);
+        assert_eq!(
+            (started[0].width(), started[0].height(), started[0].fps()),
+            (640, 360, 30)
+        );
+        assert_eq!(secondary_started_layers(true, true, low, high).len(), 2);
+        assert_eq!(secondary_started_layers(false, true, low, high), vec![high]);
+        assert!(
+            secondary_started_layers(false, false, low, high).is_empty(),
+            "sem hardware: faixa falha explicitamente, sem software silencioso"
+        );
+    }
+
+    #[test]
+    fn webcam_plan_screen_preset_fps_never_drags_webcam_below_30() {
+        // Regressão da 2.1 (correção Linux): a taxa escolhida para a
+        // TELA é o fps do preset compartilhado, mas a webcam é uma
+        // faixa independente — nenhum preset de tela pode reduzir a
+        // baixa da webcam abaixo de 30 fps (nem inflar a alta acima).
+        for fps in [1, 15, 30, 60, 240] {
+            let p = Preset {
+                height: 1080,
+                fps,
+                kbps: 9000,
+            };
+            let plan = p.webcam_layer_plan(1920, 1080);
+            assert_eq!(plan.len(), 2, "preset de tela a {fps} fps");
+            assert_eq!(plan[0].layer, Layer::High);
+            assert_eq!(plan[0].fps(), 30, "alta com preset de tela a {fps} fps");
+            assert_eq!(plan[1].layer, Layer::Low);
+            assert_eq!(plan[1].fps(), 30, "baixa com preset de tela a {fps} fps");
+        }
+    }
+
+    #[test]
+    fn webcam_plan_single_mode_fitting_low_is_one_selectable_low_layer() {
+        // Regressão da 2.1 (correção Linux): um único modo de câmera
+        // que cabe na baixa (<=360p) colapsa para UMA camada só — sem
+        // dupla codificação da mesma imagem — mas etiquetada `Low`,
+        // para continuar selecionável como baixa (miniaturas não
+        // ampliadas e fallback) a 30 fps qualquer que seja o preset
+        // de tela.
+        use crate::media::encoder::{EncoderKind, EncoderState};
+        for fps in [15, 30, 60] {
+            let p = Preset {
+                height: 1080,
+                fps,
+                kbps: 9000,
+            };
+            for (w, h) in [(640, 360), (320, 180), (352, 288)] {
+                let plan = p.webcam_layer_plan(w, h);
+                assert_eq!(plan.len(), 1, "{w}x{h} com preset de tela a {fps} fps");
+                assert_eq!(plan[0].layer, Layer::Low, "{w}x{h}");
+                assert_eq!(plan[0].cfg.layer, Layer::Low, "{w}x{h}");
+                assert_eq!(
+                    (plan[0].width(), plan[0].height(), plan[0].fps()),
+                    (w, h, 30),
+                    "{w}x{h} com preset de tela a {fps} fps"
+                );
+                assert_eq!(plan[0].cfg.bitrate, WEBCAM_LOW_KBPS * 1000, "{w}x{h}");
+                // Titular/fallback: a camada única é a utilizável.
+                let state = EncoderState::new(EncoderKind::Hardware, String::new(), &plan, false);
+                assert_eq!(state.usable_layer(), Some(Layer::Low), "{w}x{h}");
+                assert_eq!(state.layer_info(Layer::Low).map(|i| i.fps), Some(30));
+            }
+        }
+        // Logo acima da baixa continua havendo as duas camadas.
+        let p = Preset::ALL[2].1;
+        let plan = p.webcam_layer_plan(1280, 720);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[1].layer, Layer::Low);
     }
 
     #[test]

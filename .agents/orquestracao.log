@@ -32,3 +32,42 @@
 2026-12-11 | revisão cruzada caminho nativo | revisão | ok (dois gates antes da revisão) | achado de áudio corrigido, nenhum achado na rodada 2 | 2 | agy ctx_6a80bd3f4c86 | Codex
 2026-12-11 | revisão cruzada distribuição | revisão | ok (dois gates antes da revisão) | dois achados corrigidos, nenhum achado na rodada 2 | 2 | agy ctx_99b97dad23c0 | Codex
 2026-12-11 | 3.1 aceite nativo | aceita | ok (tela, webcam e Opus no Windows) | aceite presencial Linux dispensado por Lucas para tarefas deste tipo | 1 | task_c56669302149 | Codex
+2026-12-14 | 1.2 admissão — tentativa 1 | rejeitada | não rodou (gate interrompido por defeitos de lógica) | Captura do dono pode ultrapassar o prazo, HTTP do CLI contorna a concessão e release atrasado dispensa tentativa nova. | 1 | pi ctx_3d9ce453d78a | codex
+2026-12-14 | 1.2 admissão — tentativa 2 | rejeitada | falhou | just verify Linux: 521 passaram, teste de renovação do dono falhou com 3 vagas em vez de 4; deadline do cliente ainda depende de I/O bloqueante. | 2 | pi ctx_2fc22ee81147 | codex
+2026-12-14 | 1.1 testes de admissão | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 1 | pi ctx_e6fa49164678 | codex
+2026-12-14 | 1.2 presença e admissão | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 3 | pi ctx_ad5861a23d64 | codex
+2026-12-14 | 1.2-revisao-protocolo | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 1 | Pi ctx_6ce11292ab7e | Codex gpt-6.2-sol medium
+2026-12-14 | 2.1 | rejeitada | falhou | just verify Linux: start_inner sem uso no binário. Windows 441 e clippy-windows passaram. | 1 | Pi ctx_009eab13b804 | Codex gpt-6.2-sol medium
+2026-12-14 | 2.1 | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | Pi ctx_0757f8a15a8c | Codex gpt-6.2-sol medium
+2026-12-14 | 1.2-revisao-persistencia-lease | rejeitada | falhou | Linux falhou no teste com dois brokers (3 de 4), passou isolado. Janela reiniciada não prova sucessão de concessão e marcador gravado best effort pode reabrir a sala sem snapshot. | 1 | Pi ctx_8acea2ac98f4 | Codex gpt-6.2-sol medium
+2026-12-14 | 1.2-revisao-persistencia-lease | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | Pi ctx_a00365bfb80d | Codex gpt-6.2-sol medium
+2026-12-14 | 2.2 | rejeitada | ok (just verify Windows/Linux + just clippy-windows) | Confirmação SCTP não correlaciona quadro alto decodificado e classificador confunde janela aberta com IDR decodificável disponível. | 1 | Pi ctx_24f7a8c37cfb | Codex gpt-6.2-sol medium
+2026-12-14 | 2.2 | rejeitada | ok (just verify Windows/Linux + just clippy-windows) | Perder o primeiro AU faz as âncoras RTP do remetente e do viewer divergirem. Medição pode faltar ou atribuir quadro incorreto. | 2 | Pi ctx_136b68c45dfe | Codex gpt-6.2-sol medium
+2026-12-14 | 1.2-achados-R2 | rejeitada | falhou | Linux 560/1/12: corrida no teste de persistência. Spawn do watchdog não falhava fechado. Windows 466/4 e clippy-windows ok. | 1 | Pi ctx_386cf29824b2 | Codex gpt-6.2-sol medium
+2026-12-14 | 1.2-achados-R2 | aceita | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | Pi ctx_e925942fde18 | Codex gpt-6.2-sol medium
+2026-12-14 | revisão admissão R1: 8 achados, 8 corrigidos, 0 justificados | revisão | ok (just verify Windows/Linux + just clippy-windows) | - | 1 | antigravity ctx_e967238a42e5 | Codex gpt-6.2-sol medium
+2026-12-14 | revisão admissão R2: 5 achados, 5 corrigidos, 0 justificados | revisão | ok (just verify Windows/Linux + just clippy-windows) | - | 2 | antigravity ctx_fdefde75eb6a | Codex gpt-6.2-sol medium
+2026-12-14 | 2.2-foco-pip-t4 | rejeitada | falhou | Windows 511 e Linux 606 verdes com correção MID, mas smoke LAN rejeita envelope SDP como texto. Viewer legado e controle físico em validação separada. | 4 | Pi ctx_049a5be32816 | Codex gpt-6.2-sol medium
+2026-12-14 | 2.1-regressão-MID | aceita | ok (just verify Windows/Linux + just clippy-windows + smoke Windows) | - | 1 | Pi ctx_75d26dcbc0f4 | Codex gpt-6.2-sol medium
+2026-12-14 | Revisão R1 mídia 2.1 e 2.2 | revisão | ok (git diff 91af00c...ae427bb) | - | 1 | agy ctx_a048015d5073 | Codex
+2026-12-14 | R1 mídia viewer/UI t1 | rejeitada | não rodou (rejeição no diff) | Reduzir a camada remove a proteção do foco e permite pausar a faixa focada. | 1 | pi ctx_e169a22f7a16 | Codex
+2026-12-14 | R1 mídia envio e encoders | aceita | ok (just verify Windows/Linux, just clippy-windows, OpenSpec strict) | - | 1 | pi ctx_d987c9ee14ae | Codex
+2026-12-14 | R1 mídia let-chain Clippy Linux | assumida | ok (just verify Linux) | correção pequena | 1 | - | Codex
+2026-12-14 | R1 mídia viewer/UI t2 | rejeitada | não rodou (rejeição no diff) | A validação da época não serializa a pausa nem a redução com a troca de foco. | 2 | pi ctx_4b5a25819716 | Codex
+2026-12-14 | Revisão R2 mídia 2.1 e 2.2 | revisão | ok (git diff ae427bb...97673c8) | - | 2 | agy ctx_c9cba992ff2d | Codex
+2026-12-14 | 2.2 — R2 RTC e interface | aceita | ok (just verify Windows/Linux, just clippy-windows, OpenSpec strict) | - | 1 | pi ctx_aa248b147e4a | Codex
+2026-12-14 | 2.2 — R2 orçamento de decode | aceita | ok (just verify Windows/Linux, just clippy-windows, OpenSpec strict) | - | 1 | pi ctx_b546ff29e7a5 | Codex
+2026-12-14 | Revisão R3 mídia 2.1 e 2.2 | revisão | ok (git diff 97673c8...61a936a) | - | 3 | agy ctx_6a329379c9ab | Codex
+2026-12-14 | 2.2 — R3 orçamento de decode | aceita | ok (just verify Windows/Linux, just clippy-windows, OpenSpec strict) | - | 1 | pi ctx_14458389da87 | Codex
+2026-12-14 | Revisão R4 mídia 2.2 | revisão | ok (git diff 826aabb...aa1a187) | - | 4 | agy ctx_be5b6af7a5a7 | Codex
+2026-12-14 | 2.2 — R4 proveniência do orçamento de decode | aceita | ok (just verify Windows/Linux, just clippy-windows, OpenSpec strict) | - | 1 | pi ctx_7720ad3ddccf | Codex
+2026-12-14 | Revisão R5 mídia 2.2 | revisão | ok (git diff 52347b1...32b4d8e) | - | 5 | agy ctx_dace9e38e604 | Codex
+2026-12-14 | 2.2 R5 mídia/decode – primeira entrega | rejeitada | ok (Windows 581, Linux 678, clippy-windows, GTK, OpenSpec e smoke DXVA) | OpenH264 sem token de saída deixa a latência de foco sem conclusão e impede prova de orçamento. Recuperação também conserva prova barata em publicação quente dentro da janela. | 1 | pi ctx_68c6e9f3cd07 | Codex
+2026-12-14 | 2.2 R5.2 – saída efetiva OpenH264 e recuperação | pendente | ok (Windows 582, Linux 680, OpenH264 Linux, clippy-windows, GTK e OpenSpec strict) | Parecer agy R6 pendente em ctx_20566cd8b0de. | 2 | pi ctx_d89b9de7f042 | Codex
+2026-12-14 | Revisão R6 mídia 2.2 | revisão | ok (git diff 32b4d8e...4b02814) | - | 6 | agy ctx_20566cd8b0de | Codex
+2026-12-14 | 2.2 R6 – correção sobre base incorreta | rejeitada | não rodou (base incorreta no filho) | Orca abriu filho em 75812fe, sem o orçamento e os decoders da etapa 3. Implementação não integra o delta revisado. | 1 | pi ctx_a42af04bafe8 | Codex
+2026-12-14 | 2.2 R6 – correção dos cinco achados | pendente | ok (Windows 588, Linux 685, clippy-windows, GTK e OpenSpec strict) | Parecer agy R7 em ctx_99db765e093c. | 2 | pi ctx_4c26a66be692 | Codex
+2026-12-14 | Revisão R7 mídia 2.2 | revisão | ok (git diff 4b02814...8d154a5) | - | 7 | agy ctx_99db765e093c | Codex
+2026-12-14 | 2.2 R7 – amostra nova para baseline | pendente | ok (Windows 589, Linux 686, clippy-windows, GTK e OpenSpec strict) | Ajuste local pontual; revisão independente R8 em ctx_fc2af84dfa1f. | 1 | Codex | Codex
+2026-12-14 | Revisão R8 mídia 2.2 | revisão | ok (git diff 8d154a5...dc5fc53; aceite técnico 2.2) | - | 8 | agy ctx_fc2af84dfa1f | Codex
+2026-12-14 | 2.2 viewer, foco, áudio, PiP e orçamento | aceita | ok (Windows 589, Linux 686, clippy-windows, GTK e OpenSpec strict; revisão R8) | - | 8 | pi ctx_4c26a66be692 | Codex

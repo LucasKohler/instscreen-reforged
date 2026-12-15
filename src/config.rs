@@ -25,6 +25,14 @@ pub enum AudioChoice {
 #[serde(default)]
 pub struct AppConfig {
     pub source: SourceChoice,
+    /// Accompanying webcam BY NAME (etapa 3, 2.1): when the chosen
+    /// source is a screen and this names a connected webcam, the
+    /// share sends screen+webcam as two tracks under one identity;
+    /// `None` = no accompanying webcam. Absent in older configs
+    /// (serde default). Ignored while the source itself is the
+    /// webcam (webcam-only share).
+    #[serde(default)]
+    pub webcam: Option<String>,
     pub audio: AudioChoice,
     pub preset: usize,
     /// 0 = unknown (BWE only).
@@ -58,6 +66,26 @@ pub struct AppConfig {
     /// preferences around it survive.
     #[serde(default, deserialize_with = "deserialize_persisted_room")]
     pub room: Option<crate::session::Room>,
+    /// Owner admission signing key (hex scalar, p256): signs grants and
+    /// refusals for the fixed room. Secret like the room token; NEVER
+    /// written into an invite (only its public key travels, as `k=`).
+    /// Absent in configs written before admission existed; generated and
+    /// persisted on first fixed-room ownership.
+    #[serde(default)]
+    pub owner_signing_key: Option<String>,
+    /// This installation's transmitter identity key (hex scalar, p256):
+    /// its public key is the stable identity under which this machine
+    /// asks other owners for a slot. Secret; never shared.
+    #[serde(default)]
+    pub transmitter_signing_key: Option<String>,
+    /// Local evidence that an admission authority for this profile was
+    /// already initialized (an empty snapshot was written before any
+    /// publisher of the first epoch could emit). Set together with that
+    /// first empty snapshot: a later MISSING snapshot with this flag set
+    /// cannot prove the room empty, so the next epoch quarantines for
+    /// the maximum grant validity instead of reopening every slot.
+    #[serde(default)]
+    pub admission_authority_initialized: bool,
 }
 
 /// Deserializer for `AppConfig::room` only: capture just this field as a
@@ -112,9 +140,26 @@ impl Drop for ConfigWriteLock {
 /// acquisition (never cloning it) transfers possession: rotation extracts
 /// it from the old session before teardown and hands it to the next one, so
 /// possession never lapses in between.
+/// A seat in somebody else's room: the owner public-key anchor from the
+/// invite, this installation's transmitter identity key (hex scalar) and
+/// the original invite link (the session's internet link).
+#[derive(Clone)]
+pub(crate) struct JoinSeat {
+    pub owner_pubhex: String,
+    pub identity_key_hex: String,
+    pub link: String,
+}
+
 pub struct RoomAcquisition {
     pub room: crate::session::Room,
     lease: Option<FixedRoomLease>,
+    /// Owner signing key (hex) when this acquisition owns the room
+    /// authority (fixed lease holder with a key ensured); the session's
+    /// relay signs with it. `None` falls back to an in-memory key.
+    admission_signer_hex: Option<String>,
+    /// Set only for a room joined from an invite: the session must win a
+    /// signed grant from that room's owner before any media route opens.
+    join_seat: Option<JoinSeat>,
 }
 
 impl RoomAcquisition {
@@ -125,7 +170,44 @@ impl RoomAcquisition {
 
     /// Ephemeral acquisition for an additional share: no lease, never persisted.
     pub(crate) fn ephemeral(room: crate::session::Room) -> Self {
-        Self { room, lease: None }
+        Self {
+            room,
+            lease: None,
+            admission_signer_hex: None,
+            join_seat: None,
+        }
+    }
+
+    /// Acquisition for transmitting into a room owned by someone else:
+    /// no lease (the fixed pair is untouched), admission required.
+    pub(crate) fn joining(
+        room: crate::session::Room,
+        owner_pubhex: String,
+        identity_key_hex: String,
+        link: String,
+    ) -> Self {
+        Self {
+            room,
+            lease: None,
+            admission_signer_hex: None,
+            join_seat: Some(JoinSeat {
+                owner_pubhex,
+                identity_key_hex,
+                link,
+            }),
+        }
+    }
+
+    pub(crate) fn join_seat(&self) -> Option<&JoinSeat> {
+        self.join_seat.as_ref()
+    }
+
+    pub(crate) fn admission_signer_hex(&self) -> Option<&str> {
+        self.admission_signer_hex.as_deref()
+    }
+
+    pub(crate) fn set_admission_signer_hex(&mut self, hex: String) {
+        self.admission_signer_hex = Some(hex);
     }
 
     /// Confirmed rotation at the normal config path, under the held lease.
@@ -160,6 +242,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             source: SourceChoice::Monitor(0),
+            webcam: None,
             audio: AudioChoice::Auto,
             preset: 2, // 1080p60
             upload_mbps: 0.0,
@@ -179,12 +262,391 @@ impl Default for AppConfig {
             screencast_tokens: Default::default(),
             screencast_window_token: None,
             room: None,
+            owner_signing_key: None,
+            transmitter_signing_key: None,
+            admission_authority_initialized: false,
         }
     }
 }
 
 pub(crate) fn path() -> Option<PathBuf> {
     Some(crate::platform::paths::config_dir().join("config.json"))
+}
+
+/// Side file holding the fixed room's outstanding admission grants. The
+/// acting owner rewrites it BEFORE emitting any grant, so a restarted
+/// owner can seed (and quarantine) every slot its previous epoch issued.
+/// Only the lease holder ever writes it.
+pub(crate) fn admission_log_path(config_path: &Path) -> PathBuf {
+    config_path.with_extension("admission.json")
+}
+
+/// Local evidence that an admission authority was already initialized
+/// for this profile: the persisted flag, or any config file that exists
+/// but cannot be parsed (a prior profile left it there). A missing
+/// config file is the only no-evidence case.
+fn admission_authority_initialized_at(config_path: &Path) -> bool {
+    match std::fs::read_to_string(config_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(text) => serde_json::from_str::<AppConfig>(text.trim_start_matches('\u{feff}'))
+            .map(|c| c.admission_authority_initialized)
+            .unwrap_or(true),
+    }
+}
+
+/// Persists the initialized evidence and confirms it durably: true
+/// only when the marker is readable back from disk after the write.
+/// A best-effort save is not enough — on first initialization the
+/// caller has just established an empty snapshot, so opening the
+/// authority on an unconfirmed marker would let a later snapshot
+/// loss reopen every slot (the profile would still read not
+/// initialized). Callers keep the authority closed (maximum block)
+/// while this returns false and retry on the next seed, after the
+/// write capability is restored.
+fn mark_admission_authority_initialized_at(config_path: &Path) -> bool {
+    if admission_authority_initialized_at(config_path) {
+        return true;
+    }
+    let mut cfg = AppConfig::load_from(config_path);
+    cfg.admission_authority_initialized = true;
+    if cfg.save_to_result(config_path).is_err() {
+        return false;
+    }
+    admission_authority_initialized_at(config_path)
+}
+
+/// Seeds for a new admission epoch at `config_path` plus an explicit
+/// quarantine floor (0 = none beyond what the seeded grants imply).
+///
+/// A readable snapshot is authoritative: its records seed the slots.
+/// Anything else cannot prove the room empty — grants are persisted
+/// BEFORE emission, so a torn/corrupt snapshot, a read error, or a
+/// snapshot missing AFTER this profile already initialized its
+/// authority may hide grants still valid for up to `ttl_secs`, and the
+/// next epoch quarantines until `now + ttl_secs + margin_secs`
+/// (maximum validity plus clock margin) instead of reopening.
+///
+/// The one safe exception is first creation: no snapshot AND no local
+/// evidence an authority ever initialized. There the empty snapshot
+/// and the evidence flag are established BEFORE any publisher starts,
+/// so a later absence is always detectable above. If that flag cannot
+/// be confirmed durably, the epoch stays closed (`u64::MAX`) instead
+/// of opening — see `mark_admission_authority_initialized_at`.
+///
+/// Production seeding goes through the room-bound
+/// `admission_seed_for_room`; this unbound variant remains only for the
+/// legacy regression tests that pin the original first-creation rules.
+#[allow(dead_code)]
+pub(crate) fn admission_seed_at(
+    config_path: &Path,
+    now: u64,
+    ttl_secs: u64,
+    margin_secs: u64,
+) -> (Vec<crate::relay::AdmissionGrantRecord>, u64) {
+    let max_blocked = now.saturating_add(ttl_secs).saturating_add(margin_secs);
+    let log = admission_log_path(config_path);
+    match std::fs::read_to_string(&log) {
+        Ok(text) => match serde_json::from_str::<Vec<crate::relay::AdmissionGrantRecord>>(&text) {
+            Ok(records) => {
+                if !admission_authority_initialized_at(config_path)
+                    && !mark_admission_authority_initialized_at(config_path)
+                {
+                    // Unconfirmed marker: never authorize this epoch;
+                    // the next seed retries the marking.
+                    return (records, u64::MAX);
+                }
+                (records, 0)
+            }
+            Err(_) => (Vec::new(), max_blocked),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if admission_authority_initialized_at(config_path) {
+                (Vec::new(), max_blocked)
+            } else {
+                match save_admission_snapshot(&log, &[]) {
+                    Ok(()) => {
+                        if !mark_admission_authority_initialized_at(config_path) {
+                            // The empty snapshot exists but the marker
+                            // could not be confirmed durably: opening
+                            // here would reopen every slot if the
+                            // snapshot is later lost. Stay closed for
+                            // the whole epoch; a later seed retries.
+                            return (Vec::new(), u64::MAX);
+                        }
+                        (Vec::new(), 0)
+                    }
+                    Err(_) => (Vec::new(), max_blocked),
+                }
+            }
+        }
+        Err(_) => (Vec::new(), max_blocked),
+    }
+}
+
+/// Outstanding grants from the snapshot at `path`; `None` when no usable
+/// snapshot is there (never written, unreadable, corrupt). Both the
+/// legacy bare-list format and the room-bound format are readable here;
+/// binding-aware seeding uses `load_admission_snapshot_bound` instead.
+#[allow(dead_code)]
+pub(crate) fn load_admission_snapshot(
+    path: &Path,
+) -> Option<Vec<crate::relay::AdmissionGrantRecord>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if let Ok(records) = serde_json::from_str(&text) {
+        return Some(records);
+    }
+    serde_json::from_str::<BoundAdmissionSnapshot>(&text)
+        .ok()
+        .map(|bound| bound.records)
+}
+
+/// Atomically replaces the snapshot at `path` (PID-scoped temp + rename).
+/// Errors carry no snapshot contents: grants name identities of the room.
+pub(crate) fn save_admission_snapshot(
+    path: &Path,
+    records: &[crate::relay::AdmissionGrantRecord],
+) -> anyhow::Result<()> {
+    let json = serde_json::to_string(records)
+        .map_err(|_| anyhow::anyhow!("não foi possível preparar as concessões"))?;
+    write_admission_snapshot_json(path, &json)
+}
+
+fn write_admission_snapshot_json(path: &Path, json: &str) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| anyhow::anyhow!("não foi possível salvar as concessões: {e}"))?;
+    }
+    let tmp = path.with_extension(format!("admission.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, json)
+        .map_err(|e| anyhow::anyhow!("não foi possível salvar as concessões: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::bail!("não foi possível salvar as concessões: {e}");
+    }
+    Ok(())
+}
+
+/// Room-bound snapshot format: the grants are only ever seeded into the
+/// exact room pair + owner anchor they were issued for. A rotated room
+/// (new id/token/anchor binding) therefore starts from an empty snapshot
+/// by construction — a rotation persisted in the config while the old
+/// snapshot clear never ran (crash, failed write, a rotation path that
+/// never cleared anything) can no longer lend the previous room's grants
+/// to the new room. The binding is a SHA-256 over the room id, room
+/// token and anchor public key, so neither secret travels in plain text
+/// beyond the snapshot file's own grants.
+#[derive(Serialize, Deserialize)]
+struct BoundAdmissionSnapshot {
+    v: u32,
+    room_binding: String,
+    anchor: String,
+    records: Vec<crate::relay::AdmissionGrantRecord>,
+}
+
+/// Stable identity of one room pair under one owner anchor, for binding
+/// a grant snapshot to that pair alone.
+pub(crate) fn admission_binding(room: &crate::session::Room, anchor_pubhex: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(
+        format!(
+            "instscreen-admission-v1\u{0}{}\u{0}{}\u{0}{}",
+            room.id, room.token, anchor_pubhex
+        )
+        .as_bytes(),
+    );
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Atomically replaces the snapshot at `path` bound to `room`/`anchor`.
+/// Errors carry no snapshot contents.
+pub(crate) fn save_admission_snapshot_for(
+    path: &Path,
+    room: &crate::session::Room,
+    anchor_pubhex: &str,
+    records: &[crate::relay::AdmissionGrantRecord],
+) -> anyhow::Result<()> {
+    // Âncora ausente/inutilizável ou divergente NESTA sala jamais
+    // sobrescreve o snapshot: sem identidade comprovada, persistir
+    // apagaria a evidência (ou ligaria o binding a uma chave
+    // errada) e reabriria as vagas. O chamador trata o erro como
+    // persistência falhada (rollback, nada emitido) até a
+    // identidade comprovada voltar; uma sala nova de verdade
+    // (Foreign) continua gravável, que é a rotação válida.
+    if anchor_pubhex.is_empty()
+        || matches!(
+            load_admission_snapshot_bound(path, room, anchor_pubhex),
+            AdmissionSnapshotLoad::AnchorMismatch(_)
+        )
+    {
+        anyhow::bail!("snapshot de admissão preservado: âncora não comprovada");
+    }
+    let bound = BoundAdmissionSnapshot {
+        v: 1,
+        room_binding: admission_binding(room, anchor_pubhex),
+        anchor: anchor_pubhex.to_string(),
+        records: records.to_vec(),
+    };
+    let json = serde_json::to_string(&bound)
+        .map_err(|_| anyhow::anyhow!("não foi possível preparar as concessões"))?;
+    write_admission_snapshot_json(path, &json)
+}
+
+/// Classification of the snapshot at `path` against one room/anchor.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AdmissionSnapshotLoad {
+    /// Bound to this room/anchor: these records seed this room.
+    Matching(Vec<crate::relay::AdmissionGrantRecord>),
+    /// Legacy bare-list format (written before binding existed): room
+    /// belonging cannot be proven, so seeding adopts them conservatively
+    /// (slots stay blocked until their expiry) and migrates the file to
+    /// the bound format for the current room.
+    Legacy(Vec<crate::relay::AdmissionGrantRecord>),
+    /// Bound to a different room/anchor (a rotated-away pair): its
+    /// grants belong to that room alone and seed nothing here.
+    Foreign,
+    /// Bound to THIS room pair under a DIFFERENT owner anchor (key
+    /// lost/regenerated, signer unusable at startup): the snapshot
+    /// proves this room, but the current identity is unproven —
+    /// never rotation evidence. The file is preserved untouched and
+    /// the gate stays closed until the proven identity returns.
+    AnchorMismatch(Vec<crate::relay::AdmissionGrantRecord>),
+    /// No snapshot file there.
+    Missing,
+    /// Present but unreadable/corrupt/unrecognizable: proves nothing.
+    Unusable,
+}
+
+pub(crate) fn load_admission_snapshot_bound(
+    path: &Path,
+    room: &crate::session::Room,
+    anchor_pubhex: &str,
+) -> AdmissionSnapshotLoad {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return AdmissionSnapshotLoad::Missing;
+        }
+        Err(_) => return AdmissionSnapshotLoad::Unusable,
+    };
+    if let Ok(records) = serde_json::from_str::<Vec<crate::relay::AdmissionGrantRecord>>(&text) {
+        return AdmissionSnapshotLoad::Legacy(records);
+    }
+    match serde_json::from_str::<BoundAdmissionSnapshot>(&text) {
+        Ok(bound)
+            if bound.v == 1
+                && bound.room_binding == admission_binding(room, anchor_pubhex)
+                && bound.anchor == anchor_pubhex =>
+        {
+            AdmissionSnapshotLoad::Matching(bound.records)
+        }
+        Ok(bound)
+            if bound.v == 1 && bound.room_binding == admission_binding(room, &bound.anchor) =>
+        {
+            // O binding casa com ESTA sala sob a âncora gravada no
+            // arquivo, mas não com a âncora corrente: mesma sala,
+            // identidade do dono não comprovada — não é rotação.
+            AdmissionSnapshotLoad::AnchorMismatch(bound.records)
+        }
+        Ok(bound) if bound.v == 1 => AdmissionSnapshotLoad::Foreign,
+        _ => AdmissionSnapshotLoad::Unusable,
+    }
+}
+
+/// Seeds for a new admission epoch of one specific room/anchor at
+/// `config_path`, bound by `load_admission_snapshot_bound` (see
+/// `admission_seed_at` for the quarantine rules the variants share):
+/// a matching snapshot seeds its records; a legacy bare snapshot is
+/// adopted conservatively and rewritten bound to this room; a foreign
+/// snapshot (previous room) seeds nothing and is replaced by this
+/// room's empty bound snapshot before any publisher starts; a missing
+/// snapshot after initialization, or an unusable one, quarantines for
+/// the maximum validity; only a first-ever authority (no snapshot, no
+/// initialized evidence) establishes the empty snapshot and opens —
+/// and only once the initialized marker is confirmed durably. While
+/// that confirmation fails the authority stays closed for the whole
+/// epoch (`u64::MAX` block): the seeded records still occupy their
+/// slots, nothing is authorized or persisted for emission, and the
+/// next seed (after writability is restored) retries the marking.
+#[allow(dead_code)] // production callers are the app/session authority builders; tests pin every variant
+pub(crate) fn admission_seed_for_room(
+    config_path: &Path,
+    room: &crate::session::Room,
+    anchor_pubhex: &str,
+    now: u64,
+    ttl_secs: u64,
+    margin_secs: u64,
+) -> (Vec<crate::relay::AdmissionGrantRecord>, u64) {
+    let max_blocked = now.saturating_add(ttl_secs).saturating_add(margin_secs);
+    let log = admission_log_path(config_path);
+    // Âncora ausente/inutilizável na sala fixa nunca é evidência de
+    // rotação: nada se lê como Foreign, nada se sobrescreve (nem o
+    // marcador se toca) e o gate fica fechado a época inteira até a
+    // identidade comprovada voltar a ser derivável do signer.
+    if anchor_pubhex.is_empty() {
+        return (Vec::new(), u64::MAX);
+    }
+    match load_admission_snapshot_bound(&log, room, anchor_pubhex) {
+        AdmissionSnapshotLoad::AnchorMismatch(records) => {
+            // Mesma sala sob outra âncora: as concessões seguem
+            // ocupando as vagas e o arquivo fica intocado; a época
+            // inteira fechada (`u64::MAX`) até a âncora comprovada
+            // voltar — nunca semear vazio como "sala rotacionada".
+            (records, u64::MAX)
+        }
+        AdmissionSnapshotLoad::Matching(records) => {
+            if !admission_authority_initialized_at(config_path)
+                && !mark_admission_authority_initialized_at(config_path)
+            {
+                return (records, u64::MAX);
+            }
+            (records, 0)
+        }
+        AdmissionSnapshotLoad::Legacy(records) => {
+            let confirmed = admission_authority_initialized_at(config_path)
+                || mark_admission_authority_initialized_at(config_path);
+            // Migrate in place so the next start (or a rotation) reads a
+            // bound format; a failed rewrite only re-adopts the same
+            // legacy records conservatively next time, never drops them.
+            let _ = save_admission_snapshot_for(&log, room, anchor_pubhex, &records);
+            if !confirmed {
+                return (records, u64::MAX);
+            }
+            (records, 0)
+        }
+        AdmissionSnapshotLoad::Foreign => {
+            match save_admission_snapshot_for(&log, room, anchor_pubhex, &[]) {
+                Ok(()) => {
+                    if !admission_authority_initialized_at(config_path)
+                        && !mark_admission_authority_initialized_at(config_path)
+                    {
+                        return (Vec::new(), u64::MAX);
+                    }
+                    (Vec::new(), 0)
+                }
+                Err(_) => (Vec::new(), max_blocked),
+            }
+        }
+        AdmissionSnapshotLoad::Missing => {
+            if admission_authority_initialized_at(config_path) {
+                (Vec::new(), max_blocked)
+            } else {
+                match save_admission_snapshot_for(&log, room, anchor_pubhex, &[]) {
+                    Ok(()) => {
+                        if !mark_admission_authority_initialized_at(config_path) {
+                            // Empty snapshot established but marker not
+                            // durably confirmed: stays closed all epoch
+                            // (a later snapshot loss must not reopen).
+                            return (Vec::new(), u64::MAX);
+                        }
+                        (Vec::new(), 0)
+                    }
+                    Err(_) => (Vec::new(), max_blocked),
+                }
+            }
+        }
+        AdmissionSnapshotLoad::Unusable => (Vec::new(), max_blocked),
+    }
 }
 
 impl AppConfig {
@@ -271,6 +733,21 @@ impl AppConfig {
         if let AudioChoice::App(a) = &c.audio {
             c.audio = AudioChoice::Apps(vec![a.clone()]);
         }
+        // Admission keys are only ever written by the generators below:
+        // anything else (mistyped, malformed, off-curve) is dropped like a
+        // malformed room half, keeping the readable preferences around it.
+        if c.owner_signing_key
+            .as_deref()
+            .is_some_and(|k| !crate::relay::valid_signing_key_hex(k))
+        {
+            c.owner_signing_key = None;
+        }
+        if c.transmitter_signing_key
+            .as_deref()
+            .is_some_and(|k| !crate::relay::valid_signing_key_hex(k))
+        {
+            c.transmitter_signing_key = None;
+        }
         Some((c, false))
     }
 
@@ -297,11 +774,31 @@ impl AppConfig {
     /// file at `p` contributes its room field exactly as saved (even `None`:
     /// a plain save never resurrects a pair over a recorded absence); only a
     /// missing target (exporting to an explicitly empty path) keeps this
-    /// instance's room.
+    /// instance's room. The admission evidence merges monotonically too:
+    /// the initialized marker can only move false -> true (a stale copy
+    /// loaded before the first authority seeding must never clear the
+    /// evidence another instance persisted, or a later missing snapshot
+    /// would reopen every slot), and a signing key this instance never
+    /// loaded (`None`) never deletes the key currently persisted — an
+    /// explicit `Some` is this instance's chosen value and still wins, so
+    /// malformed values keep degrading to absent at parse as before.
     fn save_to_result_locked(&self, p: &std::path::Path) -> anyhow::Result<()> {
         let mut merged = self.clone();
+        // Evidence is read before `read_disk_locked` possibly moves an
+        // unreadable file aside: after the move the path looks simply
+        // missing, but an unreadable existing profile is still evidence.
+        if admission_authority_initialized_at(p) {
+            merged.admission_authority_initialized = true;
+        }
         if let Some((disk, _)) = Self::read_disk_locked(p)? {
             merged.room = disk.room;
+            merged.admission_authority_initialized |= disk.admission_authority_initialized;
+            if merged.owner_signing_key.is_none() {
+                merged.owner_signing_key = disk.owner_signing_key;
+            }
+            if merged.transmitter_signing_key.is_none() {
+                merged.transmitter_signing_key = disk.transmitter_signing_key;
+            }
         }
         merged.write_atomic_locked(p)
     }
@@ -360,6 +857,8 @@ impl AppConfig {
             Ok(room) => Ok(RoomAcquisition {
                 room,
                 lease: Some(lease),
+                admission_signer_hex: self.owner_signing_key.clone(),
+                join_seat: None,
             }),
             Err(e) => Err(e),
         }
@@ -375,6 +874,7 @@ impl AppConfig {
         path: &std::path::Path,
     ) -> anyhow::Result<crate::session::Room> {
         let _lock = Self::acquire_write_lock(path)?;
+        let evidence = admission_authority_initialized_at(path);
         let (mut base, existing) = match Self::read_disk_locked(path)? {
             Some((disk, _)) => {
                 let room = disk.room.clone();
@@ -382,6 +882,7 @@ impl AppConfig {
             }
             None => (self.clone(), None),
         };
+        base.admission_authority_initialized |= evidence;
         if let Some(room) = existing {
             self.room = Some(room.clone());
             return Ok(room);
@@ -427,6 +928,69 @@ impl AppConfig {
         let candidate = Self::rotate_pair_locked(path, self)?;
         self.room = Some(candidate.clone());
         Ok(Some(candidate))
+    }
+
+    /// Ensures this profile's owner signing key exists (generating and
+    /// persisting it under the write lock when absent or invalid) and
+    /// returns its public key hex. The disk copy wins: a key another
+    /// instance persisted is adopted, never overwritten by a stale load.
+    pub(crate) fn ensure_owner_signing_key_at(&mut self, path: &Path) -> anyhow::Result<String> {
+        let _lock = Self::acquire_write_lock(path)?;
+        let evidence = admission_authority_initialized_at(path);
+        let mut base = match Self::read_disk_locked(path)? {
+            Some((disk, _)) => disk,
+            None => self.clone(),
+        };
+        base.admission_authority_initialized |= evidence;
+        if let Some(existing) = base
+            .owner_signing_key
+            .clone()
+            .filter(|k| crate::relay::valid_signing_key_hex(k))
+        {
+            let pubhex = crate::relay::pubkey_hex_from_private_hex(&existing)
+                .ok_or_else(|| anyhow::anyhow!("chave do dono inválida"))?;
+            self.owner_signing_key = Some(existing);
+            return Ok(pubhex);
+        }
+        let key = crate::relay::new_signing_key();
+        let hex = crate::relay::signing_key_hex(&key);
+        base.owner_signing_key = Some(hex.clone());
+        base.write_atomic_locked(path)
+            .map_err(|e| anyhow::anyhow!("não foi possível salvar a chave do dono: {e:#}"))?;
+        self.owner_signing_key = Some(hex);
+        Ok(crate::relay::pubkey_hex(&key))
+    }
+
+    /// Ensures this installation's transmitter identity key exists
+    /// (generating and persisting it under the write lock when absent or
+    /// invalid) and returns its private key hex for the session to sign
+    /// admission requests with. Same disk-wins rule as the owner key.
+    pub(crate) fn ensure_transmitter_signing_key_at(
+        &mut self,
+        path: &Path,
+    ) -> anyhow::Result<String> {
+        let _lock = Self::acquire_write_lock(path)?;
+        let evidence = admission_authority_initialized_at(path);
+        let mut base = match Self::read_disk_locked(path)? {
+            Some((disk, _)) => disk,
+            None => self.clone(),
+        };
+        base.admission_authority_initialized |= evidence;
+        if let Some(existing) = base
+            .transmitter_signing_key
+            .clone()
+            .filter(|k| crate::relay::valid_signing_key_hex(k))
+        {
+            self.transmitter_signing_key = Some(existing.clone());
+            return Ok(existing);
+        }
+        let hex = crate::relay::signing_key_hex(&crate::relay::new_signing_key());
+        base.transmitter_signing_key = Some(hex.clone());
+        base.write_atomic_locked(path).map_err(|e| {
+            anyhow::anyhow!("não foi possível salvar a chave de transmissor: {e:#}")
+        })?;
+        self.transmitter_signing_key = Some(hex.clone());
+        Ok(hex)
     }
 
     /// Stable lease side-file path for a config path (never removed).
@@ -524,10 +1088,12 @@ impl AppConfig {
         path: &std::path::Path,
         fallback: &Self,
     ) -> anyhow::Result<crate::session::Room> {
+        let evidence = admission_authority_initialized_at(path);
         let mut base = match Self::read_disk_locked(path)? {
             Some((disk, _)) => disk,
             None => fallback.clone(),
         };
+        base.admission_authority_initialized |= evidence;
         let candidate = crate::session::Room::generate();
         base.room = Some(candidate.clone());
         base.write_atomic_locked(path)
@@ -698,6 +1264,27 @@ mod tests {
         assert!(back.private_stream);
         assert_eq!(back.viewer_name, "sala-sintetica");
         assert_eq!(back.max_viewers, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webcam_accompaniment_defaults_absent_and_roundtrips() {
+        // Etapa 3, 2.1: configs written before the field existed load
+        // without an accompanying webcam; a named one roundtrips.
+        let legacy: AppConfig =
+            serde_json::from_str("{\"source\":{\"Monitor\":0}}").unwrap_or_default();
+        // (parse_with_migration is the real ingestion path; a bare
+        // deserialize of partial JSON also fills serde defaults.)
+        assert_eq!(legacy.webcam, None);
+        let dir = temp_config_dir("webcam-roundtrip");
+        let p = dir.join("config.json");
+        let c = AppConfig {
+            webcam: Some("FaceCam 4K".into()),
+            ..Default::default()
+        };
+        c.save_to(&p);
+        let back = AppConfig::load_from(&p);
+        assert_eq!(back.webcam.as_deref(), Some("FaceCam 4K"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1515,5 +2102,474 @@ mod tests {
                 "{label}: absent or malformed room must be None"
             );
         }
+    }
+
+    #[test]
+    fn owner_and_transmitter_signing_keys_persist_and_snapshot_roundtrips() {
+        // Chaves de assinatura vivem só no config local (nunca no convite) e
+        // são estáveis entre cargas; snapshot de concessões é ida-e-volta.
+        let dir = temp_config_dir("signing-keys");
+        let p = dir.join("config.json");
+        let mut cfg = AppConfig::load_from(&p);
+        let owner_pub = cfg.ensure_owner_signing_key_at(&p).expect("chave do dono");
+        assert_eq!(
+            cfg.ensure_owner_signing_key_at(&p).expect("chave estável"),
+            owner_pub,
+            "segunda garantia não troca a chave persistida"
+        );
+        let tx_pub = cfg
+            .ensure_transmitter_signing_key_at(&p)
+            .expect("chave de transmissor");
+        assert_ne!(owner_pub, tx_pub);
+        let reloaded = AppConfig::load_from(&p);
+        assert_eq!(
+            reloaded
+                .owner_signing_key
+                .as_deref()
+                .and_then(crate::relay::signing_key_from_hex)
+                .map(|k| crate::relay::pubkey_hex(&k)),
+            Some(owner_pub.clone())
+        );
+        // Chave malformada no disco degrada para ausente, nunca para outra.
+        let mut broken = AppConfig::load_from(&p);
+        broken.owner_signing_key = Some("lixo".into());
+        broken.save_to(&p);
+        assert_eq!(AppConfig::load_from(&p).owner_signing_key, None);
+        // Snapshot das concessões do epoch (persist-before-emit do dono).
+        let record = crate::relay::AdmissionGrantRecord {
+            grant: crate::relay::AdmissionGrant {
+                identity: "identidade-sintetica".into(),
+                attempt: "tentativa-sintetica".into(),
+                authority: "dono-epoch-sintetico".into(),
+                revision: 2,
+                expires_at: 4_102_444_800,
+            },
+            sources: vec![crate::relay::TransmitterSource::Screen],
+        };
+        let log = crate::config::admission_log_path(&p);
+        crate::config::save_admission_snapshot(&log, std::slice::from_ref(&record)).unwrap();
+        assert_eq!(
+            crate::config::load_admission_snapshot(&log),
+            Some(vec![record])
+        );
+        assert!(
+            crate::config::load_admission_snapshot(&dir.join("inexistente.json")).is_none(),
+            "snapshot ausente carrega vazio"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn synthetic_grant_record() -> crate::relay::AdmissionGrantRecord {
+        crate::relay::AdmissionGrantRecord {
+            grant: crate::relay::AdmissionGrant {
+                identity: "identidade-sintetica".into(),
+                attempt: "tentativa-sintetica".into(),
+                authority: "dono-epoch-sintetico".into(),
+                revision: 2,
+                expires_at: 4_102_444_800,
+            },
+            sources: vec![crate::relay::TransmitterSource::Screen],
+        }
+    }
+
+    #[test]
+    fn stale_pref_save_preserves_admission_marker_and_signing_keys() {
+        // Primeira inicialização: a instância velha carregou chaves
+        // `None` e o marcador desligado antes de outra instância
+        // garantir as chaves e semear a primeira autoridade. Salvar só
+        // preferências a partir dela não pode apagar nem as chaves
+        // atuais persistidas nem a evidência de inicialização — sem a
+        // evidência, um snapshot perdido reabriria todas as vagas.
+        let dir = temp_config_dir("stale-admission-merge");
+        let p = dir.join("config.json");
+        let mut stale = AppConfig::load_from(&p);
+        assert!(stale.owner_signing_key.is_none());
+        assert!(stale.transmitter_signing_key.is_none());
+        assert!(!stale.admission_authority_initialized);
+
+        let mut fresh = AppConfig::load_from(&p);
+        fresh
+            .ensure_owner_signing_key_at(&p)
+            .expect("chave do dono");
+        fresh
+            .ensure_transmitter_signing_key_at(&p)
+            .expect("chave do transmissor");
+        let log = crate::config::admission_log_path(&p);
+        let (seeded, blocked) = crate::config::admission_seed_at(&p, 1_000_000, 90, 120);
+        assert!(seeded.is_empty() && blocked == 0, "primeira criação abre");
+        assert!(AppConfig::load_from(&p).admission_authority_initialized);
+
+        stale.viewer_name = "preferencia-sintetica".into();
+        stale.preset = 1;
+        stale.save_to(&p);
+
+        let on_disk = AppConfig::load_from(&p);
+        assert!(
+            on_disk.admission_authority_initialized,
+            "marcador monotônico sobrevive ao save velho"
+        );
+        assert_eq!(
+            on_disk.owner_signing_key, fresh.owner_signing_key,
+            "chave do dono atual preservada"
+        );
+        assert_eq!(
+            on_disk.transmitter_signing_key, fresh.transmitter_signing_key,
+            "chave do transmissor atual preservada"
+        );
+        assert_eq!(on_disk.viewer_name, "preferencia-sintetica");
+        assert_eq!(on_disk.preset, 1);
+
+        // E a evidência preservada é exatamente a que faz a perda do
+        // snapshot quarentenar no máximo em vez de reabrir a sala.
+        std::fs::remove_file(&log).unwrap();
+        let (seeded, blocked) = crate::config::admission_seed_at(&p, 2_000_000, 90, 120);
+        assert!(seeded.is_empty());
+        assert_eq!(blocked, 2_000_000 + 90 + 120, "perda quarentena no máximo");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bound_snapshot_does_not_lend_grants_across_interrupted_rotation() {
+        // Rotação fora do OwnerPresence (suporte da sessão) ou
+        // interrompida entre persistir a sala nova e limpar o
+        // snapshot: a sala nova semeia do snapshot VINCULADO a ela —
+        // vazio, sem quarentena herdada — nunca das concessões da
+        // sala anterior.
+        let dir = temp_config_dir("bound-snapshot-rotation");
+        let p = dir.join("config.json");
+        let anchor = "ancora-sintetica-do-dono";
+        let record = synthetic_grant_record();
+        let mut cfg = AppConfig::load_from(&p);
+        let mut holder = cfg.acquire_room_for_share_at(&p).unwrap();
+        assert!(holder.is_fixed());
+        let room_a = holder.room.clone();
+        let log = crate::config::admission_log_path(&p);
+        crate::config::save_admission_snapshot_for(
+            &log,
+            &room_a,
+            anchor,
+            std::slice::from_ref(&record),
+        )
+        .unwrap();
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room_a, anchor, 1_000, 90, 120);
+        assert_eq!(seeded, vec![record.clone()]);
+        assert_eq!(blocked, 0);
+
+        // Rotação confirmada sob a lease persiste a sala nova; o
+        // snapshot continua o da sala antiga (limpeza interrompida).
+        holder.rotate_at(&mut cfg, &p).unwrap();
+        let room_b = holder.room.clone();
+        assert_ne!(room_b, room_a);
+        drop(holder);
+
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room_b, anchor, 2_000, 90, 120);
+        assert!(
+            seeded.is_empty(),
+            "concessões da sala anterior não são emprestadas"
+        );
+        assert_eq!(blocked, 0, "sala nova não herda quarentena da anterior");
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room_b, anchor),
+            crate::config::AdmissionSnapshotLoad::Matching(Vec::new()),
+            "snapshot vazio vinculado estabelecido para a sala nova"
+        );
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room_a, anchor),
+            crate::config::AdmissionSnapshotLoad::Foreign,
+        );
+
+        // O persist da sala nova grava no formato vinculado: reler
+        // pela sala antiga continua Foreign, pela nova é Matching.
+        crate::config::save_admission_snapshot_for(
+            &log,
+            &room_b,
+            anchor,
+            std::slice::from_ref(&record),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room_b, anchor),
+            crate::config::AdmissionSnapshotLoad::Matching(vec![record])
+        );
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room_a, anchor),
+            crate::config::AdmissionSnapshotLoad::Foreign,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_snapshot_adopted_conservatively_and_migrated_to_bound_format() {
+        // Migração conservadora: snapshot legado (lista nua, sem
+        // vínculo) não pode ser provado de outra sala, então suas
+        // concessões são adotadas (e o piso de quarentena vem da
+        // expiração delas no árbitro) e o arquivo é reescrito no
+        // formato vinculado à sala atual. Depois disso, uma rotação
+        // não herda nada.
+        let dir = temp_config_dir("legacy-snapshot-migration");
+        let p = dir.join("config.json");
+        let room = crate::session::Room::generate();
+        let anchor = "ancora-sintetica-do-dono";
+        let record = synthetic_grant_record();
+        let log = crate::config::admission_log_path(&p);
+        crate::config::save_admission_snapshot(&log, std::slice::from_ref(&record)).unwrap();
+
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room, anchor, 1_000, 90, 120);
+        assert_eq!(
+            seeded,
+            vec![record.clone()],
+            "legado adotado, nunca descartado"
+        );
+        assert_eq!(blocked, 0);
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room, anchor),
+            crate::config::AdmissionSnapshotLoad::Matching(vec![record.clone()]),
+            "arquivo migrado para o formato vinculado"
+        );
+        assert_eq!(
+            crate::config::load_admission_snapshot(&log),
+            Some(vec![record]),
+            "leitura legada continua enxergando as concessões"
+        );
+
+        let rotated = crate::session::Room::generate();
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &rotated, anchor, 2_000, 90, 120);
+        assert!(
+            seeded.is_empty() && blocked == 0,
+            "rotação não herda o legado"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admission_seed_first_creation_marks_evidence_then_missing_or_corrupt_quarantines_max() {
+        // Primeira criação (sem config nem snapshot): abre já, mas deixa
+        // o snapshot vazio e a evidência de inicialização no disco. A
+        // partir daí snapshot ausente/corrompido não prova sala vazia:
+        // quarentena de validade máxima (ttl + margem).
+        let dir = temp_config_dir("admission-seed");
+        let p = dir.join("config.json");
+        let log = crate::config::admission_log_path(&p);
+        let (seeded, blocked) = crate::config::admission_seed_at(&p, 1_000_000, 90, 120);
+        assert!(seeded.is_empty());
+        assert_eq!(blocked, 0, "primeira criação abre sem quarentena");
+        assert_eq!(
+            crate::config::load_admission_snapshot(&log),
+            Some(Vec::new()),
+            "snapshot vazio estabelecido antes de qualquer emissão"
+        );
+        assert!(
+            AppConfig::load_from(&p).admission_authority_initialized,
+            "evidência local de inicialização persistida"
+        );
+        // Snapshot some depois da inicialização: quarentena máxima.
+        std::fs::remove_file(&log).unwrap();
+        let (seeded, blocked) = crate::config::admission_seed_at(&p, 2_000_000, 90, 120);
+        assert!(seeded.is_empty());
+        assert_eq!(blocked, 2_000_000 + 90 + 120, "ausência pós-reabertura");
+        // Snapshot corrompido: a mesma quarentena máxima, nunca sala vazia.
+        std::fs::write(&log, "{quebrado").unwrap();
+        let (seeded, blocked) = crate::config::admission_seed_at(&p, 3_000_000, 90, 120);
+        assert!(seeded.is_empty());
+        assert_eq!(
+            blocked,
+            3_000_000 + 90 + 120,
+            "corrupção não prova ausência"
+        );
+        // Snapshot legível volta a ser a autoridade das vagas semeadas.
+        let record = crate::relay::AdmissionGrantRecord {
+            grant: crate::relay::AdmissionGrant {
+                identity: "identidade-sintetica".into(),
+                attempt: "tentativa-sintetica".into(),
+                authority: "dono-epoch-sintetico".into(),
+                revision: 2,
+                expires_at: 4_102_444_800,
+            },
+            sources: vec![crate::relay::TransmitterSource::Screen],
+        };
+        crate::config::save_admission_snapshot(&log, std::slice::from_ref(&record)).unwrap();
+        let (seeded, blocked) = crate::config::admission_seed_at(&p, 4_000_000, 90, 120);
+        assert_eq!(seeded, vec![record]);
+        assert_eq!(blocked, 0, "a quarentena vem das concessões semeadas");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admission_marker_write_failure_keeps_authority_closed_until_restored() {
+        // Falha controlada do marcador, sem segredos reais: um
+        // diretório ocupa o caminho da trava de escrita da config,
+        // então todo save da config falha — mas o snapshot (arquivo
+        // vizinho) continua gravável. Na primeira inicialização o
+        // snapshot vazio é estabelecido e o marcador NÃO pode ser
+        // confirmado: a autoridade fica fechada a época inteira
+        // (`u64::MAX`), nunca abre com evidência falsa. Se o snapshot
+        // se perder nesse estado, continua fechada. Restaurada a
+        // escrita, a próxima semeadura repete a marcação, confirma
+        // duravelmente e só então abre — e a partir daí a perda do
+        // snapshot quarentena no máximo, como manda a 1.1.
+        let dir = temp_config_dir("admission-marker-failure");
+        let p = dir.join("config.json");
+        let room = crate::session::Room::generate();
+        let anchor = "ancora-sintetica-do-dono";
+        let log = crate::config::admission_log_path(&p);
+        let lock_dir = AppConfig::write_lock_path(&p);
+        std::fs::create_dir_all(&lock_dir).unwrap();
+
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room, anchor, 1_000, 90, 120);
+        assert!(seeded.is_empty());
+        assert_eq!(
+            blocked,
+            u64::MAX,
+            "marcador não confirmado: autoridade fechada, nunca abre"
+        );
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room, anchor),
+            crate::config::AdmissionSnapshotLoad::Matching(Vec::new()),
+            "snapshot vazio foi estabelecido, mas sem evidência durável"
+        );
+        assert!(
+            !crate::config::admission_authority_initialized_at(&p),
+            "perfil continua sem evidência enquanto a escrita falha"
+        );
+
+        // O snapshot se perde com a escrita ainda falhando: recria o
+        // vazio, tenta de novo e continua fechado — nunca reabre.
+        std::fs::remove_file(&log).unwrap();
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room, anchor, 2_000, 90, 120);
+        assert!(seeded.is_empty());
+        assert_eq!(blocked, u64::MAX, "perda sob falha continua fechada");
+        assert!(!crate::config::admission_authority_initialized_at(&p));
+
+        // Restauração: repetida a marcação, ela confirma durável e a
+        // autoridade abre sobre o snapshot vazio já estabelecido.
+        std::fs::remove_dir_all(&lock_dir).unwrap();
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room, anchor, 3_000, 90, 120);
+        assert!(seeded.is_empty());
+        assert_eq!(blocked, 0, "marcador confirmado: abre uma única vez");
+        assert!(
+            AppConfig::load_from(&p).admission_authority_initialized,
+            "evidência relida do disco após a gravação"
+        );
+
+        // E agora a perda do snapshot quarentena no máximo (1.1).
+        std::fs::remove_file(&log).unwrap();
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room, anchor, 4_000, 90, 120);
+        assert!(seeded.is_empty());
+        assert_eq!(
+            blocked,
+            4_000 + 90 + 120,
+            "perda pós-confirmação quarentena"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_anchor_never_counts_as_rotation_and_preserves_snapshot() {
+        // Achado R2 (3): chave do dono ausente/inutilizável deriva
+        // âncora vazia na sala fixa. Isso jamais é evidência de
+        // rotação: o snapshot vinculado continua intacto no disco
+        // (nem Foreign substituído, nem persist com âncora vazia) e
+        // o gate fica fechado até a identidade comprovada voltar.
+        let dir = temp_config_dir("anchor-missing");
+        let p = dir.join("config.json");
+        let room = crate::session::Room::generate();
+        let anchor = "ancora-sintetica-do-dono";
+        let record = synthetic_grant_record();
+        let log = crate::config::admission_log_path(&p);
+        crate::config::save_admission_snapshot_for(
+            &log,
+            &room,
+            anchor,
+            std::slice::from_ref(&record),
+        )
+        .unwrap();
+        let before = std::fs::read(&log).unwrap();
+
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room, "", 1_000, 90, 120);
+        assert!(seeded.is_empty());
+        assert_eq!(blocked, u64::MAX, "sem âncora comprovada o gate não abre");
+        assert_eq!(
+            std::fs::read(&log).unwrap(),
+            before,
+            "snapshot preservado byte a byte, nunca substituído como rotação"
+        );
+        assert!(
+            crate::config::save_admission_snapshot_for(&log, &room, "", &[]).is_err(),
+            "persist com âncora vazia é recusado (rollback no dono)"
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room, anchor),
+            crate::config::AdmissionSnapshotLoad::Matching(vec![record.clone()]),
+            "identidade original continua comprovável no snapshot"
+        );
+        // Restabelecida a âncora, a semeadura volta ao caminho normal.
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room, anchor, 2_000, 90, 120);
+        assert_eq!(seeded, vec![record]);
+        assert_eq!(blocked, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_room_different_anchor_is_not_rotation_but_real_room_change_is() {
+        // Achado R2 (3), contraste: mesma sala sob OUTRA âncora
+        // (chave perdida/regenerada) não é rotação — preserva o
+        // snapshot e fecha o gate. Já uma sala nova de verdade sob
+        // a MESMA âncora comprovada continua Foreign: a rotação
+        // válida estabelece o snapshot vazio da sala nova.
+        let dir = temp_config_dir("anchor-mismatch");
+        let p = dir.join("config.json");
+        let room_a = crate::session::Room::generate();
+        let anchor_old = "ancora-sintetica-do-dono";
+        let anchor_new = "outra-ancora-sintetica-do-dono";
+        let record = synthetic_grant_record();
+        let log = crate::config::admission_log_path(&p);
+        crate::config::save_admission_snapshot_for(
+            &log,
+            &room_a,
+            anchor_old,
+            std::slice::from_ref(&record),
+        )
+        .unwrap();
+        let before = std::fs::read(&log).unwrap();
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room_a, anchor_new),
+            crate::config::AdmissionSnapshotLoad::AnchorMismatch(vec![record.clone()]),
+            "binding prova ESTA sala sob a âncora antiga"
+        );
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room_a, anchor_new, 1_000, 90, 120);
+        assert_eq!(seeded, vec![record.clone()], "vagas seguem ocupadas");
+        assert_eq!(blocked, u64::MAX, "gate fechado até a identidade voltar");
+        assert_eq!(std::fs::read(&log).unwrap(), before, "snapshot intocado");
+        assert!(
+            crate::config::save_admission_snapshot_for(&log, &room_a, anchor_new, &[]).is_err(),
+            "persist sob âncora divergente na mesma sala é recusado"
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+        // Diferença real de sala, mesma âncora: rotação válida.
+        let room_b = crate::session::Room::generate();
+        let (seeded, blocked) =
+            crate::config::admission_seed_for_room(&p, &room_b, anchor_old, 2_000, 90, 120);
+        assert!(
+            seeded.is_empty() && blocked == 0,
+            "rotação válida não herda nada"
+        );
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &room_b, anchor_old),
+            crate::config::AdmissionSnapshotLoad::Matching(Vec::new()),
+            "snapshot vazio vinculado estabelecido para a sala nova"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

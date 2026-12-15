@@ -30,7 +30,10 @@ use crate::capture::{self, Source};
 use crate::config::{AppConfig, AudioChoice, RoomAcquisition, SourceChoice};
 use crate::gpu::Gpu;
 use crate::pipeline::Preset;
-use crate::relay::{Handler, PresenceKind, Relay, RelayConfig};
+use crate::relay::{
+    AdmissionDecision, AdmissionGrantRecord, Handler, OwnerAdmissionConfig, PresenceKind, Relay,
+    RelayConfig,
+};
 use crate::session::{Room, Session, SessionConfig};
 use crate::video::VideoView;
 use crate::viewer::{Phase, Watch};
@@ -102,13 +105,39 @@ pub(super) struct Sample {
 pub(super) type DeviceLists = Vec<(String, String)>;
 
 pub(super) struct Stream {
+    /// Display/dedup key: the pasted link for a manual watch, the
+    /// discovered origin key (`owner` or a joiner identity) for one
+    /// opened by room discovery (etapa 3, 2.2).
     pub link: String,
+    /// Link actually used to (re)connect: the pasted link, or the
+    /// canonical room link for a discovered origin.
+    pub room_link: String,
+    /// Discovered origin this watch is addressed to (`None` = the
+    /// historic owner route of a manually pasted link).
+    pub target: Option<crate::viewer::OriginTarget>,
     pub watch: Watch,
-    pub view: VideoView,
+    /// One render view per track (`[screen, webcam]`, R1): each
+    /// origin/track pair owns independent GL textures and frame
+    /// state, so a screen upload (or a paused/empty tick) on one
+    /// track can never paint over the other track's picture.
+    pub views: [VideoView; 2],
     /// Individual stream volume (0.0..=1.0), multiplied by `cfg.stream_volume`.
     pub volume: f32,
     /// Individual stream mute toggle.
     pub muted: bool,
+    /// Track currently emphasized for this origin (high layer asked):
+    /// its screen, or its webcam when the webcam is in focus/PiP-swapped.
+    pub focus_kind: crate::viewer::TrackKind,
+    /// Emphasis before the last swap, so the webcam-over-screen PiP can
+    /// return to the previous focus with one click.
+    pub prev_kind: crate::viewer::TrackKind,
+}
+
+impl Stream {
+    /// The independent render view of one track (R1).
+    pub(super) fn view_for(&self, kind: crate::viewer::TrackKind) -> &VideoView {
+        &self.views[kind.idx()]
+    }
 }
 
 /// Keeps the player (and fullscreen) up: while Live, and also while an
@@ -136,6 +165,81 @@ pub(super) struct OwnerPresence {
     relay: Option<Relay>,
     relay_cfg: RelayConfig,
     config_path: std::path::PathBuf,
+    /// Owner signing key (hex) ensured at entry; every publisher rebuild
+    /// (rotation, broker change) arbitrates and signs with the same key.
+    signer_hex: String,
+}
+
+/// Owner public-key anchor behind a persisted signer hex (empty only
+/// when no usable signer exists): the stable half of the snapshot
+/// binding next to the room pair.
+fn anchor_pubhex(signer_hex: &str) -> String {
+    crate::relay::pubkey_hex_from_private_hex(signer_hex).unwrap_or_default()
+}
+
+/// Admission authority config for an owner publisher of this profile:
+/// the persisted owner key and the grant snapshot the previous epoch
+/// wrote before emitting, bound to this exact room pair + anchor (a
+/// snapshot of a rotated-away room seeds nothing here).
+fn owner_authority_config(
+    config_path: &std::path::Path,
+    signer_hex: &str,
+    room: &Room,
+) -> OwnerAdmissionConfig {
+    let log = crate::config::admission_log_path(config_path);
+    let anchor = anchor_pubhex(signer_hex);
+    // Missing/unusable owner anchor on the fixed room is never
+    // rotation evidence: do not seed from (or overwrite) the
+    // snapshot at all — the epoch stays closed (`u64::MAX`) and
+    // persistence fails (rollback, nothing emitted) until a proven
+    // identity is derivable again. The config layer enforces the
+    // same guard for a same-room/different-anchor snapshot.
+    if anchor.is_empty() {
+        return OwnerAdmissionConfig {
+            signer: crate::relay::signing_key_from_hex(signer_hex),
+            seeded: Vec::new(),
+            blocked_until: u64::MAX,
+            persist: Some(Arc::new(|_| {
+                Err(anyhow::anyhow!("âncora do dono não comprovada"))
+            })),
+            ttl_secs: crate::relay::ADMISSION_TTL_SECS,
+            clock_margin_secs: crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
+        };
+    }
+    // A snapshot that cannot prove THIS room empty (missing after
+    // initialization, corrupt, unreadable) seeds nothing but carries
+    // the maximum-validity quarantine floor — never an empty room.
+    // First creation (no local evidence yet) establishes the empty
+    // bound snapshot and the initialized flag before the publisher
+    // starts; a foreign (previous-room) snapshot is replaced by this
+    // room's empty bound snapshot, again before anything is emitted.
+    let (seeded, blocked_until) = crate::config::admission_seed_for_room(
+        config_path,
+        room,
+        &anchor,
+        crate::platform::clock::now_secs(),
+        crate::relay::ADMISSION_TTL_SECS,
+        crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
+    );
+    let persist_room = room.clone();
+    let persist_anchor = anchor.clone();
+    let persist: crate::relay::AdmissionPersist =
+        Arc::new(move |records: &[AdmissionGrantRecord]| {
+            crate::config::save_admission_snapshot_for(
+                &log,
+                &persist_room,
+                &persist_anchor,
+                records,
+            )
+        });
+    OwnerAdmissionConfig {
+        signer: crate::relay::signing_key_from_hex(signer_hex),
+        seeded,
+        blocked_until,
+        persist: Some(persist),
+        ttl_secs: crate::relay::ADMISSION_TTL_SECS,
+        clock_margin_secs: crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
+    }
 }
 
 impl OwnerPresence {
@@ -156,13 +260,24 @@ impl OwnerPresence {
         if !acquisition.is_fixed() {
             return Ok(None);
         }
+        // Only the lease holder ensures (or adopts from disk) the owner
+        // signing key: a rival or ephemeral instance never touches it.
+        cfg.ensure_owner_signing_key_at(config_path)?;
+        let signer_hex = cfg.owner_signing_key.clone().unwrap_or_default();
         let room = acquisition.room.clone();
-        let relay = Relay::start_with_presence(relay_cfg.clone(), &room, PresenceKind::Online)?;
+        let authority = owner_authority_config(config_path, &signer_hex, &room);
+        let relay = Relay::start_with_presence_admission(
+            relay_cfg.clone(),
+            &room,
+            PresenceKind::Online,
+            authority,
+        )?;
         Ok(Some(Self {
             acquisition,
             relay: Some(relay),
             relay_cfg,
             config_path: config_path.to_path_buf(),
+            signer_hex,
         }))
     }
 
@@ -175,13 +290,63 @@ impl OwnerPresence {
         self.acquisition.is_fixed()
     }
 
-    /// A capture session started successfully on the fixed pair: install its
-    /// handler first, only then announce `Live` (same instance/connection).
+    /// Preflight for a fixed-pair capture: takes (or re-checks) the
+    /// owner's own slot under the authority this publisher already runs.
+    /// A full room or a restart quarantine refuses BEFORE any session or
+    /// media starts, so the UI can say so and offer a fresh try.
+    pub(super) fn capture_preflight(&self) -> Result<(), String> {
+        let Some(relay) = &self.relay else {
+            return Err(
+                "A sala fixa está indisponível no momento. A transmissão não começou.".to_string(),
+            );
+        };
+        match relay.admit_capture() {
+            AdmissionDecision::Granted(_) => Ok(()),
+            AdmissionDecision::RoomFull => Err(
+                "A sala está cheia (4 transmissores). A transmissão não começou; tente de novo quando alguém sair."
+                    .to_string(),
+            ),
+            AdmissionDecision::Waiting => Err(
+                "A sala ainda está voltando de um reinício; tente de novo em instantes."
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// A capture session started successfully on the fixed pair: take the
+    /// owner's slot first (the publisher's media gate), install its
+    /// handler, and only then announce `Live` (same instance/connection).
+    /// Without a grant nothing is installed and the publisher stays
+    /// `Online` without answering media.
     pub(super) fn capture_started(&self, handler: Handler) {
-        if let Some(relay) = &self.relay {
+        if let Some(relay) = &self.relay
+            && matches!(relay.admit_capture(), AdmissionDecision::Granted(_))
+        {
             relay.set_handler(Some(handler));
             relay.presence().set_kind(PresenceKind::Live);
         }
+    }
+
+    /// `capture_started` wired to the session hub: a lost owner grant
+    /// (renewal refused / persistence failing) closes every peer of
+    /// the borrowed session through the lease callback, before the
+    /// arbiter may reuse the slot.
+    pub(super) fn capture_started_with_hub(&self, handler: Handler, hub: Arc<crate::rtc::Hub>) {
+        if let Some(relay) = &self.relay {
+            relay.set_on_media_lost(Arc::new(move || hub.close_all()));
+        }
+        self.capture_started(handler);
+    }
+
+    /// The publisher's media gate handle, wired into the fixed-pair
+    /// session's hub so its LAN HTTP route honors the same grant.
+    pub(super) fn media_gate(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.relay.as_ref().map(|relay| relay.media_gate_handle())
+    }
+
+    /// Signed invite of the current publisher (owner public key anchor).
+    pub(super) fn invite_link(&self, room: &Room) -> Option<String> {
+        self.relay.as_ref().map(|relay| relay.invite_link(room))
     }
 
     /// The capture stopped, failed or aborted: remove its handler and fall
@@ -189,7 +354,12 @@ impl OwnerPresence {
     /// capture this is a no-op (already `Online`, no revision advance).
     pub(super) fn capture_stopped(&self) {
         if let Some(relay) = &self.relay {
+            // Routes first (handler out, then the lease closes the
+            // session hub's peers), slot last: `release_capture`
+            // frees the owner's place only after local media stopped.
+            // The publisher keeps arbitrating `Online` afterwards.
             relay.set_handler(None);
+            relay.release_capture();
             relay.presence().set_kind(PresenceKind::Online);
         }
     }
@@ -202,11 +372,25 @@ impl OwnerPresence {
     pub(super) fn rotate(&mut self, cfg: &mut AppConfig) -> anyhow::Result<()> {
         self.acquisition.rotate_at(cfg, &self.config_path)?;
         let room = self.acquisition.room.clone();
+        // Retire the old publisher (its lease release writes the old
+        // room's final bound snapshot), then establish the new room's
+        // empty bound snapshot: grants belonged to the revoked pair,
+        // so the new room starts empty (no quarantine). A crash or a
+        // failed clear here is harmless either way — the next seed for
+        // the new room reads the old room's binding as foreign and
+        // establishes the same empty bound snapshot before emitting.
         drop(self.relay.take());
-        self.relay = Some(Relay::start_with_presence(
+        let _ = crate::config::save_admission_snapshot_for(
+            &crate::config::admission_log_path(&self.config_path),
+            &room,
+            &anchor_pubhex(&self.signer_hex),
+            &[],
+        );
+        self.relay = Some(Relay::start_with_presence_admission(
             self.relay_cfg.clone(),
             &room,
             PresenceKind::Online,
+            owner_authority_config(&self.config_path, &self.signer_hex, &room),
         )?);
         Ok(())
     }
@@ -238,10 +422,12 @@ impl OwnerPresence {
             drop(self.relay.take());
             let room = self.room().clone();
             self.relay_cfg = RelayConfig { brokers };
-            self.relay = Some(Relay::start_with_presence(
+            let authority = owner_authority_config(&self.config_path, &self.signer_hex, &room);
+            self.relay = Some(Relay::start_with_presence_admission(
                 self.relay_cfg.clone(),
                 &room,
                 PresenceKind::Online,
+                authority,
             )?);
         }
         self.relay_connected()
@@ -279,7 +465,9 @@ pub struct App {
     /// Our live shares (several screens at once); `cur` is the one the Transmitir tab shows.
     pub(super) sessions: Vec<Session>,
     /// Exact capture source of each live session (parallel to `sessions`, for "Novo link").
-    pub(super) session_sources: Vec<Source>,
+    /// `(screen, webcam)` per live session (etapa 3, 2.1), parallel
+    /// to `sessions`: what a rotation restart must reproduce.
+    pub(super) session_sources: Vec<(Option<Source>, Option<Source>)>,
     pub(super) cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     pub(super) adding_share: bool,
@@ -315,10 +503,23 @@ pub struct App {
     // native viewer
     /// Every screen being watched; shown simultaneously in Grid mode, or `focus` big in Focus mode.
     pub(super) watches: Vec<Stream>,
+    /// Room presence discovery (2.2): live transmitter origins of the
+    /// room named by the last pasted link, opened automatically as
+    /// watches. Presence is discovery only — media still requires
+    /// each origin to admit the direct offer.
+    pub(super) discovery: Option<crate::relay::OriginDiscovery>,
+    /// Canonical room link the running discovery (and its watches)
+    /// belong to; `None` when no discovery is running.
+    pub(super) discovery_link: Option<String>,
     pub(super) focus: usize,
     pub(super) watch_layout: WatchLayout,
     /// GL textures of closed streams, reused by the next one (they can't be freed off the GL thread).
-    pub(super) spare_views: Vec<VideoView>,
+    /// One `[screen, webcam]` pair per closed stream (R1).
+    pub(super) spare_views: Vec<[VideoView; 2]>,
+    /// Room-wide decode budget (R1): every watch opened in this
+    /// viewing shares it, so the 500 ms/s budget sums all origins'
+    /// tracks instead of applying per origin.
+    pub(super) decode_budget: std::sync::Arc<crate::stats::SharedDecodeBudget>,
     /// Our own stream, on the live page.
     pub(super) self_view: VideoView,
     /// Modal dialog over the live player to add another screen by link.
@@ -326,6 +527,9 @@ pub struct App {
     pub(super) adding_focus: bool,
     pub(super) add_error: Option<String>,
     pub(super) watch_link: String,
+    /// Draft invite in the share screen's "transmitir para outra sala"
+    /// field: consumed by the next share start as a joiner seat.
+    pub(super) join_link_draft: String,
     pub(super) fullscreen: bool,
     pub(super) pip: bool,
     pub(super) show_stats: bool,
@@ -542,14 +746,18 @@ impl App {
             hist: VecDeque::with_capacity(60),
             hist_at: Instant::now(),
             watches: vec![],
+            discovery: None,
+            discovery_link: None,
             focus: 0,
             watch_layout: WatchLayout::Grid,
             spare_views: vec![],
+            decode_budget: std::sync::Arc::new(crate::stats::SharedDecodeBudget::default()),
             self_view: VideoView::default(),
             adding: false,
             adding_focus: false,
             add_error: None,
             watch_link: watch_link.clone().unwrap_or_default(),
+            join_link_draft: String::new(),
             fullscreen: false,
             pip: false,
             show_stats: false,
@@ -710,13 +918,41 @@ impl App {
         }
     }
 
+    /// The configured accompanying webcam (etapa 3, 2.1), resolved
+    /// by the persisted name against the connected cameras (falling
+    /// back to the first, like a webcam-only pick). `None` when no
+    /// accompaniment is configured or no camera is connected.
+    pub(super) fn accompanying_webcam(&self) -> Option<Source> {
+        let name = self.cfg.webcam.as_ref()?;
+        self.webcams
+            .iter()
+            .find(|c| c.label() == *name)
+            .or(self.webcams.first())
+            .cloned()
+    }
+
+    /// Resolve the configured source into independent tracks
+    /// (etapa 3, 2.1): a webcam pick is webcam-only; a screen pick
+    /// gains the configured accompanying webcam, if any.
+    pub(super) fn resolve_tracks(&self) -> Result<(Option<Source>, Option<Source>), String> {
+        let source = self.resolve_source()?;
+        Ok(self.split_tracks(source))
+    }
+
+    fn split_tracks(&self, source: Source) -> (Option<Source>, Option<Source>) {
+        match source {
+            Source::Webcam { .. } => (None, Some(source)),
+            screen => (Some(screen), self.accompanying_webcam()),
+        }
+    }
+
     /// Starts one more share (the others keep going).
     pub(super) fn start(&mut self) {
-        let source = match self.resolve_source() {
-            Ok(s) => s,
+        let (screen, webcam) = match self.resolve_tracks() {
+            Ok(t) => t,
             Err(e) => return self.error = Some(e),
         };
-        self.start_with_source(source);
+        self.start_with_room_intent(screen, webcam, RoomIntent::Resolve);
     }
 
     /// Windows: starts right away. Linux: asks the portal first (without blocking the UI) and
@@ -724,23 +960,80 @@ impl App {
     pub(super) fn start_with_source(&mut self, source: Source) {
         // No room decision here: `Resolve` decides in `start_source_now`, when
         // the share really starts (on Linux, after the portal answers).
-        self.start_with_room_intent(source, RoomIntent::Resolve);
+        let (screen, webcam) = self.split_tracks(source);
+        self.start_with_room_intent(screen, webcam, RoomIntent::Resolve);
     }
 
-    pub(super) fn start_with_room_intent(&mut self, source: Source, intent: RoomIntent) {
+    pub(super) fn start_with_room_intent(
+        &mut self,
+        screen: Option<Source>,
+        webcam: Option<Source>,
+        intent: RoomIntent,
+    ) {
         // On Linux the portal may take over the start (the intent — including
         // a transferred fixed-room possession — then waits inside the pending
-        // share) or hand it straight back for a synchronous start.
+        // share) or hand it straight back for a synchronous start. A
+        // webcam-only share has no screen to ask the portal for and
+        // starts synchronously; with a screen, the accompanying
+        // webcam waits inside the pending share (etapa 3, 2.1).
         #[cfg(target_os = "linux")]
-        if let Some(intent) = self.begin_portal_share(&source, intent) {
-            self.start_source_now(source, intent);
+        match &screen {
+            Some(source) => {
+                if let Some(intent) = self.begin_portal_share(source, intent, webcam.clone()) {
+                    self.start_source_now(screen, webcam, intent);
+                }
+            }
+            None => self.start_source_now(screen, webcam, intent),
         }
         #[cfg(not(target_os = "linux"))]
-        self.start_source_now(source, intent);
+        self.start_source_now(screen, webcam, intent);
     }
 
-    pub(super) fn start_source_now(&mut self, source: Source, intent: RoomIntent) {
+    /// Builds the joiner acquisition for the share screen's draft invite:
+    /// the linked room, its owner-key anchor and this installation's
+    /// transmitter identity key (ensured in the local config).
+    fn join_acquisition(&mut self) -> Result<RoomAcquisition, String> {
+        let link = self.join_link_draft.trim().to_string();
+        let (room, anchor) = crate::relay::parse_join_link(&link).map_err(|e| format!("{e:#}"))?;
+        let Some(config_path) = crate::config::path() else {
+            return Err(
+                "Não foi possível salvar a identidade deste transmissor. A transmissão não começou."
+                    .to_string(),
+            );
+        };
+        let identity_key_hex = self
+            .cfg
+            .ensure_transmitter_signing_key_at(&config_path)
+            .map_err(|e| {
+                format!(
+                    "Não foi possível salvar a identidade deste transmissor. A transmissão não começou. ({e:#})"
+                )
+            })?;
+        self.join_link_draft.clear();
+        Ok(RoomAcquisition::joining(
+            room,
+            anchor,
+            identity_key_hex,
+            link,
+        ))
+    }
+
+    pub(super) fn start_source_now(
+        &mut self,
+        screen: Option<Source>,
+        webcam: Option<Source>,
+        mut intent: RoomIntent,
+    ) {
         self.error = None;
+        // A draft invite in the share screen turns this start into a
+        // joiner start: no fixed-room lease is taken and no media flows
+        // until the room owner's signed grant arrives.
+        if matches!(intent, RoomIntent::Resolve) && !self.join_link_draft.trim().is_empty() {
+            match self.join_acquisition() {
+                Ok(acquisition) => intent = RoomIntent::Exact(acquisition),
+                Err(e) => return self.error = Some(e),
+            }
+        }
         if self.gpu.is_none() {
             match Gpu::new() {
                 Ok(g) => self.gpu = Some(Arc::new(g)),
@@ -799,7 +1092,24 @@ impl App {
         let (acquisition, room, via_owner) = match (intent, owner_room) {
             (_, Some(room)) => (None, room, true),
             (RoomIntent::Resolve, None) => match self.cfg.acquire_room_for_share() {
-                Ok(acquisition) => {
+                Ok(mut acquisition) => {
+                    // Fixed lease holder without an owner publisher: ensure
+                    // the persisted owner key so this session's own relay
+                    // arbitrates and signs the room.
+                    if acquisition.is_fixed()
+                        && let Some(p) = crate::config::path()
+                    {
+                        match self.cfg.ensure_owner_signing_key_at(&p) {
+                            Ok(_) => {
+                                if let Some(hex) = self.cfg.owner_signing_key.clone() {
+                                    acquisition.set_admission_signer_hex(hex);
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[admissão] chave do dono indisponível: {e:#}")
+                            }
+                        }
+                    }
                     let room = acquisition.room.clone();
                     (Some(acquisition), room, false)
                 }
@@ -840,8 +1150,24 @@ impl App {
         } else {
             None
         };
+        // The owner's own slot is taken before any capture starts: a full
+        // room (or restart quarantine) refuses here, with the session
+        // never begun and the start action free to try again.
+        if via_owner {
+            let preflight = match &self.owner {
+                Some(owner) => owner.capture_preflight(),
+                None => Err(
+                    "A sala fixa está indisponível no momento. A transmissão não começou."
+                        .to_string(),
+                ),
+            };
+            if let Err(msg) = preflight {
+                return self.error = Some(msg);
+            }
+        }
         let cfg = SessionConfig {
-            source: source.clone(),
+            screen: screen.clone(),
+            webcam: webcam.clone(),
             preset: self.preset(),
             audio,
             upload_kbps: (self.cfg.upload_mbps * 1000.0) as u32 / (self.sessions.len() as u32 + 1),
@@ -860,11 +1186,24 @@ impl App {
         // after it comes up do we install its handler on the owner's
         // publisher (which flips the announcement to `Live`).
         let started = match owner_connected {
-            Some(connected) => Session::start_via_owner_relay(gpu, cfg, connected),
+            Some(connected) => {
+                let gate = self
+                    .owner
+                    .as_ref()
+                    .and_then(|owner| owner.media_gate())
+                    .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                Session::start_via_owner_relay(gpu, cfg, connected, gate)
+            }
             None => Session::start(gpu, cfg),
         };
         match started {
-            Ok(s) => {
+            Ok(mut s) => {
+                if via_owner
+                    && let Some(owner) = &self.owner
+                    && let Some(link) = owner.invite_link(&s.room)
+                {
+                    s.internet_link = Some(link);
+                }
                 eprintln!(
                     "[live] internet: {:?} lan: {:?}",
                     s.internet_link.as_deref().map(redact),
@@ -884,13 +1223,19 @@ impl App {
                 s.hub.set_private(self.cfg.private_stream);
                 self.hist.clear();
                 self.sessions.push(s);
-                self.session_sources.push(source);
+                self.session_sources.push((screen, webcam));
                 self.show_share(self.sessions.len() - 1);
                 self.split_upload();
                 self.adding_share = false;
                 self.tab = Tab::Share;
                 if let (Some(owner), Some(handler)) = (&self.owner, handler) {
-                    owner.capture_started(handler);
+                    let hub = self
+                        .sessions
+                        .last()
+                        .expect("sessão recém-iniciada")
+                        .hub
+                        .clone();
+                    owner.capture_started_with_hub(handler, hub);
                 }
             }
             Err(e) => {
@@ -936,7 +1281,7 @@ impl App {
         let Some(i) = self.sessions.iter().position(|s| &s.room == target) else {
             return;
         };
-        let Some(source) = self.session_sources.get(i).cloned() else {
+        let Some((screen, webcam)) = self.session_sources.get(i).cloned() else {
             return;
         };
         // Fixed share of the GUI owner: rotate under the owner's lease — the
@@ -984,7 +1329,7 @@ impl App {
                 return;
             }
             self.stop_share(i);
-            self.start_with_room_intent(source, RoomIntent::Resolve);
+            self.start_with_room_intent(screen, webcam, RoomIntent::Resolve);
             return;
         }
         // Take the target session's acquisition out first: for the fixed
@@ -1027,7 +1372,7 @@ impl App {
             }
         };
         self.stop_share(i);
-        self.start_with_room_intent(source, RoomIntent::Exact(acquisition));
+        self.start_with_room_intent(screen, webcam, RoomIntent::Exact(acquisition));
     }
 
     /// 1-click Smart Game Share: grabs the active foreground window (+ process audio) and copies link.
@@ -2027,6 +2372,123 @@ mod tests {
             retained_notice(&broker, &old_room.token).2,
             "o antigo continua retirado"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_binds_snapshot_to_new_room_and_admits_capture_immediately() {
+        // Rotação do publisher do dono: o snapshot passa a ser o da
+        // sala NOVA (vinculado a ela e à âncora do convite), o da
+        // sala antiga vira Foreign para ela, e a captura abre sem
+        // quarentena herdada das concessões da sala revogada.
+        let old_room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("rotation-bound", &old_room);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let mut owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        wait_kind(&broker, &old_room.token, PresenceKind::Online);
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &old_room.token, PresenceKind::Live);
+
+        owner.rotate(&mut cfg).unwrap();
+        let new_room = owner.room().clone();
+        assert_ne!(new_room, old_room);
+        let link = owner.invite_link(&new_room).expect("convite da sala nova");
+        let (joined, anchor) = crate::relay::parse_join_link(&link).expect("convite assinado");
+        assert_eq!(joined, new_room);
+
+        let log = crate::config::admission_log_path(&path);
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &new_room, &anchor),
+            crate::config::AdmissionSnapshotLoad::Matching(Vec::new()),
+            "snapshot vazio vinculado à sala nova"
+        );
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &old_room, &anchor),
+            crate::config::AdmissionSnapshotLoad::Foreign,
+            "snapshot da sala antiga não vale para a nova"
+        );
+        owner
+            .capture_preflight()
+            .expect("sala nova admite a captura sem quarentena herdada");
+        owner.capture_stopped();
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_capture_preflight_refuses_full_room_and_recovers_after_exit() {
+        // Com quatro transmissores admitidos pelo publisher Online do dono,
+        // a captura do dono não abre mídia: o preflight recusa como sala
+        // cheia, o publisher segue Online (nunca Live) e, com uma saída,
+        // uma nova tentativa concede e só então anuncia Live.
+        let room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("owner-room-full", &room);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        let link = owner.invite_link(&room).expect("convite do dono");
+        let (joined_room, anchor) =
+            crate::relay::parse_join_link(&link).expect("convite assinado do dono");
+        assert_eq!(&joined_room, &room);
+        let mut clients: Vec<std::sync::Arc<crate::relay::TransmitterClient>> = Vec::new();
+        for _ in 0..4 {
+            let identity_key = std::sync::Arc::new(crate::relay::new_signing_key());
+            let client =
+                crate::relay::TransmitterClient::start(crate::relay::TransmitterClientConfig {
+                    brokers: vec![broker.url()],
+                    room: room.clone(),
+                    owner_pubhex: anchor.clone(),
+                    identity_key,
+                    sources: vec![crate::relay::TransmitterSource::Screen],
+                    on_granted: std::sync::Arc::new(|| {}),
+                    on_lost: std::sync::Arc::new(|| {}),
+                    request_retry: std::time::Duration::from_millis(250),
+                });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !matches!(client.state(), crate::relay::TransmitterState::Granted(_)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "admissão do transmissor"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            clients.push(client);
+        }
+        let refusal = owner
+            .capture_preflight()
+            .expect_err("sala cheia recusa a captura do dono");
+        assert!(
+            refusal.contains("cheia"),
+            "recusa nomeia a sala cheia: {refusal}"
+        );
+        owner.capture_started(capture_handler());
+        assert_eq!(
+            retained_notice(&broker, &room.token).0.kind,
+            PresenceKind::Online,
+            "sem concessão a presença segue Online, nunca Live"
+        );
+        // Uma saída libera a vaga: nova tentativa do dono concede.
+        drop(clients.remove(0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match owner.capture_preflight() {
+                Ok(()) => break,
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "nova tentativa aguarda a vaga"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &room.token, PresenceKind::Live);
+        owner.capture_stopped();
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

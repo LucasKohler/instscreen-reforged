@@ -126,6 +126,13 @@ impl VideoView {
         });
     }
 
+    /// True when both views draw from the same GL state (same
+    /// texture pair). Distinct track views must never share it.
+    #[cfg(test)]
+    pub(crate) fn shares_gl_state_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.gl, &other.gl)
+    }
+
     pub fn error(&self) -> Option<String> {
         match self.gl.lock().unwrap().as_ref() {
             Some(Err(e)) => Some(e.clone()),
@@ -316,6 +323,22 @@ impl Gl {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn distinct_track_views_have_independent_gl_state() {
+        // R1: cada par origem/faixa tem sua própria VideoView — duas
+        // instâncias não compartilham texturas nem o estado de
+        // quadro (front/has_frame); um clone da MESMA faixa, sim.
+        let screen = super::VideoView::default();
+        let webcam = super::VideoView::default();
+        assert!(!screen.shares_gl_state_with(&webcam));
+        assert!(!webcam.shares_gl_state_with(&screen));
+        let screen_clone = screen.clone();
+        assert!(screen.shares_gl_state_with(&screen_clone));
+        // Limpar uma faixa não toca no estado da outra.
+        screen.clear();
+        assert!(!screen.shares_gl_state_with(&webcam));
+    }
+
     #[test]
     fn fit_letterboxes() {
         let outer = eframe::egui::Rect::from_min_size(

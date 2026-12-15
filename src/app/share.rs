@@ -27,7 +27,7 @@ impl App {
 
     /// What the selected source is called, for the preview caption.
     pub(super) fn source_caption(&self) -> (String, String) {
-        match &self.cfg.source {
+        let (title, sub) = match &self.cfg.source {
             #[cfg(target_os = "linux")]
             SourceChoice::Monitor(i) => match self.monitors.get(*i) {
                 Some(m @ Source::Monitor { w, h, .. }) if *w > 0 => (
@@ -64,6 +64,56 @@ impl App {
                 ("Webcam".into(), "Nenhuma encontrada".into())
             }
             SourceChoice::Webcam(n) => ("Webcam".into(), n.clone()),
+        };
+        // Etapa 3, 2.1: a screen with the accompanying webcam says so.
+        if self.cfg.webcam.is_some() && !matches!(self.cfg.source, SourceChoice::Webcam(_)) {
+            (title, format!("{sub} · +webcam"))
+        } else {
+            (title, sub)
+        }
+    }
+
+    /// "Webcam junto da tela" (etapa 3, 2.1): shown only when a
+    /// screen (not the webcam itself) is the selected source and a
+    /// camera exists. Persists the camera by name; the share then
+    /// sends screen+webcam as two tracks under one identity.
+    pub(super) fn webcam_together(&mut self, ui: &mut egui::Ui, id: &str) {
+        if matches!(self.cfg.source, SourceChoice::Webcam(_)) || self.webcams.is_empty() {
+            return;
+        }
+        let mut on = self.cfg.webcam.is_some();
+        if ui
+            .checkbox(&mut on, "Webcam junto da tela")
+            .on_hover_text(
+                "Envia sua câmera como uma segunda faixa (sem áudio) junto da tela, na mesma transmissão. Quem assiste escolhe o foco.",
+            )
+            .changed()
+        {
+            self.cfg.webcam = if on {
+                Some(self.webcams.first().map(|c| c.label()).unwrap_or_default())
+            } else {
+                None
+            };
+            self.cfg.save();
+        }
+        if on && self.webcams.len() >= 2 {
+            let mut name = self.cfg.webcam.clone().unwrap_or_default();
+            let before = name.clone();
+            ui.horizontal(|ui| {
+                ui.label(muted("Webcam", 13.0));
+                egui::ComboBox::from_id_salt((id, "together"))
+                    .width(ui.available_width())
+                    .selected_text(name.as_str())
+                    .show_ui(ui, |ui| {
+                        for c in &self.webcams {
+                            ui.selectable_value(&mut name, c.label(), c.label());
+                        }
+                    });
+            });
+            if name != before {
+                self.cfg.webcam = Some(name);
+                self.cfg.save();
+            }
         }
     }
 
@@ -148,6 +198,7 @@ impl App {
         }
         self.webcam_choice(ui);
         self.webcam_combo(ui, id);
+        self.webcam_together(ui, id);
     }
 
     /// Linux: monitors (Hyprland connectors), "one window" (system picker) and the webcam.
@@ -198,6 +249,7 @@ impl App {
         }
         self.webcam_choice(ui);
         self.webcam_combo(ui, id);
+        self.webcam_together(ui, id);
         let saved =
             !self.cfg.screencast_tokens.is_empty() || self.cfg.screencast_window_token.is_some();
         if saved {
@@ -214,6 +266,14 @@ impl App {
 
     /// Audio: whole system / specific apps / none, what that means, and the app list.
     pub(super) fn audio_picker(&mut self, ui: &mut egui::Ui) {
+        // Etapa 3, 2.1: a webcam-only share carries no audio at all
+        // (Opus belongs to the screen track) — say so instead of
+        // silently ignoring the pick below.
+        if matches!(self.cfg.source, SourceChoice::Webcam(_)) {
+            ui.label(muted("Webcam não envia áudio.", 12.5));
+            ui.add_space(4.0);
+            return;
+        }
         let mut sel = match self.cfg.audio {
             AudioChoice::App(_) | AudioChoice::Apps(_) => 1,
             AudioChoice::Off => 2,
@@ -330,7 +390,20 @@ impl App {
                 });
             }
         });
-        let per = self.preset().kbps as f32 / 1000.0;
+        // Per-viewer cost (etapa 3, 2.1): with the webcam track the
+        // summed screen+webcam spend is what the budget must hold.
+        let webcam_kbps = crate::media::pipeline::WEBCAM_HIGH_KBPS as f32 / 1000.0;
+        let per = match &self.cfg.source {
+            SourceChoice::Webcam(_) => webcam_kbps,
+            _ => {
+                self.preset().kbps as f32 / 1000.0
+                    + if self.cfg.webcam.is_some() {
+                        webcam_kbps
+                    } else {
+                        0.0
+                    }
+            }
+        };
         if self.cfg.upload_mbps > 0.0 {
             let max = self.cfg.max_viewers;
             let fits = (((self.cfg.upload_mbps * 0.7) / per).floor() as usize).min(max);
@@ -503,6 +576,30 @@ impl App {
                             |ui| self.quality(ui),
                         );
                         section(ui, "Captura", "", |ui| self.capture_options(ui));
+                        section(
+                            ui,
+                            "Transmitir para outra sala",
+                            "com o link do dono",
+                            |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.join_link_draft)
+                                        .hint_text("instscreen://sala/…#t=…&k=…")
+                                        .desired_width(f32::INFINITY)
+                                        .font(egui::TextStyle::Monospace)
+                                        .margin(vec2(12.0, 11.0)),
+                                );
+                                ui.add_space(6.0);
+                                if ghost(ui, "Entrar como transmissor", 36.0).clicked()
+                                    && !self.join_link_draft.trim().is_empty()
+                                {
+                                    self.start();
+                                }
+                                ui.label(muted(
+                                    "Você pede uma vaga ao dono da sala; nada é enviado enquanto ela não for concedida.",
+                                    12.5,
+                                ));
+                            },
+                        );
                     });
             });
         egui::Frame::new()
@@ -662,6 +759,7 @@ impl App {
         }
         let mut do_stop = false;
         let mut do_new_link = false;
+        let mut do_retry = false;
 
         egui::Panel::top("live-screens")
             .resizable(false)
@@ -710,6 +808,7 @@ impl App {
         let peers = s.hub.peers();
         let snap = s.last.lock().unwrap().clone();
         let relay = s.relay_status();
+        let admission = s.admission_state();
         let upload_kbps = *s.hub.upload_kbps.lock().unwrap();
         let max = *s.hub.max_peers.lock().unwrap();
         let started = s.started;
@@ -855,6 +954,35 @@ impl App {
                                 }
                             });
                             ui.label(muted("Cole no app, aba Assistir.", 12.5));
+                            if let Some(state) = &admission {
+                                ui.add_space(4.0);
+                                match state {
+                                    crate::relay::TransmitterState::Waiting => {
+                                        ui.label(muted(
+                                            "Aguardando o dono admitir esta tela — nada está sendo enviado.",
+                                            12.5,
+                                        ));
+                                    }
+                                    crate::relay::TransmitterState::RoomFull => {
+                                        ui.label(
+                                            RichText::new(
+                                                "A sala está cheia (4 transmissores). Esta tela não está sendo enviada.",
+                                            )
+                                            .size(12.5)
+                                            .color(warn()),
+                                        );
+                                        if ghost(ui, "Tentar de novo", 32.0).clicked() {
+                                            do_retry = true;
+                                        }
+                                    }
+                                    crate::relay::TransmitterState::Granted(_) => {
+                                        ui.label(muted(
+                                            "Admitido como transmissor desta sala.",
+                                            12.5,
+                                        ));
+                                    }
+                                }
+                            }
                         });
                         section(ui, "Quem pode entrar", "", |ui| self.access(ui));
                         section(
@@ -1024,6 +1152,9 @@ impl App {
                 );
             });
 
+        if do_retry && let Some(s) = self.sessions.get(self.cur) {
+            s.admission_retry();
+        }
         if do_stop {
             self.stop();
             ui.ctx().request_repaint();

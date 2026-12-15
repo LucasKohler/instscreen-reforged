@@ -1,1 +1,9 @@
+# Validadores do instscreen: uma linha por comando, idêntica ao que o orquestrador pede.
+# Completo (fechamento do lote): receitas do justfile (fmt, clippy, testes, testes web e guarda do gtk).
 just verify
+# Completo sem o just (fmt, clippy, testes e testes web; a guarda do gtk fica no CI).
+cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked && node --test tests/web_prop.test.mjs
+# Rust (src/, tests/ exceto web_prop): clippy e testes.
+cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+# Web (web/*.js, web/*.html, tests/web_prop.test.mjs): testes de propriedade em Node.
+node --test tests/web_prop.test.mjs

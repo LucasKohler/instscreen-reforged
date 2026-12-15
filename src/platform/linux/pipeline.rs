@@ -12,17 +12,17 @@
 
 pub(crate) use crate::media::pipeline::*;
 
-use crate::capture::{Capture, CaptureTarget, Source};
+use crate::capture::{Capture, Source};
 use crate::encoder::{
     Backend, EncodedFrame, Encoder, EncoderState, Layer, LayerInfo, LayerRuntime, LayerSpec,
-    ProducerGenerations, UsableLayer, next_producer_id,
+    ProducerGenerations, Track, UsableLayer, next_producer_id, software_low_config,
 };
 use crate::gpu::Gpu;
 use crate::gst::Frame;
 use crate::media::venc::Override;
 use crate::stats::Stats;
 use anyhow::Result;
-use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex};
 
 /// Per-layer state shared between the capture callback and the heartbeat
@@ -112,18 +112,137 @@ type SharedSink = Arc<Mutex<Box<dyn FnMut(&EncodedFrame) + Send>>>;
 /// now sees the raised flag and it never reaches the gate) — it can
 /// neither complete the armed switch nor be interleaved into the
 /// substitute stream that follows.
+/// Shared cell holding one encoder sink's stats switch: whether
+/// this encoder OBJECT is the usable one. Decided only after the
+/// start outcomes are known (see `finalize_sink_roles`), because
+/// a Low encoder started first (secondary claim order) cannot
+/// know at creation whether a High sibling will also start.
+type CountCell = Arc<AtomicBool>;
+
+/// Shared cell holding one encoder sink's suppression flags,
+/// consulted at delivery time under the shared-sink lock. The
+/// list itself is finalized after the start outcomes are known
+/// (see `finalize_sink_roles`): a Low started first starts with
+/// an empty list (sole usable layer: never suppressed) and only
+/// gains `[high_soft, own_soft]` if a High sibling really
+/// started.
+type SuppressFlags = Arc<Mutex<Vec<Arc<AtomicBool>>>>;
+
+fn count_cell(count: bool) -> CountCell {
+    Arc::new(AtomicBool::new(count))
+}
+
+fn suppress_flags(flags: Vec<Arc<AtomicBool>>) -> SuppressFlags {
+    Arc::new(Mutex::new(flags))
+}
+
+/// Finalize every started encoder sink's role once the start
+/// outcomes are known, keyed by LAYER (never by start order --
+/// claim order is secondary-Low-first, primary-High-first, and
+/// both must wire identically):
+/// - stats count only the usable encoder object (the High object
+///   when it started, else the sole started layer); a runtime
+///   fallback keeps counting because the object (and its cell)
+///   stays the same;
+/// - the Low sibling's sink suppresses on `[high_soft,
+///   own_soft]` only when a High sibling really started (sole
+///   Low: empty list, its own fallback substitute still
+///   delivers); the High titular's sink is never suppressed
+///   (in particular a Low fallback alone can never suppress a
+///   healthy High).
+fn finalize_sink_roles(
+    roles: &[(Layer, CountCell, SuppressFlags)],
+    usable: Layer,
+    has_high: bool,
+    high_soft: &Arc<AtomicBool>,
+    low_soft: &Arc<AtomicBool>,
+) {
+    for (layer, count, suppress) in roles {
+        count.store(*layer == usable, Release);
+        if *layer == Layer::Low
+            && has_high
+            && let Ok(mut flags) = suppress.lock()
+        {
+            *flags = vec![high_soft.clone(), low_soft.clone()];
+        }
+    }
+}
+
+/// Capture geometry/memory for a started layer set, decided from
+/// the PLAN plus which backends really started (pure; no GPU):
+/// if any started encoder is VA-API, the capture keeps the plan
+/// geometry -- the plan's High size when the plan has one, else
+/// its sole layer -- with VA memory. Every VA encoder then
+/// declares that capture geometry as its input
+/// (`encoder_input_for`): the High encoder takes it directly
+/// and a scaled-down Low encoder scales it in its VA launch
+/// segment, in BOTH claim orders and also when only Low rose
+/// (fourth session refused for High). A single-Low plan has
+/// capture == Low, so no scale segment and no fourth session
+/// is ever attempted. With no VA encoder started (software
+/// plan / startup restart) the capture takes the sole started
+/// layer's own size in system memory.
+fn capture_target_for(
+    plan: &[LayerSpec],
+    started: &[(LayerSpec, bool)],
+) -> crate::capture::CaptureTarget {
+    if started.iter().any(|(_, va)| *va) {
+        let spec = plan
+            .iter()
+            .find(|s| s.layer == Layer::High)
+            .unwrap_or(&plan[0]);
+        crate::capture::CaptureTarget {
+            out_w: spec.width(),
+            out_h: spec.height(),
+            va_memory: true,
+        }
+    } else {
+        let spec = &started[0].0;
+        crate::capture::CaptureTarget {
+            out_w: spec.width(),
+            out_h: spec.height(),
+            va_memory: false,
+        }
+    }
+}
+
+/// `(input_size, input_va)` for one VA encoder under the capture
+/// geometry above: equal to its own output size means no scale
+/// segment (`None`, false); smaller output means the encoder
+/// receives plan-capture-sized VA frames and scales down
+/// (`Some(capture)`, true -- `vapostproc` segment). Pure.
+fn encoder_input_for(spec: LayerSpec, cap_w: u32, cap_h: u32) -> (Option<(u32, u32)>, bool) {
+    if (spec.width(), spec.height()) == (cap_w, cap_h) {
+        (None, false)
+    } else {
+        (Some((cap_w, cap_h)), true)
+    }
+}
+
+/// Whether a started layer retires its feeding/emission when a
+/// fallback flag rises: only a Low sibling of a really-started
+/// High, in either claim order; the titular (High object, or a
+/// sole Low) never retires this way.
+fn layer_retires_when_soft(layer: Layer, started_layers: &[Layer]) -> bool {
+    layer == Layer::Low && started_layers.contains(&Layer::High)
+}
+
 fn encoder_sink(
     stats: Arc<Stats>,
-    count_stats: bool,
+    count_stats: CountCell,
     shared: &SharedSink,
-    suppress_if: Vec<Arc<AtomicBool>>,
+    suppress_if: SuppressFlags,
     producer_id: u64,
     generations: Arc<Mutex<ProducerGenerations>>,
 ) -> impl FnMut(EncodedFrame) + Send + 'static {
     let shared = shared.clone();
     move |mut f| {
         if let Ok(mut cb) = shared.lock() {
-            if suppress_if.iter().any(|flag| flag.load(Acquire)) {
+            let suppressed = suppress_if
+                .lock()
+                .map(|flags| flags.iter().any(|flag| flag.load(Acquire)))
+                .unwrap_or(false);
+            if suppressed {
                 return;
             }
             // Producer-discontinuity signalling, serialized with
@@ -135,7 +254,7 @@ fn encoder_sink(
             if let Ok(mut g) = generations.lock() {
                 f.producer = g.stamp(producer_id, f.layer);
             }
-            if count_stats {
+            if count_stats.load(Acquire) {
                 stats.on_encoded(f.data.len(), f.encode_ms, f.keyframe);
             }
             cb(&f);
@@ -180,16 +299,55 @@ impl VideoPipeline {
         cursor: bool,
         sink: impl FnMut(&EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
-        Self::start_inner(gpu, src, preset, cursor, None, sink)
+        Self::start_for(gpu, src, preset, cursor, Track::Screen, false, sink)
     }
 
-    /// `ov`: explicit encoder backend override (tests); `None` honours `INSTSCREEN_ENCODER`.
+    /// One independent track's pipeline (etapa 3, 2.1; Windows twin
+    /// has the same API): `track` picks the layer plan (screen preset
+    /// plan vs webcam best-mode/360p30 plan) and `secondary` marks
+    /// the webcam riding beside an already-running screen pipeline.
+    /// A secondary claims its low VA layer first and never falls
+    /// back to OpenH264: a refused fourth session keeps only the
+    /// real 360p30 low layer (explicit log), and no hardware layer
+    /// at all fails the track loudly.
+    pub fn start_for(
+        gpu: Arc<Gpu>,
+        src: &Source,
+        preset: Preset,
+        cursor: bool,
+        track: Track,
+        secondary: bool,
+        sink: impl FnMut(&EncodedFrame) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_inner_for(gpu, src, preset, cursor, None, track, secondary, sink)
+    }
+
+    /// `ov`: explicit encoder backend override (tests only); `None`
+    /// honours `INSTSCREEN_ENCODER`. Test-only API: production entry
+    /// points are `start` / `start_for` above, which call
+    /// `start_inner_for` directly — keeping this wrapper out of the
+    /// binary is what removes the dead-code redundancy.
+    #[cfg(test)]
     pub(crate) fn start_inner(
         gpu: Arc<Gpu>,
         src: &Source,
         preset: Preset,
         cursor: bool,
         ov: Option<Override>,
+        sink: impl FnMut(&EncodedFrame) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_inner_for(gpu, src, preset, cursor, ov, Track::Screen, false, sink)
+    }
+
+    #[allow(clippy::too_many_arguments)] // one knob per pipeline dimension, like the Windows twin
+    fn start_inner_for(
+        gpu: Arc<Gpu>,
+        src: &Source,
+        preset: Preset,
+        cursor: bool,
+        ov: Option<Override>,
+        track: Track,
+        secondary: bool,
         sink: impl FnMut(&EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
         let stats = Arc::new(Stats::default());
@@ -202,20 +360,37 @@ impl VideoPipeline {
         if src_w < 2 || src_h < 2 {
             anyhow::bail!("A janela está minimizada ou sem tamanho válido.");
         }
-        let fps = preset.fps.max(1);
         // Selection-time backend decision: with no VA encoder available
         // (probe or forced software) the plan collapses to the single
         // capped software layer; otherwise both hardware layers derive
-        // from the same capture.
-        let use_software_plan = match ov {
-            Some(Override::Software) => true,
-            Some(Override::Vaapi) => false,
-            _ => crate::encoder::probe_backend() == Backend::OpenH264,
-        };
-        let plan = if use_software_plan {
+        // from the same capture. A secondary track never takes the
+        // software plan: it is hardware-only (see `start_for`), so
+        // forcing the hardware plan here makes a VA-less machine fail
+        // its first start below into the explicit secondary refusal.
+        let use_software_plan = !secondary
+            && match ov {
+                Some(Override::Software) => true,
+                Some(Override::Vaapi) => false,
+                _ => crate::encoder::probe_backend() == Backend::OpenH264,
+            };
+        let plan = if secondary || track == Track::Webcam {
+            preset.webcam_layer_plan(src_w, src_h)
+        } else if use_software_plan {
             preset.software_layer_plan(src_w, src_h)
         } else {
             preset.layer_plan(src_w, src_h)
+        };
+        // The webcam is an independent track (2.1): its capture runs
+        // at the webcam plan's own rate (30 fps), never at the screen
+        // preset's chosen fps, so a low screen rate cannot drag the
+        // webcam low below 30 when the camera can deliver it.
+        let fps = if secondary || track == Track::Webcam {
+            plan.iter()
+                .map(|s| s.fps())
+                .max()
+                .unwrap_or_else(|| preset.fps.max(1))
+        } else {
+            preset.fps.max(1)
         };
         // The capture scales to the high layer when there is one (else the
         // sole layer); scaled-down layers scale from those frames encoder-side.
@@ -228,8 +403,35 @@ impl VideoPipeline {
         let shared_sink: SharedSink = Arc::new(Mutex::new(Box::new(sink)));
         let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
         let mut started: Vec<(LayerSpec, Arc<Encoder>)> = Vec::new();
+        // Per-layer runtime-fallback flags, created UP FRONT (keyed
+        // by layer, never by start order) and handed to whichever
+        // start claims that layer: a sink created for the first
+        // encoder can then observe the REAL High encoder's flag
+        // even when High is only started afterwards (secondary
+        // Low-first claim order). Sink roles (stats/suppression
+        // cells) are recorded per started encoder and finalized
+        // by layer once every start outcome is known (see
+        // `finalize_sink_roles`).
+        let high_soft_flag = Arc::new(AtomicBool::new(false));
+        let low_soft_flag = Arc::new(AtomicBool::new(false));
+        let mut sink_roles: Vec<(Layer, CountCell, SuppressFlags)> = Vec::new();
         if use_software_plan {
-            let spec = plan[0];
+            // Screen: the software plan's sole capped layer. Webcam:
+            // the plan's real low rendition (360p30, or the single
+            // collapsed Low) capped as software — never the high
+            // plan running on OpenH264 (mirrors the Windows twin's
+            // hardware-failure fallback below).
+            let spec = if track == Track::Webcam {
+                let base = plan
+                    .iter()
+                    .find(|s| s.layer == Layer::Low)
+                    .unwrap_or(&plan[0]);
+                LayerSpec::new(Layer::Low, software_low_config(base.cfg))
+            } else {
+                plan[0]
+            };
+            let count = count_cell(false);
+            let suppress = suppress_flags(vec![]);
             let enc = Encoder::start_with_input(
                 Override::Software,
                 spec.cfg,
@@ -238,30 +440,70 @@ impl VideoPipeline {
                 None,
                 encoder_sink(
                     stats.clone(),
-                    true,
+                    count.clone(),
                     &shared_sink,
-                    vec![],
+                    suppress.clone(),
                     next_producer_id(),
                     generations.clone(),
                 ),
             )?;
             started.push((spec, Arc::new(enc)));
+            sink_roles.push((spec.layer, count, suppress));
         } else {
-            // Hardware plan: the primary (high) encoder first. The probe
-            // only proves VA elements exist; the real init below is the
-            // authority — an OpenH264 backend here means VA refused, and
-            // the high plan must never run on software.
+            // Hardware plan: the primary (high) encoder first; a
+            // secondary track claims its LOW layer first instead, so
+            // a refused fourth session degrades it to low-only (see
+            // `start_for`). The probe only proves VA elements exist;
+            // the real init below is the authority — an OpenH264
+            // backend here means VA refused, and the hardware plan
+            // must never run on software.
+            //
+            // Capture/scale/caps in BOTH claim orders (the capture
+            // target is finalized from the plan + outcomes by
+            // `capture_target_for`): whenever any VA encoder starts,
+            // the capture delivers plan-geometry VA frames (plan
+            // High size, else the sole layer) and EVERY VA encoder
+            // declares that geometry as its input via
+            // `encoder_input_for` -- equal means a direct feed, a
+            // smaller Low output means a `vapostproc` scale segment
+            // in its launch. So a Low started first (secondary)
+            // already expects capture-sized VA input: if the High
+            // VA sibling then comes up, capture is High-sized and
+            // Low scales it; if High is refused (fourth session),
+            // capture STAYS plan-sized and Low still scales it as
+            // the sole layer. A single-Low plan needs no scale
+            // segment and attempts no fourth session at all. Roles
+            // (titular/sibling, flags, stats, suppression, retire)
+            // are keyed by layer and finalized after the outcomes
+            // are known, never by which encoder happened to start
+            // first.
+            let first_spec = if secondary {
+                plan.iter()
+                    .find(|s| s.layer == Layer::Low)
+                    .copied()
+                    .unwrap_or(plan[0])
+            } else {
+                plan[0]
+            };
+            let (first_input, first_input_va) = encoder_input_for(first_spec, cap_w, cap_h);
+            let first_soft = if first_spec.layer == Layer::High {
+                high_soft_flag.clone()
+            } else {
+                low_soft_flag.clone()
+            };
+            let first_count = count_cell(false);
+            let first_suppress = suppress_flags(vec![]);
             let first = Encoder::start_with_input(
                 ov.unwrap_or_else(Override::from_env),
-                plan[0].cfg,
-                None,
-                false,
-                None,
+                first_spec.cfg,
+                first_input,
+                first_input_va,
+                Some(first_soft),
                 encoder_sink(
                     stats.clone(),
-                    true,
+                    first_count.clone(),
                     &shared_sink,
-                    vec![],
+                    first_suppress.clone(),
                     next_producer_id(),
                     generations.clone(),
                 ),
@@ -269,42 +511,57 @@ impl VideoPipeline {
             match first {
                 Ok(enc) if matches!(enc.backend(), Backend::VaApi { .. }) => {
                     let first = Arc::new(enc);
-                    started.push((plan[0], first.clone()));
-                    // Siblings are best-effort: a low layer whose VA init
-                    // refuses is omitted (healthy high is preserved and
-                    // reported as the only effective layer, never as
-                    // software high). Once the high encoder falls back at
+                    started.push((first_spec, first));
+                    sink_roles.push((first_spec.layer, first_count.clone(), first_suppress));
+                    // Siblings are best-effort: a layer whose VA init
+                    // refuses is omitted (healthy sibling preserved
+                    // and reported as the only effective layer, never
+                    // as software). Once the high encoder falls back at
                     // runtime it becomes the sole low producer, so the
-                    // sibling is suppressed from then on (feeding stops
-                    // in the capture/heartbeat paths, emission here). A
-                    // sibling falling alone at runtime is likewise
-                    // retired (feeding + emission, see `layer_retired`)
-                    // while the healthy high keeps the VA capture: its
-                    // own pre-created soft flag (shared with the encoder
-                    // worker) is part of the suppression set.
-                    let high_soft = first.soft_flag();
-                    for spec in &plan[1..] {
-                        let input_size = ((spec.width(), spec.height()) != (cap_w, cap_h))
-                            .then_some((cap_w, cap_h));
-                        let own_soft = Arc::new(AtomicBool::new(false));
+                    // low sibling is suppressed from then on (feeding
+                    // stops in the capture/heartbeat paths, emission
+                    // here). A sibling falling alone at runtime is
+                    // likewise retired (feeding + emission, see
+                    // `layer_retired`) while the healthy high keeps
+                    // the VA capture. All of that is wired by layer in
+                    // `finalize_sink_roles` + `layer_retires_when_soft`
+                    // once the outcomes are known: the first-started
+                    // encoder's sink starts unsuppressed and uncounted
+                    // here, so whatever claimed its session first, the
+                    // High object ends up titular (never suppressed,
+                    // counts stats) and the Low sibling suppressed by
+                    // `[high_soft, own_soft]` only if High really
+                    // started (a Low fallback alone can never suppress
+                    // a healthy High, and a sole Low's substitute
+                    // still delivers).
+                    for spec in plan.iter().filter(|s| **s != first_spec) {
+                        let (input_size, input_va) = encoder_input_for(*spec, cap_w, cap_h);
+                        let own_soft = if spec.layer == Layer::High {
+                            high_soft_flag.clone()
+                        } else {
+                            low_soft_flag.clone()
+                        };
+                        let count = count_cell(false);
+                        let suppress = suppress_flags(vec![]);
                         let res = Encoder::start_with_input(
                             ov.unwrap_or_else(Override::from_env),
                             spec.cfg,
                             input_size,
-                            true,
-                            Some(own_soft.clone()),
+                            input_va,
+                            Some(own_soft),
                             encoder_sink(
                                 stats.clone(),
-                                false,
+                                count.clone(),
                                 &shared_sink,
-                                vec![high_soft.clone(), own_soft],
+                                suppress.clone(),
                                 next_producer_id(),
                                 generations.clone(),
                             ),
                         );
                         match res {
                             Ok(enc) if matches!(enc.backend(), Backend::VaApi { .. }) => {
-                                started.push((*spec, Arc::new(enc)))
+                                started.push((*spec, Arc::new(enc)));
+                                sink_roles.push((spec.layer, count, suppress));
                             }
                             Ok(enc) => {
                                 drop(enc);
@@ -321,35 +578,101 @@ impl VideoPipeline {
                     }
                 }
                 first => {
-                    // Real VA refusal at startup (probe-detected but init
-                    // failed, forced Vaapi without VA, or a start error):
-                    // discard whatever came up and restart as the single
-                    // capped software-low layer.
-                    let why = match first {
-                        Ok(enc) => {
-                            drop(enc);
-                            "sem encoder de GPU ao iniciar".to_string()
+                    if secondary {
+                        // No software fallback for a secondary track:
+                        // try the high VA layer alone (explicit log),
+                        // else fail the track loudly — the screen
+                        // pipeline beside it keeps running untouched.
+                        let why = match first {
+                            Ok(enc) => {
+                                drop(enc);
+                                "sem encoder de GPU ao iniciar".to_string()
+                            }
+                            Err(e) => format!("encoder de GPU recusou ao iniciar: {e:#}"),
+                        };
+                        let high_spec = plan.iter().find(|s| s.layer == Layer::High).copied();
+                        let started_high = match high_spec {
+                            Some(spec) if spec != first_spec => {
+                                let (input, input_va) = encoder_input_for(spec, cap_w, cap_h);
+                                let count = count_cell(false);
+                                let suppress = suppress_flags(vec![]);
+                                Encoder::start_with_input(
+                                    Override::Vaapi,
+                                    spec.cfg,
+                                    input,
+                                    input_va,
+                                    Some(high_soft_flag.clone()),
+                                    encoder_sink(
+                                        stats.clone(),
+                                        count.clone(),
+                                        &shared_sink,
+                                        suppress.clone(),
+                                        next_producer_id(),
+                                        generations.clone(),
+                                    ),
+                                )
+                                .ok()
+                                .filter(|enc| matches!(enc.backend(), Backend::VaApi { .. }))
+                                .map(|enc| (spec, Arc::new(enc), count, suppress))
+                            }
+                            _ => None,
+                        };
+                        match started_high {
+                            Some((spec, enc, count, suppress)) => {
+                                eprintln!(
+                                    "[pipeline] webcam: camada baixa indisponível ({why}); seguindo só na alta"
+                                );
+                                started.push((spec, enc));
+                                sink_roles.push((spec.layer, count, suppress));
+                            }
+                            None => {
+                                anyhow::bail!(
+                                    "webcam: nenhum encoder de hardware disponível para a faixa (sem fallback de software): {why}"
+                                )
+                            }
                         }
-                        Err(e) => format!("encoder de GPU recusou ao iniciar: {e:#}"),
-                    };
-                    eprintln!("[pipeline] {why}; usando software H.264 até 720p30");
-                    let spec = preset.software_layer_plan(src_w, src_h)[0];
-                    let enc = Encoder::start_with_input(
-                        Override::Software,
-                        spec.cfg,
-                        None,
-                        false,
-                        None,
-                        encoder_sink(
-                            stats.clone(),
-                            true,
-                            &shared_sink,
-                            vec![],
-                            next_producer_id(),
-                            generations.clone(),
-                        ),
-                    )?;
-                    started.push((spec, Arc::new(enc)));
+                    } else {
+                        // Real VA refusal at startup (probe-detected but init
+                        // failed, forced Vaapi without VA, or a start error):
+                        // discard whatever came up and restart as the single
+                        // capped software-low layer.
+                        let why = match first {
+                            Ok(enc) => {
+                                drop(enc);
+                                "sem encoder de GPU ao iniciar".to_string()
+                            }
+                            Err(e) => format!("encoder de GPU recusou ao iniciar: {e:#}"),
+                        };
+                        eprintln!("[pipeline] {why}; usando software H.264 até 720p30");
+                        let spec = if track == Track::Webcam {
+                            let base = plan
+                                .iter()
+                                .find(|s| s.layer == Layer::Low)
+                                .unwrap_or(&plan[0]);
+                            LayerSpec::new(Layer::Low, software_low_config(base.cfg))
+                        } else {
+                            preset.software_layer_plan(src_w, src_h)[0]
+                        };
+                        let count = count_cell(false);
+                        let suppress = suppress_flags(vec![]);
+                        let enc = Encoder::start_with_input(
+                            Override::Software,
+                            spec.cfg,
+                            None,
+                            false,
+                            None,
+                            encoder_sink(
+                                stats.clone(),
+                                count.clone(),
+                                &shared_sink,
+                                suppress.clone(),
+                                next_producer_id(),
+                                generations.clone(),
+                            ),
+                        )?;
+                        started.push((spec, Arc::new(enc)));
+                        sink_roles.push((spec.layer, count, suppress));
+                    }
                 }
             }
         }
@@ -359,6 +682,19 @@ impl VideoPipeline {
             .position(|(s, _)| s.layer == Layer::High)
             .unwrap_or(0);
         let (usable_spec, encoder) = started[usable_idx].clone();
+        // Roles by layer now that every start outcome is known
+        // (before capture can flow a single frame): the High
+        // object is titular wherever it was claimed, the Low
+        // sibling suppresses on the real flags only if High
+        // really started, and stats follow the usable object.
+        let has_high_started = started.iter().any(|(s, _)| s.layer == Layer::High);
+        finalize_sink_roles(
+            &sink_roles,
+            usable_spec.layer,
+            has_high_started,
+            &high_soft_flag,
+            &low_soft_flag,
+        );
         let (out_w, out_h) = (usable_spec.width(), usable_spec.height());
         let encoder_state = EncoderState::from_runtimes(
             &started
@@ -371,19 +707,16 @@ impl VideoPipeline {
                 .collect::<Vec<_>>(),
         );
         let encoders: Vec<Arc<Encoder>> = started.iter().map(|(_, e)| e.clone()).collect();
-        // Capture targets the high (or sole started) layer — after a
-        // startup-fallback restart that is the software low size.
-        let (capture_spec, capture_enc) = started
+        // Capture geometry/memory from the plan + started backends
+        // (see `capture_target_for`): plan geometry with VA memory
+        // when any VA encoder started (both claim orders, and
+        // Low-only too), else the sole software layer's size in
+        // system memory (software plan / startup restart).
+        let capture_started: Vec<(LayerSpec, bool)> = started
             .iter()
-            .find(|(s, _)| s.layer == Layer::High)
-            .unwrap_or(&started[0])
-            .clone();
-        let va_memory = matches!(capture_enc.backend(), Backend::VaApi { .. });
-        let target = CaptureTarget {
-            out_w: capture_spec.width(),
-            out_h: capture_spec.height(),
-            va_memory,
-        };
+            .map(|(s, e)| (*s, matches!(e.backend(), Backend::VaApi { .. })))
+            .collect();
+        let target = capture_target_for(&plan, &capture_started);
 
         struct LayerRt {
             encoder: Arc<Encoder>,
@@ -397,7 +730,15 @@ impl VideoPipeline {
             /// feeding stops in capture and heartbeat alike.
             retire_when_soft: bool,
         }
-        let has_high = started.iter().any(|(s, _)| s.layer == Layer::High);
+        // Retirement is by LAYER, not start index: the Low sibling
+        // retires whenever a High really started -- including a
+        // secondary pipeline where Low claimed its session first
+        // (index 0); the High titular object never retires, and a
+        // sole Low has nothing to retire for. `high_soft` below
+        // then observes the REAL High encoder's flag (its
+        // pre-created layer flag), arming the session switch guard
+        // in both claim orders.
+        let started_layers: Vec<Layer> = started.iter().map(|(s, _)| s.layer).collect();
         let layer_rts: Vec<LayerRt> = started
             .iter()
             .map(|(spec, enc)| LayerRt {
@@ -407,7 +748,7 @@ impl VideoPipeline {
                     cadence: Cadence::new(spec.fps()),
                 })),
                 soft: enc.soft_flag(),
-                retire_when_soft: spec.layer == Layer::Low && has_high,
+                retire_when_soft: layer_retires_when_soft(spec.layer, &started_layers),
             })
             .collect();
         let high_soft = started
@@ -754,17 +1095,17 @@ mod tests {
         let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
         let mut titular = encoder_sink(
             stats.clone(),
-            true,
+            count_cell(true),
             &shared,
-            vec![],
+            suppress_flags(vec![]),
             101,
             generations.clone(),
         );
         let mut sister = encoder_sink(
             stats.clone(),
-            false,
+            count_cell(false),
             &shared,
-            vec![fell_back.clone()],
+            suppress_flags(vec![fell_back.clone()]),
             102,
             generations.clone(),
         );
@@ -799,8 +1140,14 @@ mod tests {
                 // thread principal segue viva para as tentativas seguintes),
                 // mas o mesmo objeto produtor (102) e o mesmo registro de
                 // gerações da irmã principal.
-                let mut sister =
-                    encoder_sink(stats, false, &shared, vec![fell_back], 102, generations);
+                let mut sister = encoder_sink(
+                    stats,
+                    count_cell(false),
+                    &shared,
+                    suppress_flags(vec![fell_back]),
+                    102,
+                    generations,
+                );
                 sister(au(Layer::Low, true, IDR_SPS_PPS, 100));
             }
         });
@@ -906,17 +1253,17 @@ mod tests {
         let own_flag = Arc::new(AtomicBool::new(false));
         let mut titular = encoder_sink(
             stats.clone(),
-            true,
+            count_cell(true),
             &shared,
-            vec![],
+            suppress_flags(vec![]),
             101,
             generations.clone(),
         );
         let mut sister = encoder_sink(
             stats.clone(),
-            false,
+            count_cell(false),
             &shared,
-            vec![own_flag.clone()],
+            suppress_flags(vec![own_flag.clone()]),
             102,
             generations,
         );
@@ -942,5 +1289,216 @@ mod tests {
             *delivered.lock().unwrap(),
             vec![(Layer::Low, 10), (Layer::High, 12)]
         );
+    }
+
+    /// R1 (Linux VA): capture/scale por plano nas DUAS ordens de
+    /// subida e quando só a Low sobe (sem acesso a GPU: decisão
+    /// pura sobre `LayerSpec`+backend). Alguma VA iniciada =>
+    /// captura na geometria do plano (alta do plano) com memória
+    /// VA; cada encoder declara essa geometria como entrada
+    /// (`encoder_input_for`): direta na alta, com segmento de
+    /// escala na baixa. Só-Low VA mantém a geometria do plano
+    /// para a sua escala funcionar; plano só-Low é captura==Low
+    /// (nenhum segmento, nenhuma quarta sessão); sem VA, a
+    /// captura é o tamanho da camada de software única em
+    /// memória de sistema.
+    #[test]
+    fn capture_and_scale_plan_for_both_orders_and_low_only() {
+        let preset = Preset {
+            height: 1080,
+            fps: 60,
+            kbps: 9000,
+        };
+        let plan = preset.webcam_layer_plan(1920, 1080);
+        let (high, low) = (plan[0], plan[1]);
+        assert_eq!((high.width(), high.height()), (1920, 1080));
+        assert_eq!((low.width(), low.height()), (640, 360));
+        let geom = |t: crate::capture::CaptureTarget| (t.out_w, t.out_h, t.va_memory);
+        // Secundária Low primeiro, alta VA sobe depois (e a ordem
+        // inversa primária): mesma captura do plano, VA.
+        assert_eq!(
+            geom(capture_target_for(&plan, &[(low, true), (high, true)])),
+            (1920, 1080, true)
+        );
+        assert_eq!(
+            geom(capture_target_for(&plan, &[(high, true), (low, true)])),
+            (1920, 1080, true)
+        );
+        // Só a Low VA sobe (quarta sessão recusada para a alta):
+        // a captura NÃO encolhe para a baixa -- continua a
+        // geometria do plano, e a baixa a escala no segmento VA.
+        assert_eq!(
+            geom(capture_target_for(&plan, &[(low, true)])),
+            (1920, 1080, true),
+            "só-Low VA: geometria do plano para o segmento de escala"
+        );
+        // Entradas declaradas pelos encoders sob essa captura.
+        assert_eq!(encoder_input_for(high, 1920, 1080), (None, false));
+        assert_eq!(
+            encoder_input_for(low, 1920, 1080),
+            (Some((1920, 1080)), true),
+            "baixa recebe geometria VA da captura e escala"
+        );
+        // Plano só-Low (modo 360p): captura é a própria baixa.
+        let plan360 = preset.webcam_layer_plan(640, 360);
+        assert_eq!(plan360.len(), 1);
+        assert_eq!(plan360[0].layer, Layer::Low);
+        assert_eq!(
+            geom(capture_target_for(&plan360, &[(plan360[0], true)])),
+            (640, 360, true)
+        );
+        assert_eq!(encoder_input_for(plan360[0], 640, 360), (None, false));
+        // Sem VA (fallback de software): tamanho da camada única.
+        let sw = LayerSpec::new(Layer::Low, software_low_config(low.cfg));
+        assert_eq!(
+            geom(capture_target_for(&plan, &[(sw, false)])),
+            (sw.width(), sw.height(), false)
+        );
+        // Aposentadoria por CAMADA nas duas ordens; titular e
+        // camada única nunca se aposentam por este caminho.
+        assert!(layer_retires_when_soft(
+            Layer::Low,
+            &[Layer::Low, Layer::High]
+        ));
+        assert!(layer_retires_when_soft(
+            Layer::Low,
+            &[Layer::High, Layer::Low]
+        ));
+        assert!(!layer_retires_when_soft(
+            Layer::High,
+            &[Layer::Low, Layer::High]
+        ));
+        assert!(!layer_retires_when_soft(Layer::Low, &[Layer::Low]));
+    }
+
+    fn sink_au(layer: Layer, ct: i64) -> EncodedFrame {
+        EncodedFrame {
+            data: Arc::from(&[0u8, 0, 0, 1, 0x41, 9][..]),
+            capture_time: ct,
+            keyframe: false,
+            encode_ms: 0.0,
+            layer,
+            producer: 0,
+        }
+    }
+
+    /// R1 (Linux VA): papéis finalizados por CAMADA, não pela
+    /// ordem de subida. Low secundária iniciada primeiro + alta
+    /// VA depois: a alta é a titular (conta stats, nunca é
+    /// suprimida -- nem pela queda só da Low, que observa a flag
+    /// da Low, nem pela própria queda) e a baixa só é suprimida
+    /// pelas flags reais `[high_soft, own]` depois que a alta
+    /// existe. Com só a Low iniciada, ela é a utilizável:
+    /// conta stats e a sua substituta de software entrega mesmo
+    /// com a própria flag levantada.
+    #[test]
+    fn sink_roles_finalize_by_layer_not_start_order() {
+        let delivered: Arc<Mutex<Vec<(Layer, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let shared: SharedSink = {
+            let delivered = delivered.clone();
+            Arc::new(Mutex::new(Box::new(move |f: &EncodedFrame| {
+                delivered.lock().unwrap().push((f.layer, f.capture_time));
+            })))
+        };
+        let stats = Arc::new(Stats::default());
+        let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
+        let high_soft = Arc::new(AtomicBool::new(false));
+        let low_soft = Arc::new(AtomicBool::new(false));
+        // Ordem de subida secundária: Low primeiro, alta depois.
+        let roles: Vec<(Layer, CountCell, SuppressFlags)> = vec![
+            (Layer::Low, count_cell(false), suppress_flags(vec![])),
+            (Layer::High, count_cell(false), suppress_flags(vec![])),
+        ];
+        let mut low_sink = encoder_sink(
+            stats.clone(),
+            roles[0].1.clone(),
+            &shared,
+            roles[0].2.clone(),
+            102,
+            generations.clone(),
+        );
+        let mut high_sink = encoder_sink(
+            stats.clone(),
+            roles[1].1.clone(),
+            &shared,
+            roles[1].2.clone(),
+            101,
+            generations.clone(),
+        );
+        finalize_sink_roles(&roles, Layer::High, true, &high_soft, &low_soft);
+        assert!(!roles[0].1.load(Relaxed), "stats só no objeto alta");
+        assert!(roles[1].1.load(Relaxed));
+        assert_eq!(
+            roles[0].2.lock().unwrap().len(),
+            2,
+            "baixa suprime com as duas flags reais"
+        );
+        assert!(
+            roles[1].2.lock().unwrap().is_empty(),
+            "titular nunca suprimido"
+        );
+        // Ambas entregam; só a alta conta.
+        low_sink(sink_au(Layer::Low, 1));
+        high_sink(sink_au(Layer::High, 2));
+        assert_eq!(stats.encoded.load(Relaxed), 1);
+        // Queda SÓ da baixa: a alta saudável NÃO é suprimida.
+        low_soft.store(true, Relaxed);
+        high_sink(sink_au(Layer::High, 3));
+        low_sink(sink_au(Layer::Low, 4));
+        assert_eq!(stats.encoded.load(Relaxed), 2);
+        // Queda da alta: a baixa irmã é suprimida; a substituta
+        // da titular (mesmo objeto) segue entregando e contando.
+        low_soft.store(false, Relaxed);
+        high_soft.store(true, Relaxed);
+        low_sink(sink_au(Layer::Low, 5));
+        high_sink(sink_au(Layer::High, 6));
+        assert_eq!(stats.encoded.load(Relaxed), 3);
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![
+                (Layer::Low, 1),
+                (Layer::High, 2),
+                (Layer::High, 3),
+                (Layer::High, 6)
+            ]
+        );
+    }
+
+    /// R1 (Linux VA): só a Low VA subiu (alta recusada) -- ela é
+    /// a camada utilizável: conta stats, sem supressão (a própria
+    /// queda vira entrega de software, nunca suprimida por si mesma).
+    #[test]
+    fn sink_roles_low_only_counts_and_delivers_own_fallback() {
+        let delivered: Arc<Mutex<Vec<(Layer, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let shared: SharedSink = {
+            let delivered = delivered.clone();
+            Arc::new(Mutex::new(Box::new(move |f: &EncodedFrame| {
+                delivered.lock().unwrap().push((f.layer, f.capture_time));
+            })))
+        };
+        let stats = Arc::new(Stats::default());
+        let generations = Arc::new(Mutex::new(ProducerGenerations::new()));
+        let high_soft = Arc::new(AtomicBool::new(false));
+        let low_soft = Arc::new(AtomicBool::new(false));
+        let roles: Vec<(Layer, CountCell, SuppressFlags)> =
+            vec![(Layer::Low, count_cell(false), suppress_flags(vec![]))];
+        let mut low_sink = encoder_sink(
+            stats.clone(),
+            roles[0].1.clone(),
+            &shared,
+            roles[0].2.clone(),
+            102,
+            generations,
+        );
+        finalize_sink_roles(&roles, Layer::Low, false, &high_soft, &low_soft);
+        assert!(roles[0].1.load(Relaxed), "baixa única conta");
+        assert!(
+            roles[0].2.lock().unwrap().is_empty(),
+            "baixa única sem supressão"
+        );
+        low_soft.store(true, Relaxed);
+        low_sink(sink_au(Layer::Low, 1));
+        assert_eq!(*delivered.lock().unwrap(), vec![(Layer::Low, 1)]);
+        assert_eq!(stats.encoded.load(Relaxed), 1);
     }
 }

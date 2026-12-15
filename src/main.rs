@@ -136,6 +136,20 @@ fn pick_source(a: &Args) -> Result<Source> {
         .with_context(|| format!("monitor {idx} não existe"))
 }
 
+/// First connected webcam when `--webcam`/`--webcam-only` is given
+/// (etapa 3, 2.1): accompaniment beside the screen, or the share's
+/// only track. `None` without either flag.
+fn pick_webcam(a: &Args) -> Result<Option<Source>> {
+    if !a.flag("--webcam") && !a.flag("--webcam-only") {
+        return Ok(None);
+    }
+    webcam::list()
+        .into_iter()
+        .next()
+        .with_context(|| "nenhuma webcam encontrada")
+        .map(Some)
+}
+
 pub(crate) fn validate_preset(height: u32, fps: u32, kbps: u32) -> Result<Preset> {
     if !(144..=4320).contains(&height) {
         bail!("--height deve estar entre 144 e 4320");
@@ -292,7 +306,15 @@ fn bench(a: &Args) -> Result<()> {
 fn serve(a: &Args) -> Result<()> {
     let mut app_cfg = config::AppConfig::load();
     stun::set_servers(app_cfg.stun_servers.clone());
-    let src = pick_source(a)?;
+    // Track combination (etapa 3, 2.1): screen (default) plus the
+    // first webcam with `--webcam`, or webcam alone with
+    // `--webcam-only` (which never starts audio — the session
+    // forces it off itself).
+    let (screen, webcam) = if a.flag("--webcam-only") {
+        (None, pick_webcam(a)?)
+    } else {
+        (Some(pick_source(a)?), pick_webcam(a)?)
+    };
     let p = preset(a)?;
     let http_port = a.num("--port", app_cfg.http_port as u32)?;
     if !(1024..=65520).contains(&http_port) {
@@ -301,12 +323,41 @@ fn serve(a: &Args) -> Result<()> {
     // Same acquisition as the GUI: fixed room under its local lease when
     // free, ephemeral pair while another instance holds it. The handle moves
     // into the session config below, so the lease survives until the session
-    // stops (or fails to start) and is released with it.
-    let acquisition = app_cfg.acquire_room_for_share()?;
+    // stops (or fails to start) and is released with it. With `--join LINK`
+    // the session instead takes a seat in the linked room: it holds no
+    // lease and sends nothing until that room's owner signs a grant.
+    let joining = a.get("--join").map(|s| s.to_string());
+    let acquisition = match &joining {
+        Some(link) => {
+            if a.flag("--no-internet") {
+                bail!("--join precisa da sinalização pela internet");
+            }
+            let (room, anchor) = relay::parse_join_link(link)?;
+            let Some(p) = config::path() else {
+                bail!("caminho da configuração indisponível");
+            };
+            let identity_key_hex = app_cfg.ensure_transmitter_signing_key_at(&p)?;
+            config::RoomAcquisition::joining(room, anchor, identity_key_hex, link.clone())
+        }
+        None => {
+            let mut acquisition = app_cfg.acquire_room_for_share()?;
+            if acquisition.is_fixed() {
+                let Some(p) = config::path() else {
+                    bail!("caminho da configuração indisponível");
+                };
+                app_cfg.ensure_owner_signing_key_at(&p)?;
+                if let Some(hex) = app_cfg.owner_signing_key.clone() {
+                    acquisition.set_admission_signer_hex(hex);
+                }
+            }
+            acquisition
+        }
+    };
     let room = acquisition.room.clone();
     let gpu = Arc::new(gpu::Gpu::new()?);
     let cfg = session::SessionConfig {
-        source: src.clone(),
+        screen,
+        webcam,
         preset: p,
         audio: if a.flag("--no-audio") {
             audio::AudioMode::Off
@@ -345,6 +396,12 @@ fn serve(a: &Args) -> Result<()> {
         room,
         room_acquisition: Some(acquisition),
     };
+    let tracks_label = match (&cfg.screen, &cfg.webcam) {
+        (Some(s), Some(w)) => format!("{} + {}", s.label(), w.label()),
+        (Some(s), None) => s.label(),
+        (None, Some(w)) => w.label(),
+        (None, None) => "sem fonte".into(),
+    };
     println!("áudio: {}", cfg.audio.label());
     let s = session::Session::start(gpu, cfg)?;
     if a.flag("--private") || app_cfg.private_stream {
@@ -354,8 +411,7 @@ fn serve(a: &Args) -> Result<()> {
     let (width, height) = s.out_size();
     println!(
         "AO VIVO: {} -> {width}x{height} via {}",
-        src.label(),
-        s.encoder_name
+        tracks_label, s.encoder_name
     );
     for l in &s.lan_links {
         println!("  rede local: {l}");
@@ -371,12 +427,16 @@ fn serve(a: &Args) -> Result<()> {
         }
     });
     let secs = a.num("--seconds", 0)?;
+    let mut prev_admission: Option<relay::TransmitterState> = None;
     while !s.is_stopped() && (secs == 0 || s.started.elapsed().as_secs() < secs as u64) {
         std::thread::sleep(Duration::from_secs(1));
         while let Ok(cmd) = cmd_rx.try_recv() {
             let cmd = cmd.trim();
             if cmd == "stop" {
                 return Ok(());
+            }
+            if cmd == "retry" && s.admission_retry() {
+                println!("nova tentativa de admissão");
             }
             if let Some(name) = cmd.strip_prefix("kick ").map(str::trim) {
                 for p in s
@@ -395,6 +455,22 @@ fn serve(a: &Args) -> Result<()> {
                 s.hub.answer(name, false);
                 println!("recusado: {name}");
             }
+        }
+        let admission = s.admission_state();
+        if admission != prev_admission {
+            match &admission {
+                Some(relay::TransmitterState::Waiting) => {
+                    println!("admissão: aguardando o dono conceder (nada enviado)")
+                }
+                Some(relay::TransmitterState::Granted(_)) => {
+                    println!("admissão: concedida pelo dono")
+                }
+                Some(relay::TransmitterState::RoomFull) => {
+                    println!("admissão: sala cheia (4 transmissores); 'retry' tenta de novo")
+                }
+                None => {}
+            }
+            prev_admission = admission;
         }
         let st = s.last.lock().unwrap().clone();
         let peers = s.hub.peers();
@@ -621,7 +697,7 @@ fn main() -> Result<()> {
         Some("help") | Some("--help") | Some("-h") => {
             println!(
                 "instscreen [--gui] [<link>]\n\
-                 instscreen serve [--monitor N | --window TITULO] [--height 1080] [--fps 60] [--kbps 9000 em 1080p60] [--port 8787] [--private] [--no-audio | --audio-system | --audio-app EXE] [--no-internet] [--seconds N]\n\
+                 instscreen serve [--monitor N | --window TITULO] [--webcam | --webcam-only] [--height 1080] [--fps 60] [--kbps 9000 em 1080p60] [--port 8787] [--private] [--no-audio | --audio-system | --audio-app EXE] [--no-internet] [--join LINK] [--seconds N]  (--webcam: primeira webcam junto da tela; --webcam-only: só webcam, sem áudio)\n\
                  instscreen watch <link> | watch-test <link> [--name NOME] [--seconds N]\n\
                  instscreen bench [--seconds 30] [--out f.h264] [--stats-csv f.csv] | loadgen [--seconds 30]\n\
                  instscreen list | upload-test | relay-test <link> | --license"
