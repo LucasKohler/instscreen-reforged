@@ -1,0 +1,31 @@
+{
+    "permissions":  {
+                        "defaultMode":  "dont-ask",
+                        "disableBypass":  "disable",
+                        "allow":  [
+                                      "Edit",
+                                      "Shell(just verify:*)",
+                                      "Shell(cargo fmt --check:*)",
+                                      "Shell(cargo clippy --all-targets --locked -- -D warnings:*)",
+                                      "Shell(cargo test --locked:*)",
+                                      "Shell(node --test tests/web_prop.test.mjs:*)",
+                                      "Shell(orca orchestration:*)",
+                                      "Shell(git diff:*)",
+                                      "Shell(git status:*)"
+                                  ],
+                        "deny":  [
+                                     "Read(.env)",
+                                     "Read(.env.*)",
+                                     "Read(*.env)",
+                                     "Edit(.env)",
+                                     "Edit(.env.*)",
+                                     "Edit(*.env)",
+                                     "Shell(git commit:*)",
+                                     "Shell(git push:*)",
+                                     "WebFetch",
+                                     "WebSearch",
+                                     "mcp__*"
+                                 ]
+                    },
+    "tasteLearning":  false
+}
