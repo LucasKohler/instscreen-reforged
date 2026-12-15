@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=instScreen
-Comment=Compartilhe sua tela e converse por voz com amigos
+Comment=Transmissão nativa de tela e webcam com amigos
 Exec=instscreen %u
 Icon=instscreen
 Terminal=false

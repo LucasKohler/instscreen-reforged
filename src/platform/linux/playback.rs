@@ -35,13 +35,9 @@ const MAX_FRAMES: usize = 8192;
 /// How often the loop checks `stop` and the output generation.
 const TICK: Duration = Duration::from_millis(50);
 
-/// `media.role` for a tuning: voice chat is "Communication", the screen-share stream "Movie".
-pub(crate) fn role_for(t: &Tuning) -> &'static str {
-    if t.target_ms <= VOICE.target_ms {
-        "Communication"
-    } else {
-        "Movie"
-    }
+/// `media.role` for the screen-share stream: "Movie" (the only playback role left).
+pub(crate) fn role_for(_t: &Tuning) -> &'static str {
+    "Movie"
 }
 
 /// `node.latency` hint for a device buffer of `device_ms`.
@@ -216,7 +212,6 @@ mod tests {
 
     #[test]
     fn roles_and_latency() {
-        assert_eq!(role_for(&VOICE), "Communication");
         assert_eq!(role_for(&STREAM), "Movie");
         assert_eq!(latency_hint(10), "480/48000");
         assert_eq!(latency_hint(0), "48/48000");

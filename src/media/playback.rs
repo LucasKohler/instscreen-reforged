@@ -1,6 +1,5 @@
-//! Portable software mixer behind every audio-out backend (jitter buffers, mixing, virtual sink).
+//! Portable software mixer behind every audio-out backend.
 
-use anyhow::Result;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -26,18 +25,17 @@ pub const STREAM: Tuning = Tuning {
     device_ms: 10,
 };
 
-/// Voice chat: 10 ms Opus frames, two frames of cushion, a tight cap.
-pub const VOICE: Tuning = Tuning {
-    target_ms: 20,
-    max_ms: 80,
-    device_ms: 10,
-};
-
 #[derive(Default)]
 pub(crate) struct Src {
     pub(crate) id: u32,
     pub(crate) q: VecDeque<f32>,
     pub(crate) primed: bool,
+    /// Per-source gain (etapa 3, 2.2): 1.0 = unity. Applied at mix
+    /// time on top of the master volume, so one origin's Opus can be
+    /// ducked/muted in the mix without touching its queue. `0.0` in
+    /// the zeroed default would silence a fresh source, so sources
+    /// are constructed with unity gain (see `push_from`).
+    pub(crate) gain: f32,
 }
 
 pub(crate) type Mix = Arc<Mutex<Vec<Src>>>;
@@ -50,50 +48,6 @@ pub struct Playback {
 }
 
 impl Playback {
-    /// No sound card: every 20 ms the mix goes to `out` (stereo, 1920 samples). Used to send a
-    /// voice room to a browser.
-    pub fn start_virtual(
-        tuning: Tuning,
-        mut out: impl FnMut(&[f32]) + Send + 'static,
-    ) -> Result<Self> {
-        let srcs: Mix = Arc::default();
-        let stop = Arc::new(AtomicBool::new(false));
-        let (b, s) = (srcs.clone(), stop.clone());
-        let thread = std::thread::Builder::new()
-            .name("instscreen-mix".into())
-            .spawn(move || {
-                crate::prio::below_normal("Audio");
-                let mut next = std::time::Instant::now();
-                let mut buf = vec![0f32; 20 * PER_MS];
-                while !s.load(Relaxed) {
-                    let now = std::time::Instant::now();
-                    // Cap catch-up burst after sleep/stall to at most 3 frames (60 ms).
-                    next = cap_virtual_catchup(now, next);
-                    while now >= next {
-                        mix(
-                            &mut b.lock().unwrap(),
-                            &mut buf,
-                            tuning.target_ms * PER_MS,
-                            1.0,
-                        );
-                        out(&buf);
-                        next += std::time::Duration::from_millis(20);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(3));
-                }
-            })?;
-        Ok(Self {
-            srcs,
-            tuning,
-            stop,
-            thread: Some(thread),
-        })
-    }
-
-    pub fn push(&self, pcm: &[f32]) {
-        self.push_from(0, pcm);
-    }
-
     pub fn push_from(&self, id: u32, pcm: &[f32]) {
         let mut srcs = self.srcs.lock().unwrap();
         let i = match srcs.iter().position(|s| s.id == id) {
@@ -101,6 +55,7 @@ impl Playback {
             None => {
                 srcs.push(Src {
                     id,
+                    gain: 1.0,
                     ..Default::default()
                 });
                 srcs.len() - 1
@@ -111,20 +66,22 @@ impl Playback {
         trim(q, self.tuning);
     }
 
-    pub fn remove(&self, id: u32) {
-        self.srcs.lock().unwrap().retain(|s| s.id != id);
-    }
-}
-
-/// Caps virtual mixer catch-up after system sleep/stall to at most 3 frames (60 ms) per wake.
-pub(crate) fn cap_virtual_catchup(
-    now: std::time::Instant,
-    next: std::time::Instant,
-) -> std::time::Instant {
-    if now.saturating_duration_since(next) >= std::time::Duration::from_millis(60) {
-        now - std::time::Duration::from_millis(40)
-    } else {
-        next
+    /// Sets one source's mix gain (0.0..=1.0, clamped): the sender
+    /// side of the per-origin volume the multi-origin viewer exposes.
+    /// An unknown source is registered at unity first so the gain is
+    /// remembered when its first samples arrive; the queue itself is
+    /// never discarded, so unmuting resumes the buffered audio.
+    pub fn set_source_gain(&self, id: u32, gain: f32) {
+        let mut srcs = self.srcs.lock().unwrap();
+        let gain = gain.clamp(0.0, 1.0);
+        match srcs.iter_mut().find(|s| s.id == id) {
+            Some(s) => s.gain = gain,
+            None => srcs.push(Src {
+                id,
+                gain,
+                ..Default::default()
+            }),
+        }
     }
 }
 
@@ -150,7 +107,8 @@ pub(crate) fn mix_active(srcs: &mut [Src], out: &mut [f32], target: usize, vol: 
             continue;
         }
         let take = s.q.len().min(out.len());
-        if !silent && take > 0 {
+        let gain = s.gain.max(0.0);
+        if !silent && take > 0 && gain > 0.0 {
             if !wrote {
                 out.fill(0.0);
                 wrote = true;
@@ -158,12 +116,12 @@ pub(crate) fn mix_active(srcs: &mut [Src], out: &mut [f32], target: usize, vol: 
             let (a, b) = s.q.as_slices();
             let n1 = a.len().min(take);
             for (o, &v) in out[..n1].iter_mut().zip(&a[..n1]) {
-                *o += v;
+                *o += v * gain;
             }
             let n2 = take - n1;
             if n2 > 0 {
                 for (o, &v) in out[n1..take].iter_mut().zip(&b[..n2]) {
-                    *o += v;
+                    *o += v * gain;
                 }
             }
         }
@@ -181,6 +139,7 @@ pub(crate) fn mix_active(srcs: &mut [Src], out: &mut [f32], target: usize, vol: 
 }
 
 /// Sums every primed source into `out` (zero-filled on silence).
+#[cfg(test)]
 pub(crate) fn mix(srcs: &mut [Src], out: &mut [f32], target: usize, vol: f32) {
     if !mix_active(srcs, out, target, vol) {
         out.fill(0.0);
@@ -216,6 +175,7 @@ mod tests {
             id,
             q: std::iter::repeat_n(v, n).collect(),
             primed: false,
+            gain: 1.0,
         };
         let mut srcs = vec![src(1, 4, 0.25), src(2, 4, 0.5), src(3, 1, 0.9)];
         let mut out = [0f32; 4];
@@ -243,6 +203,7 @@ mod tests {
             id: 1,
             q,
             primed: true,
+            gain: 1.0,
         }];
         let mut out = [9.0f32; 6];
         mix(&mut srcs, &mut out, 2, 0.5);
@@ -257,10 +218,44 @@ mod tests {
             id: 2,
             q: VecDeque::from([0.8, 0.8, 0.8, 0.8]),
             primed: true,
+            gain: 1.0,
         }];
         let mut out2 = [1.0f32; 2];
         mix(&mut silent, &mut out2, 2, 0.0);
         assert_eq!(out2, [0.0, 0.0]);
         assert_eq!(silent[0].q.len(), 2);
+    }
+    #[test]
+    fn per_source_gain_scales_and_mutes_independently() {
+        // Ganho por origem (2.2): cada fonte escala/muta sozinha, sem
+        // descartar a fila — voltar o ganho retoma o áudio bufferizado.
+        let src = |id: u32, v: f32, gain: f32| Src {
+            id,
+            q: VecDeque::from([v, v, v, v]),
+            primed: true,
+            gain,
+        };
+        let mut srcs = vec![src(1, 0.4, 0.5), src(2, 0.4, 1.0), src(3, 0.4, 0.0)];
+        let mut out = [0f32; 4];
+        assert!(mix_active(&mut srcs, &mut out, 2, 1.0));
+        assert_eq!(out, [0.6; 4], "0.4*0.5 + 0.4*1.0 + 0 (muda) = 0.6");
+        // Fonte muda drena a fila sem soar (não acumula atraso ao reabrir).
+        assert!(srcs[2].q.is_empty());
+    }
+    #[test]
+    fn set_source_gain_registers_unknown_source_and_clamps() {
+        let pb = Playback {
+            srcs: Arc::default(),
+            tuning: STREAM,
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        };
+        pb.set_source_gain(7, 0.25);
+        pb.set_source_gain(7, 2.0); // clamp 1.0
+        pb.set_source_gain(8, -1.0); // clamp 0.0
+        let srcs = pb.srcs.lock().unwrap();
+        assert_eq!(srcs.len(), 2);
+        assert_eq!(srcs[0].gain, 1.0);
+        assert_eq!(srcs[1].gain, 0.0);
     }
 }

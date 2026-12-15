@@ -1,8 +1,8 @@
 # instScreen no Linux (Omarchy / Hyprland)
 
-Build nativo para Linux, pensado para Wayland (testado no Omarchy com Hyprland). O mesmo protocolo do app para Windows: os amigos assistem pelo navegador ou pelo app.
+Build nativo para Linux, pensado para Wayland (testado no Omarchy com Hyprland). O mesmo protocolo do app para Windows: os amigos assistem pelo app nativo (aba Assistir).
 
-Captura via portal (PipeWire), áudio PipeWire, encode/decode H.264 por VA-API, tema do Omarchy ao vivo e atalhos globais pelo portal ou pelo `instscreen ctl`.
+Captura via portal (PipeWire), áudio PipeWire, encode/decode H.264 por VA-API e atalhos globais pelo portal ou pelo `instscreen ctl`.
 
 ## Requisitos
 
@@ -28,8 +28,8 @@ just doctor
 ### a) Pelo PKGBUILD
 
 ```bash
-git clone https://github.com/eduardotai/instscreen.git
-cd instscreen/packaging/arch
+git clone https://github.com/LucasKohler/instscreen-reforged.git
+cd instscreen-reforged/packaging/arch
 makepkg -si
 ```
 
@@ -38,8 +38,8 @@ Instala `/usr/bin/instscreen`, a entrada `.desktop` e o ícone.
 ### b) Pelo código-fonte
 
 ```bash
-git clone https://github.com/eduardotai/instscreen.git
-cd instscreen
+git clone https://github.com/LucasKohler/instscreen-reforged.git
+cd instscreen-reforged
 cargo build --release
 just install-desktop
 ```
@@ -62,7 +62,7 @@ uwsm app -- instscreen
 >
 > Os binds com `instscreen ctl …` (abaixo) funcionam de qualquer jeito.
 
-O app tem instância única: abrir `instscreen` de novo só mostra a janela que já existe; `instscreen watch "<link>"` (ou um link `http(s)://…`) abre o link na instância aberta.
+O app tem instância única: abrir `instscreen` de novo só mostra a janela que já existe; `instscreen watch "<link>"` (link `instscreen://…` de internet ou link LAN `http://…`) entrega o link à instância aberta. Quem recebe um convite cola o link na aba **Assistir** ou roda `instscreen watch "<link>"`.
 
 ## Atalhos globais no Hyprland
 
@@ -72,10 +72,6 @@ O Wayland não deixa o app ouvir teclas fora da janela. Há dois caminhos.
 |---|---|---|
 | Iniciar/parar transmissão | `toggle-live` | `Ctrl+Shift+L` |
 | Compartilhar o jogo em foco | `game-share` | `Ctrl+Shift+G` |
-| Salvar Instant Replay | `replay` | `Ctrl+Shift+R` |
-| Mutar/ligar o microfone | `toggle-mute` | `Ctrl+Shift+M` |
-| Ensurdecer/ouvir | `toggle-deafen` | `Ctrl+Shift+D` |
-| Apertar para falar | `ptt` (portal) / `ptt-down` + `ptt-up` (ctl) | sem sugestão (ex.: `F13`) |
 
 ### Opção A: `instscreen ctl` (funciona sempre)
 
@@ -86,33 +82,20 @@ Não depende do portal nem de como o app foi aberto.
 ```lua
 o.bind("CTRL + SHIFT + L", "instScreen: transmissão", "instscreen ctl toggle-live")
 o.bind("CTRL + SHIFT + G", "instScreen: jogo em foco", "instscreen ctl game-share")
-o.bind("CTRL + SHIFT + R", "instScreen: Instant Replay", "instscreen ctl replay")
-o.bind("CTRL + SHIFT + M", "instScreen: mutar", "instscreen ctl toggle-mute")
-o.bind("CTRL + SHIFT + D", "instScreen: ensurdecer", "instscreen ctl toggle-deafen")
--- Push-to-talk: um comando ao apertar e outro ao soltar.
-o.bind_hold("F13", "instScreen: falar", "instscreen ctl ptt-down",
-            "instScreen: parar de falar", "instscreen ctl ptt-up")
 ```
 
-`o.bind_hold` é o mesmo helper que o Omarchy usa para o ditado por push-to-talk. Depois de editar, confira com `omarchy menu keybindings --print`.
+Depois de editar, confira com `omarchy menu keybindings --print`.
 
 **Hyprland com `hyprland.conf` (hyprlang):** é a sintaxe do bloco **Atalhos no Hyprland** em Configurações (com botão Copiar):
 
 ```ini
 bind = CTRL SHIFT, L, exec, instscreen ctl toggle-live
 bind = CTRL SHIFT, G, exec, instscreen ctl game-share
-bind = CTRL SHIFT, R, exec, instscreen ctl replay
-bind = CTRL SHIFT, M, exec, instscreen ctl toggle-mute
-bind = CTRL SHIFT, D, exec, instscreen ctl toggle-deafen
-bind  = , F13, exec, instscreen ctl ptt-down
-bindr = , F13, exec, instscreen ctl ptt-up
 ```
-
-`bind` dispara ao apertar e `bindr` ao soltar: é assim que o push-to-talk funciona.
 
 ### Opção B: portal GlobalShortcuts
 
-Com `xdg-desktop-portal-hyprland`, o app registra os atalhos e sugere os gatilhos `Ctrl+Shift+L/G/R/M/D` (o `ptt` não tem gatilho sugerido). Depois ligue cada um no Hyprland:
+Com `xdg-desktop-portal-hyprland`, o app registra os atalhos e sugere os gatilhos `Ctrl+Shift+L` e `Ctrl+Shift+G`. Depois ligue cada um no Hyprland:
 
 ```lua
 -- Omarchy (Lua)
@@ -124,7 +107,7 @@ o.bind("CTRL + SHIFT + L", "instScreen: transmissão", hl.dsp.global("instscreen
 bind = CTRL SHIFT, L, global, instscreen:toggle-live
 ```
 
-ids: `toggle-live`, `game-share`, `replay`, `toggle-mute`, `toggle-deafen`, `ptt`. Em Configurações aparece "Portal ativo: …" com o que o compositor aceitou. Lembre do aviso do app-id acima: confira o prefixo real com `hyprctl globalshortcuts`.
+ids: `toggle-live`, `game-share`. Em Configurações aparece "Portal ativo: …" com o que o compositor aceitou. Lembre do aviso do app-id acima: confira o prefixo real com `hyprctl globalshortcuts`.
 
 ### Comandos `instscreen ctl`
 
@@ -132,11 +115,8 @@ ids: `toggle-live`, `game-share`, `replay`, `toggle-mute`, `toggle-deafen`, `ptt
 |---|---|
 | `toggle-live` | inicia/para a transmissão |
 | `game-share` | Smart Game Share |
-| `replay` | salva o Instant Replay |
-| `toggle-mute` / `toggle-deafen` | muta / ensurdece na chamada |
-| `ptt-down` / `ptt-up` (ou `ptt down\|up`) | push-to-talk |
 | `show` | mostra a janela |
-| `status` | responde `ok {"live":…,"viewers":…,"muted":…,"deafened":…}` |
+| `status` | responde `ok {"live":…,"viewers":…}` |
 | `watch <link>` | abre um link na aba Assistir |
 | `quit` | fecha o app |
 
@@ -165,17 +145,7 @@ Para manter o mini-viewer por cima das outras janelas, use o atalho do Omarchy *
 | Posição/tamanho da janela | o app define | o compositor decide | `windowrule` com `size`/`move` |
 | Capturar uma janela específica | por título | só pelo seletor do portal | **Uma janela** abre o seletor; a escolha é salva |
 | Atalhos globais | teclas globais | só pelo portal ou `ctl` | binds do Hyprland (acima) |
-| Push-to-talk por tecla | tecla global | sem captura fora da janela | `ptt` do portal ou `bind`/`bindr` |
 | Foco da janela | o app traz a janela à frente | o compositor decide | `instscreen ctl show` + bind |
-
-## Tema do Omarchy
-
-Em **Configurações**, o toggle **Seguir tema do Omarchy** (ligado por padrão no Linux) aplica a paleta do tema atual. O app lê `colors.toml` de:
-
-1. `~/.local/state/omarchy/current/theme/colors.toml`
-2. `~/.config/omarchy/current/theme/colors.toml`
-
-Ele confere o arquivo a cada ~1,5 s e troca a paleta quando o conteúdo muda, então `omarchy theme set …` reflete ao vivo, sem reiniciar.
 
 ## Áudio (PipeWire)
 
@@ -186,7 +156,7 @@ Modos de captura do áudio transmitido:
 - **Sistema sem Discord:** tudo, menos o Discord. Reconhece pelo binário, nome ou id de portal: `discord`, `vesktop`, `equibop`, `armcord`, `legcord`, `dorion`, `webcord` (e o stream `WEBRTC VoiceEngine` do Chromium).
 - **Nenhum.**
 
-Os links PipeWire são não destrutivos (o áudio continua saindo normalmente nas suas caixas) e o próprio processo do instScreen é excluído da captura, evitando eco. Microfone e saída são escolhidos nas configurações de áudio. `instscreen list` mostra monitores, janelas e webcams que o app enxerga.
+Os links PipeWire são não destrutivos (o áudio continua saindo normalmente nas suas caixas) e o próprio processo do instScreen é excluído da captura, evitando eco. O dispositivo de saída do áudio assistido é escolhido nas configurações. `instscreen list` mostra monitores, janelas e webcams que o app enxerga.
 
 ## Captura de tela (portal)
 
@@ -212,7 +182,7 @@ INSTSCREEN_ENCODER=software instscreen
 just va-smoke   # teste real do encoder/decoder VA-API (precisa de GPU)
 ```
 
-Clipes MP4 (Instant Replay) não precisam de nada extra (AAC via symphonia). `gst-libav` só amplia os codecs aceitos em outros arquivos.
+`gst-libav` só amplia os codecs aceitos em outros arquivos.
 
 ## Solução de problemas
 
@@ -221,7 +191,6 @@ Clipes MP4 (Instant Replay) não precisam de nada extra (AAC via symphonia). `gs
 - **Sem aceleração por hardware.** Rode `just doctor` e `vainfo`; instale `gst-plugin-va` e `libva-utils`. Sem VA, o app usa OpenH264.
 - **Tela preta.** Confirme que `xdg-desktop-portal-hyprland` está rodando e escolha a tela de novo (use **Esquecer seleções salvas** se o token estiver velho).
 - **Sem áudio do app.** Rode `instscreen list` e confira se o app aparece; apps só aparecem enquanto tocam.
-- **Token do servidor.** Fica protegido pelo Secret Service (keyring do desktop). Sem keyring, o dado fica em arquivo com permissão `0600`, só legível por você.
 
 ## Onde ficam os dados
 
@@ -229,8 +198,6 @@ Seguem o XDG (`src/platform/paths.rs`):
 
 | O quê | Onde |
 |---|---|
-| Configuração e segredos (`config.json`, `servidor.json`) | `~/.config/instscreen/` |
-| Dados persistentes (anexos enviados, log de conexões) | `~/.local/share/instscreen/` |
-| Cache (anexos baixados) | `~/.cache/instscreen/` |
-| Clipes salvos (padrão) | pasta de vídeos do XDG (`xdg-user-dir VIDEOS`), ou `~/Videos` |
+| Configuração (`config.json`) | `~/.config/instscreen/` |
+| Dados persistentes (log local de conexões) | `~/.local/share/instscreen/` |
 | Socket de controle | `$XDG_RUNTIME_DIR/instscreen.sock` |

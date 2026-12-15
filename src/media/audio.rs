@@ -138,17 +138,14 @@ pub fn discord_pid() -> Option<u32> {
     DISCORD_PROCESSES.iter().find_map(|e| root_pid(e))
 }
 
-/// Chosen voice devices (endpoint ids; empty = Windows default). Read each time a device opens.
-pub static MIC_DEVICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-
+/// Chosen playback device (endpoint id; empty = system default). Read each time a device opens.
 pub static OUT_DEVICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// Bumped when the output device changes: open players move to it.
 pub static OUT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Applies the person's device choice (empty = Windows default).
-pub fn set_devices(mic: &str, out: &str) {
-    *MIC_DEVICE.lock().unwrap() = mic.to_string();
+/// Applies the person's playback device choice (empty = system default).
+pub fn set_devices(out: &str) {
     let mut o = OUT_DEVICE.lock().unwrap();
     if *o != out {
         *o = out.to_string();

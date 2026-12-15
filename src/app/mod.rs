@@ -1,25 +1,17 @@
 //! Desktop UI (egui) + tray icon + global hotkeys.
 //!
-//! Four top-level tabs in the top bar: "Transmitir" (ready / live), "Assistir" (native viewer),
-//! "Servidor" (text, voice, social, stage), and "Configurações" (profile, audio/voice, stream,
-//! shortcuts & network). Closing the window hides it to the tray (D10, D11).
+//! Three top-level tabs in the top bar: "Transmitir" (ready / live), "Assistir" (native viewer),
+//! and "Configurações" (name, audio output, stream, shortcuts & network). Closing the window
+//! hides it to the tray (D10, D11).
 
-pub(crate) mod chat;
-mod companion;
 #[cfg(target_os = "linux")]
 mod linux_ipc;
-mod modals;
-#[cfg(target_os = "linux")]
-mod omarchy;
-mod server;
 mod settings;
 mod share;
-mod social;
 mod theme;
 mod watch;
 pub(crate) mod widgets;
 
-use crate::sounds::Sound;
 use anyhow::Result;
 use eframe::egui::{self, Color32, Margin, RichText, Sense, Stroke, vec2};
 #[cfg(windows)]
@@ -35,16 +27,16 @@ use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::audio::{self, AudioMode};
 use crate::capture::{self, Source};
-use crate::community::Community;
-use crate::config::{AppConfig, AudioChoice, SourceChoice};
+use crate::config::{AppConfig, AudioChoice, RoomAcquisition, SourceChoice};
 use crate::gpu::Gpu;
 use crate::pipeline::Preset;
-use crate::relay::RelayConfig;
-use crate::session::{Session, SessionConfig};
+use crate::relay::{
+    AdmissionDecision, AdmissionGrantRecord, Handler, OwnerAdmissionConfig, PresenceKind, Relay,
+    RelayConfig,
+};
+use crate::session::{Room, Session, SessionConfig};
 use crate::video::VideoView;
 use crate::viewer::{Phase, Watch};
-use crate::voice::{self, Voice};
-use crate::voice_host::VoiceHost;
 
 pub use theme::window_icon;
 use theme::*;
@@ -56,40 +48,40 @@ pub const TITLE: &str = "instScreen";
 enum Cmd {
     Toggle,
     SmartShare,
-    ToggleMute,
-    ToggleDeaf,
-    SaveReplay,
     Show,
     Quit,
     /// `instscreen ctl watch <link>` / a second launch with a link (Linux single instance).
     #[cfg(target_os = "linux")]
     Watch(String),
-    Companion(crate::companion::Request),
-}
-
-/// Why a file is being picked; decides the dialog title and who consumes the answer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PickPurpose {
-    ChatAttach,
-    Avatar,
-}
-
-impl PickPurpose {
-    #[cfg(target_os = "linux")]
-    fn title(self) -> &'static str {
-        match self {
-            Self::ChatAttach => "Enviar arquivo (até 25 MB)",
-            Self::Avatar => "Escolher foto de perfil",
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
     Share,
     Watch,
-    Voice,
     Settings,
+}
+
+/// How a new session gets its room. `Resolve` carries no snapshot: possession
+/// of the fixed room is acquired in `start_source_now`, when the share really
+/// starts, so a Linux portal answer that arrives after the live sessions
+/// changed still reuses the fixed pair when it is free. `Exact` carries the
+/// acquisition chosen up front by a confirmed rotation — possession itself,
+/// moved (never cloned) so it survives teardown and the portal wait until
+/// the next session starts — to be used as-is after the portal too.
+pub(super) enum RoomIntent {
+    Resolve,
+    Exact(RoomAcquisition),
+}
+
+/// True while a live share holds the persisted fixed pair. A live share on an
+/// ephemeral pair does not occupy the fixed room: the next `Resolve` start
+/// may reuse it (or first-persist it). Production possession is the lease in
+/// each session's acquisition; this snapshot comparison remains only as the
+/// seam the tests pin down.
+#[cfg(test)]
+fn fixed_room_in_use<'a>(fixed: Option<&Room>, mut rooms: impl Iterator<Item = &'a Room>) -> bool {
+    fixed.is_some_and(|fixed| rooms.any(|room| room == fixed))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,20 +90,6 @@ pub(super) enum SettingsTab {
     Audio,
     Stream,
     ShortcutsNet,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ServerSettingsTab {
-    General,
-    Channels,
-    Moderation,
-    Discord,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ServerSideTab {
-    Channels,
-    Social,
 }
 
 /// One sample per second of the live share, for the sparklines.
@@ -123,21 +101,350 @@ pub(super) struct Sample {
     pub target_mbps: f32,
 }
 
-pub(super) type DeviceLists = (Vec<(String, String)>, Vec<(String, String)>);
+/// Playback (render) endpoints: `(id, name)`.
+pub(super) type DeviceLists = Vec<(String, String)>;
 
 pub(super) struct Stream {
+    /// Display/dedup key: the pasted link for a manual watch, the
+    /// discovered origin key (`owner` or a joiner identity) for one
+    /// opened by room discovery (etapa 3, 2.2).
     pub link: String,
+    /// Link actually used to (re)connect: the pasted link, or the
+    /// canonical room link for a discovered origin.
+    pub room_link: String,
+    /// Discovered origin this watch is addressed to (`None` = the
+    /// historic owner route of a manually pasted link).
+    pub target: Option<crate::viewer::OriginTarget>,
     pub watch: Watch,
-    pub view: VideoView,
+    /// One render view per track (`[screen, webcam]`, R1): each
+    /// origin/track pair owns independent GL textures and frame
+    /// state, so a screen upload (or a paused/empty tick) on one
+    /// track can never paint over the other track's picture.
+    pub views: [VideoView; 2],
     /// Individual stream volume (0.0..=1.0), multiplied by `cfg.stream_volume`.
     pub volume: f32,
     /// Individual stream mute toggle.
     pub muted: bool,
+    /// Track currently emphasized for this origin (high layer asked):
+    /// its screen, or its webcam when the webcam is in focus/PiP-swapped.
+    pub focus_kind: crate::viewer::TrackKind,
+    /// Emphasis before the last swap, so the webcam-over-screen PiP can
+    /// return to the previous focus with one click.
+    pub prev_kind: crate::viewer::TrackKind,
+}
+
+impl Stream {
+    /// The independent render view of one track (R1).
+    pub(super) fn view_for(&self, kind: crate::viewer::TrackKind) -> &VideoView {
+        &self.views[kind.idx()]
+    }
+}
+
+/// Keeps the player (and fullscreen) up: while Live, and also while an
+/// Internet watch that already delivered a frame sits in Connecting over
+/// its last picture waiting/reconnecting. Pre-video and LAN Connecting
+/// keep the legacy routing to the watch page.
+fn watch_in_player(watch: &Watch) -> bool {
+    match watch.phase() {
+        Phase::Live => true,
+        Phase::Connecting(_) => watch.is_internet() && watch.has_delivered_frame(),
+        Phase::Ended { .. } => false,
+    }
+}
+
+/// Fixed-room owner presence of this GUI: it holds the room lease and the
+/// single publisher for the persisted pair, announcing `Online` while the
+/// app is open without a capture and `Live` only while a capture handler is
+/// installed. A session on the fixed pair borrows this publisher (handler
+/// installed after its start, removed when it ends) instead of starting a
+/// relay of its own; the lease spans the app's life, so the announcement
+/// survives individual shares. Dropping it retires the announcement with a
+/// sealed offline before the lease is released.
+pub(super) struct OwnerPresence {
+    acquisition: RoomAcquisition,
+    relay: Option<Relay>,
+    relay_cfg: RelayConfig,
+    config_path: std::path::PathBuf,
+    /// Owner signing key (hex) ensured at entry; every publisher rebuild
+    /// (rotation, broker change) arbitrates and signs with the same key.
+    signer_hex: String,
+}
+
+/// Owner public-key anchor behind a persisted signer hex (empty only
+/// when no usable signer exists): the stable half of the snapshot
+/// binding next to the room pair.
+fn anchor_pubhex(signer_hex: &str) -> String {
+    crate::relay::pubkey_hex_from_private_hex(signer_hex).unwrap_or_default()
+}
+
+/// Admission authority config for an owner publisher of this profile:
+/// the persisted owner key and the grant snapshot the previous epoch
+/// wrote before emitting, bound to this exact room pair + anchor (a
+/// snapshot of a rotated-away room seeds nothing here).
+fn owner_authority_config(
+    config_path: &std::path::Path,
+    signer_hex: &str,
+    room: &Room,
+) -> OwnerAdmissionConfig {
+    let log = crate::config::admission_log_path(config_path);
+    let anchor = anchor_pubhex(signer_hex);
+    // Missing/unusable owner anchor on the fixed room is never
+    // rotation evidence: do not seed from (or overwrite) the
+    // snapshot at all — the epoch stays closed (`u64::MAX`) and
+    // persistence fails (rollback, nothing emitted) until a proven
+    // identity is derivable again. The config layer enforces the
+    // same guard for a same-room/different-anchor snapshot.
+    if anchor.is_empty() {
+        return OwnerAdmissionConfig {
+            signer: crate::relay::signing_key_from_hex(signer_hex),
+            seeded: Vec::new(),
+            blocked_until: u64::MAX,
+            persist: Some(Arc::new(|_| {
+                Err(anyhow::anyhow!("âncora do dono não comprovada"))
+            })),
+            ttl_secs: crate::relay::ADMISSION_TTL_SECS,
+            clock_margin_secs: crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
+        };
+    }
+    // A snapshot that cannot prove THIS room empty (missing after
+    // initialization, corrupt, unreadable) seeds nothing but carries
+    // the maximum-validity quarantine floor — never an empty room.
+    // First creation (no local evidence yet) establishes the empty
+    // bound snapshot and the initialized flag before the publisher
+    // starts; a foreign (previous-room) snapshot is replaced by this
+    // room's empty bound snapshot, again before anything is emitted.
+    let (seeded, blocked_until) = crate::config::admission_seed_for_room(
+        config_path,
+        room,
+        &anchor,
+        crate::platform::clock::now_secs(),
+        crate::relay::ADMISSION_TTL_SECS,
+        crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
+    );
+    let persist_room = room.clone();
+    let persist_anchor = anchor.clone();
+    let persist: crate::relay::AdmissionPersist =
+        Arc::new(move |records: &[AdmissionGrantRecord]| {
+            crate::config::save_admission_snapshot_for(
+                &log,
+                &persist_room,
+                &persist_anchor,
+                records,
+            )
+        });
+    OwnerAdmissionConfig {
+        signer: crate::relay::signing_key_from_hex(signer_hex),
+        seeded,
+        blocked_until,
+        persist: Some(persist),
+        ttl_secs: crate::relay::ADMISSION_TTL_SECS,
+        clock_margin_secs: crate::relay::ADMISSION_CLOCK_MARGIN_SECS,
+    }
+}
+
+impl OwnerPresence {
+    /// Takes the fixed-room lease when free and brings the publisher up in
+    /// `Online`. A spectator launch (opened from a watch link) is passive:
+    /// no lease, no file, no broker. When another instance holds the lease,
+    /// also `None` — the caller then shares ephemerally, as before.
+    pub(super) fn enter(
+        cfg: &mut AppConfig,
+        config_path: &std::path::Path,
+        relay_cfg: RelayConfig,
+        spectator_launch: bool,
+    ) -> anyhow::Result<Option<Self>> {
+        if spectator_launch {
+            return Ok(None);
+        }
+        let acquisition = cfg.acquire_room_for_share_at(config_path)?;
+        if !acquisition.is_fixed() {
+            return Ok(None);
+        }
+        // Only the lease holder ensures (or adopts from disk) the owner
+        // signing key: a rival or ephemeral instance never touches it.
+        cfg.ensure_owner_signing_key_at(config_path)?;
+        let signer_hex = cfg.owner_signing_key.clone().unwrap_or_default();
+        let room = acquisition.room.clone();
+        let authority = owner_authority_config(config_path, &signer_hex, &room);
+        let relay = Relay::start_with_presence_admission(
+            relay_cfg.clone(),
+            &room,
+            PresenceKind::Online,
+            authority,
+        )?;
+        Ok(Some(Self {
+            acquisition,
+            relay: Some(relay),
+            relay_cfg,
+            config_path: config_path.to_path_buf(),
+            signer_hex,
+        }))
+    }
+
+    pub(super) fn room(&self) -> &Room {
+        &self.acquisition.room
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn is_fixed(&self) -> bool {
+        self.acquisition.is_fixed()
+    }
+
+    /// Preflight for a fixed-pair capture: takes (or re-checks) the
+    /// owner's own slot under the authority this publisher already runs.
+    /// A full room or a restart quarantine refuses BEFORE any session or
+    /// media starts, so the UI can say so and offer a fresh try.
+    pub(super) fn capture_preflight(&self) -> Result<(), String> {
+        let Some(relay) = &self.relay else {
+            return Err(
+                "A sala fixa está indisponível no momento. A transmissão não começou.".to_string(),
+            );
+        };
+        match relay.admit_capture() {
+            AdmissionDecision::Granted(_) => Ok(()),
+            AdmissionDecision::RoomFull => Err(
+                "A sala está cheia (4 transmissores). A transmissão não começou; tente de novo quando alguém sair."
+                    .to_string(),
+            ),
+            AdmissionDecision::Waiting => Err(
+                "A sala ainda está voltando de um reinício; tente de novo em instantes."
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// A capture session started successfully on the fixed pair: take the
+    /// owner's slot first (the publisher's media gate), install its
+    /// handler, and only then announce `Live` (same instance/connection).
+    /// Without a grant nothing is installed and the publisher stays
+    /// `Online` without answering media.
+    pub(super) fn capture_started(&self, handler: Handler) {
+        if let Some(relay) = &self.relay
+            && matches!(relay.admit_capture(), AdmissionDecision::Granted(_))
+        {
+            relay.set_handler(Some(handler));
+            relay.presence().set_kind(PresenceKind::Live);
+        }
+    }
+
+    /// `capture_started` wired to the session hub: a lost owner grant
+    /// (renewal refused / persistence failing) closes every peer of
+    /// the borrowed session through the lease callback, before the
+    /// arbiter may reuse the slot.
+    pub(super) fn capture_started_with_hub(&self, handler: Handler, hub: Arc<crate::rtc::Hub>) {
+        if let Some(relay) = &self.relay {
+            relay.set_on_media_lost(Arc::new(move || hub.close_all()));
+        }
+        self.capture_started(handler);
+    }
+
+    /// The publisher's media gate handle, wired into the fixed-pair
+    /// session's hub so its LAN HTTP route honors the same grant.
+    pub(super) fn media_gate(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.relay.as_ref().map(|relay| relay.media_gate_handle())
+    }
+
+    /// Signed invite of the current publisher (owner public key anchor).
+    pub(super) fn invite_link(&self, room: &Room) -> Option<String> {
+        self.relay.as_ref().map(|relay| relay.invite_link(room))
+    }
+
+    /// The capture stopped, failed or aborted: remove its handler and fall
+    /// back to `Online` on the same instance/connection/lease. Without a
+    /// capture this is a no-op (already `Online`, no revision advance).
+    pub(super) fn capture_stopped(&self) {
+        if let Some(relay) = &self.relay {
+            // Routes first (handler out, then the lease closes the
+            // session hub's peers), slot last: `release_capture`
+            // frees the owner's place only after local media stopped.
+            // The publisher keeps arbitrating `Online` afterwards.
+            relay.set_handler(None);
+            relay.release_capture();
+            relay.presence().set_kind(PresenceKind::Online);
+        }
+    }
+
+    /// Confirmed rotation under the held lease: persist the new pair first
+    /// (a failure leaves publisher and announcement untouched), retire the
+    /// old publisher (sealed offline on the old pair's topic), then announce
+    /// the new pair `Online` on its distinct topic. The caller restarts the
+    /// session afterwards, which installs its handler on the new publisher.
+    pub(super) fn rotate(&mut self, cfg: &mut AppConfig) -> anyhow::Result<()> {
+        self.acquisition.rotate_at(cfg, &self.config_path)?;
+        let room = self.acquisition.room.clone();
+        // Retire the old publisher (its lease release writes the old
+        // room's final bound snapshot), then establish the new room's
+        // empty bound snapshot: grants belonged to the revoked pair,
+        // so the new room starts empty (no quarantine). A crash or a
+        // failed clear here is harmless either way — the next seed for
+        // the new room reads the old room's binding as foreign and
+        // establishes the same empty bound snapshot before emitting.
+        drop(self.relay.take());
+        let _ = crate::config::save_admission_snapshot_for(
+            &crate::config::admission_log_path(&self.config_path),
+            &room,
+            &anchor_pubhex(&self.signer_hex),
+            &[],
+        );
+        self.relay = Some(Relay::start_with_presence_admission(
+            self.relay_cfg.clone(),
+            &room,
+            PresenceKind::Online,
+            owner_authority_config(&self.config_path, &self.signer_hex, &room),
+        )?);
+        Ok(())
+    }
+
+    /// Broker-connection status vector of the current publisher, shared with
+    /// the fixed-pair session so the GUI keeps reporting it truthfully.
+    pub(super) fn relay_connected(&self) -> Option<Arc<Mutex<Vec<bool>>>> {
+        self.relay.as_ref().map(|relay| relay.connected.clone())
+    }
+
+    /// Records the broker preference to apply at the next publisher rebuild
+    /// (a confirmed rotation, or the next fixed capture start) without
+    /// disturbing a publisher a live capture is using right now.
+    pub(super) fn prefer_brokers(&mut self, brokers: Vec<String>) {
+        self.relay_cfg = RelayConfig { brokers };
+    }
+
+    /// Publisher for the next fixed capture start: applies the saved broker
+    /// preference, rebuilding the publisher when it changed or when a failed
+    /// post-rotation startup left none, and returns its broker status. The
+    /// lease and pair always stay; on failure the relay stays empty for the
+    /// next start to retry, and the caller must not present the invite as
+    /// ready. Callers use this only when no fixed session is running.
+    pub(super) fn ensure_publisher(
+        &mut self,
+        brokers: Vec<String>,
+    ) -> anyhow::Result<Arc<Mutex<Vec<bool>>>> {
+        if self.relay.is_none() || self.relay_cfg.brokers != brokers {
+            drop(self.relay.take());
+            let room = self.room().clone();
+            self.relay_cfg = RelayConfig { brokers };
+            let authority = owner_authority_config(&self.config_path, &self.signer_hex, &room);
+            self.relay = Some(Relay::start_with_presence_admission(
+                self.relay_cfg.clone(),
+                &room,
+                PresenceKind::Online,
+                authority,
+            )?);
+        }
+        self.relay_connected()
+            .ok_or_else(|| anyhow::anyhow!("publicador da sala fixa indisponível"))
+    }
+}
+
+impl Drop for OwnerPresence {
+    fn drop(&mut self) {
+        // Retire the publisher (sealed offline, then DISCONNECT) before the
+        // lease below is released: fields drop after this body, so the
+        // acquisition still holds the lease while the relay goes down.
+        drop(self.relay.take());
+    }
 }
 
 pub struct App {
-    #[cfg(target_os = "linux")]
-    omarchy: omarchy::Follower,
     /// Control socket + portal worker; attached right after construction.
     #[cfg(target_os = "linux")]
     linux: Option<linux_ipc::LinuxIpc>,
@@ -148,18 +455,25 @@ pub struct App {
     /// portal screen picker answers.
     #[cfg(target_os = "linux")]
     repaint_ctx: egui::Context,
-    /// Finished portal file pick waiting for its consumer (Linux).
-    #[cfg(target_os = "linux")]
-    picked_file: Option<(PickPurpose, Option<std::path::PathBuf>)>,
     pub(super) gpu: Option<Arc<Gpu>>,
     pub(super) cfg: AppConfig,
+    /// Fixed-room owner presence (lease + publisher) when this GUI took the
+    /// persisted pair at startup; `None` for a spectator launch or when
+    /// another instance holds the lease. Fixed-pair sessions borrow this
+    /// publisher instead of starting their own.
+    pub(super) owner: Option<OwnerPresence>,
     /// Our live shares (several screens at once); `cur` is the one the Transmitir tab shows.
     pub(super) sessions: Vec<Session>,
     /// Exact capture source of each live session (parallel to `sessions`, for "Novo link").
-    pub(super) session_sources: Vec<Source>,
+    /// `(screen, webcam)` per live session (etapa 3, 2.1), parallel
+    /// to `sessions`: what a rotation restart must reproduce.
+    pub(super) session_sources: Vec<(Option<Source>, Option<Source>)>,
     pub(super) cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     pub(super) adding_share: bool,
+    /// Share (by its room pair) whose "Novo link" confirmation dialog is open.
+    /// Keyed by the session that opened it, never by the currently shown tab.
+    pub(super) pending_new_link: Option<Room>,
     pub(super) error: Option<String>,
     pub(super) monitors: Vec<Source>,
     pub(super) thumbs: Vec<Option<egui::TextureHandle>>,
@@ -174,8 +488,8 @@ pub struct App {
     #[cfg(windows)]
     _hotkeys: Option<GlobalHotKeyManager>,
     pub(super) hotkey_ok: bool,
-    /// Per-hotkey registration status: [L (live), G (game), M (mute), D (deafen), R (replay)].
-    pub(super) hotkey_status: [bool; 5],
+    /// Per-hotkey registration status: [L (live), G (game)].
+    pub(super) hotkey_status: [bool; 2],
     quitting: bool,
     pub(super) measuring: Option<Receiver<Result<f32, String>>>,
     pub(super) copied: Option<(String, Instant)>,
@@ -184,93 +498,46 @@ pub struct App {
     idle_hidden: Arc<std::sync::atomic::AtomicBool>,
     pub(super) tab: Tab,
     pub(super) settings_tab: SettingsTab,
-    pub(super) server_settings_tab: ServerSettingsTab,
-    pub(super) server_side_tab: ServerSideTab,
     pub(super) hist: VecDeque<Sample>,
     hist_at: Instant,
     // native viewer
     /// Every screen being watched; shown simultaneously in Grid mode, or `focus` big in Focus mode.
     pub(super) watches: Vec<Stream>,
+    /// Room presence discovery (2.2): live transmitter origins of the
+    /// room named by the last pasted link, opened automatically as
+    /// watches. Presence is discovery only — media still requires
+    /// each origin to admit the direct offer.
+    pub(super) discovery: Option<crate::relay::OriginDiscovery>,
+    /// Canonical room link the running discovery (and its watches)
+    /// belong to; `None` when no discovery is running.
+    pub(super) discovery_link: Option<String>,
     pub(super) focus: usize,
     pub(super) watch_layout: WatchLayout,
     /// GL textures of closed streams, reused by the next one (they can't be freed off the GL thread).
-    pub(super) spare_views: Vec<VideoView>,
+    /// One `[screen, webcam]` pair per closed stream (R1).
+    pub(super) spare_views: Vec<[VideoView; 2]>,
+    /// Room-wide decode budget (R1): every watch opened in this
+    /// viewing shares it, so the 500 ms/s budget sums all origins'
+    /// tracks instead of applying per origin.
+    pub(super) decode_budget: std::sync::Arc<crate::stats::SharedDecodeBudget>,
     /// Our own stream, on the live page.
     pub(super) self_view: VideoView,
-    /// Modal dialog over the live player/stage to add another screen by link.
+    /// Modal dialog over the live player to add another screen by link.
     pub(super) adding: bool,
     pub(super) adding_focus: bool,
     pub(super) add_error: Option<String>,
     pub(super) watch_link: String,
+    /// Draft invite in the share screen's "transmitir para outra sala"
+    /// field: consumed by the next share start as a joiner seat.
+    pub(super) join_link_draft: String,
     pub(super) fullscreen: bool,
     pub(super) pip: bool,
     pub(super) show_stats: bool,
     pub(super) last_move: Instant,
-    /// Background Instant Replay save notification.
-    replay_msg: Arc<Mutex<Option<String>>>,
-    // voice rooms
-    pub(super) voice: Option<Voice>,
-    voice_host: Option<VoiceHost>,
-    /// The server we host (None when we only joined one).
-    pub(super) community: Option<Arc<Mutex<Community>>>,
-    pub(super) server_code: String,
-    pub(super) sel_ch: u32,
-    /// Chat message heights by seq (DMs: top bit set): (width, height, line rev), to skip laying out off-screen messages.
-    pub(super) chat_heights: std::collections::HashMap<u64, (f32, f32, u64)>,
-    /// This frame's attachment transfers (pictures, avatars).
-    pub(super) tr: std::collections::HashMap<String, crate::files::Progress>,
-    /// The message whose reaction picker is open, and the one whose delete waits for a 2nd click.
-    pub(super) react_pick: Option<u64>,
-    pub(super) confirm_del: Option<u64>,
-    /// The edit box takes the keyboard once, when editing starts.
-    pub(super) edit_focus: bool,
-    /// Per-channel / per-DM unsent drafts (keyed by `"ch:<id>"` or `"dm:<uid>"`).
-    pub(super) drafts: std::collections::HashMap<String, String>,
-    /// Unread message counts per text channel and per DM peer.
-    pub(super) unread_ch: std::collections::HashMap<u32, usize>,
-    pub(super) unread_dm: std::collections::HashMap<String, usize>,
-    pub(super) show_settings: bool,
-    pub(super) edit_name: String,
-    pub(super) new_channel: String,
-    pub(super) new_channel_voice: bool,
-    pub(super) confirm_delete: Option<u32>,
-    pub(super) dc_token: String,
-    pub(super) dc_guild: String,
-    pub(super) import_rx: Option<Receiver<Result<String, String>>>,
-    pub(super) import_status: Arc<Mutex<String>>,
-    sound_watch: crate::sounds::Watcher,
     /// On-screen notifications (text, when shown), newest last.
     pub(super) toasts: Vec<(String, Instant)>,
-    /// Deafened: the room is silent for us and our mic is off.
-    pub(super) deaf: bool,
-    muted_before_deaf: bool,
-    /// "Transmitir na chamada" picker open.
-    pub(super) go_live: bool,
-    /// Microphones and outputs, refreshed when entering Audio settings.
+    /// Playback outputs, refreshed when entering Audio settings.
     pub(super) devices: Option<DeviceLists>,
-    /// Image attachment previews, by file id.
-    pub(super) thumb_tex: std::collections::HashMap<String, egui::TextureHandle>,
-    /// The chat video playing (file id, player once downloaded, its latest picture).
-    pub(super) playing: Option<(
-        String,
-        Option<crate::clip::Clip>,
-        Option<egui::TextureHandle>,
-    )>,
-    /// Chat video volume (0..1), kept from one clip to the next.
-    pub(super) video_volume: f32,
-    /// A friend's screen shown in the middle of the server (instead of the chat).
-    pub(super) stage: bool,
-    /// The stage shows our own share `i` (its preview) instead of a friend's screen.
-    pub(super) stage_mine: Option<usize>,
-    /// The person whose DMs are open in the middle (None: a text channel), or the friends page.
-    pub(super) dm: Option<String>,
-    pub(super) friends: bool,
-    pub(super) friends_tab: usize,
-    pub(super) friend_code: String,
-    /// A message being edited: (seq, is a DM, text).
-    pub(super) editing: Option<(u64, bool, String)>,
-    /// Someone's profile card dialog.
-    pub(super) card: Option<String>,
     /// Editable drafts for Network settings in the Configurações tab.
     pub(super) net_brokers_draft: String,
     pub(super) net_stun_draft: String,
@@ -279,156 +546,11 @@ pub struct App {
     update: Arc<Mutex<Option<crate::update::Release>>>,
     updating: Option<Receiver<Result<(), String>>>,
     update_err: Option<String>,
-    /// Tracks chat Ctrl+V / Shift+Insert paste events across frames.
-    pub(super) paste: PasteTracker,
-    /// Local loopback bridge (`127.0.0.1:17879`) for browser pages to use the native GPU encoder.
-    _companion: Option<crate::companion::CompanionServer>,
-    /// Pending browser pairing consent dialog: (origin, reply channel).
-    pub(super) companion_pair:
-        Option<(String, std::sync::mpsc::SyncSender<Result<String, String>>)>,
-}
-
-/// Tracks Ctrl+V / Shift+Insert paste state across frames so we catch both `Event::PasteImage`
-/// (emitted by `egui-winit` on key-down) and `CF_HDROP` / fallback clipboard formats (where
-/// `egui-winit` swallows key-down without emitting any paste event and only key-up arrives).
-#[derive(Default)]
-pub(crate) struct PasteTracker {
-    pub v_down: bool,
-    pub ins_down: bool,
-    pub cmd_handled_at: Option<Instant>,
-    pub last_img_at: Option<Instant>,
-    pub ctrl_at: Option<Instant>,
-    pub shift_at: Option<Instant>,
-}
-
-impl PasteTracker {
-    /// Processes one frame of egui input events and returns `(pasted_images, should_fallback_paste)`.
-    pub(crate) fn process_events(
-        &mut self,
-        now: Instant,
-        modifiers: egui::Modifiers,
-        events: &[egui::Event],
-    ) -> (Vec<Arc<egui::ColorImage>>, bool) {
-        let mut pasted_images = Vec::new();
-        let mut fallback_paste = false;
-        if modifiers.command {
-            self.ctrl_at = Some(now);
-        }
-        if modifiers.shift {
-            self.shift_at = Some(now);
-        }
-        for ev in events {
-            match ev {
-                egui::Event::PasteImage(img) => {
-                    if self.last_img_at.is_none_or(|t| {
-                        now.saturating_duration_since(t) >= Duration::from_millis(350)
-                    }) {
-                        pasted_images.push(img.clone());
-                        self.last_img_at = Some(now);
-                    }
-                    self.cmd_handled_at = Some(now);
-                }
-                egui::Event::Paste(_) => {
-                    self.cmd_handled_at = Some(now);
-                }
-                egui::Event::WindowFocused(false) => {
-                    self.v_down = false;
-                    self.ins_down = false;
-                    self.last_img_at = None;
-                }
-                _ => {}
-            }
-        }
-        for ev in events {
-            if let egui::Event::Key {
-                key,
-                pressed,
-                modifiers,
-                ..
-            } = ev
-            {
-                match key {
-                    egui::Key::V => {
-                        if *pressed {
-                            self.v_down = true;
-                            if modifiers.command {
-                                fallback_paste = true;
-                                self.cmd_handled_at = Some(now);
-                            }
-                        } else {
-                            self.last_img_at = None;
-                            let was_normal = std::mem::take(&mut self.v_down);
-                            let was_handled = self.cmd_handled_at.take().is_some_and(|t| {
-                                now.saturating_duration_since(t) < Duration::from_millis(1500)
-                            });
-                            let recent_ctrl = modifiers.command
-                                || self.ctrl_at.is_some_and(|t| {
-                                    now.saturating_duration_since(t) < Duration::from_millis(600)
-                                });
-                            if !was_normal && !was_handled && recent_ctrl {
-                                fallback_paste = true;
-                            }
-                        }
-                    }
-                    egui::Key::Insert => {
-                        if *pressed {
-                            self.ins_down = true;
-                            if modifiers.shift {
-                                fallback_paste = true;
-                                self.cmd_handled_at = Some(now);
-                            }
-                        } else {
-                            self.last_img_at = None;
-                            let was_normal = std::mem::take(&mut self.ins_down);
-                            let was_handled = self.cmd_handled_at.take().is_some_and(|t| {
-                                now.saturating_duration_since(t) < Duration::from_millis(1500)
-                            });
-                            let recent_shift = modifiers.shift
-                                || self.shift_at.is_some_and(|t| {
-                                    now.saturating_duration_since(t) < Duration::from_millis(600)
-                                });
-                            if !was_normal && !was_handled && recent_shift {
-                                fallback_paste = true;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        (pasted_images, fallback_paste)
-    }
-}
-
-/// Pure mute toggle transition: unmuting while deafened automatically undeafens.
-pub(crate) fn mute_toggle_step(muted: bool, deaf: bool) -> (bool, bool) {
-    let next_muted = !muted;
-    let next_deaf = if !next_muted && deaf { false } else { deaf };
-    (next_muted, next_deaf)
-}
-
-/// Pure deafen toggle transition: deafening saves prior `muted` and forces mute; undeafening restores it.
-pub(crate) fn deaf_toggle_step(
-    muted: bool,
-    deaf: bool,
-    muted_before_deaf: bool,
-) -> (bool, bool, bool) {
-    let next_deaf = !deaf;
-    if next_deaf {
-        (true, true, muted)
-    } else {
-        (muted_before_deaf, false, muted_before_deaf)
-    }
 }
 
 /// Pure index/selection update when stopping share `i` out of `len` shares.
-/// Returns `Some((new_cur, new_stage_mine, clear_hist))` when `i < len`, or `None` if OOB.
-pub(crate) fn stop_share_transition(
-    len: usize,
-    cur: usize,
-    stage_mine: Option<usize>,
-    i: usize,
-) -> Option<(usize, Option<usize>, bool)> {
+/// Returns `Some((new_cur, clear_hist))` when `i < len`, or `None` if OOB.
+pub(crate) fn stop_share_transition(len: usize, cur: usize, i: usize) -> Option<(usize, bool)> {
     if i >= len {
         return None;
     }
@@ -439,12 +561,7 @@ pub(crate) fn stop_share_transition(
     } else {
         cur.min(new_len.saturating_sub(1))
     };
-    let next_stage_mine = match stage_mine {
-        Some(m) if m == i => None,
-        Some(m) if m > i => Some(m - 1),
-        other => other,
-    };
-    Some((next_cur, next_stage_mine, clear_hist))
+    Some((next_cur, clear_hist))
 }
 
 /// Weighted upload allocation across active shares (proportional to connected viewers).
@@ -466,19 +583,9 @@ pub(crate) fn split_upload_shares(total: u32, counts: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-pub(crate) fn is_server_link(url: &str) -> bool {
-    url.to_ascii_lowercase().contains("servidor.html#")
-}
-
 impl App {
     pub fn new(cc: &eframe::CreationContext, watch_link: Option<String>) -> Self {
         fonts(&cc.egui_ctx);
-        #[cfg(target_os = "linux")]
-        let omarchy = {
-            let mut f = omarchy::Follower::new();
-            f.preload(AppConfig::load().follow_omarchy_theme);
-            f
-        };
         style(&cc.egui_ctx);
         let (tx, cmd_rx) = channel::<Cmd>();
         let ctx = cc.egui_ctx.clone();
@@ -536,37 +643,19 @@ impl App {
             }
         }));
 
-        // Global hotkeys (D10 + Squad Room voice + Smart Game Share + Instant Replay).
+        // Global hotkeys (D10 + Smart Game Share).
         // Windows only for now: `global-hotkey` is X11-only on Linux (Wave 1: GlobalShortcuts portal).
-        let (t4, c4) = (tx.clone(), ctx.clone());
         #[cfg(windows)]
         let (manager, hotkey_status) = {
             let (t3, c3) = (tx, ctx);
             let hk_live = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
             let hk_game = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyG);
-            let hk_mute = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
-            let hk_deaf = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
-            let hk_clip = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
             let manager = GlobalHotKeyManager::new().ok();
             let hotkey_status = manager
                 .as_ref()
-                .map(|m| {
-                    [
-                        m.register(hk_live).is_ok(),
-                        m.register(hk_game).is_ok(),
-                        m.register(hk_mute).is_ok(),
-                        m.register(hk_deaf).is_ok(),
-                        m.register(hk_clip).is_ok(),
-                    ]
-                })
-                .unwrap_or([false; 5]);
-            let ids_hk = (
-                hk_live.id(),
-                hk_game.id(),
-                hk_mute.id(),
-                hk_deaf.id(),
-                hk_clip.id(),
-            );
+                .map(|m| [m.register(hk_live).is_ok(), m.register(hk_game).is_ok()])
+                .unwrap_or([false; 2]);
+            let ids_hk = (hk_live.id(), hk_game.id());
             GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
                 if e.state != HotKeyState::Pressed {
                     return;
@@ -575,12 +664,6 @@ impl App {
                     Cmd::Toggle
                 } else if e.id == ids_hk.1 {
                     Cmd::SmartShare
-                } else if e.id == ids_hk.2 {
-                    Cmd::ToggleMute
-                } else if e.id == ids_hk.3 {
-                    Cmd::ToggleDeaf
-                } else if e.id == ids_hk.4 {
-                    Cmd::SaveReplay
                 } else {
                     return;
                 };
@@ -590,39 +673,50 @@ impl App {
             (manager, hotkey_status)
         };
         #[cfg(not(windows))]
-        let hotkey_status = [false; 5];
+        let hotkey_status = [false; 2];
         let hotkey_ok = hotkey_status[0];
 
-        let is_server_link = watch_link.as_deref().is_some_and(is_server_link);
         let mut cfg = AppConfig::load();
-        if is_server_link && let Some(l) = &watch_link {
-            cfg.voice_code = l.clone();
-        }
+        // Owner presence first (before any autostart/watch): an eligible GUI
+        // holds the fixed-room lease and announces `Online` from here on; a
+        // spectator launch or a busy lease makes this `None` and the app
+        // behaves exactly as before. A failure here must not block startup —
+        // shares then acquire their room at start time, as they always did.
+        let owner = match crate::config::path() {
+            Some(config_path) => {
+                let brokers = cfg.brokers.clone();
+                match OwnerPresence::enter(
+                    &mut cfg,
+                    &config_path,
+                    RelayConfig { brokers },
+                    watch_link.is_some(),
+                ) {
+                    Ok(owner) => owner,
+                    Err(e) => {
+                        eprintln!("[presença] sala fixa não anunciada: {e:#}");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         let net_brokers_draft = cfg.brokers.join("\n");
         let net_stun_draft = cfg.stun_servers.join("\n");
-        let companion = crate::companion::CompanionServer::start(&cfg.viewer_url, move |req| {
-            let _ = t4.send(Cmd::Companion(req));
-            c4.request_repaint();
-        })
-        .map_err(|e| eprintln!("[companion] {e:#}"))
-        .ok();
         let mut app = Self {
-            #[cfg(target_os = "linux")]
-            omarchy,
             #[cfg(target_os = "linux")]
             linux: None,
             #[cfg(target_os = "linux")]
             pending_share: None,
             #[cfg(target_os = "linux")]
             repaint_ctx: cc.egui_ctx.clone(),
-            #[cfg(target_os = "linux")]
-            picked_file: None,
             gpu: None,
             cfg,
+            owner,
             sessions: vec![],
             session_sources: vec![],
             cur: 0,
             adding_share: false,
+            pending_new_link: None,
             error: None,
             monitors: vec![],
             thumbs: vec![],
@@ -643,86 +737,41 @@ impl App {
             copied: None,
             hidden: false,
             idle_hidden: Arc::default(),
-            tab: if is_server_link {
-                Tab::Voice
-            } else if watch_link.is_some() {
+            tab: if watch_link.is_some() {
                 Tab::Watch
             } else {
                 Tab::Share
             },
             settings_tab: SettingsTab::Profile,
-            server_settings_tab: ServerSettingsTab::General,
-            server_side_tab: ServerSideTab::Channels,
             hist: VecDeque::with_capacity(60),
             hist_at: Instant::now(),
             watches: vec![],
+            discovery: None,
+            discovery_link: None,
             focus: 0,
             watch_layout: WatchLayout::Grid,
             spare_views: vec![],
+            decode_budget: std::sync::Arc::new(crate::stats::SharedDecodeBudget::default()),
             self_view: VideoView::default(),
             adding: false,
             adding_focus: false,
             add_error: None,
-            watch_link: if is_server_link {
-                String::new()
-            } else {
-                watch_link.clone().unwrap_or_default()
-            },
+            watch_link: watch_link.clone().unwrap_or_default(),
+            join_link_draft: String::new(),
             fullscreen: false,
             pip: false,
             show_stats: false,
             last_move: Instant::now(),
-            replay_msg: Arc::default(),
-            voice: None,
-            voice_host: None,
-            community: None,
-            server_code: String::new(),
-            sel_ch: 1,
-            chat_heights: Default::default(),
-            tr: Default::default(),
-            react_pick: None,
-            confirm_del: None,
-            edit_focus: false,
-            drafts: Default::default(),
-            unread_ch: Default::default(),
-            unread_dm: Default::default(),
-            show_settings: false,
-            edit_name: String::new(),
-            new_channel: String::new(),
-            new_channel_voice: false,
-            confirm_delete: None,
-            dc_token: String::new(),
-            dc_guild: String::new(),
-            import_rx: None,
-            import_status: Arc::default(),
-            sound_watch: Default::default(),
             toasts: vec![],
-            deaf: false,
-            muted_before_deaf: false,
-            go_live: false,
             devices: None,
-            thumb_tex: Default::default(),
-            playing: None,
-            video_volume: 1.0,
-            stage: false,
-            stage_mine: None,
-            dm: None,
-            friends: false,
-            friends_tab: 0,
-            friend_code: String::new(),
-            editing: None,
-            card: None,
             net_brokers_draft,
             net_stun_draft,
             net_dirty: false,
             update: Arc::default(),
             updating: None,
             update_err: None,
-            paste: PasteTracker::default(),
-            _companion: companion,
-            companion_pair: None,
         };
-        crate::audio::set_devices(&app.cfg.mic_device, &app.cfg.out_device);
+        crate::audio::set_devices(&app.cfg.out_device);
         crate::stun::set_servers(app.cfg.stun_servers.clone());
         crate::update::cleanup();
         {
@@ -751,38 +800,8 @@ impl App {
         if std::env::var_os("INSTSCREEN_AUTOSTART").is_some() {
             app.start();
         }
-        if std::env::var_os("INSTSCREEN_AUTOSERVER").is_some() {
-            app.host_voice(&cc.egui_ctx);
-            app.tab = Tab::Voice;
-            match std::env::var("INSTSCREEN_AUTOSERVER").as_deref() {
-                Ok("settings") => app.show_settings = true,
-                Ok("profile") => app.open_settings(SettingsTab::Profile),
-                Ok("friends") => {
-                    app.server_side_tab = ServerSideTab::Social;
-                    app.friends = true;
-                }
-                Ok("golive") => app.go_live = true,
-                Ok("share") => app.tab = Tab::Share,
-                Ok("chat") => {
-                    if let Some(v) = &app.voice {
-                        v.post(&voice::Dest::Ch(1), "Olá! Mensagem de teste.");
-                        v.post(
-                            &voice::Dest::Ch(1),
-                            "Uma segunda, com link: https://example.com",
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(link) = watch_link
-            && !app.cfg.viewer_name.trim().is_empty()
-        {
-            if is_server_link {
-                app.join_voice(&cc.egui_ctx, &link, None);
-            } else {
-                app.start_watch(&cc.egui_ctx);
-            }
+        if watch_link.is_some() && !app.cfg.viewer_name.trim().is_empty() {
+            app.start_watch(&cc.egui_ctx);
         }
         app
     }
@@ -800,10 +819,7 @@ impl App {
     }
 
     pub(super) fn refresh_audio_devices(&mut self) {
-        self.devices = Some((
-            crate::audio::endpoints(false),
-            crate::audio::endpoints(true),
-        ));
+        self.devices = Some(crate::audio::endpoints(true));
     }
 
     pub(super) fn refresh_sources(&mut self, ctx: &egui::Context) {
@@ -902,27 +918,122 @@ impl App {
         }
     }
 
+    /// The configured accompanying webcam (etapa 3, 2.1), resolved
+    /// by the persisted name against the connected cameras (falling
+    /// back to the first, like a webcam-only pick). `None` when no
+    /// accompaniment is configured or no camera is connected.
+    pub(super) fn accompanying_webcam(&self) -> Option<Source> {
+        let name = self.cfg.webcam.as_ref()?;
+        self.webcams
+            .iter()
+            .find(|c| c.label() == *name)
+            .or(self.webcams.first())
+            .cloned()
+    }
+
+    /// Resolve the configured source into independent tracks
+    /// (etapa 3, 2.1): a webcam pick is webcam-only; a screen pick
+    /// gains the configured accompanying webcam, if any.
+    pub(super) fn resolve_tracks(&self) -> Result<(Option<Source>, Option<Source>), String> {
+        let source = self.resolve_source()?;
+        Ok(self.split_tracks(source))
+    }
+
+    fn split_tracks(&self, source: Source) -> (Option<Source>, Option<Source>) {
+        match source {
+            Source::Webcam { .. } => (None, Some(source)),
+            screen => (Some(screen), self.accompanying_webcam()),
+        }
+    }
+
     /// Starts one more share (the others keep going).
     pub(super) fn start(&mut self) {
-        let source = match self.resolve_source() {
-            Ok(s) => s,
+        let (screen, webcam) = match self.resolve_tracks() {
+            Ok(t) => t,
             Err(e) => return self.error = Some(e),
         };
-        self.start_with_source(source);
+        self.start_with_room_intent(screen, webcam, RoomIntent::Resolve);
     }
 
     /// Windows: starts right away. Linux: asks the portal first (without blocking the UI) and
     /// finishes in `poll_pending_share` once the user picked a screen.
     pub(super) fn start_with_source(&mut self, source: Source) {
-        #[cfg(target_os = "linux")]
-        if self.begin_portal_share(&source) {
-            return;
-        }
-        self.start_source_now(source);
+        // No room decision here: `Resolve` decides in `start_source_now`, when
+        // the share really starts (on Linux, after the portal answers).
+        let (screen, webcam) = self.split_tracks(source);
+        self.start_with_room_intent(screen, webcam, RoomIntent::Resolve);
     }
 
-    pub(super) fn start_source_now(&mut self, source: Source) {
+    pub(super) fn start_with_room_intent(
+        &mut self,
+        screen: Option<Source>,
+        webcam: Option<Source>,
+        intent: RoomIntent,
+    ) {
+        // On Linux the portal may take over the start (the intent — including
+        // a transferred fixed-room possession — then waits inside the pending
+        // share) or hand it straight back for a synchronous start. A
+        // webcam-only share has no screen to ask the portal for and
+        // starts synchronously; with a screen, the accompanying
+        // webcam waits inside the pending share (etapa 3, 2.1).
+        #[cfg(target_os = "linux")]
+        match &screen {
+            Some(source) => {
+                if let Some(intent) = self.begin_portal_share(source, intent, webcam.clone()) {
+                    self.start_source_now(screen, webcam, intent);
+                }
+            }
+            None => self.start_source_now(screen, webcam, intent),
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.start_source_now(screen, webcam, intent);
+    }
+
+    /// Builds the joiner acquisition for the share screen's draft invite:
+    /// the linked room, its owner-key anchor and this installation's
+    /// transmitter identity key (ensured in the local config).
+    fn join_acquisition(&mut self) -> Result<RoomAcquisition, String> {
+        let link = self.join_link_draft.trim().to_string();
+        let (room, anchor) = crate::relay::parse_join_link(&link).map_err(|e| format!("{e:#}"))?;
+        let Some(config_path) = crate::config::path() else {
+            return Err(
+                "Não foi possível salvar a identidade deste transmissor. A transmissão não começou."
+                    .to_string(),
+            );
+        };
+        let identity_key_hex = self
+            .cfg
+            .ensure_transmitter_signing_key_at(&config_path)
+            .map_err(|e| {
+                format!(
+                    "Não foi possível salvar a identidade deste transmissor. A transmissão não começou. ({e:#})"
+                )
+            })?;
+        self.join_link_draft.clear();
+        Ok(RoomAcquisition::joining(
+            room,
+            anchor,
+            identity_key_hex,
+            link,
+        ))
+    }
+
+    pub(super) fn start_source_now(
+        &mut self,
+        screen: Option<Source>,
+        webcam: Option<Source>,
+        mut intent: RoomIntent,
+    ) {
         self.error = None;
+        // A draft invite in the share screen turns this start into a
+        // joiner start: no fixed-room lease is taken and no media flows
+        // until the room owner's signed grant arrives.
+        if matches!(intent, RoomIntent::Resolve) && !self.join_link_draft.trim().is_empty() {
+            match self.join_acquisition() {
+                Ok(acquisition) => intent = RoomIntent::Exact(acquisition),
+                Err(e) => return self.error = Some(e),
+            }
+        }
         if self.gpu.is_none() {
             match Gpu::new() {
                 Ok(g) => self.gpu = Some(Arc::new(g)),
@@ -936,18 +1047,127 @@ impl App {
             Ok(a) => a,
             Err(e) => return self.error = Some(e),
         };
-        // Sharing from a voice call: exclude our own app so friends don't hear echo.
-        let audio = match audio {
-            AudioMode::System | AudioMode::SystemExcept { .. } if self.voice.is_some() => {
-                AudioMode::SystemExcept {
-                    pid: std::process::id(),
-                    name: "instScreen".into(),
+        // The acquisition is decided now, at the moment the share really
+        // starts (on Linux, after the portal answers): `Resolve` takes the
+        // fixed-room lease when free — live ephemeral sessions hold no lease
+        // and never block it — or an ephemeral pair when another instance
+        // holds the fixed room. `Exact` moves in the acquisition a confirmed
+        // rotation already holds (or a fresh ephemeral one). Either way the
+        // handle travels into the session and releases the lease only when
+        // that session is torn down or this start fails.
+        // Promotion: this GUI opened passive (watch link) or without the
+        // lease, but the user is now really starting a share — try to become
+        // the owner at this effective start (on Linux, after the portal
+        // answered, since `Resolve` decides here) when the lease is free.
+        // Opening passive alone never retries; a still-busy lease falls
+        // through to the ephemeral resolution below, and a promoted owner
+        // keeps announcing `Online` after the share stops.
+        if matches!(intent, RoomIntent::Resolve)
+            && self.owner.is_none()
+            && let Some(config_path) = crate::config::path()
+        {
+            let brokers = self.cfg.brokers.clone();
+            match OwnerPresence::enter(&mut self.cfg, &config_path, RelayConfig { brokers }, false)
+            {
+                Ok(owner) => self.owner = owner,
+                Err(e) => {
+                    eprintln!("[presença] promoção da sala fixa indisponível: {e:#}");
                 }
             }
-            a => a,
+        }
+        // Fixed pair of the GUI owner: when this GUI holds the lease and no
+        // live session is on the fixed pair yet, the share joins the owner's
+        // publisher (lease stays with the owner; the session carries no
+        // acquisition) instead of acquiring again — acquiring now would hand
+        // out an ephemeral pair because the owner already holds the lease.
+        // A second simultaneous share still resolves ephemerally, as before.
+        let owner_room = if matches!(intent, RoomIntent::Resolve) {
+            self.owner.as_ref().and_then(|owner| {
+                let room = owner.room().clone();
+                (!self.sessions.iter().any(|s| s.room == room)).then_some(room)
+            })
+        } else {
+            None
         };
+        let (acquisition, room, via_owner) = match (intent, owner_room) {
+            (_, Some(room)) => (None, room, true),
+            (RoomIntent::Resolve, None) => match self.cfg.acquire_room_for_share() {
+                Ok(mut acquisition) => {
+                    // Fixed lease holder without an owner publisher: ensure
+                    // the persisted owner key so this session's own relay
+                    // arbitrates and signs the room.
+                    if acquisition.is_fixed()
+                        && let Some(p) = crate::config::path()
+                    {
+                        match self.cfg.ensure_owner_signing_key_at(&p) {
+                            Ok(_) => {
+                                if let Some(hex) = self.cfg.owner_signing_key.clone() {
+                                    acquisition.set_admission_signer_hex(hex);
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[admissão] chave do dono indisponível: {e:#}")
+                            }
+                        }
+                    }
+                    let room = acquisition.room.clone();
+                    (Some(acquisition), room, false)
+                }
+                Err(e) => {
+                    return self.error = Some(format!(
+                        "Não foi possível salvar a sala fixa. A transmissão não começou. ({e:#})"
+                    ));
+                }
+            },
+            (RoomIntent::Exact(acquisition), None) => {
+                let room = acquisition.room.clone();
+                (Some(acquisition), room, false)
+            }
+        };
+        // A fixed capture start applies the saved brokers to the owner's
+        // publisher (rebuilding it when they changed, or retrying after a
+        // failed rotation startup) before anything is presented as ready.
+        // A live fixed session never reaches here as `via_owner`, so an
+        // active capture keeps its publisher until it stops, as before.
+        let owner_connected = if via_owner {
+            let brokers = self.cfg.brokers.clone();
+            match self.owner.as_mut() {
+                Some(owner) => match owner.ensure_publisher(brokers) {
+                    Ok(connected) => Some(connected),
+                    Err(e) => {
+                        return self.error = Some(format!(
+                            "A sala fixa foi salva, mas seu publicador não pôde ser iniciado. A transmissão não começou. ({e:#})"
+                        ));
+                    }
+                },
+                None => {
+                    return self.error = Some(
+                        "A sala fixa está indisponível no momento. A transmissão não começou."
+                            .to_string(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        // The owner's own slot is taken before any capture starts: a full
+        // room (or restart quarantine) refuses here, with the session
+        // never begun and the start action free to try again.
+        if via_owner {
+            let preflight = match &self.owner {
+                Some(owner) => owner.capture_preflight(),
+                None => Err(
+                    "A sala fixa está indisponível no momento. A transmissão não começou."
+                        .to_string(),
+                ),
+            };
+            if let Err(msg) = preflight {
+                return self.error = Some(msg);
+            }
+        }
         let cfg = SessionConfig {
-            source: source.clone(),
+            screen: screen.clone(),
+            webcam: webcam.clone(),
             preset: self.preset(),
             audio,
             upload_kbps: (self.cfg.upload_mbps * 1000.0) as u32 / (self.sessions.len() as u32 + 1),
@@ -955,41 +1175,204 @@ impl App {
             http_port: self.cfg.http_port,
             relay: Some(RelayConfig {
                 brokers: self.cfg.brokers.clone(),
-                viewer_url: self.cfg.viewer_url.clone(),
             }),
             stats_csv: std::env::var("INSTSCREEN_STATS_CSV").ok(),
             cursor: self.cfg.cursor,
-            replay_secs: self.cfg.replay_secs,
+            room,
+            room_acquisition: acquisition,
         };
         self.cfg.save();
-        match Session::start(gpu, cfg) {
-            Ok(s) => {
+        // A fixed-pair session of the owner starts no relay of its own: only
+        // after it comes up do we install its handler on the owner's
+        // publisher (which flips the announcement to `Live`).
+        let started = match owner_connected {
+            Some(connected) => {
+                let gate = self
+                    .owner
+                    .as_ref()
+                    .and_then(|owner| owner.media_gate())
+                    .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                Session::start_via_owner_relay(gpu, cfg, connected, gate)
+            }
+            None => Session::start(gpu, cfg),
+        };
+        match started {
+            Ok(mut s) => {
+                if via_owner
+                    && let Some(owner) = &self.owner
+                    && let Some(link) = owner.invite_link(&s.room)
+                {
+                    s.internet_link = Some(link);
+                }
                 eprintln!(
                     "[live] internet: {:?} lan: {:?}",
                     s.internet_link.as_deref().map(redact),
                     s.lan_links.iter().map(|l| redact(l)).collect::<Vec<_>>()
                 );
+                let handler = via_owner.then(|| {
+                    let (hub, token) = (s.hub.clone(), s.room.token.clone());
+                    Arc::new(move |body: &str| {
+                        crate::signal::handle_offer(
+                            &hub,
+                            &token,
+                            body,
+                            crate::rtc::OfferRoute::Mqtt,
+                        )
+                    })
+                });
                 s.hub.set_private(self.cfg.private_stream);
                 self.hist.clear();
                 self.sessions.push(s);
-                self.session_sources.push(source);
+                self.session_sources.push((screen, webcam));
                 self.show_share(self.sessions.len() - 1);
                 self.split_upload();
                 self.adding_share = false;
                 self.tab = Tab::Share;
+                if let (Some(owner), Some(handler)) = (&self.owner, handler) {
+                    let hub = self
+                        .sessions
+                        .last()
+                        .expect("sessão recém-iniciada")
+                        .hub
+                        .clone();
+                    owner.capture_started_with_hub(handler, hub);
+                }
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => {
+                if via_owner && let Some(owner) = &self.owner {
+                    owner.capture_stopped();
+                }
+                self.error = Some(format!("{e:#}"));
+            }
         }
     }
 
-    /// Restarts the currently focused share with a fresh room token using its original capture source.
-    pub(super) fn restart_current(&mut self) {
-        if let Some(src) = self.session_sources.get(self.cur).cloned()
-            && self.cur < self.sessions.len()
-        {
-            self.stop_share(self.cur);
-            self.start_with_source(src);
+    /// True when share `i` holds the fixed room under its lease — real
+    /// possession carried by the session acquisition, never a comparison
+    /// against the persisted pair snapshot in `cfg` (another instance may
+    /// have rotated it since this `AppConfig` was loaded).
+    fn session_is_fixed(&self, i: usize) -> bool {
+        self.sessions.get(i).is_some_and(|s| s.is_fixed_room())
+    }
+
+    /// Confirmed "Novo link" for the share identified by `target` (the room pair
+    /// captured when its dialog opened, regardless of the tab now shown).
+    /// A fixed share rotates the persisted pair first: if saving fails, the
+    /// session and the previous pair stay untouched. Only then is the old
+    /// session stopped (revoking the old invite) and restarted with the new
+    /// pair; if that restart fails, the new pair remains the fixed one. An
+    /// additional share restarts with a fresh ephemeral pair, leaving the
+    /// fixed pair (and the old secret) exactly as they were.
+    pub(super) fn rotate_link_for(&mut self, target: &Room) {
+        // Refuse the confirmed rotation before persisting a new pair or
+        // stopping the target session: on Linux a portal request already
+        // pending would swallow the restart below (`begin_portal_share`
+        // ignores a second start), leaving the new pair saved (fixed share)
+        // or the session stopped with no replacement (ephemeral share). The
+        // current session, pair and invite stay valid; once the user finishes
+        // or cancels that other selection, "Novo link" can be tried again.
+        if self.share_pending() {
+            self.error = Some(
+                "Há outra seleção de tela aberta no seletor do sistema. Conclua ou cancele aquela seleção e tente Novo link de novo; o convite atual continua valendo."
+                    .to_string(),
+            );
+            return;
         }
+        let Some(i) = self.sessions.iter().position(|s| &s.room == target) else {
+            return;
+        };
+        let Some((screen, webcam)) = self.session_sources.get(i).cloned() else {
+            return;
+        };
+        // Fixed share of the GUI owner: rotate under the owner's lease — the
+        // new pair is persisted first, the old publisher retired (sealed
+        // offline on the old pair's topic) and the new pair announced
+        // `Online` on its distinct topic, all before the session stops. The
+        // restart below then resolves to the owner's new room and installs
+        // its handler there (through the portal wait, including a cancelled
+        // picker, the new pair stays `Online` under the owner's lease).
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.room() == target)
+        {
+            // The publisher this rotation builds uses the saved broker
+            // preference; recording it now does not disturb the live one.
+            let rotation = if let Some(owner) = self.owner.as_mut() {
+                owner.prefer_brokers(self.cfg.brokers.clone());
+                owner.rotate(&mut self.cfg)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = rotation {
+                if self
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.room() == target)
+                {
+                    // Persistence failed: old pair, publisher, session and
+                    // invite all stay exactly as they were.
+                    self.error = Some(format!(
+                        "Não foi possível salvar o novo link. O convite atual continua valendo. ({e:#})"
+                    ));
+                    return;
+                }
+                // The new pair was persisted but its publisher failed to come
+                // up: the old invite is already revoked, so the old session
+                // must come down instead of presenting it as still valid.
+                // Lease and new pair stay with the owner; the next fixed
+                // start retries the publisher before offering the invite.
+                self.stop_share(i);
+                self.error = Some(format!(
+                    "O novo link foi salvo, mas seu publicador falhou ao iniciar. O link anterior foi revogado; tente compartilhar novamente. ({e:#})"
+                ));
+                return;
+            }
+            self.stop_share(i);
+            self.start_with_room_intent(screen, webcam, RoomIntent::Resolve);
+            return;
+        }
+        // Take the target session's acquisition out first: for the fixed
+        // share, rotate under its live lease (persisting the new pair before
+        // anything stops) and keep holding the same handle in this local
+        // across teardown and the portal wait, so possession transfers to
+        // the next session with no gap. A failed rotation puts the handle
+        // back and leaves the session and its invite untouched. An
+        // additional (ephemeral) share just gets a fresh ephemeral pair.
+        let fixed_holder = if self.session_is_fixed(i) {
+            self.sessions
+                .get_mut(i)
+                .and_then(|s| s.room_acquisition.take())
+                .filter(|a| a.is_fixed())
+        } else {
+            None
+        };
+        let acquisition = match fixed_holder {
+            Some(mut holder) => match holder.rotate(&mut self.cfg) {
+                Ok(()) => holder,
+                Err(e) => {
+                    if let Some(s) = self.sessions.get_mut(i) {
+                        s.room_acquisition = Some(holder);
+                    }
+                    self.error = Some(format!(
+                        "Não foi possível salvar o novo link. O convite atual continua valendo. ({e:#})"
+                    ));
+                    return;
+                }
+            },
+            None => {
+                // Ephemeral share (or a session started without an
+                // acquisition): drop any lease-less handle it carried and
+                // restart on a fresh ephemeral pair, leaving the fixed pair
+                // — and its secret — exactly as they were.
+                if let Some(s) = self.sessions.get_mut(i) {
+                    s.room_acquisition = None;
+                }
+                RoomAcquisition::ephemeral(Room::generate())
+            }
+        };
+        self.stop_share(i);
+        self.start_with_room_intent(screen, webcam, RoomIntent::Exact(acquisition));
     }
 
     /// 1-click Smart Game Share: grabs the active foreground window (+ process audio) and copies link.
@@ -1049,89 +1432,6 @@ impl App {
         }
     }
 
-    /// Saves the last N seconds of the active stream to an `.mp4` file (zero extra encode cost).
-    pub(super) fn save_replay(&mut self, ctx: &egui::Context) {
-        let Some(rb) = self.sessions.get(self.cur).and_then(|s| s.replay.clone()) else {
-            self.toasts.push((
-                "Ative o Replay (30s ou 60s) em Captura e Replay para salvar clipes.".into(),
-                Instant::now(),
-            ));
-            return;
-        };
-        let slot = self.replay_msg.clone();
-        let ctx = ctx.clone();
-        std::thread::Builder::new()
-            .name("instscreen-replay-save".into())
-            .spawn(move || {
-                let path = crate::replay::clip_output_path();
-                let msg = match rb.save_mp4(&path) {
-                    Ok((p, secs)) => format!(
-                        "Clipe de {:.0}s salvo em {}",
-                        secs,
-                        p.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| p.display().to_string())
-                    ),
-                    Err(e) => format!("Não deu para salvar o clipe: {e}"),
-                };
-                *slot.lock().unwrap() = Some(msg);
-                ctx.request_repaint();
-            })
-            .ok();
-    }
-
-    pub(super) fn toggle_mute(&mut self) {
-        let Some(v) = &self.voice else { return };
-        let relaxed = std::sync::atomic::Ordering::Relaxed;
-        let mic_off = v.muted.load(relaxed);
-        let was_deaf = self.deaf;
-        let (next_muted, next_deaf) = mute_toggle_step(mic_off, was_deaf);
-        v.muted.store(next_muted, relaxed);
-        self.deaf = next_deaf;
-        if was_deaf && !next_deaf {
-            v.set_volume(self.cfg.volume);
-        }
-        self.sound(if mic_off { Sound::Unmute } else { Sound::Mute });
-    }
-
-    pub(super) fn toggle_deaf(&mut self) {
-        let Some(v) = &self.voice else { return };
-        let relaxed = std::sync::atomic::Ordering::Relaxed;
-        let mic_off = v.muted.load(relaxed);
-        let was_deaf = self.deaf;
-        let (next_muted, next_deaf, next_saved) =
-            deaf_toggle_step(mic_off, was_deaf, self.muted_before_deaf);
-        self.deaf = next_deaf;
-        self.muted_before_deaf = next_saved;
-        v.set_volume(if next_deaf { 0.0 } else { self.cfg.volume });
-        v.muted.store(next_muted, relaxed);
-        self.sound(if was_deaf {
-            Sound::Undeafen
-        } else {
-            Sound::Deafen
-        });
-    }
-
-    pub(super) fn bookmark_server(&mut self, name: &str, code: &str) {
-        let code = code.trim();
-        let name = name.trim();
-        if code.is_empty() || name.is_empty() {
-            return;
-        }
-        if let Some(entry) = self.cfg.saved_servers.iter_mut().find(|(_, c)| c == code) {
-            if entry.0 != name {
-                entry.0 = name.to_string();
-                self.cfg.save();
-            }
-            return;
-        }
-        self.cfg
-            .saved_servers
-            .insert(0, (name.to_string(), code.to_string()));
-        self.cfg.saved_servers.truncate(16);
-        self.cfg.save();
-    }
-
     pub(super) fn set_pip(&mut self, ctx: &egui::Context, on: bool) {
         if self.pip == on {
             return;
@@ -1162,13 +1462,21 @@ impl App {
     }
 
     pub(super) fn stop_share(&mut self, i: usize) {
-        let Some((next, next_stage_mine, clear_hist)) =
-            stop_share_transition(self.sessions.len(), self.cur, self.stage_mine, i)
+        let Some((next, clear_hist)) = stop_share_transition(self.sessions.len(), self.cur, i)
         else {
             return;
         };
-        let stopped_staged = self.stage_mine == Some(i);
-        self.sessions.remove(i);
+        let stopped = self.sessions.remove(i);
+        let stopped_room = stopped.room.clone();
+        // A fixed-pair session of the owner hands the publisher back first:
+        // its handler comes out (announcement back to `Online`) before the
+        // session itself is torn down, and never a second publisher.
+        if let Some(owner) = &self.owner
+            && owner.room() == &stopped_room
+        {
+            owner.capture_stopped();
+        }
+        drop(stopped);
         if i < self.session_sources.len() {
             self.session_sources.remove(i);
         }
@@ -1179,19 +1487,19 @@ impl App {
         }
         self.show_share(next);
         self.split_upload();
-        self.stage_mine = next_stage_mine;
-        if stopped_staged {
-            self.stage = !self.watches.is_empty();
-        }
     }
 
     pub(super) fn stop_all(&mut self) {
+        if let Some(owner) = &self.owner
+            && self.sessions.iter().any(|s| &s.room == owner.room())
+        {
+            owner.capture_stopped();
+        }
         self.sessions.clear();
         self.session_sources.clear();
         self.cur = 0;
         self.hist.clear();
         self.self_view.clear();
-        self.stage_mine = None;
         self.adding_share = false;
     }
 
@@ -1232,7 +1540,6 @@ impl App {
                 s.set_preview(false);
             }
             self.self_view.clear();
-            self.playing = None;
         }
         self.idle_hidden.store(
             !v && self.sessions.is_empty(),
@@ -1262,141 +1569,6 @@ impl App {
             } else {
                 "Iniciar transmissão"
             });
-        }
-    }
-
-    pub(super) fn voice_name(&self) -> String {
-        match self.cfg.viewer_name.trim() {
-            "" => "Amigo".to_string(),
-            n => n.to_string(),
-        }
-    }
-
-    pub(super) fn host_voice(&mut self, ctx: &egui::Context) {
-        self.leave_voice();
-        let com = Arc::new(Mutex::new(Community::load()));
-        com.lock().unwrap().owner = crate::community::uid(&self.cfg.auth);
-        self.edit_name = com.lock().unwrap().name.clone();
-        match VoiceHost::start_with_url(
-            crate::voice_host::DEFAULT_PORT,
-            self.cfg.brokers.clone(),
-            self.cfg.viewer_url.clone(),
-            com.clone(),
-        ) {
-            Ok(h) => {
-                let (code, local) = (h.code(), h.local_addr());
-                self.voice_host = Some(h);
-                self.community = Some(com);
-                self.join_voice(ctx, &code, Some(local));
-            }
-            Err(e) => self.error = Some(format!("Não deu para abrir o servidor: {e:#}")),
-        }
-    }
-
-    /// Rotates the hosted server's invite token, invalidating old invite links immediately.
-    pub(super) fn rotate_server_invite(&mut self, ctx: &egui::Context) {
-        let Some(com) = self.community.clone() else {
-            return;
-        };
-        com.lock().unwrap().rotate_token();
-        self.voice = None;
-        self.voice_host = None;
-        self.chat_heights.clear();
-        self.thumb_tex.clear();
-        self.playing = None;
-        self.sound_watch = Default::default();
-        match VoiceHost::start_with_url(
-            crate::voice_host::DEFAULT_PORT,
-            self.cfg.brokers.clone(),
-            self.cfg.viewer_url.clone(),
-            com.clone(),
-        ) {
-            Ok(h) => {
-                let (code, local) = (h.code(), h.local_addr());
-                self.voice_host = Some(h);
-                self.community = Some(com);
-                self.join_voice(ctx, &code, Some(local));
-                self.toasts.push((
-                    "Novo convite gerado (o anterior foi invalidado).".into(),
-                    Instant::now(),
-                ));
-            }
-            Err(e) => self.error = Some(format!("Não deu para reabrir o servidor: {e:#}")),
-        }
-    }
-
-    pub(super) fn join_voice(
-        &mut self,
-        ctx: &egui::Context,
-        code: &str,
-        local: Option<std::net::SocketAddr>,
-    ) {
-        self.cfg.save();
-        let c = ctx.clone();
-        match Voice::join(
-            code,
-            &self.voice_name(),
-            &self.cfg.auth,
-            self.cfg.brokers.clone(),
-            local,
-            voice::Mic::Device,
-            self.cfg.volume,
-            Arc::new(move || c.request_repaint()),
-            None,
-        ) {
-            Ok(v) => {
-                v.set_profile(voice::Profile {
-                    name: self.voice_name(),
-                    bio: self.cfg.bio.clone(),
-                    av: None,
-                    st: self.cfg.status.clone(),
-                });
-                if std::path::Path::new(&self.cfg.avatar).is_file() {
-                    v.set_avatar(self.cfg.avatar.clone().into());
-                }
-                v.set_audio_processing(
-                    self.cfg.vad_threshold,
-                    self.cfg.ptt_mode,
-                    self.cfg.ptt_vk,
-                    self.cfg.mic_gain,
-                );
-                self.voice = Some(v);
-                self.server_code = code.to_string();
-                self.error = None;
-            }
-            Err(e) => {
-                self.error = Some(format!("{e:#}"));
-                self.voice_host = None;
-                self.community = None;
-            }
-        }
-    }
-
-    pub(super) fn leave_voice(&mut self) {
-        self.voice = None;
-        self.chat_heights.clear();
-        self.thumb_tex.clear();
-        self.playing = None;
-        self.unread_ch.clear();
-        self.unread_dm.clear();
-        self.drafts.clear();
-        self.voice_host = None;
-        self.community = None;
-        self.show_settings = false;
-        self.sound_watch = Default::default();
-        self.deaf = false;
-        self.muted_before_deaf = false;
-        self.stage = false;
-        self.stage_mine = None;
-        self.dm = None;
-        self.friends = false;
-        self.editing = None;
-        self.card = None;
-    }
-
-    pub(super) fn sound(&self, s: crate::sounds::Sound) {
-        if self.cfg.sounds {
-            crate::sounds::play(s);
         }
     }
 
@@ -1469,7 +1641,6 @@ impl App {
         if let Some(rx) = &self.updating {
             match rx.try_recv() {
                 Ok(Ok(())) => {
-                    self.leave_voice();
                     self.stop_all();
                     self.stop_all_watches(ui.ctx());
                     std::process::exit(0);
@@ -1489,9 +1660,8 @@ impl App {
         let Some(r) = self.update.lock().unwrap().clone() else {
             return;
         };
-        let mut tip =
-            "Baixa do GitHub, confere a integridade e reabre o app. A transmissão e o servidor fecham."
-                .to_string();
+        let mut tip = "Baixa do GitHub, confere a integridade e reabre o app. A transmissão fecha."
+            .to_string();
         if let Some(e) = &self.update_err {
             tip = format!("A última tentativa falhou: {e}\n\n{tip}");
         }
@@ -1531,15 +1701,6 @@ impl App {
             let watching = (!self.watches.is_empty()).then_some(ok());
             if tab(ui, self.tab == Tab::Watch, "Assistir", watching).clicked() {
                 self.tab = Tab::Watch;
-            }
-            let unread_any = !self.unread_ch.is_empty() || !self.unread_dm.is_empty();
-            let srv_dot = if unread_any && self.tab != Tab::Voice {
-                Some(acc())
-            } else {
-                self.voice.is_some().then_some(ok())
-            };
-            if tab(ui, self.tab == Tab::Voice, "Servidor", srv_dot).clicked() {
-                self.tab = Tab::Voice;
             }
             if tab(ui, self.tab == Tab::Settings, "Configurações", None).clicked() {
                 let cur = self.settings_tab;
@@ -1668,67 +1829,26 @@ impl App {
                     self.set_window_visible(ctx, true);
                 }
             }
-            Cmd::ToggleMute => self.toggle_mute(),
-            Cmd::ToggleDeaf => self.toggle_deaf(),
-            Cmd::SaveReplay => self.save_replay(ctx),
             Cmd::Show => self.set_window_visible(ctx, true),
             Cmd::Quit => {
                 self.quitting = true;
-                if let Some((_, tx)) = self.companion_pair.take() {
-                    let _ = tx.send(Err("O app foi fechado.".into()));
-                }
                 self.stop_all();
                 self.watches.clear();
-                self.leave_voice();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             #[cfg(target_os = "linux")]
             Cmd::Watch(link) => self.open_link_from_ctl(ctx, link),
-            Cmd::Companion(req) => self.handle_companion(ctx, req),
-        }
-    }
-
-    /// File picker without freezing the UI: Windows opens its modal dialog right away, Linux asks
-    /// the portal thread and returns the answer on a later frame. Call every frame; `trigger` is
-    /// true on the frame the user asked for a file.
-    pub(super) fn pick_file_nb(
-        &mut self,
-        purpose: PickPurpose,
-        trigger: bool,
-    ) -> Option<std::path::PathBuf> {
-        #[cfg(windows)]
-        {
-            let _ = purpose;
-            trigger.then(pick_file).flatten()
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if trigger {
-                self.request_pick(purpose);
-            }
-            match self.picked_file.take() {
-                Some((p, path)) if p == purpose => path,
-                other => {
-                    self.picked_file = other;
-                    None
-                }
-            }
         }
     }
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        #[cfg(target_os = "linux")]
-        self.omarchy.sync(ctx, self.cfg.follow_omarchy_theme);
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             self.handle_cmd(ctx, cmd);
         }
         #[cfg(target_os = "linux")]
         self.poll_linux(ctx);
-        if let Some(msg) = self.replay_msg.lock().unwrap().take() {
-            self.toasts.push((msg, Instant::now()));
-        }
         if let Some(i) = self.sessions.iter().position(|s| s.is_stopped()) {
             self.error = self.sessions[i]
                 .end_reason
@@ -1757,15 +1877,12 @@ impl eframe::App for App {
                 self.split_upload();
             }
         }
-        if self.tab != Tab::Share && self.stage_mine.is_none() {
+        if self.tab != Tab::Share {
             for s in &self.sessions {
                 if s.preview_on() {
                     s.set_preview(false);
                 }
             }
-        }
-        if self.tab != Tab::Voice && self.playing.is_some() {
-            self.playing = None;
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1783,91 +1900,10 @@ impl eframe::App for App {
             }
             self.measuring = None;
         }
-        let any_live_watch = self.watches.iter().any(|s| s.watch.phase() == Phase::Live);
-        if self.fullscreen && !any_live_watch {
+        let any_player_watch = self.watches.iter().any(|s| watch_in_player(&s.watch));
+        if self.fullscreen && !any_player_watch {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        }
-        if let Some(v) = &self.voice {
-            let st = v.state();
-            if let voice::Phase::Ended(e) = st.phase {
-                self.error = Some(e);
-                self.leave_voice();
-            } else {
-                let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-                let dnd = self.cfg.status == "dnd";
-                for e in self.sound_watch.events(&st) {
-                    let here = match &e.dm {
-                        Some(u) => self.dm.as_ref() == Some(u),
-                        None => self.dm.is_none() && e.ch == Some(self.sel_ch),
-                    };
-                    let reading =
-                        focused && self.tab == Tab::Voice && here && !self.friends && !self.stage;
-                    if !reading {
-                        if let Some(u) = &e.dm {
-                            *self.unread_dm.entry(u.clone()).or_insert(0) += 1;
-                        } else if let Some(ch) = e.ch {
-                            *self.unread_ch.entry(ch).or_insert(0) += 1;
-                        }
-                    }
-                    if dnd {
-                        continue;
-                    }
-                    self.sound(e.sound);
-                    if !reading {
-                        self.toasts.push((e.text, Instant::now()));
-                    }
-                    if !focused {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                            egui::UserAttentionType::Informational,
-                        ));
-                    }
-                }
-                if focused && self.tab == Tab::Voice && !self.friends && !self.stage {
-                    if let Some(u) = &self.dm {
-                        self.unread_dm.remove(u);
-                    } else {
-                        self.unread_ch.remove(&self.sel_ch);
-                    }
-                }
-                for why in v.take_refused() {
-                    self.toasts.push((why, Instant::now()));
-                }
-                if self.sessions.is_empty() {
-                    v.set_stream(Vec::new());
-                } else {
-                    v.set_stream(
-                        self.sessions
-                            .iter()
-                            .filter_map(|s| {
-                                let n = s.hub.connected_count() as u32;
-                                Some((s.internet_link.clone()?, n))
-                            })
-                            .collect(),
-                    );
-                }
-                v.set_previews(self.cfg.link_previews);
-                // Per-person volume; muted for us or blocked: silent (zero-alloc when unchanged).
-                v.sync_gains(&self.cfg.gains, &self.cfg.muted_for_me, &st.rel.bl);
-                // Only poll for speaking-ring decay or call timer when the window is visible.
-                if !self.hidden {
-                    let anyone_speaking = st.me_speaking || st.members.iter().any(|m| m.speaking());
-                    if anyone_speaking {
-                        ctx.request_repaint_after(Duration::from_millis(120));
-                    } else if st.voice_since.is_some() {
-                        ctx.request_repaint_after(Duration::from_secs(1));
-                    }
-                }
-            }
-        }
-        if let Some(rx) = &self.import_rx
-            && let Ok(r) = rx.try_recv()
-        {
-            *self.import_status.lock().unwrap() = match r {
-                Ok(s) => s,
-                Err(e) => format!("Não deu para importar: {e}"),
-            };
-            self.import_rx = None;
         }
         self.sync_tray();
         self.idle_hidden.store(
@@ -1880,8 +1916,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let any_live = self.watches.iter().any(|s| s.watch.phase() == Phase::Live);
-        if !(any_live && self.fullscreen) {
+        let any_player = self.watches.iter().any(|s| watch_in_player(&s.watch));
+        if !(any_player && self.fullscreen) {
             egui::Panel::top("top")
                 .resizable(false)
                 .exact_size(54.0)
@@ -1899,9 +1935,9 @@ impl eframe::App for App {
                 .show(ui, |ui| self.top_bar(ui));
         }
         // In Assistir: keep the player open whenever 2+ screens are open (even if one is
-        // connecting/ended) or 1 screen is live. In Servidor: full screen shows only the player.
-        let in_player = (self.tab == Tab::Watch && (self.watches.len() >= 2 || any_live))
-            || (self.tab == Tab::Voice && self.stage && self.fullscreen && any_live);
+        // connecting/ended), 1 screen is live, or 1 Internet screen delivered a frame and
+        // is reconnecting. In Servidor: full screen shows only the player.
+        let in_player = self.tab == Tab::Watch && (self.watches.len() >= 2 || any_player);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1954,12 +1990,11 @@ impl eframe::App for App {
                     Tab::Share if !self.sessions.is_empty() && !self.adding_share => self.live(ui),
                     Tab::Share => self.ready(ui),
                     Tab::Watch => self.watch_page(ui),
-                    Tab::Voice => self.voice_page(ui),
                     Tab::Settings => self.settings_page(ui),
                 }
             });
         self.add_watch_window(ui.ctx());
-        self.companion_pair_dialog(ui.ctx());
+        self.new_link_dialog(ui.ctx());
         self.toasts(ui.ctx());
     }
 }
@@ -2000,7 +2035,7 @@ fn _assert_send(_: Sender<Cmd>) {}
 
 #[cfg(test)]
 mod tests {
-    use super::widgets::{redact, signal_level, split_links};
+    use super::widgets::{redact, signal_level};
 
     #[test]
     fn logs_never_carry_the_token() {
@@ -2010,35 +2045,39 @@ mod tests {
             redact("http://192.168.0.2:8787/"),
             "http://192.168.0.2:8787/"
         );
+        assert_eq!(
+            redact("instscreen://sala/abc123XYZ9#t=SEGREDO123"),
+            "instscreen://sala/abc123XYZ9#t=…"
+        );
     }
 
     #[test]
-    fn links_in_messages() {
-        assert_eq!(split_links("oi"), vec![(false, "oi")]);
-        assert_eq!(
-            split_links("olha https://a.com/x?y=1, legal"),
-            vec![
-                (false, "olha "),
-                (true, "https://a.com/x?y=1"),
-                (false, ", legal")
-            ]
-        );
-        assert_eq!(
-            split_links("(http://b.io)"),
-            vec![(false, "("), (true, "http://b.io"), (false, ")")]
-        );
-        assert_eq!(
-            split_links("https:// nada"),
-            vec![(false, "https://"), (false, " nada")]
-        );
-        assert_eq!(
-            split_links("file:///C:/x ms-settings:privacy"),
-            vec![(false, "file:///C:/x ms-settings:privacy")]
-        );
-        assert_eq!(
-            split_links("a\nhttps://c.d"),
-            vec![(false, "a\n"), (true, "https://c.d")]
-        );
+    fn ephemeral_share_does_not_occupy_fixed_room() {
+        let fixed = crate::session::Room {
+            id: "sala-fixa".into(),
+            token: "token-fixo".into(),
+        };
+        let ephemeral = crate::session::Room {
+            id: "sala-extra".into(),
+            token: "token-extra".into(),
+        };
+        let only_ephemeral = [&ephemeral];
+        let only_fixed = [&fixed];
+        let both = [&ephemeral, &fixed];
+        // Only an ephemeral share live: the fixed room is free to reuse.
+        assert!(!super::fixed_room_in_use(
+            Some(&fixed),
+            only_ephemeral.into_iter()
+        ));
+        // A live share holding the fixed pair occupies it, alone or alongside.
+        assert!(super::fixed_room_in_use(
+            Some(&fixed),
+            only_fixed.into_iter()
+        ));
+        assert!(super::fixed_room_in_use(Some(&fixed), both.into_iter()));
+        // No persisted fixed pair, or no live share: nothing occupies it.
+        assert!(!super::fixed_room_in_use(None, only_fixed.into_iter()));
+        assert!(!super::fixed_room_in_use(Some(&fixed), std::iter::empty()));
     }
 
     #[test]
@@ -2048,5 +2087,408 @@ mod tests {
         assert_eq!(signal_level(true, Some(10), Some(8.0)), 1);
         assert_eq!(signal_level(true, Some(150), Some(0.0)), 2);
         assert_eq!(signal_level(true, Some(20), Some(0.2)), 3);
+    }
+
+    // ---- Publicador proprietário da GUI (objetivo 1.3, testes primeiro) ----
+    // Nenhum código de produção neste bloco. A API mínima esperada da
+    // implementação, nos pontos de injeção que já existem
+    // (`AppConfig::acquire_room_for_share_at(path)` em config.rs, a
+    // caminho de virar `pub(crate)`, e `RelayConfig` em relay.rs), é:
+    //
+    //   // app/mod.rs (a GUI guarda `Option<OwnerPresence>` no App)
+    //   pub(super) struct OwnerPresence { /* acquisition, relay, relay_cfg, config_path */ }
+    //   impl OwnerPresence {
+    //       pub(super) fn enter(
+    //           cfg: &mut AppConfig,
+    //           config_path: &std::path::Path,
+    //           relay_cfg: RelayConfig,
+    //           spectator_launch: bool,
+    //       ) -> anyhow::Result<Option<Self>>;
+    //       pub(super) fn room(&self) -> &Room;
+    //       pub(super) fn is_fixed(&self) -> bool;
+    //       pub(super) fn capture_started(&self, handler: crate::relay::Handler);
+    //       pub(super) fn capture_stopped(&self);
+    //       pub(super) fn rotate(&mut self, cfg: &mut AppConfig) -> anyhow::Result<()>;
+    //   }
+    //   // relay.rs (suporte no fio; `start` delega Live com handler)
+    //   impl Relay {
+    //       pub(crate) fn start_with_presence(
+    //           cfg: RelayConfig, room: &Room, initial: PresenceKind,
+    //       ) -> Result<Self>;
+    //       pub(crate) fn set_handler(&self, handler: Option<Handler>);
+    //   }
+    //
+    // Semântica fixada: `enter` com `spectator_launch` (app aberto por
+    // link de assistir) devolve `None` sem tocar lease, arquivo ou
+    // broker; sem a lease livre também `None`. Titular com a lease sobe
+    // a Relay em Online (sem handler). `capture_started` instala o
+    // handler da captura e só então vira Live; `capture_stopped`
+    // (parar a sessão ou falhar/abortar a captura) retira o handler e
+    // volta a Online, na mesma instância/conexão/lease. `rotate`
+    // confirmado mantém a lease, persiste a nova dupla e troca o
+    // anúncio para o tópico dela; o Drop retira com Offline autenticado.
+    // Chamadas da GUI: `App::new` -> `enter(..., watch_link.is_some())`;
+    // sessão iniciada -> `capture_started(handler do hub)`; `stop_share`
+    // ou erro de `Session::start` -> `capture_stopped()`; "Novo link"
+    // confirmado -> `rotate()`.
+    use crate::relay::simulated_broker::{SimulatedBroker, presence_notice_for};
+    use crate::relay::{PresenceKind, RelayConfig};
+
+    fn persisted_profile(
+        tag: &str,
+        room: &crate::session::Room,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-owner-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let json = serde_json::json!({"room": {"id": room.id, "token": room.token}});
+        std::fs::write(&path, json.to_string()).unwrap();
+        (dir, path)
+    }
+
+    fn retained_notice(
+        broker: &SimulatedBroker,
+        token: &str,
+    ) -> (crate::relay::PresenceNotice, bool, bool) {
+        let payload = broker
+            .retained(&crate::relay::topic_presence(token))
+            .unwrap();
+        presence_notice_for(token, &payload).unwrap()
+    }
+
+    fn wait_kind(broker: &SimulatedBroker, token: &str, kind: PresenceKind) {
+        broker.wait_for("presença retida esperada", |b| {
+            b.retained(&crate::relay::topic_presence(token))
+                .is_some_and(|payload| {
+                    presence_notice_for(token, &payload)
+                        .is_some_and(|(n, will, offline)| n.kind == kind && !will && !offline)
+                })
+        });
+    }
+
+    fn capture_handler() -> crate::relay::Handler {
+        std::sync::Arc::new(|_| (200, "{}".to_string()))
+    }
+
+    fn enter_owner(
+        cfg: &mut crate::config::AppConfig,
+        path: &std::path::Path,
+        broker: &SimulatedBroker,
+    ) -> Option<super::OwnerPresence> {
+        super::OwnerPresence::enter(
+            cfg,
+            path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn spectator_entry_takes_no_lease_and_owner_entry_publishes_online() {
+        // Lançamento espectador: não toma a lease, não escreve o config
+        // e não publica nada. Titular logo depois: Online sem captura
+        // com a sala persistida; um segundo titular não obtém a lease.
+        let room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("spectator", &room);
+        let bytes_before = std::fs::read(&path).unwrap();
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+
+        let spectator = super::OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            true,
+        )
+        .unwrap();
+        assert!(spectator.is_none(), "espectador é passivo");
+        assert_eq!(broker.connect_count(), 0, "espectador não publica");
+        assert!(broker.recorded().is_empty());
+        assert!(
+            !path.with_extension("room.lock").exists(),
+            "espectador nem abre a lease"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+        assert!(
+            cfg.room.is_none(),
+            "espectador não toca o config em memória"
+        );
+
+        let owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        assert_eq!(owner.room(), &room);
+        assert!(owner.is_fixed());
+        assert_eq!(cfg.room, Some(room.clone()));
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        let wills = broker.registered_wills();
+        assert_eq!(wills.len(), 1);
+        assert!(wills[0].2, "Will retido");
+        let (will_notice, is_will, _) = presence_notice_for(&room.token, &wills[0].1).unwrap();
+        assert!(is_will && will_notice.kind == PresenceKind::Online);
+
+        // Segundo titular com a lease ocupada: nada, e nenhuma conexão nova.
+        let rival = enter_owner(&mut crate::config::AppConfig::default(), &path, &broker);
+        assert!(rival.is_none(), "a lease continua com o primeiro titular");
+        assert_eq!(broker.connect_count(), 1);
+
+        drop(owner);
+        broker.wait_for("offline retido ao sair", |b| {
+            b.retained(&crate::relay::topic_presence(&room.token))
+                .is_some_and(|payload| {
+                    presence_notice_for(&room.token, &payload)
+                        .is_some_and(|(_, will, offline)| offline && !will)
+                })
+        });
+        let recovered = enter_owner(&mut cfg, &path, &broker).expect("lease liberada");
+        assert_eq!(recovered.room(), &room);
+        drop(recovered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_handler_install_is_the_only_way_to_live_and_stop_or_abort_returns_online() {
+        // Live só quando o handler de captura é instalado; parar ou
+        // abortar/falhar volta a Online na mesma conexão e lease.
+        let room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("capture", &room);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        let online = retained_notice(&broker, &room.token).0;
+
+        // Parar sem captura instalada não sai do Online nem revisa.
+        owner.capture_stopped();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let topic = crate::relay::topic_presence(&room.token);
+        let kinds: Vec<PresenceKind> = broker
+            .recorded()
+            .into_iter()
+            .filter(|r| r.topic == topic)
+            .filter_map(|r| presence_notice_for(&room.token, &r.payload))
+            .map(|(n, _, _)| n.kind)
+            .collect();
+        assert!(
+            kinds.iter().all(|k| *k == PresenceKind::Online),
+            "sem handler de captura, nunca Live: {kinds:?}"
+        );
+
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &room.token, PresenceKind::Live);
+        let live = retained_notice(&broker, &room.token).0;
+        assert_eq!(live.instance, online.instance);
+        assert_eq!(live.connection, online.connection);
+        assert_eq!(live.revision, online.revision + 1);
+        assert!(owner.is_fixed(), "mesma lease durante a captura");
+        assert_eq!(broker.connect_count(), 1);
+
+        owner.capture_stopped();
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        let back = retained_notice(&broker, &room.token).0;
+        assert_eq!(back.instance, online.instance);
+        assert_eq!(back.revision, live.revision + 1);
+
+        // Novo ciclo interrompido por falha/abort: Live e volta a Online.
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &room.token, PresenceKind::Live);
+        let live2 = retained_notice(&broker, &room.token).0;
+        assert_eq!(live2.instance, online.instance);
+        assert_eq!(live2.revision, back.revision + 1);
+        owner.capture_stopped();
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        let aborted = retained_notice(&broker, &room.token).0;
+        assert_eq!(aborted.instance, online.instance);
+        assert_eq!(aborted.connection, online.connection);
+        assert_eq!(aborted.revision, live2.revision + 1);
+        assert_eq!(broker.connect_count(), 1, "uma conexão em todo o ciclo");
+        assert_eq!(broker.disconnect_count(), 0);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirmed_rotation_and_shutdown_replace_invite_on_a_distinct_topic() {
+        // Rotação confirmada sob a mesma lease: convite antigo Offline
+        // autenticado no seu tópico, novo anúncio Online no tópico da
+        // nova dupla; desligar retira o novo sem ressuscitar o antigo.
+        let old_room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("rotation", &old_room);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let mut owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &old_room.token, PresenceKind::Live);
+        let old_live = retained_notice(&broker, &old_room.token).0;
+
+        owner.rotate(&mut cfg).unwrap();
+        let new_room = owner.room().clone();
+        assert_ne!(new_room, old_room);
+        assert_ne!(new_room.token, old_room.token);
+        assert!(owner.is_fixed(), "rotação não libera a lease");
+        assert_eq!(cfg.room, Some(new_room.clone()));
+        assert_ne!(
+            crate::relay::topic_presence(&old_room.token),
+            crate::relay::topic_presence(&new_room.token),
+            "tópicos distintos por convite"
+        );
+
+        broker.wait_for("offline retido do convite anterior", |b| {
+            b.retained(&crate::relay::topic_presence(&old_room.token))
+                .is_some_and(|payload| {
+                    presence_notice_for(&old_room.token, &payload)
+                        .is_some_and(|(_, will, offline)| offline && !will)
+                })
+        });
+        wait_kind(&broker, &new_room.token, PresenceKind::Online);
+        let (old_offline, _, old_is_offline) = retained_notice(&broker, &old_room.token);
+        assert!(old_is_offline);
+        assert_eq!(old_offline.instance, old_live.instance);
+        let old_payload = broker
+            .retained(&crate::relay::topic_presence(&old_room.token))
+            .unwrap();
+        assert!(presence_notice_for(&new_room.token, &old_payload).is_none());
+        let new_payload = broker
+            .retained(&crate::relay::topic_presence(&new_room.token))
+            .unwrap();
+        assert!(presence_notice_for(&old_room.token, &new_payload).is_none());
+
+        drop(owner);
+        broker.wait_for("offline retido do novo convite ao desligar", |b| {
+            b.retained(&crate::relay::topic_presence(&new_room.token))
+                .is_some_and(|payload| {
+                    presence_notice_for(&new_room.token, &payload)
+                        .is_some_and(|(_, will, offline)| offline && !will)
+                })
+        });
+        assert!(
+            retained_notice(&broker, &old_room.token).2,
+            "o antigo continua retirado"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_binds_snapshot_to_new_room_and_admits_capture_immediately() {
+        // Rotação do publisher do dono: o snapshot passa a ser o da
+        // sala NOVA (vinculado a ela e à âncora do convite), o da
+        // sala antiga vira Foreign para ela, e a captura abre sem
+        // quarentena herdada das concessões da sala revogada.
+        let old_room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("rotation-bound", &old_room);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let mut owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        wait_kind(&broker, &old_room.token, PresenceKind::Online);
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &old_room.token, PresenceKind::Live);
+
+        owner.rotate(&mut cfg).unwrap();
+        let new_room = owner.room().clone();
+        assert_ne!(new_room, old_room);
+        let link = owner.invite_link(&new_room).expect("convite da sala nova");
+        let (joined, anchor) = crate::relay::parse_join_link(&link).expect("convite assinado");
+        assert_eq!(joined, new_room);
+
+        let log = crate::config::admission_log_path(&path);
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &new_room, &anchor),
+            crate::config::AdmissionSnapshotLoad::Matching(Vec::new()),
+            "snapshot vazio vinculado à sala nova"
+        );
+        assert_eq!(
+            crate::config::load_admission_snapshot_bound(&log, &old_room, &anchor),
+            crate::config::AdmissionSnapshotLoad::Foreign,
+            "snapshot da sala antiga não vale para a nova"
+        );
+        owner
+            .capture_preflight()
+            .expect("sala nova admite a captura sem quarentena herdada");
+        owner.capture_stopped();
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_capture_preflight_refuses_full_room_and_recovers_after_exit() {
+        // Com quatro transmissores admitidos pelo publisher Online do dono,
+        // a captura do dono não abre mídia: o preflight recusa como sala
+        // cheia, o publisher segue Online (nunca Live) e, com uma saída,
+        // uma nova tentativa concede e só então anuncia Live.
+        let room = crate::session::Room::generate();
+        let (dir, path) = persisted_profile("owner-room-full", &room);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let owner = enter_owner(&mut cfg, &path, &broker).expect("titular com a lease");
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        let link = owner.invite_link(&room).expect("convite do dono");
+        let (joined_room, anchor) =
+            crate::relay::parse_join_link(&link).expect("convite assinado do dono");
+        assert_eq!(&joined_room, &room);
+        let mut clients: Vec<std::sync::Arc<crate::relay::TransmitterClient>> = Vec::new();
+        for _ in 0..4 {
+            let identity_key = std::sync::Arc::new(crate::relay::new_signing_key());
+            let client =
+                crate::relay::TransmitterClient::start(crate::relay::TransmitterClientConfig {
+                    brokers: vec![broker.url()],
+                    room: room.clone(),
+                    owner_pubhex: anchor.clone(),
+                    identity_key,
+                    sources: vec![crate::relay::TransmitterSource::Screen],
+                    on_granted: std::sync::Arc::new(|| {}),
+                    on_lost: std::sync::Arc::new(|| {}),
+                    request_retry: std::time::Duration::from_millis(250),
+                });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !matches!(client.state(), crate::relay::TransmitterState::Granted(_)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "admissão do transmissor"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            clients.push(client);
+        }
+        let refusal = owner
+            .capture_preflight()
+            .expect_err("sala cheia recusa a captura do dono");
+        assert!(
+            refusal.contains("cheia"),
+            "recusa nomeia a sala cheia: {refusal}"
+        );
+        owner.capture_started(capture_handler());
+        assert_eq!(
+            retained_notice(&broker, &room.token).0.kind,
+            PresenceKind::Online,
+            "sem concessão a presença segue Online, nunca Live"
+        );
+        // Uma saída libera a vaga: nova tentativa do dono concede.
+        drop(clients.remove(0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match owner.capture_preflight() {
+                Ok(()) => break,
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "nova tentativa aguarda a vaga"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        owner.capture_started(capture_handler());
+        wait_kind(&broker, &room.token, PresenceKind::Live);
+        owner.capture_stopped();
+        wait_kind(&broker, &room.token, PresenceKind::Online);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

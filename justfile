@@ -1,7 +1,7 @@
 set dotenv-load := false
 
 # Full local verification (Linux native build; Windows cfg code is checked via `clippy-windows`)
-verify: fmt-check clippy test web-test gtk-guard
+verify: fmt-check clippy test gtk-guard
 
 fmt-check:
     cargo fmt --check
@@ -18,9 +18,6 @@ clippy-windows:
 
 test:
     cargo test --locked
-
-web-test:
-    node --test tests/web_prop.test.mjs
 
 # tray-icon must never pull GTK/libappindicator on Linux (ksni backend only)
 gtk-guard:
@@ -72,7 +69,6 @@ doctor:
     req "pkg-config" pkg-config --version
     req "openssl (pkg-config)" pkg-config --exists openssl
     req "c++ compiler" c++ --version
-    req "node" node --version
     req "clang (bindgen for pipewire)" clang --version
     req "libpipewire-0.3" pkg-config --exists libpipewire-0.3
     req "gstreamer-1.0 (gstreamer + gst-plugins-base)" pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0

@@ -1,5 +1,5 @@
 //! Signaling: how a viewer's SDP offer reaches the host. Only SDP/ICE travels here, never media.
-//! - LAN: the host serves the viewer page + `POST /offer` itself (HttpServer).
+//! - LAN: the host accepts `POST /offer` itself (HttpServer, native viewer only; no page is served).
 //! - Internet: encrypted messages through a public MQTT-over-WebSocket broker (Relay, see relay.rs).
 
 use anyhow::{Result, bail};
@@ -9,14 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::rtc::Hub;
+use crate::rtc::{Hub, OfferRoute};
 
 pub use crate::relay::{Relay, RelayConfig};
-
-/// Dual-mode page: landing when the URL has no `#s=`/`#t=`, viewer when it does.
-/// LAN links (`http://ip:port/#t=`) still hit `/` — the fragment never reaches HTTP.
-pub const VIEWER_HTML: &str = include_str!("../web/index.html");
-pub const RELAY_JS: &str = include_str!("../web/relay.js");
 
 pub struct HttpServer {
     server: Arc<tiny_http::Server>,
@@ -42,7 +37,10 @@ pub fn token_eq(a: &str, b: &str) -> bool {
 }
 
 /// Handles one signaling request (shared by HTTP and relay). Returns (status, json).
-pub fn handle_offer(hub: &Arc<Hub>, token: &str, body: &str) -> (u16, String) {
+/// `route` is the transport that delivered this request (HTTP LAN vs MQTT
+/// brokers), passed explicitly by the caller: it selects reflexive gathering
+/// for the answer and is never inferred from the SDP or token.
+pub fn handle_offer(hub: &Arc<Hub>, token: &str, body: &str, route: OfferRoute) -> (u16, String) {
     let req: OfferReq = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(_) => return (400, r#"{"error":"pedido inválido"}"#.into()),
@@ -54,10 +52,19 @@ pub fn handle_offer(hub: &Arc<Hub>, token: &str, body: &str) -> (u16, String) {
                 .into(),
         );
     }
+    // No transmitter grant, no media on any route: LAN HTTP offers are
+    // held at the door (the hub re-checks at reservation/insertion, so
+    // an offer racing a loss still cannot register a peer).
+    if !hub.media_open() {
+        return (
+            200,
+            "{\"wait\":\"Aguardando admissão de quem transmite…\"}".into(),
+        );
+    }
     if let Some(wait) = hub.knock(&req.name) {
         return (200, serde_json::json!({ "wait": wait }).to_string());
     }
-    match hub.accept_offer(&req.sdp.to_string(), &req.name) {
+    match hub.accept_offer(&req.sdp.to_string(), &req.name, route) {
         Ok(answer) => (200, format!(r#"{{"answer":{answer}}}"#)),
         Err(e) => (
             409,
@@ -113,12 +120,6 @@ impl HttpServer {
                             let _guard = guard;
                             let path = req.url().split('?').next().unwrap_or("/").to_string();
                             let (status, body, ctype) = match (req.method(), path.as_str()) {
-                                (tiny_http::Method::Get, "/" | "/index.html") => {
-                                    (200, VIEWER_HTML.to_string(), "text/html; charset=utf-8")
-                                }
-                                (tiny_http::Method::Get, "/relay.js") => {
-                                    (200, RELAY_JS.to_string(), "text/javascript; charset=utf-8")
-                                }
                                 (tiny_http::Method::Post, "/offer") => {
                                     let mut body = String::new();
                                     if std::io::Read::read_to_string(
@@ -129,7 +130,8 @@ impl HttpServer {
                                     {
                                         (400, "{}".into(), "application/json")
                                     } else {
-                                        let (s, b) = handle_offer(&hub, &token, &body);
+                                        let (s, b) =
+                                            handle_offer(&hub, &token, &body, OfferRoute::LanHttp);
                                         (s, b, "application/json")
                                     }
                                 }
@@ -197,7 +199,8 @@ mod tests {
         let ask = |name: &str| {
             let body =
                 serde_json::json!({ "sdp": {"type":"offer","sdp":"x"}, "name": name, "t": "tok" });
-            let (_, r) = super::handle_offer(&hub, "tok", &body.to_string());
+            let (_, r) =
+                super::handle_offer(&hub, "tok", &body.to_string(), super::OfferRoute::Mqtt);
             serde_json::from_str::<serde_json::Value>(&r).unwrap()
         };
         // Public: straight to the offer (this junk one fails there, not at the door).
@@ -223,46 +226,37 @@ mod tests {
     }
 
     #[test]
-    fn pages_index_is_dual_mode_landing_and_viewer() {
-        let html = super::VIEWER_HTML;
+    fn closed_media_gate_holds_offer_on_every_route() {
+        // Regressão (bloqueador 1, rota LAN): sem concessão a oferta é
+        // segurada na porta e nenhum peer é admitido; reabrindo o
+        // gate, a mesma oferta volta a alcançar o hub (SDP inválido).
+        let hub = crate::rtc::Hub::new(4000, 0, 5, std::sync::Arc::new(|| {}));
+        let body =
+            serde_json::json!({ "sdp": {"type":"offer","sdp":"x"}, "name": "Ana", "t": "tok" })
+                .to_string();
+        let ask = |route| super::handle_offer(&hub, "tok", &body, route);
+        hub.set_media_gate(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )));
+        for route in [super::OfferRoute::LanHttp, super::OfferRoute::Mqtt] {
+            let (status, resp) = ask(route);
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(status, 200);
+            assert!(v["wait"].is_string(), "{route:?}: {resp}");
+            assert!(hub.peers().is_empty(), "{route:?} não admite sem concessão");
+        }
+        hub.set_media_gate(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        let (_, resp) = ask(super::OfferRoute::LanHttp);
         assert!(
-            html.contains(r#"dataset.mode = landing ? "landing" : "viewer""#),
-            "root page must pick landing vs viewer from the hash"
-        );
-        assert!(
-            html.contains(r#"p.get("t") || p.get("s")"#),
-            "share links (#s= and/or #t=) must open the viewer"
-        );
-        assert!(html.contains(r#"id="landing""#), "marketing landing");
-        assert!(html.contains(r#"id="joinForm""#), "viewer join form");
-        assert!(
-            html.contains(r#"src="relay.js""#) || html.contains("relay.js"),
-            "relative relay.js (github.io/instscreen/ and domain root)"
-        );
-        assert!(
-            !html.contains("href=\"/instscreen/") && !html.contains("src=\"/instscreen/"),
-            "no root-relative /instscreen/ paths — they break the custom domain root"
-        );
-        assert!(
-            html.contains(r#"content="https://instscreen.com.br/og.png""#),
-            "og:image must be the custom domain (github.io 301s; many crawlers skip image redirects)"
-        );
-        assert!(
-            !html.contains("eduardotai.github.io/instscreen/og.png"),
-            "do not point social cards at the github.io URL"
-        );
-        assert!(
-            html.contains(r#"type="application/ld+json""#),
-            "JSON-LD for the public landing (crawlers; LAN ignores it)"
-        );
-        assert!(
-            html.contains("compartilhar tela com um link"),
-            "static <title> must be crawlable without JS"
+            resp.contains("SDP"),
+            "com o gate aberto a oferta alcança o hub: {resp}"
         );
     }
 
     #[test]
-    fn lan_http_still_serves_index_and_relay_at_root() {
+    fn lan_http_serves_offer_only_no_pages() {
         use std::io::{Read, Write};
         use std::net::TcpStream;
         let hub = crate::rtc::Hub::new(4000, 0, 5, std::sync::Arc::new(|| {}));
@@ -299,29 +293,37 @@ mod tests {
                 .to_string();
             (status, ctype, body.to_string())
         };
-        let (st, ctype, body) = get("/");
-        assert_eq!(st, 200);
-        assert!(ctype.to_ascii_lowercase().contains("text/html"));
-        assert!(
-            body.contains(r#"id="joinForm""#),
-            "viewer still in the exe page"
-        );
-        assert!(
-            body.contains(r#"dataset.mode = landing ? "landing" : "viewer""#),
-            "LAN /#t= still selects viewer in the browser"
-        );
-        let (st, _, body) = get("/index.html");
-        assert_eq!(st, 200);
-        assert!(body.contains(r#"id="joinForm""#));
-        let (st, ctype, body) = get("/relay.js");
-        assert_eq!(st, 200);
-        assert!(ctype.to_ascii_lowercase().contains("javascript"));
-        assert!(body.contains("BROKERS"));
-        let (st, _, _) = get("/landing.css");
+        // No web page, script, or asset routes remain; only the native offer endpoint.
+        for path in ["/", "/index.html", "/relay.js", "/landing.css"] {
+            let (st, _, _) = get(path);
+            assert_eq!(st, 404, "{path} must not be served");
+        }
+        // POST /offer reaches handle_offer: a junk SDP with the right token fails at SDP
+        // (409), proving the native LAN signaling path without any browser page.
+        let body =
+            serde_json::json!({ "sdp": {"type":"offer","sdp":"x"}, "name": "Ana", "t": "tok" })
+                .to_string();
+        let mut s = TcpStream::connect(("127.0.0.1", srv.port)).expect("connect");
+        write!(
+            s,
+            "POST /offer HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let raw = String::from_utf8_lossy(&raw);
+        let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
         assert_eq!(
-            st, 404,
-            "exe does not serve landing assets; LAN links have #t= so the viewer never asks for them"
+            status, 409,
+            "junk offer reaches the hub and fails SDP: {resp_body}"
         );
+        assert!(resp_body.contains("SDP"), "hub error surfaces: {resp_body}");
         let _ = srv;
     }
 }

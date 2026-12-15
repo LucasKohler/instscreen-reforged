@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 // ---------- design tokens: "Sala de Controle" (graphite + amber tally) ----------
 
-/// Every color the UI draws with. `CLASSIC` is the "Sala de Controle" look; on Linux the live
-/// palette can follow the Omarchy theme (see `omarchy.rs`).
+/// Every color the UI draws with. `CLASSIC` is the "Sala de Controle" look.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Palette {
     pub(super) bg: Color32,
@@ -76,16 +75,13 @@ pub(super) const CLASSIC: Palette = Palette {
     dark: true,
 };
 
-/// Linux: the live palette, one relaxed atomic word (0xRRGGBB, always opaque) per color, so
-/// the Omarchy watcher thread can swap it while the UI thread reads it lock-free.
+/// Linux: the live palette, one relaxed atomic word (0xRRGGBB, always opaque) per color,
+/// initialized from `CLASSIC` and read lock-free by the UI thread.
 #[cfg(target_os = "linux")]
 mod live {
     use super::{CLASSIC, Palette};
     use eframe::egui::Color32;
-    use std::sync::atomic::{
-        AtomicBool, AtomicU32, AtomicU64,
-        Ordering::{Relaxed, Release},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
     const N: usize = 27;
 
@@ -134,8 +130,6 @@ mod live {
     static WORDS: [AtomicU32; N] =
         atoms!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26);
     static DARK: AtomicBool = AtomicBool::new(true);
-    /// Bumped on every palette swap; the UI re-applies the egui visuals when it changes.
-    pub(super) static GEN: AtomicU64 = AtomicU64::new(0);
 
     #[inline]
     pub(super) fn get(i: usize) -> Color32 {
@@ -146,26 +140,6 @@ mod live {
     pub(super) fn is_dark() -> bool {
         DARK.load(Relaxed)
     }
-
-    pub(super) fn set(p: &Palette) {
-        for (slot, w) in WORDS.iter().zip(words(p)) {
-            slot.store(w, Relaxed);
-        }
-        DARK.store(p.dark, Relaxed);
-        GEN.fetch_add(1, Release);
-    }
-}
-
-/// Linux: installs `p` as the live palette (every accessor below follows) and bumps the generation.
-#[cfg(target_os = "linux")]
-pub(super) fn set_palette(p: &Palette) {
-    live::set(p);
-}
-
-/// Linux: changes whenever the live palette changed.
-#[cfg(target_os = "linux")]
-pub(super) fn palette_gen() -> u64 {
-    live::GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Palette accessors. Windows: `const fn`s over [`CLASSIC`] (inlined to the same literal
@@ -234,11 +208,8 @@ pub(super) const I_MONITOR: &str = "\u{E7F4}";
 pub(super) const I_WINDOW: &str = "\u{E737}";
 pub(super) const I_WEBCAM: &str = "\u{E8B8}";
 pub(super) const I_LOCK: &str = "\u{E72E}";
-pub(super) const I_BOLT: &str = "\u{E945}";
 pub(super) const I_FULL: &str = "\u{E740}";
 pub(super) const I_WARN: &str = "\u{E7BA}";
-pub(super) const I_MIC: &str = "\u{E720}";
-pub(super) const I_MUTED: &str = "\u{E74F}";
 
 #[cfg(target_os = "linux")]
 static HAS_NERD_FONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -2,15 +2,15 @@
 
 # instScreen
 
-**Compartilhe a tela com um link.** A forma mais fácil, de código aberto, de transmitir a tela para os amigos: quem assiste não instala nada. App nativo para Windows e Linux, ou pelo navegador. P2P, grátis, sem conta.
+**Compartilhe a tela com um link.** A forma mais fácil, de código aberto, de transmitir a tela para os amigos: quem assiste abre o link no app nativo (Windows ou Linux). P2P, grátis, sem conta.
 
-**[instscreen.com.br](https://instscreen.com.br/)** · **[Compartilhar no navegador](https://instscreen.com.br/transmitir.html)** · **[Baixar](https://github.com/eduardotai/instscreen/releases/latest)**
+**[Baixar](https://github.com/LucasKohler/instscreen-reforged/releases/latest)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Compartilhamento de tela, áudio, texto e voz entre amigos — **grátis, de código aberto**, escrito em Rust para Windows e Linux. Alternativa ao Discord para compartilhar tela.
+Compartilhamento de tela e áudio do sistema entre amigos — **grátis, de código aberto**, escrito em Rust para Windows e Linux. Alternativa ao Discord para compartilhar tela.
 
-O vídeo sai **do seu PC direto para cada amigo (P2P)**, cifrado, sem servidor de mídia e com custo de infra zero. Quem transmite usa o app nativo (recomendado para jogos) ou o próprio navegador; quem assiste abre um link no navegador, ou o app.
+O vídeo sai **do seu PC direto para cada amigo (P2P)**, cifrado, sem servidor de mídia e com custo de infra zero. Quem transmite e quem assiste usam o app nativo: o amigo recebe o link e cola na aba **Assistir**.
 
 ## Por que existe
 
@@ -25,21 +25,16 @@ Documentação interna do projeto: [PRD.md](PRD.md) (requisitos e decisões) e [
 - **Captura sem hook nem injeção** (`Windows.Graphics.Capture`): monitor, janela ou webcam. Seguro com anti-cheat porque não toca no processo do jogo.
 - **Frame na GPU até o encoder de hardware** (AMF, NVENC ou QuickSync via Media Foundation). Conversão BGRA → NV12 e o encode acontecem na VRAM (`VideoProcessorBlt` + `MFCreateDXGISurfaceBuffer`). Zero cópia GPU→CPU no caminho principal.
 - **1 encode para todos os amigos** (até 5 viewers por padrão; o teto da config é 10). Os mesmos NALs H.264 são enviados a cada peer.
-- **Amigos assistem pelo navegador** (só o link) ou **pelo app** (aba Assistir). Mesmo link, mesmo protocolo.
+- **Amigos assistem pelo app** (aba Assistir), com o link nativo da sala (`instscreen://#s=…&t=…`).
 - **Áudio do sistema sem a voz do Discord**, só os apps que você marcar, ou nenhum. WASAPI loopback → Opus.
-- **Servidor próprio** (aba Servidor): canais de texto e de voz no PC de um dos amigos, cifrado de ponta a ponta, voz em pacotes de 10 ms, transmissão de tela dentro da chamada, importação de canais e histórico do Discord.
-- **Atalhos globais:** `Ctrl+Shift+L` inicia/para a transmissão; `Ctrl+Shift+G` pega o jogo em foco e o áudio dele; `Ctrl+Shift+R` salva o Instant Replay (buffer dos últimos N segundos já encoded, sem re-encode); `Ctrl+Shift+M` / `Ctrl+Shift+D` mutam / ensurdecem na chamada.
+- **Atalhos globais:** `Ctrl+Shift+L` inicia ou para a transmissão. `Ctrl+Shift+G` (Smart Game Share) captura a janela do jogo em foco e o áudio do processo dela.
 - Um único `.exe`, sem instalador. Atualização opcional pelo GitHub Releases (SHA-256 conferido no download).
 
 ## Usar
 
-### Pelo navegador (sem instalar)
-
-Abra [instscreen.com.br/transmitir.html](https://instscreen.com.br/transmitir.html), escolha tela, janela ou câmera, clique em **Compartilhar tela e gerar link** e mande o link. Funciona em Windows, macOS e Linux; navegadores de celular não capturam a tela, só a câmera. Para jogos pesados, use o app: o navegador pode codificar o vídeo na CPU.
-
 ### Pelo app para Windows
 
-1. Baixe o `instscreen.exe` em [Releases](https://github.com/eduardotai/instscreen/releases/latest) (arquivo único, Windows 10 2004 ou superior) ou compile (abaixo).
+1. Baixe o `instscreen.exe` em [Releases](https://github.com/LucasKohler/instscreen-reforged/releases/latest) (arquivo único, Windows 10 2004 ou superior) ou compile (abaixo).
 2. Escolha **o que transmitir** (monitor, janela ou webcam), o **áudio** (sistema, só os apps marcados, ou nenhum) e a **qualidade** (preset de resolução/bitrate, ou a resolução do preset com **Bitrate próprio**).
 3. Clique em **Iniciar transmissão** ou aperte **Ctrl+Shift+L**.
 4. Clique em **Copiar** e mande o link.
@@ -50,36 +45,15 @@ Abra [instscreen.com.br/transmitir.html](https://instscreen.com.br/transmitir.ht
 
 O app fica no ícone da bandeja (vermelho enquanto transmite). Fechar a janela só a esconde; para sair, use **Sair** no menu da bandeja.
 
-### Assistir pelo app (opcional)
+### Receber o convite (Assistir pelo app)
 
-Quem tem o `instscreen.exe` cola o link na aba **Assistir**. Tela cheia com **F11** ou duplo clique. O botão **+** abre mais um link; só a tela em foco tem som.
+Quem recebe o link precisa do app (Windows ou Linux): cole o link na aba **Assistir** e clique em **Assistir**. Tela cheia com **F11** ou duplo clique. O botão **+** adiciona mais um link (várias telas ao mesmo tempo, cada uma com volume e mute próprios).
 
-Pelo terminal: `instscreen watch "<link>"`.
-
-### Servidor (texto e voz)
-
-1. Quem hospeda abre a aba **Servidor** e clica em **Abrir meu servidor**. Canais e mensagens ficam em `%APPDATA%\instScreen\servidor.json`; o código de convite não muda entre um dia e outro.
-2. **Convidar amigos** gera o link (`https://…/servidor.html#s=…&t=…`).
-3. Quem tem o app cola o link em **Servidor → Entrar**. Quem não tem abre no navegador (Chrome, Edge, Firefox ou celular): texto e voz, sem instalar. Quem entra recebe o histórico.
-
-Resumo do que o servidor faz (detalhe na interface):
-
-- Texto com reenvio até o host confirmar; reações, edição e exclusão no app.
-- Voz em canal: microfone só abre dentro do canal; mixagem no PC de quem assiste.
-- Transmitir a tela na chamada (qualidade e áudio vêm da aba Transmitir; o áudio da própria chamada é excluído para não haver eco).
-- Mensagens diretas, amigos, bloqueio, perfil (nome, foto até 2 MB, bio, status).
-- Anexos de até 25 MB, cifrados, cota de 2 GB no host (só no app por enquanto).
-- Importar canais e as últimas 1000 mensagens de um servidor do Discord (token usado só na hora, não fica salvo). Passo a passo: [discord.com/developers/applications](https://discord.com/developers/applications) → Bot (Reset Token + Message Content Intent) → OAuth2 com `bot`, View Channels e Read Message History → copiar o ID do servidor com o Modo Desenvolvedor.
-
-Quem hospeda precisa deixar o app aberto (pode ficar na bandeja). Fechando o servidor, todos saem; ao reabrir, tudo volta.
-
-Criptografia de texto: AES-256-GCM com a chave da sala. O `servidor.json` guarda só as caixas cifradas; o token fica protegido pelo DPAPI do Windows. Voz: Opus 10 ms, 64 kbps, FEC, AES-256-GCM no UDP; o host só repassa, não decodifica. Pelo navegador, a página fala WebRTC (DTLS) com o PC de quem hospeda (`src/web_bridge.rs`).
-
-Se ninguém conseguir entrar no servidor, vale o mesmo da seção abaixo. Uma terceira saída é abrir a **porta UDP 47800** no roteador de quem hospeda, apontando para o PC dele (`voice_host::DEFAULT_PORT`).
+Pelo terminal: `instscreen watch "<link>"` ou `instscreen "<link>"`. No Linux, com o app já aberto, `instscreen watch "<link>"` entrega o link à instância aberta.
 
 ### O amigo não consegue conectar?
 
-Sem TURN, algumas combinações de rede não se conectam: os dois lados sem IPv6 e atrás de CGNAT restritivo. A página do amigo mostra o motivo. O que costuma resolver:
+Sem TURN, algumas combinações de rede não se conectam: os dois lados sem IPv6 e atrás de CGNAT restritivo. O app mostra o motivo na tela de quem assiste. O que costuma resolver:
 
 1. **Ativar o IPv6 no roteador**, de um dos dois lados.
 2. Testar outra rede (ex.: o roteador do celular).
@@ -93,13 +67,13 @@ Requisitos:
 - Não precisa de cmake, Node, nem SDK extra além do Windows.
 
 ```bat
-git clone https://github.com/eduardotai/instscreen.git
-cd instscreen
+git clone https://github.com/LucasKohler/instscreen-reforged.git
+cd instscreen-reforged
 cargo build --release
 target\release\instscreen.exe
 ```
 
-O CI (`.github/workflows/ci.yml`) roda `cargo test --release --locked` em `windows-latest`. O release (tag `v*`) roda `cargo build --release --locked` e anexa o `.exe`.
+O CI (`.github/workflows/ci.yml`) roda clippy + testes em `windows-latest` e fmt + clippy + testes em Linux. O release (tag `v*`) roda `cargo build --release --locked` e anexa o `.exe`.
 
 **Atualizações do binário baixado:** ao abrir, o app pergunta ao GitHub se existe versão nova (requisição anônima). O botão **Atualizar para vX** baixa, confere o SHA-256 publicado e troca o `.exe`. Nada é baixado sem o clique.
 
@@ -109,12 +83,13 @@ Flags conferidas em `src/main.rs`. Sem argumentos (ou com `--gui`) abre a janela
 
 ```
 instscreen [--gui] [<link>]
+instscreen --license
 instscreen list
 instscreen serve [--monitor N | --window TITULO]
                  [--height 1080] [--fps 60] [--kbps 6000]
                  [--port 8787] [--upload-kbps 40000] [--max-viewers 5]
                  [--no-audio | --audio-system | --audio-app EXE]
-                 [--no-internet] [--viewer-url URL] [--private]
+                 [--no-internet] [--private]
                  [--stats-csv f.csv] [--seconds N]
 instscreen watch "<link>"
 instscreen watch-test "<link>" [--name NOME] [--seconds N]
@@ -124,48 +99,32 @@ instscreen bench [--monitor 0] [--window TITULO] [--seconds 30]
 instscreen loadgen [--seconds 30]
 instscreen upload-test
 instscreen relay-test "<link de internet>"
-instscreen voz-host [--port 47800] [--name N] [--tone] [--say TEXTO]
-                    [--send ARQUIVO] [--seconds N]
-instscreen voz "<código>" [--name N] [--tone] [--say TEXTO]
-                          [--send ARQUIVO] [--seconds N]
+instscreen ctl <toggle-live | game-share | show | status | watch <link> | quit>   (só Linux)
 ```
 
-Faixas aceitas pelo CLI: `--height` 144–4320, `--fps` 1–240, `--kbps` 200–50000, `--port` 1024–65520, `--max-viewers` 1–10. Presets da UI (`src/pipeline.rs`): 720p30 / 720p60 / 1080p60 / 1440p60.
+`--license` imprime a MIT License embutida no executável (arquivo único) e sai, sem abrir o app — é como consultar o aviso mesmo com só o `.exe` em mãos.
+
+Faixas aceitas pelo CLI: `--height` 144–4320, `--fps` 1–240, `--kbps` 200–50000, `--port` 1024–65520, `--max-viewers` 1–10. Presets da UI (`src/media/pipeline.rs`): 720p30 / 720p60 / 1080p60 / 1440p60.
 
 ## Linux / Omarchy
 
-Há um build nativo para Linux (Wayland, testado no Omarchy com Hyprland): captura pelo portal e PipeWire, áudio por app (com a opção de excluir o Discord), encode e decode H.264 por VA-API (com OpenH264 como reserva), tema do Omarchy ao vivo e webcam V4L2.
+Há um build nativo para Linux (Wayland, testado no Omarchy com Hyprland): captura pelo portal e PipeWire, áudio por app (com a opção de excluir o Discord), encode e decode H.264 por VA-API (com OpenH264 como reserva) e webcam V4L2.
 
 - **Instalar:** `makepkg -si` em `packaging/arch`, ou `cargo build --release` + `just install-desktop`. `just doctor` confere as dependências.
 - **Abrir:** pelo launcher ou `uwsm app -- instscreen`. Aberto direto de um terminal, os atalhos globais do portal não casam com o `instscreen` do Hyprland.
-- **Atalhos:** `bind = CTRL SHIFT, L, exec, instscreen ctl toggle-live` (e `game-share`, `replay`, `toggle-mute`, `toggle-deafen`, `ptt-down`/`ptt-up`), ou o portal GlobalShortcuts.
+- **Atalhos:** `bind = CTRL SHIFT, L, exec, instscreen ctl toggle-live` (e `game-share` com `Ctrl+Shift+G`), ou o portal GlobalShortcuts.
 - **Dados:** `~/.config/instscreen/`; socket de controle em `$XDG_RUNTIME_DIR/instscreen.sock`.
 
 Guia completo (atalhos, regras de janela, áudio, aceleração e solução de problemas): [docs/linux.md](docs/linux.md).
 
-## App web (viewer e servidor no navegador)
+## Convite e sinalização
 
-Não há `package.json` nem passo de build. A pasta `web/` é HTML/JS estático:
+Não há página web nem assets servidos pelo app — quem assiste sempre usa o app nativo.
 
-| Arquivo | Função |
-|---|---|
-| `web/index.html` | Landing (sem fragmento) e player da transmissão (`#s=` / `#t=`). |
-| `web/transmitir.html` | Compartilhar pelo navegador, ou controlar o app nativo pela página. |
-| `web/broadcast.js` | Captura e envio pelo navegador, e a ponte com o app nativo. |
-| `web/landing.css` | Estilo da landing; só é pedido quando não há fragmento de sala. |
-| `web/servidor.html` | UI do servidor (texto + voz) para quem não instalou o app. |
-| `web/relay.js` | Sinalização MQTT-over-WebSocket, a mesma do `src/relay.rs`. |
+- **Rede local:** o próprio app aceita **somente `POST /offer`** por HTTP (`tiny_http`, porta padrão 8787, `src/signal.rs`); ele não serve `index.html`, `relay.js` nem nenhum outro arquivo. O link LAN é `http://<ip>:<porta>/#t=…` e aponta para o PC de quem transmite.
+- **Internet:** o host está atrás de CGNAT e não consegue servir HTTP para fora. Sem página publicada e sem domínio ativo, o convite de internet é o link nativo (`instscreen://#s=…&t=…`, `src/relay.rs`): quem assiste abre esse link no app (aba **Assistir**, `instscreen watch "<link>"` ou `instscreen "<link>"`). Os downloads vivem nos [Releases do GitHub](https://github.com/LucasKohler/instscreen-reforged/releases/latest). A mídia **não** passa pelo GitHub: SDP/ICE vai cifrado pelos brokers MQTT e vídeo e áudio vão P2P.
 
-**Como roda de verdade**
-
-- **Rede local:** o próprio `instscreen.exe` serve `index.html` e `relay.js` por HTTP (`tiny_http`, porta padrão 8787, `src/signal.rs`). O link LAN aponta para o PC de quem transmite.
-- **Internet:** o host está atrás de CGNAT e não consegue servir HTTP para fora. A página pública é `https://instscreen.com.br/` (GitHub Pages; o endereço antigo `https://eduardotai.github.io/instscreen/` continua abrindo). O workflow `.github/workflows/pages.yml` publica a pasta `web/` a cada push em `master` que altere `web/**` (em **Settings → Pages**, Source = GitHub Actions). A mídia **não** passa pelo GitHub: só a página estática. SDP/ICE vai cifrado pelos brokers MQTT; vídeo e áudio vão P2P.
-
-Para apontar o link de internet para outro host, troque `viewer_url` em `%APPDATA%\instScreen\config.json` (e, se for o caso, o campo equivalente na página).
-
-O navegador assiste, transmite tela ou câmera (`web/transmitir.html`) e entra no servidor hospedado por alguém com o app aberto. A captura sem hook com encode na GPU continua exclusiva do app para Windows.
-
-Sinalização na internet precisa de contexto seguro (`https`): `crypto.subtle` é obrigatório em `web/relay.js`. Abrir o HTML como `file://` na internet não cifra o SDP.
+Para trocar os brokers de internet, edite `brokers` em `%APPDATA%\instScreen\config.json`.
 
 ## Como funciona
 
@@ -174,25 +133,19 @@ Seu PC: WGC → textura D3D11 → conversão NV12 na GPU → encoder H.264 de ha
         WASAPI loopback → Opus ──────────────────────────────────────────────────┤
                                                                                  ▼
                                                               str0m (WebRTC) → N amigos (P2P, DTLS-SRTP)
-Sinalização (só SDP/ICE, AES-256-GCM): LAN = HTTP do próprio app;
+Sinalização (só SDP/ICE, AES-256-GCM): LAN = POST /offer HTTP do próprio app
+                                       (sem páginas nem arquivos);
                                        internet = 3 brokers MQTT públicos via WebSocket.
-Página do viewer: web/index.html (app na LAN, https://instscreen.com.br/ na internet).
-Página do servidor: web/servidor.html. Sinalização compartilhada: web/relay.js.
+Convite: link nativo `instscreen://#s=…&t=…` na internet (via brokers MQTT) ou link LAN `http://<ip>:<porta>/#t=…` do próprio app.
 Viewer nativo (aba Assistir): mesma sinalização → str0m → decoder H.264 do Windows
                               (Media Foundation, NV12) → shader na GPU (egui/OpenGL);
                               Opus → WASAPI, jitter buffer de ~40 ms.
-Voz: mic WASAPI → Opus 10 ms (64 kbps, FEC) → AES-256-GCM → UDP → PC de quem hospeda
-     (só repassa) → cada amigo: um decoder e um buffer de 20 ms por pessoa, mixados.
-     Encontrar o host: STUN + endereços cifrados nos brokers MQTT + furo de NAT.
-Texto: pedidos cifrados no mesmo UDP; o host numera (servidor.json, só caixas cifradas)
-       e cada amigo busca o que falta (sync) e reenvia até aparecer no histórico.
-Navegador no servidor: WebRTC (data channel + 1 trilha Opus) até o host
-                       → um cliente de voz dentro do app (src/web_bridge.rs).
+Encontrar o host: STUN + endereços cifrados nos brokers MQTT + furo de NAT.
 ```
 
-- O token da sala vai no `#` do link, que o navegador **não** envia a servidor nenhum. A chave sai desse token.
+- O token da sala vai no fragmento `#` do link; a chave da sala sai desse token.
 - Quem foi expulso não volta com o mesmo nome durante a transmissão.
-- Brokers, STUN e URL da página estão em `%APPDATA%\instScreen\config.json`. Uma VPS futura (PRD §7.1) entra só trocando esses campos — o MVP não tem TURN nem SFU.
+- Brokers e STUN estão em `%APPDATA%\instScreen\config.json`. Uma VPS futura (PRD §7.1) entra só trocando esses campos — o MVP não tem TURN nem SFU.
 
 Threads de captura, encode, rede e áudio rodam em prioridade `BELOW_NORMAL` (`src/prio.rs`): o jogo fica na frente. Tela estática reenvia o último frame a 5 fps. Fila curta: se o encoder atrasar, o frame cai; a pipeline não espera a rede.
 
@@ -236,18 +189,20 @@ Não use os números de proxy (`loadgen`) como “não pesa em qualquer jogo”.
 
 ## Contribuir
 
-Issues e PRs em [eduardotai/instscreen](https://github.com/eduardotai/instscreen). O princípio que guia o código: **o jogo tem prioridade** (PRD §3). Captura, encode e rede não podem ganhar da thread do jogo.
+Issues e PRs em [LucasKohler/instscreen-reforged](https://github.com/LucasKohler/instscreen-reforged). O princípio que guia o código: **o jogo tem prioridade** (PRD §3). Captura, encode e rede não podem ganhar da thread do jogo.
 
 1. Fork e branch a partir de `master`.
-2. App nativo: Windows + `cargo test --release --locked` (é o que o CI roda). `cargo fmt` / `clippy` ainda não estão no workflow.
-3. Páginas web: edite `web/index.html` (landing + viewer), `web/landing.css`, `web/servidor.html` e `web/relay.js`. Não há toolchain JS. O `include_str!` em `src/signal.rs` embute o HTML no `.exe` — mude os dois lados se o protocolo de sinalização mudar. Links de compartilhamento continuam `…/#s=…&t=…` (e LAN `http://ip:porta/#t=`); o fragmento escolhe landing vs viewer no mesmo `index.html`.
+2. App nativo: o CI roda clippy + testes no Windows e fmt + clippy + testes no Linux (`just verify` localmente).
+3. Sinalização: LAN é só `POST /offer` em `src/signal.rs` (nenhuma página ou asset é servido); internet é o convite nativo `instscreen://#s=…&t=…` de `src/relay.rs` pelos brokers MQTT. Se mudar o protocolo, mude os dois lados (host em `src/signal.rs`/`src/relay.rs`, viewer em `src/viewer.rs`).
 4. Métricas novas: protocolo em METRICS.md; CSVs em `bench/results/`. Não invente números no README.
 5. Backlog conhecido: [IMPROVEMENTS.md](IMPROVEMENTS.md).
 
-Testes unitários vivem nos próprios módulos (`#[cfg(test)]` em `src/*.rs`). O binário é específico de Windows; o CI não roda em Linux/macOS.
+Testes unitários vivem nos próprios módulos (`#[cfg(test)]` em `src/*.rs`). Há binário para Windows e Linux; o CI roda os dois.
 
 ## Licença
 
 O instScreen está licenciado sob a [MIT License](LICENSE). Copyright (c) 2026 Eduardo Tai de Salles Rodrigues.
+
+O `.exe` avulso traz esse texto embutido: rode `instscreen --license` para imprimir a licença completa no terminal, sem abrir o app. No pacote Arch (`/usr/share/licenses/instscreen/LICENSE`) e no tarball Linux o mesmo `LICENSE` vai como arquivo ao lado do binário.
 
 A fonte [Archivo](https://github.com/Omnibus-Type/Archivo) (Omnibus-Type), embutida no app, está sob a SIL Open Font License 1.1 — [assets/fonts/OFL.txt](assets/fonts/OFL.txt).

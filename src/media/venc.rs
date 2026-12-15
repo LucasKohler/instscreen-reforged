@@ -162,20 +162,87 @@ impl BitrateGate {
 /// 1024 makes IDRs effectively on-demand only (Windows MF behaves the same), about 17 s at 60 fps.
 pub const VA_KEY_INT_MAX: u32 = 1024;
 
+/// VBV (CPB) buffer for `vah264enc`, in kbit (the unit of its `cpb-size`
+/// and `bitrate` properties): two frames' worth at the given rate. It is set
+/// once in the launch string; runtime bitrate changes do not rewrite it (a
+/// property change in PLAYING is not assumed to be accepted -- whether the
+/// element would take a new `cpb-size` in PLAYING is unverified without a
+/// VA GPU, so the initial sizing simply persists across rate changes).
+pub fn va_vbv_buffer_kbit(bitrate_kbps: u32, fps: u32) -> u32 {
+    let fps = u64::from(fps.max(1));
+    (u64::from(bitrate_kbps) * 2 / fps).min(u64::from(u32::MAX)) as u32
+}
+
 /// Encode pipeline description for a VA element. Properties that are not mutable in PLAYING
 /// (`b-frames`, `ref-frames`, `cabac`, `key-int-max`, `aud`) are fixed here. The low-power
 /// encoder has no B-frames, so `b-frames` is only set for `vah264enc`.
-pub fn va_launch_string(element: &str, kbps: u32) -> String {
+///
+/// `scale` is `(input_w, input_h, output_w, output_h, use_vapostproc)` for
+/// a layer fed capture-sized frames: caps with the *output* (`cfg`) size
+/// constrain what the scaler hands the encoder — the scaled layer must
+/// never be encoded at the capture size. On the `vapostproc` path there
+/// is deliberately no input capsfilter: the appsrc's dynamic caps (set
+/// from the real `Frame` in `VaEngine::push`) negotiate at `vapostproc`,
+/// so a capture that degraded to system memory while the VA encoder is
+/// still active is not vetoed by a rigid `memory:VAMemory` input filter
+/// (`vapostproc` accepts either memory kind). The `videoscale` path
+/// keeps its system-memory input caps.
+///
+/// Profile requested in the caps is High (CABAC on, no B-frames) at
+/// explicit level 4.2 when the mode fits it (`level_4_2`); modes above 4.2
+/// leave the level to the driver, which picks the level they require.
+/// VA-API offers no Constrained High profile to request, so the SPS
+/// constraint byte (`0x0c` vs `0x00`) is driver-dependent: it is never
+/// rewritten or masked, and the sender picks its PT from the emitted
+/// SPS bytes (see `rtc.rs`), not from this request.
+/// IDR cadence is not fixed here beyond the maximum `key-int-max`: the
+/// encoder-side IDR gate owns on-demand and safety (~10 s) keyframes.
+pub fn va_launch_string(
+    element: &str,
+    kbps: u32,
+    fps: u32,
+    level_4_2: bool,
+    scale: Option<(u32, u32, u32, u32, bool)>,
+) -> String {
     let bframes = if element == "vah264enc" {
         " b-frames=0"
     } else {
         ""
     };
+    // `cpb-size` (kbit) is the VBV knob of `vah264enc`; the low-power element
+    // has no documented equivalent in the launch string, so it is only
+    // applied there when the element exposes it (see the VA engine setup).
+    let cpb = if element == "vah264enc" {
+        format!(" cpb-size={}", va_vbv_buffer_kbit(kbps, fps))
+    } else {
+        String::new()
+    };
+    let level = if level_4_2 { "level=(string)4.2," } else { "" };
+    // Optional input scale-down (the low layer fed with capture-sized
+    // frames): `vapostproc` is the VA scaler and `videoscale` its
+    // system-memory twin. On the `vapostproc` path there are no caps
+    // before the scaler — the appsrc's dynamic caps negotiate there, so
+    // either VA memory or a capture degraded to system memory is
+    // accepted, and only the caps after it (NV12 VA memory at the
+    // layer's own output size) constrain the segment. On the
+    // `videoscale` path the caps before the scaler carry the input size
+    // in system memory. Absent when input already matches the encoder
+    // size.
+    let fps = fps.max(1);
+    let scale_seg = match scale {
+        Some((_, _, ow, oh, true)) => format!(
+            "vapostproc add-borders=true ! video/x-raw(memory:VAMemory),format=NV12,width={ow},height={oh},framerate={fps}/1 ! "
+        ),
+        Some((iw, ih, ow, oh, false)) => format!(
+            "video/x-raw,format=NV12,width={iw},height={ih},framerate={fps}/1 ! videoscale add-borders=true ! video/x-raw,format=NV12,width={ow},height={oh},framerate={fps}/1 ! "
+        ),
+        None => String::new(),
+    };
     format!(
         "appsrc name=src is-live=true format=time block=false ! \
-         {element} name=enc rate-control=cbr bitrate={kbps}{bframes} ref-frames=1 cabac=false \
+         {scale_seg}{element} name=enc rate-control=cbr bitrate={kbps}{bframes}{cpb} ref-frames=1 cabac=true \
          aud=false key-int-max={VA_KEY_INT_MAX} ! \
-         video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au ! \
+         video/x-h264,profile=high,{level}stream-format=byte-stream,alignment=au ! \
          h264parse config-interval=-1 ! \
          appsink name=out sync=false max-buffers=4 drop=false"
     )
@@ -273,6 +340,98 @@ pub fn nv12_to_i420(
     true
 }
 
+/// Bilinear plane scaler with pixel-center mapping (identity when the
+/// sizes match). `get(x, y)` reads one source sample; scaled rows are
+/// appended to `dst`.
+fn scale_plane<F: Fn(usize, usize) -> u8>(
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    get: F,
+    dst: &mut Vec<u8>,
+) {
+    for oy in 0..dh {
+        let sy = ((oy as f64 + 0.5) * sh as f64 / dh as f64 - 0.5).clamp(0.0, (sh - 1) as f64);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f64;
+        for ox in 0..dw {
+            let sx = ((ox as f64 + 0.5) * sw as f64 / dw as f64 - 0.5).clamp(0.0, (sw - 1) as f64);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - x0 as f64;
+            let top = f64::from(get(x0, y0)) * (1.0 - fx) + f64::from(get(x1, y0)) * fx;
+            let bot = f64::from(get(x0, y1)) * (1.0 - fx) + f64::from(get(x1, y1)) * fx;
+            let v = top * (1.0 - fy) + bot * fy;
+            dst.push(v.clamp(0.0, 255.0).round() as u8);
+        }
+    }
+}
+
+/// Like [`nv12_to_i420`] but scaling to `out_w x out_h`: the software
+/// encoder of a scaled-down layer is fed capture-sized NV12 frames and
+/// converts+scales in one pass (Y and each chroma plane bilinearly).
+/// Returns false (leaving `out` empty) for zero/odd dimensions in or out,
+/// or planes too short for the given strides. Never panics.
+#[allow(clippy::too_many_arguments)]
+pub fn nv12_to_i420_scaled(
+    w: usize,
+    h: usize,
+    y: &[u8],
+    y_stride: usize,
+    uv: &[u8],
+    uv_stride: usize,
+    out_w: usize,
+    out_h: usize,
+    out: &mut I420,
+) -> bool {
+    out.w = 0;
+    out.h = 0;
+    out.data.clear();
+    if w == 0
+        || h == 0
+        || out_w == 0
+        || out_h == 0
+        || !w.is_multiple_of(2)
+        || !h.is_multiple_of(2)
+        || !out_w.is_multiple_of(2)
+        || !out_h.is_multiple_of(2)
+        || y_stride < w
+        || uv_stride < w
+    {
+        return false;
+    }
+    let y_need = (h - 1) * y_stride + w;
+    let uv_need = (h / 2 - 1) * uv_stride + w;
+    if y.len() < y_need || uv.len() < uv_need {
+        return false;
+    }
+    out.data
+        .reserve(out_w * out_h + 2 * (out_w / 2) * (out_h / 2));
+    scale_plane(
+        w,
+        h,
+        out_w,
+        out_h,
+        |x, yy| y[yy * y_stride + x],
+        &mut out.data,
+    );
+    for offset in [0usize, 1usize] {
+        scale_plane(
+            w / 2,
+            h / 2,
+            out_w / 2,
+            out_h / 2,
+            |x, yy| uv[yy * uv_stride + 2 * x + offset],
+            &mut out.data,
+        );
+    }
+    out.w = out_w;
+    out.h = out_h;
+    true
+}
+
 // ---------------------------------------------------------------------------------------------
 // PTS -> capture time map
 // ---------------------------------------------------------------------------------------------
@@ -318,6 +477,7 @@ impl<T> PtsMap<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::encoder::level_4_2_fits;
     use proptest::prelude::*;
 
     const BOTH: Availability = Availability {
@@ -442,12 +602,42 @@ mod tests {
 
     #[test]
     fn launch_string_vah264enc() {
-        let s = va_launch_string("vah264enc", 4000);
+        let s = va_launch_string("vah264enc", 4000, 60, true, None);
         assert!(s.contains("vah264enc name=enc rate-control=cbr bitrate=4000 b-frames=0"));
-        assert!(s.contains("cabac=false aud=false key-int-max=1024"));
-        assert!(s.contains("profile=constrained-baseline,stream-format=byte-stream,alignment=au"));
+        // VBV de 2 quadros em kbit fixo na inicialização: 4000*2/60 = 133.
+        assert!(s.contains("cpb-size=133"), "{s}");
+        assert!(s.contains("cabac=true aud=false key-int-max=1024"));
+        assert!(
+            s.contains("profile=high,level=(string)4.2,stream-format=byte-stream,alignment=au")
+        );
         assert!(s.contains("is-live=true format=time block=false"));
         assert!(s.contains("appsink name=out sync=false max-buffers=4 drop=false"));
+    }
+
+    #[test]
+    fn launch_string_real_1080p60_config_is_high_4_2_without_b_frames() {
+        // Caminho real: EncoderConfig 1920x1080@60 a 9 Mbps (preset 1080p60)
+        // -> kbps/fps para a launch string do VA.
+        let s = va_launch_string("vah264enc", 9000, 60, level_4_2_fits(1920, 1080, 60), None);
+        assert!(s.contains("bitrate=9000 b-frames=0 cpb-size=300"), "{s}");
+        assert!(s.contains("profile=high,level=(string)4.2"), "{s}");
+        assert!(s.contains("cabac=true"), "{s}");
+        // Modo acima do nível 4.2 (1440p60) sai sem o nível explícito:
+        // o driver escolhe o nível que a resolução/fps exigem.
+        let big = va_launch_string("vah264enc", 10000, 60, level_4_2_fits(2560, 1440, 60), None);
+        assert!(
+            big.contains("profile=high,stream-format=byte-stream"),
+            "{big}"
+        );
+        assert!(!big.contains("level="), "{big}");
+    }
+
+    #[test]
+    fn va_vbv_buffer_is_two_frames_in_kbit() {
+        // bitrate do elemento VA é em kbit/s; 2 quadros a 60 fps de 9 Mbps = 300 kbit.
+        assert_eq!(va_vbv_buffer_kbit(9000, 60), 300);
+        assert_eq!(va_vbv_buffer_kbit(2500, 30), 166);
+        assert_eq!(va_vbv_buffer_kbit(9000, 0), 18_000);
     }
 
     #[test]
@@ -469,9 +659,15 @@ mod tests {
 
     #[test]
     fn launch_string_lp_has_no_bframes() {
-        let s = va_launch_string("vah264lpenc", 1000);
+        let s = va_launch_string("vah264lpenc", 1000, 60, true, None);
         assert!(!s.contains("b-frames"));
+        assert!(
+            !s.contains("cpb-size"),
+            "lp não recebe cpb na launch string: {s}"
+        );
         assert!(s.contains("vah264lpenc name=enc"));
+        assert!(s.contains("profile=high,level=(string)4.2"));
+        assert!(s.contains("cabac=true"));
     }
 
     #[test]
@@ -526,6 +722,113 @@ mod tests {
             let mut out = I420::default();
             let _ = nv12_to_i420(w, h, &vec![0; yl], ys, &vec![0; ul], uvs, &mut out);
         }
+    }
+
+    #[test]
+    fn nv12_scaled_identity_matches_unscaled() {
+        // 4x2 picture, strides with padding (same fixture as nv12_known_values).
+        let y = [1, 2, 3, 4, 0xEE, 0xEE, 5, 6, 7, 8, 0xEE, 0xEE];
+        let uv = [10, 20, 11, 21, 0xEE, 0xEE, 0xEE, 0xEE];
+        let mut plain = I420::default();
+        assert!(nv12_to_i420(4, 2, &y, 6, &uv, 8, &mut plain));
+        let mut scaled = I420::default();
+        assert!(nv12_to_i420_scaled(4, 2, &y, 6, &uv, 8, 4, 2, &mut scaled));
+        assert_eq!(scaled.dims(), (4, 2));
+        assert_eq!(scaled.data, plain.data);
+    }
+
+    #[test]
+    fn nv12_scaled_4x4_to_2x2_averages_blocks() {
+        // Pixel-center bilinear at exactly 2x downscale averages each 2x2 block.
+        let y: Vec<u8> = (0..16u8).map(|i| i * 10).collect();
+        // rows: [0,10,20,30] [40,50,60,70] [80,90,100,110] [120,130,140,150]
+        let uv = [10u8, 100, 20, 110, 30, 120, 40, 130]; // (u,v) x4 chroma px
+        let mut out = I420::default();
+        assert!(nv12_to_i420_scaled(4, 4, &y, 4, &uv, 4, 2, 2, &mut out));
+        assert_eq!(out.dims(), (2, 2));
+        assert_eq!(out.y(), &[25, 45, 105, 125]);
+        assert_eq!(out.u(), &[25]); // (10+20+30+40)/4
+        assert_eq!(out.v(), &[115]); // (100+110+120+130)/4
+        assert_eq!(out.strides(), (2, 1, 1));
+    }
+
+    #[test]
+    fn nv12_scaled_rejects_bad_geometry() {
+        let mut out = I420::default();
+        // Saída ímpar, entrada ímpar, zero e planos curtos: false sem pânico.
+        assert!(!nv12_to_i420_scaled(
+            4, 4, &[0; 64], 4, &[0; 64], 4, 3, 2, &mut out
+        ));
+        assert!(!nv12_to_i420_scaled(
+            3, 4, &[0; 64], 4, &[0; 64], 4, 2, 2, &mut out
+        ));
+        assert!(!nv12_to_i420_scaled(
+            4, 4, &[0; 64], 4, &[0; 64], 4, 0, 2, &mut out
+        ));
+        assert!(!nv12_to_i420_scaled(
+            4, 4, &[0; 4], 4, &[0; 64], 4, 2, 2, &mut out
+        ));
+        assert_eq!(out.dims(), (0, 0));
+    }
+
+    proptest! {
+        #[test]
+        fn nv12_scaled_never_panics(
+            w in 0usize..40, h in 0usize..40, ow in 0usize..40, oh in 0usize..40,
+            ys in 0usize..60, uvs in 0usize..60, yl in 0usize..2000, ul in 0usize..2000
+        ) {
+            let mut out = I420::default();
+            let _ = nv12_to_i420_scaled(w, h, &vec![0; yl], ys, &vec![0; ul], uvs, ow, oh, &mut out);
+            if out.dims() != (0, 0) {
+                prop_assert_eq!(out.dims(), (ow, oh));
+                prop_assert_eq!(out.strides(), (ow, ow/2, ow/2));
+            }
+        }
+    }
+
+    #[test]
+    fn launch_string_with_input_scale_down() {
+        // Baixa (cfg 1280x720@30) alimentada com quadros da captura 1920x1080:
+        // caps de saída 1280x720 entre o escalador e o encoder VA — nunca o
+        // tamanho da captura codificado como se fosse a camada. Na via
+        // videoscale os caps de entrada fixam 1920x1080 em memória de
+        // sistema; na via vapostproc não há capsfilter de entrada (abaixo).
+        let sys = va_launch_string(
+            "vah264enc",
+            2500,
+            30,
+            true,
+            Some((1920, 1080, 1280, 720, false)),
+        );
+        assert!(
+            sys.contains("video/x-raw,format=NV12,width=1920,height=1080,framerate=30/1 ! videoscale add-borders=true ! video/x-raw,format=NV12,width=1280,height=720,framerate=30/1 ! vah264enc"),
+            "{sys}"
+        );
+        let va = va_launch_string(
+            "vah264enc",
+            2500,
+            30,
+            true,
+            Some((1920, 1080, 1280, 720, true)),
+        );
+        // Via VA: nenhum capsfilter de entrada — os caps dinâmicos do
+        // appsrc (memória do Frame real, VA ou sistema degradado) chegam
+        // ao vapostproc sem veto; o único VAMemory é o caps de saída
+        // 1280x720@30 da camada baixa.
+        assert!(
+            va.contains("appsrc name=src is-live=true format=time block=false ! vapostproc add-borders=true ! video/x-raw(memory:VAMemory),format=NV12,width=1280,height=720,framerate=30/1 ! vah264enc"),
+            "{va}"
+        );
+        assert_eq!(va.matches("memory:VAMemory").count(), 1, "{va}");
+        assert!(
+            !va.contains("memory:VAMemory),format=NV12,width=1920,height=1080"),
+            "filtro rígido de entrada vetaria memória de sistema: {va}"
+        );
+        let none = va_launch_string("vah264enc", 2500, 30, true, None);
+        assert!(
+            !none.contains("videoscale") && !none.contains("vapostproc"),
+            "{none}"
+        );
     }
 
     #[test]

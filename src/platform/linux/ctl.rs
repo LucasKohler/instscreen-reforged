@@ -22,11 +22,6 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
 pub enum CtlCommand {
     ToggleLive,
     GameShare,
-    Replay,
-    ToggleMute,
-    ToggleDeafen,
-    PttDown,
-    PttUp,
     Show,
     Status,
     Quit,
@@ -40,11 +35,6 @@ impl CtlCommand {
         match self {
             Self::ToggleLive => "toggle-live".into(),
             Self::GameShare => "game-share".into(),
-            Self::Replay => "replay".into(),
-            Self::ToggleMute => "toggle-mute".into(),
-            Self::ToggleDeafen => "toggle-deafen".into(),
-            Self::PttDown => "ptt-down".into(),
-            Self::PttUp => "ptt-up".into(),
             Self::Show => "show".into(),
             Self::Status => "status".into(),
             Self::Quit => "quit".into(),
@@ -70,19 +60,9 @@ pub fn parse_command(line: &str) -> Result<CtlCommand, String> {
     match head {
         "toggle-live" => no_args(CtlCommand::ToggleLive),
         "game-share" => no_args(CtlCommand::GameShare),
-        "replay" => no_args(CtlCommand::Replay),
-        "toggle-mute" => no_args(CtlCommand::ToggleMute),
-        "toggle-deafen" => no_args(CtlCommand::ToggleDeafen),
-        "ptt-down" => no_args(CtlCommand::PttDown),
-        "ptt-up" => no_args(CtlCommand::PttUp),
         "show" => no_args(CtlCommand::Show),
         "status" => no_args(CtlCommand::Status),
         "quit" => no_args(CtlCommand::Quit),
-        "ptt" => match rest {
-            "down" => Ok(CtlCommand::PttDown),
-            "up" => Ok(CtlCommand::PttUp),
-            _ => Err("uso: ptt down|up".into()),
-        },
         "watch" => {
             if rest.is_empty() {
                 Err("uso: watch <link>".into())
@@ -117,16 +97,11 @@ pub fn default_socket_path() -> PathBuf {
 pub struct StatusSnapshot {
     pub live: bool,
     pub viewers: usize,
-    pub muted: bool,
-    pub deafened: bool,
 }
 
 impl StatusSnapshot {
     pub fn to_json(self) -> String {
-        format!(
-            "{{\"live\":{},\"viewers\":{},\"muted\":{},\"deafened\":{}}}",
-            self.live, self.viewers, self.muted, self.deafened
-        )
+        format!("{{\"live\":{},\"viewers\":{}}}", self.live, self.viewers)
     }
 }
 
@@ -180,7 +155,7 @@ fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
     r
 }
 
-/// Running control server; dropping it removes the socket file and releases a held PTT.
+/// Running control server; dropping it removes the socket file.
 pub struct Server {
     path: PathBuf,
     stop: Arc<AtomicBool>,
@@ -221,7 +196,6 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        crate::voice::PTT_HELD.store(false, Ordering::Relaxed);
         // Wake the accept loop (it checks `stop` first) so the thread exits, then unlink.
         let _ = UnixStream::connect(&self.path);
         let _ = std::fs::remove_file(&self.path);
@@ -254,11 +228,6 @@ fn serve_one(
             format!("ok {}", s.to_json())
         }
         Ok(cmd) => {
-            match cmd {
-                CtlCommand::PttDown => crate::voice::PTT_HELD.store(true, Ordering::Relaxed),
-                CtlCommand::PttUp => crate::voice::PTT_HELD.store(false, Ordering::Relaxed),
-                _ => {}
-            }
             if tx.send(cmd).is_ok() {
                 wake();
                 "ok".to_string()
@@ -368,8 +337,6 @@ mod tests {
     #[test]
     fn parses_commands_and_aliases() {
         assert_eq!(parse_command("toggle-live\n"), Ok(CtlCommand::ToggleLive));
-        assert_eq!(parse_command("ptt down"), Ok(CtlCommand::PttDown));
-        assert_eq!(parse_command("ptt up"), Ok(CtlCommand::PttUp));
         assert_eq!(
             parse_command("watch  https://x/#s=1 "),
             Ok(CtlCommand::Watch("https://x/#s=1".into()))
@@ -398,11 +365,6 @@ mod tests {
         for c in [
             CtlCommand::ToggleLive,
             CtlCommand::GameShare,
-            CtlCommand::Replay,
-            CtlCommand::ToggleMute,
-            CtlCommand::ToggleDeafen,
-            CtlCommand::PttDown,
-            CtlCommand::PttUp,
             CtlCommand::Show,
             CtlCommand::Status,
             CtlCommand::Quit,
@@ -433,12 +395,10 @@ mod tests {
         *status.lock().unwrap() = StatusSnapshot {
             live: true,
             viewers: 2,
-            muted: false,
-            deafened: true,
         };
         assert_eq!(
             request(&path, "status").unwrap(),
-            "ok {\"live\":true,\"viewers\":2,\"muted\":false,\"deafened\":true}"
+            "ok {\"live\":true,\"viewers\":2}"
         );
         // A second server must see the first one alive.
         let second = Server::start(path.clone(), tx, Arc::new(|| {}), status);

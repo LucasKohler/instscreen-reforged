@@ -1,30 +1,20 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
-mod community;
-mod companion;
 mod config;
-mod discord;
-mod files;
 mod loadgen;
 mod media;
 mod netcheck;
 mod platform;
-mod preview;
 mod relay;
-mod replay;
 mod rtc;
 mod session;
 mod signal;
-mod sounds;
 mod stats;
 mod stun;
 mod update;
 mod video;
 mod viewer;
-mod voice;
-mod voice_host;
-mod web_bridge;
 
 // Platform-selected modules: the Windows implementation lives in `src/<name>.rs`, its Linux twin
 // in `src/platform/linux/<name>.rs`. Both re-export the portable parts from `src/media/`, so
@@ -39,16 +29,6 @@ mod capture;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux/capture.rs"]
 mod capture;
-#[cfg(windows)]
-mod clip;
-#[cfg(target_os = "linux")]
-#[path = "platform/linux/clip.rs"]
-mod clip;
-#[cfg(windows)]
-mod clipboard_img;
-#[cfg(target_os = "linux")]
-#[path = "platform/linux/clipboard_img.rs"]
-mod clipboard_img;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux/ctl.rs"]
 mod ctl;
@@ -62,9 +42,6 @@ mod encoder;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux/encoder.rs"]
 mod encoder;
-#[cfg(target_os = "linux")]
-#[path = "platform/linux/fileuri.rs"]
-mod fileuri;
 #[cfg(windows)]
 mod gpu;
 #[cfg(target_os = "linux")]
@@ -94,11 +71,6 @@ mod prio;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux/pw.rs"]
 mod pw;
-#[cfg(windows)]
-mod thumb;
-#[cfg(target_os = "linux")]
-#[path = "platform/linux/thumb.rs"]
-mod thumb;
 #[cfg(windows)]
 mod webcam;
 #[cfg(target_os = "linux")]
@@ -164,6 +136,20 @@ fn pick_source(a: &Args) -> Result<Source> {
         .with_context(|| format!("monitor {idx} não existe"))
 }
 
+/// First connected webcam when `--webcam`/`--webcam-only` is given
+/// (etapa 3, 2.1): accompaniment beside the screen, or the share's
+/// only track. `None` without either flag.
+fn pick_webcam(a: &Args) -> Result<Option<Source>> {
+    if !a.flag("--webcam") && !a.flag("--webcam-only") {
+        return Ok(None);
+    }
+    webcam::list()
+        .into_iter()
+        .next()
+        .with_context(|| "nenhuma webcam encontrada")
+        .map(Some)
+}
+
 pub(crate) fn validate_preset(height: u32, fps: u32, kbps: u32) -> Result<Preset> {
     if !(144..=4320).contains(&height) {
         bail!("--height deve estar entre 144 e 4320");
@@ -180,7 +166,15 @@ pub(crate) fn validate_preset(height: u32, fps: u32, kbps: u32) -> Result<Preset
 fn preset(a: &Args) -> Result<Preset> {
     let height = a.num("--height", 1080)?;
     let fps = a.num("--fps", 60)?;
-    let kbps = a.num("--kbps", 6000)?;
+    // Sem `--kbps`, o modo 1080p60 usa o alvo do preset (9 Mbps); os demais
+    // modos mantêm o padrão histórico de 6 Mbps. Override explícito sempre vale.
+    let kbps = if a.get("--kbps").is_some() {
+        a.num("--kbps", 6000)?
+    } else if height == 1080 && fps == 60 {
+        9_000
+    } else {
+        6000
+    };
     validate_preset(height, fps, kbps)
 }
 
@@ -217,9 +211,24 @@ fn bench(a: &Args) -> Result<()> {
     let gpu = Arc::new(gpu::Gpu::new()?);
     let mut file = std::io::BufWriter::new(std::fs::File::create(&out)?);
     let (tx, rx) = std::sync::mpsc::channel::<Arc<[u8]>>();
+    // Um arquivo .h264 só pode levar UM bitstream: grava apenas a camada
+    // utilizável (a outra é produzida para a 1.2, nunca intercalada aqui).
+    // Unselected until the pipeline reports its usable layer: the first
+    // AU can arrive before `start` returns, and the dump must begin at a
+    // decodable AU (IDR+SPS/PPS), never with reference-less P-frames.
+    let usable = std::sync::Arc::new(crate::media::encoder::UsableLayer::new_unselected());
+    let usable2 = usable.clone();
     let pipe = VideoPipeline::start(gpu, &src, p, true, move |f| {
-        let _ = tx.send(f.data.clone());
+        if usable2.accept_frame(f) {
+            let _ = tx.send(f.data.clone());
+        }
     })?;
+    usable.select_initial(
+        pipe.encoder_state
+            .usable_layer()
+            .unwrap_or(crate::media::encoder::Layer::High),
+    );
+    pipe.force_keyframe();
     println!(
         "bench: {} -> {}x{}@{} {} kbps, encoder: {}, {}s -> {out}",
         src.label(),
@@ -239,6 +248,32 @@ fn bench(a: &Args) -> Result<()> {
         }
         if Instant::now() >= next {
             next += Duration::from_secs(1);
+            // Titular caiu em runtime (Linux: VA-API -> software baixa):
+            // encerrar o dump explicitamente em vez de seguir gravando.
+            // O arquivo fica com um único bitstream coerente (o da camada
+            // selecionada até aqui; o gate do sink já descarta os AUs da
+            // substituta/irmã) — nunca dois bitstreams intercalados nem
+            // uma troca de SPS no meio do arquivo.
+            let live = crate::media::encoder::EncoderState::from_runtimes(
+                &pipe
+                    .encoders
+                    .iter()
+                    .map(|e| crate::media::encoder::LayerRuntime {
+                        info: e.effective_info(),
+                        kind: e.kind(),
+                        name: e.display_name(),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            if live
+                .usable_layer()
+                .is_some_and(|layer| layer != usable.get())
+            {
+                println!(
+                    "titular caiu em runtime (camada utilizável mudou); encerrando o dump para manter um único bitstream"
+                );
+                break;
+            }
             let s = sampler.sample(&pipe.stats, pipe.dropped(), 0, p.kbps);
             println!(
                 "{:5.0}s cap {:5.1} enc {:5.1} fps | encode p50 {:.2} p99 {:.2} ms | {:6.0} kbps | cpu {:.2}% | ram {:.0} MB | drop {}",
@@ -269,17 +304,60 @@ fn bench(a: &Args) -> Result<()> {
 
 /// Headless share: prints the links and runs until Ctrl+C / the source closes.
 fn serve(a: &Args) -> Result<()> {
-    let app_cfg = config::AppConfig::load();
+    let mut app_cfg = config::AppConfig::load();
     stun::set_servers(app_cfg.stun_servers.clone());
-    let src = pick_source(a)?;
+    // Track combination (etapa 3, 2.1): screen (default) plus the
+    // first webcam with `--webcam`, or webcam alone with
+    // `--webcam-only` (which never starts audio — the session
+    // forces it off itself).
+    let (screen, webcam) = if a.flag("--webcam-only") {
+        (None, pick_webcam(a)?)
+    } else {
+        (Some(pick_source(a)?), pick_webcam(a)?)
+    };
     let p = preset(a)?;
     let http_port = a.num("--port", app_cfg.http_port as u32)?;
     if !(1024..=65520).contains(&http_port) {
         bail!("--port deve estar entre 1024 e 65520");
     }
+    // Same acquisition as the GUI: fixed room under its local lease when
+    // free, ephemeral pair while another instance holds it. The handle moves
+    // into the session config below, so the lease survives until the session
+    // stops (or fails to start) and is released with it. With `--join LINK`
+    // the session instead takes a seat in the linked room: it holds no
+    // lease and sends nothing until that room's owner signs a grant.
+    let joining = a.get("--join").map(|s| s.to_string());
+    let acquisition = match &joining {
+        Some(link) => {
+            if a.flag("--no-internet") {
+                bail!("--join precisa da sinalização pela internet");
+            }
+            let (room, anchor) = relay::parse_join_link(link)?;
+            let Some(p) = config::path() else {
+                bail!("caminho da configuração indisponível");
+            };
+            let identity_key_hex = app_cfg.ensure_transmitter_signing_key_at(&p)?;
+            config::RoomAcquisition::joining(room, anchor, identity_key_hex, link.clone())
+        }
+        None => {
+            let mut acquisition = app_cfg.acquire_room_for_share()?;
+            if acquisition.is_fixed() {
+                let Some(p) = config::path() else {
+                    bail!("caminho da configuração indisponível");
+                };
+                app_cfg.ensure_owner_signing_key_at(&p)?;
+                if let Some(hex) = app_cfg.owner_signing_key.clone() {
+                    acquisition.set_admission_signer_hex(hex);
+                }
+            }
+            acquisition
+        }
+    };
+    let room = acquisition.room.clone();
     let gpu = Arc::new(gpu::Gpu::new()?);
     let cfg = session::SessionConfig {
-        source: src.clone(),
+        screen,
+        webcam,
         preset: p,
         audio: if a.flag("--no-audio") {
             audio::AudioMode::Off
@@ -311,15 +389,18 @@ fn serve(a: &Args) -> Result<()> {
         } else {
             Some(relay::RelayConfig {
                 brokers: app_cfg.brokers,
-                viewer_url: a
-                    .get("--viewer-url")
-                    .unwrap_or(&app_cfg.viewer_url)
-                    .to_string(),
             })
         },
         stats_csv: a.get("--stats-csv").map(String::from),
         cursor: app_cfg.cursor,
-        replay_secs: app_cfg.replay_secs,
+        room,
+        room_acquisition: Some(acquisition),
+    };
+    let tracks_label = match (&cfg.screen, &cfg.webcam) {
+        (Some(s), Some(w)) => format!("{} + {}", s.label(), w.label()),
+        (Some(s), None) => s.label(),
+        (None, Some(w)) => w.label(),
+        (None, None) => "sem fonte".into(),
     };
     println!("áudio: {}", cfg.audio.label());
     let s = session::Session::start(gpu, cfg)?;
@@ -327,12 +408,10 @@ fn serve(a: &Args) -> Result<()> {
         s.hub.set_private(true);
         println!("modo privado ativo (use 'accept NOME' ou 'refuse NOME')");
     }
+    let (width, height) = s.out_size();
     println!(
-        "AO VIVO: {} -> {}x{} via {}",
-        src.label(),
-        s.out_size.0,
-        s.out_size.1,
-        s.encoder_name
+        "AO VIVO: {} -> {width}x{height} via {}",
+        tracks_label, s.encoder_name
     );
     for l in &s.lan_links {
         println!("  rede local: {l}");
@@ -348,12 +427,16 @@ fn serve(a: &Args) -> Result<()> {
         }
     });
     let secs = a.num("--seconds", 0)?;
+    let mut prev_admission: Option<relay::TransmitterState> = None;
     while !s.is_stopped() && (secs == 0 || s.started.elapsed().as_secs() < secs as u64) {
         std::thread::sleep(Duration::from_secs(1));
         while let Ok(cmd) = cmd_rx.try_recv() {
             let cmd = cmd.trim();
             if cmd == "stop" {
                 return Ok(());
+            }
+            if cmd == "retry" && s.admission_retry() {
+                println!("nova tentativa de admissão");
             }
             if let Some(name) = cmd.strip_prefix("kick ").map(str::trim) {
                 for p in s
@@ -372,6 +455,22 @@ fn serve(a: &Args) -> Result<()> {
                 s.hub.answer(name, false);
                 println!("recusado: {name}");
             }
+        }
+        let admission = s.admission_state();
+        if admission != prev_admission {
+            match &admission {
+                Some(relay::TransmitterState::Waiting) => {
+                    println!("admissão: aguardando o dono conceder (nada enviado)")
+                }
+                Some(relay::TransmitterState::Granted(_)) => {
+                    println!("admissão: concedida pelo dono")
+                }
+                Some(relay::TransmitterState::RoomFull) => {
+                    println!("admissão: sala cheia (4 transmissores); 'retry' tenta de novo")
+                }
+                None => {}
+            }
+            prev_admission = admission;
         }
         let st = s.last.lock().unwrap().clone();
         let peers = s.hub.peers();
@@ -440,125 +539,6 @@ fn watch_test(a: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Headless server: `voz-host` hosts the saved server (and joins it), `voz <code>` joins one.
-/// Joins the first voice channel; `--say TEXT` posts in the first text channel.
-/// Prints who is online, who is speaking, the ping and the message count every second.
-fn voice_cli(a: &Args, host: bool) -> Result<()> {
-    let cfg = config::AppConfig::load();
-    stun::set_servers(cfg.stun_servers.clone());
-    let mic = if a.flag("--tone") {
-        voice::Mic::Tone
-    } else {
-        voice::Mic::Device
-    };
-    let name = a
-        .get("--name")
-        .unwrap_or(if host { "host-cli" } else { "voz-cli" });
-    let hosted = if host {
-        let mut com = community::Community::load();
-        if com.owner.is_empty() {
-            com.owner = community::uid(&cfg.auth);
-            com.save();
-        }
-        let h = voice_host::VoiceHost::start(
-            a.num("--port", voice_host::DEFAULT_PORT as u32)? as u16,
-            cfg.brokers.clone(),
-            Arc::new(std::sync::Mutex::new(com)),
-        )?;
-        println!(
-            "servidor aberto na porta UDP {}. Código:\n{}",
-            h.port,
-            h.code()
-        );
-        Some(h)
-    } else {
-        None
-    };
-    let code = match &hosted {
-        Some(h) => h.code(),
-        None => {
-            a.0.get(1)
-                .context("uso: voz <código> [--name N] [--tone] [--say TEXTO] [--send ARQUIVO] [--seconds N]")?
-                .clone()
-        }
-    };
-    let auth = if host {
-        cfg.auth.clone()
-    } else {
-        session::random_id(32)
-    };
-    let v = voice::Voice::join(
-        &code,
-        name,
-        &auth,
-        cfg.brokers,
-        hosted.as_ref().map(|h| h.local_addr()),
-        mic,
-        1.0,
-        Arc::new(|| {}),
-        None,
-    )?;
-    let mut say = a.get("--say").map(String::from);
-    let mut send = a.get("--send").map(std::path::PathBuf::from);
-    let mut in_voice = false;
-    let secs = a.num("--seconds", 0)?;
-    let t0 = Instant::now();
-    while secs == 0 || t0.elapsed().as_secs() < secs as u64 {
-        std::thread::sleep(Duration::from_secs(1));
-        let s = v.state();
-        if let voice::Phase::Ended(e) = &s.phase {
-            bail!("{e}");
-        }
-        if let Some(info) = &s.server {
-            if !in_voice {
-                in_voice = true;
-                v.set_voice(info.channels.iter().find(|c| c.voice).map(|c| c.id));
-            }
-            if let (Some(text), Some(ch)) = (&say, info.channels.iter().find(|c| !c.voice)) {
-                v.post(&voice::Dest::Ch(ch.id), text);
-                say = None;
-            }
-            if let (Some(path), Some(ch)) = (send.take(), info.channels.iter().find(|c| !c.voice)) {
-                v.send_file(voice::Dest::Ch(ch.id), path, "anexo de teste".into());
-            }
-        }
-        for f in s.msgs.iter().filter_map(|m| m.file.as_ref()) {
-            v.fetch(f);
-        }
-        for (id, p) in v.transfers() {
-            println!(
-                "  anexo {id} {} {} {:.0}% {}",
-                p.name,
-                if p.upload { "envio" } else { "download" },
-                p.done * 100.0,
-                p.error
-                    .clone()
-                    .or(p.path.map(|x| x.display().to_string()))
-                    .unwrap_or_default()
-            );
-        }
-        println!(
-            "{:4.0}s {:?} {} ping {:?} ms | eu {} | {} | {} msgs{}",
-            t0.elapsed().as_secs_f32(),
-            s.phase,
-            s.route,
-            s.ping_ms,
-            if s.me_speaking { "falando" } else { "quieto" },
-            s.members
-                .iter()
-                .map(|m| format!("{}{}", m.name, if m.speaking() { " (falando)" } else { "" }))
-                .collect::<Vec<_>>()
-                .join(", "),
-            s.msgs.len(),
-            s.msgs
-                .last()
-                .map(|m| format!(" | última: {}: {}", m.name, m.text))
-                .unwrap_or_default()
-        );
-    }
-    Ok(())
-}
-
 fn list() {
     println!("Monitores:");
     for (i, s) in capture::monitors().iter().enumerate() {
@@ -603,6 +583,21 @@ fn ctl_main(_args: &[String]) -> Result<()> {
     std::process::exit(1);
 }
 
+/// GUI-subsystem exe: reattach to the terminal for CLI output, unless stdout is already
+/// redirected (pipes/files) — attaching would hide them.
+fn attach_terminal() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::*;
+        let redirected = GetStdHandle(STD_OUTPUT_HANDLE)
+            .map(|h| !h.is_invalid() && !h.0.is_null())
+            .unwrap_or(false);
+        if !redirected {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let mut raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(i) = raw_args.iter().position(|a| a == "--wait-pid") {
@@ -614,13 +609,11 @@ fn main() -> Result<()> {
         }
     }
     let args = Args(raw_args);
-    if args.0.first().map(|s| s.as_str()) == Some("thumb") {
-        let Some(p) = args.0.get(1) else {
-            std::process::exit(2);
-        };
-        if thumb::run_helper(std::path::Path::new(p)).is_err() {
-            std::process::exit(1);
-        }
+    // `--license` prints the bundled MIT text (carried in the single-file exe) and exits,
+    // before any app initialization.
+    if args.flag("--license") {
+        attach_terminal();
+        print!("{}", include_str!("../LICENSE"));
         return Ok(());
     }
     if args.0.first().map(|s| s.as_str()) == Some("loadgen") {
@@ -649,7 +642,12 @@ fn main() -> Result<()> {
     }
     // `instscreen watch <link>` (or just a link): open the app on the matching tab.
     let first = args.0[0].as_str();
-    if first == "watch" || first.starts_with("http://") || first.starts_with("https://") {
+    if first == "watch"
+        || first.starts_with("http://")
+        || first.starts_with("https://")
+        || first.starts_with("instscreen://")
+        || first.starts_with('#')
+    {
         let link = if first == "watch" {
             args.0.get(1).cloned()
         } else {
@@ -662,18 +660,7 @@ fn main() -> Result<()> {
         return app::run(link);
     }
     init_com();
-    // GUI-subsystem exe: reattach to the terminal for CLI commands, unless our std handles are
-    // already redirected (pipes/files) — attaching would hide them.
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::System::Console::*;
-        let redirected = GetStdHandle(STD_OUTPUT_HANDLE)
-            .map(|h| !h.is_invalid() && !h.0.is_null())
-            .unwrap_or(false);
-        if !redirected {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-        }
-    }
+    attach_terminal();
     match args.0.first().map(|s| s.as_str()) {
         Some("bench") => bench(&args),
         Some("serve") => serve(&args),
@@ -703,8 +690,6 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("watch-test") => watch_test(&args),
-        Some("voz-host") => voice_cli(&args, true),
-        Some("voz") => voice_cli(&args, false),
         Some("list") => {
             list();
             Ok(())
@@ -712,11 +697,10 @@ fn main() -> Result<()> {
         Some("help") | Some("--help") | Some("-h") => {
             println!(
                 "instscreen [--gui] [<link>]\n\
-                 instscreen serve [--monitor N | --window TITULO] [--height 1080] [--fps 60] [--kbps 6000] [--port 8787] [--private] [--no-audio | --audio-system | --audio-app EXE] [--no-internet] [--seconds N]\n\
+                 instscreen serve [--monitor N | --window TITULO] [--webcam | --webcam-only] [--height 1080] [--fps 60] [--kbps 9000 em 1080p60] [--port 8787] [--private] [--no-audio | --audio-system | --audio-app EXE] [--no-internet] [--join LINK] [--seconds N]  (--webcam: primeira webcam junto da tela; --webcam-only: só webcam, sem áudio)\n\
                  instscreen watch <link> | watch-test <link> [--name NOME] [--seconds N]\n\
-                 instscreen voz-host [--port 51820] [--name N] [--tone] | voz <código> [--name N] [--say TEXTO] [--send ARQUIVO]\n\
                  instscreen bench [--seconds 30] [--out f.h264] [--stats-csv f.csv] | loadgen [--seconds 30]\n\
-                 instscreen list | upload-test | relay-test <link>"
+                 instscreen list | upload-test | relay-test <link> | --license"
             );
             Ok(())
         }

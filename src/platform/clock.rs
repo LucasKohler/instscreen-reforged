@@ -38,6 +38,15 @@ pub fn now_100ns() -> i64 {
     }
 }
 
+/// Seconds since the Unix epoch (0 if the system clock is before it). Shared by config,
+/// relay topics/timestamps and community message timestamps.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -48,5 +57,23 @@ mod tests {
         assert!(b > a);
         // 20 ms = 200_000 ticks; allow generous scheduler slack.
         assert!((150_000..5_000_000).contains(&(b - a)), "{}", b - a);
+    }
+
+    #[test]
+    fn now_secs_is_current_unix_time() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let got = super::now_secs();
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(got > 0);
+        assert!(
+            (before..=after).contains(&got),
+            "{before} <= {got} <= {after}"
+        );
     }
 }

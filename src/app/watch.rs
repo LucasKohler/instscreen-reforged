@@ -11,8 +11,19 @@ use std::time::{Duration, Instant};
 use super::theme::*;
 use super::widgets::*;
 use super::{App, Stream, Tab};
-use crate::viewer::{Phase, Watch};
-use crate::voice;
+use crate::viewer::{OriginTarget, Phase, TrackKind, Watch};
+
+/// Canonical `instscreen://sala/<room>#t=<token>` form of a pasted
+/// Internet link (the link discovered-origin watches reconnect
+/// through); `None` for LAN links and unparseable input.
+fn canonical_room_link(link: &str) -> Option<String> {
+    match crate::viewer::parse_link(link) {
+        Ok(crate::viewer::Link::Internet { room, token }) => {
+            Some(format!("instscreen://sala/{room}#t={token}"))
+        }
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WatchLayout {
@@ -125,6 +136,164 @@ fn grid_cell_rect(area: Rect, plan: GridPlan, n: usize, idx: usize, gap: f32) ->
     Rect::from_min_size(pos2(x, y), vec2(plan.cell_w, plan.cell_h))
 }
 
+fn fmt_latency(v: Option<Duration>) -> String {
+    v.map_or_else(|| "—".into(), |d| format!("{} ms", d.as_millis()))
+}
+
+/// One sender layer ask produced by [`sender_focus_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SenderFocusAsk {
+    /// Emphasize this origin/track pair: high for the track (which
+    /// also starts its click-to-high measurement) and low for the
+    /// origin's other track, under one fresh generation.
+    Focus(usize, TrackKind),
+    /// Lower this one track of an out-of-focus origin (or the
+    /// focused origin's non-emphasized track).
+    Low(usize, TrackKind),
+}
+
+/// The sender asks that leave exactly one origin/track pair —
+/// (`focus`, `focus_kind`) — at high and every other track at low,
+/// given each origin's currently desired layers
+/// (`desired[origin]` = [screen, webcam]). Deduped against that
+/// snapshot: a track already desired low asks nothing, so a sync
+/// after a focus switch only lowers the previously focused pair,
+/// and a newly discovered origin (desired unknown on both tracks)
+/// receives low on both — its webcam therefore stays at the low
+/// 360p30 layer instead of the sender's default high — while the
+/// still-focused pair asks nothing at all.
+fn sender_focus_plan(
+    focus: usize,
+    focus_kind: TrackKind,
+    desired: &[[Option<crate::media::encoder::Layer>; 2]],
+) -> Vec<SenderFocusAsk> {
+    use crate::media::encoder::Layer;
+    let mut asks = Vec::new();
+    let Some(focus_desired) = desired.get(focus) else {
+        return asks;
+    };
+    let focus_idx = match focus_kind {
+        TrackKind::Screen => 0,
+        TrackKind::Webcam => 1,
+    };
+    if focus_desired[focus_idx] != Some(Layer::High) {
+        asks.push(SenderFocusAsk::Focus(focus, focus_kind));
+    }
+    for (origin, layers) in desired.iter().enumerate() {
+        for (track_idx, kind) in [TrackKind::Screen, TrackKind::Webcam].iter().enumerate() {
+            if origin == focus && *kind == focus_kind {
+                continue;
+            }
+            if layers[track_idx] != Some(Layer::Low) {
+                asks.push(SenderFocusAsk::Low(origin, *kind));
+            }
+        }
+    }
+    asks
+}
+
+/// How a sync declares the visual focus to the shared decode
+/// budget. A plan carrying a new `Focus` ask declares it ONLY
+/// through `Watch::focus_track` (`ViaFocusTrack`): that single
+/// Watch operation swaps the budget key under the budget lock in
+/// the same critical section that unpauses the track and begins
+/// the click measurement/sender ask, so no plan computed in the
+/// window before the ask can apply to the new choice. A deduped
+/// plan (the focused pair is already the desired high — including
+/// while a budget restriction holds its effective layer low)
+/// declares the key alone (`KeyOnly`): publishing the key never
+/// enters a click, clears a restriction, or re-promotes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BudgetFocusPublish {
+    ViaFocusTrack,
+    KeyOnly,
+}
+
+fn budget_focus_publish(asks: &[SenderFocusAsk]) -> BudgetFocusPublish {
+    if asks
+        .iter()
+        .any(|ask| matches!(ask, SenderFocusAsk::Focus(_, _)))
+    {
+        BudgetFocusPublish::ViaFocusTrack
+    } else {
+        BudgetFocusPublish::KeyOnly
+    }
+}
+
+/// Split of the cells in Focus layout: the main cell, the optional
+/// automatic PiP inset, and the strip cells (main and PiP excluded,
+/// input order preserved).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FocusLayoutPlan {
+    main: (usize, TrackKind),
+    pip: Option<(usize, TrackKind)>,
+    strip: Vec<(usize, TrackKind)>,
+}
+
+/// Plans Focus layout over `cells`: main is the focused origin's
+/// emphasized cell (falling back to its screen cell, then its first
+/// cell, then the first cell overall — the historic pick). When
+/// the main cell is that origin's webcam and the same origin also
+/// has a screen cell, the screen becomes the automatic PiP inset
+/// over the webcam (spec: "Ampliar webcam"), whatever other
+/// origins are open; a webcam-only origin gets no PiP. The PiP
+/// cell leaves the strip (it is shown once, as the inset).
+fn focus_layout_plan(
+    cells: &[(usize, TrackKind)],
+    focus: usize,
+    focus_kind: TrackKind,
+) -> Option<FocusLayoutPlan> {
+    let main = if cells.contains(&(focus, focus_kind)) {
+        (focus, focus_kind)
+    } else if cells.contains(&(focus, TrackKind::Screen)) {
+        (focus, TrackKind::Screen)
+    } else {
+        cells
+            .iter()
+            .find(|&&(i, _)| i == focus)
+            .copied()
+            .or_else(|| cells.first().copied())?
+    };
+    let pip = (main.1 == TrackKind::Webcam && cells.contains(&(main.0, TrackKind::Screen)))
+        .then_some((main.0, TrackKind::Screen));
+    let strip = cells
+        .iter()
+        .copied()
+        .filter(|&cell| cell != main && Some(cell) != pip)
+        .collect();
+    Some(FocusLayoutPlan { main, pip, strip })
+}
+
+/// Rect of the automatic PiP inset over `main` (bottom-right,
+/// clear of the transport bar), shared by the single-origin and
+/// multi-origin focus layouts.
+fn pip_rect_over(main: Rect) -> Rect {
+    let pip_w = (main.width() * 0.24).clamp(160.0, 320.0);
+    let pip_h = pip_w * 9.0 / 16.0;
+    Rect::from_min_size(
+        pos2(main.right() - pip_w - 12.0, main.bottom() - pip_h - 72.0),
+        vec2(pip_w, pip_h),
+    )
+}
+
+/// Whether entering webcam-only focus (`cur_pair` just became
+/// the focused pair, `prev_pair` was focused before it) mutes the
+/// other origins by default: exactly the entry edge — re-clicking
+/// the already-focused webcam (e.g. after the user manually
+/// re-enabled an origin) never re-mutes. Pairs are identified by
+/// the origin's budget key, not its grid index: closing an origin
+/// before the focused one remaps indices while the focused pair
+/// stays the same entry, and closing the focused origin hands
+/// its index to a different origin — index identity would miss
+/// both edges, key identity names both correctly.
+fn webcam_only_mutes_others(
+    prev_pair: Option<&(String, TrackKind)>,
+    cur_pair: &(String, TrackKind),
+    screen_absent: bool,
+) -> bool {
+    cur_pair.1 == TrackKind::Webcam && screen_absent && prev_pair != Some(cur_pair)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CellMode {
     Single,
@@ -133,9 +302,44 @@ enum CellMode {
     Strip,
 }
 
+/// Interaction id of one cell (R1): the origin's link PLUS the
+/// track kind and mode — two cells of the same origin in the same
+/// mode (screen + webcam side by side in the grid, or main + PiP
+/// in Focus) must never share a hover/click/context-menu state.
+fn cell_interaction_id(
+    link: &str,
+    index: usize,
+    kind: TrackKind,
+    mode: CellMode,
+) -> (&'static str, &str, usize, &'static str, u8) {
+    ("stream-cell", link, index, kind.key(), mode as u8)
+}
+
+/// Effective-focus correction for a confirmed webcam-only origin
+/// (R1): when the initial/inherited emphasis is the screen but
+/// negotiation has CONFIRMED there is none (`screen_absent` is set
+/// only by the labelled-answer check or the connected-3 s fallback
+/// in the viewer — never by a track that merely has not produced a
+/// frame yet while negotiation is still in flight) and a webcam
+/// exists, the emphasized track becomes the webcam. Returns the
+/// corrected kind when a correction is due.
+fn webcam_only_focus_correction(
+    focus_kind: TrackKind,
+    screen_absent_confirmed: bool,
+    webcam_present: bool,
+) -> Option<TrackKind> {
+    (focus_kind == TrackKind::Screen && screen_absent_confirmed && webcam_present)
+        .then_some(TrackKind::Webcam)
+}
+
 enum StreamAction {
-    Focus(usize),
-    ToggleFocusLayout(usize),
+    /// Emphasize one track (screen/webcam) of origin `i`: asks the
+    /// sender for that track's high layer (the other drops to low).
+    FocusTrack(usize, TrackKind),
+    /// Enter/leave Focus layout emphasizing THIS cell's track
+    /// (R1): the kind is fixed before any sender sync, so the
+    /// layout swap never asks high for an intermediate track.
+    ToggleFocusLayout(usize, TrackKind),
     SetGrid,
     ToggleMute(usize),
     SetVolume(usize, f32),
@@ -188,7 +392,15 @@ impl App {
 
     pub(super) fn start_watch(&mut self, ctx: &egui::Context) -> bool {
         let link = self.watch_link.trim().to_string();
-        if let Some(i) = self.watches.iter().position(|s| s.link == link) {
+        let room_link = canonical_room_link(&link);
+        let existing = self.watches.iter().position(|s| {
+            s.link == link
+                || (s.room_link == link && s.target.as_ref().is_some_and(|t| t.owner))
+                || (room_link.is_some()
+                    && Some(&s.room_link) == room_link.as_ref()
+                    && s.target.is_none())
+        });
+        if let Some(i) = existing {
             if matches!(self.watches[i].watch.phase(), Phase::Ended { .. }) {
                 self.reconnect_stream(ctx, i);
             } else {
@@ -203,23 +415,32 @@ impl App {
         self.cfg.save();
         let c = ctx.clone();
         let initial_vol = self.effective_stream_vol(1.0, false);
-        match Watch::start(
+        match Watch::start_with_budget(
             &link,
             &name,
             self.cfg.brokers.clone(),
             initial_vol,
             Arc::new(move || c.request_repaint()),
+            None,
+            self.decode_budget.clone(),
         ) {
             Ok(watch) => {
-                let view = self.spare_views.pop().unwrap_or_default();
-                view.clear();
+                let views = self.spare_views.pop().unwrap_or_default();
+                for view in &views {
+                    view.clear();
+                }
                 self.watches.push(Stream {
+                    room_link: room_link.clone().unwrap_or_else(|| link.clone()),
                     link,
+                    target: None,
                     watch,
-                    view,
+                    views,
                     volume: 1.0,
                     muted: false,
+                    focus_kind: TrackKind::Screen,
+                    prev_kind: TrackKind::Screen,
                 });
+                self.ensure_discovery(room_link);
                 self.set_focus(self.watches.len() - 1);
                 self.adding = false;
                 self.add_error = None;
@@ -238,31 +459,154 @@ impl App {
         }
     }
 
+    /// Starts room presence discovery once (2.2) for the room of a
+    /// pasted Internet link: live origins found there open as
+    /// watches by `sync_discovered`. A LAN link has no room to
+    /// discover, and a second link keeps the first discovery (the
+    /// room the user is watching).
+    fn ensure_discovery(&mut self, room_link: Option<String>) {
+        if self.discovery.is_some() {
+            return;
+        }
+        let Some(link) = room_link else { return };
+        let Some(crate::viewer::Link::Internet { token, .. }) =
+            crate::viewer::parse_link(&link).ok()
+        else {
+            return;
+        };
+        self.discovery = Some(crate::relay::OriginDiscovery::start(
+            &self.cfg.brokers,
+            &token,
+        ));
+        self.discovery_link = Some(link);
+    }
+
+    /// Opens one watch per newly-live discovered origin (2.2),
+    /// grouped by transmitter: the owner once (even across epochs)
+    /// and each joiner identity once, deduplicated across brokers
+    /// by the registry. Discovered origins start muted (their Opus
+    /// is manually enableable per screen; the manually opened
+    /// owner watch keeps the default audible focus). Presence
+    /// grants no media: each watch is a direct offer the origin
+    /// may still refuse.
+    fn sync_discovered(&mut self, ctx: &egui::Context) {
+        let Some(disc) = &self.discovery else { return };
+        ctx.request_repaint_after(Duration::from_secs(2));
+        let now = crate::platform::clock::now_secs();
+        let live = disc.registry.lock().unwrap().live_origins(now);
+        let Some(room_link) = self.discovery_link.clone() else {
+            return;
+        };
+        let mut added_at: Vec<usize> = Vec::new();
+        for origin in live {
+            let already = self.watches.iter().any(|s| {
+                match s.watch.target() {
+                    Some(t) => {
+                        t.owner == origin.owner && (t.owner || t.identity == origin.identity)
+                    }
+                    // A manually pasted owner link already watches the owner.
+                    None => origin.owner,
+                }
+            });
+            if already {
+                continue;
+            }
+            let target = OriginTarget {
+                identity: origin.identity.clone(),
+                owner: origin.owner,
+            };
+            let muted = !self.watches.is_empty();
+            let effective = self.effective_stream_vol(1.0, muted);
+            let name = self.viewer_display_name();
+            let c = ctx.clone();
+            match Watch::start_with_budget(
+                &room_link,
+                &name,
+                self.cfg.brokers.clone(),
+                effective,
+                Arc::new(move || c.request_repaint()),
+                Some(target.clone()),
+                self.decode_budget.clone(),
+            ) {
+                Ok(watch) => {
+                    let views = self.spare_views.pop().unwrap_or_default();
+                    for view in &views {
+                        view.clear();
+                    }
+                    self.watches.push(Stream {
+                        link: origin.key.clone(),
+                        room_link: room_link.clone(),
+                        target: Some(target),
+                        watch,
+                        views,
+                        volume: 1.0,
+                        muted,
+                        focus_kind: TrackKind::Screen,
+                        prev_kind: TrackKind::Screen,
+                    });
+                    added_at.push(self.watches.len() - 1);
+                }
+                Err(e) => self.error = Some(format!("{e:#}")),
+            }
+        }
+        for idx in added_at {
+            if idx == self.focus {
+                self.sync_sender_focus();
+            } else if let Some(s) = self.watches.get(idx) {
+                // A fresh origin has no desired layers yet: entering
+                // low on both tracks (stored pre-session and
+                // re-offered on sink registration) keeps a discovered
+                // webcam at the low 360p30 layer instead of the
+                // sender's default high, without touching the
+                // focused pair's current asks.
+                s.watch.set_low_layer(TrackKind::Screen);
+                s.watch.set_low_layer(TrackKind::Webcam);
+            }
+        }
+    }
+
     /// Reconnects stream `i` in place, keeping its grid position and per-stream audio settings.
     fn reconnect_stream(&mut self, ctx: &egui::Context, i: usize) {
-        let Some((link, vol, muted)) = self
+        let Some((link, target, vol, muted)) = self
             .watches
             .get(i)
-            .map(|s| (s.link.clone(), s.volume, s.muted))
+            .map(|s| (s.room_link.clone(), s.target.clone(), s.volume, s.muted))
         else {
             return;
         };
         let name = self.viewer_display_name();
         let c = ctx.clone();
         let effective = self.effective_stream_vol(vol, muted);
-        match Watch::start(
+        match Watch::start_with_budget(
             &link,
             &name,
             self.cfg.brokers.clone(),
             effective,
             Arc::new(move || c.request_repaint()),
+            target,
+            self.decode_budget.clone(),
         ) {
             Ok(watch) => {
                 if let Some(s) = self.watches.get_mut(i) {
+                    // Replacing the watch drops the old one (its
+                    // decode-budget accounts leave with it, R1);
+                    // both track views drop their last frames.
                     s.watch = watch;
-                    s.view.clear();
+                    for view in &s.views {
+                        view.clear();
+                    }
                 }
                 self.error = None;
+                // The fresh watch has no desired layers: re-enter
+                // its asks — high stored when it is the focused
+                // origin, low on both tracks otherwise (without
+                // disturbing the focused pair's current asks).
+                if i == self.focus {
+                    self.sync_sender_focus();
+                } else if let Some(s) = self.watches.get(i) {
+                    s.watch.set_low_layer(TrackKind::Screen);
+                    s.watch.set_low_layer(TrackKind::Webcam);
+                }
             }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
@@ -270,7 +614,165 @@ impl App {
 
     /// Marks stream `i` as the focused stream without muting the other open screens.
     pub(super) fn set_focus(&mut self, i: usize) {
+        // Capture the really-focused pair BEFORE the index moves:
+        // the sync below can then only mute on a genuine entry
+        // edge (including into an origin whose webcam-only
+        // correction already landed while it was unfocused),
+        // never on a redundant re-focus of the same pair.
+        let prev_pair = self.focused_pair();
+        self.set_focus_from(i, prev_pair);
+    }
+
+    /// `set_focus` with the focused pair captured before the move
+    /// (by `close_stream`, where removal remaps indices before
+    /// the focus index is rewritten).
+    fn set_focus_from(&mut self, i: usize, prev_pair: Option<(String, TrackKind)>) {
         self.focus = i.min(self.watches.len().saturating_sub(1));
+        self.sync_sender_focus();
+        self.mute_others_on_webcam_only_entry(prev_pair);
+    }
+
+    /// Asks the focused origin's emphasized track for its high layer
+    /// (2.2) when it is not already the desired one — explicit viewer
+    /// intent on the sender, so no promotion proof is needed. The
+    /// low layer keeps showing until the first high frame decodes.
+    /// Every other track of every origin is asked for low (per
+    /// track), deduplicated against its desired layer, so exactly
+    /// the current origin/track pair is high: the previously
+    /// focused origin drops from high instead of staying there.
+    /// True when any origin's confirmed webcam-only state still
+    /// awaits its effective-focus correction (R1): the async
+    /// negotiation confirmation landed on the viewer thread while
+    /// the UI still emphasizes the absent screen.
+    fn webcam_only_correction_pending(&self) -> bool {
+        self.watches.iter().any(|s| {
+            webcam_only_focus_correction(
+                s.focus_kind,
+                s.watch.screen_absent(),
+                s.watch.track_present(TrackKind::Webcam),
+            )
+            .is_some()
+        })
+    }
+
+    /// Applies pending webcam-only corrections and re-syncs the
+    /// sender asks (R1): called from the render loops so a
+    /// confirmation arriving mid-session (single-origin player or
+    /// one origin among many) asks high for the webcam on the next
+    /// frame, with no PiP (there is no screen cell) and the
+    /// entry-edge mute of the other origins.
+    fn reconcile_webcam_only_focus(&mut self) {
+        if self.webcam_only_correction_pending() {
+            self.sync_sender_focus();
+        }
+    }
+
+    fn sync_sender_focus(&mut self) {
+        let Some(_) = self.watches.get(self.focus) else {
+            return;
+        };
+        // R1: correct an emphasized-but-absent screen to the webcam
+        // BEFORE planning the asks, on every sync path (initial
+        // focus, inherited emphasis on reconnect, focus moving by
+        // close). Only a confirmed absence corrects — negotiation
+        // still in flight (`screen_absent == false`) keeps the
+        // screen emphasis untouched. When the correction lands on
+        // the focused origin, this sync is the entry edge: the
+        // other origins start muted (manually re-enableable).
+        // Identity (budget key + kind) of the pair focused at
+        // sync entry, before any correction below: the entry-edge
+        // comparison for the mute, stable across a close-remap.
+        let prev_pair = self.focused_pair();
+        let mut corrected_focused = false;
+        for (i, s) in self.watches.iter_mut().enumerate() {
+            if let Some(kind) = webcam_only_focus_correction(
+                s.focus_kind,
+                s.watch.screen_absent(),
+                s.watch.track_present(TrackKind::Webcam),
+            ) {
+                s.prev_kind = s.focus_kind;
+                s.focus_kind = kind;
+                if i == self.focus {
+                    corrected_focused = true;
+                }
+            }
+        }
+        let focus_kind = self.watches[self.focus].focus_kind;
+        // Plan FIRST, publish second: on the new-ask path the
+        // budget key is never pre-published before `focus_track`
+        // — that Watch operation swaps the key under the budget
+        // lock together with the unpause and the click
+        // measurement/sender ask, so no plan computed in the
+        // window before the ask can apply to the new choice. The
+        // deduped path declares the key alone (see
+        // `budget_focus_publish`): it is explicit and independent
+        // of the sender layers (its reduction lowers only the
+        // effective layer, never this selection or the
+        // preference), and it touches neither the restriction
+        // nor the measurement — no click is invented.
+        let desired: Vec<[Option<crate::media::encoder::Layer>; 2]> = self
+            .watches
+            .iter()
+            .map(|s| {
+                [
+                    s.watch.desired_layer(TrackKind::Screen),
+                    s.watch.desired_layer(TrackKind::Webcam),
+                ]
+            })
+            .collect();
+        let asks = sender_focus_plan(self.focus, focus_kind, &desired);
+        if budget_focus_publish(&asks) == BudgetFocusPublish::KeyOnly {
+            self.decode_budget.set_focus_key(Some(
+                self.watches[self.focus].watch.budget_track_key(focus_kind),
+            ));
+        }
+        for ask in asks {
+            match ask {
+                SenderFocusAsk::Focus(i, kind) => {
+                    self.watches[i].watch.focus_track(kind);
+                }
+                SenderFocusAsk::Low(i, kind) => {
+                    self.watches[i].watch.set_low_layer(kind);
+                }
+            }
+        }
+        if corrected_focused {
+            self.mute_others_on_webcam_only_entry(prev_pair);
+        }
+    }
+
+    /// The currently focused origin/track pair, if any, by
+    /// identity: the origin's budget track key for its emphasized
+    /// kind (unique per watch) plus that kind. Stable while grid
+    /// indices remap around a close; a different origin taking
+    /// the same index carries a different key.
+    fn focused_pair(&self) -> Option<(String, TrackKind)> {
+        self.watches
+            .get(self.focus)
+            .map(|s| (s.watch.budget_track_key(s.focus_kind), s.focus_kind))
+    }
+
+    /// Mutes the other origins on entry into a webcam-only focus
+    /// (its origin has no screen track — no automatic PiP there):
+    /// they start muted, each manually re-enableable from its cell.
+    /// Edge-triggered on the focused pair, so a manual re-enable
+    /// is never overridden by a later render or re-click.
+    fn mute_others_on_webcam_only_entry(&mut self, prev_pair: Option<(String, TrackKind)>) {
+        let Some(cur_pair) = self.focused_pair() else {
+            return;
+        };
+        let Some(focused) = self.watches.get(self.focus) else {
+            return;
+        };
+        if !webcam_only_mutes_others(prev_pair.as_ref(), &cur_pair, focused.watch.screen_absent()) {
+            return;
+        }
+        for (j, o) in self.watches.iter_mut().enumerate() {
+            if j != self.focus {
+                o.muted = true;
+            }
+        }
+        self.sync_watch_volumes();
     }
 
     fn solo_stream(&mut self, i: usize) {
@@ -295,22 +797,30 @@ impl App {
         if i >= self.watches.len() {
             return;
         }
+        // The pair focused BEFORE removal, by identity: closing
+        // the focused origin hands focus to its successor (a real
+        // entry edge, even when the successor was already
+        // webcam-corrected and lands on the same index), while
+        // closing any other origin remaps indices but keeps the
+        // same focused pair (no edge, manual unmute preserved).
+        let prev_pair = self.focused_pair();
         let s = self.watches.remove(i);
-        s.view.clear();
-        self.spare_views.push(s.view);
+        for view in &s.views {
+            view.clear();
+        }
+        self.spare_views.push(s.views);
         let f = if self.focus > i {
             self.focus - 1
         } else {
             self.focus
         };
-        self.set_focus(f);
+        self.set_focus_from(f, prev_pair);
         if self.watches.len() <= 1 {
             self.watch_layout = WatchLayout::Grid;
         }
         if self.watches.is_empty() {
             self.adding = false;
             self.add_error = None;
-            self.stage = false;
             if self.fullscreen {
                 self.fullscreen = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -330,16 +840,21 @@ impl App {
 
     /// Leaves EVERY watched stream (used when hiding to tray, quitting, or "Parar todas").
     pub(super) fn stop_all_watches(&mut self, ctx: &egui::Context) {
+        if let Some(disc) = self.discovery.take() {
+            disc.stop();
+        }
+        self.discovery_link = None;
         while !self.watches.is_empty() {
             let s = self.watches.remove(0);
-            s.view.clear();
-            self.spare_views.push(s.view);
+            for view in &s.views {
+                view.clear();
+            }
+            self.spare_views.push(s.views);
         }
         self.focus = 0;
         self.watch_layout = WatchLayout::Grid;
         self.adding = false;
         self.add_error = None;
-        self.stage = false;
         if self.fullscreen {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -349,17 +864,15 @@ impl App {
         }
     }
 
-    /// Name of who shares `link` in the server, if we know.
+    /// Label for a stream that is one of our own shares, if it is.
     pub(super) fn stream_name(&self, link: &str) -> Option<String> {
-        let v = self.voice.as_ref()?;
-        let st = v.state();
-        for m in &st.members {
-            if let Some(pos) = m.streams.iter().position(|s| s.0 == link) {
-                return Some(if m.streams.len() > 1 {
-                    format!("{} · Tela {}", m.name, pos + 1)
-                } else {
-                    m.name.clone()
-                });
+        // A discovered owner watch keys on the grouped owner slot.
+        if link == crate::relay::OWNER_ORIGIN_KEY && !self.sessions.is_empty() {
+            return Some("Sua tela 1".to_string());
+        }
+        for (k, s) in self.sessions.iter().enumerate() {
+            if s.internet_link.as_deref() == Some(link) || s.lan_links.iter().any(|l| l == link) {
+                return Some(format!("Sua tela {}", k + 1));
             }
         }
         None
@@ -367,37 +880,13 @@ impl App {
 
     /// Always-available display label for watched stream `idx`.
     pub(super) fn stream_label(&self, link: &str, idx: usize) -> String {
-        if let Some(n) = self.stream_name(link) {
-            return n;
-        }
-        for (k, s) in self.sessions.iter().enumerate() {
-            if s.internet_link.as_deref() == Some(link) || s.lan_links.iter().any(|l| l == link) {
-                return format!("Sua tela {}", k + 1);
-            }
-        }
-        format!("Tela {}", idx + 1)
-    }
-
-    /// All currently live streams from non-blocked members in the server: `(label, link, viewers)`.
-    pub(super) fn server_live_streams(&self, st: &voice::State) -> Vec<(String, String, u32)> {
-        let mut out = Vec::new();
-        for m in &st.members {
-            if st.rel.bl.contains(&m.uid) {
-                continue;
-            }
-            for (k, (link, viewers)) in m.streams.iter().enumerate() {
-                let label = if m.streams.len() > 1 {
-                    format!("{} · Tela {}", m.name, k + 1)
-                } else {
-                    m.name.clone()
-                };
-                out.push((label, link.clone(), *viewers));
-            }
-        }
-        out
+        self.stream_name(link)
+            .unwrap_or_else(|| format!("Tela {}", idx + 1))
     }
 
     pub(super) fn watch_page(&mut self, ui: &mut egui::Ui) {
+        self.sync_discovered(ui.ctx());
+        self.reconcile_webcam_only_focus();
         if self.watches.len() >= 2 {
             return; // multi-screen player takes the whole area (see ui())
         }
@@ -412,6 +901,23 @@ impl App {
         let top = area.top() + ((area.height() - 56.0 - h) / 2.0).max(0.0);
         let mon = Rect::from_min_size(pos2(area.center().x - w / 2.0, top), vec2(w, h));
         screen(ui, mon, Stroke::new(1.0, line()));
+        // Waiting/reconnecting after a drop: keep the last picture under the
+        // spinner + Cancelar overlay instead of going black.
+        if matches!(phase, Some(Phase::Connecting(_)))
+            && let Some(s) = self.focused()
+        {
+            let st = s.watch.stats.lock().unwrap().clone();
+            if st.w > 0 {
+                let inner = mon.shrink(1.0);
+                s.view_for(s.focus_kind).paint(
+                    ui,
+                    crate::video::fit(inner, st.w, st.h),
+                    s.watch.track(s.focus_kind).frame.clone(),
+                );
+                ui.painter()
+                    .rect_filled(inner, 6, Color32::from_black_alpha(110));
+            }
+        }
         let form_w = (w - 64.0).min(560.0);
         let connecting = matches!(phase, Some(Phase::Connecting(_)));
         let est = if connecting { 170.0 } else { 250.0 };
@@ -458,7 +964,7 @@ impl App {
                 }
                 ui.label(dt("Cole o link do seu amigo", 26.0));
                 ui.add_space(-6.0);
-                ui.label(muted("É o mesmo link que abre no navegador.", 14.0));
+                ui.label(muted("Cole o convite de quem está transmitindo.", 14.0));
                 ui.add_space(4.0);
                 let ready = !self.watch_link.trim().is_empty();
                 let label = if matches!(phase, Some(Phase::Ended { .. })) {
@@ -470,7 +976,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.watch_link)
-                            .hint_text("https://…/#s=…&t=…")
+                            .hint_text("instscreen://sala/…#t=…")
                             .font(egui::TextStyle::Monospace)
                             .desired_width(ui.available_width() - 160.0)
                             .margin(vec2(12.0, 13.0)),
@@ -518,31 +1024,42 @@ impl App {
         );
     }
 
-    pub(super) fn watch_stream(&mut self, ctx: &egui::Context, link: String) {
-        // Already watching this screen: reconnect if ended, otherwise just bring the stage up.
-        if let Some(i) = self.watches.iter().position(|s| s.link == link) {
-            if matches!(self.watches[i].watch.phase(), Phase::Ended { .. }) {
-                self.reconnect_stream(ctx, i);
-            }
-            self.set_focus(i);
-            self.stage = true;
-            self.stage_mine = None;
-            return;
-        }
-        self.watch_link = link;
-        if self.start_watch(ctx) {
-            self.stage = true; // shown inside the server, alongside any other open screens
-            self.stage_mine = None;
-        }
-    }
-
     /// Full-bleed video (single screen) or simultaneous multi-screen view (Grid / Focus),
     /// with per-screen audio/close controls and an auto-hiding transport bar.
     pub(super) fn player(&mut self, ui: &mut egui::Ui) {
+        self.sync_discovered(ui.ctx());
+        // R1: a negotiation confirmation that landed since the last
+        // frame (webcam-only origin, initial or inherited screen
+        // emphasis) corrects the effective focus before any cell
+        // is laid out — in single-origin and multi-origin views.
+        self.reconcile_webcam_only_focus();
         let count = self.watches.len();
         if count == 0 {
             return;
         }
+        // Room cells (2.2): one screen cell per origin — hidden once
+        // the origin demonstrably has no screen track — plus a
+        // webcam cell for every origin actually producing one. A
+        // legacy/screen-only origin contributes just its screen.
+        let cells: Vec<(usize, TrackKind)> = self
+            .watches
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| {
+                let mut v = Vec::new();
+                if !s.watch.screen_absent() {
+                    v.push((i, TrackKind::Screen));
+                }
+                if s.watch.track_present(TrackKind::Webcam) {
+                    v.push((i, TrackKind::Webcam));
+                }
+                if v.is_empty() {
+                    v.push((i, s.focus_kind));
+                }
+                v
+            })
+            .collect();
+        let cell_count = cells.len();
         if self.focus >= count {
             self.focus = count - 1;
         }
@@ -577,10 +1094,52 @@ impl App {
         let mut actions: Vec<StreamAction> = Vec::new();
         let mut dbl_fs = false;
 
-        if count == 1 {
+        if self.watches.len() == 1 && cell_count >= 2 {
+            // One origin sending screen + webcam: the emphasized
+            // track fills the player and the other sits in a PiP
+            // inset (webcam over its own screen). Clicking the PiP
+            // swaps the emphasis — the previous focus is remembered
+            // and one click on the emphasized webcam returns to it.
+            let main_kind = if cells
+                .iter()
+                .any(|&(i, k)| i == 0 && k == self.watches[0].focus_kind)
+            {
+                self.watches[0].focus_kind
+            } else {
+                cells[0].1
+            };
+            let pip_kind = cells
+                .iter()
+                .find(|&&(i, k)| i == 0 && k != main_kind)
+                .map(|&(_, k)| k)
+                .unwrap_or(main_kind);
             self.stream_cell(
                 ui,
                 0,
+                main_kind,
+                full,
+                show_ui,
+                CellMode::Single,
+                &mut actions,
+                &mut dbl_fs,
+            );
+            let pip_rect = pip_rect_over(full);
+            self.stream_cell(
+                ui,
+                0,
+                pip_kind,
+                pip_rect,
+                show_ui,
+                CellMode::Strip,
+                &mut actions,
+                &mut dbl_fs,
+            );
+        } else if cell_count == 1 {
+            let (i, kind) = cells[0];
+            self.stream_cell(
+                ui,
+                i,
+                kind,
                 full,
                 show_ui,
                 CellMode::Single,
@@ -588,10 +1147,11 @@ impl App {
                 &mut dbl_fs,
             );
         } else if self.watch_layout == WatchLayout::Grid {
+            let cells = &cells;
             const PAD: f32 = 8.0;
             const GAP: f32 = 8.0;
             let grid_area = full.shrink(PAD);
-            let plan = compute_grid(count, grid_area.width(), grid_area.height(), GAP);
+            let plan = compute_grid(cell_count, grid_area.width(), grid_area.height(), GAP);
             if plan.scrollable {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(grid_area), |ui| {
                     egui::ScrollArea::vertical()
@@ -599,14 +1159,16 @@ impl App {
                         .auto_shrink(false)
                         .show(ui, |ui| {
                             let inner_w = ui.available_width().max(120.0);
-                            let inner_plan = compute_grid(count, inner_w, grid_area.height(), GAP);
+                            let inner_plan =
+                                compute_grid(cell_count, inner_w, grid_area.height(), GAP);
                             let total_h = inner_plan.rows as f32 * inner_plan.cell_h
                                 + (inner_plan.rows.saturating_sub(1)) as f32 * GAP
                                 + 64.0;
                             let (content, _) =
                                 ui.allocate_exact_size(vec2(inner_w, total_h), Sense::hover());
-                            for i in 0..count {
-                                let cell = grid_cell_rect(content, inner_plan, count, i, GAP);
+                            for (idx, &(i, kind)) in cells.iter().enumerate() {
+                                let cell =
+                                    grid_cell_rect(content, inner_plan, cell_count, idx, GAP);
                                 if cell.bottom() < ui.clip_rect().top()
                                     || cell.top() > ui.clip_rect().bottom()
                                 {
@@ -615,6 +1177,7 @@ impl App {
                                 self.stream_cell(
                                     ui,
                                     i,
+                                    kind,
                                     cell,
                                     show_ui,
                                     CellMode::Grid,
@@ -625,11 +1188,12 @@ impl App {
                         });
                 });
             } else {
-                for i in 0..count {
-                    let cell = grid_cell_rect(grid_area, plan, count, i, GAP);
+                for (idx, &(i, kind)) in cells.iter().enumerate() {
+                    let cell = grid_cell_rect(grid_area, plan, cell_count, idx, GAP);
                     self.stream_cell(
                         ui,
                         i,
+                        kind,
                         cell,
                         show_ui,
                         CellMode::Grid,
@@ -639,7 +1203,18 @@ impl App {
                 }
             }
         } else {
-            // Focus mode: main focused stream + clean non-overlapping scrollable strip of all other screens.
+            // Focus mode: main is the focused origin's emphasized
+            // cell; the strip holds every other cell (other origins
+            // and this origin's non-emphasized track) — except that
+            // an enlarged webcam puts its own origin's screen in
+            // the automatic PiP inset instead of the strip.
+            let layout = focus_layout_plan(&cells, self.focus, self.watches[self.focus].focus_kind)
+                .unwrap_or(FocusLayoutPlan {
+                    main: (self.focus, self.watches[self.focus].focus_kind),
+                    pip: None,
+                    strip: Vec::new(),
+                });
+            let main_cell = layout.main;
             if full.width() >= 760.0 {
                 let strip_w = (full.width() * 0.22).clamp(184.0, 248.0);
                 let main_rect =
@@ -648,13 +1223,26 @@ impl App {
                     Rect::from_min_max(pos2(full.right() - strip_w, full.top()), full.max);
                 self.stream_cell(
                     ui,
-                    self.focus,
+                    main_cell.0,
+                    main_cell.1,
                     main_rect,
                     show_ui,
                     CellMode::FocusMain,
                     &mut actions,
                     &mut dbl_fs,
                 );
+                if let Some((pi, pk)) = layout.pip {
+                    self.stream_cell(
+                        ui,
+                        pi,
+                        pk,
+                        pip_rect_over(main_rect),
+                        show_ui,
+                        CellMode::Strip,
+                        &mut actions,
+                        &mut dbl_fs,
+                    );
+                }
                 ui.painter().rect_filled(strip_rect, 0, bg());
                 ui.painter().vline(
                     strip_rect.left() - 0.5,
@@ -670,15 +1258,13 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 8.0;
                             let tw = ui.available_width().max(120.0);
                             let th = (tw * 9.0 / 16.0).max(76.0);
-                            for i in 0..count {
-                                if i == self.focus {
-                                    continue;
-                                }
+                            for &(i, kind) in &layout.strip {
                                 let (tile_rect, _) =
                                     ui.allocate_exact_size(vec2(tw, th), Sense::hover());
                                 self.stream_cell(
                                     ui,
                                     i,
+                                    kind,
                                     tile_rect,
                                     show_ui,
                                     CellMode::Strip,
@@ -711,15 +1297,13 @@ impl App {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 let th = inner.height().max(64.0);
                                 let tw = (th * 16.0 / 9.0).clamp(116.0, 180.0);
-                                for i in 0..count {
-                                    if i == self.focus {
-                                        continue;
-                                    }
+                                for &(i, kind) in &layout.strip {
                                     let (tile_rect, _) =
                                         ui.allocate_exact_size(vec2(tw, th), Sense::hover());
                                     self.stream_cell(
                                         ui,
                                         i,
+                                        kind,
                                         tile_rect,
                                         show_ui,
                                         CellMode::Strip,
@@ -732,13 +1316,26 @@ impl App {
                 });
                 self.stream_cell(
                     ui,
-                    self.focus,
+                    main_cell.0,
+                    main_cell.1,
                     main_rect,
                     show_ui,
                     CellMode::FocusMain,
                     &mut actions,
                     &mut dbl_fs,
                 );
+                if let Some((pi, pk)) = layout.pip {
+                    self.stream_cell(
+                        ui,
+                        pi,
+                        pk,
+                        pip_rect_over(main_rect),
+                        show_ui,
+                        CellMode::Strip,
+                        &mut actions,
+                        &mut dbl_fs,
+                    );
+                }
             }
         }
 
@@ -963,14 +1560,52 @@ impl App {
         let mut reconnect_idx: Option<usize> = None;
         for a in actions {
             match a {
-                StreamAction::Focus(i) => self.set_focus(i),
-                StreamAction::ToggleFocusLayout(i) => {
-                    self.set_focus(i);
+                StreamAction::FocusTrack(i, kind) => {
+                    let prev_pair = self.focused_pair();
+                    let Some(s) = self.watches.get_mut(i) else {
+                        continue;
+                    };
+                    if s.focus_kind != kind {
+                        s.prev_kind = s.focus_kind;
+                        s.focus_kind = kind;
+                    }
+                    self.focus = i;
+                    // Update-then-sync: the sync asks high only for
+                    // the clicked track (starting that track's
+                    // measurement) — never for the intermediate track
+                    // it replaces, which the same sync drops to low.
+                    self.sync_sender_focus();
+                    // An isolated webcam has no Opus of its own: on
+                    // entry into its focus the other origins' audio
+                    // starts muted (each can be re-enabled manually).
+                    self.mute_others_on_webcam_only_entry(prev_pair);
+                }
+                StreamAction::ToggleFocusLayout(i, kind) => {
+                    // R1: the clicked CELL's track is emphasized
+                    // before the single sender sync — never the
+                    // origin's previous emphasis (the intermediate
+                    // ask the old origin-only action sent). A webcam
+                    // cell therefore asks high for the webcam at
+                    // once: with its own screen it lands in Focus
+                    // as main + automatic PiP; isolated, it fills
+                    // Focus alone (no PiP) and mutes the others on
+                    // entry.
+                    let prev_pair = self.focused_pair();
+                    let Some(s) = self.watches.get_mut(i) else {
+                        continue;
+                    };
+                    if s.focus_kind != kind {
+                        s.prev_kind = s.focus_kind;
+                        s.focus_kind = kind;
+                    }
+                    self.focus = i;
                     self.watch_layout = if self.watch_layout == WatchLayout::Grid {
                         WatchLayout::Focus
                     } else {
                         WatchLayout::Grid
                     };
+                    self.sync_sender_focus();
+                    self.mute_others_on_webcam_only_entry(prev_pair);
                 }
                 StreamAction::SetGrid => self.watch_layout = WatchLayout::Grid,
                 StreamAction::ToggleMute(i) => {
@@ -1001,12 +1636,14 @@ impl App {
         }
     }
 
-    /// Renders a single watched stream inside `rect` (used by Single, Grid, FocusMain, and Strip).
+    /// Renders one cell (an origin's screen or webcam track) inside
+    /// `rect` (used by Single, Grid, FocusMain, and Strip).
     #[allow(clippy::too_many_arguments)]
     fn stream_cell(
         &self,
         ui: &mut egui::Ui,
         i: usize,
+        kind: TrackKind,
         rect: Rect,
         show_ui: bool,
         mode: CellMode,
@@ -1018,12 +1655,36 @@ impl App {
         };
         let count = self.watches.len();
         let phase = s.watch.phase();
-        let st = s.watch.stats.lock().unwrap().clone();
+        // Per-track stats, with the aggregate route/latency/budget
+        // fields the watch mirrors onto its aggregate snapshot.
+        let agg = s.watch.stats.lock().unwrap().clone();
+        let mut st = s.watch.track(kind).stats.lock().unwrap().clone();
+        st.route = agg.route.clone();
+        st.rtt_ms = agg.rtt_ms;
+        st.entry_latency = agg.entry_latency;
+        st.resume_latency = agg.resume_latency;
+        st.decode_budget_level = agg.decode_budget_level.clone();
+        st.decode_total_ms_per_sec = agg.decode_total_ms_per_sec;
+        let track_paused = s.watch.track(kind).paused();
+        let (focus_immediate, focus_limited) = s.watch.focus_latencies(kind);
+        let focus_wait_label = match s.watch.focus_pending_wait(kind) {
+            Some(Some(crate::stats::FocusWait::Immediate)) => "imediato",
+            Some(Some(crate::stats::FocusWait::Limited)) => "limitador",
+            Some(None) => "a confirmar",
+            None => "—",
+        };
         let label = self.stream_label(&s.link, i);
+        let label = if kind == TrackKind::Webcam {
+            format!("{label} · webcam")
+        } else {
+            label
+        };
         let is_muted = s.muted;
         let vol = s.volume;
-        let view = s.view.clone();
-        let frame_slot = s.watch.frame.clone();
+        // R1: paint through THIS track's own view (independent GL
+        // textures/state per origin/track pair).
+        let view = s.view_for(kind).clone();
+        let frame_slot = s.watch.track(kind).frame.clone();
         let any_muted = self.watches.iter().any(|w| w.muted);
 
         let framed = matches!(mode, CellMode::Grid | CellMode::Strip);
@@ -1037,14 +1698,19 @@ impl App {
         // Base click/double-click & context menu sensor FIRST so overlay controls on top take priority.
         let resp = ui.interact(
             rect,
-            ui.scope_id().with(("stream-cell", &s.link, mode as u8)),
+            ui.scope_id()
+                .with(cell_interaction_id(&s.link, i, kind, mode)),
             Sense::click(),
         );
         let hovered = ui.rect_contains_pointer(rect);
 
-        if phase == Phase::Live {
+        if phase == Phase::Live || (matches!(phase, Phase::Connecting(_)) && st.w > 0) {
             let inner = if framed { rect.shrink(1.0) } else { rect };
             view.paint(ui, crate::video::fit(inner, st.w, st.h), frame_slot);
+            if phase != Phase::Live {
+                ui.painter()
+                    .rect_filled(inner, rounding, Color32::from_black_alpha(110));
+            }
         }
 
         // State overlays (connecting, ended, waiting for first frame, GL error).
@@ -1071,6 +1737,12 @@ impl App {
                             )
                             .truncate(),
                         );
+                        if !compact {
+                            ui.add_space(8.0);
+                            if ghost(ui, "Cancelar", 30.0).clicked() {
+                                actions.push(StreamAction::Close(i));
+                            }
+                        }
                     });
                 });
             }
@@ -1224,13 +1896,23 @@ impl App {
                         .show(&mut top, |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{}×{} · {:.0} fps\n{:.1} Mbps · H.264\nrtt {} · travadas {}",
+                                    "{}×{} · {:.0} fps\n{:.1} Mbps · H.264\nrtt {} · travadas {}\nprimeira imagem {} · retomada {}\nfoco {} · decodificação {}\nimediato {} · limitador {}",
                                     st.w,
                                     st.h,
                                     st.fps,
                                     st.kbps as f32 / 1000.0,
                                     st.rtt_ms.map(|r| format!("{r} ms")).unwrap_or("?".into()),
-                                    st.freezes
+                                    st.freezes,
+                                    fmt_latency(st.entry_latency),
+                                    fmt_latency(st.resume_latency),
+                                    focus_wait_label,
+                                    if st.decode_budget_level.is_empty() {
+                                        "normal".to_string()
+                                    } else {
+                                        st.decode_budget_level.clone()
+                                    },
+                                    fmt_latency(focus_immediate),
+                                    fmt_latency(focus_limited)
                                 ))
                                 .monospace()
                                 .size(12.0),
@@ -1325,7 +2007,7 @@ impl App {
                             )
                             .clicked()
                             {
-                                actions.push(StreamAction::ToggleFocusLayout(i));
+                                actions.push(StreamAction::ToggleFocusLayout(i, kind));
                             }
                             if cell_btn(
                                 ui,
@@ -1381,12 +2063,15 @@ impl App {
                         .show(&mut st_ui, |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{}×{} · {:.0} fps · {:.1} Mbps · rtt {}",
+                                    "{}×{} · {:.0} fps · {:.1} Mbps · rtt {} · 1ª imagem {} · retomada {} · foco {}",
                                     st.w,
                                     st.h,
                                     st.fps,
                                     st.kbps as f32 / 1000.0,
                                     st.rtt_ms.map(|r| format!("{r} ms")).unwrap_or("?".into()),
+                                    fmt_latency(st.entry_latency),
+                                    fmt_latency(st.resume_latency),
+                                    focus_wait_label
                                 ))
                                 .monospace()
                                 .size(11.0)
@@ -1418,6 +2103,11 @@ impl App {
                     }
                     Phase::Ended { .. } => format!("{label} · encerrada"),
                     Phase::Connecting(_) => format!("{label} · conectando…"),
+                };
+                let text = if track_paused && phase == Phase::Live {
+                    format!("{text} · pausada")
+                } else {
+                    text
                 };
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     text,
@@ -1501,7 +2191,8 @@ impl App {
                             .button(gl("\u{E740}  Focar esta tela").into_owned())
                             .clicked()
                         {
-                            actions.push(StreamAction::ToggleFocusLayout(i));
+                            actions.push(StreamAction::FocusTrack(i, kind));
+                            actions.push(StreamAction::ToggleFocusLayout(i, kind));
                             ui.close();
                         }
                     }
@@ -1519,7 +2210,7 @@ impl App {
                             .button(gl("\u{E740}  Focar esta tela").into_owned())
                             .clicked()
                         {
-                            actions.push(StreamAction::Focus(i));
+                            actions.push(StreamAction::FocusTrack(i, kind));
                             ui.close();
                         }
                         if ui
@@ -1532,6 +2223,29 @@ impl App {
                     }
                     CellMode::Single => {}
                 }
+            }
+            // Track emphasis within this origin (2.2): the webcam
+            // over its own screen returns to the screen in one click;
+            // a screen cell can hand the high layer to its webcam.
+            if kind == TrackKind::Webcam
+                && !s.watch.screen_absent()
+                && ui.button("Voltar para a tela").clicked()
+            {
+                actions.push(StreamAction::FocusTrack(i, TrackKind::Screen));
+                ui.close();
+            }
+            if kind == TrackKind::Screen
+                && s.watch.track_present(TrackKind::Webcam)
+                && ui.button("Destacar a webcam").clicked()
+            {
+                actions.push(StreamAction::FocusTrack(i, TrackKind::Webcam));
+                if mode == CellMode::Grid {
+                    // Enlarging the webcam from the grid enters
+                    // Focus layout, where its own screen lands in
+                    // the automatic PiP inset.
+                    actions.push(StreamAction::ToggleFocusLayout(i, TrackKind::Webcam));
+                }
+                ui.close();
             }
             if ui
                 .button(if is_muted {
@@ -1592,25 +2306,41 @@ impl App {
             CellMode::Single | CellMode::FocusMain => {
                 if resp.double_clicked() {
                     *dbl_fs = true;
+                } else if resp.clicked() && kind == TrackKind::Webcam && !s.watch.screen_absent() {
+                    // Emphasized webcam: one click returns to the
+                    // screen focus (the remembered previous focus,
+                    // never the webcam itself).
+                    let back = match s.prev_kind {
+                        TrackKind::Webcam => TrackKind::Screen,
+                        prev => prev,
+                    };
+                    actions.push(StreamAction::FocusTrack(i, back));
                 }
             }
             CellMode::Grid => {
                 if resp.double_clicked() {
-                    actions.push(StreamAction::ToggleFocusLayout(i));
+                    actions.push(StreamAction::FocusTrack(i, kind));
+                    actions.push(StreamAction::ToggleFocusLayout(i, kind));
                 } else if resp.clicked() {
-                    actions.push(StreamAction::Focus(i));
+                    actions.push(StreamAction::FocusTrack(i, kind));
+                    if kind == TrackKind::Webcam && !s.watch.screen_absent() {
+                        // Ampliar webcam: entering Focus layout shows
+                        // it large with its own screen in automatic
+                        // PiP (a webcam-only origin stays in the grid
+                        // and mutes the others on entry instead).
+                        actions.push(StreamAction::ToggleFocusLayout(i, kind));
+                    }
                 }
             }
             CellMode::Strip => {
                 if resp.clicked() {
-                    actions.push(StreamAction::Focus(i));
+                    actions.push(StreamAction::FocusTrack(i, kind));
                 }
             }
         }
     }
 
-    /// Floating modal to add another screen by link (or pick one live in the server)
-    /// without hiding the screens already playing.
+    /// Floating modal to add another screen by link without hiding the screens already playing.
     pub(super) fn add_watch_window(&mut self, ctx: &egui::Context) {
         if !self.adding || self.watches.is_empty() {
             return;
@@ -1618,15 +2348,6 @@ impl App {
         let mut open = true;
         let mut close_clicked = false;
         let mut submit_link = false;
-        let mut pick_server_link: Option<String> = None;
-        let server_streams: Vec<(String, String, u32)> = self
-            .voice
-            .as_ref()
-            .map(|v| {
-                let st = v.state();
-                self.server_live_streams(&st)
-            })
-            .unwrap_or_default();
 
         dialog(ctx, "Adicionar tela", &mut open, 500.0).show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
@@ -1652,7 +2373,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.watch_link)
-                        .hint_text("https://…/#s=…&t=…")
+                        .hint_text("instscreen://sala/…#t=…")
                         .font(egui::TextStyle::Monospace)
                         .desired_width((ui.available_width() - 126.0).max(140.0))
                         .margin(vec2(10.0, 10.0)),
@@ -1677,25 +2398,6 @@ impl App {
                     submit_link = true;
                 }
             });
-            if !server_streams.is_empty() {
-                ui.separator();
-                ui.label(sb("TELAS AO VIVO NO SERVIDOR", 11.5).color(mut_()));
-                for (label, link, viewers) in &server_streams {
-                    let already = self.watches.iter().any(|w| w.link == *link);
-                    ui.horizontal(|ui| {
-                        ui.label(icon(I_BROADCAST, 14.0, live()));
-                        ui.label(sb(label, 13.0));
-                        ui.label(muted(format!("· {viewers} assistindo"), 12.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if already {
-                                ui.label(rich("\u{E73E}  Aberta", 12.5, ok()));
-                            } else if ghost(ui, "\u{E710}  Assistir", 28.0).clicked() {
-                                pick_server_link = Some(link.clone());
-                            }
-                        });
-                    });
-                }
-            }
             ui.add_space(4.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ghost(ui, "Fechar", 32.0).clicked() {
@@ -1708,10 +2410,7 @@ impl App {
             self.adding = false;
             self.add_error = None;
         }
-        if let Some(link) = pick_server_link {
-            self.watch_link = link;
-            self.start_watch(ctx);
-        } else if submit_link {
+        if submit_link {
             self.start_watch(ctx);
         }
     }
@@ -1719,7 +2418,13 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_grid, grid_cell_rect};
+    use super::{
+        BudgetFocusPublish, CellMode, SenderFocusAsk, budget_focus_publish, cell_interaction_id,
+        compute_grid, focus_layout_plan, grid_cell_rect, sender_focus_plan,
+        webcam_only_focus_correction, webcam_only_mutes_others,
+    };
+    use crate::media::encoder::Layer;
+    use crate::viewer::TrackKind;
     use eframe::egui::{Rect, pos2, vec2};
 
     #[test]
@@ -1735,7 +2440,7 @@ mod tests {
             (2, 1, false)
         );
 
-        // 2 screens on narrow server stage: stacked (1x2) to maximize video area.
+        // 2 screens on a narrow area: stacked (1x2) to maximize video area.
         let p2_narrow = compute_grid(2, 560.0, 520.0, 8.0);
         assert_eq!(
             (p2_narrow.cols, p2_narrow.rows, p2_narrow.scrollable),
@@ -1775,5 +2480,327 @@ mod tests {
         // Tiny PiP window with 2-4 screens stays non-scrollable.
         let pip2 = compute_grid(2, 520.0, 300.0, 8.0);
         assert!(!pip2.scrollable);
+    }
+
+    fn track_idx(kind: TrackKind) -> usize {
+        match kind {
+            TrackKind::Screen => 0,
+            TrackKind::Webcam => 1,
+        }
+    }
+
+    /// Applies a plan to the desired snapshot exactly like the sync
+    /// executes it (`Focus` sets the pair high/low, `Low` sets low).
+    fn apply_asks(desired: &mut [[Option<Layer>; 2]], asks: &[SenderFocusAsk]) {
+        for ask in asks {
+            match *ask {
+                SenderFocusAsk::Focus(i, kind) => {
+                    desired[i][track_idx(kind)] = Some(Layer::High);
+                    desired[i][track_idx(kind.other())] = Some(Layer::Low);
+                }
+                SenderFocusAsk::Low(i, kind) => {
+                    desired[i][track_idx(kind)] = Some(Layer::Low);
+                }
+            }
+        }
+    }
+
+    fn high_pairs(desired: &[[Option<Layer>; 2]]) -> Vec<(usize, TrackKind)> {
+        desired
+            .iter()
+            .enumerate()
+            .flat_map(|(i, layers)| {
+                [TrackKind::Screen, TrackKind::Webcam]
+                    .into_iter()
+                    .filter(move |k| layers[track_idx(*k)] == Some(Layer::High))
+                    .map(move |k| (i, k))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sender_focus_plan_moves_high_between_two_origins() {
+        // Duas origens (tela+webcam) sem camada desejada: alta só no
+        // par focado, baixa por faixa nas demais.
+        let mut desired = vec![[None, None], [None, None]];
+        let asks = sender_focus_plan(0, TrackKind::Screen, &desired);
+        assert_eq!(
+            asks,
+            [
+                SenderFocusAsk::Focus(0, TrackKind::Screen),
+                SenderFocusAsk::Low(0, TrackKind::Webcam),
+                SenderFocusAsk::Low(1, TrackKind::Screen),
+                SenderFocusAsk::Low(1, TrackKind::Webcam),
+            ]
+        );
+        apply_asks(&mut desired, &asks);
+        assert_eq!(high_pairs(&desired), [(0, TrackKind::Screen)]);
+        // Sync repetido é deduplicado: nenhum pedido novo.
+        assert!(sender_focus_plan(0, TrackKind::Screen, &desired).is_empty());
+        // Troca para a webcam da outra origem: alta só lá, e a tela
+        // da origem anterior (que estava alta) volta para a baixa —
+        // a webcam dela já está baixa e não é pedida de novo.
+        let asks = sender_focus_plan(1, TrackKind::Webcam, &desired);
+        assert_eq!(
+            asks,
+            [
+                SenderFocusAsk::Focus(1, TrackKind::Webcam),
+                SenderFocusAsk::Low(0, TrackKind::Screen),
+            ]
+        );
+        apply_asks(&mut desired, &asks);
+        assert_eq!(high_pairs(&desired), [(1, TrackKind::Webcam)]);
+        assert!(sender_focus_plan(1, TrackKind::Webcam, &desired).is_empty());
+    }
+
+    #[test]
+    fn sender_focus_plan_lowers_newly_discovered_origin() {
+        // Origem recém-descoberta entra sem desejo algum: o plano a
+        // põe em baixa nas duas faixas (webcam não ampliada em
+        // 360p30) sem tocar no par já focado.
+        let mut desired = vec![[Some(Layer::High), Some(Layer::Low)]];
+        assert!(sender_focus_plan(0, TrackKind::Screen, &desired).is_empty());
+        desired.push([None, None]);
+        assert_eq!(
+            sender_focus_plan(0, TrackKind::Screen, &desired),
+            [
+                SenderFocusAsk::Low(1, TrackKind::Screen),
+                SenderFocusAsk::Low(1, TrackKind::Webcam),
+            ]
+        );
+    }
+
+    #[test]
+    fn focus_layout_plan_pips_same_origin_screen_with_three_origins() {
+        use TrackKind::{Screen, Webcam};
+        let cells = vec![
+            (0, Screen),
+            (0, Webcam),
+            (1, Screen),
+            (1, Webcam),
+            (2, Screen),
+        ];
+        // Webcam ampliada da origem 1: tela da mesma origem vira PiP
+        // automático, fora da faixa, mesmo com outras origens abertas.
+        let plan = focus_layout_plan(&cells, 1, Webcam).expect("plano");
+        assert_eq!(plan.main, (1, Webcam));
+        assert_eq!(plan.pip, Some((1, Screen)));
+        assert_eq!(plan.strip, [(0, Screen), (0, Webcam), (2, Screen)]);
+        // Tela focada: sem PiP, e a webcam da origem fica na faixa.
+        let plan = focus_layout_plan(&cells, 0, Screen).expect("plano");
+        assert_eq!(plan.main, (0, Screen));
+        assert_eq!(plan.pip, None);
+        assert!(plan.strip.contains(&(0, Webcam)));
+    }
+
+    #[test]
+    fn focus_layout_plan_no_pip_without_screen() {
+        use TrackKind::{Screen, Webcam};
+        // Origem 1 só tem webcam: nenhum PiP automático.
+        let cells = vec![(0, Screen), (1, Webcam), (2, Screen)];
+        let plan = focus_layout_plan(&cells, 1, Webcam).expect("plano");
+        assert_eq!(plan.main, (1, Webcam));
+        assert_eq!(plan.pip, None);
+        assert_eq!(plan.strip, [(0, Screen), (2, Screen)]);
+        // Fallback: faixa enfatizada ausente (ex.: foco de tela
+        // obsoleto numa origem só-webcam) cai para a célula dela.
+        let plan = focus_layout_plan(&cells, 1, Screen).expect("plano");
+        assert_eq!(plan.main, (1, Webcam));
+        assert_eq!(plan.pip, None);
+    }
+
+    #[test]
+    fn webcam_only_mute_is_entry_edge_only() {
+        use TrackKind::{Screen, Webcam};
+        let a_screen = ("w0:tela".to_string(), Screen);
+        let a_webcam = ("w0:webcam".to_string(), Webcam);
+        let b_screen = ("w1:tela".to_string(), Screen);
+        let b_webcam = ("w1:webcam".to_string(), Webcam);
+        // Entrada no foco de webcam sem tela: silencia as outras.
+        assert!(webcam_only_mutes_others(None, &b_webcam, true));
+        assert!(webcam_only_mutes_others(Some(&a_screen), &b_webcam, true));
+        // Re-clique no par já focado (após reativação manual): não
+        // silencia de novo.
+        assert!(!webcam_only_mutes_others(Some(&b_webcam), &b_webcam, true));
+        // Com tela da mesma origem há PiP, não mute; e tela focada
+        // nunca dispara a regra.
+        assert!(!webcam_only_mutes_others(None, &b_webcam, false));
+        assert!(!webcam_only_mutes_others(None, &b_screen, true));
+        // Mesmo índice, outra origem (fechar a origem focada
+        // entrega o lugar à sucessora já corrigida para webcam):
+        // a chave muda, a aresta é real e dispara.
+        assert!(webcam_only_mutes_others(Some(&a_webcam), &b_webcam, true));
+        // Mesma origem remapeada por um fechamento anterior a ela:
+        // índice muda, chave não — sem aresta, mute manual vale.
+        assert!(!webcam_only_mutes_others(Some(&b_webcam), &b_webcam, true));
+    }
+
+    // ---- R1: IDs de célula por faixa, correção webcam-only e
+    // Focar da grade usando a faixa da célula ----
+
+    #[test]
+    fn event_sync_does_not_promote_budget_reduced_focus() {
+        use TrackKind::{Screen, Webcam};
+        // Snapshot de preferências com o foco reduzido pelo
+        // orçamento: a preferência visual da tela focada segue
+        // High (a restrição vive no SharedFocus do viewer), então
+        // um sync por evento (descoberta/reconexão) não emite
+        // Focus para ela — só baixa a origem recém-chegada.
+        let mut desired = vec![[Some(Layer::High), Some(Layer::Low)], [None, None]];
+        let asks = sender_focus_plan(0, Screen, &desired);
+        assert!(!asks.contains(&SenderFocusAsk::Focus(0, Screen)));
+        assert_eq!(
+            asks,
+            vec![
+                SenderFocusAsk::Low(1, Screen),
+                SenderFocusAsk::Low(1, Webcam)
+            ]
+        );
+        apply_asks(&mut desired, &asks);
+        assert_eq!(high_pairs(&desired), [(0, Screen)]);
+    }
+
+    #[test]
+    fn budget_focus_declares_via_focus_track_only_on_new_ask() {
+        use TrackKind::{Screen, Webcam};
+        // Mudança para a origem B: o plano carrega um pedido novo
+        // de foco — a chave do budget só pode sair dentro da
+        // operação única do Watch (troca + despausa + pedido),
+        // nunca pré-publicada antes dele, para nenhum plano
+        // pré-clique se aplicar à nova escolha.
+        let mut desired = vec![
+            [Some(Layer::High), Some(Layer::Low)],
+            [Some(Layer::Low), Some(Layer::Low)],
+        ];
+        let asks = sender_focus_plan(1, Screen, &desired);
+        assert_eq!(
+            budget_focus_publish(&asks),
+            BudgetFocusPublish::ViaFocusTrack
+        );
+        apply_asks(&mut desired, &asks);
+        assert_eq!(high_pairs(&desired), [(1, Screen)]);
+        // Sync deduplicado (par já é o desejado alto): nenhum
+        // pedido novo — a chave sai sozinha, sem clique inventado
+        // nem restrição desfeita.
+        let asks = sender_focus_plan(1, Screen, &desired);
+        assert!(asks.is_empty());
+        assert_eq!(budget_focus_publish(&asks), BudgetFocusPublish::KeyOnly);
+        // Preferência alta sob restrição do budget (reduzido): o
+        // plano não emite Focus para ela, só baixas para a origem
+        // recém-descoberta — ramo KeyOnly, restrição intacta.
+        let mut desired = vec![[Some(Layer::High), Some(Layer::Low)], [None, None]];
+        let asks = sender_focus_plan(0, Screen, &desired);
+        assert_eq!(budget_focus_publish(&asks), BudgetFocusPublish::KeyOnly);
+        apply_asks(&mut desired, &asks);
+        assert_eq!(high_pairs(&desired), [(0, Screen)]);
+        // Troca de faixa na mesma origem também é pedido novo.
+        desired = vec![[Some(Layer::High), Some(Layer::Low)]];
+        let asks = sender_focus_plan(0, Webcam, &desired);
+        assert_eq!(
+            budget_focus_publish(&asks),
+            BudgetFocusPublish::ViaFocusTrack
+        );
+    }
+
+    #[test]
+    fn cell_ids_include_track_for_same_origin_same_mode() {
+        use TrackKind::{Screen, Webcam};
+        // Duas células da MESMA origem no MESMO modo (tela + webcam
+        // lado a lado no Grid): clique/context menu nunca dividem
+        // estado.
+        let screen = cell_interaction_id("link-a", 0, Screen, CellMode::Grid);
+        let webcam = cell_interaction_id("link-a", 0, Webcam, CellMode::Grid);
+        assert_ne!(screen, webcam);
+        assert_eq!(
+            screen,
+            cell_interaction_id("link-a", 0, Screen, CellMode::Grid),
+            "mesma célula, mesmo id (estável entre frames)"
+        );
+        assert_ne!(
+            screen,
+            cell_interaction_id("link-b", 1, Screen, CellMode::Grid)
+        );
+        assert_ne!(
+            webcam,
+            cell_interaction_id("link-a", 0, Webcam, CellMode::Strip),
+            "modo também separa (PiP strip vs main)"
+        );
+    }
+
+    #[test]
+    fn webcam_only_correction_requires_confirmed_absence_and_webcam() {
+        use TrackKind::{Screen, Webcam};
+        // Screen inicial/herdada, ausência CONFIRMADA na negociação
+        // e webcam presente: corrige para a webcam.
+        assert_eq!(
+            webcam_only_focus_correction(Screen, true, true),
+            Some(Webcam)
+        );
+        // Negociação em andamento NÃO é ausência confirmada: a
+        // tela ainda pode aparecer, ênfase intacta.
+        assert_eq!(webcam_only_focus_correction(Screen, false, true), None);
+        // Sem webcam não há o que corrigir; já focada, idempotente.
+        assert_eq!(webcam_only_focus_correction(Screen, true, false), None);
+        assert_eq!(webcam_only_focus_correction(Webcam, true, true), None);
+        // A correção pede alta só para a webcam: nenhum pedido de
+        // alta para a tela ausente escapa do plano.
+        let mut desired = vec![[Some(Layer::High), Some(Layer::Low)]];
+        let asks = sender_focus_plan(0, Webcam, &desired);
+        assert!(!asks.contains(&SenderFocusAsk::Focus(0, Screen)));
+        apply_asks(&mut desired, &asks);
+        assert_eq!(high_pairs(&desired), [(0, Webcam)]);
+    }
+
+    #[test]
+    fn grid_focus_action_uses_cell_track_without_intermediate_ask() {
+        use TrackKind::{Screen, Webcam};
+        // Webcam COM tela própria (origem 0, ênfase herdada na tela):
+        // o Focar da célula de webcam pede alta só para a webcam; o
+        // layout de Foco a mostra grande com a tela dela em PiP.
+        let mut desired = vec![
+            [Some(Layer::High), Some(Layer::Low)],
+            [Some(Layer::Low), Some(Layer::Low)],
+        ];
+        let asks = sender_focus_plan(0, Webcam, &desired);
+        assert!(asks.contains(&SenderFocusAsk::Focus(0, Webcam)));
+        assert!(
+            !asks.contains(&SenderFocusAsk::Focus(0, Screen)),
+            "sem alta intermediária para a faixa anterior"
+        );
+        apply_asks(&mut desired, &asks);
+        assert_eq!(high_pairs(&desired), [(0, Webcam)]);
+        let cells = vec![(0, Screen), (0, Webcam), (1, Screen)];
+        let plan = focus_layout_plan(&cells, 0, Webcam).expect("plano");
+        assert_eq!(plan.main, (0, Webcam));
+        assert_eq!(plan.pip, Some((0, Screen)));
+        // Webcam isolada SEM tela (origem 1): alta só para ela, main
+        // sem PiP — e a entrada de foco nela é a aresta de mute dos
+        // outros (reativação manual continua possível: re-clique no
+        // par já focado não silencia de novo, teste acima).
+        let mut desired = vec![
+            [Some(Layer::High), Some(Layer::Low)],
+            [Some(Layer::Low), Some(Layer::Low)],
+        ];
+        let asks = sender_focus_plan(1, Webcam, &desired);
+        assert!(asks.contains(&SenderFocusAsk::Focus(1, Webcam)));
+        assert!(!asks.contains(&SenderFocusAsk::Focus(1, Screen)));
+        apply_asks(&mut desired, &asks);
+        assert_eq!(high_pairs(&desired), [(1, Webcam)]);
+        let cells = vec![(0, Screen), (1, Webcam)];
+        let plan = focus_layout_plan(&cells, 1, Webcam).expect("plano");
+        assert_eq!(plan.main, (1, Webcam));
+        assert_eq!(plan.pip, None, "webcam isolada: nenhum PiP");
+        let origin0_screen = ("w0:tela".to_string(), Screen);
+        let origin1_webcam = ("w1:webcam".to_string(), Webcam);
+        assert!(webcam_only_mutes_others(
+            Some(&origin0_screen),
+            &origin1_webcam,
+            true
+        ));
+        assert!(!webcam_only_mutes_others(
+            Some(&origin1_webcam),
+            &origin1_webcam,
+            true
+        ));
     }
 }

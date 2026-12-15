@@ -7,6 +7,7 @@ use aes_gcm::aead::{Aead, AeadInOut, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
+use crate::platform::clock::now_secs;
 use crate::session::Room;
 
 /// Answers one signaling request body (JSON) with (status, JSON). Runs on its own thread.
@@ -27,26 +29,28 @@ pub const DEFAULT_BROKERS: [&str; 3] = [
     "wss://broker.hivemq.com:8884/mqtt",
     "wss://test.mosquitto.org:8081/mqtt",
 ];
-pub const DEFAULT_VIEWER_URL: &str = "https://instscreen.com.br/";
+/// Canonical prefix of the native invite: `instscreen://sala/<id>#t=<token>`.
+/// The native viewer reads the id from the path and the token from the fragment
+/// and signals through the brokers, so no published page is involved. The old
+/// `instscreen://#s=<id>&t=<token>` form is still parsed for compatibility.
+pub const INVITE_PREFIX: &str = "instscreen://";
 
 #[derive(Clone, Debug)]
 pub struct RelayConfig {
     pub brokers: Vec<String>,
-    pub viewer_url: String,
 }
 
 impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             brokers: DEFAULT_BROKERS.iter().map(|s| s.to_string()).collect(),
-            viewer_url: DEFAULT_VIEWER_URL.into(),
         }
     }
 }
 
 impl RelayConfig {
     pub fn link(&self, room: &Room) -> String {
-        format!("{}#s={}&t={}", self.viewer_url, room.id, room.token)
+        format!("{INVITE_PREFIX}sala/{}#t={}", room.id, room.token)
     }
 }
 
@@ -54,11 +58,22 @@ pub fn utc_day(secs: u64) -> u64 {
     secs / 86_400
 }
 
+/// Lowercase hex encoding. Shared by the updater (SHA-256 digests) and community sealed boxes.
+pub fn hex(b: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(b.len() * 2);
+    for &x in b {
+        out.push(LUT[(x >> 4) as usize] as char);
+        out.push(LUT[(x & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Opaque daily-rotating topic tag derived from the room token: observers on public brokers
 /// cannot read the room id or correlate server activity across days.
 pub fn topic_tag_v2(token: &str, day: u64) -> String {
     let h = Sha256::digest(format!("instscreen-v2-topic:{token}:{day}").as_bytes());
-    crate::community::hex(&h[..8])
+    hex(&h[..8])
 }
 
 pub fn topic_host_v2(token: &str, day: u64) -> String {
@@ -69,6 +84,28 @@ pub fn topic_viewer_v2(token: &str, day: u64, vid: &str) -> String {
     format!("instscreen/v2/{}/v/{vid}", topic_tag_v2(token, day))
 }
 
+/// Demarcated media-offer topic of ONE transmitter joining the room
+/// (its identity is its public key):
+/// `instscreen/v2/<room-tag>/<tx-tag>/h`. A joiner publisher subscribes
+/// ONLY here — never the owner's v2 host topic and never legacy v1 —
+/// so an offer addressed to the owner can never be answered (or
+/// wait-stalled) by a joiner, and a legacy viewer asking the owner is
+/// never frustrated by a joiner's gate. Discovery for the 2.2 viewer:
+/// subscribe the wildcard presence pattern `instscreen/v2/+/p`, open
+/// each notice with the room key and that topic as AAD; a transmitter
+/// notice carries `instance` = transmitter identity and `Live` only
+/// while its grant is held (`topic_transmitter_presence`), from which
+/// this topic derives with the day's room tag. Layout/focus selection
+/// among discovered transmitters is 2.2's, not this transport's.
+pub(crate) fn topic_transmitter_host_v2(token: &str, day: u64, identity: &str) -> String {
+    let h = Sha256::digest(format!("instscreen-v2-txhost:{token}:{identity}").as_bytes());
+    format!(
+        "instscreen/v2/{}/{}/h",
+        topic_tag_v2(token, day),
+        hex(&h[..8])
+    )
+}
+
 pub fn topic_host(room: &str) -> String {
     format!("instscreen/v1/{room}/h")
 }
@@ -77,7 +114,17 @@ pub fn topic_viewer(room: &str, vid: &str) -> String {
     format!("instscreen/v1/{room}/v/{vid}")
 }
 
-// ---------- crypto (must match web/relay.js) ----------
+/// Stable presence topic (the v2 signaling topics stay daily-rotating). The tag
+/// uses its own derivation domain, so it is opaque to broker observers and never
+/// equals (or reveals) the signal topic tag, the room id, or the token; sealed
+/// payloads bind this exact topic as AAD. Stability keeps a Will registered at
+/// CONNECT reachable by subscribers across any number of UTC midnights.
+pub(crate) fn topic_presence(token: &str) -> String {
+    let h = Sha256::digest(format!("instscreen-v2-presence:{token}").as_bytes());
+    format!("instscreen/v2/{}/p", hex(&h[..8]))
+}
+
+// ---------- crypto (sealed broker envelopes; AAD binds the v2 topic) ----------
 
 /// Pre-expanded AES-256-GCM cipher: avoids recomputing the AES key schedule on every 10 ms voice
 /// packet or 1 KB attachment chunk.
@@ -193,11 +240,4143 @@ pub fn open_aad(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
     Cipher::new(key).open_aad(aad, sealed)
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
+// ---------- room presence (decision gate + sealed notices) ----------
+
+/// Lifetime of one sealed presence hint. The host renews the same revision well
+/// inside this window, so a dropped host (or broker) lets the hint expire on its
+/// own while renewed hints stay valid.
+pub(crate) const PRESENCE_TTL_SECS: u64 = 60;
+const PRESENCE_RENEW_AFTER: Duration = Duration::from_secs(20);
+/// Media arriving this recently still counts as flowing for gate decisions.
+const PRESENCE_MEDIA_TTL_SECS: u64 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresenceKind {
+    Online,
+    Live,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PresenceNotice {
+    pub instance: String,
+    pub connection: u64,
+    pub revision: u64,
+    pub kind: PresenceKind,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoomDecision {
+    Waiting,
+    Attempt,
+    Live,
+}
+
+fn presence_kind_str(kind: PresenceKind) -> &'static str {
+    match kind {
+        PresenceKind::Online => "online",
+        PresenceKind::Live => "live",
+    }
+}
+
+fn presence_kind_parse(s: &str) -> Option<PresenceKind> {
+    match s {
+        "online" => Some(PresenceKind::Online),
+        "live" => Some(PresenceKind::Live),
+        _ => None,
+    }
+}
+
+/// Epoch encoded at the front of host-generated instance ids
+/// (`<epoch-nanos:020>-<random:016x>`). Other ids (synthetic tests) have epoch 0
+/// and order by revision alone. Election never uses arrival order: a newer
+/// epoch wins even though the newer instance's revision counter restarted.
+fn presence_instance_epoch(instance: &str) -> u64 {
+    let Some((epoch, rand)) = instance.split_once('-') else {
+        return 0;
+    };
+    if epoch.len() != 20
+        || rand.len() != 16
+        || !epoch.bytes().all(|b| b.is_ascii_digit())
+        || !rand.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return 0;
+    }
+    epoch.parse().unwrap_or(0)
+}
+
+fn presence_order_key(notice: &PresenceNotice) -> (u64, u64, String) {
+    (
+        presence_instance_epoch(&notice.instance),
+        notice.revision,
+        notice.instance.clone(),
+    )
+}
+
+/// Fresh host instance identity: its start epoch (sortable) plus a random suffix.
+/// It only ever travels inside AEAD-sealed presence payloads.
+pub(crate) fn new_presence_instance() -> String {
+    let epoch_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    format!("{epoch_nanos:020}-{:016x}", rand::random::<u64>())
+}
+
+/// One broker's retained/live hint. Hints only ever prompt an attempt.
+struct PresenceSource {
+    order_key: (u64, u64, String),
+    connection: u64,
+    kind: PresenceKind,
+    expires_at: u64,
+}
+
+/// An authenticated response proof for the current attempt, kept apart from
+/// hints: it has its own source and expiry, is never migrated between brokers
+/// or connections, and is never renewed by a retained announcement.
+struct PresenceProof {
+    order_key: (u64, u64, String),
+    connection: u64,
+    expires_at: u64,
+}
+
+/// Bound on LWT/graceful-offline tombstones kept per gate.
+const MAX_PRESENCE_TOMBSTONES: usize = 128;
+
+/// Per-broker presence policy for one fixed room. Retained/live announcements are
+/// only hints; only a fresh, AEAD-proven response correlated to the current
+/// attempt confirms `Live`. Revision marks host-issued state changes (renewals
+/// reuse it with a later expiry), connection is a per-broker generation, and
+/// expiry is evaluated independently at decision time. Media still arriving is
+/// never ended by an MQTT hint.
+pub(crate) struct PresenceGate {
+    attempt: Option<String>,
+    hints: BTreeMap<String, PresenceSource>,
+    proofs: BTreeMap<String, PresenceProof>,
+    generations: BTreeMap<(String, String), u64>,
+    instance_revisions: BTreeMap<String, u64>,
+    dead: HashSet<(String, String, u64)>,
+    dead_queue: VecDeque<(String, String, u64)>,
+    best: Option<(u64, u64, String)>,
+    last_media: Option<u64>,
+}
+
+impl PresenceGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            attempt: None,
+            hints: BTreeMap::new(),
+            proofs: BTreeMap::new(),
+            generations: BTreeMap::new(),
+            instance_revisions: BTreeMap::new(),
+            dead: HashSet::new(),
+            dead_queue: VecDeque::new(),
+            best: None,
+            last_media: None,
+        }
+    }
+
+    pub(crate) fn begin_attempt(&mut self, attempt: &str) {
+        self.attempt = Some(attempt.to_string());
+        self.last_media = None;
+        // Proofs belong to one attempt; hints may inform the next attempt.
+        self.proofs.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_retained(&mut self, broker: &str, notice: &PresenceNotice, now: u64) {
+        let _ = self.note_notice(broker, notice, now, false);
+    }
+
+    pub(crate) fn note_lwt(
+        &mut self,
+        broker: &str,
+        instance: &str,
+        connection: u64,
+        _revision: u64,
+        _now: u64,
+    ) {
+        // Strictly scoped: only the hint/proof whose (broker, instance,
+        // connection) matches are removed, and this generation is tombstoned
+        // on that broker so it can never revive. A Will never promotes the
+        // global ordering, never clears another broker's hint, and never
+        // invalidates another broker's proof. Its revision/expiry were frozen
+        // at CONNECT, so neither is consulted.
+        let triple = (broker.to_string(), instance.to_string(), connection);
+        if self.dead.insert(triple.clone()) {
+            self.dead_queue.push_back(triple);
+            while self.dead_queue.len() > MAX_PRESENCE_TOMBSTONES {
+                if let Some(old) = self.dead_queue.pop_front() {
+                    self.dead.remove(&old);
+                }
+            }
+        }
+        if self
+            .hints
+            .get(broker)
+            .is_some_and(|s| s.order_key.2 == instance && s.connection == connection)
+        {
+            self.hints.remove(broker);
+        }
+        if self
+            .proofs
+            .get(broker)
+            .is_some_and(|p| p.order_key.2 == instance && p.connection == connection)
+        {
+            self.proofs.remove(broker);
+        }
+    }
+
+    pub(crate) fn note_response(
+        &mut self,
+        broker: &str,
+        attempt: &str,
+        notice: &PresenceNotice,
+        now: u64,
+    ) {
+        if self.attempt.as_deref() != Some(attempt) {
+            return;
+        }
+        let confirmed = notice.kind == PresenceKind::Live;
+        self.note_notice(broker, notice, now, confirmed);
+    }
+
+    pub(crate) fn note_media(&mut self, now: u64) {
+        self.last_media = Some(self.last_media.map_or(now, |t| t.max(now)));
+    }
+
+    pub(crate) fn decision(&self, now: u64) -> RoomDecision {
+        if self
+            .last_media
+            .is_some_and(|t| now.saturating_sub(t) <= PRESENCE_MEDIA_TTL_SECS)
+        {
+            return RoomDecision::Live;
+        }
+        // A still-valid authenticated proof for this attempt confirms Live on
+        // its own validity, whatever divergent hints arrived meanwhile.
+        if self.proofs.values().any(|p| now <= p.expires_at) {
+            return RoomDecision::Live;
+        }
+        let mut live_hint = false;
+        for source in self.hints.values() {
+            if now > source.expires_at || source.kind != PresenceKind::Live {
+                continue;
+            }
+            live_hint = true;
+        }
+        if live_hint {
+            RoomDecision::Attempt
+        } else {
+            RoomDecision::Waiting
+        }
+    }
+
+    /// The global ordering watermark only suppresses older hints while it is
+    /// backed by a current hint or proof. Once the hint that raised it has
+    /// expired (or been removed by its own connection's LWT) and no proof is
+    /// still valid, the watermark lapses so a later instance — even one whose
+    /// start epoch is lower — can be considered on its own renewed notices.
+    /// Within-instance revision monotonicity and LWT tombstones are untouched.
+    fn expire_watermark(&mut self, now: u64) {
+        let Some(best) = self.best.clone() else {
+            return;
+        };
+        let hint_current = self
+            .hints
+            .values()
+            .any(|s| s.order_key == best && now <= s.expires_at);
+        let proof_current = self.proofs.values().any(|p| now <= p.expires_at);
+        if !hint_current && !proof_current {
+            self.best = None;
+        }
+    }
+
+    /// Applies one notice; returns true when it newly installed a current
+    /// `Live` hint (its order key was not already a current Live hint on any
+    /// broker), so renewals and cross-broker duplicates return false.
+    fn note_notice(
+        &mut self,
+        broker: &str,
+        notice: &PresenceNotice,
+        now: u64,
+        confirmed: bool,
+    ) -> bool {
+        if now > notice.expires_at {
+            return false;
+        }
+        let gen_key = (broker.to_string(), notice.instance.clone());
+        if self
+            .dead
+            .contains(&(gen_key.0.clone(), gen_key.1.clone(), notice.connection))
+        {
+            return false;
+        }
+        // Connection generations are monotonic per (broker, instance): a delayed
+        // announcement from an earlier generation can neither reassociate a
+        // hint/proof nor resurrect that generation.
+        if self
+            .generations
+            .get(&gen_key)
+            .is_some_and(|&g| notice.connection < g)
+        {
+            return false;
+        }
+        let key = presence_order_key(notice);
+        // Revisions are monotonic within one instance: a delayed notice from
+        // this same instance cannot go below the highest revision already
+        // accepted for it (as hint or proof, on any broker).
+        if self
+            .instance_revisions
+            .get(&notice.instance)
+            .is_some_and(|&r| notice.revision < r)
+        {
+            return false;
+        }
+        // A fresh Live order key that no current hint carries yet is new
+        // information for the active wait; a renewal of the same key is not.
+        let had_live_key = self
+            .hints
+            .values()
+            .any(|s| s.order_key == key && s.kind == PresenceKind::Live && now <= s.expires_at);
+        self.expire_watermark(now);
+        // Hints obey the global ordering watermark (a newer instance retires
+        // older hints). A corroborated response does not: a fresh response
+        // from another instance confirms even below that watermark, while
+        // the same-instance check above still bars stale responses.
+        let below_best = self.best.as_ref().is_some_and(|best| key < *best);
+        if below_best && !confirmed {
+            return false;
+        }
+        if confirmed && self.proofs.get(broker).is_some_and(|p| p.order_key > key) {
+            return false;
+        }
+        if !below_best && self.best.as_ref() != Some(&key) {
+            self.best = Some(key.clone());
+            // Advancing the ordering retires older hints only; proofs already
+            // obtained for this attempt are separate and survive.
+            self.hints.retain(|_, source| source.order_key >= key);
+        }
+        self.instance_revisions
+            .insert(notice.instance.clone(), notice.revision);
+        let prev_generation = self.generations.insert(gen_key.clone(), notice.connection);
+        if prev_generation.is_some_and(|g| notice.connection > g) {
+            self.prune_dead_before(broker, &gen_key.1, notice.connection);
+        }
+        // Update this broker's hint (renewals extend only the hint), unless
+        // this is a below-watermark proof, which must not displace the
+        // hint ordering established by the retained announcements. The order
+        // key follows the notice: after the watermark lapses, this broker's
+        // hint may still carry a retired instance's key, and an LWT for the
+        // new instance must match the hint it actually replaced.
+        if !below_best {
+            if let Some(source) = self.hints.get_mut(broker) {
+                // Only a renewal of the same source (same order key and
+                // connection) extends the hint's deadline, and never shrinks
+                // it (idempotent duplicates, as with proofs). A superior
+                // source replacing this broker's hint — newer identity,
+                // revision, or connection — takes the new notice's own
+                // deadline wholesale, even when shorter than the old hint's.
+                let same_source = source.order_key == key && source.connection == notice.connection;
+                source.order_key = key.clone();
+                source.connection = notice.connection;
+                source.kind = notice.kind;
+                source.expires_at = if same_source {
+                    source.expires_at.max(notice.expires_at)
+                } else {
+                    notice.expires_at
+                };
+            } else {
+                self.hints.insert(
+                    broker.to_string(),
+                    PresenceSource {
+                        order_key: key.clone(),
+                        connection: notice.connection,
+                        kind: notice.kind,
+                        expires_at: notice.expires_at,
+                    },
+                );
+            }
+        }
+        if confirmed {
+            // Store/refresh the proof for this broker only, under its own
+            // validity. A duplicate from the same source may extend it; a
+            // newer generation/revision replaces it wholesale.
+            let expires_at = match self.proofs.get(broker) {
+                Some(p) if p.order_key == key && p.connection == notice.connection => {
+                    p.expires_at.max(notice.expires_at)
+                }
+                _ => notice.expires_at,
+            };
+            self.proofs.insert(
+                broker.to_string(),
+                PresenceProof {
+                    order_key: key,
+                    connection: notice.connection,
+                    expires_at,
+                },
+            );
+        }
+        !below_best && notice.kind == PresenceKind::Live && !had_live_key
+    }
+
+    fn prune_dead_before(&mut self, broker: &str, instance: &str, connection: u64) {
+        self.dead
+            .retain(|(b, i, c)| !(b == broker && i == instance && *c < connection));
+        self.dead_queue = self
+            .dead_queue
+            .drain(..)
+            .filter(|(b, i, c)| !(b == broker && i == instance && *c < connection))
+            .collect();
+    }
+}
+
+impl Default for PresenceGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------- transmitter admission (Etapa 3, 1.2): owner-arbitrated slots ----------
+//
+// The seam below (`TransmitterArbiter`/`AdmissionGate`) is the unsigned core
+// pinned by the 1.1 tests: pure grant arithmetic over an injected clock.
+// Production never exposes it bare. The owner's relay wraps it in
+// `OwnerAdmission`, which (a) signs every emitted decision with the owner's
+// private key (the room token only encrypts; it cannot authenticate the
+// owner), (b) verifies each participant request/renew/release against the
+// requester's own key before touching the arbiter, (c) persists the current
+// grants BEFORE emitting any of them, and (d) quarantines a restarted epoch:
+// grants seeded from the persisted snapshot keep their slots blocked until
+// their own expiry plus a clock-margin, and the previous epoch can never be
+// renewed by the new one. Clients additionally stop at a conservative local
+// monotonic deadline taken at receipt, so retention, duplication or
+// reordering of a signed grant cannot extend its life.
+
+pub(crate) const MAX_TRANSMITTER_SLOTS: usize = 4;
+/// Lifetime of one admission grant. Renewals reuse the same attempt with a
+/// higher revision and a fresh expiry inside this bound.
+pub(crate) const ADMISSION_TTL_SECS: u64 = 90;
+/// Extra clock-skew margin a restarted owner waits past the last seeded
+/// grant's expiry before emitting anything new (and the most a client may
+/// be ahead of the arbiter's clock when a signed expiry is accepted).
+pub(crate) const ADMISSION_CLOCK_MARGIN_SECS: u64 = 120;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) enum TransmitterSource {
+    Screen,
+    Webcam,
+}
+
+impl TransmitterSource {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            TransmitterSource::Screen => "screen",
+            TransmitterSource::Webcam => "webcam",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "screen" => Some(TransmitterSource::Screen),
+            "webcam" => Some(TransmitterSource::Webcam),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AdmissionRequest {
+    pub identity: String,
+    pub attempt: String,
+    pub source: TransmitterSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AdmissionGrant {
+    pub identity: String,
+    pub attempt: String,
+    pub authority: String,
+    pub revision: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AdmissionDecision {
+    Waiting,
+    Granted(AdmissionGrant),
+    RoomFull,
+}
+
+/// One persisted arbiter entry: the issued grant plus the sources holding
+/// its slot. Written before emission so a restarted owner can seed the
+/// slots its previous epoch still had outstanding.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AdmissionGrantRecord {
+    pub grant: AdmissionGrant,
+    pub sources: Vec<TransmitterSource>,
+}
+
+#[derive(Clone)]
+struct ArbiterEntry {
+    grant: AdmissionGrant,
+    sources: HashSet<TransmitterSource>,
+}
+
+/// The single admission authority of one room epoch. Serialized by the
+/// caller's lock (the owner relay shares it behind one `Mutex`): concurrent
+/// requests for the last slot are decided one at a time, peer any arrival
+/// order. One slot per identity; screen+webcam of the same identity share
+/// it until the last source releases or the grant expires unrenewed.
+#[derive(Clone)]
+pub(crate) struct TransmitterArbiter {
+    authority: String,
+    ttl_secs: u64,
+    entries: BTreeMap<String, ArbiterEntry>,
+    last_revision: BTreeMap<String, u64>,
+    /// Wire-only correlation state (consulted solely by `request_wire`;
+    /// the pure/local `request` path keeps its legacy semantics, so a
+    /// local same-attempt re-admission after release still works):
+    /// the attempt most recently accepted per identity, attempts a
+    /// newer attempt superseded (or a release emptied), per-source
+    /// release tombstones keyed `(identity, attempt, source)`, and the
+    /// highest accepted monotonic window per `(identity, attempt)`.
+    /// Tombstone/stale horizons are the grant's own expiry plus the
+    /// fixed clock margin — beyond that a wire envelope can no longer
+    /// pass the publisher's freshness check anyway.
+    latest_attempt: BTreeMap<String, String>,
+    stale_attempts: BTreeMap<(String, String), u64>,
+    released_attempts: BTreeMap<(String, String, String), u64>,
+    attempt_windows: BTreeMap<(String, String), u64>,
+}
+
+impl TransmitterArbiter {
+    #[allow(dead_code)]
+    pub(crate) fn new(authority: &str) -> Self {
+        Self::with_ttl(authority, ADMISSION_TTL_SECS)
+    }
+
+    pub(crate) fn with_ttl(authority: &str, ttl_secs: u64) -> Self {
+        Self {
+            authority: authority.to_string(),
+            ttl_secs,
+            entries: BTreeMap::new(),
+            last_revision: BTreeMap::new(),
+            latest_attempt: BTreeMap::new(),
+            stale_attempts: BTreeMap::new(),
+            released_attempts: BTreeMap::new(),
+            attempt_windows: BTreeMap::new(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    fn prune(&mut self, now: u64) {
+        // Uma tentativa que expira sem release também fica bloqueada
+        // no caminho de fio até `expires_at + margem`: a duplicada
+        // assinada entregue tarde por outro broker (frescor do
+        // envelope aceita até a margem) não pode reocupar a vaga
+        // depois que uma sucessora assumiu e liberou. O registro
+        // stale cai no mesmo horizonte, então o histórico não
+        // cresce sem limite — só tentativas emitidas dentro da
+        // janela de validade+entrega ficam retidas.
+        let expired: Vec<AdmissionGrant> = self
+            .entries
+            .values()
+            .filter(|e| now > e.grant.expires_at)
+            .map(|e| e.grant.clone())
+            .collect();
+        self.entries.retain(|_, e| now <= e.grant.expires_at);
+        for grant in &expired {
+            self.mark_attempt_stale(grant);
+        }
+        self.stale_attempts.retain(|_, until| now <= *until);
+        self.released_attempts.retain(|_, until| now <= *until);
+        // A known window only matters while its attempt is latest or
+        // still blocked as stale/released; afterwards it can lapse.
+        let mut live: HashSet<(String, String)> = self
+            .latest_attempt
+            .iter()
+            .map(|(identity, attempt)| (identity.clone(), attempt.clone()))
+            .collect();
+        live.extend(self.stale_attempts.keys().cloned());
+        live.extend(
+            self.released_attempts
+                .keys()
+                .map(|(identity, attempt, _)| (identity.clone(), attempt.clone())),
+        );
+        self.attempt_windows.retain(|key, _| live.contains(key));
+    }
+
+    /// Horizon of a wire tombstone/stale mark: the grant's signed
+    /// expiry plus the fixed clock margin.
+    fn wire_blocked_until(expires_at: u64) -> u64 {
+        expires_at.saturating_add(ADMISSION_CLOCK_MARGIN_SECS)
+    }
+
+    fn mark_attempt_stale(&mut self, grant: &AdmissionGrant) {
+        self.stale_attempts.insert(
+            (grant.identity.clone(), grant.attempt.clone()),
+            Self::wire_blocked_until(grant.expires_at),
+        );
+        if self.latest_attempt.get(&grant.identity) == Some(&grant.attempt) {
+            self.latest_attempt.remove(&grant.identity);
+        }
+    }
+
+    /// Next monotonic revision for one identity (kept across release and
+    /// expiry, so a delayed grant of an older cycle can never look current).
+    fn bump_revision(&mut self, identity: &str, at_least: u64) -> u64 {
+        let slot = self.last_revision.entry(identity.to_string()).or_insert(0);
+        *slot = (*slot).max(at_least).saturating_add(1);
+        *slot
+    }
+
+    /// Fresh grant for `req` under this authority, or the identity's current
+    /// grant when it already holds its slot. A new attempt from an identity
+    /// that still holds the slot (restarted session, second source) reuses
+    /// the slot with a fresh revision/expiry; a duplicate attempt returns
+    /// the very same grant.
+    pub(crate) fn request(
+        &mut self,
+        _broker: &str,
+        req: &AdmissionRequest,
+        now: u64,
+    ) -> AdmissionDecision {
+        self.prune(now);
+        if self.entries.contains_key(&req.identity) {
+            let current = self.entries.get(&req.identity).expect("present").clone();
+            self.entries
+                .get_mut(&req.identity)
+                .expect("present")
+                .sources
+                .insert(req.source);
+            if current.grant.attempt == req.attempt {
+                return AdmissionDecision::Granted(current.grant);
+            }
+            // Legacy local path only: a newer attempt supersedes the
+            // held one here (the wire path never reaches this branch
+            // with a distinct attempt — see `request_wire`). The older
+            // attempt becomes stale, so its delayed wire duplicates
+            // can no longer overwrite this entry.
+            self.mark_attempt_stale(&current.grant);
+            self.latest_attempt
+                .insert(req.identity.clone(), req.attempt.clone());
+            self.stale_attempts
+                .remove(&(req.identity.clone(), req.attempt.clone()));
+            let revision = self.bump_revision(&req.identity, current.grant.revision);
+            let entry = self.entries.get_mut(&req.identity).expect("present");
+            entry.grant = AdmissionGrant {
+                identity: req.identity.clone(),
+                attempt: req.attempt.clone(),
+                authority: self.authority.clone(),
+                revision,
+                expires_at: now.saturating_add(self.ttl_secs),
+            };
+            return AdmissionDecision::Granted(entry.grant.clone());
+        }
+        if self.entries.len() >= MAX_TRANSMITTER_SLOTS {
+            return AdmissionDecision::RoomFull;
+        }
+        self.latest_attempt
+            .insert(req.identity.clone(), req.attempt.clone());
+        // O caminho local puro concede de novo (semântica legada):
+        // a tentativa admitida agora deixa de contar como stale para
+        // um refresh de fio posterior dentro desta concessão viva.
+        self.stale_attempts
+            .remove(&(req.identity.clone(), req.attempt.clone()));
+        let revision = self.bump_revision(&req.identity, 0);
+        let grant = AdmissionGrant {
+            identity: req.identity.clone(),
+            attempt: req.attempt.clone(),
+            authority: self.authority.clone(),
+            revision,
+            expires_at: now.saturating_add(self.ttl_secs),
+        };
+        self.entries.insert(
+            req.identity.clone(),
+            ArbiterEntry {
+                grant: grant.clone(),
+                sources: HashSet::from([req.source]),
+            },
+        );
+        AdmissionDecision::Granted(grant)
+    }
+
+    /// Wire-path request (`handle_admission`): the same pure decision,
+    /// but correlated with the authenticated attempt ordering and the
+    /// monotonic window of the burst being answered — the signals a
+    /// duplicated broker delivery cannot forge past the identity
+    /// signature. A request is refused (`Waiting`, i.e. emit nothing)
+    /// when its `(identity, attempt, source)` was released (tombstone),
+    /// when its attempt was superseded by a newer accepted attempt or
+    /// seen before under a different latest attempt, or when its
+    /// window reorders below the highest accepted window of the same
+    /// attempt. A distinct attempt arriving while another attempt of
+    /// the same identity holds the slot NEVER supersedes it here
+    /// (`Waiting`, emit nothing), whatever its window: `window_seq`
+    /// restarts in every new client process, so window order across
+    /// attempts proves nothing about succession (an old attempt may
+    /// carry window 50, a restarted successor window 1, and a second
+    /// process presenting the same identity could carry any window at
+    /// all). The active attempt is kept until its correlated release
+    /// or expiry frees the slot; only then is a distinct attempt
+    /// admitted. A never-before-seen old attempt delivered late by
+    /// another broker therefore can neither replace the active grant
+    /// nor block its renewal. Wall-clock timestamps never order
+    /// distinct attempts here either. A same-burst duplicate delivered by
+    /// another broker while the grant is held is a refresh: it returns
+    /// the current grant unchanged. The pure legacy `request` above is
+    /// untouched
+    /// (including `RoomFull` when the room is full), and local
+    /// re-admission with the same attempt keeps working through it;
+    /// only the wire path is replay-blocked. When the room is full
+    /// and the identity holds no entry, `RoomFull` still wins over the
+    /// tombstone check, mirroring the pure path's legacy answer.
+    pub(crate) fn request_wire(
+        &mut self,
+        broker: &str,
+        req: &AdmissionRequest,
+        now: u64,
+        window: u64,
+    ) -> AdmissionDecision {
+        self.prune(now);
+        let present = self.entries.contains_key(&req.identity);
+        if !present && self.entries.len() >= MAX_TRANSMITTER_SLOTS {
+            return AdmissionDecision::RoomFull;
+        }
+        let attempt_key = (req.identity.clone(), req.attempt.clone());
+        if self.released_attempts.contains_key(&(
+            req.identity.clone(),
+            req.attempt.clone(),
+            req.source.as_str().to_string(),
+        )) {
+            return AdmissionDecision::Waiting;
+        }
+        if self.stale_attempts.contains_key(&attempt_key) {
+            return AdmissionDecision::Waiting;
+        }
+        if let Some(latest) = self.latest_attempt.get(&req.identity)
+            && latest != &req.attempt
+            && self.attempt_windows.contains_key(&attempt_key)
+        {
+            return AdmissionDecision::Waiting;
+        }
+        if window > 0
+            && let Some(highest) = self.attempt_windows.get(&attempt_key)
+            && window < *highest
+        {
+            return AdmissionDecision::Waiting;
+        }
+        // Distinct attempt, active slot held: always wait. No window
+        // comparison can prove succession across attempts (the
+        // sequence restarts per client process, and another process
+        // may present the same identity), so the held attempt keeps
+        // its grant — and its renewal — until the correlated release
+        // or expiry frees the slot. The same attempt (either source)
+        // falls through to the refresh below.
+        if let Some(current) = self.entries.get(&req.identity)
+            && current.grant.attempt != req.attempt
+        {
+            return AdmissionDecision::Waiting;
+        }
+        let decision = self.request(broker, req, now);
+        if window > 0 && matches!(decision, AdmissionDecision::Granted(_)) {
+            let highest = self.attempt_windows.entry(attempt_key).or_insert(0);
+            *highest = (*highest).max(window);
+        }
+        decision
+    }
+
+    /// Correlated release (production path): frees the source only
+    /// when the presented grant is EXACTLY the entry's current grant
+    /// — same identity, attempt, authority epoch, revision and
+    /// expiry (all fields of the signed grant). A delayed/duplicated
+    /// release from an older attempt (or an older revision of the
+    /// same attempt, already renewed) therefore frees nothing: the
+    /// check and the removal happen together under the caller's lock,
+    /// so a new attempt of the same device is never evicted by the
+    /// old attempt's goodbye. Signature verification stays with the
+    /// caller; this is the atomic match against live arbiter state.
+    pub(crate) fn release_source_grant(
+        &mut self,
+        grant: &AdmissionGrant,
+        source: TransmitterSource,
+        now: u64,
+    ) -> bool {
+        self.prune(now);
+        let (emptied, removed) = match self.entries.get_mut(&grant.identity) {
+            Some(entry)
+                if entry.grant.authority == grant.authority
+                    && entry.grant.attempt == grant.attempt
+                    && entry.grant.revision == grant.revision
+                    && entry.grant.expires_at == grant.expires_at =>
+            {
+                let removed = entry.sources.remove(&source);
+                (entry.sources.is_empty(), removed)
+            }
+            _ => return false,
+        };
+        if removed {
+            // Wire tombstone for this exact (attempt, source): a
+            // delayed duplicate delivered by another broker after the
+            // release must not reoccupy the slot (see `request_wire`).
+            self.released_attempts.insert(
+                (
+                    grant.identity.clone(),
+                    grant.attempt.clone(),
+                    source.as_str().to_string(),
+                ),
+                Self::wire_blocked_until(grant.expires_at),
+            );
+        }
+        if emptied {
+            self.entries.remove(&grant.identity);
+            self.mark_attempt_stale(grant);
+        }
+        true
+    }
+
+    pub(crate) fn release_source(&mut self, identity: &str, source: TransmitterSource, now: u64) {
+        self.prune(now);
+        let mut released_grant: Option<AdmissionGrant> = None;
+        let emptied = match self.entries.get_mut(identity) {
+            Some(entry) => {
+                if entry.sources.remove(&source) {
+                    released_grant = Some(entry.grant.clone());
+                }
+                entry.sources.is_empty()
+            }
+            None => false,
+        };
+        if let Some(grant) = &released_grant {
+            self.released_attempts.insert(
+                (
+                    identity.to_string(),
+                    grant.attempt.clone(),
+                    source.as_str().to_string(),
+                ),
+                Self::wire_blocked_until(grant.expires_at),
+            );
+        }
+        if emptied {
+            self.entries.remove(identity);
+            if let Some(grant) = &released_grant {
+                self.mark_attempt_stale(grant);
+            }
+        }
+    }
+
+    /// Extends the presented grant when it is the identity's current grant
+    /// at the expiry boundary (`now <= expires_at`). A delayed duplicate
+    /// renew of an already-superseded revision of the SAME attempt
+    /// returns the current grant unchanged; a grant from another
+    /// authority (previous epoch — including a seeded placeholder of
+    /// that epoch, whose authority only matches the presented old
+    /// grant, never this arbiter's), a different attempt, an invented
+    /// higher revision, or an expired slot never renews. The authority
+    /// and attempt checks run BEFORE any lower-revision handling, so a
+    /// stale renew can never be answered with another attempt's grant.
+    pub(crate) fn renew(&mut self, grant: &AdmissionGrant, now: u64) -> Option<AdmissionGrant> {
+        self.prune(now);
+        if grant.authority != self.authority {
+            return None;
+        }
+        let current = self.entries.get(&grant.identity)?;
+        if current.grant.attempt != grant.attempt {
+            return None;
+        }
+        if current.grant.authority != self.authority {
+            return None;
+        }
+        if grant.revision > current.grant.revision {
+            return None;
+        }
+        if grant.revision < current.grant.revision {
+            return Some(current.grant.clone());
+        }
+        let revision = self.bump_revision(&grant.identity, current.grant.revision);
+        let entry = self.entries.get_mut(&grant.identity).expect("present");
+        entry.grant.revision = revision;
+        entry.grant.expires_at = now.saturating_add(self.ttl_secs);
+        Some(entry.grant.clone())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn occupied(&self, now: u64) -> usize {
+        self.entries
+            .values()
+            .filter(|e| now <= e.grant.expires_at)
+            .count()
+    }
+
+    /// Current unexpired entries as persistable records (deterministic order).
+    pub(crate) fn records(&self, now: u64) -> Vec<AdmissionGrantRecord> {
+        self.entries
+            .values()
+            .filter(|e| now <= e.grant.expires_at)
+            .map(|e| {
+                let mut sources: Vec<TransmitterSource> = e.sources.iter().copied().collect();
+                sources.sort_by_key(|s| s.as_str());
+                AdmissionGrantRecord {
+                    grant: e.grant.clone(),
+                    sources,
+                }
+            })
+            .collect()
+    }
+
+    /// Seeds slots a previous epoch had issued (persisted before emission)
+    /// as occupied-but-not-renewable placeholders: their grants keep the
+    /// identity's slot until their own expiry, and `renew` on them fails
+    /// here because their authority differs from this arbiter's.
+    pub(crate) fn seed(&mut self, records: &[AdmissionGrantRecord], now: u64) {
+        for record in records {
+            let grant = &record.grant;
+            if now > grant.expires_at || grant.identity.is_empty() {
+                continue;
+            }
+            let slot = self
+                .last_revision
+                .entry(grant.identity.clone())
+                .or_insert(0);
+            *slot = (*slot).max(grant.revision);
+            if !self.entries.contains_key(&grant.identity) {
+                self.latest_attempt
+                    .insert(grant.identity.clone(), grant.attempt.clone());
+            }
+            self.entries
+                .entry(grant.identity.clone())
+                .or_insert(ArbiterEntry {
+                    grant: grant.clone(),
+                    sources: record.sources.iter().copied().collect(),
+                });
+        }
+    }
+}
+
+/// Requester-side correlation: only a signed-then-verified grant for the
+/// current attempt (checked by the caller) may be noted here. Presence
+/// hints never reach this gate.
+pub(crate) struct AdmissionGate {
+    attempt: Option<String>,
+    grant: Option<AdmissionGrant>,
+    room_full: bool,
+}
+
+impl AdmissionGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            attempt: None,
+            grant: None,
+            room_full: false,
+        }
+    }
+
+    pub(crate) fn begin_attempt(&mut self, attempt: &str) {
+        self.attempt = Some(attempt.to_string());
+        self.grant = None;
+        self.room_full = false;
+    }
+
+    #[allow(dead_code)] // synthetic seam: production uses note_grant_authenticated
+    pub(crate) fn note_grant(&mut self, _broker: &str, grant: &AdmissionGrant, now: u64) {
+        // Synthetic seam (injected clocks in pure tests): the wall
+        // expiry still filters here. The production path uses
+        // `note_grant_authenticated`, which never consults the local
+        // wall clock — only the signed duration anchored on the
+        // monotonic deadline bounds a grant's life there.
+        if now > grant.expires_at {
+            return;
+        }
+        self.note_grant_authenticated(grant);
+    }
+
+    /// Production correlation: a signed-then-verified grant for the
+    /// current attempt is recorded regardless of the local wall
+    /// clock versus the owner's `expires_at`. Clock skew within (or
+    /// beyond) the envelope tolerance must neither wait forever
+    /// (client ahead past `expires_at`) nor drop the grant at the
+    /// skewed wall expiry ahead of the authenticated monotonic
+    /// renewal; the caller anchors that monotonic deadline from the
+    /// signed duration (`expires_at - issued_at`) instead.
+    pub(crate) fn note_grant_authenticated(&mut self, grant: &AdmissionGrant) {
+        if self.attempt.as_deref() != Some(grant.attempt.as_str()) {
+            return;
+        }
+        if let Some(current) = &self.grant
+            && (grant.revision < current.revision
+                || (grant.revision == current.revision
+                    && current.identity == grant.identity
+                    && current.authority == grant.authority))
+        {
+            return;
+        }
+        self.grant = Some(grant.clone());
+    }
+
+    /// The grant recorded for the current attempt, with no wall-clock
+    /// expiry applied (the production decision is monotonic-only;
+    /// `decision(now)` remains the synthetic seam above).
+    pub(crate) fn current_grant(&self) -> Option<AdmissionGrant> {
+        self.grant.clone()
+    }
+
+    pub(crate) fn has_room_full(&self) -> bool {
+        self.room_full
+    }
+
+    pub(crate) fn note_room_full(&mut self, _broker: &str, attempt: &str, _now: u64) {
+        if self.attempt.as_deref() == Some(attempt) {
+            self.room_full = true;
+        }
+    }
+
+    #[allow(dead_code)] // synthetic seam: production derives from the monotonic deadline
+    pub(crate) fn decision(&self, now: u64) -> AdmissionDecision {
+        if let Some(grant) = &self.grant
+            && now <= grant.expires_at
+        {
+            return AdmissionDecision::Granted(grant.clone());
+        }
+        if self.room_full {
+            return AdmissionDecision::RoomFull;
+        }
+        AdmissionDecision::Waiting
+    }
+}
+
+impl Default for AdmissionGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------- admission signatures (p256 ECDSA over SHA-256) ----------
+//
+// The room token AES-encrypts every envelope, but every participant holds
+// that token, so encryption cannot prove the owner issued a grant. Grants
+// and refusals are therefore signed with the owner's private key (kept only
+// in the local config, never in an invite); invites carry the public key as
+// the optional fragment field `k=` so a transmitter can verify the anchor
+// it was given. Legacy links without `k=` still watch as before; they
+// simply cannot admit a transmitter. Each transmitter likewise signs its
+// requests/renewals/releases with its own keypair, whose public key IS its
+// identity, so a participant cannot renew, release or capture another
+// identity's slot.
+
+pub(crate) type SigningKey = p256::ecdsa::SigningKey;
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+pub(crate) fn new_signing_key() -> SigningKey {
+    loop {
+        let scalar: [u8; 32] = rand::random();
+        if let Ok(key) = SigningKey::from_slice(&scalar) {
+            return key;
+        }
+    }
+}
+
+pub(crate) fn signing_key_from_hex(s: &str) -> Option<SigningKey> {
+    let bytes = hex_decode(s.trim())?;
+    SigningKey::from_slice(&bytes).ok()
+}
+
+pub(crate) fn signing_key_hex(key: &SigningKey) -> String {
+    hex(&key.to_bytes())
+}
+
+pub(crate) fn valid_signing_key_hex(s: &str) -> bool {
+    signing_key_from_hex(s).is_some()
+}
+
+pub(crate) fn pubkey_hex(key: &SigningKey) -> String {
+    hex(key.verifying_key().to_sec1_point(true).as_bytes())
+}
+
+pub(crate) fn pubkey_hex_from_private_hex(s: &str) -> Option<String> {
+    signing_key_from_hex(s).map(|key| pubkey_hex(&key))
+}
+
+fn verifying_key_from_hex(s: &str) -> Option<p256::ecdsa::VerifyingKey> {
+    let bytes = hex_decode(s.trim())?;
+    p256::ecdsa::VerifyingKey::from_sec1_bytes(&bytes).ok()
+}
+
+pub(crate) fn valid_pubkey_hex(s: &str) -> bool {
+    verifying_key_from_hex(s).is_some()
+}
+
+fn sign_hex(key: &SigningKey, message: &str) -> String {
+    use p256::ecdsa::signature::Signer as _;
+    let signature: p256::ecdsa::Signature = key.sign(message.as_bytes());
+    hex(&signature.to_bytes())
+}
+
+fn verify_hex(pubhex: &str, message: &str, signature_hex: &str) -> bool {
+    use p256::ecdsa::signature::Verifier as _;
+    let Some(vk) = verifying_key_from_hex(pubhex) else {
+        return false;
+    };
+    let Some(bytes) = hex_decode(signature_hex.trim()) else {
+        return false;
+    };
+    let Ok(signature) = p256::ecdsa::Signature::from_slice(&bytes) else {
+        return false;
+    };
+    vk.verify(message.as_bytes(), &signature).is_ok()
+}
+
+pub(crate) fn grant_signing_message(room: &str, grant: &AdmissionGrant) -> String {
+    format!(
+        "instscreen-adm-v1|grant|{room}|{}|{}|{}|{}|{}",
+        grant.authority, grant.attempt, grant.identity, grant.revision, grant.expires_at
+    )
+}
+
+pub(crate) fn room_full_signing_message(
+    room: &str,
+    authority: &str,
+    attempt: &str,
+    identity: &str,
+) -> String {
+    format!("instscreen-adm-v1|full|{room}|{authority}|{attempt}|{identity}")
+}
+
+pub(crate) fn deny_signing_message(
+    room: &str,
+    authority: &str,
+    attempt: &str,
+    identity: &str,
+    revision: u64,
+    expires_at: u64,
+) -> String {
+    format!(
+        "instscreen-adm-v1|deny|{room}|{authority}|{attempt}|{identity}|{revision}|{expires_at}"
+    )
+}
+
+pub(crate) fn request_signing_message(room: &str, req: &AdmissionRequest, ts: u64) -> String {
+    format!(
+        "instscreen-adm-req-v1|{room}|{}|{}|{}|{ts}",
+        req.attempt,
+        req.identity,
+        req.source.as_str()
+    )
+}
+
+pub(crate) fn renew_signing_message(room: &str, grant: &AdmissionGrant, ts: u64) -> String {
+    format!(
+        "instscreen-adm-ren-v1|{room}|{}|{}|{}|{}|{}|{ts}",
+        grant.authority, grant.attempt, grant.identity, grant.revision, grant.expires_at
+    )
+}
+
+#[allow(dead_code)] // legacy shape kept for reference; production releases are grant-correlated (v2)
+pub(crate) fn release_signing_message(
+    room: &str,
+    identity: &str,
+    source: TransmitterSource,
+    ts: u64,
+) -> String {
+    format!(
+        "instscreen-adm-rel-v1|{room}|{identity}|{}|{ts}",
+        source.as_str()
+    )
+}
+
+// Correlated variants (blocker fix): every production request, renewal
+// and release binds a requester nonce + monotonic window (request/
+// renew) or the full grant (release: attempt, authority epoch,
+// revision, expiry), so a captured or delayed message can neither
+// extend a grant nor free a newer attempt's slot. The v1 shapes above
+// stay as the legacy fallback only.
+
+pub(crate) fn request_signing_message2(
+    room: &str,
+    req: &AdmissionRequest,
+    ts: u64,
+    nonce: &str,
+    window: u64,
+) -> String {
+    format!(
+        "instscreen-adm-req-v2|{room}|{}|{}|{}|{ts}|{window}|{nonce}",
+        req.attempt,
+        req.identity,
+        req.source.as_str()
+    )
+}
+
+pub(crate) fn renew_signing_message2(
+    room: &str,
+    grant: &AdmissionGrant,
+    ts: u64,
+    nonce: &str,
+    window: u64,
+) -> String {
+    format!(
+        "instscreen-adm-ren-v2|{room}|{}|{}|{}|{}|{}|{ts}|{window}|{nonce}",
+        grant.authority, grant.attempt, grant.identity, grant.revision, grant.expires_at
+    )
+}
+
+pub(crate) fn release_signing_message2(
+    room: &str,
+    grant: &AdmissionGrant,
+    source: TransmitterSource,
+    ts: u64,
+) -> String {
+    format!(
+        "instscreen-adm-rel-v2|{room}|{}|{}|{}|{}|{}|{}|{ts}",
+        grant.authority,
+        grant.attempt,
+        grant.identity,
+        grant.revision,
+        grant.expires_at,
+        source.as_str()
+    )
+}
+
+/// Owner emission attestation: binds one grant issuance/renewal to the
+/// requester's nonce + monotonic window and to the issuance instant,
+/// so the client can anchor a conservative monotonic deadline of
+/// `expires_at - issued_at` (signed duration) minus a fixed 2 s margin
+/// at FIRST receipt — independent of the client's wall clock, and
+/// never extended by a duplicate, a reordered older emission (its
+/// window was superseded/consumed), or a replayed envelope.
+pub(crate) fn emission_signing_message(
+    room: &str,
+    grant: &AdmissionGrant,
+    issued_at: u64,
+    nonce: &str,
+    window: u64,
+) -> String {
+    format!(
+        "instscreen-adm-emit-v1|grant|{room}|{}|{}|{}|{}|{}|{issued_at}|{window}|{nonce}",
+        grant.authority, grant.attempt, grant.identity, grant.revision, grant.expires_at
+    )
+}
+
+pub(crate) fn full_emission_signing_message(
+    room: &str,
+    authority: &str,
+    attempt: &str,
+    identity: &str,
+    issued_at: u64,
+    nonce: &str,
+    window: u64,
+) -> String {
+    format!(
+        "instscreen-adm-emit-v1|full|{room}|{authority}|{attempt}|{identity}|{issued_at}|{window}|{nonce}"
+    )
+}
+
+pub(crate) fn deny_emission_signing_message(
+    room: &str,
+    grant: &AdmissionGrant,
+    issued_at: u64,
+    nonce: &str,
+    window: u64,
+) -> String {
+    format!(
+        "instscreen-adm-emit-v1|deny|{room}|{}|{}|{}|{}|{}|{issued_at}|{window}|{nonce}",
+        grant.authority, grant.attempt, grant.identity, grant.revision, grant.expires_at
+    )
+}
+
+pub(crate) fn sign_grant(key: &SigningKey, room: &str, grant: &AdmissionGrant) -> String {
+    sign_hex(key, &grant_signing_message(room, grant))
+}
+
+pub(crate) fn verify_grant_signature(
+    pubhex: &str,
+    room: &str,
+    grant: &AdmissionGrant,
+    signature_hex: &str,
+) -> bool {
+    verify_hex(pubhex, &grant_signing_message(room, grant), signature_hex)
+}
+
+pub(crate) fn sign_room_full(
+    key: &SigningKey,
+    room: &str,
+    authority: &str,
+    attempt: &str,
+    identity: &str,
+) -> String {
+    sign_hex(
+        key,
+        &room_full_signing_message(room, authority, attempt, identity),
+    )
+}
+
+pub(crate) fn verify_room_full_signature(
+    pubhex: &str,
+    room: &str,
+    authority: &str,
+    attempt: &str,
+    identity: &str,
+    signature_hex: &str,
+) -> bool {
+    verify_hex(
+        pubhex,
+        &room_full_signing_message(room, authority, attempt, identity),
+        signature_hex,
+    )
+}
+
+/// Links extra fields on `RelayConfig`: the signed invite carries the
+/// owner's public key in the fragment (`&k=<pubhex>`). Plain `link` keeps
+/// the legacy shape exactly.
+impl RelayConfig {
+    pub fn link_with_pubkey(&self, room: &Room, pubhex: &str) -> String {
+        format!(
+            "{INVITE_PREFIX}sala/{}#t={}&k={}",
+            room.id, room.token, pubhex
+        )
+    }
+}
+
+/// Parses a joinable invite for a would-be transmitter: room pair plus the
+/// owner public-key anchor (`k=`), which legacy watch-only links lack.
+pub(crate) fn parse_join_link(link: &str) -> Result<(Room, String)> {
+    let link = link.trim();
+    if link.is_empty() || link.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("Link inválido.");
+    }
+    let (base, frag) = link
+        .split_once('#')
+        .context("Esse link não parece do instScreen (falta o código da sala).")?;
+    let canonical = "instscreen://sala/";
+    let mut token: Option<&str> = None;
+    let mut anchor: Option<&str> = None;
+    for field in frag.split('&') {
+        if let Some(t) = field.strip_prefix("t=") {
+            if token.is_some() {
+                bail!("Link inválido.");
+            }
+            token = Some(t);
+        } else if let Some(k) = field.strip_prefix("k=") {
+            if anchor.is_some() {
+                bail!("Link inválido.");
+            }
+            anchor = Some(k);
+        }
+    }
+    let token = token
+        .filter(|t| !t.is_empty())
+        .context("Link incompleto: falta o código da sala.")?;
+    let anchor = anchor
+        .filter(|k| valid_pubkey_hex(k))
+        .context("Link sem a âncora do dono (k=): não dá para verificar a admissão. Peça um link novo para quem transmite.")?;
+    let room_id = if base.len() >= canonical.len()
+        && base[..canonical.len()].eq_ignore_ascii_case(canonical)
+    {
+        let id = &base[canonical.len()..];
+        if id.is_empty() || id.contains('/') || id.contains('?') {
+            bail!("Link inválido.");
+        }
+        id.to_string()
+    } else {
+        frag.split('&')
+            .find_map(|p| p.strip_prefix("s="))
+            .filter(|s| !s.is_empty())
+            .context("Link incompleto: falta o código da sala.")?
+            .to_string()
+    };
+    Ok((
+        Room {
+            id: room_id,
+            token: token.to_string(),
+        },
+        anchor.to_string(),
+    ))
+}
+
+/// Per-transmitter presence topic: stable per (token, identity), opaque to
+/// broker observers like the room presence topic.
+pub(crate) fn topic_transmitter_presence(token: &str, identity: &str) -> String {
+    let h = Sha256::digest(format!("instscreen-v2-txpresence:{token}:{identity}").as_bytes());
+    format!("instscreen/v2/{}/p", hex(&h[..8]))
+}
+
+/// Wildcard every room-presence topic shares (`instscreen/v2/<tag>/p`):
+/// the owner's room-presence topic and each joiner transmitter's
+/// per-identity topic both match. A discovery subscription opens each
+/// publish with the room key and the publish's own topic as AAD, so
+/// only notices sealed for THIS room pass — other rooms' publishes on
+/// the wildcard never open and are dropped before they can group.
+pub(crate) const PRESENCE_WILDCARD: &str = "instscreen/v2/+/p";
+
+/// Grouping key of the room owner in an [`OriginRegistry`]: the owner
+/// publishes from an ephemeral per-epoch instance id, so all owner
+/// epochs group under one slot (a restart supersedes the previous
+/// epoch's entry instead of leaving a phantom second owner).
+pub(crate) const OWNER_ORIGIN_KEY: &str = "owner";
+
+/// One discovered transmitter origin of a room (etapa 3, 2.2): the
+/// owner (grouped under [`OWNER_ORIGIN_KEY`]) or one joiner identity
+/// (its public key). `identity` is the sealed notice's instance. A
+/// notice grants nothing by itself — presence is discovery only;
+/// media still requires a direct offer the origin admits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiscoveredOrigin {
+    pub key: String,
+    pub identity: String,
+    pub owner: bool,
+    pub live: bool,
+    pub expires_at: u64,
+    pub revision: u64,
+    pub connection: u64,
+}
+
+/// Host topic an offer to this origin must be published on: the
+/// owner's v2 host topic, or the joiner's demarcated transmitter
+/// host topic derived from its identity. Computed for the signaling
+/// day at offer time (topics rotate daily).
+pub(crate) fn origin_host_topic(token: &str, day: u64, owner: bool, identity: &str) -> String {
+    if owner {
+        topic_host_v2(token, day)
+    } else {
+        topic_transmitter_host_v2(token, day, identity)
+    }
+}
+
+/// Deduplicated, expiring registry of one room's transmitter origins,
+/// fed from every broker at once (the same notice arriving retained
+/// and live on several brokers collapses to ONE entry). Pure policy
+/// over a caller-supplied `now` (epoch seconds): a notice is accepted
+/// only while unexpired and at least as new as the entry it would
+/// replace (presence order key: epoch, revision, instance); an
+/// offline/Will tombstones its (origin, connection) generation so a
+/// delayed duplicate can never resurrect it; expired entries purge on
+/// read. `Online` notices register the origin as known-but-not-live:
+/// discovery records them, media offers go only to `live` origins.
+#[derive(Default)]
+pub(crate) struct OriginRegistry {
+    by_key: std::collections::BTreeMap<String, DiscoveredOrigin>,
+    dead: std::collections::HashMap<String, u64>,
+}
+
+impl OriginRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn key_for(owner: bool, instance: &str) -> String {
+        if owner {
+            OWNER_ORIGIN_KEY.to_string()
+        } else {
+            instance.to_string()
+        }
+    }
+
+    /// Applies one authenticated notice. Returns true when the stored
+    /// entry changed (new origin, or a strictly newer notice won).
+    pub(crate) fn note(&mut self, owner: bool, notice: &PresenceNotice, now: u64) -> bool {
+        if now > notice.expires_at {
+            return false;
+        }
+        let key = Self::key_for(owner, &notice.instance);
+        if self.dead.get(&key).is_some_and(|&c| notice.connection <= c) {
+            return false;
+        }
+        let fresh = DiscoveredOrigin {
+            key: key.clone(),
+            identity: notice.instance.clone(),
+            owner,
+            live: notice.kind == PresenceKind::Live,
+            expires_at: notice.expires_at,
+            revision: notice.revision,
+            connection: notice.connection,
+        };
+        match self.by_key.get(&key) {
+            Some(old)
+                if Self::is_current(old, now)
+                    && presence_order_key(notice) < presence_order_key(&old_notice(old)) =>
+            {
+                false
+            }
+            Some(old) if old.identity == fresh.identity && old.revision == fresh.revision => {
+                // Renewal/duplicate of the same notice: only a later
+                // expiry moves the entry (idempotent across brokers).
+                if fresh.expires_at <= old.expires_at && fresh.live == old.live {
+                    return false;
+                }
+                let entry = self.by_key.get_mut(&key).expect("checked above");
+                entry.expires_at = entry.expires_at.max(fresh.expires_at);
+                entry.live = entry.live || fresh.live;
+                entry.connection = fresh.connection;
+                true
+            }
+            _ => {
+                self.by_key.insert(key, fresh);
+                true
+            }
+        }
+    }
+
+    fn is_current(entry: &DiscoveredOrigin, now: u64) -> bool {
+        now <= entry.expires_at
+    }
+
+    /// A Will / graceful-offline for one (origin, connection): removes
+    /// the entry only when it still carries that exact generation and
+    /// tombstones the generation against delayed duplicates. Returns
+    /// true when an entry was removed.
+    pub(crate) fn note_offline(&mut self, owner: bool, instance: &str, connection: u64) -> bool {
+        let key = Self::key_for(owner, instance);
+        let dead = self.dead.entry(key.clone()).or_insert(connection);
+        *dead = (*dead).max(connection);
+        match self.by_key.get(&key) {
+            Some(e) if e.identity == instance && e.connection == connection => {
+                self.by_key.remove(&key);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drops every entry whose sealed lifetime has passed at `now`.
+    pub(crate) fn purge(&mut self, now: u64) {
+        self.by_key.retain(|_, e| now <= e.expires_at);
+    }
+
+    /// Every unexpired discovered origin, owner first, then by
+    /// identity — the grouping order the viewer lays cells out in.
+    pub(crate) fn origins(&mut self, now: u64) -> Vec<DiscoveredOrigin> {
+        self.purge(now);
+        let mut out: Vec<DiscoveredOrigin> = self.by_key.values().cloned().collect();
+        out.sort_by(|a, b| {
+            b.owner
+                .cmp(&a.owner)
+                .then_with(|| a.identity.cmp(&b.identity))
+        });
+        out
+    }
+
+    /// Unexpired origins currently announcing `Live` — the only ones
+    /// an offer may be sent to. Presence alone still grants no media:
+    /// the origin's hub admits or refuses the offer itself.
+    pub(crate) fn live_origins(&mut self, now: u64) -> Vec<DiscoveredOrigin> {
+        self.origins(now).into_iter().filter(|o| o.live).collect()
+    }
+}
+
+fn old_notice(entry: &DiscoveredOrigin) -> PresenceNotice {
+    PresenceNotice {
+        instance: entry.identity.clone(),
+        connection: entry.connection,
+        revision: entry.revision,
+        kind: if entry.live {
+            PresenceKind::Live
+        } else {
+            PresenceKind::Online
+        },
+        expires_at: entry.expires_at,
+    }
+}
+
+/// Long-lived per-room origin discovery (etapa 3, 2.2): one thread per
+/// broker subscribes the presence wildcard and feeds the shared
+/// [`OriginRegistry`] with every notice this room's key opens
+/// (owner + joiner transmitters), reconnecting on dropout until
+/// stopped. Retained notices seed the registry at subscribe time, so
+/// already-live origins appear without waiting for a renewal.
+/// Dropping the handle stops the threads (they notice within a read
+/// timeout and exit; nothing joins them on the UI thread).
+pub(crate) struct OriginDiscovery {
+    pub registry: Arc<Mutex<OriginRegistry>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl OriginDiscovery {
+    pub(crate) fn start(brokers: &[String], token: &str) -> Self {
+        let registry = Arc::new(Mutex::new(OriginRegistry::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let owner_topic = topic_presence(token);
+        for broker in brokers {
+            let (registry, stop, token, owner_topic, broker) = (
+                registry.clone(),
+                stop.clone(),
+                token.to_string(),
+                owner_topic.clone(),
+                broker.clone(),
+            );
+            std::thread::Builder::new()
+                .name("instscreen-discover".into())
+                .spawn(move || {
+                    let key = key_for(&token);
+                    while !stop.load(Relaxed) {
+                        let mut conn = match Conn::open(&broker, &[PRESENCE_WILDCARD.to_string()]) {
+                            Ok(c) => c,
+                            Err(_) => {
+                                // Reconnect cadence without ever
+                                // blocking shutdown for long.
+                                let until = Instant::now() + Duration::from_secs(2);
+                                while !stop.load(Relaxed) && Instant::now() < until {
+                                    std::thread::sleep(Duration::from_millis(100));
+                                }
+                                continue;
+                            }
+                        };
+                        loop {
+                            if stop.load(Relaxed) {
+                                return;
+                            }
+                            match conn.read_packet() {
+                                Ok(Some((3, flags, body))) => {
+                                    let Some((topic, payload)) = mqtt_parse_publish(flags, &body)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some((notice, will, offline)) =
+                                        open_presence_notice(&key, &topic, &payload)
+                                    else {
+                                        continue;
+                                    };
+                                    let owner = topic == owner_topic;
+                                    let mut reg = registry.lock().unwrap();
+                                    if will || offline {
+                                        reg.note_offline(
+                                            owner,
+                                            &notice.instance,
+                                            notice.connection,
+                                        );
+                                    } else {
+                                        reg.note(owner, &notice, now_secs());
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                })
+                .expect("spawn origin discovery thread");
+        }
+        Self { registry, stop }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+impl Drop for OriginDiscovery {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Production admission authority of one owner epoch: wraps the arbiter
+/// with signing, persist-before-emit and restart quarantine. `Pending`
+/// means "emit nothing" (quarantined, or the snapshot could not be
+/// persisted); the requester simply keeps waiting.
+pub(crate) type AdmissionPersist = Arc<dyn Fn(&[AdmissionGrantRecord]) -> Result<()> + Send + Sync>;
+
+pub(crate) struct OwnerAdmissionConfig {
+    pub signer: Option<SigningKey>,
+    pub seeded: Vec<AdmissionGrantRecord>,
+    /// Explicit quarantine floor (epoch seconds): issuance stays
+    /// `Pending` until this instant even when no seeded grant implies
+    /// it — used when a persisted snapshot cannot prove the room empty
+    /// (missing after initialization, corrupt, unreadable), so the
+    /// floor is the maximum grant validity plus clock margin. `0`
+    /// means no explicit floor.
+    pub blocked_until: u64,
+    pub persist: Option<AdmissionPersist>,
+    pub ttl_secs: u64,
+    pub clock_margin_secs: u64,
+}
+
+impl OwnerAdmissionConfig {
+    pub(crate) fn ephemeral() -> Self {
+        Self {
+            signer: None,
+            seeded: Vec::new(),
+            blocked_until: 0,
+            persist: None,
+            ttl_secs: ADMISSION_TTL_SECS,
+            clock_margin_secs: ADMISSION_CLOCK_MARGIN_SECS,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum AdmissionOutcome {
+    Pending,
+    Decision(AdmissionDecision),
+}
+
+pub(crate) struct OwnerAdmission {
+    room_id: String,
+    epoch: String,
+    signer: SigningKey,
+    pubhex: String,
+    arbiter: Mutex<TransmitterArbiter>,
+    blocked_until: u64,
+    persist: Option<AdmissionPersist>,
+    ttl_secs: u64,
+    /// In-life epoch-seconds clock (production: wall time at install
+    /// plus monotonic elapsed — see `install_monotonic_life_clock`).
+    /// When set, every in-life slot decision (prune, revoke, renew,
+    /// quarantine, occupancy) reads THIS clock instead of the wall
+    /// `now` callers pass in, so a forward wall-clock jump cannot
+    /// expire live 90 s grants early and reuse their slots while
+    /// the holders still run on their monotonic deadlines. The
+    /// `now` arguments keep their meaning for authorities without
+    /// a life clock (tests inject them directly) and for the
+    /// construction-time snapshot seeding, which stays on the wall
+    /// clock across restarts.
+    life_clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+}
+
+impl OwnerAdmission {
+    pub(crate) fn new(room_id: &str, epoch: String, cfg: OwnerAdmissionConfig, now: u64) -> Self {
+        let signer = cfg.signer.unwrap_or_else(new_signing_key);
+        let pubhex = pubkey_hex(&signer);
+        let mut arbiter = TransmitterArbiter::with_ttl(&epoch, cfg.ttl_secs);
+        arbiter.seed(&cfg.seeded, now);
+        // Quarantine floor from EVERY seeded grant, computed before
+        // any `now` filter: a grant already expired by this epoch's
+        // local clock can still be live for a peer whose clock lags
+        // (the previous epoch's clock may also have run ahead), so
+        // filtering by `now` first would shorten the quarantine
+        // below `expires_at + clock_margin`. Grants long expired
+        // need no special case: their floor is simply in the past.
+        // Piso a partir do instante do restart quando TODA concessão
+        // semeada já venceu na parede: um salto de parede (+300s) ou
+        // uma suspensão durante a vida não move o relógio de vida
+        // (âncora monotônica boa), então `expires_at` persistido pode
+        // estar no passado da parede com os titulares ainda vivos
+        // no prazo monotônico deles — inclusive com salto depois da
+        // última emissão. Nesse caso a parede não prova morte:
+        // nenhum grant novo antes de restart + TTL máximo + margem.
+        // Se a última expiração semeada ainda está no futuro da
+        // parede, o salto ocorrido está limitado por ela e
+        // `expires_at + margem` já cobre os prazos monotônicos.
+        let restart_floor = match cfg.seeded.iter().map(|r| r.grant.expires_at).max() {
+            Some(latest) if latest <= now => now
+                .saturating_add(cfg.ttl_secs)
+                .saturating_add(cfg.clock_margin_secs),
+            _ => 0,
+        };
+        let blocked_until = cfg
+            .seeded
+            .iter()
+            .map(|r| r.grant.expires_at.saturating_add(cfg.clock_margin_secs))
+            .max()
+            .unwrap_or(0)
+            .max(cfg.blocked_until)
+            .max(restart_floor);
+        let ttl_secs = cfg.ttl_secs;
+        Self {
+            room_id: room_id.to_string(),
+            epoch,
+            signer,
+            pubhex,
+            arbiter: Mutex::new(arbiter),
+            blocked_until,
+            persist: cfg.persist,
+            ttl_secs,
+            life_clock: None,
+        }
+    }
+
+    /// Installs the in-life clock every slot decision will read
+    /// (tests inject a controlled clock here; production uses
+    /// `install_monotonic_life_clock`).
+    pub(crate) fn set_life_clock(&mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        self.life_clock = Some(clock);
+    }
+
+    /// Production life clock: the wall-clock reading at install plus
+    /// monotonic elapsed since install. It starts aligned with the
+    /// wall clock (so signed expiries and emission `issued_at` stay
+    /// comparable) and then advances only monotonically — a wall
+    /// jump in either direction never stretches or shrinks a live
+    /// grant's remaining life, matching the holders' own anchored
+    /// monotonic deadlines. A restart discards the anchor and the
+    /// next authority seeds from the wall clock again, as before.
+    pub(crate) fn install_monotonic_life_clock(&mut self) {
+        let base_wall = now_secs();
+        let base_mono = Instant::now();
+        self.set_life_clock(Arc::new(move || {
+            base_wall.saturating_add(base_mono.elapsed().as_secs())
+        }));
+    }
+
+    /// The installed life clock, when any.
+    pub(crate) fn life_clock_handle(&self) -> Option<Arc<dyn Fn() -> u64 + Send + Sync>> {
+        self.life_clock.clone()
+    }
+
+    /// Effective in-life `now`: the life clock when installed, else
+    /// the caller-supplied `now` (wall in production paths that never
+    /// installed one, a controlled fake in tests).
+    fn effective_now(&self, now: u64) -> u64 {
+        match &self.life_clock {
+            Some(clock) => clock(),
+            None => now,
+        }
+    }
+
+    /// Current epoch second on this authority's in-life clock (the
+    /// wall clock when no life clock is installed). Emission
+    /// attestations must use this — never a raw wall reading — so
+    /// `expires_at - issued_at` stays the signed TTL the life clock
+    /// actually granted, even under a wall jump.
+    pub(crate) fn epoch_now(&self) -> u64 {
+        self.effective_now(now_secs())
+    }
+
+    pub(crate) fn pubhex(&self) -> &str {
+        &self.pubhex
+    }
+
+    pub(crate) fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn blocked_until(&self) -> u64 {
+        self.blocked_until
+    }
+
+    pub(crate) fn quarantined(&self, now: u64) -> bool {
+        self.effective_now(now) < self.blocked_until
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn occupied(&self, now: u64) -> usize {
+        let now = self.effective_now(now);
+        self.arbiter.lock().unwrap().occupied(now)
+    }
+
+    fn persist(&self, records: &[AdmissionGrantRecord]) -> Result<()> {
+        match &self.persist {
+            Some(p) => p(records),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn request(
+        &self,
+        broker: &str,
+        req: &AdmissionRequest,
+        now: u64,
+    ) -> AdmissionOutcome {
+        let now = self.effective_now(now);
+        if self.quarantined(now) {
+            return AdmissionOutcome::Pending;
+        }
+        let mut arbiter = self.arbiter.lock().unwrap();
+        let backup = arbiter.clone();
+        let before = arbiter.records(now);
+        let decision = arbiter.request(broker, req, now);
+        if matches!(decision, AdmissionDecision::Granted(_)) {
+            let after = arbiter.records(now);
+            if after != before && self.persist(&after).is_err() {
+                *arbiter = backup;
+                return AdmissionOutcome::Pending;
+            }
+        }
+        AdmissionOutcome::Decision(decision)
+    }
+
+    /// Wire-path request (authenticated envelope carrying its
+    /// monotonic window): same persist-before-emit discipline as
+    /// `request`, decided by the arbiter's replay-correlated
+    /// `request_wire` instead of the pure local path.
+    pub(crate) fn request_wire(
+        &self,
+        broker: &str,
+        req: &AdmissionRequest,
+        now: u64,
+        window: u64,
+    ) -> AdmissionOutcome {
+        let now = self.effective_now(now);
+        if self.quarantined(now) {
+            return AdmissionOutcome::Pending;
+        }
+        let mut arbiter = self.arbiter.lock().unwrap();
+        let backup = arbiter.clone();
+        let before = arbiter.records(now);
+        let decision = arbiter.request_wire(broker, req, now, window);
+        if matches!(decision, AdmissionDecision::Granted(_)) {
+            let after = arbiter.records(now);
+            if after != before && self.persist(&after).is_err() {
+                *arbiter = backup;
+                return AdmissionOutcome::Pending;
+            }
+        }
+        AdmissionOutcome::Decision(decision)
+    }
+
+    pub(crate) fn renew(&self, grant: &AdmissionGrant, now: u64) -> AdmissionOutcome {
+        let now = self.effective_now(now);
+        if self.quarantined(now) {
+            return AdmissionOutcome::Pending;
+        }
+        let mut arbiter = self.arbiter.lock().unwrap();
+        let backup = arbiter.clone();
+        let before = arbiter.records(now);
+        match arbiter.renew(grant, now) {
+            Some(renewed) => {
+                let after = arbiter.records(now);
+                if after != before && self.persist(&after).is_err() {
+                    *arbiter = backup;
+                    return AdmissionOutcome::Pending;
+                }
+                AdmissionOutcome::Decision(AdmissionDecision::Granted(renewed))
+            }
+            None => AdmissionOutcome::Decision(AdmissionDecision::Waiting),
+        }
+    }
+
+    #[allow(dead_code)] // legacy identity-only release; production uses release_grant
+    pub(crate) fn release(&self, identity: &str, source: TransmitterSource, now: u64) {
+        let now = self.effective_now(now);
+        let mut arbiter = self.arbiter.lock().unwrap();
+        let before = arbiter.records(now);
+        arbiter.release_source(identity, source, now);
+        let after = arbiter.records(now);
+        if after != before {
+            let _ = self.persist(&after);
+        }
+    }
+
+    /// Grant-correlated release: the exact-match check against the
+    /// live entry runs under the arbiter lock in the same critical
+    /// section as the removal — a stale attempt/revision release
+    /// frees nothing even though the caller may legitimately have
+    /// received that older grant earlier.
+    pub(crate) fn release_grant(
+        &self,
+        grant: &AdmissionGrant,
+        source: TransmitterSource,
+        now: u64,
+    ) -> bool {
+        let now = self.effective_now(now);
+        let mut arbiter = self.arbiter.lock().unwrap();
+        let before = arbiter.records(now);
+        let released = arbiter.release_source_grant(grant, source, now);
+        let after = arbiter.records(now);
+        if after != before {
+            let _ = self.persist(&after);
+        }
+        released
+    }
+
+    pub(crate) fn ttl_secs(&self) -> u64 {
+        self.ttl_secs
+    }
+
+    /// The owner's own capture slot (identity = owner's public key). The
+    /// same quarantine and persist rules apply: issuance waits until the
+    /// previous epoch's grants have certainly expired.
+    pub(crate) fn admit_self(
+        &self,
+        attempt: &str,
+        source: TransmitterSource,
+        now: u64,
+    ) -> AdmissionDecision {
+        let req = AdmissionRequest {
+            identity: self.pubhex.clone(),
+            attempt: attempt.to_string(),
+            source,
+        };
+        match self.request("local", &req, now) {
+            AdmissionOutcome::Decision(d) => d,
+            AdmissionOutcome::Pending => AdmissionDecision::Waiting,
+        }
+    }
+
+    #[allow(dead_code)] // superseded by CaptureLease::release (grant-correlated)
+    pub(crate) fn release_self(&self, source: TransmitterSource, now: u64) {
+        self.release(&self.pubhex.clone(), source, now);
+    }
+
+    pub(crate) fn sign_grant(&self, grant: &AdmissionGrant) -> String {
+        sign_grant(&self.signer, &self.room_id, grant)
+    }
+
+    pub(crate) fn sign_room_full(&self, attempt: &str, identity: &str) -> String {
+        sign_room_full(&self.signer, &self.room_id, &self.epoch, attempt, identity)
+    }
+
+    /// Emission attestation over a grant issuance/renewal bound to
+    /// the requester's nonce/window (see `emission_signing_message`).
+    pub(crate) fn sign_emission(
+        &self,
+        grant: &AdmissionGrant,
+        issued_at: u64,
+        nonce: &str,
+        window: u64,
+    ) -> String {
+        sign_hex(
+            &self.signer,
+            &emission_signing_message(&self.room_id, grant, issued_at, nonce, window),
+        )
+    }
+
+    pub(crate) fn sign_full_emission(
+        &self,
+        attempt: &str,
+        identity: &str,
+        issued_at: u64,
+        nonce: &str,
+        window: u64,
+    ) -> String {
+        sign_hex(
+            &self.signer,
+            &full_emission_signing_message(
+                &self.room_id,
+                &self.epoch,
+                attempt,
+                identity,
+                issued_at,
+                nonce,
+                window,
+            ),
+        )
+    }
+
+    pub(crate) fn sign_deny_emission(
+        &self,
+        grant: &AdmissionGrant,
+        issued_at: u64,
+        nonce: &str,
+        window: u64,
+    ) -> String {
+        sign_hex(
+            &self.signer,
+            &deny_emission_signing_message(&self.room_id, grant, issued_at, nonce, window),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn sign_deny(&self, grant: &AdmissionGrant) -> String {
+        sign_hex(
+            &self.signer,
+            &deny_signing_message(
+                &self.room_id,
+                &self.epoch,
+                &grant.attempt,
+                &grant.identity,
+                grant.revision,
+                grant.expires_at,
+            ),
+        )
+    }
+}
+
+/// The owner's own capture lease over an `OwnerAdmission`: holds the
+/// self grant, renews it well inside its TTL on a background thread,
+/// and fail-closes the media gate (invoking `on_lost`, which closes
+/// the session hub's routes and peers) the moment a renewal is
+/// refused or persistence keeps failing past the conservative
+/// deadline (`expires_at - 2s`) — always before the arbiter could
+/// prune the entry at expiry and reuse the slot, so the four-slot cap
+/// holds for the capture's whole life. The retry variant (captures
+/// already running) also keeps asking through restart quarantine/
+/// full room with the gate closed; the one-shot admit holds nothing
+/// on refusal. `release` closes
+/// locally first (gate + `on_lost`) and only then frees the slot with
+/// the exact current grant.
+pub(crate) struct CaptureLease {
+    authority: Arc<OwnerAdmission>,
+    gate: Arc<AtomicBool>,
+    /// Epoch-seconds source for every deadline decision. Production
+    /// reuses the authority's installed life clock when it has one
+    /// (wall-aligned monotonic — a wall jump neither expires the
+    /// self grant early nor stretches it), falling back to the wall
+    /// clock; tests inject a controlled clock so the
+    /// fail-close-before-reuse invariant is pinned deterministically
+    /// instead of racing real time on a loaded runner.
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    inner: Mutex<CaptureLeaseInner>,
+    self_weak: Mutex<Option<std::sync::Weak<CaptureLease>>>,
+}
+
+struct CaptureLeaseInner {
+    grant: Option<AdmissionGrant>,
+    attempt: String,
+    source: TransmitterSource,
+    generation: u64,
+    lost: bool,
+    on_lost: Option<AdmissionCallback>,
+    thread: Option<JoinHandle<()>>,
+    /// Independent deadline watchdog: closes the gate at the
+    /// conservative deadline even while the renewer thread is
+    /// blocked inside a persist (holding the arbiter lock), so the
+    /// slot can never be reused under a still-open gate.
+    watchdog: Option<JoinHandle<()>>,
+    /// Generation the renewer thread was spawned for: an alive
+    /// thread from an older generation (watchdog/fail bumped it and
+    /// the thread has not exited yet) must not satisfy `ensure` —
+    /// a successor needs a fresh renewer+watchdog pair.
+    thread_generation: u64,
+    /// Exact grants a stale-generation holder (or a release) has
+    /// retired: a successor must never republish one of these — the
+    /// retiring holder frees it in the arbiter, and a later admit
+    /// simply draws a fresh revision instead. Pruned once expired.
+    retired: Vec<AdmissionGrant>,
+}
+
+impl CaptureLease {
+    pub(crate) fn start(authority: Arc<OwnerAdmission>, gate: Arc<AtomicBool>) -> Arc<Self> {
+        let clock = authority
+            .life_clock_handle()
+            .unwrap_or_else(|| Arc::new(now_secs));
+        Self::start_with_clock(authority, gate, clock)
+    }
+
+    pub(crate) fn start_with_clock(
+        authority: Arc<OwnerAdmission>,
+        gate: Arc<AtomicBool>,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Arc<Self> {
+        let lease = Arc::new(Self {
+            authority,
+            gate,
+            clock,
+            inner: Mutex::new(CaptureLeaseInner {
+                grant: None,
+                attempt: "dono-captura".to_string(),
+                source: TransmitterSource::Screen,
+                generation: 0,
+                lost: false,
+                on_lost: None,
+                thread: None,
+                watchdog: None,
+                thread_generation: 0,
+                retired: Vec::new(),
+            }),
+            self_weak: Mutex::new(None),
+        });
+        *lease.self_weak.lock().unwrap() = Some(Arc::downgrade(&lease));
+        lease
+    }
+
+    pub(crate) fn gate(&self) -> Arc<AtomicBool> {
+        self.gate.clone()
+    }
+
+    /// Registers the media-loss callback (close routes + peers). If
+    /// the lease already fail-closed before registration, the
+    /// callback replays immediately so no loss is ever dropped.
+    pub(crate) fn set_on_lost(&self, cb: AdmissionCallback) {
+        let replay = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.on_lost = Some(cb.clone());
+            inner.lost
+        };
+        if replay {
+            cb();
+        }
+    }
+
+    /// Admits (or re-checks) the self slot ONCE: a grant opens the
+    /// gate and starts the renewer; a refusal (quarantine/full)
+    /// keeps the gate closed and holds NOTHING — the caller was told
+    /// and decides when to ask again (a background retry here would
+    /// silently grab a freed slot for a capture that never started).
+    pub(crate) fn admit_self(&self, attempt: &str, source: TransmitterSource) -> AdmissionDecision {
+        self.admit_inner(attempt, source, false)
+    }
+
+    /// Like `admit_self`, but for a capture that is ALREADY running
+    /// (session-owned relay, local no-internet lease): refusals
+    /// retry in the background until the slot is won, then renewals
+    /// take over. The gate stays closed throughout the wait.
+    pub(crate) fn admit_self_retry(
+        &self,
+        attempt: &str,
+        source: TransmitterSource,
+    ) -> AdmissionDecision {
+        self.admit_inner(attempt, source, true)
+    }
+
+    fn prune_retired(inner: &mut CaptureLeaseInner, now: u64) {
+        inner.retired.retain(|g| now <= g.expires_at);
+    }
+
+    /// Marks one exact grant retired (true when newly marked): its
+    /// holder frees it in the arbiter after the lock drops, and no
+    /// publisher may adopt it in between — a successor that already
+    /// drew this exact grant from the arbiter is refused here and
+    /// draws a fresh revision on its next ask instead of publishing
+    /// a slot that is being freed under it.
+    fn retire_locked(inner: &mut CaptureLeaseInner, grant: &AdmissionGrant) -> bool {
+        if inner.retired.contains(grant) {
+            return false;
+        }
+        inner.retired.push(grant.clone());
+        true
+    }
+
+    fn admit_inner(
+        &self,
+        attempt: &str,
+        source: TransmitterSource,
+        retry: bool,
+    ) -> AdmissionDecision {
+        // The authority call below runs OUTSIDE `inner` (it may persist
+        // to disk); snapshot the generation first so a release (or a
+        // respawn) landing during that call is detected at publish:
+        // this caller then retires its just-drawn grant instead of
+        // resurrecting a closed lease or abandoning the slot.
+        let generation = self.inner.lock().unwrap().generation;
+        let now = (self.clock)();
+        let decision = self.authority.admit_self(attempt, source, now);
+        let mut result = decision.clone();
+        let mut release_after: Vec<AdmissionGrant> = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            Self::prune_retired(&mut inner, now);
+            let current_gen = inner.generation == generation;
+            if current_gen {
+                inner.attempt = attempt.to_string();
+                inner.source = source;
+            }
+            match &decision {
+                AdmissionDecision::Granted(grant) => {
+                    if inner.retired.contains(grant) {
+                        // Already retired by the racing holder/release
+                        // that drew it first: never republish.
+                        if inner.grant.is_none() {
+                            self.gate.store(false, Relaxed);
+                        }
+                        result = AdmissionDecision::Waiting;
+                    } else if !current_gen {
+                        // A release intervened while the authority call
+                        // ran: this caller lost the race. Retire the
+                        // exact grant drawn (unless a successor already
+                        // adopted that very grant, in which case the
+                        // slot is the successor's and neither the gate
+                        // nor the arbiter entry may be touched here).
+                        if inner.grant.as_ref() != Some(grant) {
+                            Self::retire_locked(&mut inner, grant);
+                            release_after.push(grant.clone());
+                            if inner.grant.is_none() {
+                                self.gate.store(false, Relaxed);
+                            }
+                        }
+                        result = AdmissionDecision::Waiting;
+                    } else if inner.grant.is_none()
+                        && (self.clock)()
+                            >= grant.expires_at.saturating_sub(self.conservative_margin())
+                    {
+                        // The authority call blocked past the drawn
+                        // grant's conservative deadline: never publish
+                        // an open gate on a grant already vencido.
+                        // Retire and free it below; the caller may ask
+                        // again for a fresh one.
+                        self.gate.store(false, Relaxed);
+                        Self::retire_locked(&mut inner, grant);
+                        release_after.push(grant.clone());
+                        result = AdmissionDecision::Waiting;
+                    } else {
+                        let newer = match &inner.grant {
+                            None => true,
+                            Some(current) => grant.revision >= current.revision,
+                        };
+                        if newer {
+                            inner.grant = Some(grant.clone());
+                        }
+                        inner.lost = false;
+                        if self.ensure_thread_locked(&mut inner) {
+                            self.gate.store(true, Relaxed);
+                        } else {
+                            // The renewer did not start: never publish an
+                            // open gate nobody will renew or fail-close.
+                            // The arbiter grant is retired and released
+                            // below (after the lock drops) and the caller
+                            // sees a plain refusal it may retry, holding
+                            // no slot.
+                            self.gate.store(false, Relaxed);
+                            if let Some(taken) = inner.grant.take() {
+                                Self::retire_locked(&mut inner, &taken);
+                                release_after.push(taken);
+                            }
+                            result = AdmissionDecision::Waiting;
+                        }
+                    }
+                }
+                _ => {
+                    if current_gen {
+                        self.gate.store(false, Relaxed);
+                        if retry {
+                            let _ = self.ensure_thread_locked(&mut inner);
+                        }
+                    } else if inner.grant.is_none() {
+                        // Stale refusal: a successor holding the slot
+                        // keeps its gate/thread; only an empty lease
+                        // is (already) closed.
+                        self.gate.store(false, Relaxed);
+                    }
+                }
+            }
+        }
+        for grant in &release_after {
+            self.authority.release_grant(grant, source, (self.clock)());
+        }
+        result
+    }
+
+    /// Stops the renewer, closes the gate locally (callback first:
+    /// routes/peers close) and only then frees the slot with the
+    /// exact grant held. A renewer/admit racing this release outside
+    /// the lock finds its generation invalidated: it retires and
+    /// frees the grant IT just drew (the current one, never this
+    /// release's already-taken predecessor), and the taken grant is
+    /// retired here so no successor can republish it while the
+    /// arbiter entry is being freed — the next admit draws a fresh
+    /// revision and is never hit by this release.
+    /// Conservative fail-close margin before `expires_at`: the
+    /// fixed 2 s of the pending-renewal path, capped at half the
+    /// TTL so synthetic short TTLs keep a renewal window between
+    /// the scheduled half-life renewal and this deadline.
+    fn conservative_margin(&self) -> u64 {
+        (self.authority.ttl_secs() / 2).clamp(1, 2)
+    }
+
+    /// Independent deadline watchdog for this generation: while the
+    /// renewer may be blocked in a persist past expiry (the arbiter
+    /// lock is held across that I/O), this thread alone closes the
+    /// media gate at the conservative deadline, takes the held
+    /// grant, invalidates the generation and fires `on_lost` once.
+    /// The blocked renewer then finds its generation stale on
+    /// return and frees the grant it drew instead of reopening a
+    /// vencido grant. A successor generation (fresh grant) is never
+    /// touched: the check and the take happen under `inner`.
+    fn run_watchdog(&self, generation: u64) {
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let cb = {
+                let mut inner = self.inner.lock().unwrap();
+                if !self.current(generation, &inner) {
+                    return;
+                }
+                let Some(grant) = inner.grant.clone() else {
+                    // No current grant to guard: leave only when the
+                    // renewer is also gone; while it lives (retry
+                    // acquisition), stay for the grant it publishes.
+                    if inner.thread.as_ref().is_some_and(|t| t.is_finished()) {
+                        return;
+                    }
+                    continue;
+                };
+                // A current grant keeps the watchdog responsible for
+                // its conservative deadline even when the renewer
+                // thread has finished unexpectedly: do not retire on
+                // `thread.is_finished()` while a grant stands.
+                let now = (self.clock)();
+                if now < grant.expires_at.saturating_sub(self.conservative_margin()) {
+                    continue;
+                }
+                Self::prune_retired(&mut inner, now);
+                if let Some(held) = inner.grant.take() {
+                    Self::retire_locked(&mut inner, &held);
+                }
+                inner.lost = true;
+                inner.generation += 1;
+                self.gate.store(false, Relaxed);
+                inner.on_lost.clone()
+            };
+            if let Some(cb) = cb {
+                cb();
+            }
+            return;
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        let now = (self.clock)();
+        let (grant, source, cb, thread, watchdog) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.generation += 1;
+            Self::prune_retired(&mut inner, now);
+            let grant = inner.grant.take();
+            if let Some(taken) = &grant {
+                Self::retire_locked(&mut inner, taken);
+            }
+            inner.lost = false;
+            (
+                grant,
+                inner.source,
+                inner.on_lost.clone(),
+                inner.thread.take(),
+                inner.watchdog.take(),
+            )
+        };
+        self.gate.store(false, Relaxed);
+        if let Some(cb) = &cb {
+            cb();
+        }
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        // The generation bump above already retired the watchdog;
+        // joining keeps no stray thread behind a released lease.
+        if let Some(watchdog) = watchdog {
+            let _ = watchdog.join();
+        }
+        if let Some(grant) = &grant {
+            self.authority.release_grant(grant, source, (self.clock)());
+        }
+    }
+
+    /// Ensures the renewer thread is running; `false` when it could not
+    /// be started (spawn refused, or the lease is no longer reachable
+    /// through its weak self-reference). Callers must not open the
+    /// gate on `false`.
+    fn ensure_thread_locked(&self, inner: &mut CaptureLeaseInner) -> bool {
+        if inner.thread.as_ref().is_some_and(|t| !t.is_finished())
+            && inner.thread_generation == inner.generation
+        {
+            return true;
+        }
+        inner.thread.take(); // drop the finished handle, if any
+        inner.watchdog.take(); // idem: the generation bump retires it
+        inner.generation += 1;
+        let generation = inner.generation;
+        let Some(me) = self
+            .self_weak
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        else {
+            return false;
+        };
+        let weak = Arc::downgrade(&me);
+        match std::thread::Builder::new()
+            .name("instscreen-owner-lease".into())
+            .spawn(move || {
+                if let Some(lease) = weak.upgrade() {
+                    lease.run(generation);
+                }
+            }) {
+            Ok(handle) => {
+                inner.thread = Some(handle);
+                inner.thread_generation = generation;
+                // Same generation, independent thread: it fail-closes
+                // at the conservative deadline even if the renewer
+                // thread blocks inside a persist past expiry. The
+                // watchdog is mandatory: without it a renewer blocked
+                // in persist could keep the gate open past the
+                // deadline while its slot is reused, so a spawn
+                // failure invalidates this generation (the renewer
+                // spawned above cannot publish while this lock is
+                // held, so it sees the bump and exits) and refuses
+                // here — callers must not open the gate on `false`.
+                let watchdog_weak = Arc::downgrade(&me);
+                match std::thread::Builder::new()
+                    .name("instscreen-owner-watchdog".into())
+                    .spawn(move || {
+                        if let Some(lease) = watchdog_weak.upgrade() {
+                            lease.run_watchdog(generation);
+                        }
+                    }) {
+                    Ok(handle) => {
+                        inner.watchdog = Some(handle);
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("[admissão] vigilante de prazo do dono indisponível: {e:#}");
+                        inner.generation += 1;
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[admissão] renovador da concessão do dono indisponível: {e:#}");
+                false
+            }
+        }
+    }
+
+    fn current(&self, generation: u64, inner: &CaptureLeaseInner) -> bool {
+        inner.generation == generation
+    }
+
+    /// Sleeps in short slices, returning false when the lease
+    /// generation moved on (released / superseded).
+    fn sleep_while_current(&self, generation: u64, dur: Duration) -> bool {
+        let mut remaining = dur;
+        while remaining > Duration::ZERO {
+            let slice = remaining.min(Duration::from_millis(100));
+            std::thread::sleep(slice);
+            remaining -= slice;
+            if !self.current(generation, &self.inner.lock().unwrap()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn run(&self, generation: u64) {
+        loop {
+            let (grant, attempt, source) = {
+                let inner = self.inner.lock().unwrap();
+                if !self.current(generation, &inner) {
+                    return;
+                }
+                (inner.grant.clone(), inner.attempt.clone(), inner.source)
+            };
+            let Some(grant) = grant else {
+                // Quarantine / room full / not yet admitted: keep
+                // trying; the gate stays closed meanwhile. The grant
+                // is drawn outside `inner`; if this generation was
+                // released meanwhile, the fresh grant is retired and
+                // freed below (never abandoned in the arbiter, and
+                // never freed when a successor already adopted that
+                // exact grant).
+                let now = (self.clock)();
+                match self.authority.admit_self(&attempt, source, now) {
+                    AdmissionDecision::Granted(fresh) => {
+                        let mut stale_release: Option<AdmissionGrant> = None;
+                        let mut stale = false;
+                        {
+                            let mut inner = self.inner.lock().unwrap();
+                            Self::prune_retired(&mut inner, now);
+                            if !self.current(generation, &inner) {
+                                stale = true;
+                                if inner.grant.as_ref() != Some(&fresh)
+                                    && Self::retire_locked(&mut inner, &fresh)
+                                {
+                                    stale_release = Some(fresh.clone());
+                                }
+                            } else if inner.retired.contains(&fresh) {
+                                stale = true;
+                            } else if (self.clock)()
+                                >= fresh.expires_at.saturating_sub(self.conservative_margin())
+                            {
+                                // Drawn before a long block but already
+                                // vencido at publish: retire/free it and
+                                // end this generation instead of opening
+                                // the gate on an expired grant.
+                                stale = true;
+                                inner.generation += 1;
+                                if Self::retire_locked(&mut inner, &fresh) {
+                                    stale_release = Some(fresh.clone());
+                                }
+                            } else {
+                                let newer = match &inner.grant {
+                                    None => true,
+                                    Some(current) => fresh.revision >= current.revision,
+                                };
+                                if newer {
+                                    inner.grant = Some(fresh);
+                                }
+                                inner.lost = false;
+                                self.gate.store(true, Relaxed);
+                            }
+                        }
+                        if let Some(grant) = &stale_release {
+                            self.authority.release_grant(grant, source, (self.clock)());
+                        }
+                        if stale {
+                            return;
+                        }
+                    }
+                    _ => {
+                        if !self.sleep_while_current(generation, Duration::from_millis(500)) {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            };
+            let now = (self.clock)();
+            let ttl = self.authority.ttl_secs().max(1);
+            let remaining = grant.expires_at.saturating_sub(now);
+            let renew_within = (ttl / 2).max(2).min(ttl);
+            if remaining > renew_within {
+                // Short slices: the renewal (and the fail-close at
+                // `expires_at - 2s` when persistence keeps failing)
+                // must land prompt even on a loaded runner, while the
+                // entry still counts against the cap.
+                if !self.sleep_while_current(generation, Duration::from_millis(50)) {
+                    return;
+                }
+                continue;
+            }
+            // Renewal due (or overdue): renew now. The renewed grant
+            // is drawn outside `inner`; if this generation was
+            // released meanwhile, that NEW grant is retired and freed
+            // below — the racing release's taken predecessor can no
+            // longer match the arbiter entry, and abandoning the
+            // renewal would strand the slot until expiry.
+            let outcome = self.authority.renew(&grant, now);
+            let mut fail = false;
+            let mut cb = None;
+            let mut stale_release: Option<AdmissionGrant> = None;
+            let mut stale = false;
+            {
+                let mut inner = self.inner.lock().unwrap();
+                Self::prune_retired(&mut inner, now);
+                if !self.current(generation, &inner) {
+                    stale = true;
+                    if let AdmissionOutcome::Decision(AdmissionDecision::Granted(renewed)) =
+                        &outcome
+                        && inner.grant.as_ref() != Some(renewed)
+                        && Self::retire_locked(&mut inner, renewed)
+                    {
+                        stale_release = Some(renewed.clone());
+                    }
+                } else {
+                    match outcome {
+                        AdmissionOutcome::Decision(AdmissionDecision::Granted(renewed)) => {
+                            if inner.retired.contains(&renewed) {
+                                stale = true;
+                            } else {
+                                // Re-read the clock after the (possibly
+                                // blocked) renew: a grant that landed at
+                                // or past its conservative deadline is
+                                // already vencido — retire and free it,
+                                // fail closed, never reopen the gate on
+                                // it. The watchdog covers the window
+                                // while this thread was still blocked.
+                                let after = (self.clock)();
+                                let late = after
+                                    >= renewed
+                                        .expires_at
+                                        .saturating_sub(self.conservative_margin());
+                                if late {
+                                    Self::retire_locked(&mut inner, &renewed);
+                                    stale_release = Some(renewed.clone());
+                                    fail = true;
+                                } else if renewed.revision >= grant.revision {
+                                    inner.grant = Some(renewed);
+                                    inner.lost = false;
+                                    self.gate.store(true, Relaxed);
+                                } else {
+                                    inner.lost = false;
+                                    self.gate.store(true, Relaxed);
+                                }
+                            }
+                        }
+                        AdmissionOutcome::Decision(_) => fail = true,
+                        AdmissionOutcome::Pending => {
+                            // Persistence/quarantine rollback: the grant
+                            // still stands until its expiry, so retry —
+                            // but fail closed at the conservative
+                            // deadline, before the arbiter can prune and
+                            // reuse the slot at expiry. Re-read the
+                            // clock after the (possibly blocked) persist
+                            // instead of trusting `now` taken before it,
+                            // against the same margin the watchdog and
+                            // the publish paths use.
+                            let after = (self.clock)();
+                            fail = after
+                                >= grant.expires_at.saturating_sub(self.conservative_margin());
+                        }
+                    }
+                    if fail {
+                        inner.grant = None;
+                        inner.lost = true;
+                        // Invalidate this generation (like the
+                        // watchdog): a successor admitted before this
+                        // thread exits must spawn a fresh pair via
+                        // `ensure_thread_locked`, not reuse this one.
+                        inner.generation += 1;
+                        self.gate.store(false, Relaxed);
+                        cb = inner.on_lost.clone();
+                    }
+                }
+            }
+            if let Some(grant) = &stale_release {
+                self.authority.release_grant(grant, source, (self.clock)());
+            }
+            if stale {
+                return;
+            }
+            if fail {
+                if let Some(cb) = cb {
+                    cb();
+                }
+                return;
+            }
+            if !self.sleep_while_current(generation, Duration::from_millis(50)) {
+                return;
+            }
+        }
+    }
+}
+
+fn presence_notice_from_fields(
+    instance: &str,
+    connection: u64,
+    revision: u64,
+    kind: &str,
+    expires_at: u64,
+) -> Option<PresenceNotice> {
+    if instance.is_empty() || instance.len() > 128 || instance.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(PresenceNotice {
+        instance: instance.to_string(),
+        connection,
+        revision,
+        kind: presence_kind_parse(kind)?,
+        expires_at,
+    })
+}
+
+/// Seals a presence notice (announcement or Will payload) with the presence topic
+/// itself as AAD. Tokens and room ids never appear on the broker.
+pub(crate) fn seal_presence_notice(
+    key: &[u8; 32],
+    topic: &str,
+    notice: &PresenceNotice,
+    will: bool,
+) -> Vec<u8> {
+    seal_presence_wire(key, topic, notice, will, false)
+}
+
+/// Seals a graceful-offline event scoped to one (instance, connection): on
+/// normal shutdown the host publishes this instead of clearing the topic, so
+/// a successor publisher on the same stable topic is never erased.
+pub(crate) fn seal_presence_offline(
+    key: &[u8; 32],
+    topic: &str,
+    notice: &PresenceNotice,
+) -> Vec<u8> {
+    seal_presence_wire(key, topic, notice, false, true)
+}
+
+fn seal_presence_wire(
+    key: &[u8; 32],
+    topic: &str,
+    notice: &PresenceNotice,
+    will: bool,
+    offline: bool,
+) -> Vec<u8> {
+    let plain = serde_json::json!({
+        "i": notice.instance,
+        "c": notice.connection,
+        "r": notice.revision,
+        "k": presence_kind_str(notice.kind),
+        "e": notice.expires_at,
+        "w": will,
+        "off": offline,
+    });
+    seal_aad(key, topic.as_bytes(), plain.to_string().as_bytes())
+}
+
+pub(crate) fn open_presence_notice(
+    key: &[u8; 32],
+    topic: &str,
+    payload: &[u8],
+) -> Option<(PresenceNotice, bool, bool)> {
+    let plain = open_aad(key, topic.as_bytes(), payload)?;
+    let v: serde_json::Value = serde_json::from_slice(&plain).ok()?;
+    let notice = presence_notice_from_fields(
+        v.get("i")?.as_str()?,
+        v.get("c")?.as_u64()?,
+        v.get("r")?.as_u64()?,
+        v.get("k")?.as_str()?,
+        v.get("e")?.as_u64()?,
+    )?;
+    let will = v.get("w").and_then(|w| w.as_bool()).unwrap_or(false);
+    let offline = v.get("off").and_then(|o| o.as_bool()).unwrap_or(false);
+    Some((notice, will, offline))
+}
+
+/// Extracts the presence proof attached to a v2 response envelope. It is only
+/// accepted when it echoes this attempt's viewer id and the envelope's own
+/// timestamp; the exact reply-topic AAD was already verified by the caller.
+pub(crate) fn presence_notice_from_response(
+    envelope: &serde_json::Value,
+    vid: &str,
+) -> Option<PresenceNotice> {
+    let p = envelope.get("presence")?;
+    if p.get("v")?.as_str()? != vid || p.get("ts")?.as_u64()? != envelope.get("ts")?.as_u64()? {
+        return None;
+    }
+    presence_notice_from_fields(
+        p.get("i")?.as_str()?,
+        p.get("c")?.as_u64()?,
+        p.get("r")?.as_u64()?,
+        p.get("k")?.as_str()?,
+        p.get("e")?.as_u64()?,
+    )
+}
+
+/// Host-side presence state shared by every broker thread of one `Relay`. The
+/// host loops publish/renew it, so integrations only flip the kind (e.g.
+/// `Online` while the app is open without a capture) instead of running a
+/// parallel announcement loop. Revision advances only on a change.
+#[derive(Clone)]
+pub(crate) struct PresenceHandle {
+    shared: Arc<Mutex<PresenceShared>>,
+}
+
+struct PresenceShared {
+    instance: String,
+    kind: PresenceKind,
+    revision: u64,
+    /// Joiner publishers ride the same host topics without owning the room
+    /// presence slot: with this off they publish no retained hint and
+    /// register no Will on the shared presence topic.
+    enabled: bool,
+}
+
+impl PresenceHandle {
+    #[allow(dead_code)]
+    pub(crate) fn new(instance: String, kind: PresenceKind) -> Self {
+        Self::with_enabled(instance, kind, true)
+    }
+
+    pub(crate) fn with_enabled(instance: String, kind: PresenceKind, enabled: bool) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(PresenceShared {
+                instance,
+                kind,
+                revision: 1,
+                enabled,
+            })),
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.shared.lock().unwrap().enabled
+    }
+
+    pub(crate) fn set_kind(&self, kind: PresenceKind) {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.kind != kind {
+            shared.kind = kind;
+            shared.revision = shared.revision.saturating_add(1);
+        }
+    }
+
+    fn snapshot(&self) -> (String, PresenceKind, u64) {
+        let shared = self.shared.lock().unwrap();
+        (shared.instance.clone(), shared.kind, shared.revision)
+    }
+}
+
+// ---------- transmitter client (joining another owner's room) ----------
+
+pub(crate) type AdmissionCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TransmitterState {
+    Waiting,
+    Granted(AdmissionGrant),
+    RoomFull,
+}
+
+pub(crate) struct TransmitterClientConfig {
+    pub brokers: Vec<String>,
+    pub room: Room,
+    /// Owner public-key anchor from the invite (`k=`): grants and refusals
+    /// are only ever accepted when signed by this key.
+    pub owner_pubhex: String,
+    /// This transmitter's own keypair; its public key is the identity.
+    pub identity_key: Arc<SigningKey>,
+    pub sources: Vec<TransmitterSource>,
+    pub on_granted: AdmissionCallback,
+    pub on_lost: AdmissionCallback,
+    /// How often an unanswered request is re-sent on every broker.
+    pub request_retry: Duration,
+}
+
+struct ClientShared {
+    brokers: Vec<String>,
+    room: Room,
+    room_key: [u8; 32],
+    owner_pubhex: String,
+    identity_key: Arc<SigningKey>,
+    identity: String,
+    on_granted: AdmissionCallback,
+    on_lost: AdmissionCallback,
+    request_retry: Duration,
+    stop: Arc<AtomicBool>,
+    attempt: Mutex<String>,
+    claim: Mutex<String>,
+    gate: Arc<Mutex<AdmissionGate>>,
+    /// Shared media gate for the session hub: open only while this
+    /// client holds a grant whose conservative monotonic deadline has
+    /// not passed. Flipped at the exact state transition (manager or
+    /// deadline watchdog), never by broker I/O completing.
+    media_gate: Arc<AtomicBool>,
+    deadline: Mutex<Option<(String, u64, Instant, Instant)>>,
+    sources: Mutex<Vec<TransmitterSource>>,
+    state: Mutex<TransmitterState>,
+    /// Latest accepted grant (for the correlated release on exit).
+    last_grant: Mutex<Option<AdmissionGrant>>,
+    /// Monotonic requester windows + the nonces issued for them:
+    /// every emission must echo one still-valid (window, nonce) pair.
+    /// A window stays valid for at most the fixed 2 s margin, so even
+    /// a delayed accepted emission anchors its deadline no later
+    /// than the grant's signed expiry.
+    window_seq: Mutex<u64>,
+    outstanding: Mutex<VecDeque<(u64, String, Instant)>>,
+    accepted_window: Mutex<u64>,
+    /// Serializes attempt/revision/deadline analysis with the state
+    /// transition: the manager's snapshot-and-apply and the watchdog's
+    /// deadline revocation (including attempt rotation) can never
+    /// interleave, so a `Granted` computed before the deadline can
+    /// never be applied after the revocation reopened media.
+    transition_lock: Mutex<()>,
+}
+
+struct ClientBroker {
+    url: String,
+    conn: Option<Conn>,
+    claim_used: String,
+    day_used: u64,
+    last_ping: Instant,
+    next_try: Instant,
+}
+
+/// Long-lived admission client of one transmitter session. One manager
+/// thread owns a broker connection per configured broker, sends signed
+/// requests/renewals, verifies signed decisions against the invite anchor
+/// before they can touch the gate, and stops the session's media (via the
+/// callbacks) the moment the grant expires, is refused on renewal, the
+/// attempt rotates, or every broker is lost. A verified grant additionally
+/// gets a conservative local monotonic deadline: media stops that much
+/// earlier than the wall-clock expiry, so a retained, duplicated or
+/// reordered copy can never extend it.
+pub(crate) struct TransmitterClient {
+    shared: Arc<ClientShared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    watchdog: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Exactly-once media transition won under the shared state lock.
+enum StateTransition {
+    Gained,
+    Lost,
+}
+
+/// One manager derivation, already applied under `transition_lock`:
+/// the effective state after validation, the transition it won (if
+/// any), whether the anchored deadline had passed (and the attempt
+/// was rotated in the same critical section), and whether a renewal
+/// of the effective grant is due — all read from the authenticated
+/// monotonic deadline, never from the merged wall clock.
+struct ManagerDerivation {
+    state: TransmitterState,
+    transition: Option<StateTransition>,
+    renew_due: bool,
+}
+
+impl TransmitterClient {
+    pub(crate) fn start(cfg: TransmitterClientConfig) -> Arc<Self> {
+        let identity = pubkey_hex(&cfg.identity_key);
+        let (attempt, claim) = (new_attempt_id(), new_viewer_id().0);
+        let gate = Arc::new(Mutex::new(AdmissionGate::new()));
+        gate.lock().unwrap().begin_attempt(&attempt);
+        let shared = Arc::new(ClientShared {
+            room_key: key_for(&cfg.room.token),
+            brokers: cfg.brokers,
+            room: cfg.room,
+            owner_pubhex: cfg.owner_pubhex,
+            identity_key: cfg.identity_key,
+            identity,
+            on_granted: cfg.on_granted,
+            on_lost: cfg.on_lost,
+            request_retry: cfg.request_retry,
+            stop: Arc::new(AtomicBool::new(false)),
+            attempt: Mutex::new(attempt),
+            claim: Mutex::new(claim),
+            gate,
+            media_gate: Arc::new(AtomicBool::new(false)),
+            deadline: Mutex::new(None),
+            sources: Mutex::new(cfg.sources),
+            state: Mutex::new(TransmitterState::Waiting),
+            last_grant: Mutex::new(None),
+            window_seq: Mutex::new(0),
+            outstanding: Mutex::new(VecDeque::new()),
+            accepted_window: Mutex::new(0),
+            transition_lock: Mutex::new(()),
+        });
+        let thread_shared = shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("instscreen-tx-admission".into())
+            .spawn(move || transmitter_manager(thread_shared))
+            .expect("spawn transmitter admission thread");
+        // Deadline watchdog: applies the already-anchored conservative
+        // deadline on its own cadence, so a manager blocked in a
+        // multi-second `Conn::open` (or a broker write) cannot keep
+        // the gate — and live peers — open past `stop_at`. If this
+        // spawn ever fails the manager still enforces the deadline
+        // every loop iteration before touching the network.
+        let watchdog_shared = shared.clone();
+        let watchdog = std::thread::Builder::new()
+            .name("instscreen-tx-deadline".into())
+            .spawn(move || transmitter_deadline_watchdog(watchdog_shared))
+            .map_err(|e| {
+                eprintln!("[admissão] vigilante de prazo do transmissor indisponível: {e:#}");
+                e
+            })
+            .ok();
+        Arc::new(Self {
+            shared,
+            thread: Mutex::new(Some(spawned)),
+            watchdog: Mutex::new(watchdog),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn identity(&self) -> &str {
+        &self.shared.identity
+    }
+
+    /// The shared media gate handle: sessions wire this atomic into
+    /// their hub so new offers AND the active-peer send path obey the
+    /// conservative deadline the moment it passes, independent of any
+    /// broker I/O still in flight in the manager thread.
+    pub(crate) fn media_gate_handle(&self) -> Arc<AtomicBool> {
+        self.shared.media_gate.clone()
+    }
+
+    pub(crate) fn state(&self) -> TransmitterState {
+        self.shared.state.lock().unwrap().clone()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_granted(&self) -> bool {
+        matches!(self.state(), TransmitterState::Granted(_))
+            && match *self.shared.deadline.lock().unwrap() {
+                Some((_, _, stop_at, _)) => Instant::now() < stop_at,
+                None => false,
+            }
+    }
+
+    /// Starts a fresh attempt (the UI's "try again" after a signed room
+    /// full, or the manager's own rotation after a conservative deadline):
+    /// the old grant stops counting at once and every broker re-asks.
+    pub(crate) fn retry(&self) {
+        let was_granted = {
+            let state = self.shared.state.lock().unwrap();
+            matches!(&*state, TransmitterState::Granted(_))
+        };
+        self.shared.rotate_attempt();
+        if was_granted {
+            (self.shared.on_lost)();
+        }
+    }
+}
+
+impl Drop for TransmitterClient {
+    fn drop(&mut self) {
+        // The manager sees the stop flag, publishes its signed releases and
+        // the offline presence, then exits; joining keeps that best-effort
+        // exit inside the session teardown.
+        self.shared.stop.store(true, Relaxed);
+        if let Some(thread) = self.thread.lock().unwrap().take() {
+            let _ = thread.join();
+        }
+        if let Some(watchdog) = self.watchdog.lock().unwrap().take() {
+            let _ = watchdog.join();
+        }
+    }
+}
+
+fn new_attempt_id() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
+impl ClientShared {
+    /// Re-validates a derived state against the CURRENT attempt,
+    /// gate grant and anchored monotonic deadline. A `Granted`
+    /// captured before a watchdog revocation/rotation fails here
+    /// (new attempt, cleared gate, `deadline` gone or passed) and is
+    /// downgraded to `Waiting` instead of reopening media; a stale
+    /// `RoomFull` whose gate flag a rotation cleared downgrades too.
+    fn validated_derived(&self, derived: TransmitterState) -> TransmitterState {
+        match derived {
+            TransmitterState::Granted(grant) => {
+                let attempt_ok = self.attempt.lock().unwrap().as_str() == grant.attempt;
+                let gate_ok = self.gate.lock().unwrap().current_grant().as_ref() == Some(&grant);
+                let deadline_ok = matches!(
+                    self.deadline.lock().unwrap().clone(),
+                    Some((ref a, r, stop_at, _))
+                        if *a == grant.attempt && r == grant.revision && Instant::now() < stop_at
+                );
+                if attempt_ok && gate_ok && deadline_ok {
+                    TransmitterState::Granted(grant)
+                } else {
+                    TransmitterState::Waiting
+                }
+            }
+            TransmitterState::RoomFull => {
+                if self.gate.lock().unwrap().has_room_full() {
+                    TransmitterState::RoomFull
+                } else {
+                    TransmitterState::Waiting
+                }
+            }
+            TransmitterState::Waiting => TransmitterState::Waiting,
+        }
+    }
+
+    /// Applies `derived` as the new shared state (caller holds
+    /// `transition_lock`): validates it against the current
+    /// attempt/deadline, flips the media gate and reports the
+    /// transition only when the Granted edge actually flips —
+    /// manager and deadline watchdog serialize through the transition
+    /// lock, so `on_granted`/`on_lost` fire exactly once per won or
+    /// lost grant and a late pre-revocation `Granted` can never
+    /// reopen a rotated attempt. Returns the effective state.
+    fn apply_derived_state_locked(
+        &self,
+        derived: TransmitterState,
+    ) -> (TransmitterState, Option<StateTransition>) {
+        let effective = self.validated_derived(derived);
+        let mut state = self.state.lock().unwrap();
+        let was_granted = matches!(&*state, TransmitterState::Granted(_));
+        let is_granted = matches!(&effective, TransmitterState::Granted(_));
+        *state = effective.clone();
+        let transition = match (was_granted, is_granted) {
+            (false, true) => {
+                self.media_gate.store(true, Relaxed);
+                Some(StateTransition::Gained)
+            }
+            (true, false) => {
+                self.media_gate.store(false, Relaxed);
+                Some(StateTransition::Lost)
+            }
+            _ => None,
+        };
+        (effective, transition)
+    }
+
+    /// Serialized entry point for applying a state derived elsewhere
+    /// (e.g. a manager snapshot captured before a revocation): the
+    /// validation and the transition happen in one critical section
+    /// with attempt rotation, so the captured value is re-checked
+    /// against the state that is current at apply time.
+    #[allow(dead_code)] // exercised directly by the late-application regression test
+    fn apply_derived_state(
+        &self,
+        derived: TransmitterState,
+    ) -> (TransmitterState, Option<StateTransition>) {
+        let _serial = self.transition_lock.lock().unwrap();
+        self.apply_derived_state_locked(derived)
+    }
+
+    /// The manager's per-iteration snapshot-and-apply, serialized
+    /// with watchdog revocation/rotation: gate grant, room-full flag
+    /// and the anchored deadline are read, the state derived
+    /// (monotonic deadline only — the wall-clock `expires_at` is
+    /// never consulted on this path) and applied, all under
+    /// `transition_lock`. A passed deadline rotates the attempt in
+    /// the same section before the lock is released.
+    fn derive_and_apply(&self, any_conn: bool) -> ManagerDerivation {
+        let _serial = self.transition_lock.lock().unwrap();
+        let gate_grant = self.gate.lock().unwrap().current_grant();
+        let room_full = self.gate.lock().unwrap().has_room_full();
+        let deadline = self.deadline.lock().unwrap().clone();
+        let mut derived = TransmitterState::Waiting;
+        let mut deadline_passed = false;
+        if let Some(grant) = &gate_grant {
+            match &deadline {
+                Some((attempt, revision, stop_at, _))
+                    if attempt == &grant.attempt && *revision == grant.revision && any_conn =>
+                {
+                    if Instant::now() < *stop_at {
+                        derived = TransmitterState::Granted(grant.clone());
+                    } else {
+                        deadline_passed = true;
+                    }
+                }
+                Some(_) => deadline_passed = true,
+                None => {}
+            }
+        } else if room_full {
+            derived = TransmitterState::RoomFull;
+        }
+        let was_granted_derived = matches!(derived, TransmitterState::Granted(_));
+        let (effective, transition) = self.apply_derived_state_locked(derived);
+        if was_granted_derived
+            && matches!(effective, TransmitterState::Waiting)
+            && deadline.is_some()
+        {
+            // The deadline passed between derivation and validation
+            // inside this same section: rotate here, not next loop.
+            deadline_passed = true;
+        }
+        let renew_due = match (&effective, &deadline) {
+            (TransmitterState::Granted(grant), Some((attempt, revision, _, renew_at)))
+                if attempt == &grant.attempt && *revision == grant.revision =>
+            {
+                Instant::now() >= *renew_at
+            }
+            _ => false,
+        };
+        let mut state = effective;
+        if deadline_passed && self.deadline.lock().unwrap().clone() == deadline {
+            self.rotate_attempt_locked();
+            state = self.state.lock().unwrap().clone();
+        }
+        ManagerDerivation {
+            state,
+            transition,
+            renew_due,
+        }
+    }
+
+    /// Fail-closes media at the anchored conservative deadline
+    /// (`stop_at`) the moment it passes, whoever calls first — the
+    /// manager each loop iteration, or the watchdog while the manager
+    /// is blocked in network I/O. The gate flips and the attempt
+    /// rotates here, so no new offer, no send-path AU and no reopened
+    /// peer can ride the lost grant afterwards.
+    fn enforce_conservative_deadline(&self) {
+        // Serialized with the manager's snapshot-and-apply: the
+        // deadline check, the Granted-edge loss and the rotation are
+        // one critical section, so no manager derivation captured
+        // before `stop_at` can be applied afterwards.
+        let won = {
+            let _serial = self.transition_lock.lock().unwrap();
+            let Some((attempt, revision, stop_at, _)) = self.deadline.lock().unwrap().clone()
+            else {
+                return;
+            };
+            if Instant::now() < stop_at {
+                return;
+            }
+            let granted = {
+                let mut state = self.state.lock().unwrap();
+                let granted = matches!(
+                    &*state,
+                    TransmitterState::Granted(g) if g.attempt == attempt && g.revision == revision
+                );
+                if granted {
+                    *state = TransmitterState::Waiting;
+                    self.media_gate.store(false, Relaxed);
+                }
+                granted
+            };
+            if granted {
+                self.rotate_attempt_locked();
+            }
+            granted
+        };
+        if won {
+            (self.on_lost)();
+        }
+    }
+
+    /// Signed deny as ONE transition block with the watchdog: under
+    /// `transition_lock`, revalidate attempt AND revision against
+    /// current state — a deny verified before a watchdog revocation
+    /// (or before a successor grant landed) is stale here and must
+    /// neither rotate the successor attempt nor fire a second
+    /// `on_lost`. Only the exact granted (attempt, revision) loses;
+    /// a still-current attempt without that grant simply rotates.
+    /// Returns true exactly when this call won the loss edge.
+    fn apply_signed_deny(&self, attempt: &str, revision: u64) -> bool {
+        let won = {
+            let _serial = self.transition_lock.lock().unwrap();
+            if self.attempt.lock().unwrap().as_str() != attempt {
+                return false;
+            }
+            let (matching, other_granted) = {
+                let state = self.state.lock().unwrap();
+                match &*state {
+                    TransmitterState::Granted(g) => {
+                        let matching = g.attempt == attempt && g.revision == revision;
+                        (matching, !matching)
+                    }
+                    _ => (false, false),
+                }
+            };
+            if other_granted {
+                // A newer/different grant of this attempt already
+                // landed: this deny is obsolete, preserve it.
+                return false;
+            }
+            self.rotate_attempt_locked();
+            matching
+        };
+        if won {
+            (self.on_lost)();
+        }
+        won
+    }
+
+    fn rotate_attempt(&self) {
+        let _serial = self.transition_lock.lock().unwrap();
+        self.rotate_attempt_locked();
+    }
+
+    /// Rotation with `transition_lock` already held (manager
+    /// derivation, watchdog enforcement): callers must serialize
+    /// through `rotate_attempt` instead of calling this directly.
+    fn rotate_attempt_locked(&self) {
+        self.media_gate.store(false, Relaxed);
+        let attempt = new_attempt_id();
+        *self.claim.lock().unwrap() = new_viewer_id().0;
+        *self.attempt.lock().unwrap() = attempt.clone();
+        self.gate.lock().unwrap().begin_attempt(&attempt);
+        *self.deadline.lock().unwrap() = None;
+        *self.last_grant.lock().unwrap() = None;
+        self.outstanding.lock().unwrap().clear();
+        *self.state.lock().unwrap() = TransmitterState::Waiting;
+    }
+
+    /// Next monotonic window + fresh nonce for one request/renewal
+    /// burst. Windows issued within the last 2 s stay answerable
+    /// (several brokers/retries may be in flight), older ones lapse:
+    /// a delayed emission answering a lapsed window can no longer be
+    /// accepted, which bounds any accepted delay below the margin.
+    fn next_outstanding(&self) -> (u64, String) {
+        let window = {
+            let mut seq = self.window_seq.lock().unwrap();
+            *seq += 1;
+            *seq
+        };
+        let nonce = format!("{:016x}", rand::random::<u64>());
+        let mut outstanding = self.outstanding.lock().unwrap();
+        outstanding.retain(|(_, _, at)| at.elapsed() <= Duration::from_secs(2));
+        outstanding.push_back((window, nonce.clone(), Instant::now()));
+        while outstanding.len() > 64 {
+            outstanding.pop_front();
+        }
+        (window, nonce)
+    }
+
+    /// True when `(window, nonce)` was issued, is still inside its
+    /// 2 s validity, and no newer window was accepted yet; consuming
+    /// it (grant/full/deny emission accepted) bars every replay of
+    /// that burst and every older burst reordered after it.
+    fn consume_outstanding(&self, window: u64, nonce: &str) -> bool {
+        let mut outstanding = self.outstanding.lock().unwrap();
+        outstanding.retain(|(_, _, at)| at.elapsed() <= Duration::from_secs(2));
+        if !outstanding
+            .iter()
+            .any(|(w, n, _)| *w == window && n == nonce)
+        {
+            return false;
+        }
+        let mut accepted = self.accepted_window.lock().unwrap();
+        if window <= *accepted {
+            return false;
+        }
+        *accepted = window;
+        drop(accepted);
+        outstanding.retain(|(w, _, _)| *w > window);
+        true
+    }
+
+    fn seal_envelope(&self, topic: &str, ts: u64, body: serde_json::Value) -> Vec<u8> {
+        let env = Envelope {
+            v: self.claim.lock().unwrap().clone(),
+            ts,
+            body,
+        };
+        seal_aad(
+            &self.room_key,
+            topic.as_bytes(),
+            &serde_json::to_vec(&env).expect("envelope"),
+        )
+    }
+
+    fn send_all(&self, brokers: &mut [ClientBroker], topic: &str, payload: &[u8], retained: bool) {
+        for broker in brokers {
+            if let Some(conn) = broker.conn.as_mut() {
+                let packet = if retained {
+                    mqtt_publish_retained(topic, payload)
+                } else {
+                    mqtt_publish(topic, payload)
+                };
+                if conn.ws.send(Message::binary(packet)).is_err() {
+                    broker.conn = None;
+                    broker.next_try = Instant::now() + Duration::from_secs(1);
+                }
+            }
+        }
+    }
+
+    fn send_request(&self, brokers: &mut [ClientBroker]) {
+        let ts = now_secs();
+        let day = utc_day(ts);
+        let topic = topic_host_v2(&self.room.token, day);
+        let attempt = self.attempt.lock().unwrap().clone();
+        let (window, nonce) = self.next_outstanding();
+        for source in self.sources.lock().unwrap().iter().copied() {
+            let req = AdmissionRequest {
+                identity: self.identity.clone(),
+                attempt: attempt.clone(),
+                source,
+            };
+            let sig = sign_hex(
+                &self.identity_key,
+                &request_signing_message2(&self.room.id, &req, ts, &nonce, window),
+            );
+            let body = serde_json::json!({
+                "adm": "req", "identity": req.identity, "attempt": attempt,
+                "source": source.as_str(), "sig": sig,
+                "nonce": nonce, "window": window,
+            });
+            let payload = self.seal_envelope(&topic, ts, body);
+            self.send_all(brokers, &topic, &payload, false);
+        }
+    }
+
+    fn send_renew(&self, brokers: &mut [ClientBroker], grant: &AdmissionGrant) {
+        let ts = now_secs();
+        let topic = topic_host_v2(&self.room.token, utc_day(ts));
+        let (window, nonce) = self.next_outstanding();
+        let sig = sign_hex(
+            &self.identity_key,
+            &renew_signing_message2(&self.room.id, grant, ts, &nonce, window),
+        );
+        let body = serde_json::json!({
+            "adm": "renew", "grant": grant_json(grant), "sig": sig,
+            "nonce": nonce, "window": window,
+        });
+        let payload = self.seal_envelope(&topic, ts, body);
+        self.send_all(brokers, &topic, &payload, false);
+    }
+
+    /// Signed release bound to the exact grant held (attempt,
+    /// authority epoch, revision, expiry): the owner matches it
+    /// against the live entry under the arbiter lock, so a delayed
+    /// duplicate of an old attempt can never free the slot a new
+    /// attempt of this same device now holds.
+    fn send_release_one(
+        &self,
+        brokers: &mut [ClientBroker],
+        source: TransmitterSource,
+        grant: &AdmissionGrant,
+    ) {
+        let ts = now_secs();
+        let topic = topic_host_v2(&self.room.token, utc_day(ts));
+        let sig = sign_hex(
+            &self.identity_key,
+            &release_signing_message2(&self.room.id, grant, source, ts),
+        );
+        let body = serde_json::json!({
+            "adm": "rel", "identity": self.identity, "source": source.as_str(),
+            "grant": grant_json(grant), "sig": sig,
+        });
+        let payload = self.seal_envelope(&topic, ts, body);
+        self.send_all(brokers, &topic, &payload, false);
+    }
+
+    fn publish_presence(
+        &self,
+        brokers: &mut [ClientBroker],
+        kind: PresenceKind,
+        offline: bool,
+        revision: u64,
+    ) {
+        let topic = topic_transmitter_presence(&self.room.token, &self.identity);
+        let notice = PresenceNotice {
+            instance: self.identity.clone(),
+            connection: 1,
+            revision,
+            kind,
+            expires_at: now_secs().saturating_add(PRESENCE_TTL_SECS),
+        };
+        let payload = if offline {
+            seal_presence_offline(&self.room_key, &topic, &notice)
+        } else {
+            seal_presence_notice(&self.room_key, &topic, &notice, false)
+        };
+        self.send_all(brokers, &topic, &payload, true);
+    }
+
+    fn handle_reply(&self, topic: &str, payload: &[u8], broker: &str) {
+        let claim = self.claim.lock().unwrap().clone();
+        if !topic.ends_with(&format!("/v/{claim}")) {
+            return;
+        }
+        let Some(plain) = open_aad(&self.room_key, topic.as_bytes(), payload) else {
+            return;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&plain) else {
+            return;
+        };
+        let Some(res) = value.get("res") else { return };
+        let now = now_secs();
+        let field = |name: &str| {
+            res.get(name)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        // Emission correlation shared by every decision: the owner
+        // attests (separate signature) the issuance instant and the
+        // exact nonce/monotonic window of the burst it answers.
+        let nonce = field("nonce");
+        let window = res.get("window").and_then(|v| v.as_u64()).unwrap_or(0);
+        let issued_at = res.get("issued_at").and_then(|v| v.as_u64()).unwrap_or(0);
+        match res.get("adm").and_then(|v| v.as_str()) {
+            Some("grant") => {
+                let Some(grant) = res.get("grant").and_then(grant_from_json) else {
+                    return;
+                };
+                // Signed duration only: the client's wall clock never
+                // stretches (or shrinks) the remaining life.
+                let Some(duration) = grant.expires_at.checked_sub(issued_at) else {
+                    return;
+                };
+                if grant.identity != self.identity
+                    || grant.attempt != *self.attempt.lock().unwrap()
+                    || duration == 0
+                    || duration > ADMISSION_TTL_SECS + ADMISSION_CLOCK_MARGIN_SECS
+                    || !verify_grant_signature(
+                        &self.owner_pubhex,
+                        &self.room.id,
+                        &grant,
+                        &field("sig"),
+                    )
+                    || !verify_hex(
+                        &self.owner_pubhex,
+                        &emission_signing_message(&self.room.id, &grant, issued_at, &nonce, window),
+                        &field("esig"),
+                    )
+                    || !self.consume_outstanding(window, &nonce)
+                {
+                    return;
+                }
+                // Authenticated monotonic path only: the local wall
+                // clock is never compared with the owner's
+                // `expires_at` here (a skewed client clock would
+                // wait forever or drop the grant before renewal);
+                // the deadline anchored below from the signed
+                // duration is the sole production bound.
+                self.gate.lock().unwrap().note_grant_authenticated(&grant);
+                // Anchor the monotonic deadline at FIRST receipt of
+                // this revision, from the signed duration minus the
+                // fixed 2 s margin. A duplicate of the same revision
+                // (even arriving later) and any lower revision never
+                // move it; only a strictly newer accepted emission
+                // re-anchors.
+                let received = Instant::now();
+                let span = Duration::from_secs(duration);
+                let stop_at = received + span.saturating_sub(Duration::from_secs(2));
+                let renew_at = received + span / 2;
+                {
+                    let mut deadline = self.deadline.lock().unwrap();
+                    let replace = match &*deadline {
+                        None => true,
+                        Some((attempt, revision, _, _)) => {
+                            attempt != &grant.attempt || grant.revision > *revision
+                        }
+                    };
+                    if replace {
+                        *deadline =
+                            Some((grant.attempt.clone(), grant.revision, stop_at, renew_at));
+                    }
+                }
+                {
+                    let mut last = self.last_grant.lock().unwrap();
+                    let replace = match &*last {
+                        None => true,
+                        Some(current) => {
+                            current.attempt != grant.attempt || grant.revision >= current.revision
+                        }
+                    };
+                    if replace {
+                        *last = Some(grant);
+                    }
+                }
+            }
+            Some("full") => {
+                let (authority, attempt, identity) =
+                    (field("authority"), field("attempt"), field("identity"));
+                if identity == self.identity
+                    && verify_room_full_signature(
+                        &self.owner_pubhex,
+                        &self.room.id,
+                        &authority,
+                        &attempt,
+                        &identity,
+                        &field("sig"),
+                    )
+                    && verify_hex(
+                        &self.owner_pubhex,
+                        &full_emission_signing_message(
+                            &self.room.id,
+                            &authority,
+                            &attempt,
+                            &identity,
+                            issued_at,
+                            &nonce,
+                            window,
+                        ),
+                        &field("esig"),
+                    )
+                    && self.consume_outstanding(window, &nonce)
+                {
+                    self.gate
+                        .lock()
+                        .unwrap()
+                        .note_room_full(broker, &attempt, now);
+                }
+            }
+            Some("deny") => {
+                let (authority, attempt, identity) =
+                    (field("authority"), field("attempt"), field("identity"));
+                let revision = res.get("revision").and_then(|v| v.as_u64()).unwrap_or(0);
+                let expires_at = res.get("expires_at").and_then(|v| v.as_u64()).unwrap_or(0);
+                let message = deny_signing_message(
+                    &self.room.id,
+                    &authority,
+                    &attempt,
+                    &identity,
+                    revision,
+                    expires_at,
+                );
+                let presented = AdmissionGrant {
+                    identity: identity.clone(),
+                    attempt: attempt.clone(),
+                    authority: authority.clone(),
+                    revision,
+                    expires_at,
+                };
+                // Read into a plain bool first: no lock guard may be
+                // live across the block below, which rotates the
+                // attempt under `transition_lock`.
+                let attempt_current = *self.attempt.lock().unwrap() == attempt;
+                if identity == self.identity
+                    && attempt_current
+                    && verify_hex(&self.owner_pubhex, &message, &field("sig"))
+                    && verify_hex(
+                        &self.owner_pubhex,
+                        &deny_emission_signing_message(
+                            &self.room.id,
+                            &presented,
+                            issued_at,
+                            &nonce,
+                            window,
+                        ),
+                        &field("esig"),
+                    )
+                    && self.consume_outstanding(window, &nonce)
+                {
+                    // A signed deny ends this attempt in the same
+                    // serialized transition block as the watchdog:
+                    // attempt/revision are revalidated under
+                    // `transition_lock` at apply time, so a deny that
+                    // raced a watchdog revocation (or a successor
+                    // grant) loses nothing twice and preserves the
+                    // successor; the exact granted edge fires
+                    // `on_lost` exactly once here.
+                    self.apply_signed_deny(&attempt, revision);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Applies the anchored conservative deadline on a short cadence,
+/// independently of the manager thread: `Conn::open` can block for
+/// seconds per broker/address (the closing margin is only 2 s), and
+/// media must stop at `stop_at` whether or not that call returned.
+fn transmitter_deadline_watchdog(client: Arc<ClientShared>) {
+    while !client.stop.load(Relaxed) {
+        client.enforce_conservative_deadline();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn transmitter_manager(client: Arc<ClientShared>) {
+    let mut brokers: Vec<ClientBroker> = client
+        .brokers
+        .iter()
+        .map(|url| ClientBroker {
+            url: url.clone(),
+            conn: None,
+            claim_used: String::new(),
+            day_used: 0,
+            last_ping: Instant::now(),
+            next_try: Instant::now(),
+        })
+        .collect();
+    let mut last_request: Option<Instant> = None;
+    let mut last_renew: Option<Instant> = None;
+    let mut last_presence: Option<Instant> = None;
+    let mut presence_kind: Option<PresenceKind> = None;
+    let mut presence_revision: u64 = 1;
+    while !client.stop.load(Relaxed) {
+        // The deadline is applied BEFORE any blocking network I/O
+        // below (and by the watchdog while this thread is inside it):
+        // a pending `Conn::open` must never stretch a lost grant.
+        client.enforce_conservative_deadline();
+        let now_wall = now_secs();
+        let day = utc_day(now_wall);
+        let claim = client.claim.lock().unwrap().clone();
+        for broker in &mut brokers {
+            if broker.conn.is_some() && (broker.claim_used != claim || broker.day_used != day) {
+                broker.conn = None;
+            }
+            if broker.conn.is_none() && Instant::now() >= broker.next_try {
+                let topics = vec![
+                    topic_viewer_v2(&client.room.token, day, &claim),
+                    topic_viewer_v2(&client.room.token, day.saturating_sub(1), &claim),
+                ];
+                match Conn::open(&broker.url, &topics) {
+                    Ok(conn) => {
+                        broker.conn = Some(conn);
+                        broker.claim_used = claim.clone();
+                        broker.day_used = day;
+                        broker.last_ping = Instant::now();
+                    }
+                    Err(_) => broker.next_try = Instant::now() + Duration::from_secs(2),
+                }
+            }
+        }
+        for broker in &mut brokers {
+            let url = broker.url.clone();
+            let mut dropped = false;
+            if let Some(conn) = broker.conn.as_mut() {
+                match conn.read_packet() {
+                    Ok(Some((3, flags, body))) => {
+                        if let Some((topic, payload)) = mqtt_parse_publish(flags, &body) {
+                            client.handle_reply(&topic, &payload, &url);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => dropped = true,
+                }
+                if !dropped && broker.last_ping.elapsed() > Duration::from_secs(20) {
+                    let _ = conn.ws.send(Message::binary(vec![0xC0, 0x00]));
+                    broker.last_ping = Instant::now();
+                }
+            }
+            if dropped {
+                broker.conn = None;
+                broker.next_try = Instant::now() + Duration::from_secs(1);
+            }
+        }
+        let any_conn = brokers.iter().any(|b| b.conn.is_some());
+        // Serialized snapshot-and-apply (monotonic deadline only, no
+        // wall-clock expiry): derivation, validation, transition and
+        // any deadline rotation happen under `transition_lock`, so a
+        // watchdog revocation cannot land between analysis and apply.
+        // Exactly-once: only the serialized winner of the Granted edge
+        // reports it here; the watchdog reports its own win itself.
+        let derivation = client.derive_and_apply(any_conn);
+        let derived = derivation.state.clone();
+        match derivation.transition {
+            Some(StateTransition::Lost) => {
+                (client.on_lost)();
+                presence_kind = None;
+            }
+            Some(StateTransition::Gained) => (client.on_granted)(),
+            None => {}
+        }
+        match &derived {
+            TransmitterState::Waiting => {
+                if any_conn && last_request.is_none_or(|t| t.elapsed() >= client.request_retry) {
+                    client.send_request(&mut brokers);
+                    last_request = Some(Instant::now());
+                }
+            }
+            TransmitterState::Granted(grant) => {
+                if derivation.renew_due
+                    && any_conn
+                    && last_renew.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    client.send_renew(&mut brokers, grant);
+                    last_renew = Some(Instant::now());
+                }
+            }
+            TransmitterState::RoomFull => {}
+        }
+        let desired = if matches!(derived, TransmitterState::Granted(_)) {
+            PresenceKind::Live
+        } else {
+            PresenceKind::Online
+        };
+        let renew_due = last_presence.is_none_or(|t| t.elapsed() >= PRESENCE_RENEW_AFTER);
+        if any_conn && (presence_kind != Some(desired) || renew_due) {
+            if presence_kind != Some(desired) {
+                presence_revision = presence_revision.saturating_add(1);
+            }
+            client.publish_presence(&mut brokers, desired, false, presence_revision);
+            presence_kind = Some(desired);
+            last_presence = Some(Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Stop: signed releases bound to the exact grant held free the
+    // slot at the owner at once (no grant held, nothing to free),
+    // and the sealed offline retires this transmitter's presence.
+    // The session closes its routes/peers before this runs (its drop
+    // order), so media is already stopped when the slot frees.
+    if let Some(grant) = client.last_grant.lock().unwrap().clone() {
+        for source in client.sources.lock().unwrap().iter().copied() {
+            client.send_release_one(&mut brokers, source, &grant);
+        }
+    }
+    client.publish_presence(&mut brokers, PresenceKind::Online, true, presence_revision);
+}
+
+// ---------- simulated MQTT broker for tests (loopback WebSocket) ----------
+
+/// Test-only in-process MQTT broker over loopback WebSocket: echoes the
+/// `mqtt` subprotocol, answers CONNECT/SUBSCRIBE/PINGREQ with the MQTT
+/// decoder already in this module, records every PUBLISH with its RETAIN
+/// flag and the Will registered at CONNECT, and suppresses that Will
+/// after DISCONNECT (publishing it only on abrupt drop). Client publishes
+/// are routed to every other connected client (subscriptions untracked;
+/// receivers ignore foreign topics), and tests may also read the
+/// recorded/retained publishes or inject publishes directly. No internet,
+/// GPU or display is involved.
+#[cfg(test)]
+pub(crate) mod simulated_broker {
+    use super::*;
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct RecordedPublish {
+        pub topic: String,
+        pub payload: Vec<u8>,
+        #[allow(dead_code)]
+        pub retain: bool,
+    }
+
+    struct BrokerState {
+        recorded: Mutex<Vec<RecordedPublish>>,
+        retained: Mutex<BTreeMap<String, Vec<u8>>>,
+        // Shutdown clones of every accepted socket, closed on Drop.
+        clients: Mutex<Vec<TcpStream>>,
+        // One outbound queue per accepted socket, fed by `publish` tests
+        // and by publish routing between clients (id, queue).
+        outbound: Mutex<Vec<(u64, Sender<Vec<u8>>)>>,
+        next_client_id: std::sync::atomic::AtomicU64,
+        registered_wills: Mutex<Vec<(String, Vec<u8>, bool)>>,
+        connects: AtomicUsize,
+        disconnects: AtomicUsize,
+    }
+
+    pub(crate) struct SimulatedBroker {
+        url: String,
+        state: Arc<BrokerState>,
+        stop: Arc<AtomicBool>,
+        accept_thread: Option<JoinHandle<()>>,
+    }
+
+    fn read_mqtt_str(body: &[u8], pos: &mut usize) -> Option<String> {
+        let len = u16::from_be_bytes([*body.get(*pos)?, *body.get(*pos + 1)?]) as usize;
+        *pos += 2;
+        let raw = body.get(*pos..*pos + len)?;
+        *pos += len;
+        String::from_utf8(raw.to_vec()).ok()
+    }
+
+    fn record_publish(state: &BrokerState, topic: &str, payload: &[u8], retain: bool) {
+        state.recorded.lock().unwrap().push(RecordedPublish {
+            topic: topic.to_string(),
+            payload: payload.to_vec(),
+            retain,
+        });
+        if retain {
+            let mut retained = state.retained.lock().unwrap();
+            if payload.is_empty() {
+                retained.remove(topic);
+            } else {
+                retained.insert(topic.to_string(), payload.to_vec());
+            }
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn echo_mqtt_subprotocol(
+        request: &tungstenite::http::Request<()>,
+        mut response: tungstenite::http::Response<()>,
+    ) -> std::result::Result<
+        tungstenite::http::Response<()>,
+        tungstenite::http::Response<Option<String>>,
+    > {
+        if let Some(protocol) = request.headers().get("Sec-WebSocket-Protocol") {
+            response
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", protocol.clone());
+        }
+        Ok(response)
+    }
+
+    /// Returns true when the connection must close (DISCONNECT received).
+    fn handle_packet(
+        state: &BrokerState,
+        sender_id: u64,
+        will: &mut Option<(String, Vec<u8>, bool)>,
+        ws: &mut WebSocket<TcpStream>,
+        ty: u8,
+        flags: u8,
+        body: &[u8],
+    ) -> bool {
+        match ty {
+            1 => {
+                // CONNECT: parse the Will (topic + payload) registered here.
+                let mut pos = 10;
+                let _client_id = read_mqtt_str(body, &mut pos);
+                let connect_flags = body.get(7).copied().unwrap_or(0);
+                if connect_flags & 0x04 != 0 {
+                    let will_retain = connect_flags & 0x20 != 0;
+                    let will_topic = read_mqtt_str(body, &mut pos);
+                    let will_payload = body.get(pos..pos + 2).and_then(|len| {
+                        let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+                        body.get(pos + 2..pos + 2 + len).map(|p| p.to_vec())
+                    });
+                    if let (Some(topic), Some(payload)) = (will_topic, will_payload) {
+                        *will = Some((topic.clone(), payload.clone(), will_retain));
+                        state
+                            .registered_wills
+                            .lock()
+                            .unwrap()
+                            .push((topic, payload, will_retain));
+                    }
+                }
+                state.connects.fetch_add(1, Ordering::Relaxed);
+                let _ = ws.send(Message::binary(vec![0x20, 0x02, 0x00, 0x00])); // CONNACK
+                false
+            }
+            8 => {
+                // SUBSCRIBE: echo the packet id in a SUBACK (topics are not
+                // tracked; tests read recorded publishes directly).
+                let pid = [
+                    body.first().copied().unwrap_or(0),
+                    body.get(1).copied().unwrap_or(0),
+                ];
+                let _ = ws.send(Message::binary(vec![0x90, 0x03, pid[0], pid[1], 0x00]));
+                false
+            }
+            3 => {
+                if let Some((topic, payload)) = mqtt_parse_publish(flags, body) {
+                    record_publish(state, &topic, &payload, flags & 1 != 0);
+                    // Route to every other connected client, as a real
+                    // broker would to its subscribers (subscriptions are
+                    // not tracked; receivers ignore foreign topics).
+                    let packet = if flags & 1 != 0 {
+                        mqtt_publish_retained(&topic, &payload)
+                    } else {
+                        mqtt_publish(&topic, &payload)
+                    };
+                    for (id, tx) in state.outbound.lock().unwrap().iter() {
+                        if *id != sender_id {
+                            let _ = tx.send(packet.clone());
+                        }
+                    }
+                }
+                false
+            }
+            12 => {
+                let _ = ws.send(Message::binary(vec![0xD0, 0x00])); // PINGRESP
+                false
+            }
+            14 => {
+                state.disconnects.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn client_thread(
+        state: Arc<BrokerState>,
+        id: u64,
+        stream: TcpStream,
+        outbound: Receiver<Vec<u8>>,
+    ) {
+        // The accept loop polls a nonblocking listener; accepted sockets
+        // inherit that mode on Windows, which would make every later read
+        // fail with WouldBlock. The broker session itself blocks.
+        let _ = stream.set_nonblocking(false);
+        if let Ok(socket) = stream.try_clone() {
+            state.clients.lock().unwrap().push(socket);
+        }
+        let Ok(mut ws) = tungstenite::accept_hdr(stream, echo_mqtt_subprotocol) else {
+            return;
+        };
+        // Short read timeout so queued test publishes are flushed between
+        // reads; partial frames survive WouldBlock exactly as on the client.
+        let _ = ws
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(50)));
+        let mut will: Option<(String, Vec<u8>, bool)> = None;
+        let mut graceful = false;
+        let mut buf = Vec::new();
+        'read: loop {
+            while let Ok(bytes) = outbound.try_recv() {
+                let _ = ws.send(Message::binary(bytes));
+            }
+            match ws.read() {
+                Ok(Message::Binary(bytes)) => {
+                    buf.extend_from_slice(&bytes);
+                    while let Some((ty, flags, body)) = mqtt_next(&mut buf) {
+                        if handle_packet(&state, id, &mut will, &mut ws, ty, flags, &body) {
+                            graceful = true;
+                            break 'read;
+                        }
+                    }
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = ws.send(Message::Pong(payload));
+                }
+                Ok(Message::Pong(_)) => {}
+                Ok(_) => continue,
+                Err(tungstenite::Error::Io(e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        if !graceful && let Some((topic, payload, retain)) = will {
+            record_publish(&state, &topic, &payload, retain);
+        }
+    }
+
+    impl SimulatedBroker {
+        pub(crate) fn start() -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind simulated broker");
+            let port = listener.local_addr().unwrap().port();
+            let state = Arc::new(BrokerState {
+                recorded: Mutex::new(Vec::new()),
+                retained: Mutex::new(BTreeMap::new()),
+                clients: Mutex::new(Vec::new()),
+                outbound: Mutex::new(Vec::new()),
+                next_client_id: std::sync::atomic::AtomicU64::new(1),
+                registered_wills: Mutex::new(Vec::new()),
+                connects: AtomicUsize::new(0),
+                disconnects: AtomicUsize::new(0),
+            });
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_state = state.clone();
+            let thread_stop = stop.clone();
+            let accept_thread = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let s = thread_state.clone();
+                            let (out_tx, out_rx) = channel();
+                            let id = s
+                                .next_client_id
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            s.outbound.lock().unwrap().push((id, out_tx));
+                            std::thread::spawn(move || client_thread(s, id, stream, out_rx));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url: format!("ws://127.0.0.1:{port}/mqtt"),
+                state,
+                stop,
+                accept_thread: Some(accept_thread),
+            }
+        }
+
+        pub(crate) fn url(&self) -> String {
+            self.url.clone()
+        }
+
+        /// Test-only fan-out: queue one PUBLISH packet to every connected
+        /// client with the given RETAIN flag (subscriptions are not tracked;
+        /// the integrated tests use a single viewer client). A retained
+        /// publish also updates the retained store echoed by `retained`.
+        pub(crate) fn publish(&self, topic: &str, payload: &[u8], retain: bool) {
+            if retain {
+                let mut retained = self.state.retained.lock().unwrap();
+                if payload.is_empty() {
+                    retained.remove(topic);
+                } else {
+                    retained.insert(topic.to_string(), payload.to_vec());
+                }
+            }
+            let packet = if retain {
+                mqtt_publish_retained(topic, payload)
+            } else {
+                mqtt_publish(topic, payload)
+            };
+            for (_, tx) in self.state.outbound.lock().unwrap().iter() {
+                let _ = tx.send(packet.clone());
+            }
+        }
+
+        pub(crate) fn recorded(&self) -> Vec<RecordedPublish> {
+            self.state.recorded.lock().unwrap().clone()
+        }
+
+        pub(crate) fn retained(&self, topic: &str) -> Option<Vec<u8>> {
+            self.state.retained.lock().unwrap().get(topic).cloned()
+        }
+
+        pub(crate) fn registered_wills(&self) -> Vec<(String, Vec<u8>, bool)> {
+            self.state.registered_wills.lock().unwrap().clone()
+        }
+
+        pub(crate) fn connect_count(&self) -> usize {
+            self.state.connects.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn disconnect_count(&self) -> usize {
+            self.state.disconnects.load(Ordering::Relaxed)
+        }
+
+        /// Polls `predicate` for up to 2s (short loopback bound, no network waits).
+        pub(crate) fn wait_for(&self, description: &str, mut predicate: impl FnMut(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if predicate(self) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("broker MQTT simulado: tempo esgotado aguardando {description}");
+        }
+    }
+
+    impl Drop for SimulatedBroker {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.accept_thread.take() {
+                let _ = t.join();
+            }
+            for socket in self.state.clients.lock().unwrap().iter() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Decrypts a recorded presence payload with a fictitious token.
+    pub(crate) fn presence_notice_for(
+        token: &str,
+        payload: &[u8],
+    ) -> Option<(PresenceNotice, bool, bool)> {
+        open_presence_notice(&key_for(token), &topic_presence(token), payload)
+    }
 }
 
 // ---------- minimal MQTT 3.1.1 ----------
@@ -228,14 +4407,51 @@ fn packet(header: u8, body: Vec<u8>) -> Vec<u8> {
     p
 }
 
-pub fn mqtt_connect(client_id: &str, keepalive: u16) -> Vec<u8> {
+fn mqtt_connect_packet(
+    client_id: &str,
+    keepalive: u16,
+    will: Option<(&str, &[u8], bool)>,
+) -> Vec<u8> {
     let mut b = Vec::new();
     put_str(&mut b, "MQTT");
     b.push(4); // protocol level 3.1.1
-    b.push(0x02); // clean session
+    let mut flags = 0x02; // clean session
+    if let Some((_, _, will_retain)) = will {
+        flags |= 0x04; // Will flag, QoS 0
+        if will_retain {
+            flags |= 0x20;
+        }
+    }
+    b.push(flags);
     b.extend_from_slice(&keepalive.to_be_bytes());
     put_str(&mut b, client_id);
+    if let Some((will_topic, will_payload, _)) = will {
+        put_str(&mut b, will_topic);
+        // MQTT 3.1.1 §3.1.3.3: Will Message length (u16 BE) before the bytes.
+        // Internal payloads are short; fail loudly instead of truncating.
+        let will_len = u16::try_from(will_payload.len()).expect("Will Message excede u16");
+        b.extend_from_slice(&will_len.to_be_bytes());
+        b.extend_from_slice(will_payload);
+    }
     packet(0x10, b)
+}
+
+pub fn mqtt_connect(client_id: &str, keepalive: u16) -> Vec<u8> {
+    mqtt_connect_packet(client_id, keepalive, None)
+}
+
+pub fn mqtt_connect_with_will(
+    client_id: &str,
+    keepalive: u16,
+    will_topic: &str,
+    will_payload: &[u8],
+    will_retain: bool,
+) -> Vec<u8> {
+    mqtt_connect_packet(
+        client_id,
+        keepalive,
+        Some((will_topic, will_payload, will_retain)),
+    )
 }
 
 pub fn mqtt_subscribe(id: u16, topic: &str) -> Vec<u8> {
@@ -245,11 +4461,19 @@ pub fn mqtt_subscribe(id: u16, topic: &str) -> Vec<u8> {
     packet(0x82, b)
 }
 
-pub fn mqtt_publish(topic: &str, payload: &[u8]) -> Vec<u8> {
+fn mqtt_publish_packet(header: u8, topic: &str, payload: &[u8]) -> Vec<u8> {
     let mut b = Vec::new();
     put_str(&mut b, topic);
     b.extend_from_slice(payload);
-    packet(0x30, b)
+    packet(header, b)
+}
+
+pub fn mqtt_publish(topic: &str, payload: &[u8]) -> Vec<u8> {
+    mqtt_publish_packet(0x30, topic, payload)
+}
+
+pub fn mqtt_publish_retained(topic: &str, payload: &[u8]) -> Vec<u8> {
+    mqtt_publish_packet(0x31, topic, payload)
 }
 
 /// Pops one complete MQTT packet from `buf`: (type, flags, body).
@@ -296,10 +4520,21 @@ type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 struct Conn {
     ws: Ws,
     buf: Vec<u8>,
+    // Complete packets read while waiting for SUBACKs (e.g. retained presence),
+    // delivered in order by `read_packet` once the connection is open.
+    pending: VecDeque<(u8, u8, Vec<u8>)>,
 }
 
 impl Conn {
     fn open(url: &str, topics: &[String]) -> Result<Self> {
+        Self::open_with_will(url, topics, None)
+    }
+
+    fn open_with_will(
+        url: &str,
+        topics: &[String],
+        will: Option<(&str, &[u8], bool)>,
+    ) -> Result<Self> {
         let mut req = tungstenite::client::IntoClientRequest::into_client_request(url)?;
         req.headers_mut()
             .insert("Sec-WebSocket-Protocol", "mqtt".parse()?);
@@ -337,12 +4572,19 @@ impl Conn {
             tungstenite::client_tls(req, tcp).map_err(|e| anyhow!("conectar {url}: {e}"))?;
         set_timeout(&ws, Some(Duration::from_secs(5)));
         let id = format!("is-{:016x}", rand::random::<u64>());
-        ws.send(Message::binary(mqtt_connect(&id, 30)))?;
+        let connect = match will {
+            Some((will_topic, will_payload, will_retain)) => {
+                mqtt_connect_with_will(&id, 30, will_topic, will_payload, will_retain)
+            }
+            None => mqtt_connect(&id, 30),
+        };
+        ws.send(Message::binary(connect))?;
         let mut c = Conn {
             ws,
             buf: Vec::new(),
+            pending: VecDeque::new(),
         };
-        match c.read_packet()? {
+        match c.read_packet_raw()? {
             Some((2, _, body)) if body.get(1) == Some(&0) => {}
             other => bail!("CONNACK inesperado: {other:?}"),
         }
@@ -352,14 +4594,17 @@ impl Conn {
             // Wait for SUBACK (type 9) so callers never race SUBSCRIBE vs PUBLISH.
             let sub_deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < sub_deadline {
-                match c.read_packet()? {
+                match c.read_packet_raw()? {
                     Some((9, _, body)) if body.len() >= 3 && body[0..2] == pid.to_be_bytes() => {
                         if body[2] == 0x80 {
                             bail!("SUBSCRIBE recusado pelo broker");
                         }
                         break;
                     }
-                    Some(_) => continue,
+                    Some(pkt) => {
+                        c.pending.push_back(pkt);
+                        continue;
+                    }
                     None => bail!("tempo esgotado aguardando SUBACK"),
                 }
             }
@@ -368,8 +4613,15 @@ impl Conn {
         Ok(c)
     }
 
-    /// Ok(None) on read timeout.
+    /// Ok(None) on read timeout. Packets queued during `open` come first, in order.
     fn read_packet(&mut self) -> Result<Option<(u8, u8, Vec<u8>)>> {
+        if let Some(pkt) = self.pending.pop_front() {
+            return Ok(Some(pkt));
+        }
+        self.read_packet_raw()
+    }
+
+    fn read_packet_raw(&mut self) -> Result<Option<(u8, u8, Vec<u8>)>> {
         loop {
             if let Some(p) = mqtt_next(&mut self.buf) {
                 return Ok(Some(p));
@@ -415,79 +4667,357 @@ pub struct Relay {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     pub connected: Arc<Mutex<Vec<bool>>>,
+    presence: PresenceHandle,
+    handler: Arc<Mutex<Option<Handler>>>,
+    /// Owner admission authority of this publisher (absent on joiner
+    /// publishers, whose media gate is the session's transmitter client).
+    admission: Option<Arc<OwnerAdmission>>,
+    /// Whether this publisher may currently answer media offers. Owner
+    /// publishers hold it only while the owner's own capture grant is
+    /// valid; legacy publishers are granted at start.
+    media_granted: Arc<AtomicBool>,
+    /// The owner's self-capture lease over `admission` (renewals,
+    /// fail-close before slot reuse); absent on joiner publishers.
+    lease: Option<Arc<CaptureLease>>,
 }
 
 impl Relay {
+    /// Presence state of this publisher: flipping the kind reuses these same
+    /// host loops, which publish/renew the new revision on every broker.
+    pub(crate) fn presence(&self) -> PresenceHandle {
+        self.presence.clone()
+    }
+
+    #[allow(dead_code)]
     pub fn start(cfg: RelayConfig, room: &Room, handler: Handler) -> Result<Self> {
+        // A relay started for a live session announces `Live` with its handler.
+        Self::start_inner(
+            cfg,
+            room,
+            PresenceKind::Live,
+            Some(handler),
+            Some(OwnerAdmissionConfig::ephemeral()),
+            true,
+            true,
+            None,
+        )
+    }
+
+    /// Live session publisher whose room authority is supplied by the
+    /// caller (the persisted owner key, seeded grants and snapshot writer
+    /// of the fixed room; ephemeral otherwise). The publisher admits its
+    /// own capture slot before any media offer can be answered.
+    pub(crate) fn start_with_admission(
+        cfg: RelayConfig,
+        room: &Room,
+        handler: Handler,
+        authority: OwnerAdmissionConfig,
+    ) -> Result<Self> {
+        Self::start_inner(
+            cfg,
+            room,
+            PresenceKind::Live,
+            Some(handler),
+            Some(authority),
+            true,
+            true,
+            None,
+        )
+    }
+
+    /// Publisher of a transmitter joining somebody else's room: it carries
+    /// media offers for its own session but owns no room presence and no
+    /// admission authority. It subscribes ONLY to this transmitter's
+    /// demarcated host topic (`topic_transmitter_host_v2`, derived
+    /// from its identity) — never the owner's host topic or legacy v1 —
+    /// so it can never answer, or wait-stall, an offer addressed to the
+    /// owner. The session's transmitter client gates the handler until
+    /// the room owner's signed grant arrives.
+    pub(crate) fn start_joiner(
+        cfg: RelayConfig,
+        room: &Room,
+        handler: Handler,
+        identity: &str,
+    ) -> Result<Self> {
+        Self::start_inner(
+            cfg,
+            room,
+            PresenceKind::Online,
+            Some(handler),
+            None,
+            false,
+            false,
+            Some(identity.to_string()),
+        )
+    }
+
+    /// Publisher without a capture yet (the GUI owner idling in `Online`):
+    /// announces `initial` on every broker and admits nothing until
+    /// `set_handler` installs the capture handler.
+    #[allow(dead_code)]
+    pub(crate) fn start_with_presence(
+        cfg: RelayConfig,
+        room: &Room,
+        initial: PresenceKind,
+    ) -> Result<Self> {
+        Self::start_inner(
+            cfg,
+            room,
+            initial,
+            None,
+            Some(OwnerAdmissionConfig::ephemeral()),
+            false,
+            true,
+            None,
+        )
+    }
+
+    /// Owner publisher carrying the room's admission authority even while
+    /// `Online` without a capture: requests are arbitrated and signed from
+    /// the first moment; only media offers wait for the capture grant.
+    pub(crate) fn start_with_presence_admission(
+        cfg: RelayConfig,
+        room: &Room,
+        initial: PresenceKind,
+        authority: OwnerAdmissionConfig,
+    ) -> Result<Self> {
+        Self::start_inner(cfg, room, initial, None, Some(authority), false, true, None)
+    }
+
+    /// This publisher's admission authority, when it owns the room.
+    #[allow(dead_code)]
+    pub(crate) fn admission(&self) -> Option<Arc<OwnerAdmission>> {
+        self.admission.clone()
+    }
+
+    /// Invite link carrying this publisher's owner public-key anchor when
+    /// it owns the room; the legacy link otherwise.
+    pub(crate) fn invite_link(&self, room: &Room) -> String {
+        let cfg = RelayConfig {
+            brokers: Vec::new(),
+        };
+        match &self.admission {
+            Some(authority) => cfg.link_with_pubkey(room, authority.pubhex()),
+            None => cfg.link(room),
+        }
+    }
+
+    /// Admits (or re-checks) this publisher's own capture slot under its
+    /// authority and keeps it renewed for the capture's whole life
+    /// (the lease thread fail-closes the gate, and any registered
+    /// media-loss callback, before the slot could ever be reused).
+    /// Anything but `Granted` keeps every media route closed while
+    /// presence/handler stay untouched and no slot is held (the
+    /// caller decides when to ask again).
+    pub(crate) fn admit_capture(&self) -> AdmissionDecision {
+        let Some(lease) = &self.lease else {
+            self.media_granted.store(true, Relaxed);
+            return AdmissionDecision::Granted(AdmissionGrant {
+                identity: String::new(),
+                attempt: String::new(),
+                authority: String::new(),
+                revision: 0,
+                expires_at: now_secs(),
+            });
+        };
+        lease.admit_self("dono-captura", TransmitterSource::Screen)
+    }
+
+    /// Releases this publisher's capture slot: the lease closes the
+    /// media gate and any registered callback (routes/peers) BEFORE
+    /// freeing the slot with the exact grant held.
+    pub(crate) fn release_capture(&self) {
+        match &self.lease {
+            Some(lease) => lease.release(),
+            None => self.media_granted.store(false, Relaxed),
+        }
+    }
+
+    /// The shared media gate handle (sessions wire the same atomic
+    /// into their hub, so LAN HTTP honors the owner's grant too).
+    pub(crate) fn media_gate_handle(&self) -> Arc<AtomicBool> {
+        self.media_granted.clone()
+    }
+
+    /// Registers the callback fired when the capture grant is lost
+    /// (renewal refused / persistence failing past the conservative
+    /// deadline): sessions close their hub (every peer) through it.
+    /// Replays immediately if the loss already happened.
+    pub(crate) fn set_on_media_lost(&self, cb: AdmissionCallback) {
+        if let Some(lease) = &self.lease {
+            lease.set_on_lost(cb);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn media_granted(&self) -> bool {
+        self.media_granted.load(Relaxed)
+    }
+
+    /// Installs (or, with `None`, removes) the capture handler. Only the slot
+    /// is locked, and only to swap the `Arc`; the host loops clone it out
+    /// before calling, so the lock is never held during `handle_offer`.
+    pub(crate) fn set_handler(&self, handler: Option<Handler>) {
+        *self.handler.lock().unwrap() = handler;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        cfg: RelayConfig,
+        room: &Room,
+        initial: PresenceKind,
+        handler: Option<Handler>,
+        authority_cfg: Option<OwnerAdmissionConfig>,
+        self_admit: bool,
+        presence_enabled: bool,
+        joiner_identity: Option<String>,
+    ) -> Result<Self> {
         if cfg.brokers.is_empty() {
             bail!("nenhum broker configurado");
         }
         let stop = Arc::new(AtomicBool::new(false));
         let key = key_for(&room.token);
         let connected = Arc::new(Mutex::new(vec![false; cfg.brokers.len()]));
+        let presence =
+            PresenceHandle::with_enabled(new_presence_instance(), initial, presence_enabled);
+        // The admission epoch is this publisher's presence instance: a
+        // restarted owner always arbitrates as a new epoch, and its grants
+        // are bound to it by signature.
+        let admission = authority_cfg.map(|acfg| {
+            let epoch = presence.snapshot().0;
+            // Seeding above stays on the wall clock (restart semantics);
+            // from here on the authority decides slot reuse on its
+            // monotonic life clock, so a wall jump cannot expire live
+            // grants early. The capture lease below reuses this clock.
+            let mut authority = OwnerAdmission::new(&room.id, epoch, acfg, now_secs());
+            authority.install_monotonic_life_clock();
+            Arc::new(authority)
+        });
+        let (media_granted, lease) = match &admission {
+            Some(authority) => {
+                let gate = Arc::new(AtomicBool::new(false));
+                let lease = CaptureLease::start(authority.clone(), gate.clone());
+                (gate, Some(lease))
+            }
+            None => (Arc::new(AtomicBool::new(true)), None),
+        };
+        let handler_slot = Arc::new(Mutex::new(handler));
         // Offers can arrive through several brokers at once; answer each viewer only once.
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let mut threads = Vec::new();
         for (i, url) in cfg.brokers.iter().enumerate() {
-            let (url, stop, handler, connected, seen) = (
+            let (
+                url,
+                thread_stop,
+                handler,
+                connected,
+                seen,
+                presence,
+                admission,
+                media,
+                joiner_identity,
+            ) = (
                 url.clone(),
                 stop.clone(),
-                handler.clone(),
+                handler_slot.clone(),
                 connected.clone(),
                 seen.clone(),
+                presence.clone(),
+                admission.clone(),
+                media_granted.clone(),
+                joiner_identity.clone(),
             );
             let room_id = room.id.clone();
             let token = room.token.clone();
-            threads.push(
-                std::thread::Builder::new()
-                    .name("instscreen-relay".into())
-                    .spawn(move || {
-                        let mut backoff = Duration::from_secs(1);
-                        while !stop.load(Relaxed) {
-                            let started = Instant::now();
-                            let was_ok = AtomicBool::new(false);
-                            let r = host_loop(
-                                &url,
-                                &room_id,
-                                &token,
-                                &key,
-                                &handler,
-                                &stop,
-                                &seen,
-                                &|ok| {
-                                    if ok {
-                                        was_ok.store(true, Relaxed);
-                                    }
-                                    connected.lock().unwrap()[i] = ok
-                                },
-                            );
-                            connected.lock().unwrap()[i] = false;
-                            if was_ok.load(Relaxed) && started.elapsed() > Duration::from_secs(15) {
-                                backoff = Duration::from_secs(1);
-                            }
-                            if let Err(e) = r {
-                                eprintln!("[relay] {url}: {e:#}");
-                            }
-                            let until = Instant::now() + backoff;
-                            while Instant::now() < until && !stop.load(Relaxed) {
-                                std::thread::sleep(Duration::from_millis(100));
-                            }
-                            backoff = (backoff * 2).min(Duration::from_secs(30));
+            let spawned = std::thread::Builder::new()
+                .name("instscreen-relay".into())
+                .spawn(move || {
+                    let mut backoff = Duration::from_secs(1);
+                    let mut conn_generation = 0u64;
+                    while !thread_stop.load(Relaxed) {
+                        let started = Instant::now();
+                        let was_ok = AtomicBool::new(false);
+                        conn_generation = conn_generation.saturating_add(1);
+                        let r = host_loop(
+                            &url,
+                            &room_id,
+                            &token,
+                            &key,
+                            &handler,
+                            &thread_stop,
+                            &seen,
+                            &presence,
+                            &admission,
+                            &media,
+                            &joiner_identity,
+                            conn_generation,
+                            &|ok| {
+                                if ok {
+                                    was_ok.store(true, Relaxed);
+                                }
+                                connected.lock().unwrap()[i] = ok
+                            },
+                        );
+                        connected.lock().unwrap()[i] = false;
+                        if was_ok.load(Relaxed) && started.elapsed() > Duration::from_secs(15) {
+                            backoff = Duration::from_secs(1);
                         }
-                    })?,
-            );
+                        if let Err(e) = r {
+                            eprintln!("[relay] {url}: {e:#}");
+                        }
+                        let until = Instant::now() + backoff;
+                        while Instant::now() < until && !thread_stop.load(Relaxed) {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                    }
+                });
+            match spawned {
+                Ok(handle) => threads.push(handle),
+                Err(e) => {
+                    // Never leave already-spawned broker threads orphaned on
+                    // the shared stop flag nobody will ever set again.
+                    stop.store(true, Relaxed);
+                    for t in threads.drain(..) {
+                        let _ = t.join();
+                    }
+                    return Err(e.into());
+                }
+            }
         }
-        Ok(Self {
+        let relay = Self {
             stop,
             threads,
             connected,
-        })
+            presence,
+            handler: handler_slot,
+            admission,
+            media_granted,
+            lease,
+        };
+        if self_admit && relay.admission.is_some() {
+            // This publisher already carries a running capture
+            // (handler installed): retry through quarantine/full in
+            // the background instead of a one-shot check.
+            if let Some(lease) = &relay.lease {
+                lease.admit_self_retry("dono-captura", TransmitterSource::Screen);
+            }
+        }
+        Ok(relay)
     }
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
+        // The capture lease stops first (gate closed, media-loss
+        // callback fired, slot freed with the exact grant): the
+        // persisted snapshot then reflects that this epoch's own
+        // capture ended, while other transmitters' grants stay
+        // seeded/quarantined for the next epoch.
+        if let Some(lease) = &self.lease {
+            lease.release();
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -500,34 +5030,96 @@ fn host_loop(
     room: &str,
     token: &str,
     key: &[u8; 32],
-    handler: &Handler,
+    handler: &Mutex<Option<Handler>>,
     stop: &AtomicBool,
     seen: &Mutex<Vec<String>>,
+    presence: &PresenceHandle,
+    admission: &Option<Arc<OwnerAdmission>>,
+    media_granted: &AtomicBool,
+    joiner_identity: &Option<String>,
+    connection_generation: u64,
     set_connected: &dyn Fn(bool),
 ) -> Result<()> {
     let mut sub_day = utc_day(now_secs());
     let mut sub_pid = 4u16;
-    // Subscribe to today's v2 topic, yesterday's v2 topic (smooth UTC midnight rollover),
-    // and legacy v1 topic so older clients can still connect during rollout.
-    let topics = vec![
-        topic_host_v2(token, sub_day),
-        topic_host_v2(token, sub_day.saturating_sub(1)),
-        topic_host(room),
-    ];
-    let mut c = Conn::open(url, &topics)?;
+    // Owner publishers subscribe today's + yesterday's v2 host topic
+    // (smooth UTC midnight rollover) and legacy v1. A joiner publisher
+    // subscribes ONLY its demarcated transmitter topics (today +
+    // yesterday) — never the owner's topics, never v1.
+    let host_topics = |day: u64| -> Vec<String> {
+        match joiner_identity {
+            Some(identity) => vec![
+                topic_transmitter_host_v2(token, day, identity),
+                topic_transmitter_host_v2(token, day.saturating_sub(1), identity),
+            ],
+            None => vec![
+                topic_host_v2(token, day),
+                topic_host_v2(token, day.saturating_sub(1)),
+                topic_host(room),
+            ],
+        }
+    };
+    let topics = host_topics(sub_day);
+    // Last Will prepared at CONNECT: sealed for this connection's generation
+    // with the presence snapshot/revision as of now. Later renewals and state
+    // changes on this connection reuse the same generation; viewers accept
+    // this Will for that generation regardless of its frozen revision/expiry.
+    let will_topic = topic_presence(token);
+    let (will_instance, will_kind, will_revision) = presence.snapshot();
+    let will_notice = PresenceNotice {
+        instance: will_instance,
+        connection: connection_generation,
+        revision: will_revision,
+        kind: will_kind,
+        expires_at: now_secs().saturating_add(PRESENCE_TTL_SECS),
+    };
+    let will_payload = seal_presence_notice(key, &will_topic, &will_notice, true);
+    let mut c = Conn::open_with_will(
+        url,
+        &topics,
+        presence
+            .enabled()
+            .then_some((&will_topic, &will_payload, true)),
+    )?;
     set_connected(true);
     let (reply_tx, reply_rx): (Sender<(String, Vec<u8>)>, Receiver<_>) = channel();
     let mut last_ping = Instant::now();
     let mut awaiting_pong: Option<Instant> = None;
+    let mut presence_published_at: Option<Instant> = None;
+    let mut presence_published_key: Option<(PresenceKind, u64)> = None;
     while !stop.load(Relaxed) {
         let cur_day = utc_day(now_secs());
         if cur_day != sub_day {
             sub_day = cur_day;
             sub_pid = sub_pid.wrapping_add(1).max(1);
-            c.ws.send(Message::binary(mqtt_subscribe(
-                sub_pid,
-                &topic_host_v2(token, sub_day),
-            )))?;
+            let today = match joiner_identity {
+                Some(identity) => topic_transmitter_host_v2(token, sub_day, identity),
+                None => topic_host_v2(token, sub_day),
+            };
+            c.ws.send(Message::binary(mqtt_subscribe(sub_pid, &today)))?;
+            // Presence uses a stable topic, so UTC midnight needs no presence
+            // republication or cleanup; renewals below simply continue.
+        }
+        {
+            let (instance, kind, revision) = presence.snapshot();
+            let published_key = (kind, revision);
+            let due = presence.enabled()
+                && (presence_published_key != Some(published_key)
+                    || presence_published_at.is_some_and(|t| t.elapsed() >= PRESENCE_RENEW_AFTER));
+            if due {
+                let topic = topic_presence(token);
+                let notice = PresenceNotice {
+                    instance,
+                    connection: connection_generation,
+                    revision,
+                    kind,
+                    expires_at: now_secs().saturating_add(PRESENCE_TTL_SECS),
+                };
+                let sealed = seal_presence_notice(key, &topic, &notice, false);
+                c.ws.send(Message::binary(mqtt_publish_retained(&topic, &sealed)))?;
+                presence_published_at = Some(Instant::now());
+                presence_published_key = Some(published_key);
+            }
         }
         while let Ok((topic, payload)) = reply_rx.try_recv() {
             c.ws.send(Message::binary(mqtt_publish(&topic, &payload)))?;
@@ -555,6 +5147,13 @@ fn host_loop(
         let Some((pub_topic, payload)) = mqtt_parse_publish(flags, &body) else {
             continue;
         };
+        // Demarcation enforced here too, not only by subscription: a
+        // joiner publisher ignores owner/legacy topics and an owner
+        // publisher ignores transmitter topics, even if a broker ever
+        // delivered a publish beyond the exact subscriptions.
+        if !host_topics(sub_day).iter().any(|t| t == &pub_topic) {
+            continue;
+        }
         let is_v2 = pub_topic.starts_with("instscreen/v2/");
         let Some(plain) = (if is_v2 {
             open_aad(key, pub_topic.as_bytes(), &payload)
@@ -573,6 +5172,37 @@ fn host_loop(
         {
             continue; // stale replay or junk
         }
+        let reply_topic = if is_v2 {
+            let prefix = pub_topic.strip_suffix("/h").unwrap_or(&pub_topic);
+            format!("{prefix}/v/{}", env.v)
+        } else {
+            topic_viewer(room, &env.v)
+        };
+        // Transmitter admission is arbitrated here, before the capture
+        // handler exists: the authority lives in this publisher even while
+        // it announces `Online` with no capture. Participant messages are
+        // verified against the sender's own key inside; anything else
+        // falls through to the media path below.
+        if let Some(authority) = admission
+            && handle_admission(authority, url, room, &env, &reply_topic, key, &reply_tx)
+        {
+            continue;
+        }
+        // No capture installed (owner publisher idling in `Online`): do not
+        // admit and do not mark the viewer as seen — a retry after the
+        // capture starts must still be answerable. The slot lock is released
+        // here; `handle_offer` runs below on its own thread, lock-free.
+        let Some(handler) = handler.lock().unwrap().clone() else {
+            continue;
+        };
+        // No media route opens without this publisher's own valid capture
+        // grant (owner publishers): the offer is not answered and not
+        // deduplicated, so the same viewer retry can succeed once the
+        // grant is held. Joiner publishers carry no authority and gate in
+        // their session handler instead.
+        if admission.is_some() && !media_granted.load(Relaxed) {
+            continue;
+        }
         {
             let mut s = seen.lock().unwrap();
             let dedupe = format!("{}:{}", env.v, env.ts);
@@ -584,16 +5214,37 @@ fn host_loop(
                 s.remove(0);
             }
         }
-        let (handler, key, tx) = (handler.clone(), *key, reply_tx.clone());
-        let reply_topic = if is_v2 {
-            let prefix = pub_topic.strip_suffix("/h").unwrap_or(&pub_topic);
-            format!("{prefix}/v/{}", env.v)
-        } else {
-            topic_viewer(room, &env.v)
-        };
+        let (handler, key, tx) = (handler, *key, reply_tx.clone());
+        let vid = env.v.clone();
+        let presence_resp = presence.clone();
         std::thread::spawn(move || {
             let (status, json) = handler(&env.body.to_string());
-            let resp = serde_json::json!({ "ts": now_secs(), "status": status, "res": serde_json::from_str::<serde_json::Value>(&json).unwrap_or_default() });
+            let resp_ts = now_secs();
+            let res: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+            let mut resp = serde_json::json!({ "ts": resp_ts, "status": status, "res": res });
+            if is_v2 {
+                // Presence proof for this very response: correlated to the
+                // viewer id/attempt and to this envelope's timestamp, sealed
+                // below with the exact reply topic as AAD. Legacy v1 replies
+                // keep their exact previous shape (no metadata).
+                let (instance, kind, revision) = presence_resp.snapshot();
+                let notice = PresenceNotice {
+                    instance,
+                    connection: connection_generation,
+                    revision,
+                    kind,
+                    expires_at: resp_ts.saturating_add(PRESENCE_TTL_SECS),
+                };
+                resp["presence"] = serde_json::json!({
+                    "v": vid,
+                    "ts": resp_ts,
+                    "i": notice.instance,
+                    "c": notice.connection,
+                    "r": notice.revision,
+                    "k": presence_kind_str(notice.kind),
+                    "e": notice.expires_at,
+                });
+            }
             let bytes = if is_v2 {
                 seal_aad(&key, reply_topic.as_bytes(), resp.to_string().as_bytes())
             } else {
@@ -602,7 +5253,196 @@ fn host_loop(
             let _ = tx.send((reply_topic, bytes));
         });
     }
+    // Graceful stop (shutdown/rotation): publish a sealed offline event
+    // (presence-disabled joiner publishers publish nothing here).
+    // scoped to this connection (viewers remove/tombstone only that triple,
+    // never a successor publisher on the same stable topic), then send
+    // DISCONNECT so the broker discards the Will instead of publishing it.
+    // On a dropped network this is unreachable and the hint just expires.
+    if stop.load(Relaxed) && presence.enabled() {
+        let (instance, kind, revision) = presence.snapshot();
+        let topic = topic_presence(token);
+        let notice = PresenceNotice {
+            instance,
+            connection: connection_generation,
+            revision,
+            kind,
+            expires_at: now_secs().saturating_add(PRESENCE_TTL_SECS),
+        };
+        let sealed = seal_presence_offline(key, &topic, &notice);
+        let _ =
+            c.ws.send(Message::binary(mqtt_publish_retained(&topic, &sealed)));
+        let _ = c.ws.send(Message::binary(vec![0xE0, 0x00]));
+    }
     Ok(())
+}
+
+fn grant_json(grant: &AdmissionGrant) -> serde_json::Value {
+    serde_json::json!({
+        "identity": grant.identity,
+        "attempt": grant.attempt,
+        "authority": grant.authority,
+        "revision": grant.revision,
+        "expires_at": grant.expires_at,
+    })
+}
+
+fn grant_from_json(v: &serde_json::Value) -> Option<AdmissionGrant> {
+    Some(AdmissionGrant {
+        identity: v.get("identity")?.as_str()?.to_string(),
+        attempt: v.get("attempt")?.as_str()?.to_string(),
+        authority: v.get("authority")?.as_str()?.to_string(),
+        revision: v.get("revision")?.as_u64()?,
+        expires_at: v.get("expires_at")?.as_u64()?,
+    })
+}
+
+/// Answers one already-decrypted admission envelope on the owner's
+/// publisher. Returns false when the body is not an admission message at
+/// all (media path). Every participant message is verified against the
+/// sender's own identity key first — the identity IS its public key — so
+/// nobody can request, renew or release against another identity's slot.
+/// Decisions are signed with the owner key and bound to this room/epoch.
+#[allow(clippy::too_many_arguments)]
+fn handle_admission(
+    admission: &OwnerAdmission,
+    broker: &str,
+    room: &str,
+    env: &Envelope,
+    reply_topic: &str,
+    key: &[u8; 32],
+    tx: &Sender<(String, Vec<u8>)>,
+) -> bool {
+    let Some(kind) = env.body.get("adm").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    // In-life admission decisions and emission attestations run on
+    // the authority's life clock (wall-aligned monotonic in
+    // production), never on a raw wall reading: a forward wall jump
+    // must not expire live grants early, and `issued_at` must stay
+    // on the same clock as the `expires_at` it is subtracted from
+    // by the holder. The envelope freshness check upstream (in the
+    // publisher loop) deliberately stays on the wall clock.
+    let now = admission.epoch_now();
+    let field = |name: &str| {
+        env.body
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    // Requester correlation echoed into every emission attestation.
+    let nonce = field("nonce");
+    let window = env.body.get("window").and_then(|v| v.as_u64()).unwrap_or(0);
+    let respond = |res: serde_json::Value| {
+        let resp = serde_json::json!({ "ts": now, "status": 200, "res": res });
+        let _ = tx.send((
+            reply_topic.to_string(),
+            seal_aad(key, reply_topic.as_bytes(), resp.to_string().as_bytes()),
+        ));
+    };
+    match kind {
+        "req" => {
+            let (identity, attempt, sig) = (field("identity"), field("attempt"), field("sig"));
+            let Some(source) = TransmitterSource::parse(&field("source")) else {
+                return true;
+            };
+            let req = AdmissionRequest {
+                identity: identity.clone(),
+                attempt: attempt.clone(),
+                source,
+            };
+            let signed = if nonce.is_empty() && window == 0 {
+                request_signing_message(room, &req, env.ts)
+            } else {
+                request_signing_message2(room, &req, env.ts, &nonce, window)
+            };
+            if !verify_hex(&identity, &signed, &sig) {
+                return true;
+            }
+            match admission.request_wire(broker, &req, now, window) {
+                AdmissionOutcome::Pending => {}
+                AdmissionOutcome::Decision(AdmissionDecision::Granted(grant)) => {
+                    let sig = admission.sign_grant(&grant);
+                    let esig = admission.sign_emission(&grant, now, &nonce, window);
+                    respond(serde_json::json!({
+                        "adm": "grant", "grant": grant_json(&grant), "sig": sig,
+                        "esig": esig, "issued_at": now, "nonce": nonce, "window": window,
+                    }));
+                }
+                AdmissionOutcome::Decision(AdmissionDecision::RoomFull) => {
+                    let sig = admission.sign_room_full(&attempt, &identity);
+                    let esig =
+                        admission.sign_full_emission(&attempt, &identity, now, &nonce, window);
+                    respond(serde_json::json!({
+                        "adm": "full", "authority": admission.epoch(),
+                        "attempt": attempt, "identity": identity, "sig": sig,
+                        "esig": esig, "issued_at": now, "nonce": nonce, "window": window,
+                    }));
+                }
+                AdmissionOutcome::Decision(AdmissionDecision::Waiting) => {}
+            }
+        }
+        "renew" => {
+            let Some(grant) = env.body.get("grant").and_then(grant_from_json) else {
+                return true;
+            };
+            let signed = if nonce.is_empty() && window == 0 {
+                renew_signing_message(room, &grant, env.ts)
+            } else {
+                renew_signing_message2(room, &grant, env.ts, &nonce, window)
+            };
+            if !verify_hex(&grant.identity, &signed, &field("sig")) {
+                return true;
+            }
+            match admission.renew(&grant, now) {
+                AdmissionOutcome::Pending => {}
+                AdmissionOutcome::Decision(AdmissionDecision::Granted(renewed)) => {
+                    let sig = admission.sign_grant(&renewed);
+                    let esig = admission.sign_emission(&renewed, now, &nonce, window);
+                    respond(serde_json::json!({
+                        "adm": "grant", "grant": grant_json(&renewed), "sig": sig,
+                        "esig": esig, "issued_at": now, "nonce": nonce, "window": window,
+                    }));
+                }
+                AdmissionOutcome::Decision(_) => {
+                    let sig = admission.sign_deny(&grant);
+                    let esig = admission.sign_deny_emission(&grant, now, &nonce, window);
+                    respond(serde_json::json!({
+                        "adm": "deny", "authority": admission.epoch(),
+                        "attempt": grant.attempt, "identity": grant.identity,
+                        "revision": grant.revision, "expires_at": grant.expires_at, "sig": sig,
+                        "esig": esig, "issued_at": now, "nonce": nonce, "window": window,
+                    }));
+                }
+            }
+        }
+        "rel" => {
+            let identity = field("identity");
+            let Some(source) = TransmitterSource::parse(&field("source")) else {
+                return true;
+            };
+            // Grant-correlated only: a release that does not present
+            // the exact current grant (attempt/epoch/revision/expiry)
+            // frees nothing — the match runs inside the arbiter lock
+            // in `release_grant`, so a delayed duplicate from an old
+            // attempt cannot evict a new attempt of the same device.
+            let Some(grant) = env.body.get("grant").and_then(grant_from_json) else {
+                return true;
+            };
+            if grant.identity == identity
+                && verify_hex(
+                    &identity,
+                    &release_signing_message2(room, &grant, source, env.ts),
+                    &field("sig"),
+                )
+            {
+                admission.release_grant(&grant, source, now);
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 /// Generates a viewer id + timestamp pair so multiple brokers share one deduplication key.
@@ -611,6 +5451,72 @@ pub fn new_viewer_id() -> (String, u64) {
         format!("{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff),
         now_secs(),
     )
+}
+
+/// Typed abort reason for `viewer_request_with_gate`: a Live hint became
+/// current during the active wait, so this offer (sent before the host went
+/// live) will not be answered. Callers downcast it with
+/// `is_live_hint_retry` instead of losing the motive in a generic error:
+/// fan-in must outrank sibling cancellations with it, and the watch loop
+/// retries promptly (once per new clue) rather than on the normal wait /
+/// reconnect-backoff cadence. Renewals, timeouts and cancellations keep
+/// their ordinary anyhow errors and policy.
+#[derive(Debug)]
+pub(crate) struct LiveHintRetry;
+
+impl std::fmt::Display for LiveHintRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "presença ao vivo durante a espera; nova tentativa")
+    }
+}
+
+impl std::error::Error for LiveHintRetry {}
+
+pub(crate) fn live_hint_retry_error() -> anyhow::Error {
+    anyhow::Error::new(LiveHintRetry)
+}
+
+pub(crate) fn is_live_hint_retry(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<LiveHintRetry>().is_some()
+}
+
+/// Feeds one authenticated presence publish into the gate. Returns true when
+/// a non-retained publish newly makes a `Live` hint current during an active
+/// wait, so the caller can cut the current request short and retry promptly
+/// instead of ignoring the hint until the request expires. A retained
+/// publish (RETAIN=1, e.g. the replay delivered on subscribe) never
+/// interrupts the current offer — not even an `Online`→`Live` transition
+/// over a currently known `Online` hint: it only updates the hint, so the
+/// authenticated response correlated to the current attempt remains who
+/// confirms. Renewals of the same revision and cross-broker duplicates of a
+/// hint already current likewise return false (no retry storm). A hint
+/// never confirms anything here: only the authenticated response proof does.
+fn feed_presence_publish(
+    gate: &Arc<Mutex<PresenceGate>>,
+    key: &[u8; 32],
+    broker: &str,
+    topic: &str,
+    payload: &[u8],
+    now: u64,
+    retained: bool,
+) -> bool {
+    let Some((notice, will, offline)) = open_presence_notice(key, topic, payload) else {
+        return false;
+    };
+    let mut gate = gate.lock().unwrap();
+    if will || offline {
+        gate.note_lwt(
+            broker,
+            &notice.instance,
+            notice.connection,
+            notice.revision,
+            now,
+        );
+        false
+    } else {
+        let became_live = gate.note_notice(broker, &notice, now, false);
+        became_live && !retained
+    }
 }
 
 /// Sends `body` on one broker using a shared `(vid, ts)` so the host deduplicates parallel requests,
@@ -626,16 +5532,79 @@ pub fn viewer_request_with_vid(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<serde_json::Value> {
+    let gate = Arc::new(Mutex::new(PresenceGate::new()));
+    gate.lock().unwrap().begin_attempt(vid);
+    viewer_request_with_gate(url, room, token, vid, ts, body, timeout, cancel, gate)
+}
+
+/// Same request as `viewer_request_with_vid`, but feeding the shared presence
+/// gate from retained/live announcements, Wills, and the authenticated v2
+/// response proof of this attempt. Responses without metadata (older hosts)
+/// are accepted exactly as before; they simply do not confirm presence.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn viewer_request_with_gate(
+    url: &str,
+    room: &str,
+    token: &str,
+    vid: &str,
+    ts: u64,
+    body: serde_json::Value,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    gate: Arc<Mutex<PresenceGate>>,
+) -> Result<serde_json::Value> {
+    viewer_request_target(
+        url, room, token, vid, ts, body, timeout, cancel, gate, None, true, true,
+    )
+}
+
+/// Request addressed to ONE discovered origin (etapa 3, 2.2):
+/// `host_topic` overrides the owner's v2 host topic (a joiner
+/// transmitter's demarcated topic, computed by the caller for this
+/// attempt's day); `subscribe_presence` keeps the owner-presence
+/// gate feeding/prompt-retry (owner targets only — an owner going
+/// Live must never abort an offer addressed to a joiner);
+/// `allow_v1` keeps the legacy v1 fallback (owner route only: a
+/// demarcated transmitter topic has no v1 twin, and falling back
+/// could be answered by the wrong origin). `None`/`true`/`true`
+/// reproduces the historic owner request exactly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn viewer_request_target(
+    url: &str,
+    room: &str,
+    token: &str,
+    vid: &str,
+    ts: u64,
+    body: serde_json::Value,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    gate: Arc<Mutex<PresenceGate>>,
+    host_topic: Option<String>,
+    subscribe_presence: bool,
+    allow_v1: bool,
+) -> Result<serde_json::Value> {
     if cancel.is_some_and(|c| c.load(Relaxed)) {
         bail!("cancelado");
     }
     let key = key_for(token);
     let day = utc_day(ts);
-    let t_v2_h = topic_host_v2(token, day);
+    let t_v2_h = host_topic.unwrap_or_else(|| topic_host_v2(token, day));
     let t_v2_v = topic_viewer_v2(token, day, vid);
     let t_v1_h = topic_host(room);
     let t_v1_v = topic_viewer(room, vid);
-    let mut c = Conn::open(url, &[t_v2_v.clone(), t_v1_v.clone()])?;
+    // Stable presence topic: retained hints and Wills stay reachable across
+    // UTC midnights (signaling topics above remain daily-rotating).
+    let presence_topics: Vec<String> = if subscribe_presence {
+        vec![topic_presence(token)]
+    } else {
+        Vec::new()
+    };
+    let mut topics = vec![t_v2_v.clone()];
+    if allow_v1 {
+        topics.push(t_v1_v.clone());
+    }
+    topics.extend(presence_topics.iter().cloned());
+    let mut c = Conn::open(url, &topics)?;
     if cancel.is_some_and(|c| c.load(Relaxed)) {
         bail!("cancelado");
     }
@@ -658,7 +5627,7 @@ pub fn viewer_request_with_vid(
             bail!("cancelado");
         }
         // Only fall back to legacy v1 if an older host did not respond to v2 within 4 seconds.
-        if !fell_back_v1 && started.elapsed() >= Duration::from_secs(4) {
+        if allow_v1 && !fell_back_v1 && started.elapsed() >= Duration::from_secs(4) {
             fell_back_v1 = true;
             let _ = c.ws.send(Message::binary(mqtt_publish(
                 &t_v1_h,
@@ -668,6 +5637,31 @@ pub fn viewer_request_with_vid(
         if let Some((3, flags, body)) = c.read_packet()?
             && let Some((pub_topic, p)) = mqtt_parse_publish(flags, &body)
         {
+            if presence_topics.contains(&pub_topic) {
+                // A Live hint newly current during this active wait (the host
+                // went live after this offer was sent, so this offer will not
+                // be answered) cuts the request short: cancelling makes the
+                // sibling broker threads bail at once, and the watch loop's
+                // next attempt — with a fresh viewer id, still deduplicated
+                // across brokers — promptly gets the authenticated response.
+                // Renewals/duplicates return false, so no offer storm.
+                let prompt_retry = feed_presence_publish(
+                    &gate,
+                    &key,
+                    url,
+                    &pub_topic,
+                    &p,
+                    now_secs(),
+                    flags & 0x01 != 0,
+                );
+                if prompt_retry {
+                    if let Some(c) = cancel {
+                        c.store(true, Relaxed);
+                    }
+                    return Err(live_hint_retry_error());
+                }
+                continue;
+            }
             let plain = if pub_topic == t_v2_v {
                 open_aad(&key, t_v2_v.as_bytes(), &p)
             } else if pub_topic == t_v1_v {
@@ -679,6 +5673,13 @@ pub fn viewer_request_with_vid(
                 && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain)
                 && v.get("res").is_some()
             {
+                if pub_topic == t_v2_v
+                    && let Some(notice) = presence_notice_from_response(&v, vid)
+                {
+                    gate.lock()
+                        .unwrap()
+                        .note_response(url, vid, &notice, now_secs());
+                }
                 return Ok(v);
             }
         }
@@ -701,6 +5702,110 @@ pub fn viewer_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // ---- Descoberta de origens 2.2: registro deduplicado ----
+
+    fn notice(
+        instance: &str,
+        revision: u64,
+        kind: PresenceKind,
+        expires_at: u64,
+    ) -> PresenceNotice {
+        PresenceNotice {
+            instance: instance.into(),
+            connection: 1,
+            revision,
+            kind,
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn origin_registry_dedups_across_brokers_and_groups_by_transmitter() {
+        let mut reg = super::OriginRegistry::new();
+        let now = 1_000u64;
+        let owner_live = notice("epoca-1-instance", 2, PresenceKind::Live, now + 60);
+        assert!(reg.note(true, &owner_live, now));
+        // Duplicata (outro broker, mesmo aviso): sem mudança.
+        assert!(!reg.note(true, &owner_live, now));
+        // Joiner: identidade = instance; agrupado separado do dono.
+        let tx = notice("identidade-joiner", 1, PresenceKind::Live, now + 60);
+        assert!(reg.note(false, &tx, now));
+        let all = reg.origins(now);
+        assert_eq!(all.len(), 2, "uma entrada por transmissor, sem duplicatas");
+        assert!(all[0].owner, "dono primeiro na ordem de agrupamento");
+        assert_eq!(all[1].identity, "identidade-joiner");
+        assert_eq!(reg.live_origins(now).len(), 2);
+        // Renovação estende o prazo sem duplicar.
+        let renewed = notice("identidade-joiner", 1, PresenceKind::Live, now + 120);
+        assert!(reg.note(false, &renewed, now));
+        assert_eq!(reg.origins(now).len(), 2);
+        assert_eq!(
+            reg.live_origins(now + 90).len(),
+            1,
+            "só o joiner renovado segue"
+        );
+    }
+
+    #[test]
+    fn origin_registry_expires_and_offline_tombstones_generation() {
+        let mut reg = super::OriginRegistry::new();
+        let now = 5_000u64;
+        let tx = notice("tx-a", 3, PresenceKind::Live, now + 60);
+        assert!(reg.note(false, &tx, now));
+        assert_eq!(
+            reg.live_origins(now + 61).len(),
+            0,
+            "expirado some da descoberta"
+        );
+        // Offline da geração corrente remove na hora...
+        let tx2 = notice("tx-a", 4, PresenceKind::Live, now + 60);
+        assert!(reg.note(false, &tx2, now));
+        assert!(reg.note_offline(false, "tx-a", 1));
+        assert!(reg.origins(now).is_empty());
+        // ...e duplicata atrasada da mesma geração não ressuscita.
+        assert!(!reg.note(false, &tx2, now));
+        assert!(reg.origins(now).is_empty());
+    }
+
+    #[test]
+    fn origin_registry_online_is_discovered_but_not_live_and_owner_epochs_supersede() {
+        let mut reg = super::OriginRegistry::new();
+        let now = 10_000u64;
+        let online = notice("epoca-antiga----1", 1, PresenceKind::Online, now + 60);
+        assert!(reg.note(true, &online, now));
+        assert_eq!(reg.origins(now).len(), 1, "Online é descoberta registrada");
+        assert!(
+            reg.live_origins(now).is_empty(),
+            "mas presença sozinha não concede mídia"
+        );
+        // Nova época do dono (instance nova) substitui a antiga no slot único.
+        let live = notice("epoca-nova------2", 1, PresenceKind::Live, now + 60);
+        assert!(reg.note(true, &live, now));
+        let all = reg.origins(now);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].identity, "epoca-nova------2");
+        assert!(all[0].live);
+    }
+
+    #[test]
+    fn origin_host_topics_split_owner_and_joiner() {
+        let token = "token-da-sala";
+        let day = 20_000u64;
+        assert_eq!(
+            super::origin_host_topic(token, day, true, "epoca-1"),
+            super::topic_host_v2(token, day)
+        );
+        assert_eq!(
+            super::origin_host_topic(token, day, false, "identidade-joiner"),
+            super::topic_transmitter_host_v2(token, day, "identidade-joiner")
+        );
+        assert_ne!(
+            super::origin_host_topic(token, day, true, "epoca-1"),
+            super::origin_host_topic(token, day, false, "identidade-joiner"),
+            "oferta ao joiner nunca cai na topic do dono"
+        );
+    }
+
     #[test]
     fn crypto_roundtrip() {
         let k = key_for("abc");
@@ -751,8 +5856,14 @@ mod tests {
         assert_eq!(part.len(), 10);
     }
     #[test]
+    fn hex_encodes_lowercase() {
+        assert_eq!(hex(&[]), "");
+        assert_eq!(hex(&[0, 255, 16]), "00ff10");
+        assert_eq!(hex(&[0xab, 0xcd]), "abcd");
+    }
+    #[test]
     fn known_key() {
-        // Cross-checked with WebCrypto in web/relay.js: SHA-256("instscreen-v1:abc")
+        // SHA-256("instscreen-v1:abc") must stay stable: it derives every room key.
         let k = key_for("abc");
         assert_eq!(k.len(), 32);
     }
@@ -776,15 +5887,4058 @@ mod tests {
         assert!(open(&k, &sealed).is_none(), "missing AAD must fail");
     }
     #[test]
-    fn default_share_link_uses_custom_domain() {
+    fn default_invite_link_is_native_and_keeps_fragment_fields() {
         let cfg = RelayConfig::default();
         let room = Room {
             id: "sala".into(),
             token: "segredo".into(),
         };
-        assert_eq!(
-            cfg.link(&room),
-            "https://instscreen.com.br/#s=sala&t=segredo"
+        let link = cfg.link(&room);
+        assert_eq!(link, "instscreen://sala/sala#t=segredo");
+        assert!(
+            !link.starts_with("http://") && !link.starts_with("https://"),
+            "invite must not depend on a published page: {link}"
         );
+    }
+
+    // ---- Regressão: presença da sala fixa (objetivo 1.3, testes primeiro) ----
+    // Nenhum código de produção neste bloco. O seam mínimo esperado da
+    // implementação (funções privadas/pub(crate) em relay.rs, sem API pública
+    // nova nem formato de fio imposto aqui) é:
+    //
+    //   pub(crate) enum PresenceKind { Online, Live }
+    //   pub(crate) struct PresenceNotice {
+    //       pub instance: String,    // identidade da instância do dono
+    //       pub connection: u64,     // geração da conexão naquele broker
+    //       pub revision: u64,       // revisão de estado, monotônica
+    //       pub kind: PresenceKind,
+    //       pub expires_at: u64,     // validade injetável (segundos)
+    //   }
+    //   pub(crate) enum RoomDecision { Waiting, Attempt, Live }
+    //   pub(crate) struct PresenceGate { /* privado */ }
+    //   impl PresenceGate {
+    //       pub(crate) fn new() -> Self;
+    //       pub(crate) fn begin_attempt(&mut self, attempt: &str);
+    //       pub(crate) fn note_retained(&mut self, broker: &str,
+    //           notice: &PresenceNotice, now: u64);
+    //       pub(crate) fn note_lwt(&mut self, broker: &str, instance: &str,
+    //           connection: u64, revision: u64, now: u64);
+    //       pub(crate) fn note_response(&mut self, broker: &str, attempt: &str,
+    //           notice: &PresenceNotice, now: u64);
+    //       pub(crate) fn note_media(&mut self, now: u64);
+    //       pub(crate) fn decision(&self, now: u64) -> RoomDecision;
+    //   }
+    //   pub fn mqtt_connect_with_will(client_id: &str, keepalive: u16,
+    //       will_topic: &str, will_payload: &[u8], will_retain: bool) -> Vec<u8>;
+    //   pub fn mqtt_publish_retained(topic: &str, payload: &[u8]) -> Vec<u8>;
+    //
+    // Semântica que os casos abaixo fixam: presença retida Online mantém
+    // Waiting e retida Live só vira Attempt (nunca confirma). Só uma resposta
+    // nova, autenticada (o chamador só alimenta o gate após Cipher::open_aad
+    // com o tópico do viewer como AAD, como viewer_request_with_vid já faz) e
+    // relativa à tentativa corrente confirma Live, por qualquer broker.
+    // Revisão maior de outra instância aposenta a anterior; revisão anterior
+    // ou duplicada não reaplica estado. LWT só vale para a conexão que o
+    // registrou naquele broker. Sem resposta nova, presença expirada volta a
+    // Waiting, salvo mídia ainda chegando. Os wrappers mqtt_connect e
+    // mqtt_publish atuais ficam intactos (sem Will, sem retain).
+
+    const BROKER_A: &str = "broker-a-sintetico";
+    const BROKER_B: &str = "broker-b-sintetico";
+    const NOW: u64 = 1_000;
+
+    fn presence_notice(
+        instance: &str,
+        connection: u64,
+        revision: u64,
+        kind: PresenceKind,
+    ) -> PresenceNotice {
+        PresenceNotice {
+            instance: instance.into(),
+            connection,
+            revision,
+            kind,
+            expires_at: NOW + 1_000,
+        }
+    }
+
+    #[test]
+    fn retained_online_idle_waits_and_retained_live_only_prompts_attempt() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        // App aberto sem transmissão: presença retida online mantém a espera.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Online),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "online e idle: espectador aguarda"
+        );
+        // Anúncio retido ao vivo apenas orienta a tentativa, sem confirmar.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 2, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "retido ao vivo orienta a tentativa"
+        );
+        assert_ne!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "retido nunca confirma ao vivo sozinho"
+        );
+    }
+
+    #[test]
+    fn fresh_response_on_b_confirms_despite_old_retained_and_lwt_from_a() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // LWT de A derruba a pista daquela conexão, mas não bloqueia B.
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "LWT da conexão corrente de A derruba a pista de A"
+        );
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 2, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "resposta nova autenticada em qualquer broker confirma"
+        );
+        // Retido antigo atrasado de A não rebaixa o estado confirmado.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "anúncio retido antigo não derruba a confirmação"
+        );
+    }
+
+    #[test]
+    fn delayed_lwt_from_old_connection_ignores_new_connection_even_on_same_broker() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        // Reconexão no mesmo broker: nova geração de conexão substitui a antiga.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 2, 2, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "LWT atrasado da conexão antiga não invalida a nova conexão"
+        );
+        gate.note_response(
+            BROKER_A,
+            "attempt-1",
+            &presence_notice("instancia-a", 2, 3, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "LWT atrasado da conexão antiga não derruba sessão confirmada"
+        );
+    }
+
+    #[test]
+    fn abrupt_offline_on_last_connection_waits_unless_media_is_still_flowing() {
+        // Sem mídia: offline abrupto na última conexão volta a aguardar.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_response(
+            BROKER_A,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "LWT da última conexão, sem mídia, volta a aguardar"
+        );
+
+        // Com mídia ainda chegando no mesmo instante, a sessão se preserva.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_response(
+            BROKER_A,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        gate.note_media(NOW);
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "mídia em curso preserva a sessão apesar do LWT"
+        );
+
+        // LWT de um broker não derruba enquanto a fonte confirmada é outro;
+        // quando cai a última fonte, volta a aguardar.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 2, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 1, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "LWT de A não derruba a fonte confirmada por B"
+        );
+        gate.note_lwt(BROKER_B, "instancia-a", 1, 2, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "caindo a última fonte confirmada, volta a aguardar"
+        );
+    }
+
+    #[test]
+    fn expired_presence_without_new_response_or_media_waits_again() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let mut hint = presence_notice("instancia-a", 1, 1, PresenceKind::Live);
+        hint.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &hint, NOW);
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "validade expirada sem resposta nova: aguarda de novo"
+        );
+
+        // Também vale depois de confirmado, sem resposta nova nem mídia.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let mut live = presence_notice("instancia-a", 1, 1, PresenceKind::Live);
+        live.expires_at = NOW + 10;
+        gate.note_response(BROKER_A, "attempt-1", &live, NOW);
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "confirmado mas expirado, sem resposta nova: aguarda"
+        );
+    }
+
+    #[test]
+    fn duplicates_stale_revisions_and_retired_instance_do_not_reapply_state() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 7, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Duplicada: mesmo estado, sem reaplicar.
+        gate.note_retained(
+            BROKER_B,
+            &presence_notice("instancia-a", 1, 7, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Revisão anterior da mesma instância não rebaixa a pista atual.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 6, PresenceKind::Online),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "revisão anterior não reaplica estado"
+        );
+        // Instância nova em revisão maior aposenta a anterior.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-b", 1, 8, PresenceKind::Online),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "instância nova online substitui a pista da aposentada"
+        );
+        // Aviso atrasado da instância aposentada não ressuscita a pista.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 7, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "instância aposentada não reaplica estado"
+        );
+    }
+
+    #[test]
+    fn stale_or_uncorrelated_responses_do_not_confirm_live() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 10, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Resposta de outra tentativa (sem correlação com a corrente).
+        gate.note_response(
+            BROKER_B,
+            "attempt-antiga",
+            &presence_notice("instancia-a", 1, 11, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "resposta sem correlação com a tentativa atual não confirma"
+        );
+        // Resposta da tentativa atual, mas de revisão anterior à pista vigente.
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 9, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "resposta de revisão anterior não confirma"
+        );
+        // A resposta nova e correlata confirma; duplicada é inofensiva.
+        let notice = presence_notice("instancia-a", 1, 12, PresenceKind::Live);
+        gate.note_response(BROKER_B, "attempt-1", &notice, NOW);
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        gate.note_response(BROKER_A, "attempt-1", &notice, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "resposta duplicada não muda o estado confirmado"
+        );
+
+        // Sem tentativa corrente, nenhuma resposta confirma.
+        let mut gate = PresenceGate::new();
+        gate.note_response(
+            BROKER_A,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "sem tentativa corrente não há correlação"
+        );
+    }
+
+    #[test]
+    fn lower_order_instance_response_confirms_despite_newer_other_instance_hint() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        // Pista retida de outra instancia, de ordem maior (revisao 9), chega
+        // antes: por si so, apenas orienta a tentativa.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-b", 1, 9, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Resposta nova, correlata a tentativa atual e com validade corrente,
+        // da instancia de ordem menor (revisao 5) confirma por qualquer
+        // broker; a pista retida de outra instancia nao bloqueia. (O caso de
+        // resposta antiga da mesma instancia continua rejeitado acima.)
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "resposta correlata confirma apesar da pista retida de ordem maior"
+        );
+    }
+
+    #[test]
+    fn lwt_from_a_with_newer_instance_and_revision_removes_only_a_not_b_confirmation() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        // LWT de A com instancia/revisao superiores: retira somente o que era
+        // de A; a confirmacao nova vinda de B continua valendo.
+        gate.note_lwt(BROKER_A, "instancia-b", 1, 9, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "LWT superior de A nao derruba a confirmacao de B"
+        );
+        // O Will da conexao registrada por A retira apenas a sua pista.
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 5, NOW);
+        // So o LWT da propria fonte confirmada derruba a sessao.
+        gate.note_lwt(BROKER_B, "instancia-a", 1, 5, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "LWT da fonte confirmada em B volta a aguardar"
+        );
+    }
+
+    #[test]
+    fn newer_retained_from_a_informs_attempt_without_erasing_b_confirmation() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        // Anuncio retido mais novo de A entra como pista de tentativa, mas
+        // nao apaga a confirmacao nova ja obtida por B.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 6, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "retido mais novo de A nao apaga a confirmacao de B"
+        );
+        // Caindo B, resta a pista mais nova de A apenas como tentativa.
+        gate.note_lwt(BROKER_B, "instancia-a", 1, 5, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "sem B, a pista de A informa tentativa sem confirmar"
+        );
+    }
+
+    #[test]
+    fn delayed_equal_revision_earlier_connection_cannot_reassociate_or_drop_confirmation() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        // Broker A ja na geracao de conexao 2, mesma revisao 5.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 2, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        gate.note_response(
+            BROKER_A,
+            "attempt-1",
+            &presence_notice("instancia-a", 2, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        // Anuncio atrasado da geracao anterior (1) na mesma revisao nao pode
+        // reassociar a confirmacao a geracao antiga.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "retido atrasado da geracao anterior nao reassocia a confirmacao"
+        );
+        // Nem o LWT dessa geracao antiga derruba a sessao da geracao atual.
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 5, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "LWT da geracao anterior nao derruba a confirmacao atual"
+        );
+        // O LWT da geracao confirmada, sim, encerra.
+        gate.note_lwt(BROKER_A, "instancia-a", 2, 5, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Waiting,
+            "LWT da geracao confirmada volta a aguardar"
+        );
+    }
+
+    #[test]
+    fn sealed_response_with_invalid_aead_does_not_confirm_live() {
+        let token = "token-ficticio-presenca";
+        let cipher = Cipher::new(&key_for(token));
+        let topic = topic_viewer_v2(token, 20_000, "attempt-1");
+        let notice = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        let sealed = cipher.seal_aad(topic.as_bytes(), b"resposta-autenticada");
+
+        let feed = |gate: &mut PresenceGate, payload: &[u8]| {
+            if cipher.open_aad(topic.as_bytes(), payload).is_some() {
+                gate.note_response(BROKER_B, "attempt-1", &notice, NOW);
+            }
+        };
+
+        // Selada válida para o tópico do viewer da tentativa: confirma.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        feed(&mut gate, &sealed);
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+
+        // Gate com apenas a pista retida, para as tentativas inválidas abaixo.
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+
+        // Tag adulterada: o Cipher rejeita e o gate nem é alimentado.
+        let mut tampered = sealed.clone();
+        *tampered.last_mut().unwrap() ^= 0x80;
+        assert!(
+            cipher.open_aad(topic.as_bytes(), &tampered).is_none(),
+            "tag adulterada rejeitada pelo AEAD"
+        );
+        feed(&mut gate, &tampered);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "AEAD inválida não confirma ao vivo"
+        );
+
+        // Selada para o tópico de outra tentativa: AAD vinculada ao tópico barra.
+        let other_topic = topic_viewer_v2(token, 20_000, "attempt-2");
+        let sealed_other = cipher.seal_aad(other_topic.as_bytes(), b"resposta-autenticada");
+        assert!(
+            cipher.open_aad(topic.as_bytes(), &sealed_other).is_none(),
+            "AAD de outro tópico rejeitada"
+        );
+        feed(&mut gate, &sealed_other);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Attempt,
+            "resposta selada para outro tópico não confirma"
+        );
+
+        // Chave errada não abre; o legado v1 sem AAD segue abrindo como legado,
+        // mas nunca como resposta v2 vinculada ao tópico.
+        let wrong = Cipher::new(&key_for("token-ficticio-errado"));
+        assert!(wrong.open_aad(topic.as_bytes(), &sealed).is_none());
+        let legacy = cipher.seal(b"resposta-autenticada");
+        assert_eq!(
+            cipher.open(&legacy).as_deref(),
+            Some(&b"resposta-autenticada"[..]),
+            "Cipher legado v1 preservado"
+        );
+        assert!(cipher.open_aad(topic.as_bytes(), &legacy).is_none());
+    }
+
+    #[test]
+    fn mqtt_connect_with_will_sets_will_bits_and_preserves_plain_connect() {
+        fn read_str(body: &[u8], pos: &mut usize) -> Vec<u8> {
+            let len = u16::from_be_bytes([body[*pos], body[*pos + 1]]) as usize;
+            *pos += 2;
+            let s = body[*pos..*pos + len].to_vec();
+            *pos += len;
+            s
+        }
+        let pkt = mqtt_connect_with_will("cliente-teste", 30, "presenca/topico", b"offline", true);
+        let mut buf = pkt;
+        let (ty, _flags, body) = mqtt_next(&mut buf).unwrap();
+        assert_eq!(ty, 1, "CONNECT");
+        assert_eq!(&body[2..6], b"MQTT");
+        assert_eq!(body[6], 4, "MQTT 3.1.1");
+        assert_eq!(
+            body[7],
+            0x02 | 0x04 | 0x20,
+            "clean session + Will + Will Retain, Will QoS 0"
+        );
+        assert_eq!(&body[8..10], &30u16.to_be_bytes(), "keepalive");
+        let mut pos = 10;
+        assert_eq!(read_str(&body, &mut pos), b"cliente-teste".to_vec());
+        assert_eq!(read_str(&body, &mut pos), b"presenca/topico".to_vec());
+        // Will Message (MQTT 3.1.1 seção 3.1.3.3): comprimento u16 big-endian,
+        // payload em seguida e nada depois dele no CONNECT.
+        let will_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        pos += 2;
+        assert_eq!(will_len, b"offline".len(), "comprimento do Will Message");
+        assert_eq!(&body[pos..pos + will_len], b"offline");
+        assert_eq!(pos + will_len, body.len(), "nada depois do Will Message");
+
+        // Sem retain no Will, so o bit Will liga; payload binario (zeros e
+        // bytes invalidos em UTF-8) atravessa intacto no mesmo formato.
+        let bin_payload: &[u8] = &[0x00, 0xff, 0xfe, 0x80, 0x00, b'x'];
+        let pkt =
+            mqtt_connect_with_will("cliente-teste", 30, "presenca/topico", bin_payload, false);
+        let mut buf = pkt;
+        let (_ty, _flags, body) = mqtt_next(&mut buf).unwrap();
+        assert_eq!(body[7], 0x02 | 0x04, "Will sem retain");
+        let mut pos = 10;
+        assert_eq!(read_str(&body, &mut pos), b"cliente-teste".to_vec());
+        assert_eq!(read_str(&body, &mut pos), b"presenca/topico".to_vec());
+        let will_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        pos += 2;
+        assert_eq!(will_len, bin_payload.len());
+        assert_eq!(&body[pos..pos + will_len], bin_payload);
+        assert_eq!(
+            pos + will_len,
+            body.len(),
+            "nada depois do Will Message binario"
+        );
+
+        // Wrapper atual preservado: CONNECT limpo, sem Will.
+        let pkt = mqtt_connect("cliente-teste", 30);
+        let mut buf = pkt;
+        let (ty, _flags, body) = mqtt_next(&mut buf).unwrap();
+        assert_eq!(ty, 1);
+        assert_eq!(body[7], 0x02, "mqtt_connect atual não ganha Will");
+        let mut pos = 10;
+        assert_eq!(read_str(&body, &mut pos), b"cliente-teste".to_vec());
+        assert_eq!(pos, body.len(), "sem campos de Will no wrapper atual");
+    }
+
+    #[test]
+    fn mqtt_publish_retained_sets_retain_bit_and_preserves_plain_publish() {
+        let pkt = mqtt_publish_retained("presenca/topico", b"payload-retido");
+        assert_eq!(pkt[0], 0x31, "PUBLISH com retain");
+        let mut buf = pkt;
+        let (ty, flags, body) = mqtt_next(&mut buf).unwrap();
+        assert_eq!(ty, 3);
+        assert_eq!(flags, 0x01, "bit retain ligado");
+        let (topic, payload) = mqtt_parse_publish(flags, &body).unwrap();
+        assert_eq!(topic, "presenca/topico");
+        assert_eq!(payload, b"payload-retido");
+
+        // Wrapper atual preservado: PUBLISH sem retain (QoS 0).
+        let plain = mqtt_publish("presenca/topico", b"payload-retido");
+        assert_eq!(plain[0], 0x30, "mqtt_publish atual não ganha retain");
+    }
+
+    // ---- Revisão agy (etapa 1.6): Live durante a espera e expiração do watermark ----
+
+    fn epoch_instance(epoch: u64, seed: u64) -> String {
+        format!("{epoch:020}-{seed:016x}")
+    }
+
+    #[test]
+    fn live_transition_during_wait_prompts_once_renewal_duplicate_and_lwt_do_not() {
+        let token = "token-sintetico-live";
+        let key = key_for(token);
+        let topic = topic_presence(token);
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        let feed = |broker: &str, notice: &PresenceNotice, now: u64, retained: bool, will: bool| {
+            let payload = seal_presence_notice(&key, &topic, notice, will);
+            feed_presence_publish(&gate, &key, broker, &topic, &payload, now, retained)
+        };
+        // Retido Online no início da espera: sem nova tentativa, aguarda.
+        let online = presence_notice("instancia-a", 1, 1, PresenceKind::Online);
+        assert!(!feed(BROKER_A, &online, NOW, true, false));
+        assert_eq!(gate.lock().unwrap().decision(NOW), RoomDecision::Waiting);
+        // Transição Online -> Live durante a janela ativa: orienta a nova
+        // tentativa já (antes só valia ao expirar a request), mas a dica
+        // autenticada não confirma ao vivo sozinha.
+        let live = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        assert!(feed(BROKER_A, &live, NOW + 1, false, false));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 1),
+            RoomDecision::Attempt,
+            "dica ao vivo orienta a tentativa sem confirmar"
+        );
+        // Renovação da mesma revisão (expiry maior) não dispara outra oferta.
+        let mut renewal = live.clone();
+        renewal.expires_at = NOW + 2_000;
+        assert!(!feed(BROKER_A, &renewal, NOW + 2, false, false));
+        // Duplicata cross-broker da mesma dica já corrente também não dispara;
+        // a nova tentativa continua com o mesmo (vid, ts) deduplicado.
+        assert!(!feed(BROKER_B, &live, NOW + 3, false, false));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 3),
+            RoomDecision::Attempt
+        );
+        // Payload adulterado nem abre: não alimenta o gate nem dispara.
+        let mut tampered = seal_presence_notice(
+            &key,
+            &topic,
+            &presence_notice("instancia-a", 1, 3, PresenceKind::Live),
+            false,
+        );
+        *tampered.last_mut().unwrap() ^= 0x80;
+        assert!(!feed_presence_publish(
+            &gate,
+            &key,
+            BROKER_A,
+            &topic,
+            &tampered,
+            NOW + 4,
+            false,
+        ));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 4),
+            RoomDecision::Attempt
+        );
+        // LWT isolado: conexão errada e broker errado não derrubam a dica;
+        // só o LWT da própria conexão em cada broker remove a sua.
+        let wrong_conn = presence_notice("instancia-a", 99, 2, PresenceKind::Live);
+        assert!(!feed(BROKER_A, &wrong_conn, NOW + 5, false, true));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 5),
+            RoomDecision::Attempt
+        );
+        let will_a = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        assert!(!feed(BROKER_A, &will_a, NOW + 6, false, true));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 6),
+            RoomDecision::Attempt,
+            "LWT de A não remove a dica de B"
+        );
+        assert!(!feed(BROKER_B, &will_a, NOW + 7, false, true));
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 7),
+            RoomDecision::Waiting
+        );
+    }
+
+    #[test]
+    fn retained_live_replay_does_not_prompt_but_online_transition_or_live_publish_does() {
+        let token = "token-sintetico-replay";
+        let key = key_for(token);
+        let topic = topic_presence(token);
+        // Replay retido da subscrição no início da espera: a request corrente
+        // segue até a resposta autenticada, sem ciclo extra de ofertas.
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        let live1 = presence_notice("instancia-a", 1, 1, PresenceKind::Live);
+        let payload = seal_presence_notice(&key, &topic, &live1, false);
+        assert!(!feed_presence_publish(
+            &gate, &key, BROKER_A, &topic, &payload, NOW, true,
+        ));
+        assert_eq!(gate.lock().unwrap().decision(NOW), RoomDecision::Attempt);
+        // Com Online corrente conhecido, o Live seguinte é a transição
+        // Online -> Live; mas, RETIDO (RETAIN=1), jamais interrompe a
+        // oferta corrente: só atualiza a dica para Attempt. Quem confirma
+        // é a resposta autenticada correlata à tentativa corrente.
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        let online = presence_notice("instancia-a", 1, 1, PresenceKind::Online);
+        let payload = seal_presence_notice(&key, &topic, &online, false);
+        assert!(!feed_presence_publish(
+            &gate, &key, BROKER_A, &topic, &payload, NOW, true,
+        ));
+        let live2 = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        let payload = seal_presence_notice(&key, &topic, &live2, false);
+        assert!(
+            !feed_presence_publish(&gate, &key, BROKER_A, &topic, &payload, NOW + 1, true,),
+            "Live retido nunca interrompe a oferta corrente, mesmo após Online"
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 1),
+            RoomDecision::Attempt,
+            "Live retido atualiza a dica sem confirmar nem interromper"
+        );
+        gate.lock().unwrap().note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 3, PresenceKind::Live),
+            NOW + 2,
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 2),
+            RoomDecision::Live,
+            "resposta autenticada correlata vence após o Live retido"
+        );
+        // Primeira publicação ao vivo da espera (sem dica anterior alguma):
+        // não é replay retido, orienta a nova tentativa.
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        let payload = seal_presence_notice(&key, &topic, &live1, false);
+        assert!(feed_presence_publish(
+            &gate, &key, BROKER_A, &topic, &payload, NOW, false,
+        ));
+    }
+
+    #[test]
+    fn retained_live_after_online_from_other_broker_does_not_interrupt_but_response_wins() {
+        let token = "token-sintetico-replay-outro-broker";
+        let key = key_for(token);
+        let topic = topic_presence(token);
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        // Online retido chega por B e mantém a espera.
+        let online = presence_notice("instancia-a", 1, 1, PresenceKind::Online);
+        let payload = seal_presence_notice(&key, &topic, &online, false);
+        assert!(!feed_presence_publish(
+            &gate, &key, BROKER_B, &topic, &payload, NOW, true,
+        ));
+        assert_eq!(gate.lock().unwrap().decision(NOW), RoomDecision::Waiting);
+        // Live retido chega por A: atualiza a dica, mas jamais interrompe a
+        // oferta corrente só porque há um Online retido de outro broker.
+        let live = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        let payload = seal_presence_notice(&key, &topic, &live, false);
+        assert!(
+            !feed_presence_publish(&gate, &key, BROKER_A, &topic, &payload, NOW + 1, true,),
+            "Live retido (RETAIN=1) não interrompe por Online de outro broker"
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 1),
+            RoomDecision::Attempt,
+            "dica atualizada orienta a próxima tentativa sem confirmar"
+        );
+        // A resposta autenticada correlata à tentativa corrente é quem vence.
+        gate.lock().unwrap().note_response(
+            BROKER_B,
+            "attempt-1",
+            &presence_notice("instancia-a", 1, 3, PresenceKind::Live),
+            NOW + 2,
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 2),
+            RoomDecision::Live,
+            "resposta autenticada correlata confirma"
+        );
+    }
+
+    #[test]
+    fn retained_live_after_online_from_previous_attempt_does_not_interrupt_current_offer() {
+        let token = "token-sintetico-replay-tentativa-anterior";
+        let key = key_for(token);
+        let topic = topic_presence(token);
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        // Online retido da tentativa anterior: a dica sobrevive à troca de
+        // tentativa (só provas são por tentativa), mas segue só Online.
+        let online = presence_notice("instancia-a", 1, 1, PresenceKind::Online);
+        let payload = seal_presence_notice(&key, &topic, &online, false);
+        assert!(!feed_presence_publish(
+            &gate, &key, BROKER_A, &topic, &payload, NOW, true,
+        ));
+        gate.lock().unwrap().begin_attempt("attempt-2");
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 1),
+            RoomDecision::Waiting,
+            "dica Online herdada da tentativa anterior mantém a espera"
+        );
+        // O replay retido do Live na nova tentativa não interrompe a oferta
+        // corrente por causa desse Online herdado.
+        let live = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        let payload = seal_presence_notice(&key, &topic, &live, false);
+        assert!(
+            !feed_presence_publish(&gate, &key, BROKER_A, &topic, &payload, NOW + 1, true,),
+            "Live retido não interrompe por Online de tentativa anterior"
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 1),
+            RoomDecision::Attempt
+        );
+        // Controle não retido preservado: a próxima transição Live não
+        // retida (revisão nova) interrompe a tentativa corrente.
+        let live3 = presence_notice("instancia-a", 1, 3, PresenceKind::Live);
+        let payload = seal_presence_notice(&key, &topic, &live3, false);
+        assert!(
+            feed_presence_publish(&gate, &key, BROKER_A, &topic, &payload, NOW + 2, false,),
+            "Live não retido segue interrompendo a oferta corrente"
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 2),
+            RoomDecision::Attempt
+        );
+    }
+
+    #[test]
+    fn live_publish_during_active_request_aborts_promptly_with_typed_retry() {
+        use simulated_broker::SimulatedBroker;
+        // Broker MQTT sintético em loopback: a request do espectador está
+        // ativa (oferta enviada, sem resposta) quando o dono publica Online
+        // e em seguida Live; o abort tipado chega na hora, não no timeout.
+        let broker = SimulatedBroker::start();
+        let token = "token-sintetico-integrado";
+        let room = "sala-sintetica";
+        let key = key_for(token);
+        let presence_topic = topic_presence(token);
+        let (vid, ts) = new_viewer_id();
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt(&vid);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (url, gate_thread, cancel_thread) = (broker.url(), gate.clone(), cancel.clone());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let res = viewer_request_with_gate(
+                &url,
+                room,
+                token,
+                &vid,
+                ts,
+                serde_json::json!({ "sdp": "oferta-sintetica" }),
+                Duration::from_secs(10),
+                Some(&cancel_thread),
+                gate_thread,
+            );
+            let _ = tx.send(res);
+        });
+        let host_topic = topic_host_v2(token, utc_day(ts));
+        broker.wait_for("oferta do espectador", |b| {
+            b.recorded().iter().any(|p| p.topic == host_topic)
+        });
+        let live_notice = |kind: PresenceKind, revision: u64| PresenceNotice {
+            instance: "instancia-integrada".to_string(),
+            connection: 1,
+            revision,
+            kind,
+            expires_at: now_secs().saturating_add(PRESENCE_TTL_SECS),
+        };
+        broker.publish(
+            &presence_topic,
+            &seal_presence_notice(
+                &key,
+                &presence_topic,
+                &live_notice(PresenceKind::Online, 1),
+                false,
+            ),
+            false,
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        broker.publish(
+            &presence_topic,
+            &seal_presence_notice(
+                &key,
+                &presence_topic,
+                &live_notice(PresenceKind::Live, 2),
+                false,
+            ),
+            false,
+        );
+        // Timeout de 10s da request: o abort tipado chega bem antes disso.
+        let res = rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("abort deve chegar na janela ativa, não no timeout");
+        let err = res.expect_err("publicação ao vivo não é resposta autenticada");
+        assert!(
+            is_live_hint_retry(&err),
+            "motivo propagado tipado, obtido: {err:#}"
+        );
+        assert!(cancel.load(Relaxed), "cancel das threads irmãs marcado");
+        assert_eq!(
+            gate.lock().unwrap().decision(now_secs()),
+            RoomDecision::Attempt,
+            "dica ao vivo orienta a nova tentativa sem confirmar"
+        );
+    }
+
+    #[test]
+    fn watermark_lapses_after_hint_expires_so_smaller_epoch_instance_counts() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let newer = epoch_instance(200, 0xaaaa);
+        let older = epoch_instance(100, 0xbbbb);
+        let mut hint_newer = presence_notice(&newer, 1, 1, PresenceKind::Live);
+        hint_newer.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &hint_newer, NOW);
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Enquanto a dica mais nova está corrente, o aviso da instância de
+        // epoch menor continua suprimido pelo watermark.
+        let hint_older1 = presence_notice(&older, 1, 1, PresenceKind::Live);
+        gate.note_retained(BROKER_A, &hint_older1, NOW + 5);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "dica suprimida enquanto corrente não sobrevive à expiração da outra"
+        );
+        // Expirada a dica anterior, a instância nova de epoch menor volta a
+        // ser considerada pelas suas próprias publicações renovadas.
+        let hint_older2 = presence_notice(&older, 1, 2, PresenceKind::Live);
+        gate.note_retained(BROKER_A, &hint_older2, NOW + 11);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Attempt,
+            "epoch menor conta após expirar a dica do watermark"
+        );
+        // Monotonicidade dentro da instância segue valendo após a queda do
+        // watermark: revisão atrasada dela não reaplica estado.
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice(&older, 1, 1, PresenceKind::Online),
+            NOW + 12,
+        );
+        assert_eq!(gate.decision(NOW + 12), RoomDecision::Attempt);
+        // LWT remove somente a sua conexão: a errada nada derruba, a nova
+        // geração substitui a antiga e só o LWT dela encerra a dica.
+        gate.note_lwt(BROKER_A, &older, 99, 2, NOW + 12);
+        assert_eq!(gate.decision(NOW + 12), RoomDecision::Attempt);
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice(&older, 2, 3, PresenceKind::Live),
+            NOW + 13,
+        );
+        assert_eq!(gate.decision(NOW + 13), RoomDecision::Attempt);
+        gate.note_lwt(BROKER_A, &older, 1, 3, NOW + 14);
+        assert_eq!(
+            gate.decision(NOW + 14),
+            RoomDecision::Attempt,
+            "LWT da geração antiga não derruba a nova"
+        );
+        gate.note_lwt(BROKER_A, &older, 2, 3, NOW + 15);
+        assert_eq!(gate.decision(NOW + 15), RoomDecision::Waiting);
+    }
+
+    #[test]
+    fn current_proof_keeps_watermark_suppression_after_hint_expires() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let newer = epoch_instance(200, 0xaaaa);
+        let older = epoch_instance(100, 0xbbbb);
+        let oldest = epoch_instance(50, 0xcccc);
+        let mut hint_newer = presence_notice(&newer, 1, 1, PresenceKind::Live);
+        hint_newer.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &hint_newer, NOW);
+        // Resposta autenticada correlata de epoch menor confirma (prova) e
+        // não desloca a dica; a prova corrente mantém o watermark vivo.
+        let proof = presence_notice(&older, 1, 1, PresenceKind::Live);
+        gate.note_response(BROKER_B, "attempt-1", &proof, NOW + 1);
+        assert_eq!(gate.decision(NOW + 1), RoomDecision::Live);
+        // Expirada a dica mais nova, a dica da instância mais antiga ainda é
+        // suprimida enquanto a prova estiver corrente.
+        let hint_oldest1 = presence_notice(&oldest, 1, 1, PresenceKind::Live);
+        gate.note_retained(BROKER_A, &hint_oldest1, NOW + 11);
+        assert_eq!(gate.decision(NOW + 11), RoomDecision::Live);
+        // Caindo só a prova da sua conexão, a supressão cai junto: se a dica
+        // antiga tivesse entrado, restaria Attempt em vez de Waiting.
+        gate.note_lwt(BROKER_B, &older, 1, 1, NOW + 11);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "sem prova nem dica correntes, o watermark não suprime mais"
+        );
+        let hint_oldest2 = presence_notice(&oldest, 1, 2, PresenceKind::Live);
+        gate.note_retained(BROKER_A, &hint_oldest2, NOW + 11);
+        assert_eq!(gate.decision(NOW + 11), RoomDecision::Attempt);
+    }
+
+    // ---- Revisão agy (etapa 1.8): prazo da dica substituída por fonte superior ----
+    // Ao trocar a dica de um broker por identidade/conexão/revisão superior,
+    // o prazo é o do aviso novo, mesmo menor que o da dica antiga; só a
+    // renovação da mesma fonte (mesma tupla) estende o prazo por max().
+
+    #[test]
+    fn superior_connection_hint_with_shorter_expiry_expires_by_its_own_deadline() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        // Dica longa na conexão 1 (prazo padrão do helper: NOW + 1_000).
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 5, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Mesma identidade/revisão, conexão superior (2) com prazo menor:
+        // a dica substituída expira pelo prazo da nova conexão, não pelo
+        // prazo maior herdado da conexão anterior.
+        let mut superior = presence_notice("instancia-a", 2, 5, PresenceKind::Live);
+        superior.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &superior, NOW);
+        assert_eq!(gate.decision(NOW + 10), RoomDecision::Attempt);
+        // Isolamento de LWT intacto: o Will da conexão antiga e o de outro
+        // broker não derrubam a dica da conexão superior.
+        gate.note_lwt(BROKER_A, "instancia-a", 1, 5, NOW + 1);
+        assert_eq!(
+            gate.decision(NOW + 1),
+            RoomDecision::Attempt,
+            "LWT da conexão antiga não derruba a conexão superior"
+        );
+        gate.note_lwt(BROKER_B, "instancia-a", 2, 5, NOW + 1);
+        assert_eq!(
+            gate.decision(NOW + 1),
+            RoomDecision::Attempt,
+            "LWT de outro broker não derruba a dica de A"
+        );
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "conexão superior expira pelo próprio prazo menor"
+        );
+    }
+
+    #[test]
+    fn superior_revision_hint_with_shorter_expiry_expires_by_its_own_deadline() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice("instancia-a", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Revisão superior da mesma fonte, com prazo menor que a dica antiga.
+        let mut superior = presence_notice("instancia-a", 1, 2, PresenceKind::Live);
+        superior.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &superior, NOW);
+        assert_eq!(gate.decision(NOW + 10), RoomDecision::Attempt);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "revisão superior expira pelo próprio prazo menor"
+        );
+    }
+
+    #[test]
+    fn superior_identity_hint_with_shorter_expiry_expires_by_its_own_deadline() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let older = epoch_instance(100, 0xbbbb);
+        let newer = epoch_instance(200, 0xaaaa);
+        gate.note_retained(
+            BROKER_A,
+            &presence_notice(&older, 1, 9, PresenceKind::Live),
+            NOW,
+        );
+        assert_eq!(gate.decision(NOW), RoomDecision::Attempt);
+        // Identidade superior (epoch maior), mesmo com revisão menor, com
+        // prazo menor que a dica da identidade antiga.
+        let mut superior = presence_notice(&newer, 1, 1, PresenceKind::Live);
+        superior.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &superior, NOW);
+        assert_eq!(gate.decision(NOW + 10), RoomDecision::Attempt);
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Waiting,
+            "identidade superior expira pelo próprio prazo menor"
+        );
+    }
+
+    #[test]
+    fn same_source_renewal_extends_hint_expiry_idempotently() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let mut hint = presence_notice("instancia-a", 1, 1, PresenceKind::Live);
+        hint.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &hint, NOW);
+        assert_eq!(gate.decision(NOW + 10), RoomDecision::Attempt);
+        // Renovação da mesma fonte (mesma identidade/conexão/revisão)
+        // estende o prazo da dica além do original.
+        let mut renewal = hint.clone();
+        renewal.expires_at = NOW + 100;
+        gate.note_retained(BROKER_A, &renewal, NOW + 5);
+        // Duplicata tardia da mesma fonte com prazo menor não encolhe o
+        // prazo já estendido (extensão idempotente, como nas provas).
+        let mut duplicate = hint.clone();
+        duplicate.expires_at = NOW + 20;
+        gate.note_retained(BROKER_A, &duplicate, NOW + 6);
+        assert_eq!(
+            gate.decision(NOW + 50),
+            RoomDecision::Attempt,
+            "renovação estende e duplicata menor não encolhe"
+        );
+        assert_eq!(gate.decision(NOW + 100), RoomDecision::Attempt);
+        assert_eq!(
+            gate.decision(NOW + 101),
+            RoomDecision::Waiting,
+            "prazo estendido cumpre a própria expiração"
+        );
+    }
+
+    #[test]
+    fn current_proof_outranks_short_lived_superior_hint_until_proof_expires() {
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        // Prova correlata longa em B (revisão 5, prazo padrão NOW + 1_000).
+        let proof = presence_notice("instancia-a", 1, 5, PresenceKind::Live);
+        gate.note_response(BROKER_B, "attempt-1", &proof, NOW);
+        assert_eq!(gate.decision(NOW), RoomDecision::Live);
+        // Dica superior (revisão 6) em A, de prazo curto: entra como dica,
+        // mas não apaga a prova corrente de B.
+        let mut superior = presence_notice("instancia-a", 1, 6, PresenceKind::Live);
+        superior.expires_at = NOW + 10;
+        gate.note_retained(BROKER_A, &superior, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            RoomDecision::Live,
+            "dica superior curta não derruba a prova corrente"
+        );
+        assert_eq!(
+            gate.decision(NOW + 11),
+            RoomDecision::Live,
+            "expirada a dica curta, a prova corrente ainda confirma"
+        );
+        assert_eq!(
+            gate.decision(NOW + 1_001),
+            RoomDecision::Waiting,
+            "expirada a prova e a dica, volta a aguardar"
+        );
+    }
+
+    // ---- Etapa 3 (1.1): admissão de transmissores — testes primeiro ----
+    // Nenhum código de produção neste bloco. O seam mínimo esperado da
+    // implementação (1.2; tipos pub(crate) em relay.rs, ao lado do
+    // PresenceGate, sem API pública nova nem formato de fio imposto aqui)
+    // é:
+    //
+    //   pub(crate) const MAX_TRANSMITTER_SLOTS: usize = 4;
+    //   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    //   pub(crate) enum TransmitterSource { Screen, Webcam }
+    //   #[derive(Clone, Debug, PartialEq, Eq)]
+    //   pub(crate) struct AdmissionRequest {
+    //       pub identity: String, // identidade estável do transmissor na sessão
+    //       pub attempt: String, // correlação da tentativa corrente
+    //       pub source: TransmitterSource,
+    //   }
+    //   #[derive(Clone, Debug, PartialEq, Eq)]
+    //   pub(crate) struct AdmissionGrant {
+    //       pub identity: String,
+    //       pub attempt: String, // tentativa que esta concessão confirma
+    //       pub authority: String, // instância ativa do dono que concedeu
+    //       pub revision: u64, // monotônica por identidade a cada concessão/renovação
+    //       pub expires_at: u64, // prazo em segundos; válida enquanto now <= expires_at
+    //   }
+    //   #[derive(Clone, Debug, PartialEq, Eq)]
+    //   pub(crate) enum AdmissionDecision { Waiting, Granted(AdmissionGrant), RoomFull }
+    //   pub(crate) struct TransmitterArbiter { /* privado */ }
+    //   impl TransmitterArbiter {
+    //       pub(crate) fn new(authority: &str) -> Self;
+    //       pub(crate) fn request(&mut self, broker: &str,
+    //           req: &AdmissionRequest, now: u64) -> AdmissionDecision;
+    //       pub(crate) fn release_source(&mut self, identity: &str,
+    //           source: TransmitterSource, now: u64);
+    //       pub(crate) fn renew(&mut self, grant: &AdmissionGrant,
+    //           now: u64) -> Option<AdmissionGrant>;
+    //       pub(crate) fn occupied(&self, now: u64) -> usize;
+    //   }
+    //   pub(crate) struct AdmissionGate { /* privado */ }
+    //   impl AdmissionGate {
+    //       pub(crate) fn new() -> Self;
+    //       pub(crate) fn begin_attempt(&mut self, attempt: &str);
+    //       pub(crate) fn note_grant(&mut self, broker: &str,
+    //           grant: &AdmissionGrant, now: u64);
+    //       pub(crate) fn note_room_full(&mut self, broker: &str,
+    //           attempt: &str, now: u64);
+    //       pub(crate) fn decision(&self, now: u64) -> AdmissionDecision;
+    //   }
+    //
+    // Semântica que os casos abaixo fixam (política aprovada na proposta da
+    // etapa 3): só a instância ativa do dono concede, no máximo quatro
+    // concessões correntes, uma por identidade; tela e webcam da mesma
+    // identidade dividem a vaga, que só libera com a última fonte ou com o
+    // prazo vencido sem renovação. Pedido duplicado (mesma tentativa, outro
+    // broker) devolve a mesma concessão; concessão atrasada de revisão
+    // menor nunca regride a corrente. Presença de broker (inclusive
+    // divergente entre brokers, via PresenceGate) apenas informa
+    // disponibilidade: sem resposta correlata do dono o solicitante aguarda
+    // (Waiting); só concessão correlata e corrente admite, e recusa
+    // correlata responde RoomFull. O relógio é sempre o `now` injetado.
+
+    fn admission_request(
+        identity: &str,
+        attempt: &str,
+        source: TransmitterSource,
+    ) -> AdmissionRequest {
+        AdmissionRequest {
+            identity: identity.into(),
+            attempt: attempt.into(),
+            source,
+        }
+    }
+
+    fn admission_grant(
+        identity: &str,
+        attempt: &str,
+        authority: &str,
+        revision: u64,
+        expires_at: u64,
+    ) -> AdmissionGrant {
+        AdmissionGrant {
+            identity: identity.into(),
+            attempt: attempt.into(),
+            authority: authority.into(),
+            revision,
+            expires_at,
+        }
+    }
+
+    fn expect_granted(decision: AdmissionDecision) -> AdmissionGrant {
+        match decision {
+            AdmissionDecision::Granted(grant) => grant,
+            other => panic!("esperava concessão, obtido: {other:?}"),
+        }
+    }
+
+    fn arbiter_with_three_grants(authority: &str) -> TransmitterArbiter {
+        let mut arbiter = TransmitterArbiter::new(authority);
+        for identity in ["transmissor-a", "transmissor-b", "transmissor-c"] {
+            let attempt = format!("attempt-{identity}");
+            let decision = arbiter.request(
+                BROKER_A,
+                &admission_request(identity, &attempt, TransmitterSource::Screen),
+                NOW,
+            );
+            assert!(
+                matches!(decision, AdmissionDecision::Granted(_)),
+                "três primeiras identidades admitidas: {identity}"
+            );
+        }
+        arbiter
+    }
+
+    #[test]
+    fn four_distinct_identities_are_granted_fifth_is_room_full_and_competes_after_exit() {
+        assert_eq!(MAX_TRANSMITTER_SLOTS, 4, "teto aprovado da sala");
+        let mut arbiter = TransmitterArbiter::new("dono-epoch-100");
+        for identity in [
+            "transmissor-a",
+            "transmissor-b",
+            "transmissor-c",
+            "transmissor-d",
+        ] {
+            let attempt = format!("attempt-{identity}");
+            let grant = expect_granted(arbiter.request(
+                BROKER_A,
+                &admission_request(identity, &attempt, TransmitterSource::Screen),
+                NOW,
+            ));
+            assert_eq!(grant.identity, identity);
+            assert_eq!(grant.authority, "dono-epoch-100");
+        }
+        assert_eq!(arbiter.occupied(NOW), 4);
+        let fifth = admission_request("transmissor-e", "attempt-e1", TransmitterSource::Screen);
+        assert_eq!(
+            arbiter.request(BROKER_B, &fifth, NOW),
+            AdmissionDecision::RoomFull,
+            "quinta identidade recebe sala cheia"
+        );
+        assert_eq!(arbiter.occupied(NOW), 4, "recusa não reserva vaga");
+        arbiter.release_source("transmissor-b", TransmitterSource::Screen, NOW);
+        assert_eq!(arbiter.occupied(NOW), 3, "saída libera a vaga");
+        let retry = admission_request("transmissor-e", "attempt-e2", TransmitterSource::Screen);
+        let grant_e = expect_granted(arbiter.request(BROKER_A, &retry, NOW));
+        assert_eq!(grant_e.identity, "transmissor-e");
+        assert_eq!(arbiter.occupied(NOW), 4);
+        // Quem saiu e volta depois compete do zero: sem vaga, sala cheia.
+        let back = admission_request("transmissor-b", "attempt-b2", TransmitterSource::Screen);
+        assert_eq!(
+            arbiter.request(BROKER_A, &back, NOW),
+            AdmissionDecision::RoomFull
+        );
+    }
+
+    #[test]
+    fn screen_and_webcam_of_same_identity_share_one_slot_until_last_source_releases() {
+        let mut arbiter = TransmitterArbiter::new("dono-epoch-100");
+        let screen_req =
+            admission_request("transmissor-a", "attempt-a-tela", TransmitterSource::Screen);
+        let grant_screen = expect_granted(arbiter.request(BROKER_A, &screen_req, NOW));
+        assert_eq!(grant_screen.identity, "transmissor-a");
+        let webcam_req = admission_request(
+            "transmissor-a",
+            "attempt-a-webcam",
+            TransmitterSource::Webcam,
+        );
+        let grant_webcam = expect_granted(arbiter.request(BROKER_B, &webcam_req, NOW));
+        assert_eq!(grant_webcam.identity, "transmissor-a");
+        assert_eq!(
+            arbiter.occupied(NOW),
+            1,
+            "tela e webcam da mesma identidade contam uma vaga"
+        );
+        for identity in ["transmissor-b", "transmissor-c", "transmissor-d"] {
+            let attempt = format!("attempt-{identity}");
+            expect_granted(arbiter.request(
+                BROKER_A,
+                &admission_request(identity, &attempt, TransmitterSource::Screen),
+                NOW,
+            ));
+        }
+        assert_eq!(arbiter.occupied(NOW), 4);
+        let fifth = admission_request("transmissor-e", "attempt-e", TransmitterSource::Screen);
+        assert_eq!(
+            arbiter.request(BROKER_A, &fifth, NOW),
+            AdmissionDecision::RoomFull,
+            "com a identidade dividindo a vaga, a quinta fica de fora"
+        );
+        // Liberar só a tela não libera a vaga: a webcam segue transmitindo.
+        arbiter.release_source("transmissor-a", TransmitterSource::Screen, NOW);
+        assert_eq!(arbiter.occupied(NOW), 4, "webcam restante segura a vaga");
+        assert!(
+            arbiter.renew(&grant_webcam, NOW + 1).is_some(),
+            "vaga da fonte restante continua renovável"
+        );
+        assert_eq!(
+            arbiter.request(BROKER_A, &fifth, NOW + 1),
+            AdmissionDecision::RoomFull
+        );
+        // Liberada a última fonte, a vaga abre para a quinta.
+        arbiter.release_source("transmissor-a", TransmitterSource::Webcam, NOW + 1);
+        assert_eq!(arbiter.occupied(NOW + 1), 3);
+        let grant_e = expect_granted(arbiter.request(BROKER_A, &fifth, NOW + 1));
+        assert_eq!(grant_e.identity, "transmissor-e");
+    }
+
+    #[test]
+    fn duplicate_request_via_other_broker_returns_same_grant_and_late_duplicate_gets_no_slot() {
+        let mut arbiter = TransmitterArbiter::new("dono-epoch-100");
+        let req = admission_request("transmissor-a", "attempt-a1", TransmitterSource::Screen);
+        let grant = expect_granted(arbiter.request(BROKER_A, &req, NOW));
+        // Duplicada entregue por outro broker: mesma concessão, uma vaga só.
+        assert_eq!(
+            arbiter.request(BROKER_B, &req, NOW),
+            AdmissionDecision::Granted(grant.clone())
+        );
+        assert_eq!(arbiter.occupied(NOW), 1, "duplicação não ocupa duas vagas");
+        // A sai; outros quatro ocupam a sala; a duplicada atrasada volta.
+        arbiter.release_source("transmissor-a", TransmitterSource::Screen, NOW);
+        for identity in [
+            "transmissor-b",
+            "transmissor-c",
+            "transmissor-d",
+            "transmissor-e",
+        ] {
+            let attempt = format!("attempt-{identity}");
+            expect_granted(arbiter.request(
+                BROKER_A,
+                &admission_request(identity, &attempt, TransmitterSource::Screen),
+                NOW,
+            ));
+        }
+        assert_eq!(
+            arbiter.request(BROKER_B, &req, NOW + 1),
+            AdmissionDecision::RoomFull,
+            "duplicada atrasada após a saída não retoma vaga em sala cheia"
+        );
+        assert_eq!(arbiter.occupied(NOW + 1), 4);
+    }
+
+    #[test]
+    fn wire_duplicate_after_release_cannot_reoccupy_slot_until_new_attempt() {
+        // Achado (3), ordem release -> duplicada: a mesma requisição
+        // entregue por outro broker é refresh enquanto a concessão
+        // vive; depois do release, a duplicada atrasada não reocupa
+        // a vaga (tombstone attempt+source no caminho de fio), nem
+        // com a sala cheia deixa de responder RoomFull como o legado
+        // puro exige — só uma tentativa nova volta a admitir.
+        let mut arbiter = TransmitterArbiter::new("dono-epoch-100");
+        let req1 = admission_request("transmissor-a", "attempt-a1", TransmitterSource::Screen);
+        let grant1 = expect_granted(arbiter.request_wire(BROKER_A, &req1, NOW, 1));
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req1, NOW, 1),
+            AdmissionDecision::Granted(grant1.clone()),
+            "refresh da mesma requisição por outro broker devolve a mesma concessão"
+        );
+        assert_eq!(arbiter.occupied(NOW), 1);
+        assert!(arbiter.release_source_grant(&grant1, TransmitterSource::Screen, NOW));
+        assert_eq!(arbiter.occupied(NOW), 0);
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req1, NOW + 1, 1),
+            AdmissionDecision::Waiting,
+            "duplicada pós-release não reocupa a vaga no caminho de fio"
+        );
+        assert_eq!(arbiter.occupied(NOW + 1), 0);
+        for identity in [
+            "transmissor-b",
+            "transmissor-c",
+            "transmissor-d",
+            "transmissor-e",
+        ] {
+            let attempt = format!("attempt-{identity}");
+            expect_granted(arbiter.request_wire(
+                BROKER_A,
+                &admission_request(identity, &attempt, TransmitterSource::Screen),
+                NOW + 1,
+                1,
+            ));
+        }
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req1, NOW + 2, 1),
+            AdmissionDecision::RoomFull,
+            "sala cheia preserva o RoomFull do teste puro legado"
+        );
+        arbiter.release_source("transmissor-e", TransmitterSource::Screen, NOW + 2);
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req1, NOW + 2, 1),
+            AdmissionDecision::Waiting,
+            "fora da sala cheia o tombstone volta a bloquear a duplicada"
+        );
+        let req2 = admission_request("transmissor-a", "attempt-a2", TransmitterSource::Screen);
+        let grant2 = expect_granted(arbiter.request_wire(BROKER_A, &req2, NOW + 2, 2));
+        assert_eq!(grant2.attempt, "attempt-a2");
+        assert!(grant2.revision > grant1.revision);
+        assert_eq!(arbiter.occupied(NOW + 2), 4);
+    }
+
+    #[test]
+    fn wire_delayed_old_attempt_cannot_overwrite_newer_attempt_or_its_renewal() {
+        // Achado (3), ordem inversa sob a regra mais estrita: com A1
+        // ativa, A2 (tentativa distinta) NÃO a sucede — nem com
+        // janela maior, porque `window_seq` reinicia por processo e
+        // janela entre tentativas não prova sucessão. A1 segue dona:
+        // refresh idempotente, renovação com revisão nova. Só o
+        // release correlato de A1 abre a vaga para A2; a partir daí a
+        // requisição atrasada de A1 não sobrescreve A2, o refresh de
+        // A2 devolve a concessão corrente e a renovação de A2 recebe
+        // a concessão de A2 — nunca a de A1.
+        let mut arbiter = TransmitterArbiter::new("dono-epoch-100");
+        let req1 = admission_request("transmissor-a", "attempt-a1", TransmitterSource::Screen);
+        let grant1 = expect_granted(arbiter.request_wire(BROKER_A, &req1, NOW, 1));
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req1, NOW, 1),
+            AdmissionDecision::Granted(grant1.clone()),
+            "refresh prévio da mesma requisição é idempotente"
+        );
+        let req2 = admission_request("transmissor-a", "attempt-a2", TransmitterSource::Screen);
+        assert_eq!(
+            arbiter.request_wire(BROKER_A, &req2, NOW, 2),
+            AdmissionDecision::Waiting,
+            "tentativa distinta aguarda a ativa, mesmo com janela maior"
+        );
+        assert_eq!(
+            arbiter.request_wire(BROKER_A, &req2, NOW, 99),
+            AdmissionDecision::Waiting,
+            "janela muito maior também não prova sucessão entre tentativas"
+        );
+        assert_eq!(arbiter.occupied(NOW), 1);
+        // A1 continua dona: renovação concede revisão nova de A1 e o
+        // refresh da mesma tentativa devolve a concessão corrente.
+        let renewed1 = arbiter
+            .renew(&grant1, NOW + 1)
+            .expect("renovação de A1 concede enquanto aguarda A2");
+        assert_eq!(renewed1.attempt, "attempt-a1");
+        assert_eq!(renewed1.authority, "dono-epoch-100");
+        assert!(renewed1.revision > grant1.revision);
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req1, NOW + 1, 1),
+            AdmissionDecision::Granted(renewed1.clone()),
+            "refresh de A1 devolve a concessão corrente de A1"
+        );
+        assert_eq!(
+            arbiter.request_wire(BROKER_A, &req2, NOW + 1, 99),
+            AdmissionDecision::Waiting,
+            "A2 continua aguardando com A1 ativa e renovada"
+        );
+        // Release correlato abre a vaga; A2 é admitida com revisão
+        // fresca e volta a ser a dona.
+        assert!(arbiter.release_source_grant(&renewed1, TransmitterSource::Screen, NOW + 1));
+        assert_eq!(arbiter.occupied(NOW + 1), 0);
+        let grant2 = expect_granted(arbiter.request_wire(BROKER_A, &req2, NOW + 2, 2));
+        assert_eq!(grant2.attempt, "attempt-a2");
+        assert!(grant2.revision > renewed1.revision);
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req1, NOW + 2, 1),
+            AdmissionDecision::Waiting,
+            "tentativa antiga atrasada não sobrescreve A2"
+        );
+        assert_eq!(arbiter.occupied(NOW + 2), 1);
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req2, NOW + 2, 2),
+            AdmissionDecision::Granted(grant2.clone()),
+            "refresh da mesma requisição de A2 devolve a concessão corrente"
+        );
+        let renewed = arbiter
+            .renew(&grant2, NOW + 2)
+            .expect("renovação de A2 concede");
+        assert_eq!(renewed.attempt, "attempt-a2");
+        assert_eq!(renewed.authority, "dono-epoch-100");
+        assert!(renewed.revision > grant2.revision);
+        assert_eq!(
+            arbiter.renew(&grant1, NOW + 2),
+            None,
+            "renovação da tentativa antiga não recebe a concessão nova"
+        );
+        assert_eq!(
+            arbiter.request_wire(BROKER_A, &req2, NOW + 2, 1),
+            AdmissionDecision::Waiting,
+            "janela reordenada abaixo da aceita para a mesma tentativa não refresca"
+        );
+        assert_eq!(arbiter.occupied(NOW + 2), 1);
+    }
+
+    #[test]
+    fn wire_unseen_old_attempt_delivered_late_cannot_supplant_active_attempt() {
+        // Entrega fora de ordem (brief atualizado): A2 confirmada via
+        // broker A; o broker B entrega A1 pela PRIMEIRA vez depois —
+        // tentativa nunca vista no árbitro, janela menor que a da
+        // ativa. A1 não substitui a concessão de A2, não bloqueia sua
+        // renovação nem toma a vaga; as duas fontes da MESMA tentativa
+        // seguem uma vaga só, e após o release correlato a vaga abre.
+        let mut arbiter = TransmitterArbiter::new("dono-epoch-100");
+        let req_a2_screen =
+            admission_request("transmissor-a", "attempt-a2", TransmitterSource::Screen);
+        let grant2 = expect_granted(arbiter.request_wire(BROKER_A, &req_a2_screen, NOW, 2));
+        assert_eq!(grant2.attempt, "attempt-a2");
+
+        let req_a1 = admission_request("transmissor-a", "attempt-a1", TransmitterSource::Screen);
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req_a1, NOW, 1),
+            AdmissionDecision::Waiting,
+            "A1 atrasada nunca vista não substitui A2"
+        );
+        assert_eq!(arbiter.occupied(NOW), 1);
+
+        // Renovação de A2 continua intacta depois da entrega atrasada.
+        let renewed = arbiter
+            .renew(&grant2, NOW + 1)
+            .expect("renovação de A2 concede");
+        assert_eq!(renewed.attempt, "attempt-a2");
+        assert!(renewed.revision > grant2.revision);
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req_a2_screen, NOW + 1, 2),
+            AdmissionDecision::Granted(renewed.clone()),
+            "refresh de A2 devolve a concessão corrente"
+        );
+
+        // Segunda fonte da mesma tentativa: mesma vaga, sem nova vaga.
+        let req_a2_webcam =
+            admission_request("transmissor-a", "attempt-a2", TransmitterSource::Webcam);
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req_a2_webcam, NOW + 1, 3),
+            AdmissionDecision::Granted(renewed.clone())
+        );
+        assert_eq!(
+            arbiter.occupied(NOW + 1),
+            1,
+            "screen+webcam de A2: uma vaga"
+        );
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req_a1, NOW + 1, 1),
+            AdmissionDecision::Waiting,
+            "A1 continua sem efeito com A2 ativa"
+        );
+
+        // Release correlato das duas fontes libera; tentativa nova
+        // volta a ser admitida na vaga.
+        assert!(arbiter.release_source_grant(&renewed, TransmitterSource::Webcam, NOW + 1));
+        assert!(arbiter.release_source_grant(&renewed, TransmitterSource::Screen, NOW + 1));
+        assert_eq!(arbiter.occupied(NOW + 1), 0);
+        let later = expect_granted(arbiter.request_wire(BROKER_A, &req_a1, NOW + 2, 4));
+        assert_eq!(later.attempt, "attempt-a1");
+        assert_eq!(arbiter.occupied(NOW + 2), 1);
+    }
+
+    #[test]
+    fn wire_restarted_client_sequence_waits_for_expiry_then_recovers() {
+        // A sequência de janelas reinicia no novo processo: tentativa
+        // nova com janela 1 diante da ativa (janela 50 do processo
+        // anterior) NÃO prova sucessão — espera sem perturbar a
+        // ativa — e só é admitida depois que a anterior expira.
+        let mut arbiter = TransmitterArbiter::new("dono-epoch-100");
+        let req_old =
+            admission_request("transmissor-a", "attempt-antiga", TransmitterSource::Screen);
+        let grant_old = expect_granted(arbiter.request_wire(BROKER_A, &req_old, NOW, 50));
+        let req_new = admission_request(
+            "transmissor-a",
+            "attempt-reiniciada",
+            TransmitterSource::Screen,
+        );
+        assert_eq!(
+            arbiter.request_wire(BROKER_A, &req_new, NOW, 1),
+            AdmissionDecision::Waiting,
+            "janela reiniciada não prova sucessão sobre a ativa"
+        );
+        let renewed = arbiter
+            .renew(&grant_old, NOW + 1)
+            .expect("ativa renova sem ser perturbada");
+        assert_eq!(renewed.attempt, "attempt-antiga");
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req_new, NOW + 1, 1),
+            AdmissionDecision::Waiting,
+        );
+        // Renovação em NOW+1 expira em NOW+91; depois disso a vaga
+        // abre e a tentativa reiniciada é admitida (recuperação).
+        let grant_new = expect_granted(arbiter.request_wire(BROKER_A, &req_new, NOW + 92, 1));
+        assert_eq!(grant_new.attempt, "attempt-reiniciada");
+        assert_eq!(arbiter.occupied(NOW + 92), 1);
+    }
+
+    #[test]
+    fn wire_expired_attempt_stays_blocked_until_margin_after_successor_release() {
+        // Achado R2 (1): A1 pedida em t=1000 expira em 1090. Sem
+        // release, a expiração precisa deixar a tentativa bloqueada
+        // no caminho de fio até expiry + margem (120s) — janela em
+        // que a duplicada assinada ainda pode chegar por outro
+        // broker. A2 assume depois da expiração e libera; a
+        // duplicada tardia de A1 não reocupa vaga zumbi, e depois
+        // do horizonte o registro stale cai (histórico limitado).
+        let mut arbiter = TransmitterArbiter::new("dono-epoch-100");
+        let req_a1 = admission_request("transmissor-a", "attempt-a1", TransmitterSource::Screen);
+        let grant1 = expect_granted(arbiter.request_wire(BROKER_A, &req_a1, NOW, 1));
+        assert_eq!(grant1.expires_at, NOW + 90, "expiração em t=1090");
+        // Depois da expiração a vaga abre para a tentativa nova.
+        let req_a2 = admission_request("transmissor-a", "attempt-a2", TransmitterSource::Screen);
+        let grant2 = expect_granted(arbiter.request_wire(BROKER_A, &req_a2, NOW + 91, 1));
+        assert_eq!(grant2.attempt, "attempt-a2");
+        assert_eq!(arbiter.occupied(NOW + 91), 1);
+        assert!(arbiter.release_source_grant(&grant2, TransmitterSource::Screen, NOW + 92));
+        assert_eq!(arbiter.occupied(NOW + 92), 0);
+        // Entrega tardia da duplicada de A1 (mesma janela assinada)
+        // dentro da margem pós-expiração: bloqueada, sem vaga zumbi.
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req_a1, NOW + 150, 1),
+            AdmissionDecision::Waiting,
+            "duplicada de tentativa expirada não reocupa após A2 liberar"
+        );
+        assert_eq!(arbiter.occupied(NOW + 150), 0, "nenhuma vaga zumbi");
+        assert_eq!(
+            arbiter.request_wire(BROKER_B, &req_a1, NOW + 210, 1),
+            AdmissionDecision::Waiting,
+            "no limite expiry+120 a tentativa expirada ainda está bloqueada"
+        );
+        assert_eq!(arbiter.occupied(NOW + 210), 0);
+        // Além do horizonte o histórico de tentativas expira com a
+        // janela (sem crescimento sem limite): uma requisição nova
+        // de A1, com janela fresca de um burst novo, volta a ser
+        // arbitrada normalmente. (A duplicada antiga, com ts de
+        // t=1000, o frescor de envelope do publisher já rejeita
+        // muito antes deste ponto; aqui o árbitro é puro.)
+        let later = expect_granted(arbiter.request_wire(BROKER_A, &req_a1, NOW + 211, 7));
+        assert_eq!(later.attempt, "attempt-a1");
+        assert_eq!(arbiter.occupied(NOW + 211), 1);
+    }
+
+    #[test]
+    fn admission_gate_ignores_stale_attempt_and_lower_revision_grants() {
+        let mut gate = AdmissionGate::new();
+        gate.begin_attempt("attempt-1");
+        let stale_attempt = admission_grant("transmissor-a", "attempt-0", "dono-1", 1, NOW + 100);
+        gate.note_grant(BROKER_A, &stale_attempt, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            AdmissionDecision::Waiting,
+            "concessão de outra tentativa não admite"
+        );
+        let current = admission_grant("transmissor-a", "attempt-1", "dono-1", 2, NOW + 100);
+        gate.note_grant(BROKER_B, &current, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            AdmissionDecision::Granted(current.clone())
+        );
+        // Reordenação: revisão menor atrasada não regride a concessão corrente.
+        let delayed = admission_grant("transmissor-a", "attempt-1", "dono-1", 1, NOW + 50);
+        gate.note_grant(BROKER_A, &delayed, NOW + 1);
+        assert_eq!(
+            gate.decision(NOW + 1),
+            AdmissionDecision::Granted(current.clone()),
+            "atrasada de revisão menor não derruba nem encolhe a corrente"
+        );
+        // Duplicada da corrente por outro broker: mesma concessão.
+        gate.note_grant(BROKER_A, &current, NOW + 2);
+        assert_eq!(
+            gate.decision(NOW + 2),
+            AdmissionDecision::Granted(current.clone())
+        );
+        // Nova tentativa limpa a anterior; concessão velha não vaza para ela.
+        gate.begin_attempt("attempt-2");
+        assert_eq!(gate.decision(NOW + 2), AdmissionDecision::Waiting);
+        gate.note_grant(BROKER_B, &current, NOW + 2);
+        assert_eq!(
+            gate.decision(NOW + 2),
+            AdmissionDecision::Waiting,
+            "tentativa anterior não vaza para a nova"
+        );
+    }
+
+    #[test]
+    fn concurrent_requests_for_last_slot_grant_exactly_one_under_either_arrival_order() {
+        // Entrega concorrente: o árbitro único serializa os dois pedidos;
+        // qualquer ordem de chegada deixa exatamente uma concessão na
+        // quarta vaga, nunca duas.
+        let req_e = admission_request("transmissor-e", "attempt-e", TransmitterSource::Screen);
+        let req_f = admission_request("transmissor-f", "attempt-f", TransmitterSource::Screen);
+        let mut first = arbiter_with_three_grants("dono-epoch-100");
+        let grant_e = expect_granted(first.request(BROKER_A, &req_e, NOW));
+        assert_eq!(grant_e.identity, "transmissor-e");
+        assert_eq!(
+            first.request(BROKER_B, &req_f, NOW),
+            AdmissionDecision::RoomFull
+        );
+        assert_eq!(first.occupied(NOW), 4);
+        let mut second = arbiter_with_three_grants("dono-epoch-100");
+        let grant_f = expect_granted(second.request(BROKER_B, &req_f, NOW));
+        assert_eq!(grant_f.identity, "transmissor-f");
+        assert_eq!(
+            second.request(BROKER_A, &req_e, NOW),
+            AdmissionDecision::RoomFull
+        );
+        assert_eq!(second.occupied(NOW), 4);
+    }
+
+    #[test]
+    fn divergent_broker_presence_never_grants_without_correlated_owner_response() {
+        // Presença divergente entre brokers: A vê o dono ao vivo (retido),
+        // B o vê apenas online. Isso só orienta a tentativa no
+        // PresenceGate (Attempt); sem a resposta do dono, a admissão do
+        // solicitante permanece Waiting.
+        let mut arbiter = arbiter_with_three_grants("dono-epoch-100");
+        let mut presence = PresenceGate::new();
+        presence.begin_attempt("attempt-e");
+        presence.note_retained(
+            BROKER_A,
+            &presence_notice("dono-epoch-100", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        presence.note_retained(
+            BROKER_B,
+            &presence_notice("dono-epoch-100", 1, 1, PresenceKind::Online),
+            NOW,
+        );
+        assert_eq!(presence.decision(NOW), RoomDecision::Attempt);
+        let mut gate = AdmissionGate::new();
+        gate.begin_attempt("attempt-e");
+        assert_eq!(
+            gate.decision(NOW),
+            AdmissionDecision::Waiting,
+            "divergência de presença não concede vaga"
+        );
+        // Partição parcial: B perde sua pista; a de A continua só como dica.
+        presence.note_lwt(BROKER_B, "dono-epoch-100", 1, 1, NOW);
+        assert_eq!(presence.decision(NOW), RoomDecision::Attempt);
+        assert_eq!(gate.decision(NOW), AdmissionDecision::Waiting);
+        // O dono responde correlato por B: a concessão admite apesar da
+        // divergência, e ocupa exatamente a quarta vaga.
+        let req_e = admission_request("transmissor-e", "attempt-e", TransmitterSource::Screen);
+        let grant = expect_granted(arbiter.request(BROKER_B, &req_e, NOW));
+        gate.note_grant(BROKER_B, &grant, NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            AdmissionDecision::Granted(grant),
+            "resposta correlata do dono admite, dica de broker não"
+        );
+        assert_eq!(arbiter.occupied(NOW), 4);
+    }
+
+    #[test]
+    fn without_owner_response_admission_waits_until_correlated_room_full() {
+        // F está particionado do dono: A entrega presença retida ao vivo,
+        // B entrega LWT; nenhuma resposta correlata chega ao gate de F.
+        let mut arbiter = arbiter_with_three_grants("dono-epoch-100");
+        let req_e = admission_request("transmissor-e", "attempt-e", TransmitterSource::Screen);
+        expect_granted(arbiter.request(BROKER_A, &req_e, NOW));
+        let mut presence = PresenceGate::new();
+        presence.begin_attempt("attempt-f");
+        presence.note_retained(
+            BROKER_A,
+            &presence_notice("dono-epoch-100", 1, 1, PresenceKind::Live),
+            NOW,
+        );
+        presence.note_lwt(BROKER_B, "dono-epoch-100", 1, 1, NOW);
+        assert_eq!(
+            presence.decision(NOW),
+            RoomDecision::Attempt,
+            "pista retida de A só orienta a tentativa"
+        );
+        let mut gate = AdmissionGate::new();
+        gate.begin_attempt("attempt-f");
+        assert_eq!(
+            gate.decision(NOW),
+            AdmissionDecision::Waiting,
+            "particionado, sem resposta do dono: aguarda"
+        );
+        // Recusa sem correlação não decide; a correlata expõe sala cheia.
+        gate.note_room_full(BROKER_B, "attempt-e", NOW);
+        assert_eq!(
+            gate.decision(NOW),
+            AdmissionDecision::Waiting,
+            "sala cheia sem correlação não decide"
+        );
+        let req_f = admission_request("transmissor-f", "attempt-f", TransmitterSource::Screen);
+        assert_eq!(
+            arbiter.request(BROKER_B, &req_f, NOW),
+            AdmissionDecision::RoomFull
+        );
+        gate.note_room_full(BROKER_B, "attempt-f", NOW);
+        assert_eq!(gate.decision(NOW), AdmissionDecision::RoomFull);
+        assert_eq!(
+            gate.decision(NOW + 5),
+            AdmissionDecision::RoomFull,
+            "recusa correlata persiste até nova tentativa"
+        );
+    }
+
+    #[test]
+    fn renewal_extends_grant_and_unrenewed_expiry_frees_the_slot() {
+        let mut arbiter = TransmitterArbiter::new("dono-epoch-100");
+        let req_a = admission_request("transmissor-a", "attempt-a", TransmitterSource::Screen);
+        let grant = expect_granted(arbiter.request(BROKER_A, &req_a, NOW));
+        let expires = grant.expires_at;
+        // Renovação no limite ainda é válida (now <= expires_at, como no
+        // gate de presença) e estende o prazo com revisão maior.
+        let renewed = arbiter
+            .renew(&grant, expires)
+            .expect("renovar no limite da validade concede");
+        assert_eq!(renewed.identity, grant.identity);
+        assert_eq!(renewed.authority, grant.authority);
+        assert_eq!(renewed.attempt, grant.attempt);
+        assert!(
+            renewed.revision > grant.revision,
+            "renovação avança a revisão"
+        );
+        assert!(renewed.expires_at > expires, "renovação estende o prazo");
+        assert_eq!(
+            arbiter.occupied(expires + 1),
+            1,
+            "renovada, a vaga sobrevive ao prazo original"
+        );
+        // Renovação duplicada/atrasada da concessão antiga não regride.
+        assert_eq!(arbiter.renew(&grant, expires + 1), Some(renewed.clone()));
+        // Sem renovação: vencido o prazo, a concessão se perde, a vaga
+        // libera e só um pedido novo volta a admitir.
+        let mut expiring = TransmitterArbiter::new("dono-epoch-100");
+        let req_b = admission_request("transmissor-b", "attempt-b", TransmitterSource::Screen);
+        let stale = expect_granted(expiring.request(BROKER_A, &req_b, NOW));
+        assert_eq!(expiring.occupied(stale.expires_at), 1);
+        assert_eq!(
+            expiring.renew(&stale, stale.expires_at + 1),
+            None,
+            "concessão perdida não renova"
+        );
+        assert_eq!(
+            expiring.occupied(stale.expires_at + 1),
+            0,
+            "prazo vencido libera a vaga"
+        );
+        let req_c = admission_request("transmissor-c", "attempt-c", TransmitterSource::Screen);
+        let reclaimed = expect_granted(expiring.request(BROKER_B, &req_c, stale.expires_at + 1));
+        assert_eq!(reclaimed.identity, "transmissor-c");
+        // No solicitante, a concessão vencida volta a aguardar.
+        let mut gate = AdmissionGate::new();
+        gate.begin_attempt("attempt-b");
+        gate.note_grant(BROKER_A, &stale, NOW);
+        assert_eq!(
+            gate.decision(stale.expires_at),
+            AdmissionDecision::Granted(stale.clone())
+        );
+        assert_eq!(
+            gate.decision(stale.expires_at + 1),
+            AdmissionDecision::Waiting,
+            "concessão vencida não admite mais"
+        );
+    }
+
+    #[test]
+    fn restarted_owner_authority_rejects_old_grants_and_rearbitrates_from_zero() {
+        let mut before = TransmitterArbiter::new("dono-epoch-100");
+        let req_a = admission_request("transmissor-a", "attempt-a", TransmitterSource::Screen);
+        let old = expect_granted(before.request(BROKER_A, &req_a, NOW));
+        assert_eq!(old.authority, "dono-epoch-100");
+        // Dono reinicia: nova instância ativa, sem herdar concessões.
+        let mut after = TransmitterArbiter::new("dono-epoch-200");
+        assert_eq!(after.occupied(NOW), 0);
+        assert_eq!(
+            after.renew(&old, NOW),
+            None,
+            "concessão da autoridade anterior não renova na autoridade nova"
+        );
+        let req_a2 = admission_request("transmissor-a", "attempt-a2", TransmitterSource::Screen);
+        let fresh = expect_granted(after.request(BROKER_A, &req_a2, NOW));
+        assert_eq!(fresh.authority, "dono-epoch-200");
+        assert_eq!(after.occupied(NOW), 1);
+        // O árbitro anterior segue isolado, com a concessão dele renovável.
+        assert!(before.renew(&old, NOW).is_some());
+        assert_eq!(before.occupied(NOW), 1);
+    }
+
+    // ---- Etapa 3 (1.2): assinatura, autoridade persistida e integração ----
+
+    #[test]
+    fn renew_requires_own_authority_and_current_attempt_before_lower_revision() {
+        // Achado (5): a autoridade própria e a tentativa corrente são
+        // exigidas antes de qualquer tratamento de revisão anterior.
+        // Um seed da época anterior casa autoridade só com a
+        // concessão antiga apresentada — nunca com a do árbitro novo.
+        let mut seeded_arbiter = TransmitterArbiter::with_ttl("dono-epoch-2", 90);
+        let old = admission_grant("transmissor-a", "attempt-a1", "dono-epoch-1", 5, NOW + 90);
+        seeded_arbiter.seed(
+            &[AdmissionGrantRecord {
+                grant: old.clone(),
+                sources: vec![TransmitterSource::Screen],
+            }],
+            NOW,
+        );
+        assert_eq!(seeded_arbiter.occupied(NOW), 1, "seed segura a vaga");
+        assert_eq!(seeded_arbiter.occupied(NOW + 90), 1, "vaga vale no limite");
+        assert_eq!(
+            seeded_arbiter.renew(&old, NOW),
+            None,
+            "seed de época anterior nunca renova na autoridade nova"
+        );
+        assert_eq!(
+            seeded_arbiter.renew(&old, NOW + 90),
+            None,
+            "nem na janela de fronteira (now == expires_at)"
+        );
+        assert_eq!(seeded_arbiter.renew(&old, NOW + 91), None);
+        assert_eq!(seeded_arbiter.occupied(NOW + 91), 0);
+        let forged_new =
+            admission_grant("transmissor-a", "attempt-a1", "dono-epoch-2", 1, NOW + 90);
+        assert_eq!(
+            seeded_arbiter.renew(&forged_new, NOW),
+            None,
+            "concessão da autoridade nova não renova placeholder semeado"
+        );
+        // Tentativa divergente com revisão menor: devolução proibida.
+        let mut arbiter = TransmitterArbiter::new("dono-epoch-100");
+        let grant1 = expect_granted(arbiter.request(
+            BROKER_A,
+            &admission_request("transmissor-a", "attempt-a1", TransmitterSource::Screen),
+            NOW,
+        ));
+        let grant2 = expect_granted(arbiter.request(
+            BROKER_A,
+            &admission_request("transmissor-a", "attempt-a2", TransmitterSource::Screen),
+            NOW,
+        ));
+        assert_eq!(
+            arbiter.renew(&grant1, NOW),
+            None,
+            "renovação de A1 não recebe (nem como duplicada) a concessão de A2"
+        );
+        let renewed = arbiter.renew(&grant2, NOW).expect("A2 renova");
+        assert_eq!(
+            arbiter.renew(&grant2, NOW),
+            Some(renewed.clone()),
+            "duplicada atrasada da MESMA tentativa devolve a corrente"
+        );
+        // Fronteira: no limite exato renova; um segundo depois, não.
+        let boundary = arbiter
+            .renew(&renewed, renewed.expires_at)
+            .expect("renovar em now == expires_at concede");
+        assert!(boundary.expires_at > renewed.expires_at);
+        assert_eq!(arbiter.renew(&boundary, boundary.expires_at + 1), None);
+    }
+
+    #[test]
+    fn restarted_owner_quarantine_floor_is_computed_before_now_filter() {
+        // Achado (2) + R2 (2): com o relógio local já em t=1095,
+        // concessões até t=1090 não podem ser filtradas antes da
+        // margem — e, vencidas na parede no restart, também não
+        // provam titulares mortos (salto/suspensão com relógio de
+        // vida bom): o piso é o restart + TTL + margem = 1305,
+        // nunca só 1090 + 120 = 1210.
+        let seeded = vec![AdmissionGrantRecord {
+            grant: admission_grant("identidade-x", "tent-x", "dono-epoch-antigo", 1, 1090),
+            sources: vec![TransmitterSource::Screen],
+        }];
+        let cfg = OwnerAdmissionConfig {
+            signer: Some(new_signing_key()),
+            seeded,
+            blocked_until: 0,
+            persist: None,
+            ttl_secs: 90,
+            clock_margin_secs: 120,
+        };
+        let authority =
+            OwnerAdmission::new("sala-quarentena-1095", "dono-epoch-novo".into(), cfg, 1095);
+        assert_eq!(authority.blocked_until(), 1305);
+        assert!(authority.quarantined(1095));
+        assert!(authority.quarantined(1209));
+        assert!(authority.quarantined(1210));
+        assert!(authority.quarantined(1304));
+        assert!(!authority.quarantined(1305));
+        assert_eq!(
+            authority.admit_self("captura", TransmitterSource::Screen, 1095),
+            AdmissionDecision::Waiting,
+            "emissão segue suspensa na quarentena estendida"
+        );
+        assert_eq!(
+            authority.admit_self("captura", TransmitterSource::Screen, 1210),
+            AdmissionDecision::Waiting,
+            "nem no piso antigo expiry+margem a emissão reabre"
+        );
+        assert!(matches!(
+            authority.admit_self("captura", TransmitterSource::Screen, 1305),
+            AdmissionDecision::Granted(_)
+        ));
+    }
+
+    #[test]
+    fn restarted_owner_after_wall_jump_quarantines_from_restart_instant() {
+        // Achado R2 (2): relógio de vida bom emite quatro grants
+        // (expiry de vida t=1090) e a parede salta +300s; o dono
+        // reinicia 5s depois (parede t=1305). Os expires_at
+        // persistidos estão atrás da parede, mas os titulares
+        // seguem vivos no prazo monotônico — nenhum grant novo
+        // pode coexistir com eles: piso = restart + TTL + margem.
+        // O mesmo vale com o salto DEPOIS da última emissão
+        // (renovação em t=1055, expiry 1145; salto e restart em
+        // t=1365): o piso nasce do instante do restart, não da
+        // última emissão conhecida.
+        let seeded4 = |expires_at: u64| {
+            (0..4)
+                .map(|i| AdmissionGrantRecord {
+                    grant: admission_grant(
+                        &format!("identidade-{i}"),
+                        &format!("tent-{i}"),
+                        "dono-epoch-antigo",
+                        1,
+                        expires_at,
+                    ),
+                    sources: vec![TransmitterSource::Screen],
+                })
+                .collect::<Vec<_>>()
+        };
+        let cfg = |seeded: Vec<AdmissionGrantRecord>| OwnerAdmissionConfig {
+            signer: Some(new_signing_key()),
+            seeded,
+            blocked_until: 0,
+            persist: None,
+            ttl_secs: 90,
+            clock_margin_secs: 120,
+        };
+        // Salto +300s seguido dos quatro grants, restart 5s depois.
+        let restart = NOW + 305;
+        let authority = OwnerAdmission::new(
+            "sala-salto-parede",
+            "dono-epoch-novo".into(),
+            cfg(seeded4(NOW + 90)),
+            restart,
+        );
+        assert_eq!(
+            authority.blocked_until(),
+            restart + 210,
+            "piso do restart: TTL máximo + margem, mesmo com expiry na parede vencido"
+        );
+        for i in 0..4 {
+            let req = admission_request(
+                &format!("identidade-nova-{i}"),
+                "tent-nova",
+                TransmitterSource::Screen,
+            );
+            assert!(
+                matches!(
+                    authority.request(BROKER_A, &req, restart + 209),
+                    AdmissionOutcome::Pending
+                ),
+                "nenhum dos quatro grants antigos coexiste com novo antes do piso"
+            );
+        }
+        assert_eq!(
+            authority.admit_self("captura", TransmitterSource::Screen, restart + 209),
+            AdmissionDecision::Waiting,
+        );
+        // Só no piso o epoch novo arbitra — titular monotônico já
+        // demonstrou morte por TTL+margem a partir do restart.
+        assert!(matches!(
+            authority.admit_self("captura", TransmitterSource::Screen, restart + 210),
+            AdmissionDecision::Granted(_)
+        ));
+        // Salto depois da última emissão (expiry de vida 1145).
+        let restart2 = NOW + 365;
+        let authority2 = OwnerAdmission::new(
+            "sala-salto-tardio",
+            "dono-epoch-novo".into(),
+            cfg(seeded4(NOW + 145)),
+            restart2,
+        );
+        assert_eq!(authority2.blocked_until(), restart2 + 210);
+        let req = admission_request("identidade-nova", "tent-nova", TransmitterSource::Screen);
+        assert!(matches!(
+            authority2.request(BROKER_A, &req, restart2),
+            AdmissionOutcome::Pending
+        ));
+        assert!(matches!(
+            authority2.request(BROKER_A, &req, restart2 + 210),
+            AdmissionOutcome::Decision(AdmissionDecision::Granted(_))
+        ));
+    }
+
+    #[test]
+    fn signed_grant_binds_room_epoch_attempt_identity_revision_and_deadline() {
+        let owner = new_signing_key();
+        let owner_pub = pubkey_hex(&owner);
+        let transmitter = new_signing_key();
+        let transmitter_pub = pubkey_hex(&transmitter);
+        let room = "sala-assinatura";
+        let grant = admission_grant(&transmitter_pub, "tent-1", "dono-epoch-1", 3, NOW + 90);
+        let signature = sign_grant(&owner, room, &grant);
+        assert!(verify_grant_signature(&owner_pub, room, &grant, &signature));
+        // Qualquer campo adulterado quebra a verificação: reter, duplicar ou
+        // reordenar uma mensagem não estende nem transfere a concessão.
+        let mut tampered = grant.clone();
+        tampered.identity = pubkey_hex(&new_signing_key());
+        assert!(!verify_grant_signature(
+            &owner_pub, room, &tampered, &signature
+        ));
+        let mut tampered = grant.clone();
+        tampered.attempt = "tent-2".into();
+        assert!(!verify_grant_signature(
+            &owner_pub, room, &tampered, &signature
+        ));
+        let mut tampered = grant.clone();
+        tampered.authority = "dono-epoch-2".into();
+        assert!(!verify_grant_signature(
+            &owner_pub, room, &tampered, &signature
+        ));
+        let mut tampered = grant.clone();
+        tampered.revision += 1;
+        assert!(!verify_grant_signature(
+            &owner_pub, room, &tampered, &signature
+        ));
+        let mut tampered = grant.clone();
+        tampered.expires_at += 90;
+        assert!(!verify_grant_signature(
+            &owner_pub, room, &tampered, &signature
+        ));
+        assert!(!verify_grant_signature(
+            &owner_pub,
+            "outra-sala",
+            &grant,
+            &signature
+        ));
+        // Participante não forja concessão do dono nem captura a alheia.
+        let forged = sign_grant(&transmitter, room, &grant);
+        assert!(!verify_grant_signature(&owner_pub, room, &grant, &forged));
+        // Sala cheia autenticada vincula sala/autoridade/tentativa/identidade.
+        let full = sign_room_full(&owner, room, "dono-epoch-1", "tent-1", &transmitter_pub);
+        assert!(verify_room_full_signature(
+            &owner_pub,
+            room,
+            "dono-epoch-1",
+            "tent-1",
+            &transmitter_pub,
+            &full
+        ));
+        assert!(!verify_room_full_signature(
+            &owner_pub,
+            room,
+            "dono-epoch-1",
+            "tent-2",
+            &transmitter_pub,
+            &full
+        ));
+        assert!(!verify_room_full_signature(
+            &owner_pub,
+            room,
+            "dono-epoch-1",
+            "tent-1",
+            &transmitter_pub,
+            &signature
+        ));
+        // Pedido só vale assinado pela chave da própria identidade.
+        let req = admission_request(&transmitter_pub, "tent-1", TransmitterSource::Screen);
+        let request_sig = sign_hex(&transmitter, &request_signing_message(room, &req, NOW));
+        assert!(verify_hex(
+            &transmitter_pub,
+            &request_signing_message(room, &req, NOW),
+            &request_sig
+        ));
+        let mut swapped = req.clone();
+        swapped.source = TransmitterSource::Webcam;
+        assert!(!verify_hex(
+            &transmitter_pub,
+            &request_signing_message(room, &swapped, NOW),
+            &request_sig
+        ));
+        let foreign_sig = sign_hex(&owner, &request_signing_message(room, &req, NOW));
+        assert!(!verify_hex(
+            &transmitter_pub,
+            &request_signing_message(room, &req, NOW),
+            &foreign_sig
+        ));
+        // Chave em hex: ida e volta, e lixo não vira chave.
+        let hex_key = signing_key_from_hex(&signing_key_hex(&transmitter)).expect("hex válido");
+        assert_eq!(pubkey_hex(&hex_key), transmitter_pub);
+        assert!(signing_key_from_hex("lixo").is_none());
+        assert!(signing_key_from_hex("abcd").is_none());
+        // Convite: o legado segue só para assistir; o assinado carrega k=.
+        let room_obj = Room {
+            id: room.into(),
+            token: "token-sala".into(),
+        };
+        let cfg = RelayConfig {
+            brokers: Vec::new(),
+        };
+        let legacy = cfg.link(&room_obj);
+        assert!(
+            parse_join_link(&legacy).is_err(),
+            "legado não habilita transmissão"
+        );
+        assert!(matches!(
+            crate::viewer::parse_link(&legacy),
+            Ok(crate::viewer::Link::Internet { .. })
+        ));
+        let signed = cfg.link_with_pubkey(&room_obj, &owner_pub);
+        let (parsed, anchor) = parse_join_link(&signed).expect("convite assinado");
+        assert_eq!(parsed, room_obj);
+        assert_eq!(anchor, owner_pub);
+    }
+
+    #[test]
+    fn owner_authority_quarantines_seeded_grants_and_persists_before_emitting() {
+        let owner = new_signing_key();
+        let seeded: Vec<AdmissionGrantRecord> = (0..4)
+            .map(|i| AdmissionGrantRecord {
+                grant: admission_grant(
+                    &format!("identidade-{i}"),
+                    &format!("tent-{i}"),
+                    "dono-epoch-antigo",
+                    1,
+                    NOW + 50,
+                ),
+                sources: vec![TransmitterSource::Screen],
+            })
+            .collect();
+        let stored: Arc<Mutex<Vec<AdmissionGrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = stored.clone();
+        let cfg = OwnerAdmissionConfig {
+            signer: Some(owner.clone()),
+            seeded: seeded.clone(),
+            blocked_until: 0,
+            persist: Some(Arc::new(move |records: &[AdmissionGrantRecord]| {
+                *sink.lock().unwrap() = records.to_vec();
+                Ok(())
+            })),
+            ttl_secs: 90,
+            clock_margin_secs: 120,
+        };
+        let authority =
+            OwnerAdmission::new(room_id_for_quarantine(), "dono-epoch-novo".into(), cfg, NOW);
+        // Quarentena: até o último prazo semeado + margem de relógio.
+        assert_eq!(authority.blocked_until(), NOW + 170);
+        assert_eq!(authority.occupied(NOW), 4, "quatro vagas do epoch anterior");
+        let fifth = admission_request("identidade-5", "tent-5", TransmitterSource::Screen);
+        assert!(matches!(
+            authority.request(BROKER_A, &fifth, NOW),
+            AdmissionOutcome::Pending
+        ));
+        assert!(matches!(
+            authority.renew(&seeded[0].grant, NOW),
+            AdmissionOutcome::Pending
+        ));
+        // Nem a auto-vaga do dono escapa da quarentena.
+        assert_eq!(
+            authority.admit_self("captura", TransmitterSource::Screen, NOW),
+            AdmissionDecision::Waiting
+        );
+        // Vencidos e com margem, o epoch novo rearbitra do zero.
+        match authority.request(BROKER_A, &fifth, NOW + 170) {
+            AdmissionOutcome::Decision(AdmissionDecision::Granted(grant)) => {
+                assert_eq!(grant.authority, "dono-epoch-novo");
+                assert_eq!(grant.expires_at, NOW + 170 + 90);
+            }
+            other => panic!("esperava concessão do epoch novo, obtido: {other:?}"),
+        }
+        assert_eq!(authority.occupied(NOW + 170), 1);
+        // Persistir antes de emitir: o snapshot guardado já contém a vaga nova.
+        assert!(
+            stored
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.grant.identity == "identidade-5"),
+            "concessão emitida estava persistida antes da emissão"
+        );
+        // Concessão do epoch anterior nunca renova no novo.
+        assert!(matches!(
+            authority.renew(&seeded[0].grant, NOW + 170),
+            AdmissionOutcome::Decision(AdmissionDecision::Waiting)
+        ));
+        // Falha de persistência: nada é emitido nem retido (rollback).
+        let failing = OwnerAdmissionConfig {
+            signer: Some(owner),
+            seeded: Vec::new(),
+            blocked_until: 0,
+            persist: Some(Arc::new(|_| Err(anyhow::anyhow!("disco cheio")))),
+            ttl_secs: 90,
+            clock_margin_secs: 120,
+        };
+        let blocked = OwnerAdmission::new(
+            room_id_for_quarantine(),
+            "dono-epoch-novo".into(),
+            failing,
+            NOW,
+        );
+        let req = admission_request("identidade-x", "tent-x", TransmitterSource::Screen);
+        assert!(matches!(
+            blocked.request(BROKER_A, &req, NOW),
+            AdmissionOutcome::Pending
+        ));
+        assert_eq!(
+            blocked.occupied(NOW),
+            0,
+            "sem persistir, nenhuma vaga retida"
+        );
+    }
+
+    fn room_id_for_quarantine() -> &'static str {
+        "sala-quarentena"
+    }
+
+    #[test]
+    fn owner_authority_explicit_quarantine_floor_blocks_until_max_validity() {
+        // Snapshot que não prova sala vazia: sem nenhuma concessão
+        // semeada, o piso explícito segura a emissão até a validade
+        // máxima + margem — nem a auto-vaga do dono escapa.
+        let cfg = OwnerAdmissionConfig {
+            signer: Some(new_signing_key()),
+            seeded: Vec::new(),
+            blocked_until: NOW + 210,
+            persist: None,
+            ttl_secs: 90,
+            clock_margin_secs: 120,
+        };
+        let authority =
+            OwnerAdmission::new(room_id_for_quarantine(), "dono-epoch-novo".into(), cfg, NOW);
+        assert_eq!(authority.blocked_until(), NOW + 210);
+        let req = admission_request("identidade-x", "tent-x", TransmitterSource::Screen);
+        assert!(matches!(
+            authority.request(BROKER_A, &req, NOW + 209),
+            AdmissionOutcome::Pending
+        ));
+        assert_eq!(
+            authority.admit_self("captura", TransmitterSource::Screen, NOW + 209),
+            AdmissionDecision::Waiting
+        );
+        match authority.request(BROKER_A, &req, NOW + 210) {
+            AdmissionOutcome::Decision(AdmissionDecision::Granted(_)) => {}
+            other => panic!("pós-quarentena concede, obtido: {other:?}"),
+        }
+    }
+
+    fn snapshot_persist(store: Arc<Mutex<Vec<AdmissionGrantRecord>>>) -> AdmissionPersist {
+        Arc::new(move |records: &[AdmissionGrantRecord]| {
+            *store.lock().unwrap() = records.to_vec();
+            Ok(())
+        })
+    }
+
+    fn wait_transmitter(
+        client: &TransmitterClient,
+        timeout: Duration,
+        what: &str,
+        pred: impl Fn(&TransmitterState) -> bool,
+    ) -> TransmitterState {
+        let start = Instant::now();
+        loop {
+            let state = client.state();
+            if pred(&state) {
+                return state;
+            }
+            assert!(start.elapsed() <= timeout, "{what}: estado final {state:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn transmitter_client(
+        broker: &simulated_broker::SimulatedBroker,
+        room: &Room,
+        owner_pub: &str,
+    ) -> (
+        Arc<TransmitterClient>,
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        let key = Arc::new(new_signing_key());
+        let identity = pubkey_hex(&key);
+        let granted = Arc::new(AtomicUsize::new(0));
+        let lost = Arc::new(AtomicUsize::new(0));
+        let (g, l) = (granted.clone(), lost.clone());
+        let client = TransmitterClient::start(TransmitterClientConfig {
+            brokers: vec![broker.url()],
+            room: room.clone(),
+            owner_pubhex: owner_pub.to_string(),
+            identity_key: key,
+            sources: vec![TransmitterSource::Screen],
+            on_granted: Arc::new(move || {
+                g.fetch_add(1, Relaxed);
+            }),
+            on_lost: Arc::new(move || {
+                l.fetch_add(1, Relaxed);
+            }),
+            request_retry: Duration::from_millis(250),
+        });
+        (client, identity, granted, lost)
+    }
+
+    #[test]
+    fn authenticated_owner_grants_four_transmitters_over_real_brokers() {
+        use simulated_broker::SimulatedBroker;
+        let broker = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-integracao".into(),
+            token: "token-integracao".into(),
+        };
+        let owner_key = new_signing_key();
+        let owner_pub = pubkey_hex(&owner_key);
+        let store: Arc<Mutex<Vec<AdmissionGrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        // Cadência de relógio do teste: TTL de 8s (produção: 90s).
+        // Com 3s o prazo monotônico conservador do cliente
+        // (duração - 2s = 1s) vencia ANTES da renovação automática
+        // (duração/2 = 1,5s): sob carga (runner Linux) o primeiro
+        // cliente rodava a tentativa e a vaga oscilava, e a sala
+        // media 3 em vez de 4 sem nenhuma falha de produção. Com
+        // 8s renovar em +4s antecede o prazo conservador em +6s com
+        // folga para a entrega pelo broker, como em produção.
+        let cfg = OwnerAdmissionConfig {
+            signer: Some(owner_key),
+            seeded: Vec::new(),
+            blocked_until: 0,
+            persist: Some(snapshot_persist(store.clone())),
+            ttl_secs: 8,
+            clock_margin_secs: 1,
+        };
+        let relay = Relay::start_with_presence_admission(
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            &room,
+            PresenceKind::Online,
+            cfg,
+        )
+        .expect("publisher do dono");
+        // O convite do publisher Online já é o assinado (k= da âncora).
+        let (_, anchor) = parse_join_link(&relay.invite_link(&room)).expect("convite assinado");
+        assert_eq!(anchor, owner_pub);
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let (client, identity, granted, _lost) = transmitter_client(&broker, &room, &owner_pub);
+            wait_transmitter(&client, Duration::from_secs(5), "concessão", |s| {
+                matches!(s, TransmitterState::Granted(_))
+            });
+            assert!(granted.load(Relaxed) >= 1, "callback de concessão disparou");
+            clients.push((client, identity));
+        }
+        let authority = relay.admission().expect("autoridade do dono");
+        // Sincroniza pelo estado esperado: os quatro clientes já
+        // reportaram Granted, mas a contagem do árbitro é lida com
+        // prazo — se a produção nunca alcançar as quatro vagas, o
+        // prazo estoura a asserção abaixo em vez de mascará-la.
+        let occupied_deadline = Instant::now() + Duration::from_secs(5);
+        while authority.occupied(now_secs()) != 4 {
+            assert!(
+                Instant::now() < occupied_deadline,
+                "quatro transmissores ocupam as quatro vagas"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(authority.occupied(now_secs()), 4);
+        // A vaga do dono também conta no teto: sala cheia recusa a captura
+        // e a mídia do dono não abre sem concessão.
+        assert_eq!(relay.admit_capture(), AdmissionDecision::RoomFull);
+        assert!(!relay.media_granted());
+        // Quinta identidade: espera a recusa autenticada, sem mídia.
+        let (fifth, _id5, granted5, _lost5) = transmitter_client(&broker, &room, &owner_pub);
+        wait_transmitter(&fifth, Duration::from_secs(5), "sala cheia", |s| {
+            matches!(s, TransmitterState::RoomFull)
+        });
+        assert_eq!(granted5.load(Relaxed), 0, "sem concessão, sem callback");
+        // A saída de um transmissor libera a vaga para nova tentativa.
+        let (first_client, first_identity) = clients.remove(0);
+        drop(first_client);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while authority.occupied(now_secs()) != 3 {
+            assert!(
+                Instant::now() < deadline,
+                "saída de {first_identity} libera a vaga"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        fifth.retry();
+        let granted_state =
+            wait_transmitter(&fifth, Duration::from_secs(5), "nova concessão", |s| {
+                matches!(s, TransmitterState::Granted(_))
+            });
+        let (first_revision, granted_at) = match granted_state {
+            TransmitterState::Granted(grant) => (grant.revision, Instant::now()),
+            other => panic!("esperava concessão, obtido: {other:?}"),
+        };
+        // Renovação automática: além do prazo original (8s) a concessão
+        // segue viva com revisão maior, sem nova tentativa manual.
+        wait_transmitter(&fifth, Duration::from_secs(16), "renovação", |s| {
+            granted_at.elapsed() > Duration::from_millis(8_200)
+                && matches!(s, TransmitterState::Granted(g) if g.revision > first_revision)
+        });
+        // Perda dos brokers: para de transmitir e sai do estado concedido.
+        let lost_before = _lost5.load(Relaxed);
+        drop(broker);
+        wait_transmitter(&fifth, Duration::from_secs(5), "perda dos brokers", |s| {
+            !matches!(s, TransmitterState::Granted(_))
+        });
+        assert!(
+            _lost5.load(Relaxed) > lost_before,
+            "callback de perda disparou"
+        );
+        drop(fifth);
+        for (client, _) in clients {
+            drop(client);
+        }
+        drop(relay);
+    }
+
+    #[test]
+    fn owner_life_clock_wall_jump_neither_expires_grants_nor_reuses_slots() {
+        // Salto de parede para frente em vida: o relógio de vida
+        // injetável (monotônico em produção) continua avançando só
+        // com o tempo decorrido, então os grants de 90s NÃO expiram
+        // cedo, a quarta vaga não é reusada por uma quinta identidade
+        // e a renovação segue concedendo no relógio de vida — mesmo
+        // recebendo `now` de parede saltado em todas as chamadas.
+        // Sem relógio real: o relógio de vida é um falso controlado
+        // pelo teste, avançado só quando o teste avança. O frescor
+        // de envelopes (camada do publisher) segue no relógio de
+        // parede, intocado, e a semeadura pós-reinício também.
+        let fake_life = Arc::new(Mutex::new(NOW));
+        let store: Arc<Mutex<Vec<AdmissionGrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let cfg = OwnerAdmissionConfig {
+            signer: Some(new_signing_key()),
+            seeded: Vec::new(),
+            blocked_until: 0,
+            persist: Some(snapshot_persist(store.clone())),
+            ttl_secs: 90,
+            clock_margin_secs: 120,
+        };
+        let mut authority =
+            OwnerAdmission::new("sala-relogio-vida", "dono-epoca-vida".into(), cfg, NOW);
+        {
+            let fake_life = fake_life.clone();
+            authority.set_life_clock(Arc::new(move || *fake_life.lock().unwrap()));
+        }
+        let granted = |outcome: AdmissionOutcome| match outcome {
+            AdmissionOutcome::Decision(AdmissionDecision::Granted(g)) => g,
+            other => panic!("esperava concessão, obtido: {other:?}"),
+        };
+        let req_a = admission_request("identidade-a", "tent-a", TransmitterSource::Screen);
+        let grant_a = granted(authority.request(BROKER_A, &req_a, NOW));
+        assert_eq!(grant_a.expires_at, NOW + 90);
+        for identity in ["identidade-b", "identidade-c", "identidade-d"] {
+            let req = admission_request(
+                identity,
+                &format!("tent-{identity}"),
+                TransmitterSource::Screen,
+            );
+            granted(authority.request(BROKER_A, &req, NOW));
+        }
+        // Parede salta 1000s; o relógio de vida continua em NOW.
+        let wall_jump = NOW + 1000;
+        assert_eq!(
+            authority.occupied(wall_jump),
+            4,
+            "salto de parede não expira os quatro grants vivos"
+        );
+        let fifth = admission_request("identidade-e", "tent-e", TransmitterSource::Screen);
+        match authority.request(BROKER_A, &fifth, wall_jump) {
+            AdmissionOutcome::Decision(AdmissionDecision::RoomFull) => {}
+            other => panic!("quinta recusada sob salto de parede, obtido: {other:?}"),
+        }
+        // A renovação sob o salto concede no relógio de vida: nova
+        // revisão, expiração de vida (NOW+90), persistida assim.
+        let renewed = granted(authority.renew(&grant_a, wall_jump));
+        assert_eq!(renewed.attempt, "tent-a");
+        assert!(renewed.revision > grant_a.revision);
+        assert_eq!(renewed.expires_at, NOW + 90);
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.grant.expires_at == NOW + 90),
+            "snapshot persistido no relógio de vida, não na parede saltada"
+        );
+        // Só a passagem monotônica (relógio de vida além da
+        // expiração) libera a vaga — o `now` de parede pode voltar.
+        *fake_life.lock().unwrap() = NOW + 91;
+        granted(authority.request(BROKER_A, &fifth, NOW));
+        assert_eq!(authority.occupied(NOW), 1);
+    }
+
+    #[test]
+    fn stale_correlated_release_never_frees_new_attempt_or_revision() {
+        // Regressão (bloqueador 2): o release carrega tentativa,
+        // autoridade, revisão e validade da concessão apresentada, e
+        // só libera com casamento exato sob o lock do árbitro. Um
+        // release atrasado/duplicado de uma tentativa ou revisão
+        // anterior — mesmo recebido legitimamente — não desocupa a
+        // vaga da tentativa nova do mesmo dispositivo.
+        let owner = new_signing_key();
+        let store: Arc<Mutex<Vec<AdmissionGrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let cfg = OwnerAdmissionConfig {
+            signer: Some(owner),
+            seeded: Vec::new(),
+            blocked_until: 0,
+            persist: Some(snapshot_persist(store)),
+            ttl_secs: 90,
+            clock_margin_secs: 120,
+        };
+        let authority = OwnerAdmission::new("sala-release", "dono-epoca-1".into(), cfg, NOW);
+        let req1 = admission_request("identidade-x", "tent-1", TransmitterSource::Screen);
+        let grant1 = expect_granted(match authority.request(BROKER_A, &req1, NOW) {
+            AdmissionOutcome::Decision(d) => d,
+            other => panic!("esperava concessão, obtido: {other:?}"),
+        });
+        let grant2 = expect_granted(match authority.renew(&grant1, NOW + 1) {
+            AdmissionOutcome::Decision(d) => d,
+            other => panic!("esperava renovação, obtido: {other:?}"),
+        });
+        assert!(grant2.revision > grant1.revision);
+        // Release da revisão anterior (clientes que a receberam antes
+        // da renovação) não libera a vaga renovada.
+        assert!(!authority.release_grant(&grant1, TransmitterSource::Screen, NOW + 2));
+        assert_eq!(authority.occupied(NOW + 2), 1, "revisão velha não libera");
+        // Nova tentativa do mesmo dispositivo substitui a concessão.
+        let req2 = admission_request("identidade-x", "tent-2", TransmitterSource::Screen);
+        let grant3 = expect_granted(match authority.request(BROKER_A, &req2, NOW + 3) {
+            AdmissionOutcome::Decision(d) => d,
+            other => panic!("esperava concessão da nova tentativa, obtido: {other:?}"),
+        });
+        assert_eq!(grant3.attempt, "tent-2");
+        // Release atrasado da tentativa antiga (e da sua renovação)
+        // não pode desocupar a vaga da tentativa nova.
+        assert!(!authority.release_grant(&grant2, TransmitterSource::Screen, NOW + 4));
+        assert!(!authority.release_grant(&grant1, TransmitterSource::Screen, NOW + 4));
+        assert_eq!(authority.occupied(NOW + 4), 1, "tentativa nova segue dona");
+        // Autoridade trocada (epoch) também não libera.
+        let mut forged = grant3.clone();
+        forged.authority = "dono-epoca-0".into();
+        assert!(!authority.release_grant(&forged, TransmitterSource::Screen, NOW + 5));
+        assert_eq!(authority.occupied(NOW + 5), 1);
+        // O release exato da concessão corrente libera uma vez; o
+        // duplicado é inócuo.
+        assert!(authority.release_grant(&grant3, TransmitterSource::Screen, NOW + 6));
+        assert_eq!(authority.occupied(NOW + 6), 0);
+        assert!(!authority.release_grant(&grant3, TransmitterSource::Screen, NOW + 7));
+        assert_eq!(authority.occupied(NOW + 7), 0);
+    }
+
+    #[test]
+    fn owner_capture_lease_renews_beyond_ttl_and_fail_closes_before_slot_reuse() {
+        // Regressão (bloqueador 1): a captura do dono ocupa a sua vaga
+        // por toda a vida — renovada antes do TTL, nunca liberada por
+        // expiração silenciosa com três vagas abertas depois e uma
+        // quinta pedida. Se a persistência da renovação passa a
+        // falhar, a mídia para (gate fechado + callback) ANTES de o
+        // árbitro prugar a concessão e reusar o lugar.
+        use simulated_broker::SimulatedBroker;
+        let broker = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-dono".into(),
+            token: "token-dono".into(),
+        };
+        let owner_key = new_signing_key();
+        let store: Arc<Mutex<Vec<AdmissionGrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let persist: AdmissionPersist = {
+            let (store, fail) = (store.clone(), fail.clone());
+            Arc::new(move |records: &[AdmissionGrantRecord]| {
+                if fail.load(Relaxed) {
+                    return Err(anyhow::anyhow!("disco cheio"));
+                }
+                *store.lock().unwrap() = records.to_vec();
+                Ok(())
+            })
+        };
+        let cfg = OwnerAdmissionConfig {
+            signer: Some(owner_key),
+            seeded: Vec::new(),
+            blocked_until: 0,
+            persist: Some(persist),
+            ttl_secs: 3,
+            clock_margin_secs: 1,
+        };
+        let relay = Relay::start_with_presence_admission(
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            &room,
+            PresenceKind::Online,
+            cfg,
+        )
+        .expect("publisher do dono");
+        let authority = relay.admission().expect("autoridade do dono");
+        let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lost_cb = lost.clone();
+        relay.set_on_media_lost(Arc::new(move || {
+            lost_cb.fetch_add(1, Relaxed);
+        }));
+        let first = match relay.admit_capture() {
+            AdmissionDecision::Granted(g) => g,
+            other => panic!("captura do dono admitida, obtido: {other:?}"),
+        };
+        assert!(relay.media_granted());
+        // Renovação automática: revisão maior antes do prazo original.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let renewed =
+                store.lock().unwrap().iter().any(|r| {
+                    r.grant.identity == first.identity && r.grant.revision > first.revision
+                });
+            if renewed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "renovação da captura do dono");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Além do TTL original: a vaga do dono segue ocupada e a mídia
+        // segue aberta; três vagas abrem e a quinta é recusada.
+        while now_secs() <= first.expires_at {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(relay.media_granted(), "captura segue admitida após o TTL");
+        assert_eq!(lost.load(Relaxed), 0, "sem perda durante renovações boas");
+        for identity in ["identidade-b", "identidade-c", "identidade-d"] {
+            let req = admission_request(
+                identity,
+                &format!("tent-{identity}"),
+                TransmitterSource::Screen,
+            );
+            match authority.request(BROKER_A, &req, now_secs()) {
+                AdmissionOutcome::Decision(AdmissionDecision::Granted(_)) => {}
+                other => panic!("{identity} admitido, obtido: {other:?}"),
+            }
+        }
+        assert_eq!(authority.occupied(now_secs()), 4);
+        let fifth = admission_request("identidade-e", "tent-e", TransmitterSource::Screen);
+        match authority.request(BROKER_A, &fifth, now_secs()) {
+            AdmissionOutcome::Decision(AdmissionDecision::RoomFull) => {}
+            other => panic!("quinta recusada com sala cheia, obtido: {other:?}"),
+        }
+        // Persistência da renovação falha: a mídia para antes de o
+        // árbitro liberar/reusar o lugar do dono.
+        fail.store(true, Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while relay.media_granted() {
+            assert!(
+                Instant::now() < deadline,
+                "gate fecha com persistência falhando"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let occupied_at_close = authority.occupied(now_secs());
+        assert_eq!(
+            occupied_at_close, 4,
+            "mídia parou enquanto o árbitro ainda contava a vaga do dono"
+        );
+        assert!(lost.load(Relaxed) >= 1, "callback de perda disparou");
+        drop(relay);
+    }
+
+    #[test]
+    fn owner_lease_fail_closes_at_controlled_deadline_before_slot_reuse() {
+        // Deterministic version of the fail-close invariant (the
+        // wall-clock integration test above flakes under load): a
+        // controlled clock advances ONLY when the test advances it,
+        // so when persistence starts failing the gate must close
+        // while the fake now is still `expires_at - 2` — owner entry
+        // counted, fifth identity still refused — and the slot only
+        // becomes reusable after the fake expiry passes.
+        let fake_now = Arc::new(Mutex::new(1_000_000u64));
+        let clock_writer = fake_now.clone();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> =
+            Arc::new(move || *clock_writer.lock().unwrap());
+        let now = || *fake_now.lock().unwrap();
+        let store: Arc<Mutex<Vec<AdmissionGrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let persist: AdmissionPersist = {
+            let (store, fail) = (store.clone(), fail.clone());
+            Arc::new(move |records: &[AdmissionGrantRecord]| {
+                if fail.load(Relaxed) {
+                    return Err(anyhow::anyhow!("disco cheio"));
+                }
+                *store.lock().unwrap() = records.to_vec();
+                Ok(())
+            })
+        };
+        let cfg = OwnerAdmissionConfig {
+            signer: Some(new_signing_key()),
+            seeded: Vec::new(),
+            blocked_until: 0,
+            persist: Some(persist),
+            ttl_secs: 6,
+            clock_margin_secs: 1,
+        };
+        let authority = Arc::new(OwnerAdmission::new(
+            "sala-dono-relogio",
+            "dono-epoch-relogio".into(),
+            cfg,
+            now(),
+        ));
+        let gate = Arc::new(AtomicBool::new(false));
+        let lease = CaptureLease::start_with_clock(authority.clone(), gate.clone(), clock);
+        let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lost_cb = lost.clone();
+        lease.set_on_lost(Arc::new(move || {
+            lost_cb.fetch_add(1, Relaxed);
+        }));
+        let first = expect_granted(lease.admit_self("dono-captura", TransmitterSource::Screen));
+        assert!(gate.load(Relaxed), "gate abre com a concessão");
+        fn wait_until(what: &str, mut pred: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        // Advance into the renewal window (ttl 6: renewal is due at
+        // `expires_at - 3`), still with slack before the
+        // conservative deadline (`expires_at - 2`), so the watchdog
+        // cannot fire before the renewer persists; the fake clock
+        // only moves when this test moves it. The renewer persists
+        // a higher revision with a fresh expiry under it.
+        *fake_now.lock().unwrap() = first.expires_at - 3;
+        wait_until("renovação persistida sob o relógio controlado", || {
+            store
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.grant.identity == first.identity && r.grant.revision > first.revision)
+        });
+        let renewed_expiry = store.lock().unwrap()[0].grant.expires_at;
+        assert_eq!(renewed_expiry, first.expires_at - 3 + 6);
+        assert!(gate.load(Relaxed));
+        // Three more transmitters fill the room under the same fake now.
+        for identity in ["identidade-b", "identidade-c", "identidade-d"] {
+            let req = admission_request(
+                identity,
+                &format!("tent-{identity}"),
+                TransmitterSource::Screen,
+            );
+            match authority.request(BROKER_A, &req, now()) {
+                AdmissionOutcome::Decision(AdmissionDecision::Granted(_)) => {}
+                other => panic!("{identity} admitido, obtido: {other:?}"),
+            }
+        }
+        assert_eq!(authority.occupied(now()), 4);
+        // Persistence of the next renewal fails: advance only to the
+        // renewal window of the owner's current grant. The gate must
+        // close there — fake now still 2 s before its expiry — while
+        // the arbiter still counts the owner's slot and refuses a
+        // fifth identity.
+        fail.store(true, Relaxed);
+        *fake_now.lock().unwrap() = renewed_expiry - 2;
+        wait_until("gate fecha na janela de renovação", || {
+            !gate.load(Relaxed)
+        });
+        assert_eq!(now(), renewed_expiry - 2, "fechou antes da expiração");
+        assert_eq!(
+            authority.occupied(now()),
+            4,
+            "mídia parou enquanto a vaga do dono ainda contava"
+        );
+        let fifth = admission_request("identidade-e", "tent-e", TransmitterSource::Screen);
+        match authority.request(BROKER_A, &fifth, now()) {
+            AdmissionOutcome::Decision(AdmissionDecision::RoomFull) => {}
+            other => panic!("quinta recusada antes da expiração, obtido: {other:?}"),
+        }
+        assert!(lost.load(Relaxed) >= 1, "callback de perda disparou");
+        // Only after the fake expiry passes may the slot be reused
+        // (persistence healthy again so the new grant can emit).
+        fail.store(false, Relaxed);
+        *fake_now.lock().unwrap() = renewed_expiry + 1;
+        match authority.request(BROKER_A, &fifth, now()) {
+            AdmissionOutcome::Decision(AdmissionDecision::Granted(_)) => {}
+            other => panic!("reuso só após a expiração, obtido: {other:?}"),
+        }
+        lease.release();
+    }
+
+    /// Persist closure for the lease race tests: records every
+    /// snapshot and, once armed, blocks ONE persist call until the
+    /// test releases it — pausing the renewer/admit deterministically
+    /// between drawing a grant from the arbiter and publishing it
+    /// under the lease lock, exactly where a racing release lands.
+    struct BlockingPersistState {
+        records: Vec<AdmissionGrantRecord>,
+        block_next: bool,
+        entered: bool,
+        released: bool,
+    }
+
+    type BlockingLeaseRig = (
+        Arc<OwnerAdmission>,
+        Arc<CaptureLease>,
+        Arc<AtomicBool>,
+        Arc<Mutex<u64>>,
+        Arc<Mutex<BlockingPersistState>>,
+        Arc<std::sync::Condvar>,
+    );
+
+    fn lease_with_blocking_persist(
+        seeded: Vec<AdmissionGrantRecord>,
+        blocked_until: u64,
+        ttl_secs: u64,
+        clock_margin_secs: u64,
+        start_now: u64,
+    ) -> BlockingLeaseRig {
+        let state = Arc::new(Mutex::new(BlockingPersistState {
+            records: Vec::new(),
+            block_next: false,
+            entered: false,
+            released: false,
+        }));
+        let cond = Arc::new(std::sync::Condvar::new());
+        let persist: AdmissionPersist = {
+            let (state, cond) = (state.clone(), cond.clone());
+            Arc::new(move |records: &[AdmissionGrantRecord]| {
+                let mut st = state.lock().unwrap();
+                st.records = records.to_vec();
+                if st.block_next {
+                    st.block_next = false;
+                    st.entered = true;
+                    cond.notify_all();
+                    while !st.released {
+                        st = cond.wait(st).unwrap();
+                    }
+                }
+                Ok(())
+            })
+        };
+        let authority = Arc::new(OwnerAdmission::new(
+            "sala-corrida-sintetica",
+            "dono-epoch-corrida".into(),
+            OwnerAdmissionConfig {
+                signer: Some(new_signing_key()),
+                seeded,
+                blocked_until,
+                persist: Some(persist),
+                ttl_secs,
+                clock_margin_secs,
+            },
+            start_now,
+        ));
+        let fake_now = Arc::new(Mutex::new(start_now));
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = {
+            let fake_now = fake_now.clone();
+            Arc::new(move || *fake_now.lock().unwrap())
+        };
+        let gate = Arc::new(AtomicBool::new(false));
+        let lease = CaptureLease::start_with_clock(authority.clone(), gate.clone(), clock);
+        (authority, lease, gate, fake_now, state, cond)
+    }
+
+    fn arm_blocking_persist(state: &Mutex<BlockingPersistState>) {
+        let mut st = state.lock().unwrap();
+        st.block_next = true;
+        st.entered = false;
+        st.released = false;
+    }
+
+    fn wait_persist_entered(state: &Mutex<BlockingPersistState>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.lock().unwrap().entered {
+            assert!(Instant::now() < deadline, "persist bloqueado esperado");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn release_blocking_persist(state: &Mutex<BlockingPersistState>, cond: &std::sync::Condvar) {
+        state.lock().unwrap().released = true;
+        cond.notify_all();
+    }
+
+    #[test]
+    fn owner_lease_release_racing_renewal_frees_the_renewed_grant() {
+        // Corrida no ponto de renovação: o renovador desenha a
+        // concessão renovada e trava no persist; o release fecha a
+        // mídia primeiro (gate + callback) e só então a renovação
+        // completa — a geração inválida libera a concessão NOVA que
+        // acabou de desenhar (nunca abandona a vaga até expirar nem
+        // solta só a predecessora obsoleta), e a captura sucessora
+        // no mesmo lease recebe revisão fresca, intacta.
+        let (authority, lease, gate, fake_now, persist_state, persist_cond) =
+            lease_with_blocking_persist(Vec::new(), 0, 90, 120, NOW);
+        let (lost_tx, lost_rx) = std::sync::mpsc::channel::<()>();
+        lease.set_on_lost(Arc::new(move || {
+            let _ = lost_tx.send(());
+        }));
+        let first = expect_granted(lease.admit_self("dono-captura", TransmitterSource::Screen));
+        assert!(gate.load(Relaxed));
+        assert_eq!(authority.occupied(NOW), 1);
+
+        // Renewal due with slack before the conservative deadline
+        // (`expires_at - 2`): the watchdog cannot fire before the
+        // proof below that the renewer is blocked in persist.
+        let renewal_now = first.expires_at - 10;
+        arm_blocking_persist(&persist_state);
+        *fake_now.lock().unwrap() = renewal_now;
+        wait_persist_entered(&persist_state);
+
+        let lease2 = lease.clone();
+        let releaser = std::thread::spawn(move || lease2.release());
+        lost_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release fecha a mídia antes de liberar a vaga");
+        assert!(!gate.load(Relaxed), "mídia fechada com renovação em voo");
+        release_blocking_persist(&persist_state, &persist_cond);
+        releaser.join().unwrap();
+
+        assert!(!gate.load(Relaxed));
+        assert_eq!(
+            authority.occupied(renewal_now),
+            0,
+            "concessão renovada liberada na hora, sem esperar expirar"
+        );
+        assert!(
+            persist_state.lock().unwrap().records.is_empty(),
+            "snapshot persistido sem a concessão do dono"
+        );
+
+        let second = expect_granted(lease.admit_self("dono-captura", TransmitterSource::Screen));
+        assert!(
+            second.revision > first.revision,
+            "sucessora com revisão fresca"
+        );
+        assert!(gate.load(Relaxed));
+        assert_eq!(authority.occupied(renewal_now), 1);
+        lease.release();
+        assert!(!gate.load(Relaxed));
+        assert_eq!(authority.occupied(renewal_now), 0);
+    }
+
+    #[test]
+    fn owner_lease_watchdog_closes_gate_while_renewal_persist_blocked_past_deadline() {
+        // Achado R2 (4): a renovação do dono trava no persist
+        // (segurando o lock do árbitro) e o relógio injetado passa
+        // do prazo conservador. O watchdog independente fecha o
+        // gate e dispara on_lost ANTES de o persist completar;
+        // quando a renovação finalmente volta, o grant vencido é
+        // liberado sem reabrir a mídia, e o concorrente pela
+        // quarta vaga só entra depois — com o gate já fechado.
+        let (authority, lease, gate, fake_now, persist_state, persist_cond) =
+            lease_with_blocking_persist(Vec::new(), 0, 90, 120, NOW);
+        let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lost_cb = lost.clone();
+        lease.set_on_lost(Arc::new(move || {
+            lost_cb.fetch_add(1, Relaxed);
+        }));
+        let first = expect_granted(lease.admit_self("dono-captura", TransmitterSource::Screen));
+        assert!(gate.load(Relaxed));
+        // Três outros titulares: o dono segura a quarta vaga.
+        for identity in ["identidade-b", "identidade-c", "identidade-d"] {
+            let req = admission_request(identity, "tent-outra", TransmitterSource::Screen);
+            match authority.request(BROKER_A, &req, NOW) {
+                AdmissionOutcome::Decision(AdmissionDecision::Granted(_)) => {}
+                other => panic!("titular preparatório concede, obtido: {other:?}"),
+            }
+        }
+        assert_eq!(authority.occupied(NOW), 4);
+        // Separação determinística dos instantes: primeiro só até
+        // a renovação devida (expires-10, com folga antes do limiar
+        // conservador expires-2), espera-se o persist bloqueado e
+        // só então cruza-se o deadline — para expires-1, antes de
+        // qualquer expiração, para os três outros titulares
+        // (vencem em expires_at) seguirem contando até o
+        // concorrente conquistar a vaga liberada pelo grant vencido.
+        let renewal_now = first.expires_at - 10;
+        let deadline_now = first.expires_at - 1;
+        arm_blocking_persist(&persist_state);
+        *fake_now.lock().unwrap() = renewal_now;
+        wait_persist_entered(&persist_state);
+        assert!(gate.load(Relaxed), "watchdog não dispara antes do deadline");
+        assert_eq!(lost.load(Relaxed), 0);
+        let competitor = {
+            let authority = authority.clone();
+            let req = admission_request("identidade-e", "tent-e", TransmitterSource::Screen);
+            std::thread::spawn(move || {
+                // O concorrente segue tentando no mesmo instante
+                // `deadline_now`: enquanto o grant vencido não é
+                // liberado, esbarra nos quatro titulares (ou trava
+                // na fila do lock do árbitro durante o persist); só
+                // conquista a vaga quando ela abre — com os três
+                // outros ainda válidos nesse instante. Repetir não
+                // depende de qual thread vence o lock ao fim do
+                // persist.
+                let until = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let outcome = authority.request(BROKER_A, &req, deadline_now);
+                    if matches!(
+                        outcome,
+                        AdmissionOutcome::Decision(AdmissionDecision::Granted(_))
+                    ) || Instant::now() >= until
+                    {
+                        return outcome;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        // Só agora o relógio cruza o limiar conservador (expires-2),
+        // parando em expires-1 com o persist ainda travado: o
+        // watchdog fecha o gate sem esperar o I/O completar, e os
+        // três outros titulares ainda não expiraram.
+        *fake_now.lock().unwrap() = deadline_now;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gate.load(Relaxed) || lost.load(Relaxed) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "watchdog fecha o gate no deadline com persist bloqueado"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lost.load(Relaxed), 1, "on_lost uma vez, pelo watchdog");
+        assert!(
+            !persist_state.lock().unwrap().released,
+            "gate fechou antes de o persist bloquear completar"
+        );
+        release_blocking_persist(&persist_state, &persist_cond);
+        // O concorrente só conquista a vaga depois disso — e o grant
+        // renovado vencido nunca reabre o gate do dono.
+        let outcome = competitor.join().unwrap();
+        assert!(matches!(
+            outcome,
+            AdmissionOutcome::Decision(AdmissionDecision::Granted(_))
+        ));
+        assert_eq!(
+            authority.occupied(deadline_now),
+            4,
+            "três titulares preservados até expires-1 e a vaga do dono liberada ao concorrente"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!gate.load(Relaxed), "grant vencido não reabre a mídia");
+        assert_eq!(lost.load(Relaxed), 1, "perda sinalizada exatamente uma vez");
+        // Sucessora no mesmo lease admite fresca e só então reabre:
+        // o relógio avança além da expiração original dos titulares
+        // preparatórios (o concorrente, admitido em expires-1, segue
+        // contando) para a vaga da sucessora existir.
+        *fake_now.lock().unwrap() = first.expires_at + 5;
+        let successor = expect_granted(lease.admit_self("dono-captura", TransmitterSource::Screen));
+        assert!(successor.revision > first.revision);
+        assert!(gate.load(Relaxed));
+        lease.release();
+        assert!(!gate.load(Relaxed));
+    }
+
+    #[test]
+    fn owner_lease_release_racing_acquire_frees_the_fresh_grant() {
+        // Corrida no ponto de aquisição do renovador (tentativa em
+        // retry atrás da quarentena): ao liberar o relógio, o
+        // renovador desenha a concessão fresca e trava no persist;
+        // o release fecha a mídia primeiro e, ao completar, a
+        // concessão fresca já foi liberada por quem a desenhou —
+        // nenhuma vaga abandonada, sucessor intacto.
+        let seeded = vec![AdmissionGrantRecord {
+            grant: admission_grant(
+                "identidade-anterior",
+                "attempt-anterior",
+                "dono-epoch-anterior",
+                1,
+                NOW + 1000,
+            ),
+            sources: vec![TransmitterSource::Screen],
+        }];
+        let (authority, lease, gate, fake_now, persist_state, persist_cond) =
+            lease_with_blocking_persist(seeded, 0, 90, 120, NOW);
+        let (lost_tx, lost_rx) = std::sync::mpsc::channel::<()>();
+        lease.set_on_lost(Arc::new(move || {
+            let _ = lost_tx.send(());
+        }));
+        assert_eq!(
+            lease.admit_self_retry("dono-captura", TransmitterSource::Screen),
+            AdmissionDecision::Waiting,
+            "quarentena do epoch anterior recusa a aquisição"
+        );
+        assert!(!gate.load(Relaxed));
+
+        arm_blocking_persist(&persist_state);
+        *fake_now.lock().unwrap() = NOW + 1000 + 121;
+        wait_persist_entered(&persist_state);
+
+        let lease2 = lease.clone();
+        let releaser = std::thread::spawn(move || lease2.release());
+        lost_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release fecha a mídia antes de liberar a vaga");
+        assert!(!gate.load(Relaxed));
+        release_blocking_persist(&persist_state, &persist_cond);
+        releaser.join().unwrap();
+
+        assert!(!gate.load(Relaxed));
+        assert_eq!(
+            authority.occupied(NOW + 1000 + 121),
+            0,
+            "concessão fresca liberada, não abandonada no árbitro"
+        );
+        assert!(persist_state.lock().unwrap().records.is_empty());
+
+        let successor = expect_granted(lease.admit_self("dono-captura", TransmitterSource::Screen));
+        assert!(gate.load(Relaxed));
+        assert_eq!(authority.occupied(NOW + 1000 + 121), 1);
+        lease.release();
+        assert!(!gate.load(Relaxed));
+        assert_eq!(authority.occupied(NOW + 1000 + 121), 0);
+        let _ = successor;
+    }
+
+    #[test]
+    fn owner_lease_release_racing_admit_frees_drawn_grant_and_keeps_gate_closed() {
+        // Corrida no ponto de aquisição do chamador: admit_self
+        // desenha a concessão e trava no persist; o release (outra
+        // thread) roda por completo primeiro — gate fechado,
+        // callback disparado — e o admit, ao publicar, encontra a
+        // geração invalidada: libera a concessão exata que desenhou,
+        // responde recusa e não ressuscita o lease.
+        let (authority, lease, gate, _fake_now, persist_state, persist_cond) =
+            lease_with_blocking_persist(Vec::new(), 0, 90, 120, NOW);
+        let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lost_cb = lost.clone();
+        lease.set_on_lost(Arc::new(move || {
+            lost_cb.fetch_add(1, Relaxed);
+        }));
+        arm_blocking_persist(&persist_state);
+        let lease2 = lease.clone();
+        let admitted = std::thread::spawn(move || {
+            lease2.admit_self("dono-captura", TransmitterSource::Screen)
+        });
+        wait_persist_entered(&persist_state);
+
+        lease.release();
+        assert_eq!(
+            lost.load(Relaxed),
+            1,
+            "callback do release disparou primeiro"
+        );
+        assert!(!gate.load(Relaxed));
+        release_blocking_persist(&persist_state, &persist_cond);
+        let decision = admitted.join().unwrap();
+        assert_eq!(
+            decision,
+            AdmissionDecision::Waiting,
+            "admit vencido pelo release não ressuscita o lease"
+        );
+        assert!(!gate.load(Relaxed));
+        assert_eq!(
+            authority.occupied(NOW),
+            0,
+            "nenhuma vaga retida pelo admit vencido"
+        );
+        assert!(persist_state.lock().unwrap().records.is_empty());
+
+        let successor = expect_granted(lease.admit_self("dono-captura", TransmitterSource::Screen));
+        assert!(gate.load(Relaxed));
+        assert_eq!(authority.occupied(NOW), 1);
+        lease.release();
+        assert!(!gate.load(Relaxed));
+        assert_eq!(authority.occupied(NOW), 0);
+        let _ = successor;
+    }
+
+    #[test]
+    fn owner_lease_without_renewer_never_opens_gate_or_holds_slot() {
+        // Renewer cannot start (no reachable self-reference stands in
+        // for a refused spawn): the gate never publishes open, the
+        // arbiter grant is released, and a later retry with the
+        // renewer available admits normally.
+        let cfg = OwnerAdmissionConfig {
+            signer: Some(new_signing_key()),
+            seeded: Vec::new(),
+            blocked_until: 0,
+            persist: None,
+            ttl_secs: 90,
+            clock_margin_secs: 120,
+        };
+        let authority = Arc::new(OwnerAdmission::new(
+            "sala-sem-renovador",
+            "dono-epoch-sem-renovador".into(),
+            cfg,
+            now_secs(),
+        ));
+        let gate = Arc::new(AtomicBool::new(false));
+        let lease = CaptureLease::start(authority.clone(), gate.clone());
+        *lease.self_weak.lock().unwrap() = None;
+        assert_eq!(
+            lease.admit_self("dono-captura", TransmitterSource::Screen),
+            AdmissionDecision::Waiting,
+            "sem renovador, a admissão é uma recusa explícita"
+        );
+        assert!(!gate.load(Relaxed), "gate nunca abre sem renovador");
+        assert_eq!(
+            authority.occupied(now_secs()),
+            0,
+            "nenhuma vaga retida sem renovador"
+        );
+        *lease.self_weak.lock().unwrap() = Some(Arc::downgrade(&lease));
+        assert!(matches!(
+            lease.admit_self("dono-captura", TransmitterSource::Screen),
+            AdmissionDecision::Granted(_)
+        ));
+        assert!(gate.load(Relaxed));
+        lease.release();
+        assert!(!gate.load(Relaxed));
+    }
+
+    #[test]
+    fn joiner_publisher_answers_only_on_demarcated_transmitter_topic() {
+        // Regressão (bloqueador 4): o publisher joiner usa só o seu
+        // tópico demarcado por origem — nunca o host do dono nem o
+        // legado v1 — então não oferece a mídia do joiner a quem pediu
+        // a do dono nem frustra o viewer legado com wait concorrente.
+        use simulated_broker::SimulatedBroker;
+        let broker = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-joiner".into(),
+            token: "token-joiner".into(),
+        };
+        assert_ne!(
+            topic_transmitter_host_v2(&room.token, 20_000, "identidade-joiner"),
+            topic_host_v2(&room.token, 20_000)
+        );
+        assert_ne!(
+            topic_transmitter_host_v2(&room.token, 20_000, "identidade-joiner"),
+            topic_host(&room.id)
+        );
+        let owner_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let owner_handler: Handler = {
+            let calls = owner_calls.clone();
+            Arc::new(move |_: &str| {
+                calls.fetch_add(1, Relaxed);
+                (200, "{}".into())
+            })
+        };
+        let owner = Relay::start_with_presence_admission(
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            &room,
+            PresenceKind::Online,
+            OwnerAdmissionConfig {
+                signer: Some(new_signing_key()),
+                seeded: Vec::new(),
+                blocked_until: 0,
+                persist: None,
+                ttl_secs: 90,
+                clock_margin_secs: 120,
+            },
+        )
+        .expect("publisher do dono");
+        assert!(matches!(
+            owner.admit_capture(),
+            AdmissionDecision::Granted(_)
+        ));
+        owner.set_handler(Some(owner_handler));
+        let joiner_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let joiner_handler: Handler = {
+            let calls = joiner_calls.clone();
+            Arc::new(move |_: &str| {
+                calls.fetch_add(1, Relaxed);
+                (200, "{}".into())
+            })
+        };
+        let joiner = Relay::start_joiner(
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            &room,
+            joiner_handler,
+            "identidade-joiner",
+        )
+        .expect("publisher joiner");
+        // Publicar só depois dos dois loops assinados no broker.
+        let connected = Instant::now() + Duration::from_secs(5);
+        while !owner.connected.lock().unwrap().iter().all(|c| *c)
+            || !joiner.connected.lock().unwrap().iter().all(|c| *c)
+        {
+            assert!(Instant::now() < connected, "publishers conectados");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let key = key_for(&room.token);
+        let day = utc_day(now_secs());
+        let offer = |vid: &str, topic: &str, v2: bool| {
+            let env = Envelope {
+                v: vid.to_string(),
+                ts: now_secs(),
+                body: serde_json::json!({ "sdp": "oferta-sintetica" }),
+            };
+            let plain = serde_json::to_vec(&env).unwrap();
+            let payload = if v2 {
+                seal_aad(&key, topic.as_bytes(), &plain)
+            } else {
+                seal(&key, &plain)
+            };
+            broker.publish(topic, &payload, false);
+        };
+        offer("donoa1", &topic_host_v2(&room.token, day), true);
+        offer("donob2", &topic_host(&room.id), false);
+        offer(
+            "joinera3",
+            &topic_transmitter_host_v2(&room.token, day, "identidade-joiner"),
+            true,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(owner_calls.load(Relaxed) == 2 && joiner_calls.load(Relaxed) == 1) {
+            assert!(
+                Instant::now() < deadline,
+                "dono {} (esperado 2), joiner {} (esperado 1)",
+                owner_calls.load(Relaxed),
+                joiner_calls.load(Relaxed)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            owner_calls.load(Relaxed),
+            2,
+            "dono responde v2 + legado, nada do joiner"
+        );
+        assert_eq!(
+            joiner_calls.load(Relaxed),
+            1,
+            "joiner responde só no seu tópico"
+        );
+        drop(joiner);
+        drop(owner);
+    }
+
+    #[test]
+    fn client_deadline_ignores_forged_window_and_duplicate_emissions() {
+        // Regressão (bloqueador 5): cada emissão nova correlação por
+        // nonce + janela monotônica do solicitante, e o deadline
+        // monotônico âncora na duração ASSINADA (expires-issued)
+        // menos 2 s na primeira recepção da revisão — duplicada,
+        // reordenada ou com relógio atrasado nunca estende.
+        use simulated_broker::SimulatedBroker;
+        let broker = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-janela".into(),
+            token: "token-janela".into(),
+        };
+        let owner_key = new_signing_key();
+        let owner_pub = pubkey_hex(&owner_key);
+        let store: Arc<Mutex<Vec<AdmissionGrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let cfg = OwnerAdmissionConfig {
+            signer: Some(owner_key.clone()),
+            seeded: Vec::new(),
+            blocked_until: 0,
+            persist: Some(snapshot_persist(store)),
+            ttl_secs: 90,
+            clock_margin_secs: 120,
+        };
+        let relay = Relay::start_with_presence_admission(
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            &room,
+            PresenceKind::Online,
+            cfg,
+        )
+        .expect("publisher do dono");
+        let (client, _identity, _granted, _lost) = transmitter_client(&broker, &room, &owner_pub);
+        let granted = wait_transmitter(&client, Duration::from_secs(5), "concessão", |s| {
+            matches!(s, TransmitterState::Granted(_))
+        });
+        let grant = match granted {
+            TransmitterState::Granted(g) => g,
+            other => panic!("esperava concessão, obtido: {other:?}"),
+        };
+        let deadline1 = client.shared.deadline.lock().unwrap().clone();
+        let (attempt1, revision1, stop1, _) = deadline1.expect("deadline ancorado");
+        assert_eq!(attempt1, grant.attempt);
+        assert_eq!(revision1, grant.revision);
+        let claim = client.shared.claim.lock().unwrap().clone();
+        let topic = topic_viewer_v2(&room.token, utc_day(now_secs()), &claim);
+        let key = key_for(&room.token);
+        let publish_res = |res: serde_json::Value| {
+            let resp = serde_json::json!({ "ts": now_secs(), "status": 200, "res": res });
+            broker.publish(
+                &topic,
+                &seal_aad(&key, topic.as_bytes(), resp.to_string().as_bytes()),
+                false,
+            );
+        };
+        // Emissão forjada com revisão maior mas janela/nonce alheios:
+        // assinatura do dono válida, correlação inválida — recusada.
+        let forged = AdmissionGrant {
+            revision: grant.revision + 50,
+            expires_at: now_secs().saturating_add(90),
+            ..grant.clone()
+        };
+        publish_res(serde_json::json!({
+            "adm": "grant", "grant": grant_json(&forged),
+            "sig": sign_grant(&owner_key, &room.id, &forged),
+            "esig": sign_hex(&owner_key, &emission_signing_message(&room.id, &forged, forged.expires_at - 90, "nonce-alheio", 999_999)),
+            "issued_at": forged.expires_at - 90, "nonce": "nonce-alheio", "window": 999_999,
+        }));
+        std::thread::sleep(Duration::from_millis(500));
+        let after_forged = client.shared.deadline.lock().unwrap().clone();
+        assert_eq!(
+            after_forged.map(|d| (d.0, d.1, d.2)),
+            Some((attempt1.clone(), revision1, stop1)),
+            "janela alheia não move o deadline"
+        );
+        // Duplicada exata da emissão real gravada no broker: mesmo
+        // resultado — o deadline nunca re-ancora na duplicada.
+        let recorded = broker
+            .recorded()
+            .into_iter()
+            .rfind(|r| r.topic == topic)
+            .expect("emissão real gravada")
+            .payload;
+        broker.publish(&topic, &recorded, false);
+        std::thread::sleep(Duration::from_millis(500));
+        let deadline2 = client.shared.deadline.lock().unwrap().clone();
+        assert_eq!(
+            deadline2.as_ref().map(|d| d.2),
+            Some(stop1),
+            "duplicada não estende o deadline"
+        );
+        assert_eq!(deadline2.as_ref().map(|d| d.1), Some(revision1));
+        drop(client);
+        drop(relay);
+    }
+
+    fn client_shared_for_deadline_tests(
+        attempt: &str,
+        granted: Arc<std::sync::atomic::AtomicUsize>,
+        lost: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<ClientShared> {
+        let identity_key = Arc::new(new_signing_key());
+        let identity = pubkey_hex(&identity_key);
+        let gate = Arc::new(Mutex::new(AdmissionGate::new()));
+        gate.lock().unwrap().begin_attempt(attempt);
+        Arc::new(ClientShared {
+            brokers: Vec::new(),
+            room: Room {
+                id: "sala-prazo-deterministico".into(),
+                token: "token-prazo-deterministico".into(),
+            },
+            room_key: key_for("token-prazo-deterministico"),
+            owner_pubhex: pubkey_hex(&new_signing_key()),
+            identity_key,
+            identity,
+            on_granted: Arc::new(move || {
+                granted.fetch_add(1, Relaxed);
+            }),
+            on_lost: Arc::new(move || {
+                lost.fetch_add(1, Relaxed);
+            }),
+            request_retry: Duration::from_millis(250),
+            stop: Arc::new(AtomicBool::new(false)),
+            attempt: Mutex::new(attempt.to_string()),
+            claim: Mutex::new("claim-deterministico".into()),
+            gate,
+            media_gate: Arc::new(AtomicBool::new(false)),
+            deadline: Mutex::new(None),
+            sources: Mutex::new(vec![TransmitterSource::Screen]),
+            state: Mutex::new(TransmitterState::Waiting),
+            last_grant: Mutex::new(None),
+            window_seq: Mutex::new(0),
+            outstanding: Mutex::new(VecDeque::new()),
+            accepted_window: Mutex::new(0),
+            transition_lock: Mutex::new(()),
+        })
+    }
+
+    #[test]
+    fn manager_late_granted_captured_before_watchdog_revocation_never_reopens_media() {
+        // Achado (1), determinístico: o manager deriva Granted(A1)
+        // antes de T; o watchdog revoga e rotaciona depois de T; na
+        // retomada, aplicar o Granted capturado não pode reabrir a
+        // mídia com deadline=None na tentativa nova.
+        let granted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared = client_shared_for_deadline_tests("attempt-a1", granted, lost.clone());
+        let grant = AdmissionGrant {
+            identity: shared.identity.clone(),
+            attempt: "attempt-a1".into(),
+            authority: "dono-epoch-prazo".into(),
+            revision: 3,
+            expires_at: NOW + 90,
+        };
+        shared.gate.lock().unwrap().note_grant_authenticated(&grant);
+        let stop_at = Instant::now() + Duration::from_secs(60);
+        let renew_at = Instant::now() + Duration::from_secs(30);
+        *shared.deadline.lock().unwrap() = Some((grant.attempt.clone(), 3, stop_at, renew_at));
+        let derivation = shared.derive_and_apply(true);
+        assert!(matches!(
+            derivation.state,
+            TransmitterState::Granted(ref g) if g.attempt == "attempt-a1"
+        ));
+        assert!(matches!(
+            derivation.transition,
+            Some(StateTransition::Gained)
+        ));
+        assert!(shared.media_gate.load(Relaxed), "mídia aberta antes de T");
+        let captured = derivation.state.clone();
+        // T passa e o watchdog vence a corrida: revoga e rotaciona.
+        *shared.deadline.lock().unwrap() = Some((
+            grant.attempt.clone(),
+            3,
+            Instant::now() - Duration::from_secs(1),
+            renew_at,
+        ));
+        shared.enforce_conservative_deadline();
+        assert_eq!(lost.load(Relaxed), 1, "perda sinalizada pelo watchdog");
+        assert!(!shared.media_gate.load(Relaxed));
+        assert!(shared.deadline.lock().unwrap().is_none());
+        let rotated_attempt = shared.attempt.lock().unwrap().clone();
+        assert_ne!(rotated_attempt, "attempt-a1");
+        // O manager retoma e aplica o Granted capturado antes de T.
+        let (effective, transition) = shared.apply_derived_state(captured);
+        assert!(matches!(effective, TransmitterState::Waiting));
+        assert!(
+            transition.is_none(),
+            "nenhuma transição na aplicação tardia"
+        );
+        assert!(!shared.media_gate.load(Relaxed), "mídia não reabre");
+        assert!(matches!(
+            *shared.state.lock().unwrap(),
+            TransmitterState::Waiting
+        ));
+        assert_eq!(*shared.attempt.lock().unwrap(), rotated_attempt);
+        assert!(shared.deadline.lock().unwrap().is_none());
+        let after = shared.derive_and_apply(true);
+        assert!(matches!(after.state, TransmitterState::Waiting));
+        assert!(after.transition.is_none());
+        assert!(!shared.media_gate.load(Relaxed));
+    }
+
+    #[test]
+    fn signed_deny_and_watchdog_lose_grant_once_in_either_order() {
+        // Achado R2 (5): deny assinado e watchdog de deadline são o
+        // MESMO bloco de transição — revalidam tentativa/revisão
+        // sob `transition_lock` e disparam `on_lost` uma única vez.
+        // Ordem A (deny → watchdog): o deny vence, o watchdog
+        // seguinte não encontra deadline nem redespara; a
+        // sucessora concedida depois segue intacta.
+        // Ordem B (watchdog → deny): o watchdog vence e rotaciona;
+        // o deny atrasado da tentativa antiga é stale no bloco e
+        // preserva a tentativa sucessora já concedida.
+        fn granted_pair(shared: &ClientShared, attempt: &str, revision: u64) -> AdmissionGrant {
+            let grant = AdmissionGrant {
+                identity: shared.identity.clone(),
+                attempt: attempt.to_string(),
+                authority: "dono-epoch-prazo".into(),
+                revision,
+                expires_at: NOW + 90,
+            };
+            shared.gate.lock().unwrap().note_grant_authenticated(&grant);
+            *shared.deadline.lock().unwrap() = Some((
+                grant.attempt.clone(),
+                revision,
+                Instant::now() + Duration::from_secs(30),
+                Instant::now() + Duration::from_secs(15),
+            ));
+            let derivation = shared.derive_and_apply(true);
+            assert!(matches!(derivation.state, TransmitterState::Granted(_)));
+            assert!(shared.media_gate.load(Relaxed));
+            grant
+        }
+        // Ordem A: deny primeiro (revisão errada não derruba).
+        let lost_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared_a = client_shared_for_deadline_tests(
+            "attempt-a1",
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            lost_a.clone(),
+        );
+        let grant_a = granted_pair(&shared_a, "attempt-a1", 3);
+        assert!(
+            !shared_a.apply_signed_deny("attempt-a1", 99),
+            "revisão divergente é stale"
+        );
+        assert_eq!(lost_a.load(Relaxed), 0);
+        assert_eq!(*shared_a.attempt.lock().unwrap(), "attempt-a1");
+        assert!(shared_a.media_gate.load(Relaxed));
+        assert!(shared_a.apply_signed_deny("attempt-a1", grant_a.revision));
+        assert_eq!(lost_a.load(Relaxed), 1, "deny vencedor sinaliza uma vez");
+        assert!(!shared_a.media_gate.load(Relaxed));
+        assert!(shared_a.deadline.lock().unwrap().is_none());
+        let successor_a = shared_a.attempt.lock().unwrap().clone();
+        assert_ne!(successor_a, "attempt-a1");
+        shared_a.enforce_conservative_deadline();
+        assert_eq!(
+            lost_a.load(Relaxed),
+            1,
+            "watchdog depois do deny não redespara"
+        );
+        assert_eq!(*shared_a.attempt.lock().unwrap(), successor_a);
+        let grant_succ_a = granted_pair(&shared_a, &successor_a, 1);
+        assert!(
+            shared_a.media_gate.load(Relaxed),
+            "sucessora concede intacta"
+        );
+        assert!(matches!(
+            *shared_a.state.lock().unwrap(),
+            TransmitterState::Granted(ref g) if *g == grant_succ_a
+        ));
+        // Ordem B: watchdog primeiro, deny atrasado depois.
+        let lost_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared_b = client_shared_for_deadline_tests(
+            "attempt-a1",
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            lost_b.clone(),
+        );
+        let grant_b = granted_pair(&shared_b, "attempt-a1", 3);
+        *shared_b.deadline.lock().unwrap() = Some((
+            grant_b.attempt.clone(),
+            3,
+            Instant::now() - Duration::from_secs(1),
+            Instant::now(),
+        ));
+        shared_b.enforce_conservative_deadline();
+        assert_eq!(
+            lost_b.load(Relaxed),
+            1,
+            "watchdog vencedor sinaliza uma vez"
+        );
+        assert!(!shared_b.media_gate.load(Relaxed));
+        let successor_b = shared_b.attempt.lock().unwrap().clone();
+        assert_ne!(successor_b, "attempt-a1");
+        let grant_succ_b = granted_pair(&shared_b, &successor_b, 1);
+        assert!(shared_b.media_gate.load(Relaxed));
+        assert!(
+            !shared_b.apply_signed_deny("attempt-a1", grant_b.revision),
+            "deny da tentativa rotacionada é stale no bloco"
+        );
+        assert_eq!(
+            lost_b.load(Relaxed),
+            1,
+            "deny atrasado não redespara on_lost"
+        );
+        assert_eq!(
+            *shared_b.attempt.lock().unwrap(),
+            successor_b,
+            "deny atrasado preserva a tentativa sucessora"
+        );
+        assert!(
+            shared_b.media_gate.load(Relaxed),
+            "mídia da sucessora intacta"
+        );
+        assert!(matches!(
+            *shared_b.state.lock().unwrap(),
+            TransmitterState::Granted(ref g) if *g == grant_succ_b
+        ));
+    }
+
+    #[test]
+    fn production_derivation_uses_only_monotonic_deadline_under_divergent_clock() {
+        // Achado (4): emissão do dono em NOW, expires_at=NOW+90. Um
+        // cliente +91s veria o relógio de parede já vencido na
+        // emissão; um cliente +50s derrubaria a concessão aos 40s
+        // reais, antes da renovação monotônica em 45s. O caminho de
+        // produção usa só o prazo monotônico autenticado; o seam
+        // sintético `decision(now)` mantém as asserções de parede.
+        let granted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared = client_shared_for_deadline_tests("attempt-a1", granted, lost);
+        let expires_at = NOW + 90;
+        let grant = AdmissionGrant {
+            identity: shared.identity.clone(),
+            attempt: "attempt-a1".into(),
+            authority: "dono-epoch-prazo".into(),
+            revision: 3,
+            expires_at,
+        };
+        shared.gate.lock().unwrap().note_grant_authenticated(&grant);
+        let stop_at = Instant::now() + Duration::from_secs(88);
+        let renew_at = Instant::now() + Duration::from_secs(45);
+        *shared.deadline.lock().unwrap() = Some((grant.attempt.clone(), 3, stop_at, renew_at));
+        assert_eq!(
+            shared.gate.lock().unwrap().decision(expires_at + 1),
+            AdmissionDecision::Waiting,
+            "seam sintético: parede vencida (cliente +91s) aguarda"
+        );
+        let derivation = shared.derive_and_apply(true);
+        assert!(matches!(derivation.state, TransmitterState::Granted(_)));
+        assert!(matches!(
+            derivation.transition,
+            Some(StateTransition::Gained)
+        ));
+        assert!(!derivation.renew_due, "renovação monotônica só em +45s");
+        assert!(shared.media_gate.load(Relaxed));
+        // Aos 40s reais o cliente +50s já passou expires_at na parede,
+        // mas a renovação em 45s ainda não venceu: segue concedido.
+        let again = shared.derive_and_apply(true);
+        assert!(matches!(again.state, TransmitterState::Granted(_)));
+        assert!(again.transition.is_none());
+        assert!(!again.renew_due);
+        assert!(shared.media_gate.load(Relaxed));
+        // Só o stop_at monotônico derruba — e rotaciona na mesma seção.
+        *shared.deadline.lock().unwrap() = Some((
+            grant.attempt.clone(),
+            3,
+            Instant::now() - Duration::from_secs(1),
+            renew_at,
+        ));
+        let expired = shared.derive_and_apply(true);
+        assert!(matches!(expired.state, TransmitterState::Waiting));
+        assert!(matches!(expired.transition, Some(StateTransition::Lost)));
+        assert!(!shared.media_gate.load(Relaxed));
+        assert!(shared.deadline.lock().unwrap().is_none());
+        assert_ne!(*shared.attempt.lock().unwrap(), "attempt-a1");
+    }
+
+    #[test]
+    fn client_deadline_watchdog_fails_close_exactly_once_without_broker_io() {
+        // The anchored deadline is applied independently of broker
+        // I/O: with no brokers at all (nothing to block on), passing
+        // `stop_at` flips the shared media gate shut, rotates the
+        // attempt and fires `on_lost` exactly once — the manager and
+        // the watchdog race through the same state lock, so only the
+        // winner of the Granted edge ever signals the loss.
+        let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lost_cb = lost.clone();
+        let client = TransmitterClient::start(TransmitterClientConfig {
+            brokers: Vec::new(),
+            room: Room {
+                id: "sala-prazo".into(),
+                token: "token-prazo".into(),
+            },
+            owner_pubhex: pubkey_hex(&new_signing_key()),
+            identity_key: Arc::new(new_signing_key()),
+            sources: vec![TransmitterSource::Screen],
+            on_granted: Arc::new(|| {}),
+            on_lost: Arc::new(move || {
+                lost_cb.fetch_add(1, Relaxed);
+            }),
+            request_retry: Duration::from_millis(250),
+        });
+        let grant = AdmissionGrant {
+            identity: client.identity().to_string(),
+            attempt: client.shared.attempt.lock().unwrap().clone(),
+            authority: "dono-epoch-prazo".into(),
+            revision: 7,
+            expires_at: now_secs() + 90,
+        };
+        *client.shared.state.lock().unwrap() = TransmitterState::Granted(grant.clone());
+        client.media_gate_handle().store(true, Relaxed);
+        *client.shared.deadline.lock().unwrap() = Some((
+            grant.attempt.clone(),
+            grant.revision,
+            Instant::now() + Duration::from_millis(50),
+            Instant::now() + Duration::from_secs(30),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lost.load(Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "perda no prazo");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(lost.load(Relaxed), 1, "perda sinalizada uma única vez");
+        assert!(
+            !client.media_gate_handle().load(Relaxed),
+            "gate do cliente fechado no deadline"
+        );
+        assert!(!matches!(client.state(), TransmitterState::Granted(_)));
+        drop(client);
+    }
+
+    #[test]
+    fn restarted_owner_quarantines_previous_epoch_grants_under_partition() {
+        use simulated_broker::SimulatedBroker;
+        let broker = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-reinicio".into(),
+            token: "token-reinicio".into(),
+        };
+        let owner_key = new_signing_key();
+        let owner_pub = pubkey_hex(&owner_key);
+        let store: Arc<Mutex<Vec<AdmissionGrantRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let first_cfg = || OwnerAdmissionConfig {
+            signer: Some(owner_key.clone()),
+            seeded: Vec::new(),
+            blocked_until: 0,
+            persist: Some(snapshot_persist(store.clone())),
+            ttl_secs: 3,
+            clock_margin_secs: 1,
+        };
+        let relay1 = Relay::start_with_presence_admission(
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            &room,
+            PresenceKind::Online,
+            first_cfg(),
+        )
+        .expect("publisher do dono (epoch 1)");
+        let (client_a, _id_a, _g_a, _l_a) = transmitter_client(&broker, &room, &owner_pub);
+        wait_transmitter(
+            &client_a,
+            Duration::from_secs(5),
+            "concessão inicial",
+            |s| matches!(s, TransmitterState::Granted(_)),
+        );
+        assert!(
+            !store.lock().unwrap().is_empty(),
+            "concessão persistida antes da emissão"
+        );
+        drop(relay1); // dono reinicia; partição até o novo publisher subir
+        let seeded = store.lock().unwrap().clone();
+        let mut second_cfg = first_cfg();
+        second_cfg.seeded = seeded;
+        let relay2 = Relay::start_with_presence_admission(
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            &room,
+            PresenceKind::Online,
+            second_cfg,
+        )
+        .expect("publisher do dono (epoch 2)");
+        let blocked_until = relay2.admission().expect("autoridade").blocked_until();
+        let (client_e, _id_e, _g_e, _l_e) = transmitter_client(&broker, &room, &owner_pub);
+        // Durante a quarentena nenhuma concessão nova é emitida; depois
+        // dela, a quinta identidade conclui a admissão no epoch novo.
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            match client_e.state() {
+                TransmitterState::Granted(_) => {
+                    assert!(
+                        now_secs() >= blocked_until,
+                        "concessão não sai durante a quarentena"
+                    );
+                    break;
+                }
+                _ => assert!(Instant::now() < deadline, "admissão pós-quarentena"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let occupied = relay2.admission().expect("autoridade").occupied(now_secs());
+        assert!(
+            occupied <= MAX_TRANSMITTER_SLOTS,
+            "teto respeitado: {occupied}"
+        );
+        drop(client_e);
+        drop(client_a);
+        drop(relay2);
     }
 }

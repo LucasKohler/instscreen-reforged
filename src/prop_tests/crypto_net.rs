@@ -1,22 +1,24 @@
-//! Property tests for crypto, signaling, WebRTC, STUN, viewer, relay, and voice host bug fixes.
+//! Property tests for crypto, signaling, WebRTC, STUN, viewer, and relay bug fixes.
 
 use proptest::prelude::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Instant;
 
+use crate::media::encoder::{EncoderKind, Layer};
 use crate::relay::{
-    self, Cipher, RelayConfig, mqtt_connect, mqtt_next, mqtt_parse_publish, mqtt_publish,
-    mqtt_subscribe, new_viewer_id, topic_tag_v2, utc_day,
+    Cipher, RelayConfig, mqtt_connect, mqtt_next, mqtt_parse_publish, mqtt_publish, mqtt_subscribe,
+    new_viewer_id, topic_tag_v2, utc_day,
 };
-use crate::rtc::{self, Hub, admission, has_name, shed_video_frame, target_kbps};
-use crate::session::{Room, next_encoder_bitrate};
+use crate::rtc::{
+    self, Hub, LayerRates, admission, choose_layer, has_name, peer_stats_shows_recent_feedback,
+    shed_video_frame, target_kbps, upload_budget_kbps,
+};
+use crate::session::{
+    Room, TitularIdentity, TitularInfo, next_encoder_bitrate, titular_applied_kbps,
+    titular_current_after_change,
+};
 use crate::stun;
 use crate::viewer::{
     End, Link, Phase, RetryStep, end_phase, parse_link, sdp_has_ipv6, step_watch_retry,
-};
-use crate::voice_host::{
-    self, BYE, CHALLENGE, Forwarder, HEADER, HELLO, JOIN, PING, RouteAction, VERSION, VERSION_V1,
-    VOICE, code_with_url, open_packet, open_packet_into, seal_packet, seal_packet_into,
 };
 
 fn build_stun_xor_mapped(txid: [u8; 12], addr: SocketAddr, extra_attr: &[u8]) -> Vec<u8> {
@@ -282,167 +284,123 @@ proptest! {
     }
 
     // -------------------------------------------------------------------------
-    // Commits 19226c7, 548cf23: Voice SFU v2 header AAD tamper rejection + v1 fallback
+    // 1.3: rtc budget/target/admission -- 70% of known upload, summed
+    // layer rates, no equal division (contract changed from 73fa3d2).
     // -------------------------------------------------------------------------
     #[test]
-    fn prop_voice_packet_v2_aad_and_v1_compat(
-        key in any::<[u8; 32]>(),
-        kind in any::<u8>(),
-        room in any::<[u8; 16]>(),
-        plain in prop::collection::vec(any::<u8>(), 0..400),
-        tamper_pos in 0usize..HEADER,
-        tamper_mask in 1u8..=255u8,
-    ) {
-        let cipher = Cipher::new(&key);
-        let pkt = seal_packet(&cipher, kind, &room, &plain);
-        prop_assert_eq!(pkt[0], VERSION);
-        prop_assert_eq!(pkt[1], kind);
-        prop_assert_eq!(&pkt[2..HEADER], &room[..]);
-        prop_assert_eq!(open_packet(&cipher, &pkt), Some(plain.clone()));
-
-        // Zero-alloc variant matches allocating variant.
-        let mut buf = vec![0xAA; 17];
-        seal_packet_into(&cipher, kind, &room, &plain, &mut buf);
-        let mut opened = vec![0xBB; 9];
-        prop_assert!(open_packet_into(&cipher, &buf, &mut opened));
-        prop_assert_eq!(&opened, &plain);
-
-        // Mutating ANY byte in the 18-byte header (version, kind, or room) must fail!
-        let mut bad = pkt.clone();
-        bad[tamper_pos] ^= tamper_mask;
-        prop_assert_eq!(open_packet(&cipher, &bad), None);
-        let mut bad_out = vec![0xCC; 12];
-        prop_assert!(!open_packet_into(&cipher, &bad, &mut bad_out));
-        prop_assert!(bad_out.is_empty());
-
-        // Legacy v1 packet still opens cleanly.
-        let mut v1 = Vec::with_capacity(HEADER + plain.len() + 28);
-        v1.push(VERSION_V1);
-        v1.push(kind);
-        v1.extend_from_slice(&room);
-        v1.extend(cipher.seal(&plain));
-        prop_assert_eq!(open_packet(&cipher, &v1), Some(plain.clone()));
-        prop_assert!(open_packet_into(&cipher, &v1, &mut bad_out));
-        prop_assert_eq!(&bad_out, &plain);
-    }
-
-    // -------------------------------------------------------------------------
-    // Commits 73fa3d2, 548cf23, 33404fc: Forwarder channel-scoped routing, remove & rejoin flags
-    // -------------------------------------------------------------------------
-    #[test]
-    fn prop_forwarder_channel_routing_and_moderation_rejoin(
-        room in any::<[u8; 16]>(),
-        vc_a in prop::option::of(0u32..4),
-        vc_b in prop::option::of(0u32..4),
-        vc_c in prop::option::of(0u32..4),
-        banned_a in any::<bool>(),
-        smuted_a in any::<bool>(),
-    ) {
-        let mut fwd = Forwarder::new(room);
-        let t0 = Instant::now();
-        let a: SocketAddr = "10.0.0.1:1001".parse().unwrap();
-        let b: SocketAddr = "10.0.0.2:1002".parse().unwrap();
-        let c: SocketAddr = "10.0.0.3:1003".parse().unwrap();
-
-        let join_addr = |fwd: &mut Forwarder, addr: SocketAddr| {
-            let mut probe = voice_host::header(HELLO, &room);
-            probe.extend_from_slice(&[0u8; 16]);
-            let resp = fwd.route(t0, addr, &probe);
-            assert_eq!(resp.len(), 1);
-            assert_eq!(resp[0].1[1], CHALLENGE);
-            let mut join = voice_host::header(JOIN, &room);
-            join.extend_from_slice(&resp[0].1[HEADER..]);
-            fwd.route(t0, addr, &join);
-        };
-
-        join_addr(&mut fwd, a);
-        join_addr(&mut fwd, b);
-        join_addr(&mut fwd, c);
-        fwd.set_vc(a, vc_a);
-        fwd.set_vc(b, vc_b);
-        fwd.set_vc(c, vc_c);
-
-        // VOICE routes only to peers in the exact same voice channel, never back to sender, never to text-only.
-        let mut vpkt = voice_host::header(VOICE, &room);
-        vpkt.extend_from_slice(&[1u8; 20]);
-        let mut addrs = Vec::new();
-        let mut reply = Vec::new();
-        let (action, still_member) = fwd.route_into(t0, a, &vpkt, &mut addrs, &mut reply);
-        prop_assert!(still_member);
-        prop_assert!(!addrs.contains(&a));
-        match vc_a {
-            None => {
-                prop_assert!(matches!(action, RouteAction::None));
-                prop_assert!(addrs.is_empty());
-            }
-            Some(ch) => {
-                prop_assert_eq!(addrs.contains(&b), vc_b == Some(ch));
-                prop_assert_eq!(addrs.contains(&c), vc_c == Some(ch));
-            }
-        }
-
-        // HELLO broadcasts to all other joined members regardless of vc.
-        let mut hpkt = voice_host::header(HELLO, &room);
-        hpkt.extend_from_slice(&[2u8; 20]);
-        let _ = fwd.route_into(t0, a, &hpkt, &mut addrs, &mut reply);
-        prop_assert!(!addrs.contains(&a));
-        prop_assert!(addrs.contains(&b) && addrs.contains(&c));
-
-        // Rejoin after remove/expire restores uid/banned/smuted via set_uid + sync_moderation (548cf23).
-        fwd.remove(a);
-        prop_assert!(!fwd.members().contains(&a));
-        join_addr(&mut fwd, a);
-        fwd.set_uid(a, "uid-a".into(), banned_a, smuted_a);
-        prop_assert_eq!(fwd.member_flags(a), Some((Some("uid-a"), banned_a, smuted_a)));
-        let new_banned = if !banned_a { vec!["uid-a".into()] } else { vec![] };
-        let new_smute = if !smuted_a { vec!["uid-a".into()] } else { vec![] };
-        fwd.sync_moderation(&new_banned, &new_smute);
-        prop_assert_eq!(fwd.member_flags(a), Some((Some("uid-a"), !banned_a, !smuted_a)));
-
-        // PING always echoes to sender; BYE removes sender.
-        let ping = voice_host::header(PING, &room);
-        let (pa, _) = fwd.route_into(t0, b, &ping, &mut addrs, &mut reply);
-        prop_assert!(matches!(pa, RouteAction::ForwardSelf));
-        prop_assert_eq!(&addrs, &vec![b]);
-
-        let bye = voice_host::header(BYE, &room);
-        let (_, still) = fwd.route_into(t0, c, &bye, &mut addrs, &mut reply);
-        prop_assert!(!still);
-        prop_assert!(!fwd.members().contains(&c));
-    }
-
-    // -------------------------------------------------------------------------
-    // Commit 73fa3d2: rtc::target_kbps & admission overflow / low-preset floor / monotonicity
-    // -------------------------------------------------------------------------
-    #[test]
-    fn prop_rtc_target_kbps_and_admission_invariants(
-        preset in 100u32..=50_000,
-        bwes in prop::collection::vec(prop::option::of(1u32..=100_000), 0..10),
-        extra_bwe in 1u32..=100_000,
+    fn prop_rtc_budget_target_and_admission_invariants(
+        ceiling in 100u32..=50_000,
         upload in any::<u32>(),
-        n in 0usize..=20,
+        high in prop::option::of(1u32..=50_000),
+        low in prop::option::of(1u32..=50_000),
+        nominal_extra_high in 0u32..=50_000,
+        nominal_extra_low in 0u32..=50_000,
+        used in 0u64..=200_000,
+        extra_used in 0u64..=200_000,
+        active in 0usize..=20,
         max in 1usize..=20,
     ) {
-        let floor = (rtc::MIN_KBPS / 2).min(preset);
-        let t = target_kbps(preset, &bwes, upload, n);
-        prop_assert!(t >= floor);
-        prop_assert!(t <= preset);
-
-        // Adding another BWE constraint never increases target_kbps.
-        let mut bwes2 = bwes.clone();
-        bwes2.push(Some(extra_bwe));
-        prop_assert!(target_kbps(preset, &bwes2, upload, n) <= t);
-
-        // Increasing viewer count n never increases target_kbps (when n > 0).
-        if n > 0 {
-            prop_assert!(target_kbps(preset, &bwes, upload, n + 1) <= t);
+        // Budget: exact 70% floor in u64, 0 only when upload unknown;
+        // never panics/overflows even at upload == u32::MAX.
+        let budget = upload_budget_kbps(upload);
+        if upload == 0 {
+            prop_assert_eq!(budget, 0);
+        } else {
+            prop_assert_eq!(budget, u64::from(upload) * 7 / 10);
         }
 
-        // admission never panics/overflows even at upload == u32::MAX.
-        let adm = admission(n, max, upload);
-        let expected_full = n >= max
-            || (upload > 0 && (upload as u64 * 7 / 10 / (n as u64 + 1)) < rtc::MIN_KBPS as u64);
-        prop_assert_eq!(adm.is_some(), expected_full);
+        // Target: nominal ceiling capped by the TOTAL budget (no /n),
+        // floored at min(MIN_KBPS/2, ceiling); unknown upload = ceiling.
+        let floor = (rtc::MIN_KBPS / 2).min(ceiling);
+        let t = target_kbps(ceiling, upload);
+        prop_assert!(t >= floor);
+        prop_assert!(t <= ceiling.max(floor));
+        if upload == 0 {
+            prop_assert_eq!(t, ceiling);
+        } else if (budget as u32) >= ceiling {
+            prop_assert_eq!(t, ceiling);
+        }
+
+        // Admission choice: only layers that really exist; known upload
+        // fits within the exact remaining budget (High preferred) AND
+        // clears the nominal floor -- the remaining budget holds the
+        // smallest nominal layer (the existing nominal Low in dual/
+        // Low-only sessions), however far an effective applied rate
+        // has dipped below its nominal. Nominal rates share the
+        // effective layers' existence and sit at or above them
+        // (applied rates clamp to the nominal ceilings in production).
+        // Unknown upload takes Low when available, else the sole
+        // layer, with no nominal-floor rule.
+        let rates = LayerRates {
+            high_kbps: high,
+            low_kbps: low,
+        };
+        let nominal = LayerRates {
+            high_kbps: high.map(|h| h.saturating_add(nominal_extra_high)),
+            low_kbps: low.map(|l| l.saturating_add(nominal_extra_low)),
+        };
+        let remaining = budget.saturating_sub(used);
+        let smallest_nominal = [nominal.high_kbps, nominal.low_kbps]
+            .into_iter()
+            .flatten()
+            .min();
+        let floor_blocks =
+            smallest_nominal.is_some_and(|n| remaining < u64::from(n));
+        let choice = choose_layer(upload, used, rates, nominal);
+        match (upload, choice) {
+            (_, None) => {
+                if upload == 0 {
+                    prop_assert!(high.is_none() && low.is_none());
+                } else if !floor_blocks {
+                    // Refusal beyond the floor is exact: no available
+                    // effective layer fits the remaining budget.
+                    for rate in [high, low].into_iter().flatten() {
+                        prop_assert!(u64::from(rate) > remaining);
+                    }
+                }
+            }
+            (_, Some(layer)) => {
+                let rate = rates.kbps(layer);
+                prop_assert!(rate.is_some());
+                if upload == 0 {
+                    prop_assert_eq!(
+                        layer,
+                        if low.is_some() { Layer::Low } else { Layer::High }
+                    );
+                } else {
+                    prop_assert!(!floor_blocks);
+                    prop_assert!(used + u64::from(rate.unwrap()) <= budget);
+                    // High preference: Low is only chosen when High is
+                    // absent or does not fit the remaining budget.
+                    if layer == Layer::Low
+                        && let Some(h) = high
+                    {
+                        prop_assert!(u64::from(h) > remaining);
+                    }
+                }
+            }
+        }
+
+        // Monotonicity in accounted kbps: spending more never upgrades
+        // the choice (Low -> High) nor turns a refusal into admission.
+        let choice2 = choose_layer(upload, used.saturating_add(extra_used), rates, nominal);
+        if choice == Some(Layer::Low) {
+            prop_assert!(choice2 != Some(Layer::High));
+        }
+        if choice2 == Some(Layer::High) {
+            prop_assert_eq!(choice, Some(Layer::High));
+        }
+        if choice.is_none() && upload > 0 {
+            prop_assert_eq!(choice2, None);
+        }
+
+        // admission(): full-room gate first, budget refusal second.
+        let adm = admission(active, max, upload, used, rates, nominal);
+        if active >= max {
+            prop_assert!(adm.is_err());
+        } else {
+            prop_assert_eq!(adm.ok(), choice);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -476,23 +434,34 @@ proptest! {
     }
 
     // -------------------------------------------------------------------------
-    // Commit 33404fc: str0m SendQueue bufferbloat frame-shedding state machine
+    // Commit 33404fc: str0m SendQueue bufferbloat frame-shedding state machine.
+    // The second generated bool is now the Hub-apurado `decodable`
+    // (IDR+SPS+PPS) carried in `Msg::Video`, not the encoder keyframe
+    // flag: a headerless keyframe arrives as `decodable == false`.
     // -------------------------------------------------------------------------
     #[test]
     fn prop_rtc_send_queue_shedding_state_machine(
         steps in prop::collection::vec((any::<bool>(), any::<bool>()), 1..64),
     ) {
         let mut awaiting_kf = false;
-        for (congested, keyframe) in steps {
+        for (congested, decodable) in steps {
             let was_awaiting = awaiting_kf;
-            let (send, req_kf) = shed_video_frame(congested, keyframe, &mut awaiting_kf);
-            if keyframe {
-                // Keyframes always clear awaiting_kf and are sent.
+            let (send, req_kf) = shed_video_frame(congested, decodable, &mut awaiting_kf);
+            if congested {
+                // Congestion sheds decodable AUs too: no IDR may enter an
+                // over-age/over-bytes SendQueue, and the peer keeps
+                // awaiting reacquisition.
+                prop_assert!(!send);
+                prop_assert!(req_kf);
+                prop_assert!(awaiting_kf);
+            } else if decodable {
+                // An uncongested decodable AU clears awaiting_kf and is sent.
                 prop_assert!(send);
                 prop_assert!(!req_kf);
                 prop_assert!(!awaiting_kf);
-            } else if congested || was_awaiting {
-                // Non-keyframes under congestion or while awaiting_kf are dropped & request a KF.
+            } else if was_awaiting {
+                // Non-decodable AUs while awaiting_kf are dropped & request a KF:
+                // P-frames and headerless keyframes alike cannot reopen.
                 prop_assert!(!send);
                 prop_assert!(req_kf);
                 prop_assert!(awaiting_kf);
@@ -502,6 +471,33 @@ proptest! {
                 prop_assert!(!awaiting_kf);
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // R1-1 (1.2): evidência de feedback recente em PeerStats é apenas a
+    // presença de `egress_loss_fraction` (Some, inclusive 0.0). `bwe_tx`
+    // alto (estimativa retida/preset) e RTT retido, sem loss presente,
+    // nunca demonstram feedback -- a property varia os três campos.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn prop_peer_stats_feedback_evidence_is_loss_presence_only(
+        loss in proptest::option::of(0.0f32..=1.0),
+        bwe_kbps in 0u64..=1_000_000,
+        rtt_ms in proptest::option::of(0u64..=10_000),
+    ) {
+        let stats = str0m::stats::PeerStats {
+            peer_bytes_rx: 0,
+            peer_bytes_tx: 0,
+            bytes_rx: 0,
+            bytes_tx: 0,
+            timestamp: std::time::Instant::now(),
+            bwe_tx: Some(str0m::bwe::Bitrate::kbps(bwe_kbps)),
+            egress_loss_fraction: loss,
+            ingress_loss_fraction: None,
+            rtt: rtt_ms.map(std::time::Duration::from_millis),
+            selected_candidate_pair: None,
+        };
+        prop_assert_eq!(peer_stats_shows_recent_feedback(&stats), loss.is_some());
     }
 
     // -------------------------------------------------------------------------
@@ -521,6 +517,111 @@ proptest! {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // R1-2 (1.3 revisão): taxa APLICADA ao titular -- clamp ao teto
+    // nominal da camada titular sob a mesma histerese >10% do loop.
+    // O valor publicado é sempre `min(target, nominal)` (o pedido de
+    // fato ao encoder), nunca acima do nominal nem o nominal fingido
+    // quando o alvo capa.
+    // ---------------------------------------------------------------------
+    #[test]
+    fn prop_session_titular_applied_clamp_and_hysteresis(
+        current in 0u32..=100_000,
+        target in 0u32..=100_000,
+        nominal in 0u32..=100_000,
+    ) {
+        let desired = target.min(nominal.max(1));
+        let diff = (desired as i64 - current as i64).unsigned_abs();
+        match titular_applied_kbps(current, target, nominal) {
+            Some(applied) => {
+                prop_assert_eq!(applied, desired);
+                prop_assert!(applied <= nominal.max(1));
+                prop_assert!(diff * 10 > current as u64);
+            }
+            None => {
+                prop_assert!(diff * 10 <= current as u64);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Revisão etapa 2.1-3: identidade do produtor titular -- mesma
+    // identidade preserva a taxa aplicada (sem anunciar o nominal e
+    // sem pedido redundante); identidade nova (fallback do titular)
+    // rebaseia na inicial REAL do substituto, e a subida ao teto
+    // nominal continua pela regra de histerese existente.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn prop_session_titular_identity_preserves_or_rebases_on_initial(
+        prev_high in any::<bool>(),
+        prev_nominal in 1u32..=100_000,
+        prev_initial in 1u32..=100_000,
+        prev_sw in any::<bool>(),
+        prev_name in "[a-z]{0,4}",
+        live_high in any::<bool>(),
+        live_initial in 1u32..=100_000,
+        live_nominal_extra in 0u32..=100_000,
+        live_sw in any::<bool>(),
+        live_name in "[a-z]{0,4}",
+        prev_current in 0u32..=200_000,
+    ) {
+        let layer = |high: bool| if high { Layer::High } else { Layer::Low };
+        let kind = |sw: bool| {
+            if sw {
+                EncoderKind::Software
+            } else {
+                EncoderKind::Hardware
+            }
+        };
+        let live_nominal = live_initial.saturating_add(live_nominal_extra);
+        let prev_identity = TitularIdentity {
+            layer: layer(prev_high),
+            nominal_kbps: prev_nominal,
+            initial_kbps: prev_initial,
+            kind: kind(prev_sw),
+            name: prev_name,
+        };
+        let live_identity = TitularIdentity {
+            layer: layer(live_high),
+            nominal_kbps: live_nominal,
+            initial_kbps: live_initial,
+            kind: kind(live_sw),
+            name: live_name,
+        };
+        let live_info = TitularInfo {
+            layer: live_identity.layer,
+            nominal_kbps: live_nominal,
+            initial_kbps: live_initial,
+        };
+        let result = titular_current_after_change(
+            Some(&prev_identity),
+            prev_current,
+            &live_identity,
+            &live_info,
+        );
+        if prev_identity == live_identity {
+            // Mesmo produtor (irmã aposentada ao lado): aplicada
+            // preservada, clampada ao teto que a identidade fixa.
+            prop_assert_eq!(result, prev_current.max(1).min(live_nominal.max(1)));
+            // Publicar de novo esse alvo não pede nada ao encoder.
+            prop_assert_eq!(titular_applied_kbps(result, result, live_nominal), None);
+        } else {
+            // Produtor novo (fallback do titular): inicial real dele,
+            // nunca o nominal como aplicado.
+            prop_assert_eq!(result, live_initial.max(1));
+            // Recuperação ao teto pela regra existente, quando a
+            // histerese a enxerga (>10% entre inicial e teto).
+            if live_nominal > live_initial
+                && u64::from(live_nominal - live_initial) * 10 > u64::from(live_initial)
+            {
+                prop_assert_eq!(
+                    titular_applied_kbps(result, live_nominal, live_nominal),
+                    Some(live_nominal)
+                );
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Commits 73fa3d2, f3fed88: viewer::parse_link scheme/CRLF/empty validation + URL roundtrip
     // -------------------------------------------------------------------------
@@ -530,7 +631,12 @@ proptest! {
     ) {
         if let Ok(link) = parse_link(&raw) {
             let trimmed = raw.trim();
-            prop_assert!(trimmed.starts_with("http://") || trimmed.starts_with("https://"));
+            prop_assert!(
+                trimmed.starts_with("http://")
+                    || trimmed.starts_with("https://")
+                    || trimmed.to_ascii_lowercase().starts_with("instscreen://")
+                    || trimmed.starts_with('#')
+            );
             prop_assert!(!trimmed.chars().any(|c| c.is_control() || c.is_whitespace()));
             match link {
                 Link::Internet { room, token } => {
@@ -546,29 +652,32 @@ proptest! {
     }
 
     #[test]
-    fn prop_viewer_parse_link_roundtrips_default_legacy_and_custom_urls(
+    fn prop_viewer_parse_link_roundtrips_native_invite_and_legacy_urls(
         room_id in "[a-z0-9]{4,16}",
         token in "[a-zA-Z0-9_-]{8,24}",
-        base in prop_oneof![
-            Just(relay::DEFAULT_VIEWER_URL.to_string()),
+        legacy_base in prop_oneof![
             Just("https://eduardotai.github.io/instscreen/".to_string()),
             Just("https://example.org/watch/".to_string()),
             Just("https://example.org/watch".to_string()),
         ],
     ) {
         let room = Room { id: room_id.clone(), token: token.clone() };
-        let cfg = RelayConfig { viewer_url: base.clone(), brokers: vec![] };
+        let cfg = RelayConfig { brokers: vec![] };
         let link = cfg.link(&room);
+        prop_assert_eq!(&link, &format!("instscreen://sala/{room_id}#t={token}"));
         prop_assert_eq!(
             parse_link(&link).ok(),
             Some(Link::Internet { room: room_id.clone(), token: token.clone() })
         );
-
-        let srv = code_with_url(&room, &base);
-        prop_assert!(!srv.contains("//servidor.html"));
-        prop_assert!(srv.contains("/servidor.html#s="));
+        let legacy_native = format!("instscreen://#s={room_id}&t={token}");
         prop_assert_eq!(
-            parse_link(&srv).ok(),
+            parse_link(&legacy_native).ok(),
+            Some(Link::Internet { room: room_id.clone(), token: token.clone() })
+        );
+        // Legacy published-page links still parse to the same Internet link (compat).
+        let legacy = format!("{legacy_base}#s={room_id}&t={token}");
+        prop_assert_eq!(
+            parse_link(&legacy).ok(),
             Some(Link::Internet { room: room_id, token })
         );
     }
@@ -625,7 +734,8 @@ proptest! {
         let hub = std::sync::Arc::new(Hub::new(6000, 4, 0, std::sync::Arc::new(|| {})));
         // Valid JSON shape with wrong token -> strictly 403.
         let req_json = serde_json::json!({ "t": sent_token, "sdp": "v=0", "name": "Alice" }).to_string();
-        let (code, resp) = crate::signal::handle_offer(&hub, &real_token, &req_json);
+        let (code, resp) =
+            crate::signal::handle_offer(&hub, &real_token, &req_json, crate::rtc::OfferRoute::Mqtt);
         if sent_token != real_token {
             prop_assert_eq!(code, 403);
         } else {
@@ -634,7 +744,12 @@ proptest! {
         prop_assert!(serde_json::from_str::<serde_json::Value>(&resp).is_ok());
 
         // Arbitrary fuzzed body never panics and returns valid JSON.
-        let (fcode, fresp) = crate::signal::handle_offer(&hub, &real_token, &fuzz_body);
+        let (fcode, fresp) = crate::signal::handle_offer(
+            &hub,
+            &real_token,
+            &fuzz_body,
+            crate::rtc::OfferRoute::Mqtt,
+        );
         prop_assert!(fcode >= 400);
         prop_assert!(serde_json::from_str::<serde_json::Value>(&fresp).is_ok());
     }
