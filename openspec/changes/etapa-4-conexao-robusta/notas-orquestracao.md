@@ -1,23 +1,25 @@
 # Notas de orquestração: etapa-4-conexao-robusta
 Sessão 1 | Codex | 2026-12-15 | ADE: Orca | branch: LucasKohler/etapa-4
-Próxima tarefa: 1.1 — conferir tentativa 2, rodar os validadores e aplicar D.3 após o commit de aceite
+Próxima tarefa: 1.1 — receber tentativa 3, conferir gate 3 e rodar validadores
 
 ## Decisões (com o porquê)
-- Run do Orca: run_547320085f56. Base origin/master de67170 (PR #6). Artefatos recuperados do checkpoint 889638b do Bootstrap, commit 42f09d6. Validação OpenSpec estrita passou.
-- 1.1: preservar candidatos STUN mesmo com mapeamento anunciado. is-0.12.1 calcula a prioridade efetiva usando o número de candidatos anteriores do mesmo tipo e família; inserir mapeados antes dos STUN e testar no SDP, mantendo o socket base.
+- Run run_547320085f56. Base origin/master de67170 (PR #6). Artefatos recuperados do checkpoint 889638b do Bootstrap, commit 42f09d6. OpenSpec estrito passou.
+- Candidatos STUN permanecem quando há mapeamento. is-0.12.1 reduz a prioridade por candidato anterior do mesmo tipo e família. Inserir mapeados antes de STUN e validar no SDP com as bases preservadas.
 
 ## Preferências e correções do Lucas
-- Pi implementa; agy revisa. Commits locais; publicação só com autorização, PR para master.
+- Pi implementa. agy revisa. Commits locais e publicação só com autorização, PR para master.
 
 ## Tentativas rejeitadas (tarefa: motivo)
-- 1.1 Pi ctx_9695ca9ec778: arquivos dentro dos alvos, mas exclui STUN na presença de qualquer mapeamento IPv4; aceita TEST-NET em produção; prioridade não testada no SDP negociado. O worker relatou testes sintéticos e ausência de clippy Windows. Código ficou na worktree filha.
-- Orca recusou --retry-of para despacho finalizado como succeeded apesar do gate e Task failed. Redispatch via nova Task do mesmo Run, com a mesma worktree e briefing corrigido.
+- 1.1 ctx_9695ca9ec778 excluía STUN com qualquer mapeamento, aceitava TEST-NET e não verificava prioridade no SDP.
+- 1.1 ctx_fd8603946886 enviava consulta NAT-PMP com quatro bytes e não limitava LOCATION/controlURL UPnP ao gateway. just clippy-windows passou. just verify no Windows passou fmt/clippy e 604 testes (4 ignorados), mas gtk-guard parou na ausência de cygpath no PATH. Pi relatou verify e gtk-guard no ambiente dele.
+- Orca recusou --retry-of para dispatch finalizado com sucesso. Retentativas usam Task nova do mesmo Run e worktree.
 
 ## Pendências e dúvidas abertas
-- 1.2 proposta para aprovação: wss://broker.connectmq.com:8084/mqtt. Assinatura pronta e presença cifrada na reserva; negociar após falha de todos os primários ou 5 s sem resposta autenticada. CONNACK anônimo verificado; failover do app não medido.
-- 1.3 proposta para aprovação: falha ICE inicial somente a partir de SDP válido e antes do primeiro quadro. Após quadro, reconexão. Espera sem transmissor mantida. Retry indefinido em 2/4/8/16/30 s, ação manual adianta uma tentativa sem paralelismo, reset ao receber quadro.
-- 1.4 proposta para aprovação: fixa × fixa de operadoras distintas, fixa × hotspot de terceira operadora, dois acessos em CGNAT sem IPv6 se disponíveis; cinco sessões por sentido em cada par, 60 s até primeiro quadro mais 30 s de estabilidade. Nenhum cenário físico medido.
-- just verify e just clippy-windows da implementação ainda pendentes. just.exe funcional localizado no diretório temporário instscreen-bootstrap-windows-gates/cargo/bin; iniciada checagem Windows da base da worktree, sem o código do worker.
+- 1.2 proposta aguardando aprovação: wss://broker.connectmq.com:8084/mqtt, presença cifrada na reserva, ativar na falha dos três primários ou após 5 s sem resposta autenticada. CONNACK anônimo verificado. Failover do app não medido.
+- 1.3 proposta aguardando aprovação: distinguir falha ICE inicial a partir de SDP válido e reconexão após primeiro quadro, manter espera sem transmissor, backoff 2/4/8/16/30 s e ação manual adianta tentativa sem paralelismo.
+- 1.4 proposta aguardando aprovação: fixa × fixa, fixa × hotspot de terceira operadora, duplo CGNAT sem IPv6 se viável, 5 sessões por sentido, 60 s até quadro + 30 s de estabilidade. Nenhum cenário físico medido.
+- Crates igd-next 0.18.0 e crab_nat 0.8.2 acessíveis no host, indisponíveis no worker. igd-next sync usa timeout fixo e busca gateway via HTTP, APIs consultadas de crab_nat usam bind wildcard. Conferir opções que preservem prazo e vínculo à interface.
+- Executar validadores na implementação aceita com ferramenta host adequada. Rodar revisão agy, registrar evidência e remover filhos só após commit de aceite.
 
 ## Workers em andamento (dispatch: tarefa)
-- 1.1 tentativa 2: Pi ctx_fd8603946886, task_14dc659a3fef, worktree etapa4-1-1. Gate 3 pendente.
+- 1.1 tentativa 3: Pi ctx_d31a670aaa83 / task_4d9dc2b42b44 na worktree etapa4-1-1.
