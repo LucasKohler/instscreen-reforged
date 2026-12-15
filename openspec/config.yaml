@@ -17,10 +17,16 @@ rules:
     - Todo requisito tem pelo menos um cenário testável (WHEN/THEN) que vire teste automatizado.
   design:
     - Em repositório grande ou legado, comece com um mapa de contexto (arquivos, dependências, riscos) antes das decisões.
+    - "Inclua a seção `## Paralelismo`: (1) os arquivos que cada módulo toca; (2) os arquivos que várias tarefas disputariam (rotas, matriz, índice, tipos comuns, migrações) e a saída para cada um: dividir em um arquivo por módulo ou resolver tudo na base; (3) os contratos entre as partes (tipos, assinaturas, formato da API), fechados aqui para tela e API andarem juntas; (4) o que é sequencial mesmo e por quê. Não force divisão em trabalho que mexe no mesmo núcleo."
   tasks:
     - "Delegar por padrão: toda tarefa de código (produção, testes, fixtures, CI) é [worker]. [codex]/[claude] só em tarefa de verificação (conferir cobertura, rodar a suíte completa, auditar), nunca de código."
     - "Toda tarefa [worker] cita ALVOS, VALIDADOR e REF, TESTES ou o esqueleto/cenários que o worker deve seguir. Decisões de arquitetura ou regra ambígua ficam escritas na tarefa ou no design.md, não reservam a tarefa ao orquestrador."
-    - "Área sensível (autenticação, dinheiro, integridade de dados): duas tarefas [worker], uma que escreve os testes a partir dos cenários do spec e outra que implementa sem alterar esses testes."
+    - "Fora da área sensível, testes e implementação ficam na MESMA tarefa [worker] (o worker escreve os testes dos cenários e implementa). Área sensível (autenticação, dinheiro, integridade de dados): duas tarefas [worker], uma que escreve os testes a partir dos cenários do spec e outra que implementa sem alterar esses testes."
+    - "O VALIDADOR de cada tarefa é a linha mais estreita de .agents/validadores.txt que cobre os ALVOS (a da área); o validador completo roda só no fechamento do lote."
+    - "Organize as tarefas em ondas, com um título `## Onda N` para cada: Onda 0 é a base (contratos, migrações, estrutura comum, o menor possível); as do meio são fatias completas de um fluxo, cada uma com código, testes e registros próprios, para 2 a 4 workers ao mesmo tempo; a última é a integração. Corte por fluxo, não por camada nem por etapa (testar, implementar, capturar)."
+    - "ALVOS são caminhos exatos entre crases (arquivo, pasta ou curinga), nunca descrição. Toda tarefa traz `DEPENDE DE` com os ids ou `nada`, e só entra ali o que ela lê ou muda da outra: a ordem do arquivo não é dependência."
+    - "Tarefas da mesma onda não repetem arquivo em ALVOS. Arquivo disputado: divida por módulo, deixe na base ou na integração, ou junte as tarefas. Tarefas pequenas no mesmo arquivo viram uma só, até ~100 chamadas do worker."
+    - "Antes de entregar a proposta, rode `conferir_ondas(<change>)` do MCP eng-fluxo e ajuste até dar OK. Onda de uma tarefa só precisa do motivo na seção Paralelismo do design.md."
     - "Meta: 80% ou mais das tarefas [worker]."
     - "Por último, confira se a linha `Orquestrador:` do proposal.md bate com a tabela Modelos padrão do ~/eng-home/AGENTS.md e corrija se não bater. Termine o tasks.md com a linha `Próximo passo: sessão nova de <Orquestrador> neste worktree, pedindo: aplicar <change>.`"
 
