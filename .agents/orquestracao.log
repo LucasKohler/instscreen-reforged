@@ -74,3 +74,6 @@
 2026-12-15 | etapa-4-conexao-robusta 1.1 | rejeitada | não rodou (gate de diff reprovado antes de integrar) | Mapeamento aceito pelo roteador suprime STUN mesmo quando a porta não é alcançável; endereços TEST-NET aceitos em produção; prioridade não verificada no SDP negociado. | 1 | pi ctx_9695ca9ec778 | Codex
 2026-12-15 | etapa-4 1.1 | rejeitada | ok (just clippy-windows) | Consulta NAT-PMP de quatro bytes. URLs UPnP sem restrição ao gateway, com DNS fora do prazo. | 2 | pi ctx_fd8603946886 | codex
 2026-12-15 | etapa-4 1.1 validação de entradas UPnP | assumida | ok (just verify Linux) | correção pequena | 1 | - | codex
+2026-12-15 | revisão 1.1 R1: 7 achados, 7 corrigidos, 0 justificados | revisão | ok (just verify e just clippy-windows) | - | 1 | agy ctx_399e08138731 | codex
+2026-12-15 | revisão 1.1 R2: 2 achados, 2 corrigidos, 0 justificados | revisão | ok (just verify e just clippy-windows) | - | 2 | agy ctx_9f41536b2001 | codex
+2026-12-15 | etapa-4 1.1 | aceita | ok (just verify e just clippy-windows) | - | 3 | pi ctx_4776f530463d | codex

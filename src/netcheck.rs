@@ -14,6 +14,7 @@ use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{
     AtomicBool, AtomicU16, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
+    Ordering::Release,
 };
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -1117,11 +1118,19 @@ fn resolve_upnp_url(base: Option<&UpnpUrl>, raw: &str, gateway: Ipv4Addr) -> Opt
     }
 }
 
-fn xml_decode(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    quick_xml::escape::unescape(&text)
-        .map(|decoded| decoded.into_owned())
-        .unwrap_or_else(|_| text.into_owned())
+fn resolve_xml_ref(reference: &quick_xml::events::BytesRef<'_>) -> Option<char> {
+    match reference.resolve_char_ref() {
+        Ok(Some(ch)) => Some(ch),
+        Ok(None) => match reference.as_ref() {
+            b"amp" => Some('&'),
+            b"lt" => Some('<'),
+            b"gt" => Some('>'),
+            b"quot" => Some('"'),
+            b"apos" => Some('\''),
+            _ => None,
+        },
+        Err(_) => None,
+    }
 }
 
 fn tag_value(xml: &str, tag: &str) -> Option<String> {
@@ -1145,10 +1154,16 @@ fn tag_value(xml: &str, tag: &str) -> Option<String> {
                 }
             }
             Ok(XmlEvent::Text(e)) if target_depth.is_some() => {
-                out.push_str(&xml_decode(e.as_ref()));
+                out.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(XmlEvent::GeneralRef(e)) => {
+                let ch = resolve_xml_ref(&e)?;
+                if target_depth.is_some() {
+                    out.push(ch);
+                }
             }
             Ok(XmlEvent::CData(e)) if target_depth.is_some() => {
-                out.push_str(&xml_decode(e.as_ref()));
+                out.push_str(&String::from_utf8_lossy(e.as_ref()));
             }
             Ok(XmlEvent::End(_)) => {
                 if let Some(td) = target_depth
@@ -1202,12 +1217,18 @@ fn parse_igd_description(xml: &str) -> Option<IgdDescription> {
             Ok(XmlEvent::Empty(_)) => {}
             Ok(XmlEvent::Text(e)) => {
                 if let Some(buf) = text_buf.last_mut() {
-                    buf.push_str(&xml_decode(e.as_ref()));
+                    buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(XmlEvent::GeneralRef(e)) => {
+                let ch = resolve_xml_ref(&e)?;
+                if let Some(buf) = text_buf.last_mut() {
+                    buf.push(ch);
                 }
             }
             Ok(XmlEvent::CData(e)) => {
                 if let Some(buf) = text_buf.last_mut() {
-                    buf.push_str(&xml_decode(e.as_ref()));
+                    buf.push_str(&String::from_utf8_lossy(e.as_ref()));
                 }
             }
             Ok(XmlEvent::End(e)) => {
@@ -1538,6 +1559,7 @@ struct UpnpBackend {
     service_type: String,
     external_port: u16,
     timeout: Duration,
+    lease_lost: AtomicBool,
 }
 
 impl UpnpBackend {
@@ -1616,11 +1638,33 @@ impl UpnpBackend {
 
 impl MappingBackend for UpnpBackend {
     fn renew(&self) -> bool {
-        matches!(self.add_mapping_reply(self.timeout), SoapReply::Ok(_))
+        if self.lease_lost.load(Acquire) {
+            return false;
+        }
+        match self.add_mapping_reply(self.timeout) {
+            SoapReply::Ok(_) => true,
+            SoapReply::UpnpError(718) => {
+                // Another client now owns the external port: this lease is no
+                // longer ours, so stop renewing and never delete it on drop.
+                self.lease_lost.store(true, Release);
+                false
+            }
+            _ => false,
+        }
     }
 
     fn release(&self) {
-        self.delete_mapping();
+        if !self.lease_lost.load(Acquire) {
+            self.delete_mapping();
+        }
+    }
+
+    fn renewal_delay(&self, fallback: Duration) -> Option<Duration> {
+        if self.lease_lost.load(Acquire) {
+            None
+        } else {
+            Some(fallback)
+        }
     }
 }
 
@@ -1729,6 +1773,7 @@ fn negotiate_upnp_service(
             service_type: service_type.to_string(),
             external_port,
             timeout: PROTOCOL_STEP_TIMEOUT,
+            lease_lost: AtomicBool::new(false),
         };
         match backend.add_mapping_reply(rem.min(PROTOCOL_STEP_TIMEOUT)) {
             SoapReply::Ok(_) => {
@@ -2326,6 +2371,114 @@ mod tests {
                 bodies,
             }
         }
+    }
+
+    #[test]
+    fn upnp_xml_parser_handles_entities_numeric_refs_and_literal_cdata() {
+        let xml = r#"<root><device><URLBase>http://127.0.0.1:5000/base&amp;v1&#47;</URLBase><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType><controlURL>ctl&#47;ip?q=1&amp;r=2</controlURL></service></serviceList></device></root>"#;
+        let (url_base, services) = parse_igd_description(xml).expect("description");
+        assert_eq!(url_base.as_deref(), Some("http://127.0.0.1:5000/base&v1/"));
+        assert_eq!(services[0].control_url, "ctl/ip?q=1&r=2");
+
+        let cdata_xml = r#"<root><device><URLBase><![CDATA[http://127.0.0.1:5000/base&amp;v1]]></URLBase><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType><controlURL><![CDATA[ctl/a&amp;b]]></controlURL></service></serviceList></device></root>"#;
+        let (url_base, services) = parse_igd_description(cdata_xml).expect("cdata description");
+        assert_eq!(
+            url_base.as_deref(),
+            Some("http://127.0.0.1:5000/base&amp;v1")
+        );
+        assert_eq!(services[0].control_url, "ctl/a&amp;b");
+
+        assert_eq!(
+            tag_value(r#"<x><v> 8.8.8.8&#10;</v></x>"#, "v").as_deref(),
+            Some("8.8.8.8")
+        );
+        assert_eq!(
+            tag_value(r#"<x><v><![CDATA[a&amp;b&#10;]]></v></x>"#, "v").as_deref(),
+            Some("a&amp;b&#10;")
+        );
+        assert_eq!(
+            tag_value(r#"<x><v>a&amp;b&#x63;</v></x>"#, "v").as_deref(),
+            Some("a&bc")
+        );
+        assert!(tag_value(r#"<x><v>&unknown;</v></x>"#, "v").is_none());
+        assert!(parse_igd_description(r#"<root>&unknown;</root>"#).is_none());
+    }
+
+    #[test]
+    fn upnp_fake_igd_receives_decoded_control_path_and_literal_cdata_path() {
+        let local = UdpSocket::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let igd = FakeIgd::start_with(
+            "127.0.0.1",
+            false,
+            Some(" /ctl/a&amp;b/&#x63; ".to_string()),
+            false,
+        );
+        let location = format!("http://{}/rootDesc.xml", igd.addr);
+        let guard = upnp_map_from_location(
+            local,
+            &location,
+            Ipv4Addr::LOCALHOST,
+            Duration::from_secs(2),
+        )
+        .expect("decoded control path");
+        assert_eq!(
+            guard.external(),
+            SocketAddr::new("8.8.8.8".parse().unwrap(), local.port())
+        );
+        drop(guard);
+        let actions = igd.actions.lock().unwrap().clone();
+        assert!(
+            actions
+                .iter()
+                .any(|a| a == "POST /ctl/a&b/c AddPortMapping"),
+            "decoded entities reach the path: {actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a == "POST /ctl/a&b/c DeletePortMapping"),
+            "cleanup uses the same decoded path: {actions:?}"
+        );
+
+        let local_cdata = UdpSocket::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let igd_cdata = FakeIgd::start_with(
+            "127.0.0.1",
+            false,
+            Some(" <![CDATA[/ctl/a&amp;b]]> ".to_string()),
+            false,
+        );
+        let location_cdata = format!("http://{}/rootDesc.xml", igd_cdata.addr);
+        let guard_cdata = upnp_map_from_location(
+            local_cdata,
+            &location_cdata,
+            Ipv4Addr::LOCALHOST,
+            Duration::from_secs(2),
+        )
+        .expect("literal cdata control path");
+        assert_eq!(
+            guard_cdata.external(),
+            SocketAddr::new("8.8.8.8".parse().unwrap(), local_cdata.port())
+        );
+        drop(guard_cdata);
+        let actions_cdata = igd_cdata.actions.lock().unwrap().clone();
+        assert!(
+            actions_cdata
+                .iter()
+                .any(|a| a == "POST /ctl/a&amp;b AddPortMapping"),
+            "CDATA entities stay literal: {actions_cdata:?}"
+        );
+        assert!(
+            actions_cdata
+                .iter()
+                .any(|a| a == "POST /ctl/a&amp;b DeletePortMapping"),
+            "cleanup uses the literal CDATA path: {actions_cdata:?}"
+        );
     }
 
     #[test]
@@ -3006,6 +3159,13 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum FakeAddOutcome {
+        Ok,
+        UpnpError(u16),
+        TransportFailure,
+    }
+
     struct ConflictOnceIgd {
         addr: SocketAddr,
         bodies: Arc<Mutex<Vec<String>>>,
@@ -3013,6 +3173,48 @@ mod tests {
 
     impl ConflictOnceIgd {
         fn start(conflicts: usize, fail_get_ip: bool) -> Self {
+            Self::start_with(
+                move |add_calls| {
+                    if add_calls <= conflicts {
+                        FakeAddOutcome::UpnpError(718)
+                    } else {
+                        FakeAddOutcome::Ok
+                    }
+                },
+                fail_get_ip,
+            )
+        }
+
+        fn start_renewal_718() -> Self {
+            Self::start_with(
+                |add_calls| {
+                    if add_calls > 1 {
+                        FakeAddOutcome::UpnpError(718)
+                    } else {
+                        FakeAddOutcome::Ok
+                    }
+                },
+                false,
+            )
+        }
+
+        fn start_transport_failure_once() -> Self {
+            Self::start_with(
+                |add_calls| {
+                    if add_calls == 2 {
+                        FakeAddOutcome::TransportFailure
+                    } else {
+                        FakeAddOutcome::Ok
+                    }
+                },
+                false,
+            )
+        }
+
+        fn start_with(
+            add_outcome: impl Fn(usize) -> FakeAddOutcome + Send + 'static,
+            fail_get_ip: bool,
+        ) -> Self {
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let addr = listener.local_addr().unwrap();
             let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -3062,18 +3264,22 @@ mod tests {
                         )
                     } else if body.contains("AddPortMapping") {
                         add_calls += 1;
-                        if add_calls <= conflicts {
-                            (
+                        match add_outcome(add_calls) {
+                            FakeAddOutcome::TransportFailure => {
+                                // Close without a response so the client sees a transport failure.
+                                continue;
+                            }
+                            FakeAddOutcome::UpnpError(error_code) => (
                                 500,
-                                r#"<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode xmlns:u="urn:schemas-upnp-org:control-1-0">718</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#
-                                    .to_string(),
-                            )
-                        } else {
-                            (
+                                format!(
+                                    r#"<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>{error_code}</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#
+                                ),
+                            ),
+                            FakeAddOutcome::Ok => (
                                 200,
                                 r#"<s:Envelope><s:Body><u:AddPortMappingResponse/></s:Body></s:Envelope>"#
                                     .to_string(),
-                            )
+                            ),
                         }
                     } else if body.contains("GetExternalIPAddress") {
                         if fail_get_ip {
@@ -3231,5 +3437,91 @@ mod tests {
             bodies3.iter().all(|b| !b.contains("DeletePortMapping")),
             "must not delete a pre-existing lease on 718"
         );
+    }
+
+    #[test]
+    fn upnp_718_on_renewal_forgets_lease_and_skips_delete_on_drop() {
+        let local = UdpSocket::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let igd = ConflictOnceIgd::start_renewal_718();
+        let location = format!("http://{}/rootDesc.xml", igd.addr);
+        let guard = upnp_map_from_location(
+            local,
+            &location,
+            Ipv4Addr::LOCALHOST,
+            Duration::from_secs(2),
+        )
+        .expect("initial mapping succeeds");
+        assert_eq!(
+            guard.external(),
+            SocketAddr::new("8.8.8.8".parse().unwrap(), local.port())
+        );
+        assert!(!guard.renew_now(), "718 renewal means the lease is lost");
+        assert!(
+            guard
+                .backend
+                .renewal_delay(Duration::from_secs(1))
+                .is_none(),
+            "renewal loop stops after 718"
+        );
+        assert!(!guard.renew_now(), "a lost lease must not be recreated");
+        drop(guard);
+        let bodies = igd.bodies.lock().unwrap().clone();
+        let adds = bodies
+            .iter()
+            .filter(|b| b.contains("AddPortMapping"))
+            .count();
+        assert_eq!(adds, 2, "initial Add plus one renewal attempt only");
+        assert!(
+            bodies.iter().all(|b| !b.contains("DeletePortMapping")),
+            "must not delete a lease that no longer belongs to the app"
+        );
+    }
+
+    #[test]
+    fn upnp_transport_failure_on_renewal_is_retried_and_lease_still_cleaned() {
+        let local = UdpSocket::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let igd = ConflictOnceIgd::start_transport_failure_once();
+        let location = format!("http://{}/rootDesc.xml", igd.addr);
+        let guard = upnp_map_from_location(
+            local,
+            &location,
+            Ipv4Addr::LOCALHOST,
+            Duration::from_secs(2),
+        )
+        .expect("initial mapping succeeds");
+        assert!(!guard.renew_now(), "transport failure is not a renewal");
+        assert!(
+            guard
+                .backend
+                .renewal_delay(Duration::from_secs(1))
+                .is_some(),
+            "transport failure remains recoverable"
+        );
+        assert!(
+            guard.renew_now(),
+            "next renewal succeeds after transport failure"
+        );
+        drop(guard);
+        let bodies = igd.bodies.lock().unwrap().clone();
+        let adds = bodies
+            .iter()
+            .filter(|b| b.contains("AddPortMapping"))
+            .count();
+        assert_eq!(adds, 3, "initial Add + failed renewal + successful renewal");
+        let deletes: Vec<_> = bodies
+            .iter()
+            .filter(|b| b.contains("DeletePortMapping"))
+            .collect();
+        assert_eq!(deletes.len(), 1, "own lease still cleaned on drop");
+        assert!(deletes[0].contains(&format!(
+            "<NewExternalPort>{}</NewExternalPort>",
+            local.port()
+        )));
     }
 }
