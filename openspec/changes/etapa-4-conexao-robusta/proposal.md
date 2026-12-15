@@ -36,9 +36,7 @@ Depende de `etapa-1-sala-fixa`. As Etapas 2–3 podem precedê-la na ordem plane
 
 ## Perguntas em aberto
 
-- Qual broker público de reserva será usado e qual evento aciona sua participação?
-- Que amostra, distribuição por operadora e prazo de tentativa serão usados na medição? A etapa pede taxa medida e não define meta percentual.
-- Como a tela 3.1 com contador e retry manual convive com as novas tentativas automáticas indefinidas? Qual evento diferencia erro inicial de reconexão em andamento?
+Nenhuma. As três foram decididas pelo Lucas em 15/12/2026 e estão no [design.md](design.md#decisions).
 
 ## Referências
 

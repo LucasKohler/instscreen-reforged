@@ -11,7 +11,8 @@
                                       "Shell(node --test tests/web_prop.test.mjs:*)",
                                       "Shell(orca orchestration:*)",
                                       "Shell(git diff:*)",
-                                      "Shell(git status:*)"
+                                      "Shell(git status:*)",
+                                      "Shell(just clippy-windows:*)"
                                   ],
                         "deny":  [
                                      "Read(.env)",
