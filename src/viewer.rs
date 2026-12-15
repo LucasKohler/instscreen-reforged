@@ -1823,13 +1823,40 @@ fn observe_ice_failure(
     InternetAttemptOutcome::IceRetry { retry, delivered }
 }
 
+/// Whether a signaling error can demonstrate transmitter absence: only an
+/// owner/legacy Internet route (the one that subscribes to room presence) that
+/// actually sent an offer to a connected broker and waited the full host
+/// response window. Connection/DNS/TLS failures, a local pre-signaling error,
+/// and plain errors carrying the old text only cannot prove absence.
+fn absence_diagnosable(
+    target: &Option<OriginTarget>,
+    signal_error: Option<&anyhow::Error>,
+) -> bool {
+    target.as_ref().is_none_or(|t| t.owner)
+        && signal_error.is_some_and(crate::relay::is_host_response_timeout)
+}
+
+/// `RoomDecision::Waiting` is the presence gate's default (fresh gate, no
+/// observation yet), so it only means confirmed absence when this attempt was
+/// eligible to prove it. Otherwise the failure stays a pre-SDP transient.
+fn filtered_presence_decision(
+    decision: Option<RoomDecision>,
+    absence_eligible: bool,
+) -> Option<RoomDecision> {
+    match decision {
+        Some(RoomDecision::Waiting) if !absence_eligible => None,
+        other => other,
+    }
+}
+
 /// Feeds a real Internet session result to the pure connection module.
 ///
 /// Only a real ICE failure/timeout after authenticated SDP becomes an ICE
 /// diagnostic (initial before the first delivered frame, reconnection after
 /// it). A video stall with ICE connected, local/transport errors, signaling
 /// errors and legacy generic drops never become ICE failures; an absent
-/// transmitter waits without error.
+/// transmitter waits without error. A `Waiting` decision only reaches this
+/// point when `session` confirmed it through [`absence_diagnosable`].
 pub(crate) fn observe_internet_attempt_with_decision(
     connection: &mut Connection,
     res: std::result::Result<(), (End, bool)>,
@@ -2101,9 +2128,7 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
     };
     loop {
         let (res, decision) = session(ctx, link, name, brokers, presence_gate.clone());
-        if let Some(d) = decision {
-            *ctx.presence_state.lock().unwrap() = Some(d);
-        }
+        *ctx.presence_state.lock().unwrap() = decision;
         if ctx.stop.load(Relaxed) {
             return;
         }
@@ -2233,7 +2258,8 @@ pub(crate) fn end_phase(e: End, link: &Link) -> Phase {
 /// Why signaling failed across all brokers, kept typed so the motive is not
 /// lost between `signal`, `session_inner` and `watch_loop`: a Live hint that
 /// became current mid-request must outrank the sibling cancellations it
-/// caused, while any other failure keeps the first broker's error.
+/// caused, while otherwise the typed host-response timeout or the first
+/// broker's error is preserved.
 #[derive(Debug)]
 pub(crate) enum SignalFailure {
     LiveHintRetry,
@@ -2249,14 +2275,17 @@ pub(crate) enum SignalFailure {
 /// not sent yet (still in DNS/TCP/TLS `open`, before it can observe the
 /// cancellation) never blocks the return. With no response the live-hint
 /// abort outranks every other error; with no hint at all the historic
-/// behaviour is kept: drain until every broker reported, and the first
-/// error wins over later cancellations. An empty fan-out (no broker
-/// configured) reports the historic message.
+/// behaviour is kept: drain until every broker reported, preserve a typed
+/// host-response timeout from any operational broker even when a transport
+/// error arrives later, and otherwise keep the first error over later
+/// cancellations. An empty fan-out (no broker configured) reports the
+/// historic message.
 fn collect_signal_results(
     results: Receiver<anyhow::Result<serde_json::Value>>,
     on_live_hint: impl Fn(),
 ) -> std::result::Result<serde_json::Value, SignalFailure> {
     let mut first_err: Option<anyhow::Error> = None;
+    let mut host_timeout_err: Option<anyhow::Error> = None;
     loop {
         let r = match results.recv() {
             Ok(r) => r,
@@ -2284,15 +2313,21 @@ fn collect_signal_results(
                 return Err(SignalFailure::LiveHintRetry);
             }
             Err(e) => {
-                if first_err.is_none() {
+                if crate::relay::is_host_response_timeout(&e) {
+                    if host_timeout_err.is_none() {
+                        host_timeout_err = Some(e);
+                    }
+                } else if first_err.is_none() {
                     first_err = Some(e);
                 }
             }
         }
     }
-    Err(SignalFailure::Other(first_err.unwrap_or_else(|| {
-        anyhow!("nenhum servidor de sinalização configurado")
-    })))
+    Err(SignalFailure::Other(
+        host_timeout_err
+            .or(first_err)
+            .unwrap_or_else(|| anyhow!("nenhum servidor de sinalização configurado")),
+    ))
 }
 
 /// Sends the offer body, returns the host's `res` JSON ({answer} or {error})
@@ -2452,11 +2487,13 @@ fn session(
     Option<crate::relay::RoomDecision>,
 ) {
     let gate_for_decision = gate.clone();
-    let res = session_inner(ctx, link, name, brokers, gate);
-    let decision = gate_for_decision.map(|g| {
-        g.lock()
+    let (res, absence_eligible) = session_inner(ctx, link, name, brokers, gate);
+    let decision = gate_for_decision.and_then(|g| {
+        let decision = g
+            .lock()
             .unwrap()
-            .decision(crate::platform::clock::now_secs())
+            .decision(crate::platform::clock::now_secs());
+        filtered_presence_decision(Some(decision), absence_eligible)
     });
     (res, decision)
 }
@@ -2543,6 +2580,19 @@ fn session_inner(
     name: &str,
     brokers: &[String],
     gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
+) -> (std::result::Result<(), (End, bool)>, bool) {
+    let mut absence_eligible = false;
+    let res = session_inner_attempt(ctx, link, name, brokers, gate, &mut absence_eligible);
+    (res, absence_eligible)
+}
+
+fn session_inner_attempt(
+    ctx: &Ctx,
+    link: &Link,
+    name: &str,
+    brokers: &[String],
+    gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
+    absence_eligible: &mut bool,
 ) -> std::result::Result<(), (End, bool)> {
     let sig = |e: anyhow::Error| (End::Signal(format!("{e:#}")), false);
     prepare_attempt_phase(ctx);
@@ -2594,6 +2644,7 @@ fn session_inner(
             } else if crate::relay::is_live_hint_retry(&e) {
                 (End::LiveHint, false)
             } else {
+                *absence_eligible = absence_diagnosable(&ctx.target, Some(&e));
                 sig(e)
             });
         }
@@ -6791,6 +6842,86 @@ mod tests {
     }
 
     #[test]
+    fn signal_fan_in_preserves_typed_host_timeout_across_mixed_errors() {
+        use crate::relay::{host_response_timeout_error, is_host_response_timeout};
+        for timeout_first in [true, false] {
+            let (tx, rx) = channel();
+            if timeout_first {
+                tx.send(Err(host_response_timeout_error())).unwrap();
+                tx.send(Err(anyhow!("broker-b: conexão recusada"))).unwrap();
+            } else {
+                tx.send(Err(anyhow!("broker-a: conexão recusada"))).unwrap();
+                tx.send(Err(host_response_timeout_error())).unwrap();
+            }
+            drop(tx);
+            let out = collect_signal_results(rx, || {});
+            match out {
+                Err(SignalFailure::Other(e)) => {
+                    assert!(
+                        is_host_response_timeout(&e),
+                        "timeout tipado preservado (timeout_first={timeout_first}): {e:#}"
+                    );
+                }
+                other => panic!(
+                    "esperado Other com timeout tipado (timeout_first={timeout_first}), obtido {other:?}"
+                ),
+            }
+        }
+
+        // Authenticated response and Live hint keep precedence over the
+        // mixed typed-timeout/transport failures.
+        let (tx, rx) = channel();
+        tx.send(Err(host_response_timeout_error())).unwrap();
+        tx.send(Err(anyhow!("transporte"))).unwrap();
+        tx.send(Ok(serde_json::json!({ "res": { "answer": {} } })))
+            .unwrap();
+        drop(tx);
+        assert!(collect_signal_results(rx, || {}).is_ok());
+        let hinted = std::cell::Cell::new(false);
+        let (tx, rx) = channel();
+        tx.send(Err(host_response_timeout_error())).unwrap();
+        tx.send(Err(anyhow!("transporte"))).unwrap();
+        tx.send(Err(crate::relay::live_hint_retry_error())).unwrap();
+        drop(tx);
+        let out = collect_signal_results(rx, || hinted.set(true));
+        assert!(matches!(out, Err(SignalFailure::LiveHintRetry)));
+        assert!(hinted.get(), "pista dispara cancelamento dos irmãos");
+
+        // A plain textual timeout without the typed marker is not promoted:
+        // the historic first-error rule still applies.
+        for plain_first in [true, false] {
+            let (tx, rx) = channel();
+            if plain_first {
+                tx.send(Err(anyhow!("sem resposta do host"))).unwrap();
+                tx.send(Err(anyhow!("broker-b: transporte"))).unwrap();
+            } else {
+                tx.send(Err(anyhow!("broker-a: transporte"))).unwrap();
+                tx.send(Err(anyhow!("sem resposta do host"))).unwrap();
+            }
+            drop(tx);
+            let out = collect_signal_results(rx, || {});
+            match out {
+                Err(SignalFailure::Other(e)) => {
+                    assert!(
+                        !is_host_response_timeout(&e),
+                        "texto comum não vira timeout tipado: {e:#}"
+                    );
+                    let expected = if plain_first {
+                        "sem resposta do host"
+                    } else {
+                        "broker-a"
+                    };
+                    assert!(
+                        e.to_string().contains(expected),
+                        "primeiro erro histórico preservado: {e:#}"
+                    );
+                }
+                other => panic!("esperado Other, obtido {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn signal_fan_in_live_hint_outranks_cancellations_but_available_response_wins() {
         use std::cell::Cell;
         let hinted = Cell::new(false);
@@ -7691,6 +7822,142 @@ mod tests {
             other => panic!("expected Wait, got {other:?}"),
         }
         assert_eq!(connection.state(), &ConnectionState::BeforeSdp);
+    }
+
+    #[test]
+    fn waiting_is_absence_only_after_owner_presence_timeout() {
+        use crate::relay::{PresenceGate, RoomDecision};
+        let t0 = Instant::now();
+        let timeout = crate::relay::host_response_timeout_error();
+        let plain_timeout_text = anyhow::anyhow!("sem resposta do host");
+        let offline = anyhow::anyhow!("resolver broker:443: falha de rede");
+        let local_other = anyhow::anyhow!("cancelado");
+
+        // Owner/legacy route + connected broker that waited the full request
+        // timeout with a Waiting gate: real absence, keep the normal
+        // NoTransmitter wait (no error, no retry action).
+        for target in [
+            None,
+            Some(OriginTarget {
+                identity: "dono".into(),
+                owner: true,
+            }),
+        ] {
+            assert!(absence_diagnosable(&target, Some(&timeout)));
+            let mut gate = PresenceGate::new();
+            gate.begin_attempt("attempt-1");
+            let raw = Some(gate.decision(1_000));
+            assert_eq!(raw, Some(RoomDecision::Waiting));
+            let decision = filtered_presence_decision(raw, true);
+            assert_eq!(decision, Some(RoomDecision::Waiting));
+            let mut connection = Connection::new();
+            let outcome = observe_internet_attempt_with_decision(
+                &mut connection,
+                Err((End::Signal("sem resposta do host".into()), false)),
+                AttemptMeta::default(),
+                decision,
+                t0,
+            );
+            assert_eq!(
+                outcome,
+                InternetAttemptOutcome::Wait {
+                    msg: "Aguardando quem transmite…".into(),
+                    delivered: false,
+                }
+            );
+            assert_eq!(connection.state(), &ConnectionState::NoTransmitter);
+            assert_eq!(connection.diagnostic(), None);
+            assert_eq!(connection.manual_retry(), RetryAction::None);
+        }
+
+        // Offline/connection failures, local pre-signaling errors, and a
+        // plain error that merely repeats the historic timeout text without
+        // the typed marker prove nothing about the room, so the gate's
+        // default Waiting is filtered to None and the attempt stays a pre-SDP
+        // transient, never NoTransmitter.
+        assert!(!crate::relay::is_host_response_timeout(&plain_timeout_text));
+        assert!(!absence_diagnosable(&None, None));
+        assert!(!absence_diagnosable(&None, Some(&offline)));
+        assert!(!absence_diagnosable(&None, Some(&local_other)));
+        assert!(!absence_diagnosable(&None, Some(&plain_timeout_text)));
+
+        // A non-owner (joiner transmitter) origin has no room-presence
+        // subscription at all: even a full timeout cannot diagnose absence.
+        let joiner = Some(OriginTarget {
+            identity: "tx-joiner".into(),
+            owner: false,
+        });
+        assert!(!absence_diagnosable(&joiner, Some(&timeout)));
+        assert!(!absence_diagnosable(&joiner, None));
+
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let raw = Some(gate.decision(1_000));
+        assert_eq!(raw, Some(RoomDecision::Waiting));
+        for (target, err) in [
+            (&None, None),
+            (&None, Some(&offline)),
+            (&None, Some(&plain_timeout_text)),
+            (&joiner, Some(&timeout)),
+        ] {
+            let eligible = absence_diagnosable(target, err);
+            assert!(!eligible);
+            let decision = filtered_presence_decision(raw, eligible);
+            assert_eq!(decision, None);
+            let mut connection = Connection::new();
+            let mut state = InternetRetryState::default();
+            let recovery = recover_internet_attempt_with_decision(
+                &mut connection,
+                Err((End::Signal("falha local".into()), false)),
+                AttemptMeta::default(),
+                decision,
+                &mut state,
+                t0,
+            );
+            match recovery {
+                InternetRecovery::Wait {
+                    msg,
+                    delay,
+                    dropped_after_video,
+                } => {
+                    assert_eq!(msg, "Aguardando quem transmite…");
+                    assert_eq!(delay, Duration::from_secs(3));
+                    assert!(!dropped_after_video);
+                }
+                other => panic!("expected Wait, got {other:?}"),
+            }
+            assert_eq!(connection.state(), &ConnectionState::BeforeSdp);
+            assert_eq!(connection.diagnostic(), None);
+            assert_eq!(connection.manual_retry(), RetryAction::None);
+            assert_eq!(state.retries, 0);
+        }
+
+        // ICE failure after authenticated SDP keeps its own rule regardless
+        // of the presence filtering: initial diagnostic + scheduled retry.
+        let meta = AttemptMeta {
+            sdp_authenticated: true,
+            ..AttemptMeta::default()
+        };
+        let mut connection = Connection::new();
+        let outcome = observe_internet_attempt_with_decision(
+            &mut connection,
+            Err((
+                End::Ice {
+                    local_v6: false,
+                    remote_v6: false,
+                },
+                false,
+            )),
+            meta,
+            None,
+            t0,
+        );
+        let InternetAttemptOutcome::IceRetry { retry, .. } = outcome else {
+            panic!("expected IceRetry, got {outcome:?}");
+        };
+        assert_eq!(retry.diagnostic.kind, FailureKind::Initial);
+        assert_eq!(retry.diagnostic.code.as_str(), "ICE-TIMEOUT");
+        assert_eq!(retry.delay, Duration::from_secs(2));
     }
 
     #[test]

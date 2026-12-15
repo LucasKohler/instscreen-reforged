@@ -433,6 +433,10 @@ struct NegotiationState {
     failed_primaries: HashSet<String>,
     triggered: bool,
     outcome: Option<ReserveOutcome>,
+    // Live notices first observed by the reserve before its offer; the shared
+    // gate deduplicates the same notice on primaries, so they consume these
+    // markers to still rearm their retry.
+    pending_primary_live: Vec<(String, u64, u64)>,
 }
 
 impl NegotiationAttempt {
@@ -486,6 +490,30 @@ impl NegotiationAttempt {
 
     fn outcome(&self) -> Option<ReserveOutcome> {
         self.state.lock().unwrap().outcome.clone()
+    }
+
+    fn arm_primary_live_retry(&self, notice: &PresenceNotice) {
+        if notice.kind != PresenceKind::Live {
+            return;
+        }
+        let key = (notice.instance.clone(), notice.connection, notice.revision);
+        let mut state = self.state.lock().unwrap();
+        if !state.pending_primary_live.contains(&key) {
+            state.pending_primary_live.push(key);
+        }
+    }
+
+    fn take_primary_live_retry(&self, notice: &PresenceNotice) -> bool {
+        if notice.kind != PresenceKind::Live {
+            return false;
+        }
+        let key = (notice.instance.clone(), notice.connection, notice.revision);
+        let mut state = self.state.lock().unwrap();
+        let Some(pos) = state.pending_primary_live.iter().position(|k| k == &key) else {
+            return false;
+        };
+        state.pending_primary_live.swap_remove(pos);
+        true
     }
 }
 
@@ -5142,6 +5170,22 @@ impl Conn {
         self.read_packet_raw()
     }
 
+    /// Same as `read_packet` with a shorter socket wait, restoring the normal
+    /// 250 ms timeout afterwards. Used to drain already-queued frames without
+    /// requiring an idle window before publishing.
+    fn read_packet_with_timeout(&mut self, timeout: Duration) -> Result<Option<(u8, u8, Vec<u8>)>> {
+        if let Some(pkt) = self.pending.pop_front() {
+            return Ok(Some(pkt));
+        }
+        if let Some(pkt) = mqtt_next(&mut self.buf) {
+            return Ok(Some(pkt));
+        }
+        set_timeout(&self.ws, Some(timeout));
+        let res = self.read_packet_raw();
+        set_timeout(&self.ws, Some(Duration::from_millis(250)));
+        res
+    }
+
     fn read_packet_raw(&mut self) -> Result<Option<(u8, u8, Vec<u8>)>> {
         loop {
             if let Some(p) = mqtt_next(&mut self.buf) {
@@ -6163,6 +6207,35 @@ pub(crate) fn is_live_hint_retry(err: &anyhow::Error) -> bool {
     err.downcast_ref::<LiveHintRetry>().is_some()
 }
 
+/// Typed real timeout after an offer was actually published and its route
+/// stayed operational waiting for the host response. Distinct from reserve
+/// unavailability or a reserve that never activated/sent, which use generic
+/// errors; the display preserves the historic "sem resposta do host".
+#[derive(Debug)]
+pub(crate) struct HostResponseTimeout;
+
+impl std::fmt::Display for HostResponseTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sem resposta do host")
+    }
+}
+
+impl std::error::Error for HostResponseTimeout {}
+
+pub(crate) fn host_response_timeout_error() -> anyhow::Error {
+    anyhow::Error::new(HostResponseTimeout)
+}
+
+pub(crate) fn is_host_response_timeout(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<HostResponseTimeout>().is_some()
+}
+
+enum PresenceRetryRoute<'a> {
+    None,
+    Arm(&'a NegotiationAttempt),
+    Consume(&'a NegotiationAttempt),
+}
+
 /// Feeds one authenticated presence publish into the gate. Returns true when
 /// a non-retained publish newly makes a `Live` hint current during an active
 /// wait, so the caller can cut the current request short and retry promptly
@@ -6174,7 +6247,13 @@ pub(crate) fn is_live_hint_retry(err: &anyhow::Error) -> bool {
 /// confirms. Renewals of the same revision and cross-broker duplicates of a
 /// hint already current likewise return false (no retry storm). A hint
 /// never confirms anything here: only the authenticated response proof does.
-fn feed_presence_publish(
+///
+/// The optional retry route acts under the same gate lock as the presence
+/// update, so a Live first observed by the inactive reserve is armed before
+/// the primary can process the duplicate, and the primary consumes that
+/// marker before releasing the lock: the deduplicated copy cannot miss it.
+#[allow(clippy::too_many_arguments)]
+fn feed_presence_publish_routed(
     gate: &Arc<Mutex<PresenceGate>>,
     key: &[u8; 32],
     broker: &str,
@@ -6182,6 +6261,7 @@ fn feed_presence_publish(
     payload: &[u8],
     now: u64,
     retained: bool,
+    route: PresenceRetryRoute<'_>,
 ) -> bool {
     let Some((notice, will, offline)) = open_presence_notice(key, topic, payload) else {
         return false;
@@ -6195,11 +6275,51 @@ fn feed_presence_publish(
             notice.revision,
             now,
         );
-        false
-    } else {
-        let became_live = gate.note_notice(broker, &notice, now, false);
-        became_live && !retained
+        return false;
     }
+    let became_live = gate.note_notice(broker, &notice, now, false);
+    let mut prompt_retry = became_live && !retained;
+    match route {
+        PresenceRetryRoute::None => {}
+        PresenceRetryRoute::Arm(attempt) => {
+            if prompt_retry {
+                attempt.arm_primary_live_retry(&notice);
+            }
+        }
+        PresenceRetryRoute::Consume(attempt) => {
+            if !prompt_retry
+                && !retained
+                && notice.kind == PresenceKind::Live
+                && now <= notice.expires_at
+                && attempt.take_primary_live_retry(&notice)
+            {
+                prompt_retry = true;
+            }
+        }
+    }
+    prompt_retry
+}
+
+#[cfg(test)]
+fn feed_presence_publish(
+    gate: &Arc<Mutex<PresenceGate>>,
+    key: &[u8; 32],
+    broker: &str,
+    topic: &str,
+    payload: &[u8],
+    now: u64,
+    retained: bool,
+) -> bool {
+    feed_presence_publish_routed(
+        gate,
+        key,
+        broker,
+        topic,
+        payload,
+        now,
+        retained,
+        PresenceRetryRoute::None,
+    )
 }
 
 /// Sends `body` on one broker using a shared `(vid, ts)` so the host deduplicates parallel requests,
@@ -6428,15 +6548,29 @@ fn viewer_request_primary(
                 // next attempt — with a fresh viewer id, still deduplicated
                 // across brokers — promptly gets the authenticated response.
                 // Renewals/duplicates return false, so no offer storm.
-                let prompt_retry = feed_presence_publish(
-                    &gate,
-                    &key,
-                    url,
-                    &pub_topic,
-                    &p,
-                    now_secs(),
-                    flags & 0x01 != 0,
-                );
+                let retained = flags & 0x01 != 0;
+                let prompt_retry = match attempt.as_deref() {
+                    Some(attempt) => feed_presence_publish_routed(
+                        &gate,
+                        &key,
+                        url,
+                        &pub_topic,
+                        &p,
+                        now_secs(),
+                        retained,
+                        PresenceRetryRoute::Consume(attempt),
+                    ),
+                    None => feed_presence_publish_routed(
+                        &gate,
+                        &key,
+                        url,
+                        &pub_topic,
+                        &p,
+                        now_secs(),
+                        retained,
+                        PresenceRetryRoute::None,
+                    ),
+                };
                 if prompt_retry {
                     if let Some(attempt) = &attempt {
                         attempt.set_outcome(ReserveOutcome::LiveHint);
@@ -6476,7 +6610,7 @@ fn viewer_request_primary(
     if is_primary && let Some(attempt) = &attempt {
         attempt.note_primary_failed(url);
     }
-    Err(anyhow!("sem resposta do host"))
+    Err(host_response_timeout_error())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6518,6 +6652,62 @@ fn viewer_request_reserve(
     };
     let env_bytes = serde_json::to_vec(&env)?;
     let end = Instant::now() + timeout;
+    enum ReservePublish {
+        Continue,
+        Response(serde_json::Value),
+        LiveHint,
+    }
+    // One forwarding path for every publish received by the reserve: pre-offer
+    // presence is consumed/armed atomically (both drain and normal reads),
+    // pre-offer replies are discarded, and post-offer replies/Live hints act.
+    let handle_publish = |pub_topic: &str, payload: &[u8], retained: bool, sent: bool| {
+        if presence_topics.iter().any(|topic| topic == pub_topic) {
+            let route = if sent {
+                PresenceRetryRoute::None
+            } else {
+                PresenceRetryRoute::Arm(attempt.as_ref())
+            };
+            let prompt_retry = feed_presence_publish_routed(
+                &gate,
+                &key,
+                url,
+                pub_topic,
+                payload,
+                now_secs(),
+                retained,
+                route,
+            );
+            return if sent && prompt_retry {
+                ReservePublish::LiveHint
+            } else {
+                ReservePublish::Continue
+            };
+        }
+        if !sent {
+            return ReservePublish::Continue;
+        }
+        let plain = if pub_topic == t_v2_v {
+            open_aad(&key, t_v2_v.as_bytes(), payload)
+        } else if pub_topic == t_v1_v {
+            open(&key, payload)
+        } else {
+            None
+        };
+        if let Some(plain) = plain
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain)
+            && v.get("res").is_some()
+        {
+            if pub_topic == t_v2_v
+                && let Some(notice) = presence_notice_from_response(&v, vid)
+            {
+                gate.lock()
+                    .unwrap()
+                    .note_response(url, vid, &notice, now_secs());
+            }
+            return ReservePublish::Response(v);
+        }
+        ReservePublish::Continue
+    };
     let mut conn: Option<Conn> = None;
     let mut last_connect: Option<Instant> = None;
     let mut last_ping: Option<Instant> = None;
@@ -6554,10 +6744,8 @@ fn viewer_request_reserve(
         }
         let mut drop_conn = false;
         if let Some(c) = conn.as_mut() {
-            let mut drain_before_offer = false;
-            if !sent
-                && !attempt.should_activate()
-                && last_ping.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            let activate = !sent && attempt.should_activate();
+            if !activate && !sent && last_ping.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
             {
                 last_ping = Some(Instant::now());
                 if c.ws.send(Message::binary(vec![0xC0, 0x00])).is_err() {
@@ -6565,92 +6753,88 @@ fn viewer_request_reserve(
                 }
             }
             if !drop_conn {
-                // Presence is consumed as soon as the subscription is ready,
-                // including before the offer is published. A reply frame read
-                // before the offer exists is drained without being accepted.
-                match c.read_packet() {
-                    Ok(Some((3, flags, body))) => {
-                        if let Some((pub_topic, p)) = mqtt_parse_publish(flags, &body) {
-                            if presence_topics.contains(&pub_topic) {
-                                let prompt_retry = feed_presence_publish(
-                                    &gate,
-                                    &key,
-                                    url,
-                                    &pub_topic,
-                                    &p,
-                                    now_secs(),
-                                    flags & 0x01 != 0,
-                                );
-                                if sent && prompt_retry {
-                                    attempt.set_outcome(ReserveOutcome::LiveHint);
-                                    if let Some(c) = cancel {
-                                        c.store(true, Relaxed);
+                if activate {
+                    // Drain only frames already queued/received before
+                    // publishing: bounded so continuous pre-offer traffic can
+                    // neither starve the offer nor require a 250 ms idle read.
+                    let drain_deadline = Instant::now() + Duration::from_millis(50);
+                    loop {
+                        match c.read_packet_with_timeout(Duration::from_millis(5)) {
+                            Ok(Some((3, flags, body))) => {
+                                if let Some((pub_topic, p)) = mqtt_parse_publish(flags, &body) {
+                                    match handle_publish(&pub_topic, &p, flags & 0x01 != 0, sent) {
+                                        ReservePublish::Continue => {}
+                                        ReservePublish::Response(v) => {
+                                            attempt
+                                                .set_outcome(ReserveOutcome::Response(v.clone()));
+                                            return Ok(v);
+                                        }
+                                        ReservePublish::LiveHint => {
+                                            attempt.set_outcome(ReserveOutcome::LiveHint);
+                                            if let Some(c) = cancel {
+                                                c.store(true, Relaxed);
+                                            }
+                                            return Err(live_hint_retry_error());
+                                        }
                                     }
-                                    return Err(live_hint_retry_error());
                                 }
-                                // Before the offer, a Live hint only updates the
-                                // gate (no retry/cancel to answer); drain any
-                                // queued frames before offering so an old
-                                // Online->Live burst cannot cancel the offer
-                                // just sent.
-                                drain_before_offer = !sent;
-                            } else if sent {
-                                let plain = if pub_topic == t_v2_v {
-                                    open_aad(&key, t_v2_v.as_bytes(), &p)
-                                } else if pub_topic == t_v1_v {
-                                    open(&key, &p)
-                                } else {
-                                    None
-                                };
-                                if let Some(plain) = plain
-                                    && let Ok(v) =
-                                        serde_json::from_slice::<serde_json::Value>(&plain)
-                                    && v.get("res").is_some()
-                                {
-                                    if pub_topic == t_v2_v
-                                        && let Some(notice) = presence_notice_from_response(&v, vid)
-                                    {
-                                        gate.lock().unwrap().note_response(
-                                            url,
-                                            vid,
-                                            &notice,
-                                            now_secs(),
-                                        );
-                                    }
-                                    attempt.set_outcome(ReserveOutcome::Response(v.clone()));
-                                    return Ok(v);
-                                }
-                            } else {
-                                drain_before_offer = true;
                             }
-                        } else if !sent {
-                            drain_before_offer = true;
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(_) => {
+                                drop_conn = true;
+                                break;
+                            }
+                        }
+                        if Instant::now() >= drain_deadline {
+                            break;
                         }
                     }
-                    Ok(Some(_)) => {
-                        if !sent {
-                            drain_before_offer = true;
+                    if !drop_conn
+                        && !cancel.is_some_and(|c| c.load(Relaxed))
+                        && attempt.outcome().is_none()
+                    {
+                        if c.ws
+                            .send(Message::binary(mqtt_publish(
+                                &t_v2_h,
+                                &seal_aad(&key, t_v2_h.as_bytes(), &env_bytes),
+                            )))
+                            .is_err()
+                        {
+                            drop_conn = true;
+                        } else {
+                            sent = true;
+                            offer_started = Some(Instant::now());
                         }
                     }
-                    Ok(None) => {}
-                    Err(_) => drop_conn = true,
-                }
-            }
-            if drain_before_offer {
-                continue;
-            }
-            if !drop_conn && !sent && attempt.should_activate() {
-                if c.ws
-                    .send(Message::binary(mqtt_publish(
-                        &t_v2_h,
-                        &seal_aad(&key, t_v2_h.as_bytes(), &env_bytes),
-                    )))
-                    .is_err()
-                {
-                    drop_conn = true;
                 } else {
-                    sent = true;
-                    offer_started = Some(Instant::now());
+                    // Presence is consumed as soon as the subscription is
+                    // ready, including before the offer is published. A reply
+                    // read before the offer exists is drained without being
+                    // accepted.
+                    match c.read_packet() {
+                        Ok(Some((3, flags, body))) => {
+                            if let Some((pub_topic, p)) = mqtt_parse_publish(flags, &body) {
+                                match handle_publish(&pub_topic, &p, flags & 0x01 != 0, sent) {
+                                    ReservePublish::Continue => {}
+                                    ReservePublish::Response(v) => {
+                                        attempt.set_outcome(ReserveOutcome::Response(v.clone()));
+                                        return Ok(v);
+                                    }
+                                    ReservePublish::LiveHint => {
+                                        attempt.set_outcome(ReserveOutcome::LiveHint);
+                                        if let Some(c) = cancel {
+                                            c.store(true, Relaxed);
+                                        }
+                                        return Err(live_hint_retry_error());
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => {}
+                        Err(_) => drop_conn = true,
+                    }
                 }
             }
             if !drop_conn
@@ -6679,7 +6863,13 @@ fn viewer_request_reserve(
         }
     }
     attempt.set_outcome(ReserveOutcome::Failed);
-    Err(anyhow!("sem resposta do host"))
+    if sent && conn.is_some() {
+        Err(host_response_timeout_error())
+    } else if conn.is_some() {
+        Err(anyhow!("reserva não ativou: oferta não publicada"))
+    } else {
+        Err(anyhow!("reserva indisponível"))
+    }
 }
 
 /// Test helper / CLI: acts as a viewer — sends `body` and waits for the host's reply.
@@ -12355,5 +12545,384 @@ mod tests {
             "release não transformou a reserva inativa em admissão"
         );
         drop(host);
+    }
+
+    #[test]
+    fn reserve_publishes_offer_under_continuous_pre_offer_traffic() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start();
+        let p3 = SimulatedBroker::start();
+        let reserve = SimulatedBroker::start();
+        let reserve_url = reserve.url();
+        let room = Room {
+            id: "sala-trafego-continuo".into(),
+            token: "token-trafego-continuo".into(),
+        };
+        let host = Relay::start(
+            RelayConfig {
+                brokers: vec![reserve_url.clone()],
+            },
+            &room,
+            synthetic_answer_handler(),
+        )
+        .expect("host só na reserva");
+        wait_until("host na reserva", Duration::from_secs(3), || {
+            host.connected.lock().unwrap()[0]
+        });
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve_url);
+        let gate = reserve_test_gate(&plan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let (brokers_t, room_t, gate_t, stop_t) = (
+            plan.primaries.clone(),
+            room.clone(),
+            gate.clone(),
+            stop.clone(),
+        );
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let target = None;
+            let res = crate::viewer::signal(
+                &crate::viewer::Link::Internet {
+                    room: room_t.id.clone(),
+                    token: room_t.token.clone(),
+                },
+                serde_json::json!({ "sdp": "oferta-trafego-continuo" }),
+                &brokers_t,
+                Some(gate_t),
+                &stop_t,
+                &target,
+            );
+            let _ = tx.send(res);
+        });
+        wait_until(
+            "espectador conectado à reserva",
+            Duration::from_secs(3),
+            || reserve.connect_count() >= 1,
+        );
+        let key = key_for(&room.token);
+        let presence_topic = topic_presence(&room.token);
+        let noise_payload = seal_presence_notice(
+            &key,
+            &presence_topic,
+            &PresenceNotice {
+                instance: "instancia-trafego-continuo".into(),
+                connection: 1,
+                revision: 1,
+                kind: PresenceKind::Online,
+                expires_at: now_secs() + 120,
+            },
+            false,
+        );
+        let day = utc_day(now_secs());
+        let host_topic = topic_host_v2(&room.token, day);
+        // Tráfego contínuo (sem janela ociosa de 250 ms) desde antes do
+        // gatilho até a oferta ser publicada na reserva.
+        let offer_deadline = Instant::now() + Duration::from_secs(8);
+        while !reserve.recorded().iter().any(|p| p.topic == host_topic) {
+            reserve.publish(&presence_topic, &noise_payload, true);
+            assert!(
+                Instant::now() < offer_deadline,
+                "reserva deve publicar a oferta sob tráfego contínuo"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            started.elapsed() >= RESERVE_AFTER - Duration::from_millis(500),
+            "critério de 5 s preservado sob tráfego contínuo: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < RESERVE_AFTER + Duration::from_secs(1),
+            "publicação não pode exigir janela ociosa: {:?}",
+            started.elapsed()
+        );
+        let (answer, _) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("resultado da negociação sob tráfego contínuo")
+            .expect("host responde à oferta publicada na reserva");
+        assert_eq!(answer["answer"]["type"], "answer");
+        assert_eq!(
+            reserve
+                .recorded()
+                .iter()
+                .filter(|p| p.topic == host_topic)
+                .count(),
+            1,
+            "uma única oferta publicada"
+        );
+        handle.join().unwrap();
+        drop(host);
+    }
+
+    #[test]
+    fn live_first_on_inactive_reserve_rearms_primary_retry_when_duplicate_is_deduped() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start_rejecting();
+        let p3 = SimulatedBroker::start_rejecting();
+        let reserve = SimulatedBroker::start();
+        let reserve_url = reserve.url();
+        let room = Room {
+            id: "sala-live-reserva-inativa".into(),
+            token: "token-live-reserva-inativa".into(),
+        };
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve_url);
+        let gate = reserve_test_gate(&plan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let (brokers_t, room_t, gate_t, stop_t) = (
+            plan.primaries.clone(),
+            room.clone(),
+            gate.clone(),
+            stop.clone(),
+        );
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let target = None;
+            let res = crate::viewer::signal(
+                &crate::viewer::Link::Internet {
+                    room: room_t.id.clone(),
+                    token: room_t.token.clone(),
+                },
+                serde_json::json!({ "sdp": "oferta-live-reserva-inativa" }),
+                &brokers_t,
+                Some(gate_t),
+                &stop_t,
+                &target,
+            );
+            let _ = tx.send(res);
+        });
+        let host_topic = topic_host_v2(&room.token, utc_day(now_secs()));
+        wait_until(
+            "primário ativo com oferta enviada e reserva conectada",
+            Duration::from_secs(4),
+            || reserve.connect_count() >= 1 && p1.recorded().iter().any(|p| p.topic == host_topic),
+        );
+        let key = key_for(&room.token);
+        let presence_topic = topic_presence(&room.token);
+        let live_payload = seal_presence_notice(
+            &key,
+            &presence_topic,
+            &PresenceNotice {
+                instance: "instancia-live-reserva".into(),
+                connection: 1,
+                revision: 1,
+                kind: PresenceKind::Live,
+                expires_at: now_secs() + 120,
+            },
+            false,
+        );
+        // A reserva inativa lê o Live primeiro e registra a dica no gate
+        // compartilhado; a cópia que chega ao primário é deduplicada.
+        reserve.publish(&presence_topic, &live_payload, false);
+        wait_until(
+            "dica Live registrada pela reserva",
+            Duration::from_secs(2),
+            || {
+                gate.lock()
+                    .unwrap()
+                    .hints
+                    .get(&reserve_url)
+                    .is_some_and(|s| s.kind == PresenceKind::Live)
+            },
+        );
+        p1.publish(&presence_topic, &live_payload, false);
+        let res = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("retry primário rearmado pela reserva inativa");
+        let err = match res {
+            Err(e) => e,
+            Ok((v, _)) => panic!("dica Live não é resposta autenticada: {v}"),
+        };
+        assert!(
+            is_live_hint_retry(&err),
+            "motivo tipado de retry, obtido: {err:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "retry veio antes do gatilho de ativação: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !reserve.recorded().iter().any(|p| p.topic == host_topic),
+            "dica Live não antecipa a oferta nem a ativação da reserva"
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(now_secs()),
+            RoomDecision::Attempt,
+            "dica orienta Attempt sem confirmar Live"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn primary_published_timeout_is_typed_host_response_timeout() {
+        use simulated_broker::SimulatedBroker;
+        let broker = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-timeout-primario".into(),
+            token: "token-timeout-primario".into(),
+        };
+        let (vid, ts) = new_viewer_id();
+        let started = Instant::now();
+        let err = viewer_request_with_vid(
+            &broker.url(),
+            &room.id,
+            &room.token,
+            &vid,
+            ts,
+            serde_json::json!({ "sdp": "oferta-timeout-primario" }),
+            Duration::from_millis(300),
+            None,
+        )
+        .expect_err("primário sem resposta deve expirar");
+        assert!(
+            is_host_response_timeout(&err),
+            "timeout real após envio é tipado: {err:#}"
+        );
+        assert_eq!(err.to_string(), "sem resposta do host");
+        let host_topic = topic_host_v2(&room.token, utc_day(ts));
+        assert!(
+            broker.recorded().iter().any(|p| p.topic == host_topic),
+            "oferta foi publicada antes do timeout"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn reserve_timeout_is_typed_only_when_published_and_online() {
+        use simulated_broker::SimulatedBroker;
+        let room = Room {
+            id: "sala-timeout-reserva".into(),
+            token: "token-timeout-reserva".into(),
+        };
+        let primaries = vec![
+            "ws://127.0.0.1:1/primario-1".to_string(),
+            "ws://127.0.0.1:1/primario-2".to_string(),
+            "ws://127.0.0.1:1/primario-3".to_string(),
+        ];
+        let run_reserve = |reserve_url: &str,
+                           plan: &BrokerPlan,
+                           timeout: Duration,
+                           trigger: bool|
+         -> anyhow::Error {
+            let gate = reserve_test_gate(plan);
+            let vid = "vid-timeout-reserva";
+            let ts = now_secs();
+            gate.lock()
+                .unwrap()
+                .begin_attempt_for_brokers(vid, &plan.primaries);
+            let attempt = gate.lock().unwrap().negotiation().expect("tentativa");
+            if trigger {
+                for primary in &plan.primaries {
+                    attempt.note_primary_failed(primary);
+                }
+            }
+            viewer_request_reserve(
+                attempt,
+                reserve_url,
+                &room.id,
+                &room.token,
+                vid,
+                ts,
+                serde_json::json!({ "sdp": "oferta-timeout-reserva" }),
+                timeout,
+                None,
+                gate,
+                None,
+                true,
+                true,
+            )
+            .expect_err("reserva sem resposta deve expirar")
+        };
+
+        // Nunca abriu: erro genérico, nunca timeout tipado.
+        let closed = SimulatedBroker::start_rejecting();
+        let plan = reserve_test_plan(primaries.clone(), &closed.url());
+        let err_never_open = run_reserve(&closed.url(), &plan, Duration::from_millis(250), false);
+        assert!(
+            !is_host_response_timeout(&err_never_open),
+            "reserva que nunca abriu não emite timeout tipado: {err_never_open:#}"
+        );
+        assert_ne!(err_never_open.to_string(), "sem resposta do host");
+
+        // Conectada mas sem ativar/publicar: erro genérico distinto.
+        let reserve = SimulatedBroker::start();
+        let plan = reserve_test_plan(primaries.clone(), &reserve.url());
+        let err_never_active =
+            run_reserve(&reserve.url(), &plan, Duration::from_millis(250), false);
+        assert!(
+            !is_host_response_timeout(&err_never_active),
+            "reserva que nunca ativou não emite timeout tipado: {err_never_active:#}"
+        );
+        assert_ne!(err_never_active.to_string(), "sem resposta do host");
+        assert_ne!(err_never_open.to_string(), err_never_active.to_string());
+
+        // Publicou e seguiu operacional aguardando resposta: timeout tipado.
+        let reserve = SimulatedBroker::start();
+        let plan = reserve_test_plan(primaries.clone(), &reserve.url());
+        let host_topic = topic_host_v2(&room.token, utc_day(now_secs()));
+        let err_timeout = run_reserve(&reserve.url(), &plan, Duration::from_millis(300), true);
+        assert!(
+            is_host_response_timeout(&err_timeout),
+            "reserva que publicou e aguardou expira tipada: {err_timeout:#}"
+        );
+        assert_eq!(err_timeout.to_string(), "sem resposta do host");
+        assert!(reserve.recorded().iter().any(|p| p.topic == host_topic));
+
+        // Publicou mas ficou indisponível depois: nunca vira timeout tipado.
+        let reserve = SimulatedBroker::start();
+        let plan = reserve_test_plan(primaries.clone(), &reserve.url());
+        let reserve_url = reserve.url();
+        let host_topic = topic_host_v2(&room.token, utc_day(now_secs()));
+        let gate = reserve_test_gate(&plan);
+        let vid = "vid-timeout-reserva-offline";
+        let ts = now_secs();
+        gate.lock()
+            .unwrap()
+            .begin_attempt_for_brokers(vid, &plan.primaries);
+        let attempt = gate.lock().unwrap().negotiation().expect("tentativa");
+        for primary in &plan.primaries {
+            attempt.note_primary_failed(primary);
+        }
+        let (tx, rx) = channel();
+        let room_id = room.id.clone();
+        let room_token = room.token.clone();
+        std::thread::spawn(move || {
+            let res = viewer_request_reserve(
+                attempt,
+                &reserve_url,
+                &room_id,
+                &room_token,
+                vid,
+                ts,
+                serde_json::json!({ "sdp": "oferta-reserva-offline" }),
+                Duration::from_secs(1),
+                None,
+                gate,
+                None,
+                true,
+                true,
+            );
+            let _ = tx.send(res);
+        });
+        wait_until(
+            "oferta publicada antes de cair",
+            Duration::from_secs(2),
+            || reserve.recorded().iter().any(|p| p.topic == host_topic),
+        );
+        reserve.set_reject(true);
+        reserve.drop_clients();
+        let err_offline = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("resultado da reserva offline")
+            .expect_err("reserva offline não responde");
+        assert!(
+            !is_host_response_timeout(&err_offline),
+            "reserva que ficou indisponível não emite timeout tipado: {err_offline:#}"
+        );
+        assert_ne!(err_offline.to_string(), "sem resposta do host");
     }
 }

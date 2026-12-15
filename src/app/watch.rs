@@ -104,6 +104,100 @@ pub(crate) fn retry_action_label(compact: bool) -> &'static str {
     }
 }
 
+/// Accessible name of the manual retry action: the compact visual label may
+/// shorten to "Tentar", but assistive tech always gets the full meaning.
+pub(crate) fn retry_action_accessible_label() -> &'static str {
+    "Tentar de novo"
+}
+
+const RETRY_TOOLTIP: &str = "Tentar de novo agora";
+const COMPACT_CELL_PAD: f32 = 4.0;
+const COMPACT_GAP: f32 = 1.5;
+const COMPACT_SPINNER: f32 = 12.0;
+const COMPACT_MSG_H: f32 = 16.0;
+const COMPACT_SUMMARY_H: f32 = 14.0;
+const COMPACT_RETRY_H: f32 = 36.0;
+
+/// Exact geometry of the compact connecting overlay inside a narrow strip tile
+/// or the automatic PiP inset. Keeping the retry button in its own bottom slot
+/// (and reserving the text lines above it) guarantees that the 92 px strip
+/// band and the 90 px PiP inset never clip or cover the clickable retry hitbox.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CompactConnectingLayout {
+    inner: Rect,
+    spinner: Rect,
+    message: Rect,
+    summary: Option<Rect>,
+    retry: Option<Rect>,
+}
+
+fn compact_connecting_layout(
+    cell: Rect,
+    has_notice: bool,
+    can_retry: bool,
+) -> CompactConnectingLayout {
+    let inner = cell.shrink(COMPACT_CELL_PAD);
+    let retry = (has_notice && can_retry).then(|| {
+        let width = (inner.width() - 8.0)
+            .clamp(24.0, 120.0)
+            .min(inner.width().max(24.0));
+        let height = COMPACT_RETRY_H.min(inner.height().max(0.0));
+        Rect::from_min_size(
+            pos2(inner.center().x - width * 0.5, inner.bottom() - height),
+            vec2(width, height),
+        )
+    });
+    let content_bottom = retry.map_or(inner.bottom(), |r| r.top() - COMPACT_GAP);
+    let mut content_h = COMPACT_SPINNER + COMPACT_GAP + COMPACT_MSG_H;
+    if has_notice {
+        content_h += COMPACT_GAP + COMPACT_SUMMARY_H;
+    }
+    let available = (content_bottom - inner.top()).max(0.0);
+    let top = inner.top() + ((available - content_h) * 0.5).max(0.0);
+    let spinner = Rect::from_min_size(
+        pos2(inner.center().x - COMPACT_SPINNER * 0.5, top),
+        vec2(COMPACT_SPINNER, COMPACT_SPINNER),
+    );
+    let message = Rect::from_min_size(
+        pos2(inner.left(), spinner.bottom() + COMPACT_GAP),
+        vec2(inner.width(), COMPACT_MSG_H),
+    );
+    let summary = has_notice.then(|| {
+        Rect::from_min_size(
+            pos2(inner.left(), message.bottom() + COMPACT_GAP),
+            vec2(inner.width(), COMPACT_SUMMARY_H),
+        )
+    });
+    CompactConnectingLayout {
+        inner,
+        spinner,
+        message,
+        summary,
+        retry,
+    }
+}
+
+/// Compact manual retry: reuses the standard ghost button constrained to the
+/// reserved bottom slot, so the egui hitbox and focus/accessibility metadata
+/// stay identical to the wide overlay instead of a hand-painted imitation.
+fn compact_retry_button(ui: &mut egui::Ui, rect: Rect) -> egui::Response {
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down_justified(egui::Align::Center)),
+        |ui| {
+            let retry = ghost(ui, retry_action_label(true), COMPACT_RETRY_H)
+                .on_hover_text(RETRY_TOOLTIP)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            retry.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, retry_action_accessible_label())
+            });
+            retry
+        },
+    )
+    .inner
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WatchLayout {
     /// Responsive grid showing every watched screen simultaneously (no switching needed).
@@ -1028,12 +1122,22 @@ impl App {
                                 ui.label(muted(reason, 12.5));
                             }
                             ui.add_space(4.0);
-                            if notice.can_retry
-                                && ghost(ui, retry_action_label(false), 32.0).clicked()
-                                && let Some(s) = self.focused()
-                            {
-                                s.watch.retry_now();
-                                ui.ctx().request_repaint();
+                            if notice.can_retry {
+                                let retry = ghost(ui, retry_action_label(false), 32.0)
+                                    .on_hover_text(RETRY_TOOLTIP);
+                                retry.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        true,
+                                        retry_action_accessible_label(),
+                                    )
+                                });
+                                if retry.clicked()
+                                    && let Some(s) = self.focused()
+                                {
+                                    s.watch.retry_now();
+                                    ui.ctx().request_repaint();
+                                }
                             }
                             ui.add_space(4.0);
                         }
@@ -1825,48 +1929,57 @@ impl App {
         match &phase {
             Phase::Connecting(msg) => {
                 let compact = mode == CellMode::Strip || rect.height() < 160.0;
-                let inner = rect.shrink(if compact { 8.0 } else { 18.0 });
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    ui.vertical_centered(|ui| {
-                        let pad =
-                            ((inner.height() - if compact { 44.0 } else { 80.0 }) * 0.5).max(4.0);
-                        ui.add_space(pad);
-                        ui.add(
-                            egui::Spinner::new()
-                                .size(if compact { 18.0 } else { 28.0 })
-                                .color(acc()),
+                if compact {
+                    let has_notice = connecting_notice.is_some();
+                    let can_retry = connecting_notice.as_ref().is_some_and(|n| n.can_retry);
+                    let layout = compact_connecting_layout(rect, has_notice, can_retry);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        ui.put(
+                            layout.spinner,
+                            egui::Spinner::new().size(COMPACT_SPINNER).color(acc()),
                         );
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(msg)
-                                    .size(if compact { 11.5 } else { 13.5 })
-                                    .color(tx()),
-                            )
-                            .truncate(),
+                        ui.put(
+                            layout.message,
+                            egui::Label::new(RichText::new(msg).size(11.5).color(tx())).truncate(),
                         );
                         if let Some(notice) = &connecting_notice {
-                            if compact {
-                                let tooltip = connecting_tooltip(notice);
-                                ui.add_space(2.0);
-                                let resp = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(&notice.compact_summary)
-                                                .size(10.5)
-                                                .color(tx()),
-                                        )
-                                        .truncate(),
+                            let tooltip = connecting_tooltip(notice);
+                            let summary_rect =
+                                layout.summary.expect("summary rect in compact layout");
+                            let summary = ui
+                                .put(
+                                    summary_rect,
+                                    egui::Label::new(
+                                        RichText::new(&notice.compact_summary)
+                                            .size(10.5)
+                                            .color(tx()),
                                     )
-                                    .on_hover_text(tooltip.clone());
-                                resp.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::Role::Label,
-                                        true,
-                                        tooltip.clone(),
-                                    )
-                                });
-                            } else {
+                                    .truncate(),
+                                )
+                                .on_hover_text(tooltip.clone());
+                            summary.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Label, true, tooltip.clone())
+                            });
+                            if let Some(retry_rect) = layout.retry
+                                && compact_retry_button(ui, retry_rect).clicked()
+                            {
+                                actions.push(StreamAction::ManualRetry(i));
+                            }
+                        }
+                    });
+                } else {
+                    let inner = rect.shrink(18.0);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                        ui.vertical_centered(|ui| {
+                            let pad = ((inner.height() - 80.0) * 0.5).max(4.0);
+                            ui.add_space(pad);
+                            ui.add(egui::Spinner::new().size(28.0).color(acc()));
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(RichText::new(msg).size(13.5).color(tx()))
+                                    .truncate(),
+                            );
+                            if let Some(notice) = &connecting_notice {
                                 ui.add_space(2.0);
                                 ui.add(
                                     egui::Label::new(
@@ -1882,23 +1995,28 @@ impl App {
                                         .wrap(),
                                     );
                                 }
+                                if notice.can_retry {
+                                    let retry = ghost(ui, retry_action_label(false), 28.0)
+                                        .on_hover_text(RETRY_TOOLTIP);
+                                    retry.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::Button,
+                                            true,
+                                            retry_action_accessible_label(),
+                                        )
+                                    });
+                                    if retry.clicked() {
+                                        actions.push(StreamAction::ManualRetry(i));
+                                    }
+                                }
                             }
-                            if notice.can_retry
-                                && ghost(ui, retry_action_label(compact), 28.0)
-                                    .on_hover_text("Tentar de novo agora")
-                                    .clicked()
-                            {
-                                actions.push(StreamAction::ManualRetry(i));
-                            }
-                        }
-                        if !compact {
                             ui.add_space(8.0);
                             if ghost(ui, "Cancelar", 30.0).clicked() {
                                 actions.push(StreamAction::Close(i));
                             }
-                        }
+                        });
                     });
-                });
+                }
             }
             Phase::Ended { title, text } => {
                 let compact = mode == CellMode::Strip || rect.height() < 165.0;
@@ -2574,7 +2692,8 @@ impl App {
 mod tests {
     use super::{
         BudgetFocusPublish, CellMode, SenderFocusAsk, budget_focus_publish, cell_interaction_id,
-        compute_grid, connecting_notice, connecting_tooltip, focus_layout_plan, grid_cell_rect,
+        compact_connecting_layout, compact_retry_button, compute_grid, connecting_notice,
+        connecting_tooltip, focus_layout_plan, grid_cell_rect, retry_action_accessible_label,
         retry_action_label, sender_focus_plan, webcam_only_focus_correction,
         webcam_only_mutes_others,
     };
@@ -2658,6 +2777,90 @@ mod tests {
             diagnostic: None,
         };
         assert_eq!(connecting_notice(&absent), None);
+    }
+
+    #[test]
+    fn retry_button_geometry_fits_92px_strip_and_90px_pip() {
+        // Horizontal strip tiles are 92 px tall inside the 104 px band
+        // (strip_rect.shrink2(vec2(8, 6))) and the automatic PiP's minimum
+        // 160 px width gives 90 px height (160 * 9 / 16). The retry hitbox
+        // must stay fully inside the cell and clear of every text line.
+        for (w, h) in [
+            (116.0, 92.0),
+            (180.0, 92.0),
+            (160.0, 90.0),
+            (320.0, 90.0),
+            (90.0, 90.0),
+        ] {
+            let cell = Rect::from_min_size(pos2(12.0, 20.0), vec2(w, h));
+            let layout = compact_connecting_layout(cell, true, true);
+            let retry = layout.retry.expect("retry slot when can_retry");
+            let summary = layout.summary.expect("summary slot with notice");
+            assert!(
+                cell.contains_rect(retry),
+                "retry {retry:?} must fit inside cell {cell:?} ({w}x{h})"
+            );
+            assert!(layout.inner.contains_rect(retry));
+            assert!(retry.height() >= 24.0, "clickable height at {w}x{h}");
+            assert!(retry.width() >= 72.0, "clickable width at {w}x{h}");
+            assert!(
+                cell.contains_rect(layout.spinner)
+                    && cell.contains_rect(layout.message)
+                    && cell.contains_rect(summary),
+                "all compact lines stay inside {w}x{h}"
+            );
+            assert!(!retry.intersects(summary));
+            assert!(!retry.intersects(layout.message));
+            assert!(!summary.intersects(layout.message));
+            assert!(!summary.intersects(layout.spinner));
+            assert!(!layout.message.intersects(layout.spinner));
+            // Bottom-anchored button touches only the reserved slot at the
+            // bottom; the text stack stays above it without overlap.
+            assert!(retry.top() >= summary.bottom());
+            assert!(cell.bottom() - retry.bottom() >= 4.0);
+        }
+        // Wide mode keeps the complete visible label and compact keeps a
+        // meaningful accessible name even when its visual label is shortened.
+        assert_eq!(retry_action_label(false), "\u{E72C}  Tentar de novo");
+        assert!(retry_action_label(true).contains("Tentar"));
+        assert_eq!(retry_action_accessible_label(), "Tentar de novo");
+        assert!(retry_action_accessible_label().contains("Tentar de novo"));
+    }
+
+    #[test]
+    fn compact_ghost_retry_fits_reserved_slot() {
+        let ctx = eframe::egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        for (w, h) in [(116.0, 92.0), (180.0, 92.0), (160.0, 90.0), (320.0, 90.0)] {
+            let cell = Rect::from_min_size(pos2(12.0, 20.0), vec2(w, h));
+            let layout = compact_connecting_layout(cell, true, true);
+            let slot = layout.retry.expect("retry slot");
+            let mut actual = None;
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    actual = Some(compact_retry_button(ui, slot).rect);
+                });
+            });
+            output.textures_delta.clear();
+            let actual = actual.expect("compact retry rendered");
+            assert!(
+                cell.contains_rect(actual)
+                    && layout.inner.contains_rect(actual)
+                    && slot.contains_rect(actual),
+                "ghost button {actual:?} must fit inside {cell:?} ({w}x{h})"
+            );
+            assert!(
+                (actual.width() - slot.width()).abs() <= 1.0,
+                "ghost button {actual:?} must span the reserved slot width {slot:?} ({w}x{h})"
+            );
+            assert!(actual.height() >= 24.0, "clickable height at {w}x{h}");
+            assert!(actual.width() >= 72.0, "clickable width at {w}x{h}");
+        }
     }
 
     #[test]
