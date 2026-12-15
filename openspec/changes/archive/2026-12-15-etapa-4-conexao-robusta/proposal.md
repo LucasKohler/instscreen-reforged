@@ -40,4 +40,4 @@ Nenhuma. As três foram decididas pelo Lucas em 15/12/2026 e estão no [design.m
 
 ## Referências
 
-[Plano de arquitetura](../../../docs/plano-arquitetura.html) (§§4, 6–7, 9–10) · [Plano de UI](../../../docs/plano-implementacao-ui.md) (§4, telas 2.2, 2.3 e 3.1).
+[Plano de arquitetura](../../../../docs/plano-arquitetura.html) (§§4, 6–7, 9–10) · [Plano de UI](../../../../docs/plano-implementacao-ui.md) (§4, telas 2.2, 2.3 e 3.1).
