@@ -71,3 +71,4 @@
 2026-12-14 | 2.2 R7 – amostra nova para baseline | pendente | ok (Windows 589, Linux 686, clippy-windows, GTK e OpenSpec strict) | Ajuste local pontual; revisão independente R8 em ctx_fc2af84dfa1f. | 1 | Codex | Codex
 2026-12-14 | Revisão R8 mídia 2.2 | revisão | ok (git diff 8d154a5...dc5fc53; aceite técnico 2.2) | - | 8 | agy ctx_fc2af84dfa1f | Codex
 2026-12-14 | 2.2 viewer, foco, áudio, PiP e orçamento | aceita | ok (Windows 589, Linux 686, clippy-windows, GTK e OpenSpec strict; revisão R8) | - | 8 | pi ctx_4c26a66be692 | Codex
+2026-12-15 | etapa-4-conexao-robusta 1.1 | rejeitada | não rodou (gate de diff reprovado antes de integrar) | Mapeamento aceito pelo roteador suprime STUN mesmo quando a porta não é alcançável; endereços TEST-NET aceitos em produção; prioridade não verificada no SDP negociado. | 1 | pi ctx_9695ca9ec778 | Codex
