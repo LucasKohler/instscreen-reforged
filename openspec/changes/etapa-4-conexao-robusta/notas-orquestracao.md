@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-4-conexao-robusta
 Sessão 1 | Codex | 2026-12-15 | ADE: Orca | branch: LucasKohler/etapa-4
-Próxima tarefa: Conferir 1.2 e a correção da 1.4, revisar código 1.2–1.4 com agy e preparar a sucessora para a matriz real.
+Próxima tarefa: Conferir correções da 1.2 e da 1.4. Revisar código 1.2–1.4 com agy e preparar a sessão sucessora.
 
 ## Decisões (com o porquê)
 - Run run_547320085f56. Base original de67170 (PR #6). Artefatos do Bootstrap em 42f09d6. Branch inclui preparo Orca do PR #10 e planejamento em ondas no 137e9df. conferir_ondas confirmou 6 tarefas em 3 ondas, sem disputa.
@@ -11,6 +11,7 @@ Próxima tarefa: Conferir 1.2 e a correção da 1.4, revisar código 1.2–1.4 c
 - 1.2 aprovada: ConnectMQ wss://broker.connectmq.com:8084/mqtt, três primários indisponíveis ou 5 s sem resposta autenticada. Config personalizada intacta. CONNACK anônimo do broker confirmado; failover do app ainda não medido.
 - Retry aprovado: falha inicial depois de SDP válido e antes do primeiro quadro; reconexão depois do primeiro quadro; aguardar sem transmissor. 2/4/8/16/30 s, teto 30 s e botão manual adianta tentativa sem paralelismo.
 - Matriz aprovada para depois do código, sem bloquear revisão: fixa × fixa, fixa × hotspot de terceira operadora e CGNAT duplo sem IPv6 se viável. 5 sessões por sentido, até 60 s ao quadro + 30 s de vídeo estável.
+- A integração da seleção de brokers exige ajustar a função signal de src/viewer.rs. Autorizei só esse trecho na 1.2, separado do ciclo ICE da 1.4; conferir os hunks ao integrar.
 
 ## Preferências e correções do Lucas
 - Pi implementa, agy revisa. Commits locais, sem push ou PR. Ao fechar o lote abrir sucessora Codex pelo passo F, preservando decisões e fila do Run.
@@ -19,11 +20,12 @@ Próxima tarefa: Conferir 1.2 e a correção da 1.4, revisar código 1.2–1.4 c
 - 1.1 ctx_9695ca9ec778 suprimia STUN, aceitava TEST-NET e não testava prioridade no SDP.
 - 1.1 ctx_fd8603946886 enviava consulta NAT-PMP com quatro bytes e não limitava URLs UPnP ao gateway. Orca não permitiu retry-of de despacho sucedido.
 - 1.4 ctx_c479564af02f: End::Dropped com SDP também cobre watchdog com ICE conectado e era rotulado ICE-TIMEOUT; testes da política prévia usavam uma função fora do caminho de produção.
+- 1.2 ctx_382ec05b99a6 tratava ConnectMQ explicitamente configurado como reserva implícita, perdia resposta pela reserva quando o primário já tinha entregado a oferta e podia atrasar reserva com aberturas de sockets seriais.
 
 ## Pendências e dúvidas abertas
 - 1.6 depende de pessoas e operadoras, após o código. As únicas evidências da 1.1 são de simulação, sem roteador físico, rede entre operadoras ou CGNAT real.
 - As duas rodadas de revisão da 1.1 foram tratadas. Não solicitar terceira rodada para a 1.1.
 
 ## Workers em andamento (dispatch: tarefa)
-- 1.2 Pi ctx_382ec05b99a6 / task_643f5c3c2a32, etapa4-1-2. Worker respondeu que a implementação está pronta e corrige o teste novo que esperava oferta na reserva antes do gatilho. Sem bloqueio externo. Aguarda just verify, just clippy-windows e worker_done.
+- 1.2 correção Pi ctx_bbb2cfd2079f / task_9594397daac7, etapa4-1-2 existente. Lista custom literal, resposta reutilizável entre brokers e gatilho que progride com primários lentos.
 - 1.4 correção Pi ctx_17d18170c6a3 / task_5937d3b6e2d6, etapa4-1-4 existente. Distinguir timeout ICE de vídeo travado e validar política do caminho de produção.
