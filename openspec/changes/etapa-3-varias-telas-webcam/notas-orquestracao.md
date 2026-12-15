@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
-Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-14 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Executar a matriz física da 2.3 quando houver bancada ou aguardar decisão do Lucas sobre revisão da matriz.
+Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-15 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
+Próxima tarefa: Acompanhar a 2.3 após o lançamento, quando houver dados de uso real.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -39,7 +39,7 @@ Próxima tarefa: Executar a matriz física da 2.3 quando houver bancada ou aguar
 - agy R8 ctx_fc2af84dfa1f / task_fba1adf4f92a, gemini-4-neon high, confirmou dc5fc53 sem achados. 2.2 aceita e marcada. Transcript arquivado. Patches dos seis filhos aceitos conferidos em índice temporário, reproduzindo cada blob do filho e sem arquivos não rastreados. Commits de integração ae427bb, 97673c8, aa1a187, 32b4d8e, 4b02814 e 8d154a5 verificados na branch. No viewer original, o integrado preserva a admissão paralela e o RTC corrigido. Em R5.2, a integração ajusta unsafe, Clippy Linux e o custo por AU. D.3 concluído após 4ced0d2. Orca arquivou os transcripts e confirmou remoção das seis worktrees aceitas e de suas branches. Worktree rejeitada da R6 em base incorreta mantida com evidência local.
 
 ## Preferências e correções do Lucas
-- Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos.
+- Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos. Em 15/12, Lucas decidiu acompanhar os cenários específicos da 2.3 com dados do uso real em produção, dispensando novos testes locais de Linux para esta etapa.
 
 ## Tentativas rejeitadas (tarefa: motivo)
 - 1.2 ctx_3d9ce453d78a: renovação do dono, HTTP e liberação desancorada. ctx_2fc22ee81147: falha Linux no teste de renovação e falhas de proteção de prazo/snapshot. Patches em %TEMP%/eng-fluxo-briefings.
@@ -54,7 +54,7 @@ Próxima tarefa: Executar a matriz física da 2.3 quando houver bancada ou aguar
 - Viewer R1 ctx_4b5a25819716: just verify do worker 530. Gate semântico: época de foco verificada fora da aplicação, permitindo pausa ou redução tardia concorrendo com novo foco; sync incidental volta a pedir alta e suprime nova redução. Patch t2 SHA256 D2C4624DF0403E7744FE6591DDDEEB410622B76F06E0FFD4BE1EA777D0E43955. R5 ctx_68c6e9f3cd07: Windows 581/4, Linux 678/12, clippy-windows, GTK e OpenSpec strict verdes. Sonda Windows DXVA física provou quatro saídas com tokens corretos e custo medido, em 320x180 e 256x144, sem fallback. OpenH264 sem token inviabiliza foco e prova de orçamento no software Linux; recuperação mantém prova barata diante de custo quente. Patch preservado SHA256 507C8A9A9898361F294ABDD897BC9DE05CB9E04D3CC320AB0EC7A2CB98DF57B7 e stash do candidato; logs etapa3-r5-decode-*.
 
 ## Pendências e dúvidas abertas
-- 2.1 aceita após gates e confirmação agy dos hunks RTC (R3) e encoders (R2). 2.3: Windows RTX 4070 Ti, Intel UHD 770 e uma C920e. Contêiner Linux sem /dev/dri/câmera; bancada requer segunda webcam, AMD e PC fraco. Inventário auditável em %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-inventario-local.log. Matriz 2.3 ainda requer a bancada física definida no OpenSpec. Smoke Intel em Windows: a sonda temporária selecionou Intel UHD 770 e codificou C920e isolada com Quick Sync, decodificada em 1920x1080 a 15,1 fps. Logs etapa3-r2-intel-webcam-isolada-decode-windows. Na mesma sonda Intel, tela sintética e C920e no Quick Sync, 101,1 ms com alta disponível e 512,5 ms sob limitador, baixa 720p visível e alta 1080p, sem travadas registradas. Foco invocado pelo caminho da aplicação, sem clique físico. Logs etapa3-r2-intel-foco-duas-faixas-decode-windows.
+- 2.1 aceita após gates e confirmação agy dos hunks RTC (R3) e encoders (R2). 2.3 fica para acompanhamento em produção pelo Lucas, fora do aceite da implementação. Inventário histórico em %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-inventario-local.log. Smoke Intel em Windows: a sonda temporária selecionou Intel UHD 770 e codificou C920e isolada com Quick Sync, decodificada em 1920x1080 a 15,1 fps. Logs etapa3-r2-intel-webcam-isolada-decode-windows. Na mesma sonda Intel, tela sintética e C920e no Quick Sync, 101,1 ms com alta disponível e 512,5 ms sob limitador, baixa 720p visível e alta 1080p, sem travadas registradas. Foco invocado pelo caminho da aplicação, sem clique físico. Logs etapa3-r2-intel-foco-duas-faixas-decode-windows.
 - 2.3 smoke parcial Windows: uma C920e entregou frames físicos e codificou com NVIDIA H.264 Encoder MFT. Dois testes ignorados executados manualmente, 2/2 aprovados. Log %TEMP%/instscreen-etapa2-implementacao/etapa3-2-3-windows-webcam-smoke.log. Não cobre o cenário de carga.
 
 ## Workers em andamento (dispatch: tarefa)
