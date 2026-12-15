@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-4-conexao-robusta
 Sessão 1 | Codex | 2026-12-15 | ADE: Orca | branch: LucasKohler/etapa-4
-Próxima tarefa: Conferir 1.2 e 1.4 conforme chegam. Revisar o código 1.2–1.4 com agy e preparar a sessão sucessora para a matriz real da 1.6.
+Próxima tarefa: Conferir 1.2 e a correção da 1.4, revisar código 1.2–1.4 com agy e preparar a sucessora para a matriz real.
 
 ## Decisões (com o porquê)
 - Run run_547320085f56. Base original de67170 (PR #6). Artefatos do Bootstrap em 42f09d6. Branch inclui preparo Orca do PR #10 e planejamento em ondas no 137e9df. conferir_ondas confirmou 6 tarefas em 3 ondas, sem disputa.
@@ -18,11 +18,12 @@ Próxima tarefa: Conferir 1.2 e 1.4 conforme chegam. Revisar o código 1.2–1.4
 ## Tentativas rejeitadas (tarefa: motivo)
 - 1.1 ctx_9695ca9ec778 suprimia STUN, aceitava TEST-NET e não testava prioridade no SDP.
 - 1.1 ctx_fd8603946886 enviava consulta NAT-PMP com quatro bytes e não limitava URLs UPnP ao gateway. Orca não permitiu retry-of de despacho sucedido.
+- 1.4 ctx_c479564af02f: End::Dropped com SDP também cobre watchdog com ICE conectado e era rotulado ICE-TIMEOUT; testes da política prévia usavam uma função fora do caminho de produção.
 
 ## Pendências e dúvidas abertas
 - 1.6 depende de pessoas e operadoras, após o código. As únicas evidências da 1.1 são de simulação, sem roteador físico, rede entre operadoras ou CGNAT real.
 - As duas rodadas de revisão da 1.1 foram tratadas. Não solicitar terceira rodada para a 1.1.
 
 ## Workers em andamento (dispatch: tarefa)
-- 1.2 Pi ctx_382ec05b99a6 / task_643f5c3c2a32, etapa4-1-2. Reserva ConnectMQ.
-- 1.4 Pi ctx_c479564af02f / task_ad6d01355774, etapa4-1-4, preparo normal a partir do commit 9b8cc43 com 1.1 e 1.3 aceitas.
+- 1.2 Pi ctx_382ec05b99a6 / task_643f5c3c2a32, etapa4-1-2. Reserva ConnectMQ. Após 31 min sem sinal, solicitado andamento e conclusão (msg_dd257804448b).
+- 1.4 correção Pi ctx_17d18170c6a3 / task_5937d3b6e2d6, etapa4-1-4 existente. Distinguir timeout ICE de vídeo travado e validar política do caminho de produção.

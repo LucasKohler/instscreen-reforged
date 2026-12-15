@@ -79,3 +79,4 @@
 2026-12-15 | etapa-4 1.1 | aceita | ok (just verify e just clippy-windows) | - | 3 | pi ctx_4776f530463d | codex
 2026-12-15 | etapa-4 1.5 | aceita | ok (conferência da matriz e ausência de segredo de convite) | - | 1 | pi ctx_4cc3d8ecb50b | codex
 2026-12-15 | etapa-4 1.3 | aceita | ok (just verify e just clippy-windows) | - | 1 | pi ctx_99797f1720cb | codex
+2026-12-15 | etapa-4 1.4 | rejeitada | não rodou (rejeição no diff) | watchdog de vídeo com ICE conectado era classificado como ICE-TIMEOUT; testes da política anterior fora do caminho de produção | 1 | pi ctx_c479564af02f | codex
