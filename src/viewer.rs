@@ -2257,7 +2257,10 @@ pub(crate) fn signal(
             };
             let gate =
                 gate.unwrap_or_else(|| Arc::new(Mutex::new(crate::relay::PresenceGate::new())));
-            gate.lock().unwrap().begin_attempt(&vid);
+            let routes = gate
+                .lock()
+                .unwrap()
+                .begin_attempt_for_brokers(&vid, brokers);
             let cancel = Arc::new(AtomicBool::new(false));
             // Forward the viewer's own stop into the shared broker cancel:
             // closing the watch aborts signaling, not just the winner's losers.
@@ -2274,7 +2277,7 @@ pub(crate) fn signal(
                 });
             }
             let (tx, rx) = channel();
-            for b in brokers {
+            for b in routes {
                 let (tx, b, room, token, body, vid, gate_thread, cancel, host_topic) = (
                     tx.clone(),
                     b.clone(),

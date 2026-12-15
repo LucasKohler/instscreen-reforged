@@ -83,3 +83,4 @@
 2026-12-15 | etapa-4 1.2 | rejeitada | não rodou (rejeição no diff) | ConnectMQ explícito era tratado como reserva; dedupe descartava a oferta reserva se o host já recebeu a oferta e a resposta primária se perdeu; conexões seriais atrasavam o gatilho | 1 | pi ctx_382ec05b99a6 | codex
 2026-12-15 | etapa-4 1.4 classificação LAN | assumida | ok (just verify e just clippy-windows) | correção pequena | 1 | - | codex
 2026-12-15 | etapa-4 1.4 | aceita | ok (just verify e just clippy-windows) | - | 2 | pi ctx_17d18170c6a3 | codex
+2026-12-15 | etapa-4 1.2 | aceita | ok (just verify e just clippy-windows) | - | 2 | pi ctx_bbb2cfd2079f | codex
