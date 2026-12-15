@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-4-conexao-robusta
 Sessão 1 | Codex | 2026-12-15 | ADE: Orca | branch: LucasKohler/etapa-4
-Próxima tarefa: Conferir a correção da 1.2 e iniciar a revisão do broker. Tratar a revisão de 1.3–1.4 e fechar o lote pelo passo F quando os workers terminarem.
+Próxima tarefa: Conferir a correção dos 5 achados de 1.3–1.4, tratar a revisão da 1.2 e rodar F após os workers. Abrir sucessora para a matriz real.
 
 ## Decisões (com o porquê)
 - Run run_547320085f56. Base original de67170 (PR #6). Artefatos do Bootstrap em 42f09d6. Branch inclui preparo Orca do PR #10 e planejamento em ondas no 137e9df. conferir_ondas confirmou 6 tarefas em 3 ondas, sem disputa.
@@ -13,6 +13,7 @@ Próxima tarefa: Conferir a correção da 1.2 e iniciar a revisão do broker. Tr
 - Matriz aprovada para depois do código, sem bloquear revisão: fixa × fixa, fixa × hotspot de terceira operadora e CGNAT duplo sem IPv6 se viável. 5 sessões por sentido, até 60 s ao quadro + 30 s de vídeo estável.
 - A integração da seleção de brokers exige ajustar a função signal de src/viewer.rs. Autorizei só esse trecho na 1.2, separado do ciclo ICE da 1.4; conferir os hunks ao integrar.
 - 1.4 aceita em 397ce32, D.3 confirmou remoção. SDP válido mais falha real de ICE gera diagnóstico; vídeo congelado e transporte seguem recuperação sem ICE-TIMEOUT; UI usa uma captura. Ajuste pequeno do Codex preservou o End::Ice em LAN antes de conectar. just verify Windows: 646 passam / 4 ignorados, gtk-guard OK. just clippy-windows OK.
+- 1.2 aceita em dc1343f. Lista efetiva literal, resposta reaproveitada entre rotas sem reexecutar handler, e abertura paralela no TransmitterClient. just verify no código integrado Windows: 657 passam / 4 ignorados, gtk-guard OK. just clippy-windows e OpenSpec estrito OK. D.3 confirmou remoção do worktree.
 
 ## Preferências e correções do Lucas
 - Pi implementa, agy revisa. Commits locais, sem push ou PR. Ao fechar o lote abrir sucessora Codex pelo passo F, preservando decisões e fila do Run.
@@ -26,7 +27,9 @@ Próxima tarefa: Conferir a correção da 1.2 e iniciar a revisão do broker. Tr
 ## Pendências e dúvidas abertas
 - 1.6 depende de pessoas e operadoras, após o código. As únicas evidências da 1.1 são de simulação, sem roteador físico, rede entre operadoras ou CGNAT real.
 - As duas rodadas de revisão da 1.1 foram tratadas. Não solicitar terceira rodada para a 1.1.
+- R1 de 1.3–1.4 (agy ctx_49954a41f63f, 4f264db...397ce32): 5 achados encaminhados juntos, sobre watchdog durante ICE Disconnected, estado sem transmissor, diagnóstico durante Trying, UI compacta e texto de espera após iniciar retry. Após corrigir, R2 só do delta e log da R1 com contagens reais.
+- Linux Arch iniciou just verify para dc1343f em Docker instscreen-etapa4-verificacao, sessão de comando 45295. Não conta como medição real; repetir sobre commit final se houver alterações. Nenhum par da matriz executado.
 
 ## Workers em andamento (dispatch: tarefa)
-- 1.2 correção Pi ctx_bbb2cfd2079f / task_9594397daac7, etapa4-1-2 existente. Lista custom literal, resposta reutilizável entre brokers e gatilho que progride com primários lentos.
-- Agy ctx_49954a41f63f / task_7218e73301ed, revisão de 1.3–1.4 no intervalo 4f264db...397ce32485574d38560861e445ee7fa78c92c6b7, só conexão/retry e viewer. Fora da revisão da 1.1 e da revisão separada da 1.2.
+- Pi ctx_ffb8731d9a30 / task_5fb4673c0b06, etapa4-1-4-r1, correção dos 5 achados em worktree filha nova com preparo normal a partir de dc1343f.
+- Agy ctx_5c363bfc3592 / task_d55d2a2a1401, revisão de 1.2 no intervalo b314ae6...dc1343f fixa a seleção de alterações no relay/broker e signal, sem incluir 1.1 ou retry.
