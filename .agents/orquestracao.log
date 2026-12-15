@@ -77,3 +77,4 @@
 2026-12-15 | revisão 1.1 R1: 7 achados, 7 corrigidos, 0 justificados | revisão | ok (just verify e just clippy-windows) | - | 1 | agy ctx_399e08138731 | codex
 2026-12-15 | revisão 1.1 R2: 2 achados, 2 corrigidos, 0 justificados | revisão | ok (just verify e just clippy-windows) | - | 2 | agy ctx_9f41536b2001 | codex
 2026-12-15 | etapa-4 1.1 | aceita | ok (just verify e just clippy-windows) | - | 3 | pi ctx_4776f530463d | codex
+2026-12-15 | etapa-4 1.5 | aceita | ok (conferência da matriz e ausência de segredo de convite) | - | 1 | pi ctx_4cc3d8ecb50b | codex
