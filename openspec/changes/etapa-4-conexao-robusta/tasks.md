@@ -15,7 +15,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ### Onda 2
 
-- [ ] 1.4 [worker] Ligar o módulo da 1.3 ao ciclo de conexão: falha ICE depois de SDP válido e antes do primeiro quadro é falha inicial, e depois do primeiro quadro é reconexão. Sem transmissor, continuar em espera. Expor o estado que a tela 3.1 consome e a ação de tentar de novo, sem tentativas paralelas. Simular falta de rota direta. ALVOS `src/viewer.rs`, `src/rtc.rs`, `src/netcheck.rs`, `src/app/watch.rs`, `src/conexao.rs`, `src/main.rs`. DEPENDE DE 1.1, 1.3. REF cenário "CGNAT dos dois lados" do spec. VALIDADOR `just verify` e `just clippy-windows`.
+- [x] 1.4 [worker] Ligar o módulo da 1.3 ao ciclo de conexão: falha ICE depois de SDP válido e antes do primeiro quadro é falha inicial, e depois do primeiro quadro é reconexão. Sem transmissor, continuar em espera. Expor o estado que a tela 3.1 consome e a ação de tentar de novo, sem tentativas paralelas. Simular falta de rota direta. ALVOS `src/viewer.rs`, `src/rtc.rs`, `src/netcheck.rs`, `src/app/watch.rs`, `src/conexao.rs`, `src/main.rs`. DEPENDE DE 1.1, 1.3. REF cenário "CGNAT dos dois lados" do spec. VALIDADOR `just verify` e `just clippy-windows`.
 
 ### Depois do código
 

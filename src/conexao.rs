@@ -125,6 +125,7 @@ impl Connection {
         &self.state
     }
 
+    #[allow(dead_code)] // Pure API used by tests and state inspection.
     pub(crate) fn diagnostic(&self) -> Option<&Diagnostic> {
         match &self.state {
             State::Retrying(retry) => Some(&retry.diagnostic),
@@ -167,6 +168,21 @@ impl Connection {
         }
     }
 
+    /// Marks a new attempt as in progress after a non-ICE wait (waiting for a
+    /// transmitter or a signaling error before authenticated SDP). Never
+    /// consumes an ICE failure and is a no-op while an attempt is already
+    /// active or a scheduled retry owns the next start.
+    pub(crate) fn begin_attempt(&mut self) -> RetryAction {
+        match self.state {
+            State::Trying { .. } | State::Retrying(_) => RetryAction::None,
+            State::NoTransmitter | State::BeforeSdp | State::Established => {
+                let attempt = self.failures.saturating_add(1);
+                self.state = State::Trying { attempt };
+                RetryAction::Start { attempt }
+            }
+        }
+    }
+
     /// Automatic schedule: starts the retry once `now` reaches its deadline.
     pub(crate) fn poll(&mut self, now: Instant) -> RetryAction {
         let due = matches!(
@@ -202,17 +218,21 @@ impl Connection {
     }
 }
 
-/// pt-BR reason matching the IPv6 availability flags (same wording as viewer).
-fn ice_reason(local_v6: bool, remote_v6: bool) -> &'static str {
+/// pt-BR reason matching the IPv6 candidate availability flags (same wording as viewer).
+///
+/// IPv6 candidates are only an indication: ICE does not distinguish CGNAT, a
+/// firewall or a restrictive NAT, so all three remain possible causes whenever
+/// the direct route fails.
+pub(crate) fn ice_reason(local_v6: bool, remote_v6: bool) -> &'static str {
     match (local_v6, remote_v6) {
         (true, true) => {
-            "A conexão direta entre as duas redes foi bloqueada (firewall do Windows, antivírus ou firewall IPv6 do roteador, mesmo com IPv6 nos dois lados). Confira o firewall nos dois PCs."
+            "A conexão direta entre as duas redes foi bloqueada (firewall do Windows, antivírus, firewall IPv6 do roteador, CGNAT ou NAT restritivo, mesmo com candidatos IPv6 nos dois lados). Confira o firewall nos dois PCs."
         }
         (false, true) => {
-            "Seu PC/roteador está sem IPv6 (quem transmite tem), e o CGNAT/NAT da operadora bloqueou a conexão direta por IPv4. Ative o IPv6 no seu roteador."
+            "Seu PC/roteador está sem IPv6 (quem transmite tem), e a conexão direta por IPv4 foi bloqueada (CGNAT, firewall ou NAT restritivo da operadora). Ative o IPv6 no seu roteador."
         }
         (true, false) => {
-            "Quem transmite está sem IPv6 (seu PC tem), e o CGNAT/NAT da operadora bloqueou a conexão direta por IPv4. Quem transmite precisa ativar o IPv6 no roteador."
+            "Quem transmite está sem IPv6 (seu PC tem), e a conexão direta por IPv4 foi bloqueada (CGNAT, firewall ou NAT restritivo da rede de quem transmite). Quem transmite precisa ativar o IPv6 no roteador."
         }
         (false, false) => {
             "Nenhum dos dois lados tem IPv6, e a conexão direta por IPv4 foi bloqueada (CGNAT, firewall ou NAT restritivo). Os dois lados precisam ativar o IPv6 no roteador."
@@ -515,7 +535,7 @@ mod tests {
     fn ice_code_is_stable_and_reason_covers_ipv6_combinations() {
         let t0 = Instant::now();
         let cases = [
-            (true, true, "firewall"),
+            (true, true, "IPv6 nos dois lados"),
             (false, true, "Seu PC/roteador está sem IPv6"),
             (true, false, "Quem transmite está sem IPv6"),
             (false, false, "Nenhum dos dois lados tem IPv6"),
@@ -537,6 +557,52 @@ mod tests {
                 "reason {:?} missing {needle:?}",
                 retry.diagnostic.reason
             );
+            for cause in ["CGNAT", "firewall", "NAT restritivo"] {
+                assert!(
+                    retry.diagnostic.reason.contains(cause),
+                    "reason {:?} missing possible cause {cause:?}",
+                    retry.diagnostic.reason
+                );
+            }
         }
+        assert!(ice_reason(true, true).contains("candidatos IPv6 nos dois lados"));
+    }
+
+    #[test]
+    fn begin_attempt_resumes_waiting_without_consuming_ice_failures() {
+        let t0 = Instant::now();
+        let failed = Event::IceFailed {
+            local_v6: false,
+            remote_v6: false,
+        };
+        let mut connection = Connection::new();
+        // Active attempt: repeated begin_attempt is a no-op (no parallelism).
+        assert_eq!(connection.begin_attempt(), RetryAction::None);
+        assert_eq!(connection.state(), &State::Trying { attempt: 1 });
+
+        connection.observe(Event::NoTransmitter, t0);
+        assert_eq!(
+            connection.begin_attempt(),
+            RetryAction::Start { attempt: 1 }
+        );
+        assert_eq!(connection.state(), &State::Trying { attempt: 1 });
+
+        // A pending scheduled retry owns its own start: begin_attempt never
+        // bypasses the 2/4/8/16/30 schedule or creates a parallel attempt.
+        connection.observe(failed, t0);
+        assert_eq!(connection.begin_attempt(), RetryAction::None);
+        assert!(matches!(connection.state(), State::Retrying(_)));
+        assert_eq!(connection.manual_retry(), RetryAction::Start { attempt: 2 });
+
+        // Waiting mid-streak keeps the failure count for the next ICE failure.
+        connection.observe(Event::NoTransmitter, t0 + secs(1));
+        assert_eq!(
+            connection.begin_attempt(),
+            RetryAction::Start { attempt: 2 }
+        );
+        connection.observe(failed, t0 + secs(2));
+        let retry = retrying(&connection);
+        assert_eq!(retry.diagnostic.attempt, 2);
+        assert_eq!(retry.delay, secs(4));
     }
 }

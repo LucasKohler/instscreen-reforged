@@ -346,6 +346,7 @@ enum StreamAction {
     Solo(usize),
     UnmuteAll,
     Reconnect(usize),
+    ManualRetry(usize),
     Close(usize),
 }
 
@@ -894,6 +895,9 @@ impl App {
         if let Some(Phase::Live) = phase {
             return; // the player takes the whole area (see ui())
         }
+        // One state capture supplies both the diagnostic and the retry delay,
+        // so a deadline transition cannot pair values from two different reads.
+        let connection = self.focused().map(|s| s.watch.connection_state());
         // An empty "monitor" in the middle; the form (or the spinner) sits inside it.
         let area = ui.available_rect_before_wrap().shrink(24.0);
         let w = area.width().min(820.0);
@@ -934,10 +938,35 @@ impl App {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| {
                 if let Some(Phase::Connecting(msg)) = &phase {
+                    let retry = match &connection {
+                        Some(crate::conexao::State::Retrying(retry)) => Some(retry),
+                        _ => None,
+                    };
                     ui.vertical_centered(|ui| {
                         ui.add(egui::Spinner::new().size(34.0).color(acc()));
                         ui.add_space(6.0);
                         ui.label(dt(msg, 19.0));
+                        if let Some(retry) = retry {
+                            let diag = &retry.diagnostic;
+                            ui.label(muted(
+                                format!(
+                                    "{} · tentativa {} · {}s",
+                                    diag.code.as_str(),
+                                    diag.attempt,
+                                    retry.delay.as_secs()
+                                ),
+                                12.5,
+                            ));
+                            ui.label(muted(diag.reason, 12.5));
+                            ui.add_space(4.0);
+                            if ghost(ui, "Tentar de novo", 32.0).clicked()
+                                && let Some(s) = self.focused()
+                            {
+                                s.watch.retry_now();
+                                ui.ctx().request_repaint();
+                            }
+                            ui.add_space(4.0);
+                        }
                         ui.label(muted(
                             "A conexão é direta com o PC de quem transmite, criptografada.",
                             13.0,
@@ -1626,6 +1655,12 @@ impl App {
                 StreamAction::Solo(i) => self.solo_stream(i),
                 StreamAction::UnmuteAll => self.unmute_all_streams(),
                 StreamAction::Reconnect(i) => reconnect_idx = Some(i),
+                StreamAction::ManualRetry(i) => {
+                    if let Some(s) = self.watches.get(i) {
+                        s.watch.retry_now();
+                    }
+                    ctx.request_repaint();
+                }
                 StreamAction::Close(i) => close_idx = Some(i),
             }
         }
@@ -1655,6 +1690,8 @@ impl App {
         };
         let count = self.watches.len();
         let phase = s.watch.phase();
+        // Diagnostic and retry delay come from the same state capture.
+        let connection = s.watch.connection_state();
         // Per-track stats, with the aggregate route/latency/budget
         // fields the watch mirrors onto its aggregate snapshot.
         let agg = s.watch.stats.lock().unwrap().clone();
@@ -1718,6 +1755,10 @@ impl App {
             Phase::Connecting(msg) => {
                 let compact = mode == CellMode::Strip || rect.height() < 160.0;
                 let inner = rect.shrink(if compact { 8.0 } else { 18.0 });
+                let retry = match &connection {
+                    crate::conexao::State::Retrying(retry) => Some(retry),
+                    _ => None,
+                };
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.vertical_centered(|ui| {
                         let pad =
@@ -1737,6 +1778,44 @@ impl App {
                             )
                             .truncate(),
                         );
+                        if let Some(retry) = retry {
+                            let diag = &retry.diagnostic;
+                            if !compact {
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} · tentativa {} · {}s",
+                                            diag.code.as_str(),
+                                            diag.attempt,
+                                            retry.delay.as_secs()
+                                        ))
+                                        .size(11.5)
+                                        .color(tx()),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(diag.reason).size(11.0).color(mut_()),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            if ghost(
+                                ui,
+                                if compact {
+                                    "\u{E72C}"
+                                } else {
+                                    "\u{E72C}  Tentar de novo"
+                                },
+                                28.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(StreamAction::ManualRetry(i));
+                            }
+                        }
                         if !compact {
                             ui.add_space(8.0);
                             if ghost(ui, "Cancelar", 30.0).clicked() {
