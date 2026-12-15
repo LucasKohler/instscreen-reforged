@@ -2207,7 +2207,9 @@ fn session_inner(
     let sig = |e: anyhow::Error| (End::Signal(format!("{e:#}")), false);
     let _timer = crate::prio::HighResTimer::acquire();
     let mut rtc = viewer_rtc_config().build(Instant::now());
-    let sockets = crate::rtc::gather_candidates(&mut rtc, offer_route(link)).map_err(sig)?;
+    let gathered =
+        crate::rtc::gather_candidates_managed(&mut rtc, offer_route(link)).map_err(sig)?;
+    let (sockets, mappings) = gathered.into_parts();
     let local_v6 = sockets
         .iter()
         .any(|s| s.local_addr().is_ok_and(|a| a.is_ipv6()));
@@ -2303,6 +2305,7 @@ fn session_inner(
         gate,
         pressure_link,
         focus_link.clone(),
+        mappings,
     );
     ctx.focus_state
         .lock()
@@ -2459,6 +2462,8 @@ fn run(
     gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
     pressure_link: PressureLink,
     focus_link: FocusLink,
+    // Router mappings stay alive until this session loop exits (including errors/cancel).
+    _mappings: Vec<crate::netcheck::PortMappingGuard>,
 ) -> std::result::Result<(), (End, bool)> {
     let sockets: Vec<Arc<UdpSocket>> = sockets.into_iter().map(Arc::new).collect();
     let sock_map: Vec<(SocketAddr, Arc<UdpSocket>)> = sockets

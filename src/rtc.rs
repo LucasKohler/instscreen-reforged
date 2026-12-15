@@ -2,6 +2,7 @@
 //! Media goes P2P (DTLS-SRTP); nothing passes through a server (N7).
 
 use anyhow::{Context, Result, anyhow, bail};
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::ops::Deref;
 #[cfg(windows)]
@@ -4378,7 +4379,8 @@ impl Hub {
         };
         let mut rtc = host_rtc_config(initial_kbps).build(Instant::now());
 
-        let sockets = gather_candidates(&mut rtc, route)?;
+        let gathered = gather_candidates_managed(&mut rtc, route)?;
+        let (sockets, mappings) = gathered.into_parts();
         let answer = rtc
             .sdp_api()
             .accept_offer(offer)
@@ -4498,6 +4500,7 @@ impl Hub {
                     webcam_sel,
                     queued_webcam,
                     needs_kf_webcam,
+                    mappings,
                 ) {
                     eprintln!("[peer {id}] encerrado: {e:#}");
                 }
@@ -4525,66 +4528,191 @@ impl Hub {
     }
 }
 
-/// Binds one socket per usable interface and adds host candidates (plus
-/// server-reflexive ones when `route` collects them) to `rtc`.
-/// Shared by the host (answerer) and the native viewer (offerer).
-pub fn gather_candidates(rtc: &mut Rtc, route: OfferRoute) -> Result<Vec<UdpSocket>> {
-    let sockets = bind_sockets()?;
-    add_local_candidates(rtc, &sockets, route, &|sock, timeout| {
-        crate::stun::public_addr(sock, timeout)
-    })?;
-    Ok(sockets)
+/// Sockets plus the router mappings that must stay alive for the whole ICE session.
+pub(crate) struct GatheredCandidates {
+    sockets: Vec<UdpSocket>,
+    mappings: Vec<crate::netcheck::PortMappingGuard>,
 }
 
-/// Adds a host candidate for every socket and, only on routes that collect
-/// reflexive candidates (`OfferRoute::collects_reflexive_candidates`), a
-/// server-reflexive one from `lookup`. The lookup is injected so tests can
-/// count attempts deterministically instead of depending on a public STUN
-/// server answering. STUN runs on all usable sockets in parallel (returns
-/// on first reply; max 1500 ms) with the pre-2.3 eligibility rule intact:
-/// IPv4 learns the NAT/CGNAT mapping, IPv6 discovers NAT66/NPTv6 mappings,
-/// and an already-public IPv4 address skips the lookup.
-fn add_local_candidates<F>(
+impl GatheredCandidates {
+    pub(crate) fn into_parts(self) -> (Vec<UdpSocket>, Vec<crate::netcheck::PortMappingGuard>) {
+        (self.sockets, self.mappings)
+    }
+}
+
+/// Production candidate gathering: host candidates always; on Internet routes
+/// IPv4 router mapping (UPnP-IGD/NAT-PMP/PCP) and STUN are both collected with
+/// bounded budgets, so a mapped port that fails ICE never hides a STUN path on
+/// another interface. LAN HTTP never waits for public discovery.
+pub(crate) fn gather_candidates_managed(
+    rtc: &mut Rtc,
+    route: OfferRoute,
+) -> Result<GatheredCandidates> {
+    let sockets = bind_sockets()?;
+    let mappings = add_local_candidates_managed(
+        rtc,
+        &sockets,
+        route,
+        &|sock, timeout| {
+            let local = sock.local_addr().ok()?;
+            crate::netcheck::map_udp_port(local, timeout)
+        },
+        &|sock, timeout| crate::stun::public_addr(sock, timeout),
+    )?;
+    Ok(GatheredCandidates { sockets, mappings })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlannedCandidate {
+    addr: SocketAddr,
+    base: SocketAddr,
+    reflexive: bool,
+    rank: u8,
+}
+
+/// Orders and de-duplicates local candidates. IPv6 hosts come first; mapped
+/// srflx candidates precede STUN srflx candidates of the same family so str0m's
+/// insertion-based local preference gives mapped ports higher priority while
+/// keeping every non-redundant STUN candidate. Only candidates with the same
+/// transport address and base are redundant.
+fn plan_candidates(
+    hosts: &[SocketAddr],
+    mapped: &[Option<(SocketAddr, SocketAddr)>],
+    reflexive: &[Option<(SocketAddr, SocketAddr)>],
+) -> Vec<PlannedCandidate> {
+    let mut planned = Vec::new();
+    for addr in hosts {
+        planned.push(PlannedCandidate {
+            addr: *addr,
+            base: *addr,
+            reflexive: false,
+            rank: if addr.is_ipv6() { 0 } else { 1 },
+        });
+    }
+    for (ext, base) in mapped.iter().flatten() {
+        if crate::stun::is_public_ip(ext.ip()) && ext != base {
+            planned.push(PlannedCandidate {
+                addr: *ext,
+                base: *base,
+                reflexive: true,
+                rank: if ext.is_ipv6() { 2 } else { 3 },
+            });
+        }
+    }
+    for (ext, base) in reflexive.iter().flatten() {
+        if crate::stun::is_public_ip(ext.ip()) && ext != base {
+            planned.push(PlannedCandidate {
+                addr: *ext,
+                base: *base,
+                reflexive: true,
+                rank: if ext.is_ipv6() { 4 } else { 5 },
+            });
+        }
+    }
+    planned.sort_by_key(|c| c.rank);
+    let mut seen = HashSet::new();
+    planned.retain(|c| seen.insert((c.addr, c.base)));
+    planned
+}
+
+/// Registers planned candidates in order so str0m's insertion-derived
+/// priorities match the plan (mapped before STUN, IPv6 hosts first).
+fn register_planned_candidates(rtc: &mut Rtc, planned: &[PlannedCandidate]) {
+    for c in planned {
+        let candidate = if c.reflexive {
+            Candidate::server_reflexive(c.addr, c.base, "udp")
+        } else {
+            Candidate::host(c.addr, "udp")
+        };
+        if let Ok(candidate) = candidate {
+            rtc.add_local_candidate(candidate);
+        }
+    }
+}
+
+fn add_local_candidates_managed<M, F>(
     rtc: &mut Rtc,
     sockets: &[UdpSocket],
     route: OfferRoute,
-    lookup: &F,
-) -> Result<()>
+    map: &M,
+    stun: &F,
+) -> Result<Vec<crate::netcheck::PortMappingGuard>>
 where
+    M: Fn(&UdpSocket, Duration) -> Option<crate::netcheck::PortMappingGuard> + Sync,
     F: Fn(&UdpSocket, Duration) -> Option<SocketAddr> + Sync,
 {
-    let srflx: Vec<Option<SocketAddr>> = if route.collects_reflexive_candidates() {
-        std::thread::scope(|sc| {
-            let hs: Vec<_> = sockets
-                .iter()
-                .map(|s| {
-                    sc.spawn(move || {
-                        let local = s.local_addr().ok()?;
-                        if local.is_ipv4() && !is_private_or_cgnat(local.ip()).0 {
-                            return None;
-                        }
-                        lookup(s, Duration::from_millis(1500)).filter(|p| *p != local)
+    if !route.collects_reflexive_candidates() {
+        let mut locals = Vec::with_capacity(sockets.len());
+        for s in sockets {
+            locals.push(s.local_addr()?);
+        }
+        let planned = plan_candidates(&locals, &[], &[]);
+        register_planned_candidates(rtc, &planned);
+        return Ok(Vec::new());
+    }
+    struct Gathered {
+        local: SocketAddr,
+        mapped: Option<crate::netcheck::PortMappingGuard>,
+        reflexive: Option<SocketAddr>,
+    }
+    let results: Vec<Gathered> = std::thread::scope(|sc| {
+        let handles: Vec<_> = sockets
+            .iter()
+            .map(|s| {
+                sc.spawn(move || {
+                    let local = s.local_addr().ok()?;
+                    let (mapped, reflexive) = std::thread::scope(|inner| {
+                        let map_handle =
+                            if local.is_ipv4() && !crate::stun::is_public_ip(local.ip()) {
+                                Some(inner.spawn(|| map(s, crate::netcheck::MAPPING_TIMEOUT)))
+                            } else {
+                                None
+                            };
+                        let eligible = !(local.is_ipv4() && !is_private_or_cgnat(local.ip()).0);
+                        let stun_handle = if eligible {
+                            Some(inner.spawn(|| stun(s, STUN_TIMEOUT)))
+                        } else {
+                            None
+                        };
+                        let mapped = map_handle.and_then(|h| h.join().ok()).flatten();
+                        let reflexive = stun_handle.and_then(|h| h.join().ok()).flatten();
+                        (mapped, reflexive)
+                    });
+                    let mapped = mapped.filter(|g| {
+                        let ext = g.external();
+                        crate::stun::is_public_ip(ext.ip()) && ext != local
+                    });
+                    let reflexive =
+                        reflexive.filter(|a| crate::stun::is_public_ip(a.ip()) && *a != local);
+                    Some(Gathered {
+                        local,
+                        mapped,
+                        reflexive,
                     })
                 })
-                .collect();
-            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
-        })
-    } else {
-        vec![None; sockets.len()]
-    };
-    for (s, public) in sockets.iter().zip(srflx) {
-        let local = s.local_addr()?;
-        if let Ok(c) = Candidate::host(local, "udp") {
-            rtc.add_local_candidate(c);
-        }
-        if let Some(public) = public
-            && let Ok(c) = Candidate::server_reflexive(public, local, "udp")
-        {
-            rtc.add_local_candidate(c);
-        }
-    }
-    Ok(())
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    let locals: Vec<SocketAddr> = results.iter().map(|r| r.local).collect();
+    let mapped_pairs: Vec<Option<(SocketAddr, SocketAddr)>> = results
+        .iter()
+        .map(|r| r.mapped.as_ref().map(|g| (g.external(), r.local)))
+        .collect();
+    let reflex_pairs: Vec<Option<(SocketAddr, SocketAddr)>> = results
+        .iter()
+        .map(|r| r.reflexive.map(|a| (a, r.local)))
+        .collect();
+    let planned = plan_candidates(&locals, &mapped_pairs, &reflex_pairs);
+    register_planned_candidates(rtc, &planned);
+    Ok(results.into_iter().filter_map(|r| r.mapped).collect())
 }
+
+/// STUN discovery budget per socket, run in parallel with router mapping.
+const STUN_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// One reader thread per socket; `on_packet(data, source, dest)` returning false stops it.
 /// A reader also stops once it holds the last reference to its socket (peer gone).
@@ -5507,6 +5635,8 @@ fn run_peer(
     webcam_sel: Arc<Mutex<LayerSelector>>,
     queued_webcam: Arc<AtomicUsize>,
     needs_kf_webcam: Arc<AtomicBool>,
+    // Router mappings stay alive until this peer loop exits.
+    _mappings: Vec<crate::netcheck::PortMappingGuard>,
 ) -> Result<()> {
     // Per-layer IDR ask (forwarded by the hub to the encoder's
     // IdrGate, the sole limiter/coalescer), falling back to the
@@ -6640,6 +6770,337 @@ mod tests {
     use super::*;
     use str0m::media::Direction;
 
+    struct FakeMapBackend {
+        releases: Arc<AtomicUsize>,
+    }
+
+    impl crate::netcheck::MappingBackend for FakeMapBackend {
+        fn renew(&self) -> bool {
+            true
+        }
+        fn release(&self) {
+            self.releases.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[derive(Debug)]
+    struct SdpCandidate {
+        priority: u32,
+        addr: SocketAddr,
+        typ: String,
+    }
+
+    fn offer_sdp(rtc: &mut Rtc) -> String {
+        let mut api = rtc.sdp_api();
+        api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, _pending) = api.apply().expect("offer");
+        let value = serde_json::to_value(&offer).unwrap();
+        value["sdp"].as_str().expect("SDP text").to_string()
+    }
+
+    fn sdp_candidates(sdp: &str) -> Vec<SdpCandidate> {
+        sdp.lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("a=candidate:")?;
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() < 8 {
+                    return None;
+                }
+                let priority = tokens[3].parse().ok()?;
+                let ip: IpAddr = tokens[4].parse().ok()?;
+                let port: u16 = tokens[5].parse().ok()?;
+                let typ = tokens[7].to_string();
+                Some(SdpCandidate {
+                    priority,
+                    addr: SocketAddr::new(ip, port),
+                    typ,
+                })
+            })
+            .collect()
+    }
+
+    fn candidate_named(cands: &[SdpCandidate], addr: SocketAddr) -> &SdpCandidate {
+        cands
+            .iter()
+            .find(|c| c.addr == addr)
+            .unwrap_or_else(|| panic!("missing candidate {addr}: {cands:?}"))
+    }
+
+    #[test]
+    fn native_candidate_plan_confirms_sdp_priorities_and_bases() {
+        let v6: SocketAddr = "[2804:14d:5c40::1]:5000".parse().unwrap();
+        let v4: SocketAddr = "192.168.1.2:5000".parse().unwrap();
+        let mapped: SocketAddr = "8.8.8.8:45000".parse().unwrap();
+        let stun: SocketAddr = "1.1.1.1:54321".parse().unwrap();
+        let planned = plan_candidates(
+            &[v4, v6, v4],
+            &[Some((mapped, v4)), Some((mapped, v4))],
+            &[Some((stun, v4)), Some((mapped, v4)), Some((stun, v4))],
+        );
+        assert_eq!(planned.len(), 4, "only same addr+base duplicates removed");
+        assert_eq!(planned[0].addr, v6);
+        assert_eq!(planned[1].addr, v4);
+        assert_eq!(planned[2].addr, mapped);
+        assert_eq!(planned[3].addr, stun);
+
+        let mut rtc = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .build(Instant::now());
+        let mut stored: Vec<String> = Vec::new();
+        for c in &planned {
+            let candidate = if c.reflexive {
+                Candidate::server_reflexive(c.addr, c.base, "udp")
+            } else {
+                Candidate::host(c.addr, "udp")
+            }
+            .expect("candidate");
+            let inserted = rtc.add_local_candidate(candidate).expect("registered");
+            stored.push(format!(
+                "{:?} {:?} {:?}",
+                inserted.addr(),
+                inserted,
+                inserted.prio()
+            ));
+        }
+        let sdp = offer_sdp(&mut rtc);
+        let cands = sdp_candidates(&sdp);
+        let c6 = candidate_named(&cands, v6);
+        let c4 = candidate_named(&cands, v4);
+        let cm = candidate_named(&cands, mapped);
+        let cs = candidate_named(&cands, stun);
+        assert_eq!(c6.typ, "host");
+        assert_eq!(c4.typ, "host");
+        assert_eq!(cm.typ, "srflx");
+        assert_eq!(cs.typ, "srflx");
+        assert!(
+            c6.priority > c4.priority,
+            "IPv6 direct preferred: {c6:?} vs {c4:?}"
+        );
+        assert!(
+            c6.priority > cm.priority && c4.priority > cm.priority,
+            "hosts above mapped: {c6:?} {c4:?} {cm:?}"
+        );
+        assert!(cm.priority > cs.priority, "mapped > STUN: {cm:?} vs {cs:?}");
+        assert_eq!(stored.len(), 4, "stored={stored:?}");
+        assert!(
+            stored[2].contains(&format!("base={v4}")),
+            "mapped registered with base: {stored:?}"
+        );
+        assert!(
+            stored[3].contains(&format!("base={v4}")),
+            "STUN registered with base: {stored:?}"
+        );
+    }
+
+    #[test]
+    fn native_gather_keeps_mapped_and_stun_and_releases_mapping() {
+        let sockets = [UdpSocket::bind(("127.0.0.1", 0)).unwrap()];
+        let external: SocketAddr = "8.8.8.8:45000".parse().unwrap();
+        let reflexive: SocketAddr = "1.1.1.1:54321".parse().unwrap();
+        let map_calls = AtomicUsize::new(0);
+        let stun_calls = AtomicUsize::new(0);
+        let releases = Arc::new(AtomicUsize::new(0));
+        let map = |_s: &UdpSocket, _timeout: Duration| {
+            map_calls.fetch_add(1, Relaxed);
+            let guard = crate::netcheck::PortMappingGuard::from_backend(
+                external,
+                "test-router",
+                Arc::new(FakeMapBackend {
+                    releases: releases.clone(),
+                }),
+                crate::netcheck::MAPPING_LEASE,
+            )
+            .unwrap();
+            Some(guard)
+        };
+        let stun = |_s: &UdpSocket, _timeout: Duration| {
+            stun_calls.fetch_add(1, Relaxed);
+            Some(reflexive)
+        };
+        let mut rtc = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .build(Instant::now());
+        let mappings =
+            add_local_candidates_managed(&mut rtc, &sockets, OfferRoute::Mqtt, &map, &stun)
+                .unwrap();
+        assert_eq!(map_calls.load(Relaxed), 1);
+        assert_eq!(
+            stun_calls.load(Relaxed),
+            1,
+            "STUN is not skipped for a mapping"
+        );
+        let sdp = offer_sdp(&mut rtc);
+        let cands = sdp_candidates(&sdp);
+        let cm = candidate_named(&cands, external);
+        let cs = candidate_named(&cands, reflexive);
+        assert_eq!(cm.typ, "srflx");
+        assert_eq!(cs.typ, "srflx");
+        assert!(
+            cm.priority > cs.priority,
+            "mapped higher than STUN: {cm:?} vs {cs:?}"
+        );
+        assert_eq!(mappings.len(), 1);
+        drop(mappings);
+        assert_eq!(releases.load(Relaxed), 1, "mapping released on close");
+    }
+
+    #[test]
+    fn native_gather_falls_back_to_stun_when_router_has_no_answer() {
+        let sockets = [UdpSocket::bind(("127.0.0.1", 0)).unwrap()];
+        let map_calls = AtomicUsize::new(0);
+        let stun_calls = AtomicUsize::new(0);
+        let map = |_s: &UdpSocket, _timeout: Duration| {
+            map_calls.fetch_add(1, Relaxed);
+            None
+        };
+        let stun = |_s: &UdpSocket, _timeout: Duration| {
+            stun_calls.fetch_add(1, Relaxed);
+            Some("1.1.1.1:54321".parse().unwrap())
+        };
+        let mut rtc = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .build(Instant::now());
+        let mappings =
+            add_local_candidates_managed(&mut rtc, &sockets, OfferRoute::Mqtt, &map, &stun)
+                .unwrap();
+        assert_eq!(map_calls.load(Relaxed), 1);
+        assert_eq!(stun_calls.load(Relaxed), 1);
+        assert!(mappings.is_empty());
+        let sdp = offer_sdp(&mut rtc);
+        let cands = sdp_candidates(&sdp);
+        let cs = candidate_named(&cands, "1.1.1.1:54321".parse().unwrap());
+        assert_eq!(cs.typ, "srflx");
+    }
+
+    #[test]
+    fn native_gather_discards_non_public_and_documentation_addresses() {
+        let sockets = [
+            UdpSocket::bind(("127.0.0.1", 0)).unwrap(),
+            UdpSocket::bind(("127.0.0.1", 0)).unwrap(),
+        ];
+        // from_backend releases a non-public mapping and returns None; the
+        // injected closures emulate a router/STUN returning reserved addresses.
+        let releases = Arc::new(AtomicUsize::new(0));
+        let map = |_s: &UdpSocket, _timeout: Duration| {
+            crate::netcheck::PortMappingGuard::from_backend(
+                "198.51.100.7:45000".parse().unwrap(),
+                "test-router",
+                Arc::new(FakeMapBackend {
+                    releases: releases.clone(),
+                }),
+                crate::netcheck::MAPPING_LEASE,
+            )
+        };
+        let stun = |_s: &UdpSocket, _timeout: Duration| Some("203.0.113.9:54321".parse().unwrap());
+        let mut rtc = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .build(Instant::now());
+        add_local_candidates_managed(&mut rtc, &sockets, OfferRoute::Mqtt, &map, &stun).unwrap();
+        let sdp = offer_sdp(&mut rtc);
+        assert!(!sdp.contains("typ srflx"), "no reserved candidate: {sdp}");
+        assert_eq!(releases.load(Relaxed), 2, "invalid mappings released");
+    }
+
+    #[test]
+    fn native_gather_dedupes_only_same_transport_address_and_base() {
+        let external: SocketAddr = "8.8.8.8:45000".parse().unwrap();
+        // Same external address and same base from mapping and STUN is redundant.
+        let sockets = [UdpSocket::bind(("127.0.0.1", 0)).unwrap()];
+        let releases = Arc::new(AtomicUsize::new(0));
+        let map = |_s: &UdpSocket, _timeout: Duration| {
+            let guard = crate::netcheck::PortMappingGuard::from_backend(
+                external,
+                "test-router",
+                Arc::new(FakeMapBackend {
+                    releases: releases.clone(),
+                }),
+                crate::netcheck::MAPPING_LEASE,
+            )
+            .unwrap();
+            Some(guard)
+        };
+        let stun = |_s: &UdpSocket, _timeout: Duration| Some(external);
+        let mut rtc = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .build(Instant::now());
+        let mappings =
+            add_local_candidates_managed(&mut rtc, &sockets, OfferRoute::Mqtt, &map, &stun)
+                .unwrap();
+        let sdp = offer_sdp(&mut rtc);
+        let srflx: Vec<_> = sdp_candidates(&sdp)
+            .into_iter()
+            .filter(|c| c.typ == "srflx")
+            .collect();
+        assert_eq!(srflx.len(), 1, "same addr+base deduped: {sdp}");
+        assert_eq!(mappings.len(), 1);
+        drop(mappings);
+        assert_eq!(releases.load(Relaxed), 1);
+
+        // Same external address on two different bases is not redundant.
+        let sockets = [
+            UdpSocket::bind(("127.0.0.1", 0)).unwrap(),
+            UdpSocket::bind(("127.0.0.1", 0)).unwrap(),
+        ];
+        let releases = Arc::new(AtomicUsize::new(0));
+        let map = |_s: &UdpSocket, _timeout: Duration| {
+            let guard = crate::netcheck::PortMappingGuard::from_backend(
+                external,
+                "test-router",
+                Arc::new(FakeMapBackend {
+                    releases: releases.clone(),
+                }),
+                crate::netcheck::MAPPING_LEASE,
+            )
+            .unwrap();
+            Some(guard)
+        };
+        let stun = |_s: &UdpSocket, _timeout: Duration| None;
+        let mut rtc = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .build(Instant::now());
+        let mappings =
+            add_local_candidates_managed(&mut rtc, &sockets, OfferRoute::Mqtt, &map, &stun)
+                .unwrap();
+        let sdp = offer_sdp(&mut rtc);
+        let srflx: Vec<_> = sdp_candidates(&sdp)
+            .into_iter()
+            .filter(|c| c.typ == "srflx")
+            .collect();
+        assert_eq!(srflx.len(), 2, "different bases kept: {sdp}");
+        assert_eq!(mappings.len(), 2);
+        drop(mappings);
+        assert_eq!(releases.load(Relaxed), 2, "all leases released");
+    }
+
+    #[test]
+    fn native_gather_lan_http_skips_public_discovery_wait() {
+        let sockets = [UdpSocket::bind(("127.0.0.1", 0)).unwrap()];
+        let calls = AtomicUsize::new(0);
+        let map = |_s: &UdpSocket, _timeout: Duration| {
+            calls.fetch_add(1, Relaxed);
+            None
+        };
+        let stun = |_s: &UdpSocket, _timeout: Duration| {
+            calls.fetch_add(1, Relaxed);
+            Some("1.1.1.1:54321".parse().unwrap())
+        };
+        let mut rtc = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .build(Instant::now());
+        add_local_candidates_managed(&mut rtc, &sockets, OfferRoute::LanHttp, &map, &stun).unwrap();
+        assert_eq!(calls.load(Relaxed), 0);
+        let sdp = offer_sdp(&mut rtc);
+        assert!(sdp.contains("typ host"));
+        assert!(!sdp.contains("typ srflx"));
+    }
+
     /// Proves the crypto provider selected for this platform (`wincrypto` on Windows,
     /// `rust-crypto` on Linux) is wired up: building an `Rtc` and an SDP offer needs the DTLS
     /// certificate, which panics at runtime when no provider feature matches the OS.
@@ -7079,13 +7540,13 @@ mod tests {
         assert_eq!(clean_name(&"x".repeat(50)).len(), 24);
     }
     /// Regression (2.3 LAN/STUN): the route that carried the offer decides
-    /// whether reflexive gathering is even attempted. LAN HTTP is same-
-    /// network, so its offer/answer must use host candidates only and never
-    /// pay the ~1.5 s STUN wait; MQTT may cross networks, so it must still
-    /// attempt the lookup per eligible socket. The lookup is injected and
-    /// counted, so the attempt itself is observed deterministically -- no
-    /// public STUN server, no timing threshold, no real interface needed
-    /// (loopback sockets stand in for the bound per-interface ones).
+    /// whether public discovery is attempted. LAN HTTP is same-network, so its
+    /// offer/answer must use host candidates only and never pay the STUN wait;
+    /// MQTT may cross networks, so it must still attempt mapping and STUN per
+    /// eligible socket through the production gathering entry point. The
+    /// lookups are injected and counted, so attempts are observed
+    /// deterministically -- no public server, no timing threshold, no real
+    /// interface needed (loopback sockets stand in for bound interfaces).
     #[test]
     fn lan_http_skips_stun_attempt_but_mqtt_collects_reflexive() {
         // One loopback socket per family that this host can bind; loopback
@@ -7095,36 +7556,45 @@ mod tests {
             sockets.push(s6);
         }
         let n_sockets = sockets.len();
-        for (route, expect_attempts, expect_srflx) in [
-            (OfferRoute::LanHttp, 0usize, false),
-            (OfferRoute::Mqtt, n_sockets, true),
+        let n_v4 = sockets
+            .iter()
+            .filter(|s| s.local_addr().unwrap().is_ipv4())
+            .count();
+        for (route, expect_map, expect_stun, expect_srflx) in [
+            (OfferRoute::LanHttp, 0usize, 0usize, false),
+            (OfferRoute::Mqtt, n_v4, n_sockets, true),
         ] {
-            let calls = AtomicUsize::new(0);
-            let lookup = |s: &UdpSocket, _timeout: Duration| {
-                calls.fetch_add(1, Relaxed);
-                // Synthetic public mapping (TEST-NET ranges): the family
-                // follows the socket, exactly like a STUN answer would.
+            let map_calls = AtomicUsize::new(0);
+            let stun_calls = AtomicUsize::new(0);
+            let map = |_s: &UdpSocket, _timeout: Duration| {
+                map_calls.fetch_add(1, Relaxed);
+                None
+            };
+            let stun = |s: &UdpSocket, _timeout: Duration| {
+                stun_calls.fetch_add(1, Relaxed);
                 let local = s.local_addr().ok()?;
                 Some(if local.is_ipv6() {
-                    "[2001:db8::1]:54321".parse().ok()?
+                    "[2804:14d:5c40::1]:54321".parse().ok()?
                 } else {
-                    "203.0.113.9:54321".parse().ok()?
+                    "1.1.1.1:54321".parse().ok()?
                 })
             };
             let mut rtc = RtcConfig::new()
                 .clear_codecs()
                 .enable_h264(true)
                 .build(Instant::now());
-            add_local_candidates(&mut rtc, &sockets, route, &lookup).unwrap();
+            add_local_candidates_managed(&mut rtc, &sockets, route, &map, &stun).unwrap();
             assert_eq!(
-                calls.load(Relaxed),
-                expect_attempts,
+                map_calls.load(Relaxed),
+                expect_map,
+                "{route:?}: mapping attempts"
+            );
+            assert_eq!(
+                stun_calls.load(Relaxed),
+                expect_stun,
                 "{route:?}: STUN attempts"
             );
-            let mut api = rtc.sdp_api();
-            api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-            let (offer, _pending) = api.apply().expect("offer");
-            let sdp = serde_json::to_string(&offer).unwrap();
+            let sdp = offer_sdp(&mut rtc);
             // Local (host) collection is preserved on both routes.
             assert!(
                 sdp.contains("typ host") && sdp.contains("127.0.0.1"),
@@ -7136,7 +7606,10 @@ mod tests {
                 "{route:?}: reflexive candidate presence: {sdp}"
             );
             if expect_srflx {
-                assert!(sdp.contains("203.0.113.9"), "{route:?}: {sdp}");
+                assert!(sdp.contains("1.1.1.1"), "{route:?}: {sdp}");
+                if sockets.iter().any(|s| s.local_addr().unwrap().is_ipv6()) {
+                    assert!(sdp.contains("2804:14d:5c40::1"), "{route:?}: {sdp}");
+                }
             }
         }
     }
@@ -14266,6 +14739,7 @@ mod tests {
                         webcam_sel,
                         queued_webcam,
                         needs_kf_webcam,
+                        Vec::new(),
                     );
                 })
                 .expect("spawn run_peer");
