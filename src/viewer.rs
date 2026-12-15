@@ -16,8 +16,13 @@ use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, RtcConfig};
 
+use crate::conexao::{
+    Connection, Diagnostic, Event as ConnectionEvent, FailureKind, RetryAction, ScheduledRetry,
+    State as ConnectionState,
+};
 use crate::decoder::{Decoder, Nv12};
 use crate::playback::Playback;
+use crate::relay::RoomDecision;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Link {
@@ -1013,6 +1018,13 @@ fn apply_budget_plan(
     })
 }
 
+/// Coherent connection state + preserved diagnostic for one UI frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectionStatus {
+    pub(crate) state: ConnectionState,
+    pub(crate) diagnostic: Option<Diagnostic>,
+}
+
 /// A running watch. Drop it to leave.
 pub struct Watch {
     pub phase: Arc<Mutex<Phase>>,
@@ -1031,6 +1043,8 @@ pub struct Watch {
     tracker: Arc<Mutex<crate::stats::FrameLatencyTracker>>,
     internet: bool,
     stop: Arc<AtomicBool>,
+    /// Pure direct-connection state shared with the watch loop (screen 3.1).
+    connection: Arc<Mutex<Connection>>,
     thread: Option<JoinHandle<()>>,
     /// Room-wide decode budget account (R1): the shared registry
     /// this watch publishes its tracks into, keyed by `budget_owner`.
@@ -1129,6 +1143,7 @@ impl Watch {
             tracker: tracker.clone(),
             internet,
             stop: Arc::default(),
+            connection: Arc::new(Mutex::new(Connection::new())),
             thread: None,
             budget: budget.clone(),
             budget_owner: budget_owner.clone(),
@@ -1144,6 +1159,8 @@ impl Watch {
             presence_state: w.presence_state.clone(),
             tracker,
             stop: w.stop.clone(),
+            connection: w.connection.clone(),
+            attempt_meta: Arc::new(Mutex::new(AttemptMeta::default())),
             repaint,
             budget,
             budget_owner,
@@ -1178,6 +1195,33 @@ impl Watch {
     /// True once a decoded frame has reached the slot (first-image stamped).
     pub fn has_delivered_frame(&self) -> bool {
         self.tracker.lock().unwrap().has_delivered()
+    }
+
+    /// Observable direct-connection state consumed by the connection screen (3.1).
+    #[cfg(test)]
+    pub(crate) fn connection_state(&self) -> ConnectionState {
+        self.connection.lock().unwrap().state().clone()
+    }
+
+    /// State plus the preserved last diagnostic captured under one lock, so the
+    /// UI never pairs a retry deadline with a diagnostic from another state.
+    pub(crate) fn connection_status(&self) -> ConnectionStatus {
+        let connection = self.connection.lock().unwrap();
+        ConnectionStatus {
+            state: connection.state().clone(),
+            diagnostic: connection.diagnostic().cloned(),
+        }
+    }
+
+    /// Manual "try again": advances a pending ICE retry immediately, once.
+    /// Never starts a parallel attempt; while one is active this is a no-op.
+    pub(crate) fn retry_now(&self) -> RetryAction {
+        self.manual_retry()
+    }
+
+    /// Module API spelling of the manual action (same semantics as `retry_now`).
+    pub(crate) fn manual_retry(&self) -> RetryAction {
+        self.connection.lock().unwrap().manual_retry()
     }
 
     // Latest presence classification recorded by the watch loop; the Internet
@@ -1292,6 +1336,17 @@ impl Drop for Watch {
     }
 }
 
+/// Facts about the attempt that just ran, recorded by `session_inner` once
+/// the remote SDP was authenticated; absent before that (signaling/wait).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AttemptMeta {
+    pub(crate) sdp_authenticated: bool,
+    #[allow(dead_code)]
+    pub(crate) local_v6: bool,
+    #[allow(dead_code)]
+    pub(crate) remote_v6: bool,
+}
+
 struct Ctx {
     phase: Arc<Mutex<Phase>>,
     stats: Arc<Mutex<WatchStats>>,
@@ -1299,6 +1354,8 @@ struct Ctx {
     presence_state: Arc<Mutex<Option<crate::relay::RoomDecision>>>,
     tracker: Arc<Mutex<crate::stats::FrameLatencyTracker>>,
     stop: Arc<AtomicBool>,
+    connection: Arc<Mutex<Connection>>,
+    attempt_meta: Arc<Mutex<AttemptMeta>>,
     repaint: Repaint,
     tracks: [TrackHandle; 2],
     screen_absent: Arc<AtomicBool>,
@@ -1388,6 +1445,12 @@ pub(crate) enum End {
     /// per new clue, instead of the fixed wait / reconnect backoff. Only
     /// the Internet presence path produces it; never a terminal end state.
     LiveHint,
+    /// ICE stayed connected but no frame reached the slot (video watchdog:
+    /// frozen sender or dead decoder). Recovery keeps the stage-3 retry
+    /// counter without publishing an ICE timeout diagnostic.
+    Stalled,
+    /// Local/transport failure that does not demonstrate an ICE timeout.
+    Transport,
     Dropped,
     Stopped,
 }
@@ -1421,10 +1484,6 @@ pub(crate) enum RetryStep {
     Wait(String),
     End(End),
     Retry(u64),
-    /// A Live hint newly current during the aborted attempt: start the
-    /// next attempt at once (no pause, no backoff increment). The gate
-    /// only prompts on a genuinely new clue, so this cannot storm.
-    PromptRetry,
 }
 
 pub(crate) fn step_watch_retry(
@@ -1451,48 +1510,9 @@ pub(crate) fn step_watch_retry(
     RetryStep::Retry(*retries)
 }
 
-/// Internet fixed-room policy: wait indefinitely until a first frame is
-/// delivered, then reconnect without a retry cap. The bool in `res` is
-/// "a frame was delivered to the slot this attempt", not ICE-connected;
-/// retained/attempt hints never confirm on their own, so `_decision` does
-/// not change the outcome. Refusal is terminal, cancellation stops.
-pub(crate) fn step_watch_internet_retry(
-    res: std::result::Result<(), (End, bool)>,
-    _decision: crate::relay::RoomDecision,
-    ever_delivered: &mut bool,
-    retries: &mut u64,
-) -> RetryStep {
-    match res {
-        Ok(()) | Err((End::Stopped, _)) => return RetryStep::Stop,
-        Err((End::Wait(msg), delivered)) => {
-            if delivered {
-                *ever_delivered = true;
-                *retries = 0;
-            }
-            return RetryStep::Wait(msg);
-        }
-        Err((End::Refused(msg), _)) => return RetryStep::End(End::Refused(msg)),
-        // Prompt retry neither consumes nor resets the backoff counter:
-        // the next ordinary failure resumes the normal cadence from here.
-        Err((End::LiveHint, _)) => return RetryStep::PromptRetry,
-        Err((_, delivered)) => {
-            if delivered {
-                *ever_delivered = true;
-                *retries = 0;
-            }
-        }
-    }
-    if *ever_delivered {
-        *retries = retries.saturating_add(1);
-        return RetryStep::Retry(*retries);
-    }
-    RetryStep::Wait("Aguardando quem transmite…".into())
-}
-
 /// Saturating reconnect backoff: retry 0 counts as the 1st (2s, doubling to 30s).
 pub(crate) fn internet_reconnect_delay(retries: u64) -> Duration {
-    let exp = retries.saturating_sub(1).min(4);
-    Duration::from_secs((2u64 << exp).min(30))
+    crate::conexao::retry_delay(retries)
 }
 
 /// One pending pressure signal outbound: a monotonic per-session
@@ -1757,13 +1777,349 @@ pub(crate) fn note_frame_delivered(
     }
 }
 
+/// Outcome of one Internet attempt once its real result was fed to the pure
+/// connection module.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum InternetAttemptOutcome {
+    Stop,
+    Terminal(End),
+    Wait {
+        msg: String,
+        delivered: bool,
+    },
+    PromptRetry,
+    WaitBeforeSdp {
+        delivered: bool,
+    },
+    IceRetry {
+        retry: ScheduledRetry,
+        delivered: bool,
+    },
+}
+
+fn observe_ice_failure(
+    connection: &mut Connection,
+    local_v6: bool,
+    remote_v6: bool,
+    delivered: bool,
+    now: Instant,
+) -> InternetAttemptOutcome {
+    // A frame delivered on this attempt establishes the session even if its
+    // decode thread signal lands right before the failure is observed here.
+    if delivered && !matches!(connection.state(), ConnectionState::Established) {
+        connection.observe(ConnectionEvent::FirstFrame, now);
+    }
+    connection.observe(
+        ConnectionEvent::IceFailed {
+            local_v6,
+            remote_v6,
+        },
+        now,
+    );
+    let retry = match connection.state() {
+        ConnectionState::Retrying(retry) => retry.clone(),
+        _ => unreachable!("IceFailed always schedules a retry"),
+    };
+    InternetAttemptOutcome::IceRetry { retry, delivered }
+}
+
+/// Whether a signaling error can demonstrate transmitter absence: only an
+/// owner/legacy Internet route (the one that subscribes to room presence) that
+/// actually sent an offer to a connected broker and waited the full host
+/// response window. Connection/DNS/TLS failures, a local pre-signaling error,
+/// and plain errors carrying the old text only cannot prove absence.
+fn absence_diagnosable(
+    target: &Option<OriginTarget>,
+    signal_error: Option<&anyhow::Error>,
+) -> bool {
+    target.as_ref().is_none_or(|t| t.owner)
+        && signal_error.is_some_and(crate::relay::is_host_response_timeout)
+}
+
+/// `RoomDecision::Waiting` is the presence gate's default (fresh gate, no
+/// observation yet), so it only means confirmed absence when this attempt was
+/// eligible to prove it. Otherwise the failure stays a pre-SDP transient.
+fn filtered_presence_decision(
+    decision: Option<RoomDecision>,
+    absence_eligible: bool,
+) -> Option<RoomDecision> {
+    match decision {
+        Some(RoomDecision::Waiting) if !absence_eligible => None,
+        other => other,
+    }
+}
+
+/// Feeds a real Internet session result to the pure connection module.
+///
+/// Only a real ICE failure/timeout after authenticated SDP becomes an ICE
+/// diagnostic (initial before the first delivered frame, reconnection after
+/// it). A video stall with ICE connected, local/transport errors, signaling
+/// errors and legacy generic drops never become ICE failures; an absent
+/// transmitter waits without error. A `Waiting` decision only reaches this
+/// point when `session` confirmed it through [`absence_diagnosable`].
+pub(crate) fn observe_internet_attempt_with_decision(
+    connection: &mut Connection,
+    res: std::result::Result<(), (End, bool)>,
+    meta: AttemptMeta,
+    decision: Option<RoomDecision>,
+    now: Instant,
+) -> InternetAttemptOutcome {
+    let transient = |connection: &mut Connection, delivered| {
+        connection.observe(ConnectionEvent::BeforeSdp, now);
+        InternetAttemptOutcome::WaitBeforeSdp { delivered }
+    };
+    match res {
+        Ok(()) | Err((End::Stopped, _)) => InternetAttemptOutcome::Stop,
+        Err((End::Refused(msg), _)) => InternetAttemptOutcome::Terminal(End::Refused(msg)),
+        // Authenticated host reply (online/slot): preserve the host message
+        // and keep waiting without inventing an ICE failure.
+        Err((End::Wait(msg), delivered)) => {
+            connection.observe(ConnectionEvent::BeforeSdp, now);
+            InternetAttemptOutcome::Wait { msg, delivered }
+        }
+        Err((End::LiveHint, _)) => InternetAttemptOutcome::PromptRetry,
+        Err((
+            End::Ice {
+                local_v6,
+                remote_v6,
+            },
+            delivered,
+        )) if meta.sdp_authenticated => {
+            observe_ice_failure(connection, local_v6, remote_v6, delivered, now)
+        }
+        Err((End::Ice { .. }, delivered)) => transient(connection, delivered),
+        Err((End::Signal(_), delivered)) => match decision {
+            // Discovery expired in the room without any transmitter indication:
+            // wait as no transmitter, never as an ICE timeout.
+            Some(RoomDecision::Waiting) => {
+                connection.observe(ConnectionEvent::NoTransmitter, now);
+                InternetAttemptOutcome::Wait {
+                    msg: "Aguardando quem transmite…".into(),
+                    delivered,
+                }
+            }
+            // Retained Live hint (Attempt) or confirmed Live indicates a
+            // transmitter; a signaling failure before SDP is a pre-SDP issue,
+            // not absence and never an ICE failure.
+            Some(RoomDecision::Attempt | RoomDecision::Live) | None => {
+                transient(connection, delivered)
+            }
+        },
+        // The session loop classifies the cause before returning: a video
+        // stall with ICE connected, local/transport errors and legacy generic
+        // drops are transient recoveries, not ICE timeouts.
+        Err((End::Stalled | End::Transport | End::Dropped, delivered)) => {
+            transient(connection, delivered)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn observe_internet_attempt(
+    connection: &mut Connection,
+    res: std::result::Result<(), (End, bool)>,
+    meta: AttemptMeta,
+    now: Instant,
+) -> InternetAttemptOutcome {
+    observe_internet_attempt_with_decision(connection, res, meta, None, now)
+}
+
+/// Stage-3 Internet retry state carried across attempts by the live watch loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InternetRetryState {
+    pub(crate) ever_delivered: bool,
+    pub(crate) retries: u64,
+}
+
+/// What the live loop must do after one Internet attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum InternetRecovery {
+    Stop,
+    Terminal(End),
+    Wait {
+        msg: String,
+        delay: Duration,
+        dropped_after_video: bool,
+    },
+    PromptRetry {
+        dropped_after_video: bool,
+    },
+    IceRetry {
+        retry: ScheduledRetry,
+        delivered: bool,
+        dropped_after_video: bool,
+    },
+}
+
+fn ice_retry_message(retry: &ScheduledRetry) -> String {
+    let diagnostic = &retry.diagnostic;
+    match diagnostic.kind {
+        FailureKind::Initial => format!(
+            "Falha na conexão direta ({}, tentativa {}). Tentando de novo em {}s…",
+            diagnostic.code.as_str(),
+            diagnostic.attempt,
+            retry.delay.as_secs()
+        ),
+        FailureKind::Reconnection => format!(
+            "Conexão caiu. Reconectando em {}s… (tentativa {})",
+            retry.delay.as_secs(),
+            diagnostic.attempt
+        ),
+    }
+}
+
+/// Production Internet policy: feeds the attempt result to the pure connection
+/// module and derives the retry/backoff action the watch loop executes.
+///
+/// Shared with the tests so the stage-3 scenarios exercise the same logic that
+/// runs in `watch_loop`. Non-ICE recoveries keep the stage-3 reconnection
+/// counter and delay without publishing a firewall/CGNAT ICE reason.
+pub(crate) fn recover_internet_attempt_with_decision(
+    connection: &mut Connection,
+    res: std::result::Result<(), (End, bool)>,
+    meta: AttemptMeta,
+    decision: Option<RoomDecision>,
+    state: &mut InternetRetryState,
+    now: Instant,
+) -> InternetRecovery {
+    match observe_internet_attempt_with_decision(connection, res, meta, decision, now) {
+        InternetAttemptOutcome::Stop => InternetRecovery::Stop,
+        InternetAttemptOutcome::Terminal(end) => InternetRecovery::Terminal(end),
+        InternetAttemptOutcome::PromptRetry => InternetRecovery::PromptRetry {
+            dropped_after_video: state.ever_delivered,
+        },
+        InternetAttemptOutcome::Wait { msg, delivered } => {
+            if delivered {
+                state.ever_delivered = true;
+                state.retries = 0;
+            }
+            if state.ever_delivered {
+                state.retries = state.retries.saturating_add(1);
+                let delay = internet_reconnect_delay(state.retries);
+                InternetRecovery::Wait {
+                    msg,
+                    delay,
+                    dropped_after_video: true,
+                }
+            } else {
+                InternetRecovery::Wait {
+                    msg,
+                    delay: Duration::from_secs(3),
+                    dropped_after_video: false,
+                }
+            }
+        }
+        InternetAttemptOutcome::WaitBeforeSdp { delivered } => {
+            if delivered {
+                state.ever_delivered = true;
+                state.retries = 0;
+            }
+            if state.ever_delivered {
+                state.retries = state.retries.saturating_add(1);
+                let delay = internet_reconnect_delay(state.retries);
+                InternetRecovery::Wait {
+                    msg: format!("Conexão caiu. Reconectando em {}s…", delay.as_secs()),
+                    delay,
+                    dropped_after_video: true,
+                }
+            } else {
+                InternetRecovery::Wait {
+                    msg: "Aguardando quem transmite…".into(),
+                    delay: Duration::from_secs(3),
+                    dropped_after_video: false,
+                }
+            }
+        }
+        InternetAttemptOutcome::IceRetry { retry, delivered } => {
+            if delivered {
+                state.ever_delivered = true;
+                state.retries = 0;
+            }
+            InternetRecovery::IceRetry {
+                retry,
+                delivered,
+                dropped_after_video: state.ever_delivered,
+            }
+        }
+    }
+}
+
+const PREPARING_PHASE: &str = "Preparando conexão…";
+
+/// Leaves a wait/reconnect delay: announces the new attempt and requests a
+/// repaint before the caller gathers candidates, so the stale wait message
+/// never survives into the next attempt.
+fn prepare_attempt_phase(ctx: &Ctx) {
+    ctx.set(Phase::Connecting(PREPARING_PHASE.into()));
+}
+
+#[cfg(test)]
+pub(crate) fn recover_internet_attempt(
+    connection: &mut Connection,
+    res: std::result::Result<(), (End, bool)>,
+    meta: AttemptMeta,
+    state: &mut InternetRetryState,
+    now: Instant,
+) -> InternetRecovery {
+    recover_internet_attempt_with_decision(connection, res, meta, None, state, now)
+}
+
+/// Waits for a scheduled ICE retry deadline, a manual retry that already moved
+/// the state to `Trying`, or cancellation. Never starts an attempt itself.
+fn wait_for_scheduled_retry(ctx: &Ctx, next_at: Instant) -> bool {
+    enum Step {
+        Ready,
+        Wait(Duration),
+    }
+    loop {
+        if ctx.stop.load(Relaxed) {
+            return false;
+        }
+        let step = {
+            let mut connection = ctx.connection.lock().unwrap();
+            match connection.state().clone() {
+                ConnectionState::Trying { .. } => Step::Ready,
+                ConnectionState::Retrying(_) => {
+                    let now = Instant::now();
+                    if now >= next_at {
+                        if matches!(connection.poll(now), RetryAction::Start { .. }) {
+                            Step::Ready
+                        } else {
+                            Step::Wait(Duration::from_millis(1))
+                        }
+                    } else {
+                        Step::Wait(
+                            next_at
+                                .saturating_duration_since(now)
+                                .min(Duration::from_millis(100)),
+                        )
+                    }
+                }
+                _ => Step::Ready,
+            }
+        };
+        match step {
+            Step::Ready => {
+                prepare_attempt_phase(ctx);
+                return true;
+            }
+            Step::Wait(delay) => {
+                if ctx.stop.load(Relaxed) {
+                    return false;
+                }
+                std::thread::sleep(delay.max(Duration::from_millis(1)));
+            }
+        }
+    }
+}
+
 fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
     // LAN: a network blip reconnects a few times before the end screen (CP6).
-    // Internet: waiting/reconnecting is unbounded (see step_watch_internet_retry).
+    // Internet: waiting/reconnecting is unbounded and scheduled by the pure
+    // connection module (ICE failures) with pre-SDP waits kept at 3 s.
     let mut retries = 0u64;
     let mut ever_live = false;
-    let mut ever_delivered = false;
-    let mut retries_internet = 0u64;
+    let mut internet_state = InternetRetryState::default();
     // One gate per watch: every session begins a fresh attempt on it and
     // feeds it from all brokers plus flowing media, across retries.
     let presence_gate = match link {
@@ -1772,58 +2128,71 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
     };
     loop {
         let (res, decision) = session(ctx, link, name, brokers, presence_gate.clone());
-        if let Some(d) = decision {
-            *ctx.presence_state.lock().unwrap() = Some(d);
+        *ctx.presence_state.lock().unwrap() = decision;
+        if ctx.stop.load(Relaxed) {
+            return;
         }
         if matches!(link, Link::Internet { .. }) {
-            let step = step_watch_internet_retry(
-                res,
-                decision.unwrap_or(crate::relay::RoomDecision::Waiting),
-                &mut ever_delivered,
-                &mut retries_internet,
-            );
-            match step {
-                RetryStep::Stop => return,
-                RetryStep::Wait(msg) => {
+            let meta = *ctx.attempt_meta.lock().unwrap();
+            let now = Instant::now();
+            let recovery = {
+                let mut connection = ctx.connection.lock().unwrap();
+                recover_internet_attempt_with_decision(
+                    &mut connection,
+                    res,
+                    meta,
+                    decision,
+                    &mut internet_state,
+                    now,
+                )
+            };
+            match recovery {
+                InternetRecovery::Stop => return,
+                InternetRecovery::Terminal(end) => return ctx.set(end_phase(end, link)),
+                InternetRecovery::Wait {
+                    msg,
+                    delay,
+                    dropped_after_video,
+                } => {
+                    if dropped_after_video {
+                        ctx.tracker.lock().unwrap().disconnected(now);
+                    }
                     ctx.set(Phase::Connecting(msg));
-                    // Pre-video waits probe on the fixed cadence. An authenticated
-                    // wait answered after video (owner online, port holding) keeps
-                    // its message but joins the growing post-video backoff instead
-                    // of polling every 3 s forever; the tracker keeps the first drop.
-                    let delay = if ever_delivered {
-                        retries_internet = retries_internet.saturating_add(1);
-                        ctx.tracker.lock().unwrap().disconnected(Instant::now());
-                        internet_reconnect_delay(retries_internet)
-                    } else {
-                        Duration::from_secs(3)
-                    };
                     if !pause(ctx, delay) {
                         return;
                     }
+                    ctx.connection.lock().unwrap().begin_attempt();
+                    prepare_attempt_phase(ctx);
                 }
-                RetryStep::End(end) => return ctx.set(end_phase(end, link)),
-                RetryStep::PromptRetry => {
+                InternetRecovery::PromptRetry {
+                    dropped_after_video,
+                } => {
                     // New Live clue mid-request: the next attempt starts now,
                     // not after the fixed 3 s wait nor the post-video backoff
                     // (up to 30 s). Cancellation still wins over the prompt.
-                    if ever_delivered {
+                    if dropped_after_video {
                         ctx.tracker.lock().unwrap().disconnected(Instant::now());
                     }
                     if ctx.stop.load(Relaxed) {
                         return;
                     }
-                    ctx.set(Phase::Connecting("Aguardando quem transmite…".into()));
+                    ctx.connection.lock().unwrap().begin_attempt();
+                    prepare_attempt_phase(ctx);
                 }
-                RetryStep::Retry(n) => {
-                    let delay = internet_reconnect_delay(n);
-                    ctx.tracker.lock().unwrap().disconnected(Instant::now());
-                    ctx.set(Phase::Connecting(format!(
-                        "Conexão caiu. Reconectando em {}s…",
-                        delay.as_secs()
-                    )));
-                    if !pause(ctx, delay) {
+                InternetRecovery::IceRetry {
+                    retry,
+                    dropped_after_video,
+                    ..
+                } => {
+                    if dropped_after_video {
+                        ctx.tracker.lock().unwrap().disconnected(now);
+                    }
+                    let msg = ice_retry_message(&retry);
+                    ctx.set(Phase::Connecting(msg));
+                    if !wait_for_scheduled_retry(ctx, retry.next_at) {
                         return;
                     }
+                    ctx.connection.lock().unwrap().begin_attempt();
                 }
             }
             continue;
@@ -1835,16 +2204,9 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
                 if !pause(ctx, Duration::from_secs(3)) {
                     return;
                 }
+                prepare_attempt_phase(ctx);
             }
             RetryStep::End(end) => return ctx.set(end_phase(end, link)),
-            // Unreachable on LAN (no presence gate); keep the fixed cadence
-            // defensively rather than ever spinning without a pause.
-            RetryStep::PromptRetry => {
-                ctx.set(Phase::Connecting("Aguardando quem transmite…".into()));
-                if !pause(ctx, Duration::from_secs(3)) {
-                    return;
-                }
-            }
             RetryStep::Retry(n) => {
                 ctx.set(Phase::Connecting(format!(
                     "Conexão caiu. Reconectando ({n}/3)…"
@@ -1852,6 +2214,7 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
                 if !pause(ctx, Duration::from_secs(2 * n)) {
                     return;
                 }
+                prepare_attempt_phase(ctx);
             }
         }
     }
@@ -1862,14 +2225,19 @@ pub(crate) fn end_phase(e: End, link: &Link) -> Phase {
         End::Refused(t) | End::Wait(t) => ("Não deu para entrar".into(), t),
         // Unreachable on the Internet path (PromptRetry intercepts it);
         // defensive wording only, should it ever reach a terminal screen.
-        End::LiveHint => ("Não deu para entrar".into(), "Aguardando quem transmite…".into()),
+        End::LiveHint => (
+            "Não deu para entrar".into(),
+            "Aguardando quem transmite…".into(),
+        ),
         End::Signal(detail) => (
             "Não foi possível falar com quem transmite".into(),
             match link {
                 Link::Internet { .. } => format!(
                     "O serviço de sinalização não respondeu. A transmissão pode ter parado, ou o link é antigo. ({detail})"
                 ),
-                Link::Lan { .. } => format!("O PC de quem transmite não respondeu nesta rede. ({detail})"),
+                Link::Lan { .. } => {
+                    format!("O PC de quem transmite não respondeu nesta rede. ({detail})")
+                }
             },
         ),
         End::Ice {
@@ -1877,15 +2245,9 @@ pub(crate) fn end_phase(e: End, link: &Link) -> Phase {
             remote_v6,
         } => (
             "Não foi possível conectar".into(),
-            match (local_v6, remote_v6) {
-                (true, true) => "A conexão direta entre as duas redes foi bloqueada (firewall do Windows, antivírus ou firewall IPv6 do roteador, mesmo com IPv6 nos dois lados). Confira o firewall nos dois PCs.",
-                (false, true) => "Seu PC/roteador está sem IPv6 (quem transmite tem), e o CGNAT/NAT da operadora bloqueou a conexão direta por IPv4. Ative o IPv6 no seu roteador.",
-                (true, false) => "Quem transmite está sem IPv6 (seu PC tem), e o CGNAT/NAT da operadora bloqueou a conexão direta por IPv4. Quem transmite precisa ativar o IPv6 no roteador.",
-                (false, false) => "Nenhum dos dois lados tem IPv6, e a conexão direta por IPv4 foi bloqueada (CGNAT, firewall ou NAT restritivo). Os dois lados precisam ativar o IPv6 no roteador.",
-            }
-            .into(),
+            crate::conexao::ice_reason(local_v6, remote_v6).into(),
         ),
-        End::Dropped | End::Stopped => (
+        End::Dropped | End::Stalled | End::Transport | End::Stopped => (
             "A transmissão terminou".into(),
             "Quem transmite parou, te removeu da sala, ou a conexão caiu.".into(),
         ),
@@ -1896,7 +2258,8 @@ pub(crate) fn end_phase(e: End, link: &Link) -> Phase {
 /// Why signaling failed across all brokers, kept typed so the motive is not
 /// lost between `signal`, `session_inner` and `watch_loop`: a Live hint that
 /// became current mid-request must outrank the sibling cancellations it
-/// caused, while any other failure keeps the first broker's error.
+/// caused, while otherwise the typed host-response timeout or the first
+/// broker's error is preserved.
 #[derive(Debug)]
 pub(crate) enum SignalFailure {
     LiveHintRetry,
@@ -1912,14 +2275,17 @@ pub(crate) enum SignalFailure {
 /// not sent yet (still in DNS/TCP/TLS `open`, before it can observe the
 /// cancellation) never blocks the return. With no response the live-hint
 /// abort outranks every other error; with no hint at all the historic
-/// behaviour is kept: drain until every broker reported, and the first
-/// error wins over later cancellations. An empty fan-out (no broker
-/// configured) reports the historic message.
+/// behaviour is kept: drain until every broker reported, preserve a typed
+/// host-response timeout from any operational broker even when a transport
+/// error arrives later, and otherwise keep the first error over later
+/// cancellations. An empty fan-out (no broker configured) reports the
+/// historic message.
 fn collect_signal_results(
     results: Receiver<anyhow::Result<serde_json::Value>>,
     on_live_hint: impl Fn(),
 ) -> std::result::Result<serde_json::Value, SignalFailure> {
     let mut first_err: Option<anyhow::Error> = None;
+    let mut host_timeout_err: Option<anyhow::Error> = None;
     loop {
         let r = match results.recv() {
             Ok(r) => r,
@@ -1947,15 +2313,21 @@ fn collect_signal_results(
                 return Err(SignalFailure::LiveHintRetry);
             }
             Err(e) => {
-                if first_err.is_none() {
+                if crate::relay::is_host_response_timeout(&e) {
+                    if host_timeout_err.is_none() {
+                        host_timeout_err = Some(e);
+                    }
+                } else if first_err.is_none() {
                     first_err = Some(e);
                 }
             }
         }
     }
-    Err(SignalFailure::Other(first_err.unwrap_or_else(|| {
-        anyhow!("nenhum servidor de sinalização configurado")
-    })))
+    Err(SignalFailure::Other(
+        host_timeout_err
+            .or(first_err)
+            .unwrap_or_else(|| anyhow!("nenhum servidor de sinalização configurado")),
+    ))
 }
 
 /// Sends the offer body, returns the host's `res` JSON ({answer} or {error})
@@ -2003,7 +2375,10 @@ pub(crate) fn signal(
             };
             let gate =
                 gate.unwrap_or_else(|| Arc::new(Mutex::new(crate::relay::PresenceGate::new())));
-            gate.lock().unwrap().begin_attempt(&vid);
+            let routes = gate
+                .lock()
+                .unwrap()
+                .begin_attempt_for_brokers(&vid, brokers);
             let cancel = Arc::new(AtomicBool::new(false));
             // Forward the viewer's own stop into the shared broker cancel:
             // closing the watch aborts signaling, not just the winner's losers.
@@ -2020,7 +2395,7 @@ pub(crate) fn signal(
                 });
             }
             let (tx, rx) = channel();
-            for b in brokers {
+            for b in routes {
                 let (tx, b, room, token, body, vid, gate_thread, cancel, host_topic) = (
                     tx.clone(),
                     b.clone(),
@@ -2112,11 +2487,13 @@ fn session(
     Option<crate::relay::RoomDecision>,
 ) {
     let gate_for_decision = gate.clone();
-    let res = session_inner(ctx, link, name, brokers, gate);
-    let decision = gate_for_decision.map(|g| {
-        g.lock()
+    let (res, absence_eligible) = session_inner(ctx, link, name, brokers, gate);
+    let decision = gate_for_decision.and_then(|g| {
+        let decision = g
+            .lock()
             .unwrap()
-            .decision(crate::platform::clock::now_secs())
+            .decision(crate::platform::clock::now_secs());
+        filtered_presence_decision(Some(decision), absence_eligible)
     });
     (res, decision)
 }
@@ -2203,11 +2580,28 @@ fn session_inner(
     name: &str,
     brokers: &[String],
     gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
+) -> (std::result::Result<(), (End, bool)>, bool) {
+    let mut absence_eligible = false;
+    let res = session_inner_attempt(ctx, link, name, brokers, gate, &mut absence_eligible);
+    (res, absence_eligible)
+}
+
+fn session_inner_attempt(
+    ctx: &Ctx,
+    link: &Link,
+    name: &str,
+    brokers: &[String],
+    gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
+    absence_eligible: &mut bool,
 ) -> std::result::Result<(), (End, bool)> {
     let sig = |e: anyhow::Error| (End::Signal(format!("{e:#}")), false);
+    prepare_attempt_phase(ctx);
+    *ctx.attempt_meta.lock().unwrap() = AttemptMeta::default();
     let _timer = crate::prio::HighResTimer::acquire();
     let mut rtc = viewer_rtc_config().build(Instant::now());
-    let sockets = crate::rtc::gather_candidates(&mut rtc, offer_route(link)).map_err(sig)?;
+    let gathered =
+        crate::rtc::gather_candidates_managed(&mut rtc, offer_route(link)).map_err(sig)?;
+    let (sockets, mappings) = gathered.into_parts();
     let local_v6 = sockets
         .iter()
         .any(|s| s.local_addr().is_ok_and(|a| a.is_ipv6()));
@@ -2250,6 +2644,7 @@ fn session_inner(
             } else if crate::relay::is_live_hint_retry(&e) {
                 (End::LiveHint, false)
             } else {
+                *absence_eligible = absence_diagnosable(&ctx.target, Some(&e));
                 sig(e)
             });
         }
@@ -2266,6 +2661,12 @@ fn session_inner(
     rtc.sdp_api()
         .accept_answer(pending, answer)
         .map_err(|e| sig(anyhow!("SDP: {e}")))?;
+    {
+        let mut meta = ctx.attempt_meta.lock().unwrap();
+        meta.sdp_authenticated = true;
+        meta.local_v6 = local_v6;
+        meta.remote_v6 = remote_v6;
+    }
     if ctx.stop.load(Relaxed) {
         return Err((End::Stopped, false));
     }
@@ -2303,6 +2704,7 @@ fn session_inner(
         gate,
         pressure_link,
         focus_link.clone(),
+        mappings,
     );
     ctx.focus_state
         .lock()
@@ -2364,13 +2766,14 @@ fn spawn_track_decoder(
     internet: bool,
 ) -> std::result::Result<JoinHandle<()>, (End, bool)> {
     let handle = ctx.tracks[kind.idx()].clone();
-    let (frame, track_stats, agg_stats, phase, tracker, stop, repaint, focus_state) = (
+    let (frame, track_stats, agg_stats, phase, tracker, stop, connection, repaint, focus_state) = (
         handle.frame.clone(),
         handle.stats.clone(),
         ctx.stats.clone(),
         ctx.phase.clone(),
         ctx.tracker.clone(),
         ctx.stop.clone(),
+        ctx.connection.clone(),
         ctx.repaint.clone(),
         ctx.focus_state.clone(),
     );
@@ -2404,7 +2807,12 @@ fn spawn_track_decoder(
                     let now = Instant::now();
                     if internet {
                         note_frame_delivered(&frame, &phase, &tracker, f, now);
-                        flag.store(true, Relaxed);
+                        if !flag.swap(true, Relaxed) {
+                            connection
+                                .lock()
+                                .unwrap()
+                                .observe(ConnectionEvent::FirstFrame, now);
+                        }
                     } else {
                         *frame.lock().unwrap() = Some(f);
                         tracker.lock().unwrap().frame_delivered(now);
@@ -2445,6 +2853,58 @@ fn spawn_track_decoder(
         .map_err(|e| (End::Signal(e.to_string()), false))
 }
 
+/// Cause selected by the session loop at the point that actually knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunFailure {
+    /// ICE did not connect within the setup window.
+    IceTimeout,
+    /// ICE disconnected for the grace period (or entered Failed).
+    IceLost,
+    /// ICE stayed connected but no frame reached the slot (video watchdog).
+    VideoStall,
+    /// Local/transport error that does not demonstrate an ICE timeout.
+    Transport,
+}
+
+fn ice_disconnect_expired(disconnected_at: Option<Instant>, now: Instant) -> bool {
+    disconnected_at.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(4))
+}
+
+fn attempt_end(
+    internet: bool,
+    connected: bool,
+    failure: RunFailure,
+    local_v6: bool,
+    remote_v6: bool,
+) -> End {
+    match failure {
+        RunFailure::IceTimeout | RunFailure::IceLost if internet => End::Ice {
+            local_v6,
+            remote_v6,
+        },
+        RunFailure::VideoStall if internet => End::Stalled,
+        RunFailure::Transport if internet => End::Transport,
+        _ if connected => End::Dropped,
+        _ => End::Ice {
+            local_v6,
+            remote_v6,
+        },
+    }
+}
+
+fn video_watchdog_expired(
+    internet: bool,
+    connected: bool,
+    ice_disconnected: bool,
+    idle_since: Option<Instant>,
+    now: Instant,
+) -> bool {
+    internet
+        && connected
+        && !ice_disconnected
+        && idle_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn run(
     ctx: &Ctx,
@@ -2459,6 +2919,8 @@ fn run(
     gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
     pressure_link: PressureLink,
     focus_link: FocusLink,
+    // Router mappings stay alive until this session loop exits (including errors/cancel).
+    _mappings: Vec<crate::netcheck::PortMappingGuard>,
 ) -> std::result::Result<(), (End, bool)> {
     let sockets: Vec<Arc<UdpSocket>> = sockets.into_iter().map(Arc::new).collect();
     let sock_map: Vec<(SocketAddr, Arc<UdpSocket>)> = sockets
@@ -2515,10 +2977,7 @@ fn run(
             }
         }
         return Err((
-            End::Ice {
-                local_v6,
-                remote_v6,
-            },
+            attempt_end(internet, false, RunFailure::Transport, local_v6, remote_v6),
             false,
         ));
     }
@@ -2860,36 +3319,32 @@ fn run(
         }
         let Some(timeout) = timeout else {
             break Err((
-                if connected {
-                    End::Dropped
-                } else {
-                    End::Ice {
-                        local_v6,
-                        remote_v6,
-                    }
-                },
+                attempt_end(
+                    internet,
+                    connected,
+                    RunFailure::Transport,
+                    local_v6,
+                    remote_v6,
+                ),
                 connected,
             ));
         };
-        if disconnected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(4)) {
+        let now = Instant::now();
+        if ice_disconnect_expired(disconnected_at, now) {
             break Err((
-                if connected {
-                    End::Dropped
-                } else {
-                    End::Ice {
-                        local_v6,
-                        remote_v6,
-                    }
-                },
+                attempt_end(
+                    internet,
+                    connected,
+                    RunFailure::IceLost,
+                    local_v6,
+                    remote_v6,
+                ),
                 connected,
             ));
         }
-        if !connected && started.elapsed() > Duration::from_secs(20) {
+        if !connected && now.saturating_duration_since(started) > Duration::from_secs(20) {
             break Err((
-                End::Ice {
-                    local_v6,
-                    remote_v6,
-                },
+                attempt_end(internet, false, RunFailure::IceTimeout, local_v6, remote_v6),
                 false,
             ));
         }
@@ -2899,11 +3354,27 @@ fn run(
         // resends every 200 ms, so 10 s without a delivered frame is a drop even
         // though ICE never disconnected; ending the session respawns the decoder
         // and re-enters the wait/retry policy, which stamps resume on delivery.
-        if internet && connected {
-            let idle_since = (*last_frame_at.lock().unwrap()).or(connected_at);
-            if idle_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
-                break Err((End::Dropped, connected));
-            }
+        // The session loop selects `End::Stalled` (not an ICE failure) here.
+        // While ICE reported Disconnected its 4 s reconnection grace owns the
+        // outcome: the video watchdog must not cut that grace short.
+        let idle_since = (*last_frame_at.lock().unwrap()).or(connected_at);
+        if video_watchdog_expired(
+            internet,
+            connected,
+            disconnected_at.is_some(),
+            idle_since,
+            now,
+        ) {
+            break Err((
+                attempt_end(
+                    internet,
+                    connected,
+                    RunFailure::VideoStall,
+                    local_v6,
+                    remote_v6,
+                ),
+                connected,
+            ));
         }
         for kind in [TrackKind::Screen, TrackKind::Webcam] {
             let idx = kind.idx();
@@ -3069,14 +3540,13 @@ fn run(
         if now >= timeout {
             if rtc.handle_input(Input::Timeout(now)).is_err() {
                 break Err((
-                    if connected {
-                        End::Dropped
-                    } else {
-                        End::Ice {
-                            local_v6,
-                            remote_v6,
-                        }
-                    },
+                    attempt_end(
+                        internet,
+                        connected,
+                        RunFailure::Transport,
+                        local_v6,
+                        remote_v6,
+                    ),
                     connected,
                 ));
             }
@@ -3128,14 +3598,13 @@ fn run(
         };
         if !ok {
             break Err((
-                if connected {
-                    End::Dropped
-                } else {
-                    End::Ice {
-                        local_v6,
-                        remote_v6,
-                    }
-                },
+                attempt_end(
+                    internet,
+                    connected,
+                    RunFailure::Transport,
+                    local_v6,
+                    remote_v6,
+                ),
                 connected,
             ));
         }
@@ -3997,6 +4466,7 @@ mod tests {
             tracker: Arc::new(Mutex::new(crate::stats::FrameLatencyTracker::new())),
             internet: false,
             stop: Arc::default(),
+            connection: Arc::new(Mutex::new(Connection::new())),
             thread: None,
             budget,
             budget_owner: owner.to_string(),
@@ -5028,6 +5498,7 @@ mod tests {
         body: serde_json::Value,
         screen_mid: Mid,
         webcam_mid: Mid,
+        answer_sdp: String,
         answer_sections: Vec<AnswerVideoSection>,
     }
 
@@ -5058,6 +5529,7 @@ mod tests {
             screen_mid,
             webcam_mid,
             answer_sections: parse_answer_video_sections(&answer_sdp),
+            answer_sdp,
         }
     }
 
@@ -5540,52 +6012,14 @@ mod tests {
         assert!(msg(false, false).contains("Nenhum dos dois lados tem IPv6"));
     }
 
-    // ---- Sala fixa Internet: esperar/recuperar (objetivo 1.4, testes primeiro) ----
-    // Nenhum código de produção neste bloco (step_watch_retry e os demais
-    // testes ficam intactos). O seam mínimo esperado da implementação, que
-    // watch_loop consumirá no lugar de presence_state apenas registrar, é:
-    //
-    //   pub(crate) fn step_watch_internet_retry(
-    //       res: std::result::Result<(), (End, bool)>,
-    //       decision: crate::relay::RoomDecision,
-    //       ever_delivered: &mut bool,
-    //       retries: &mut u64,
-    //   ) -> RetryStep;
-    //   pub(crate) fn internet_reconnect_delay(retries: u64) -> Duration;
-    //   pub(crate) fn note_frame_delivered(
-    //       frame: &Arc<Mutex<Option<Nv12>>>,
-    //       phase: &Arc<Mutex<Phase>>,
-    //       tracker: &Arc<Mutex<crate::stats::FrameLatencyTracker>>,
-    //       decoded: Nv12,
-    //       now: Instant,
-    //   );
-    //
-    // Semântica fixada: em `res`, o bool desta função é "quadro entregue ao
-    // viewer nesta tentativa" (entrega do decode_loop em note_frame_delivered),
-    // NÃO o ICE Connected que alimenta step_watch_retry na LAN; session/run
-    // precisam evidenciar esse bool para links Internet. Ok/Stopped param
-    // (cancelar encerra sem nova tentativa); Refused é terminal; Wait(msg)
-    // volta a esperar com a mensagem. Erros restantes: havendo entrega
-    // (ever_delivered), Retry(n) sem limite enquanto aberto, qualquer que
-    // seja a decisão da vez; sem nenhum quadro entregue, toda falha
-    // transitória (Signal/Ice/Dropped) volta Wait com qualquer decisão —
-    // Waiting/Attempt (ausência, retido Online/Live) ou Live, inclusive logo
-    // após a resposta válida que permitiu conectar: outra tentativa
-    // cancelável, retries intacto e métrica de entrada vazia, nunca End.
-    // Uma nova entrega zera retries e marca
-    // ever_delivered, inclusive no ramo Wait. note_frame_delivered grava o
-    // slot, carimba o tracker e marca Phase::Live: status e métrica nascem
-    // da entrega ao slot; o ICE Connected de run() não marca mais Live.
-    // internet_reconnect_delay é
-    // saturating: 2s dobrando até o teto de 30s (retry 0 vale como o 1º).
-    // watch_loop na Internet usa este passo, pausa Retry com esse delay (sem
-    // "/3"), carimba disconnected() no tracker ao cair após entrega e nunca
-    // limpa o slot do último quadro; na LAN, segue só com step_watch_retry.
-    // Link::Internet continua sem distinguir sala fixa de efêmera (parser e
-    // formatos intactos) e app/watch.rs não ganha teste: pintar o último
-    // quadro sob o Connecting exige egui Ui/display, fica para a validação
-    // visual da etapa 2.3. Ctx ganha o campo tracker do seam acima; o
-    // fixture ctx_1_4 deste bloco o inicializa na implementação (uma linha).
+    // ---- Sala fixa Internet: esperar/recuperar (objetivo 1.4) ----
+    // Os cenários da etapa 3 exercitam `recover_internet_attempt`, a mesma
+    // política que o `watch_loop` executa em produção. O bool de `res` é
+    // "quadro entregue ao slot nesta tentativa" (não ICE Connected); ICE real
+    // vira diagnóstico inicial/reconexão, enquanto watchdog de vídeo, erro
+    // local/transporte e sinalização preservam o retry/contagem da etapa 3
+    // sem publicar motivo de firewall/CGNAT. note_frame_delivered continua
+    // gravando slot, tracker e Phase::Live; o ICE Connected não marca Live.
 
     fn notice_1_4(
         instance: &str,
@@ -5620,6 +6054,8 @@ mod tests {
             presence_state: Arc::new(Mutex::new(None)),
             tracker: Arc::new(Mutex::new(crate::stats::FrameLatencyTracker::new())),
             stop: Arc::new(AtomicBool::new(stopped)),
+            connection: Arc::new(Mutex::new(Connection::new())),
+            attempt_meta: Arc::new(Mutex::new(AttemptMeta::default())),
             repaint: Arc::new(|| {}),
             tracks: [TrackHandle::new(), TrackHandle::new()],
             screen_absent: Arc::new(AtomicBool::new(false)),
@@ -5631,18 +6067,71 @@ mod tests {
         }
     }
 
-    // Falha transitória sem quadro entregue: sempre outra espera cancelável,
-    // sem consumir o contador pós-vídeo nem marcar entrega.
-    fn wait_without_frame_1_4(
-        res: std::result::Result<(), (End, bool)>,
-        decision: crate::relay::RoomDecision,
-    ) {
-        let mut ever_delivered = false;
-        let mut retries = 0u64;
-        let step = step_watch_internet_retry(res, decision, &mut ever_delivered, &mut retries);
-        assert!(matches!(step, RetryStep::Wait(_)), "{step:?}");
-        assert!(!ever_delivered);
-        assert_eq!(retries, 0);
+    fn internet_meta_1_4() -> AttemptMeta {
+        AttemptMeta {
+            sdp_authenticated: true,
+            local_v6: false,
+            remote_v6: false,
+        }
+    }
+
+    // Falha transitória sem quadro entregue (não-ICE): sempre outra espera
+    // cancelável, sem consumir o contador pós-vídeo nem marcar entrega.
+    fn wait_without_frame_1_4(res: std::result::Result<(), (End, bool)>) {
+        let mut connection = Connection::new();
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            res,
+            internet_meta_1_4(),
+            &mut state,
+            Instant::now(),
+        );
+        match recovery {
+            InternetRecovery::Wait {
+                delay,
+                dropped_after_video,
+                ..
+            } => {
+                assert_eq!(delay, Duration::from_secs(3));
+                assert!(!dropped_after_video);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert!(!state.ever_delivered);
+        assert_eq!(state.retries, 0);
+        assert_eq!(connection.diagnostic(), None);
+    }
+
+    // ICE real antes do primeiro quadro: diagnóstico inicial, sem entrega e
+    // com retry agendado (2s na primeira tentativa).
+    fn initial_ice_retry_1_4(res: std::result::Result<(), (End, bool)>) -> ScheduledRetry {
+        let mut connection = Connection::new();
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            res,
+            internet_meta_1_4(),
+            &mut state,
+            Instant::now(),
+        );
+        let InternetRecovery::IceRetry {
+            retry,
+            delivered,
+            dropped_after_video,
+        } = recovery
+        else {
+            panic!("expected IceRetry, got {recovery:?}");
+        };
+        assert!(!delivered);
+        assert!(!dropped_after_video);
+        assert_eq!(retry.diagnostic.kind, FailureKind::Initial);
+        assert_eq!(retry.diagnostic.attempt, 1);
+        assert_eq!(retry.delay, Duration::from_secs(2));
+        assert!(!state.ever_delivered);
+        assert_eq!(state.retries, 0);
+        assert!(matches!(connection.state(), ConnectionState::Retrying(_)));
+        retry
     }
 
     #[allow(clippy::type_complexity)]
@@ -5687,12 +6176,9 @@ mod tests {
         // espera, quantas vezes for.
         assert_eq!(gate.decision(1_000), RoomDecision::Waiting);
         for _ in 0..4 {
-            wait_without_frame_1_4(
-                Err((End::Signal("sem resposta".into()), false)),
-                gate.decision(1_000),
-            );
+            wait_without_frame_1_4(Err((End::Signal("sem resposta".into()), false)));
         }
-        wait_without_frame_1_4(Err((End::Dropped, false)), gate.decision(1_000));
+        wait_without_frame_1_4(Err((End::Dropped, false)));
         // App do dono aberto e ocioso: retido Online mantém a espera.
         gate.note_retained(
             "broker-a",
@@ -5700,7 +6186,7 @@ mod tests {
             1_000,
         );
         assert_eq!(gate.decision(1_000), RoomDecision::Waiting);
-        wait_without_frame_1_4(Err((End::Dropped, false)), gate.decision(1_000));
+        wait_without_frame_1_4(Err((End::Dropped, false)));
         // Retido Live só orienta a tentativa: não confirma, não produz vídeo
         // e não encerra a espera quando a sinalização não responde.
         gate.note_retained(
@@ -5709,11 +6195,8 @@ mod tests {
             1_000,
         );
         assert_eq!(gate.decision(1_000), RoomDecision::Attempt);
-        wait_without_frame_1_4(
-            Err((End::Signal("sem resposta".into()), false)),
-            gate.decision(1_000),
-        );
-        wait_without_frame_1_4(Err((End::Dropped, false)), gate.decision(1_000));
+        wait_without_frame_1_4(Err((End::Signal("sem resposta".into()), false)));
+        wait_without_frame_1_4(Err((End::Dropped, false)));
     }
 
     #[test]
@@ -5745,33 +6228,34 @@ mod tests {
         );
         assert_eq!(gate.decision(1_000), RoomDecision::Live);
         // Connect permitido pela resposta válida, mas ainda sem nenhum quadro
-        // entregue: falha transitória de ICE, sinalização ou queda programa
-        // outra tentativa cancelável (Wait), nunca End — o espectador segue
-        // na sala e volta a assistir sozinho quando a imagem chegar.
+        // entregue: ICE real vira diagnóstico inicial (retry agendado);
+        // sinalização ou queda transitória seguem esperando, nunca End — o
+        // espectador segue na sala e volta a assistir sozinho quando a imagem
+        // chegar.
         for res in [
-            Err((
-                End::Ice {
-                    local_v6: true,
-                    remote_v6: false,
-                },
-                false,
-            )),
             Err((End::Signal("sem resposta".into()), false)),
             Err((End::Dropped, false)),
         ] {
-            wait_without_frame_1_4(res, RoomDecision::Live);
+            wait_without_frame_1_4(res);
         }
-        // O mesmo erro ICE sem resposta válida também continua em espera.
-        wait_without_frame_1_4(
-            Err((
-                End::Ice {
-                    local_v6: true,
-                    remote_v6: false,
-                },
-                false,
-            )),
-            RoomDecision::Waiting,
-        );
+        let ice = Err((
+            End::Ice {
+                local_v6: true,
+                remote_v6: false,
+            },
+            false,
+        ));
+        let retry = initial_ice_retry_1_4(ice);
+        assert_eq!(retry.diagnostic.code.as_str(), "ICE-TIMEOUT");
+        // O mesmo erro ICE sem resposta válida também gera diagnóstico inicial.
+        let ice = Err((
+            End::Ice {
+                local_v6: true,
+                remote_v6: false,
+            },
+            false,
+        ));
+        assert_eq!(initial_ice_retry_1_4(ice).diagnostic.attempt, 1);
     }
 
     #[test]
@@ -5780,18 +6264,16 @@ mod tests {
         let (frame, phase, tracker) = slot_and_tracker_1_4(t0);
         // ICE connected / primeiro pacote H.264 passam por run() sem chamar
         // note_frame_delivered: nem slot, nem status Live, nem métrica nascem
-        // deles. E a falha transitória de ICE antes da imagem só agenda outra
-        // tentativa (Wait, sem consumir retries), nunca encerra a sala.
-        wait_without_frame_1_4(
-            Err((
-                End::Ice {
-                    local_v6: false,
-                    remote_v6: false,
-                },
-                false,
-            )),
-            crate::relay::RoomDecision::Live,
-        );
+        // deles. A falha ICE real antes da imagem agenda retry inicial sem
+        // entregar nem encerrar a sala.
+        let retry = initial_ice_retry_1_4(Err((
+            End::Ice {
+                local_v6: false,
+                remote_v6: false,
+            },
+            false,
+        )));
+        assert_eq!(retry.diagnostic.kind, FailureKind::Initial);
         assert!(matches!(*phase.lock().unwrap(), Phase::Connecting(_)));
         assert!(frame.lock().unwrap().is_none());
         assert_eq!(tracker.lock().unwrap().entry_latency(), None);
@@ -5829,7 +6311,6 @@ mod tests {
 
     #[test]
     fn internet_drop_after_delivered_frame_keeps_last_and_retries_unbounded() {
-        use crate::relay::RoomDecision;
         let t0 = Instant::now();
         let (frame, phase, tracker) = slot_and_tracker_1_4(t0);
         deliver_1_4(
@@ -5840,48 +6321,234 @@ mod tests {
             360,
             t0 + Duration::from_millis(800),
         );
-        let mut ever_delivered = false;
-        let mut retries = 0u64;
-        assert_eq!(
-            step_watch_internet_retry(
-                Err((End::Dropped, true)),
-                RoomDecision::Live,
-                &mut ever_delivered,
-                &mut retries,
-            ),
-            RetryStep::Retry(1)
+        let mut connection = Connection::new();
+        connection.observe(ConnectionEvent::FirstFrame, t0 + Duration::from_millis(800));
+        let mut state = InternetRetryState::default();
+        let now = t0 + Duration::from_millis(800);
+        // Watchdog com ICE conectado (decoder morto): recupera pelo backoff
+        // da etapa 3, sem publicar ICE-TIMEOUT nem motivo de firewall/CGNAT.
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            Err((End::Stalled, true)),
+            internet_meta_1_4(),
+            &mut state,
+            now,
         );
-        assert!(ever_delivered);
-        // Dono fora ou tentativa frustrada: a decisão volta a Waiting/Attempt
-        // (prova e mídia expiraram), mas o loop segue sozinho, sem teto de
+        match recovery {
+            InternetRecovery::Wait {
+                msg,
+                delay,
+                dropped_after_video,
+            } => {
+                assert_eq!(delay, Duration::from_secs(2));
+                assert!(dropped_after_video);
+                assert_eq!(msg, "Conexão caiu. Reconectando em 2s…");
+                assert!(!msg.contains("ICE-TIMEOUT"));
+                assert!(!msg.contains("CGNAT"));
+                assert!(!msg.contains("firewall"));
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert!(state.ever_delivered);
+        assert_eq!(state.retries, 1);
+        assert_eq!(connection.diagnostic(), None);
+        // Dono fora ou tentativa frustrada: o loop segue sozinho, sem teto de
         // tentativas, e o slot continua com o último quadro entregue.
         for n in 2..=12u64 {
-            let decision = if n % 2 == 0 {
-                RoomDecision::Waiting
-            } else {
-                RoomDecision::Attempt
-            };
-            assert_eq!(
-                step_watch_internet_retry(
-                    Err((End::Signal("sem resposta".into()), false)),
-                    decision,
-                    &mut ever_delivered,
-                    &mut retries,
-                ),
-                RetryStep::Retry(n)
+            let recovery = recover_internet_attempt(
+                &mut connection,
+                Err((End::Signal("sem resposta".into()), false)),
+                internet_meta_1_4(),
+                &mut state,
+                now + Duration::from_secs(n),
             );
+            let InternetRecovery::Wait {
+                msg,
+                delay,
+                dropped_after_video,
+            } = recovery
+            else {
+                panic!("expected Wait, got {recovery:?}");
+            };
+            assert!(dropped_after_video);
+            assert_eq!(state.retries, n);
+            assert_eq!(delay, internet_reconnect_delay(n));
+            assert!(msg.contains(&format!("{}s", delay.as_secs())));
+            assert!(!msg.contains("ICE-TIMEOUT"));
+            assert!(!msg.contains("CGNAT"));
+            assert!(!msg.contains("firewall"));
+            assert_eq!(connection.diagnostic(), None);
             assert_eq!(
                 slot_size_1_4(&frame),
                 Some((640, 360)),
                 "último quadro retido durante a reconexão"
             );
         }
-        assert_eq!(retries, 12);
+        assert_eq!(state.retries, 12);
+    }
+
+    #[test]
+    fn ice_connected_frozen_video_recovers_without_ice_timeout() {
+        let t0 = Instant::now();
+        // O watchdog só dispara com ICE conectado e escolhe VideoStall;
+        // a sessão converte isso em End::Stalled, nunca em End::Ice.
+        assert!(video_watchdog_expired(
+            true,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(!video_watchdog_expired(
+            true,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(9_999)
+        ));
+        assert!(!video_watchdog_expired(
+            false,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(30)
+        ));
+        let end = attempt_end(true, true, RunFailure::VideoStall, false, false);
+        assert_eq!(end, End::Stalled);
+        let mut connection = Connection::new();
+        connection.observe(ConnectionEvent::FirstFrame, t0 + Duration::from_secs(1));
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            Err((end, true)),
+            internet_meta_1_4(),
+            &mut state,
+            t0 + Duration::from_secs(11),
+        );
+        match recovery {
+            InternetRecovery::Wait {
+                msg,
+                delay,
+                dropped_after_video,
+            } => {
+                assert!(dropped_after_video);
+                assert_eq!(delay, Duration::from_secs(2));
+                assert!(!msg.contains("ICE-TIMEOUT"));
+                assert!(!msg.contains("CGNAT"));
+                assert!(!msg.contains("firewall"));
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert!(state.ever_delivered);
+        assert_eq!(state.retries, 1);
+        assert_eq!(connection.diagnostic(), None);
+    }
+
+    #[test]
+    fn ice_disconnected_grace_blocks_video_watchdog_until_ice_loss() {
+        let t0 = Instant::now();
+        let last_frame = Some(t0);
+        let disconnected_at = Some(t0 + Duration::from_secs(7));
+        let watchdog_at = t0 + Duration::from_secs(10);
+        // Last frame at t0, ICE Disconnected at t0+7s: at t0+10s the 10 s
+        // watchdog age is reached, but the 4 s ICE reconnection window is
+        // still running, so the watchdog must not fire.
+        assert!(!ice_disconnect_expired(disconnected_at, watchdog_at));
+        assert!(!video_watchdog_expired(
+            true,
+            true,
+            disconnected_at.is_some(),
+            last_frame,
+            watchdog_at
+        ));
+        // At t0+11s the 4 s ICE window expires: the verdict is ICE lost,
+        // never a video stall, even though the frame is 11 s old.
+        let lost_at = t0 + Duration::from_secs(11);
+        assert!(ice_disconnect_expired(disconnected_at, lost_at));
+        let end = attempt_end(true, true, RunFailure::IceLost, false, false);
+        assert_eq!(
+            end,
+            End::Ice {
+                local_v6: false,
+                remote_v6: false,
+            }
+        );
+        assert_ne!(end, End::Stalled);
+    }
+
+    #[test]
+    fn real_ice_loss_after_frame_is_reconnection() {
+        let t0 = Instant::now();
+        let end = attempt_end(true, true, RunFailure::IceLost, true, false);
+        assert_eq!(
+            end,
+            End::Ice {
+                local_v6: true,
+                remote_v6: false,
+            }
+        );
+        let mut connection = Connection::new();
+        connection.observe(ConnectionEvent::FirstFrame, t0 + Duration::from_secs(1));
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            Err((end, true)),
+            internet_meta_1_4(),
+            &mut state,
+            t0 + Duration::from_secs(5),
+        );
+        let InternetRecovery::IceRetry {
+            retry,
+            delivered,
+            dropped_after_video,
+        } = recovery
+        else {
+            panic!("expected IceRetry, got {recovery:?}");
+        };
+        assert!(delivered);
+        assert!(dropped_after_video);
+        assert_eq!(retry.diagnostic.kind, FailureKind::Reconnection);
+        assert_eq!(retry.diagnostic.code.as_str(), "ICE-TIMEOUT");
+        assert_eq!(retry.diagnostic.attempt, 1);
+        assert_eq!(retry.delay, Duration::from_secs(2));
+        assert!(state.ever_delivered);
+        assert_eq!(state.retries, 0);
+    }
+
+    #[test]
+    fn local_transport_failure_without_ice_evidence_is_not_ice_timeout() {
+        let t0 = Instant::now();
+        let end = attempt_end(true, true, RunFailure::Transport, false, false);
+        assert_eq!(end, End::Transport);
+        let mut connection = Connection::new();
+        connection.observe(ConnectionEvent::FirstFrame, t0 + Duration::from_secs(1));
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            Err((end, true)),
+            internet_meta_1_4(),
+            &mut state,
+            t0 + Duration::from_secs(5),
+        );
+        match recovery {
+            InternetRecovery::Wait {
+                msg,
+                delay,
+                dropped_after_video,
+            } => {
+                assert!(dropped_after_video);
+                assert_eq!(delay, Duration::from_secs(2));
+                assert!(msg.starts_with("Conexão caiu."));
+                assert!(!msg.contains("ICE-TIMEOUT"));
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert_eq!(state.retries, 1);
+        assert_eq!(connection.diagnostic(), None);
     }
 
     #[test]
     fn internet_new_owner_session_same_invite_resumes_without_user_input() {
-        use crate::relay::RoomDecision;
         let t0 = Instant::now();
         let (frame, phase, tracker) = slot_and_tracker_1_4(t0);
         deliver_1_4(
@@ -5892,31 +6559,52 @@ mod tests {
             360,
             t0 + Duration::from_millis(500),
         );
-        let mut ever_delivered = false;
-        let mut retries = 0u64;
-        assert_eq!(
-            step_watch_internet_retry(
-                Err((End::Dropped, true)),
-                RoomDecision::Live,
-                &mut ever_delivered,
-                &mut retries,
-            ),
-            RetryStep::Retry(1)
+        let mut connection = Connection::new();
+        connection.observe(ConnectionEvent::FirstFrame, t0 + Duration::from_millis(500));
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            Err((End::Stalled, true)),
+            internet_meta_1_4(),
+            &mut state,
+            t0 + Duration::from_millis(500),
         );
+        match recovery {
+            InternetRecovery::Wait {
+                delay,
+                dropped_after_video,
+                ..
+            } => {
+                assert_eq!(delay, Duration::from_secs(2));
+                assert!(dropped_after_video);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert_eq!(state.retries, 1);
         tracker
             .lock()
             .unwrap()
             .disconnected(t0 + Duration::from_secs(5));
         // Sessão do dono caiu: nova sinalização sem resposta não encerra.
-        assert_eq!(
-            step_watch_internet_retry(
-                Err((End::Signal("sem resposta".into()), false)),
-                RoomDecision::Waiting,
-                &mut ever_delivered,
-                &mut retries,
-            ),
-            RetryStep::Retry(2)
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            Err((End::Signal("sem resposta".into()), false)),
+            internet_meta_1_4(),
+            &mut state,
+            t0 + Duration::from_secs(5),
         );
+        match recovery {
+            InternetRecovery::Wait {
+                delay,
+                dropped_after_video,
+                ..
+            } => {
+                assert_eq!(delay, Duration::from_secs(4));
+                assert!(dropped_after_video);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert_eq!(state.retries, 2);
         // Nova sessão do dono com o mesmo convite: o loop aberto entrega o
         // próximo quadro sem o usuário reentrar o link. A retomada é medida
         // a partir da queda; a latência de entrada fica a original.
@@ -5928,6 +6616,7 @@ mod tests {
             450,
             t0 + Duration::from_secs(9),
         );
+        connection.observe(ConnectionEvent::FirstFrame, t0 + Duration::from_secs(9));
         assert_eq!(slot_size_1_4(&frame), Some((800, 450)));
         {
             let tracker = tracker.lock().unwrap();
@@ -5935,71 +6624,104 @@ mod tests {
             assert_eq!(tracker.resume_latency(), Some(Duration::from_secs(4)));
         }
         // Entregar de novo zera o backoff para a próxima queda.
-        assert_eq!(
-            step_watch_internet_retry(
-                Err((End::Dropped, true)),
-                RoomDecision::Live,
-                &mut ever_delivered,
-                &mut retries,
-            ),
-            RetryStep::Retry(1)
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            Err((End::Stalled, true)),
+            internet_meta_1_4(),
+            &mut state,
+            t0 + Duration::from_secs(9),
         );
+        match recovery {
+            InternetRecovery::Wait {
+                delay,
+                dropped_after_video,
+                ..
+            } => {
+                assert_eq!(delay, Duration::from_secs(2));
+                assert!(dropped_after_video);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert_eq!(state.retries, 1);
     }
 
     #[test]
     fn internet_explicit_refusal_is_terminal_and_cancellation_stops() {
-        use crate::relay::RoomDecision;
         // Recusa explícita do dono é terminal em qualquer estado.
-        for decision in [
-            RoomDecision::Waiting,
-            RoomDecision::Attempt,
-            RoomDecision::Live,
-        ] {
-            let mut ever_delivered = true;
-            let mut retries = 4u64;
+        for _ in 0..3 {
+            let mut connection = Connection::new();
+            let mut state = InternetRetryState {
+                ever_delivered: true,
+                retries: 4,
+            };
             assert_eq!(
-                step_watch_internet_retry(
+                recover_internet_attempt(
+                    &mut connection,
                     Err((End::Refused("recusado pelo dono".into()), true)),
-                    decision,
-                    &mut ever_delivered,
-                    &mut retries,
+                    internet_meta_1_4(),
+                    &mut state,
+                    Instant::now(),
                 ),
-                RetryStep::End(End::Refused("recusado pelo dono".into()))
+                InternetRecovery::Terminal(End::Refused("recusado pelo dono".into()))
             );
         }
         // Cancelar (Drop/Parar) encerra sem nova tentativa, entregue ou não.
-        for (decision, delivered) in [(RoomDecision::Waiting, false), (RoomDecision::Live, true)] {
-            let mut ever_delivered = delivered;
-            let mut retries = 0u64;
+        for delivered in [false, true] {
+            let mut connection = Connection::new();
+            let mut state = InternetRetryState {
+                ever_delivered: delivered,
+                retries: 0,
+            };
             assert_eq!(
-                step_watch_internet_retry(
+                recover_internet_attempt(
+                    &mut connection,
                     Err((End::Stopped, delivered)),
-                    decision,
-                    &mut ever_delivered,
-                    &mut retries,
+                    internet_meta_1_4(),
+                    &mut state,
+                    Instant::now(),
                 ),
-                RetryStep::Stop
+                InternetRecovery::Stop
             );
             assert_eq!(
-                step_watch_internet_retry(Ok(()), decision, &mut ever_delivered, &mut retries,),
-                RetryStep::Stop
+                recover_internet_attempt(
+                    &mut connection,
+                    Ok(()),
+                    internet_meta_1_4(),
+                    &mut state,
+                    Instant::now(),
+                ),
+                InternetRecovery::Stop
             );
         }
-        // Wait explícito do anfitrião segue esperando, com a mensagem dele;
-        // uma entrega nesta tentativa vale para as próximas quedas.
-        let mut ever_delivered = false;
-        let mut retries = 3u64;
-        assert_eq!(
-            step_watch_internet_retry(
-                Err((End::Wait("aguardando o dono".into()), true)),
-                RoomDecision::Waiting,
-                &mut ever_delivered,
-                &mut retries,
-            ),
-            RetryStep::Wait("aguardando o dono".into())
+        // Wait explícito do anfitrião preserva a mensagem; uma entrega nesta
+        // tentativa marca entrega e, após vídeo, entra no backoff pós-vídeo.
+        let mut connection = Connection::new();
+        let mut state = InternetRetryState {
+            ever_delivered: false,
+            retries: 3,
+        };
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            Err((End::Wait("aguardando o dono".into()), true)),
+            internet_meta_1_4(),
+            &mut state,
+            Instant::now(),
         );
-        assert!(ever_delivered);
-        assert_eq!(retries, 0);
+        match recovery {
+            InternetRecovery::Wait {
+                msg,
+                delay,
+                dropped_after_video,
+            } => {
+                assert_eq!(msg, "aguardando o dono");
+                assert_eq!(delay, Duration::from_secs(2));
+                assert!(dropped_after_video);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert!(state.ever_delivered);
+        assert_eq!(state.retries, 1);
+        assert_eq!(connection.diagnostic(), None);
         // O pause que o loop usa entre tentativas não dorme com o viewer
         // fechado: stop já marcado retorna na primeira checagem.
         assert!(!pause(&ctx_1_4(true), Duration::from_secs(3_600)));
@@ -6026,51 +6748,89 @@ mod tests {
 
     #[test]
     fn live_hint_prompts_immediately_without_consuming_backoff_or_ever_delivered() {
-        use crate::relay::RoomDecision;
         // Antes do primeiro vídeo e depois dele, com qualquer contagem de
         // backoff: a pista nova ao vivo retenta já, sem gastar nem zerar
         // o contador e sem mexer no ever_delivered.
         for (delivered, retries0) in [(false, 0u64), (false, 5), (true, 7)] {
-            let mut ever_delivered = delivered;
-            let mut retries = retries0;
+            let mut connection = Connection::new();
+            let mut state = InternetRetryState {
+                ever_delivered: delivered,
+                retries: retries0,
+            };
             assert_eq!(
-                step_watch_internet_retry(
+                recover_internet_attempt(
+                    &mut connection,
                     Err((End::LiveHint, false)),
-                    RoomDecision::Attempt,
-                    &mut ever_delivered,
-                    &mut retries,
+                    internet_meta_1_4(),
+                    &mut state,
+                    Instant::now(),
                 ),
-                RetryStep::PromptRetry,
+                InternetRecovery::PromptRetry {
+                    dropped_after_video: delivered,
+                },
                 "pista ao vivo durante a request não espera 3s nem o backoff de até 30s"
             );
-            assert_eq!(ever_delivered, delivered);
-            assert_eq!(retries, retries0, "prompt não consome o backoff");
+            assert_eq!(state.ever_delivered, delivered);
+            assert_eq!(state.retries, retries0, "prompt não consome o backoff");
+            assert_eq!(connection.diagnostic(), None);
         }
         // Renovação/timeout seguem na política normal: antes do vídeo,
         // espera fixa; depois dele, o backoff a partir da contagem atual.
-        let mut ever_delivered = false;
-        let mut retries = 5u64;
-        assert_eq!(
-            step_watch_internet_retry(
-                Err((End::Signal("sem resposta".into()), false)),
-                RoomDecision::Waiting,
-                &mut ever_delivered,
-                &mut retries,
-            ),
-            RetryStep::Wait("Aguardando quem transmite…".into())
+        let mut connection = Connection::new();
+        let mut state = InternetRetryState {
+            ever_delivered: false,
+            retries: 5,
+        };
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            Err((End::Signal("sem resposta".into()), false)),
+            internet_meta_1_4(),
+            &mut state,
+            Instant::now(),
         );
-        let mut ever_delivered = true;
-        let mut retries = 7u64;
-        assert_eq!(
-            step_watch_internet_retry(
-                Err((End::Signal("sem resposta".into()), false)),
-                RoomDecision::Waiting,
-                &mut ever_delivered,
-                &mut retries,
-            ),
-            RetryStep::Retry(8),
-            "timeout comum depois da pista volta ao backoff de onde parou"
+        match recovery {
+            InternetRecovery::Wait {
+                msg,
+                delay,
+                dropped_after_video,
+            } => {
+                assert_eq!(msg, "Aguardando quem transmite…");
+                assert_eq!(delay, Duration::from_secs(3));
+                assert!(!dropped_after_video);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert_eq!(state.retries, 5);
+        let mut connection = Connection::new();
+        connection.observe(ConnectionEvent::FirstFrame, Instant::now());
+        let mut state = InternetRetryState {
+            ever_delivered: true,
+            retries: 7,
+        };
+        let recovery = recover_internet_attempt(
+            &mut connection,
+            Err((End::Signal("sem resposta".into()), false)),
+            internet_meta_1_4(),
+            &mut state,
+            Instant::now(),
         );
+        match recovery {
+            InternetRecovery::Wait {
+                msg,
+                delay,
+                dropped_after_video,
+            } => {
+                assert!(dropped_after_video);
+                assert_eq!(state.retries, 8);
+                assert_eq!(delay, internet_reconnect_delay(8));
+                assert_eq!(
+                    msg,
+                    format!("Conexão caiu. Reconectando em {}s…", delay.as_secs())
+                );
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert_eq!(connection.diagnostic(), None);
         // LAN nunca produz LiveHint, mas o passo LAN trata qualquer End
         // não-Wait/Refused pelo caminho de sempre (sem PromptRetry).
         let mut ever_live = false;
@@ -6079,6 +6839,86 @@ mod tests {
             step_watch_retry(Err((End::LiveHint, false)), &mut ever_live, &mut retries),
             RetryStep::End(End::LiveHint)
         );
+    }
+
+    #[test]
+    fn signal_fan_in_preserves_typed_host_timeout_across_mixed_errors() {
+        use crate::relay::{host_response_timeout_error, is_host_response_timeout};
+        for timeout_first in [true, false] {
+            let (tx, rx) = channel();
+            if timeout_first {
+                tx.send(Err(host_response_timeout_error())).unwrap();
+                tx.send(Err(anyhow!("broker-b: conexão recusada"))).unwrap();
+            } else {
+                tx.send(Err(anyhow!("broker-a: conexão recusada"))).unwrap();
+                tx.send(Err(host_response_timeout_error())).unwrap();
+            }
+            drop(tx);
+            let out = collect_signal_results(rx, || {});
+            match out {
+                Err(SignalFailure::Other(e)) => {
+                    assert!(
+                        is_host_response_timeout(&e),
+                        "timeout tipado preservado (timeout_first={timeout_first}): {e:#}"
+                    );
+                }
+                other => panic!(
+                    "esperado Other com timeout tipado (timeout_first={timeout_first}), obtido {other:?}"
+                ),
+            }
+        }
+
+        // Authenticated response and Live hint keep precedence over the
+        // mixed typed-timeout/transport failures.
+        let (tx, rx) = channel();
+        tx.send(Err(host_response_timeout_error())).unwrap();
+        tx.send(Err(anyhow!("transporte"))).unwrap();
+        tx.send(Ok(serde_json::json!({ "res": { "answer": {} } })))
+            .unwrap();
+        drop(tx);
+        assert!(collect_signal_results(rx, || {}).is_ok());
+        let hinted = std::cell::Cell::new(false);
+        let (tx, rx) = channel();
+        tx.send(Err(host_response_timeout_error())).unwrap();
+        tx.send(Err(anyhow!("transporte"))).unwrap();
+        tx.send(Err(crate::relay::live_hint_retry_error())).unwrap();
+        drop(tx);
+        let out = collect_signal_results(rx, || hinted.set(true));
+        assert!(matches!(out, Err(SignalFailure::LiveHintRetry)));
+        assert!(hinted.get(), "pista dispara cancelamento dos irmãos");
+
+        // A plain textual timeout without the typed marker is not promoted:
+        // the historic first-error rule still applies.
+        for plain_first in [true, false] {
+            let (tx, rx) = channel();
+            if plain_first {
+                tx.send(Err(anyhow!("sem resposta do host"))).unwrap();
+                tx.send(Err(anyhow!("broker-b: transporte"))).unwrap();
+            } else {
+                tx.send(Err(anyhow!("broker-a: transporte"))).unwrap();
+                tx.send(Err(anyhow!("sem resposta do host"))).unwrap();
+            }
+            drop(tx);
+            let out = collect_signal_results(rx, || {});
+            match out {
+                Err(SignalFailure::Other(e)) => {
+                    assert!(
+                        !is_host_response_timeout(&e),
+                        "texto comum não vira timeout tipado: {e:#}"
+                    );
+                    let expected = if plain_first {
+                        "sem resposta do host"
+                    } else {
+                        "broker-a"
+                    };
+                    assert!(
+                        e.to_string().contains(expected),
+                        "primeiro erro histórico preservado: {e:#}"
+                    );
+                }
+                other => panic!("esperado Other, obtido {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -6834,6 +7674,675 @@ mod tests {
                 &mut retries,
             ),
             RetryStep::Wait("w".into())
+        );
+    }
+
+    #[test]
+    fn internet_absent_transmitter_waits_without_error_or_retry() {
+        let t0 = Instant::now();
+        let mut connection = Connection::new();
+        let outcome = observe_internet_attempt_with_decision(
+            &mut connection,
+            Err((End::Signal("sem resposta".into()), false)),
+            AttemptMeta::default(),
+            Some(RoomDecision::Waiting),
+            t0,
+        );
+        assert_eq!(
+            outcome,
+            InternetAttemptOutcome::Wait {
+                msg: "Aguardando quem transmite…".into(),
+                delivered: false,
+            }
+        );
+        assert_eq!(connection.state(), &ConnectionState::NoTransmitter);
+        assert_eq!(connection.diagnostic(), None);
+        assert_eq!(
+            connection.poll(t0 + Duration::from_secs(60)),
+            RetryAction::None
+        );
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+        assert_eq!(
+            connection.begin_attempt(),
+            RetryAction::Start { attempt: 1 }
+        );
+        assert_eq!(connection.state(), &ConnectionState::Trying { attempt: 1 });
+    }
+
+    #[test]
+    fn room_decision_exposes_no_transmitter_and_distinguishes_wait_and_pre_sdp() {
+        use crate::relay::RoomDecision;
+        let t0 = Instant::now();
+        // Discovery expired with no transmitter indication (End::Signal +
+        // RoomDecision::Waiting): expose NoTransmitter, never ICE.
+        let mut connection = Connection::new();
+        let outcome = observe_internet_attempt_with_decision(
+            &mut connection,
+            Err((End::Signal("sem resposta".into()), false)),
+            AttemptMeta::default(),
+            Some(RoomDecision::Waiting),
+            t0,
+        );
+        assert_eq!(
+            outcome,
+            InternetAttemptOutcome::Wait {
+                msg: "Aguardando quem transmite…".into(),
+                delivered: false,
+            }
+        );
+        assert_eq!(connection.state(), &ConnectionState::NoTransmitter);
+        assert_eq!(connection.diagnostic(), None);
+        assert_eq!(connection.manual_retry(), RetryAction::None);
+        let mut connection = Connection::new();
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt_with_decision(
+            &mut connection,
+            Err((End::Signal("sem resposta".into()), false)),
+            AttemptMeta::default(),
+            Some(RoomDecision::Waiting),
+            &mut state,
+            t0,
+        );
+        match recovery {
+            InternetRecovery::Wait {
+                msg,
+                delay,
+                dropped_after_video,
+            } => {
+                assert_eq!(msg, "Aguardando quem transmite…");
+                assert_eq!(delay, Duration::from_secs(3));
+                assert!(!dropped_after_video);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert_eq!(connection.state(), &ConnectionState::NoTransmitter);
+        assert_eq!(connection.diagnostic(), None);
+
+        // A retained Live hint (Attempt) or confirmed Live signals a
+        // transmitter: the same signaling failure is a pre-SDP issue, still
+        // not an ICE failure and not absence.
+        for decision in [RoomDecision::Attempt, RoomDecision::Live] {
+            let mut connection = Connection::new();
+            let outcome = observe_internet_attempt_with_decision(
+                &mut connection,
+                Err((End::Signal("sem resposta".into()), false)),
+                AttemptMeta::default(),
+                Some(decision),
+                t0,
+            );
+            assert_eq!(
+                outcome,
+                InternetAttemptOutcome::WaitBeforeSdp { delivered: false }
+            );
+            assert_eq!(connection.state(), &ConnectionState::BeforeSdp);
+            assert_eq!(connection.diagnostic(), None);
+            assert_eq!(connection.manual_retry(), RetryAction::None);
+        }
+
+        // Authenticated End::Wait (host online/slot) keeps its own message
+        // and waits, irrespective of the presence decision; it is not a
+        // pre-SDP signaling error.
+        let mut connection = Connection::new();
+        let outcome = observe_internet_attempt_with_decision(
+            &mut connection,
+            Err((End::Wait("aguardando o dono".into()), false)),
+            AttemptMeta::default(),
+            Some(RoomDecision::Attempt),
+            t0,
+        );
+        assert_eq!(
+            outcome,
+            InternetAttemptOutcome::Wait {
+                msg: "aguardando o dono".into(),
+                delivered: false,
+            }
+        );
+        assert_eq!(connection.state(), &ConnectionState::BeforeSdp);
+        assert_eq!(connection.diagnostic(), None);
+        let mut connection = Connection::new();
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt_with_decision(
+            &mut connection,
+            Err((End::Wait("aguardando o dono".into()), false)),
+            AttemptMeta::default(),
+            Some(RoomDecision::Live),
+            &mut state,
+            t0,
+        );
+        match recovery {
+            InternetRecovery::Wait {
+                msg,
+                delay,
+                dropped_after_video,
+            } => {
+                assert_eq!(msg, "aguardando o dono");
+                assert_eq!(delay, Duration::from_secs(3));
+                assert!(!dropped_after_video);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        assert_eq!(connection.state(), &ConnectionState::BeforeSdp);
+    }
+
+    #[test]
+    fn waiting_is_absence_only_after_owner_presence_timeout() {
+        use crate::relay::{PresenceGate, RoomDecision};
+        let t0 = Instant::now();
+        let timeout = crate::relay::host_response_timeout_error();
+        let plain_timeout_text = anyhow::anyhow!("sem resposta do host");
+        let offline = anyhow::anyhow!("resolver broker:443: falha de rede");
+        let local_other = anyhow::anyhow!("cancelado");
+
+        // Owner/legacy route + connected broker that waited the full request
+        // timeout with a Waiting gate: real absence, keep the normal
+        // NoTransmitter wait (no error, no retry action).
+        for target in [
+            None,
+            Some(OriginTarget {
+                identity: "dono".into(),
+                owner: true,
+            }),
+        ] {
+            assert!(absence_diagnosable(&target, Some(&timeout)));
+            let mut gate = PresenceGate::new();
+            gate.begin_attempt("attempt-1");
+            let raw = Some(gate.decision(1_000));
+            assert_eq!(raw, Some(RoomDecision::Waiting));
+            let decision = filtered_presence_decision(raw, true);
+            assert_eq!(decision, Some(RoomDecision::Waiting));
+            let mut connection = Connection::new();
+            let outcome = observe_internet_attempt_with_decision(
+                &mut connection,
+                Err((End::Signal("sem resposta do host".into()), false)),
+                AttemptMeta::default(),
+                decision,
+                t0,
+            );
+            assert_eq!(
+                outcome,
+                InternetAttemptOutcome::Wait {
+                    msg: "Aguardando quem transmite…".into(),
+                    delivered: false,
+                }
+            );
+            assert_eq!(connection.state(), &ConnectionState::NoTransmitter);
+            assert_eq!(connection.diagnostic(), None);
+            assert_eq!(connection.manual_retry(), RetryAction::None);
+        }
+
+        // Offline/connection failures, local pre-signaling errors, and a
+        // plain error that merely repeats the historic timeout text without
+        // the typed marker prove nothing about the room, so the gate's
+        // default Waiting is filtered to None and the attempt stays a pre-SDP
+        // transient, never NoTransmitter.
+        assert!(!crate::relay::is_host_response_timeout(&plain_timeout_text));
+        assert!(!absence_diagnosable(&None, None));
+        assert!(!absence_diagnosable(&None, Some(&offline)));
+        assert!(!absence_diagnosable(&None, Some(&local_other)));
+        assert!(!absence_diagnosable(&None, Some(&plain_timeout_text)));
+
+        // A non-owner (joiner transmitter) origin has no room-presence
+        // subscription at all: even a full timeout cannot diagnose absence.
+        let joiner = Some(OriginTarget {
+            identity: "tx-joiner".into(),
+            owner: false,
+        });
+        assert!(!absence_diagnosable(&joiner, Some(&timeout)));
+        assert!(!absence_diagnosable(&joiner, None));
+
+        let mut gate = PresenceGate::new();
+        gate.begin_attempt("attempt-1");
+        let raw = Some(gate.decision(1_000));
+        assert_eq!(raw, Some(RoomDecision::Waiting));
+        for (target, err) in [
+            (&None, None),
+            (&None, Some(&offline)),
+            (&None, Some(&plain_timeout_text)),
+            (&joiner, Some(&timeout)),
+        ] {
+            let eligible = absence_diagnosable(target, err);
+            assert!(!eligible);
+            let decision = filtered_presence_decision(raw, eligible);
+            assert_eq!(decision, None);
+            let mut connection = Connection::new();
+            let mut state = InternetRetryState::default();
+            let recovery = recover_internet_attempt_with_decision(
+                &mut connection,
+                Err((End::Signal("falha local".into()), false)),
+                AttemptMeta::default(),
+                decision,
+                &mut state,
+                t0,
+            );
+            match recovery {
+                InternetRecovery::Wait {
+                    msg,
+                    delay,
+                    dropped_after_video,
+                } => {
+                    assert_eq!(msg, "Aguardando quem transmite…");
+                    assert_eq!(delay, Duration::from_secs(3));
+                    assert!(!dropped_after_video);
+                }
+                other => panic!("expected Wait, got {other:?}"),
+            }
+            assert_eq!(connection.state(), &ConnectionState::BeforeSdp);
+            assert_eq!(connection.diagnostic(), None);
+            assert_eq!(connection.manual_retry(), RetryAction::None);
+            assert_eq!(state.retries, 0);
+        }
+
+        // ICE failure after authenticated SDP keeps its own rule regardless
+        // of the presence filtering: initial diagnostic + scheduled retry.
+        let meta = AttemptMeta {
+            sdp_authenticated: true,
+            ..AttemptMeta::default()
+        };
+        let mut connection = Connection::new();
+        let outcome = observe_internet_attempt_with_decision(
+            &mut connection,
+            Err((
+                End::Ice {
+                    local_v6: false,
+                    remote_v6: false,
+                },
+                false,
+            )),
+            meta,
+            None,
+            t0,
+        );
+        let InternetAttemptOutcome::IceRetry { retry, .. } = outcome else {
+            panic!("expected IceRetry, got {outcome:?}");
+        };
+        assert_eq!(retry.diagnostic.kind, FailureKind::Initial);
+        assert_eq!(retry.diagnostic.code.as_str(), "ICE-TIMEOUT");
+        assert_eq!(retry.delay, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn connection_status_keeps_failed_diagnostic_while_trying_and_resets_on_frame() {
+        let t0 = Instant::now();
+        let budget = Arc::new(crate::stats::SharedDecodeBudget::default());
+        let watch = test_watch("w0:", budget);
+        watch.connection.lock().unwrap().observe(
+            ConnectionEvent::IceFailed {
+                local_v6: false,
+                remote_v6: false,
+            },
+            t0,
+        );
+        let status = watch.connection_status();
+        assert!(matches!(status.state, ConnectionState::Retrying(_)));
+        let diag = status.diagnostic.expect("retrying diagnostic");
+        assert_eq!(
+            (diag.kind, diag.code, diag.attempt),
+            (FailureKind::Initial, crate::conexao::IceCode::Timeout, 1)
+        );
+
+        // Retry becomes an active attempt: the failed diagnostic stays
+        // visible, but manual retry is no longer available.
+        assert_eq!(watch.retry_now(), RetryAction::Start { attempt: 2 });
+        let status = watch.connection_status();
+        assert_eq!(status.state, ConnectionState::Trying { attempt: 2 });
+        let diag = status.diagnostic.expect("preserved diagnostic");
+        assert_eq!((diag.attempt, diag.reason.contains("CGNAT")), (1, true));
+        assert_eq!(watch.manual_retry(), RetryAction::None);
+        assert_eq!(
+            watch.connection_status().state,
+            ConnectionState::Trying { attempt: 2 }
+        );
+
+        // First frame resets the diagnostic visibility.
+        watch
+            .connection
+            .lock()
+            .unwrap()
+            .observe(ConnectionEvent::FirstFrame, t0 + Duration::from_secs(1));
+        let status = watch.connection_status();
+        assert_eq!(status.state, ConnectionState::Established);
+        assert_eq!(status.diagnostic, None);
+    }
+
+    #[test]
+    fn retry_delay_exit_updates_phase_and_repaints_for_auto_and_manual() {
+        let repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = repaints.clone();
+        let mut ctx = ctx_1_4(false);
+        ctx.repaint = Arc::new(move || {
+            counter.fetch_add(1, Relaxed);
+        });
+        // Automatic: scheduled deadline already due when the wait exits.
+        let past = Instant::now() - Duration::from_secs(10);
+        ctx.connection.lock().unwrap().observe(
+            ConnectionEvent::IceFailed {
+                local_v6: false,
+                remote_v6: false,
+            },
+            past,
+        );
+        let next_at = match ctx.connection.lock().unwrap().state().clone() {
+            ConnectionState::Retrying(retry) => retry.next_at,
+            other => panic!("expected Retrying, got {other:?}"),
+        };
+        *ctx.phase.lock().unwrap() = Phase::Connecting("Tentando de novo em 2s…".into());
+        assert!(wait_for_scheduled_retry(&ctx, next_at));
+        assert_eq!(
+            ctx.connection.lock().unwrap().state(),
+            &ConnectionState::Trying { attempt: 2 }
+        );
+        assert_eq!(
+            *ctx.phase.lock().unwrap(),
+            Phase::Connecting(PREPARING_PHASE.into())
+        );
+        assert!(
+            repaints.load(Relaxed) >= 1,
+            "auto delay exit requests repaint"
+        );
+
+        // Manual: the click already moved Retrying to Trying before the wait
+        // observes it; exiting the wait updates the phase and repaints too.
+        let mut connection = Connection::new();
+        let now = Instant::now();
+        connection.observe(
+            ConnectionEvent::IceFailed {
+                local_v6: false,
+                remote_v6: false,
+            },
+            now,
+        );
+        assert_eq!(connection.manual_retry(), RetryAction::Start { attempt: 2 });
+        let next_at = now + Duration::from_secs(2);
+        let before = repaints.load(Relaxed);
+        *ctx.connection.lock().unwrap() = connection;
+        *ctx.phase.lock().unwrap() = Phase::Connecting("Tentando de novo em 2s…".into());
+        assert!(wait_for_scheduled_retry(&ctx, next_at));
+        assert_eq!(
+            *ctx.phase.lock().unwrap(),
+            Phase::Connecting(PREPARING_PHASE.into())
+        );
+        assert!(
+            repaints.load(Relaxed) > before,
+            "manual delay exit requests repaint"
+        );
+    }
+
+    #[test]
+    fn authenticated_sdp_without_direct_route_is_initial_ice_failure() {
+        // Real production offer/answer over str0m authenticates the SDP; the
+        // direct route then fails before any frame (e.g. double CGNAT).
+        let produced = produce_and_negotiate();
+        let remote_v6 = sdp_has_ipv6(&produced.answer_sdp);
+        let meta = AttemptMeta {
+            sdp_authenticated: true,
+            local_v6: false,
+            remote_v6,
+        };
+        let t0 = Instant::now();
+        let end = attempt_end(true, false, RunFailure::IceTimeout, false, remote_v6);
+        assert_eq!(
+            end,
+            End::Ice {
+                local_v6: false,
+                remote_v6,
+            }
+        );
+        let mut connection = Connection::new();
+        let outcome = observe_internet_attempt(&mut connection, Err((end, false)), meta, t0);
+        let InternetAttemptOutcome::IceRetry { retry, delivered } = outcome else {
+            panic!("expected IceRetry, got {outcome:?}");
+        };
+        assert!(!delivered);
+        assert_eq!(retry.diagnostic.kind, FailureKind::Initial);
+        assert_eq!(retry.diagnostic.code.as_str(), "ICE-TIMEOUT");
+        assert_eq!(retry.diagnostic.attempt, 1);
+        assert_eq!(retry.delay, Duration::from_secs(2));
+        assert_eq!(retry.next_at, t0 + Duration::from_secs(2));
+        assert!(retry.diagnostic.reason.contains("CGNAT"));
+        assert!(retry.diagnostic.reason.contains("firewall"));
+        assert!(retry.diagnostic.reason.contains("NAT restritivo"));
+        assert!(matches!(connection.state(), ConnectionState::Retrying(_)));
+        assert_eq!(connection.manual_retry(), RetryAction::Start { attempt: 2 });
+    }
+
+    #[test]
+    fn ice_failure_before_and_after_first_frame_classifies_and_resets_counter() {
+        let t0 = Instant::now();
+        let meta = AttemptMeta {
+            sdp_authenticated: true,
+            local_v6: false,
+            remote_v6: false,
+        };
+        let failed = |delivered| {
+            Err((
+                End::Ice {
+                    local_v6: false,
+                    remote_v6: false,
+                },
+                delivered,
+            ))
+        };
+        let mut connection = Connection::new();
+        let outcome = observe_internet_attempt(&mut connection, failed(false), meta, t0);
+        let InternetAttemptOutcome::IceRetry { retry, .. } = outcome else {
+            panic!("expected IceRetry, got {outcome:?}");
+        };
+        assert_eq!(retry.diagnostic.kind, FailureKind::Initial);
+        assert_eq!(retry.diagnostic.attempt, 1);
+        assert_eq!(retry.delay, Duration::from_secs(2));
+        assert_eq!(connection.manual_retry(), RetryAction::Start { attempt: 2 });
+        let outcome = observe_internet_attempt(
+            &mut connection,
+            failed(false),
+            meta,
+            t0 + Duration::from_secs(2),
+        );
+        let InternetAttemptOutcome::IceRetry { retry, .. } = outcome else {
+            panic!("expected IceRetry, got {outcome:?}");
+        };
+        assert_eq!(retry.diagnostic.kind, FailureKind::Initial);
+        assert_eq!(retry.diagnostic.attempt, 2);
+        assert_eq!(retry.delay, Duration::from_secs(4));
+
+        // First frame delivered on the next attempt establishes the session
+        // and resets the streak; a later loss is a reconnection attempt 1.
+        connection.observe(ConnectionEvent::FirstFrame, t0 + Duration::from_secs(10));
+        assert_eq!(connection.state(), &ConnectionState::Established);
+        assert_eq!(connection.diagnostic(), None);
+        let outcome = observe_internet_attempt(
+            &mut connection,
+            failed(true),
+            meta,
+            t0 + Duration::from_secs(20),
+        );
+        let InternetAttemptOutcome::IceRetry { retry, delivered } = outcome else {
+            panic!("expected IceRetry, got {outcome:?}");
+        };
+        assert!(delivered);
+        assert_eq!(retry.diagnostic.kind, FailureKind::Reconnection);
+        assert_eq!(retry.diagnostic.attempt, 1);
+        assert_eq!(retry.delay, Duration::from_secs(2));
+        assert_eq!(retry.next_at, t0 + Duration::from_secs(22));
+    }
+
+    #[test]
+    fn backoff_counter_grows_to_30s_cap_and_first_frame_resets_it() {
+        let t0 = Instant::now();
+        let meta = AttemptMeta {
+            sdp_authenticated: true,
+            local_v6: true,
+            remote_v6: true,
+        };
+        let mut connection = Connection::new();
+        let mut now = t0;
+        for (attempt, delay_s) in [(1u64, 2u64), (2, 4), (3, 8), (4, 16), (5, 30), (6, 30)] {
+            let outcome = observe_internet_attempt(
+                &mut connection,
+                Err((
+                    End::Ice {
+                        local_v6: true,
+                        remote_v6: true,
+                    },
+                    false,
+                )),
+                meta,
+                now,
+            );
+            let InternetAttemptOutcome::IceRetry { retry, .. } = outcome else {
+                panic!("expected IceRetry, got {outcome:?}");
+            };
+            assert_eq!(retry.diagnostic.attempt, attempt);
+            assert_eq!(retry.delay, Duration::from_secs(delay_s));
+            assert_eq!(retry.next_at, now + retry.delay);
+            connection.manual_retry();
+            now += Duration::from_secs(60);
+        }
+        connection.observe(ConnectionEvent::FirstFrame, now);
+        let outcome = observe_internet_attempt(
+            &mut connection,
+            Err((
+                End::Ice {
+                    local_v6: true,
+                    remote_v6: true,
+                },
+                true,
+            )),
+            meta,
+            now + Duration::from_secs(1),
+        );
+        let InternetAttemptOutcome::IceRetry { retry, .. } = outcome else {
+            panic!("expected IceRetry, got {outcome:?}");
+        };
+        assert_eq!(retry.diagnostic.kind, FailureKind::Reconnection);
+        assert_eq!(retry.diagnostic.attempt, 1);
+        assert_eq!(retry.delay, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn manual_retry_is_single_flight_and_watch_exposes_state_and_action() {
+        use std::sync::Barrier;
+        let t0 = Instant::now();
+        let shared = Arc::new(Mutex::new(Connection::new()));
+        shared.lock().unwrap().observe(
+            ConnectionEvent::IceFailed {
+                local_v6: false,
+                remote_v6: false,
+            },
+            t0,
+        );
+        let barrier = Arc::new(Barrier::new(8));
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let shared = shared.clone();
+                let barrier = barrier.clone();
+                let starts = starts.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if matches!(
+                        shared.lock().unwrap().manual_retry(),
+                        RetryAction::Start { .. }
+                    ) {
+                        starts.fetch_add(1, Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(starts.load(Relaxed), 1, "manual retry starts exactly once");
+        assert_eq!(
+            *shared.lock().unwrap().state(),
+            ConnectionState::Trying { attempt: 2 }
+        );
+
+        let budget = Arc::new(crate::stats::SharedDecodeBudget::default());
+        let watch = test_watch("w0:", budget);
+        assert_eq!(
+            watch.connection_state(),
+            ConnectionState::Trying { attempt: 1 }
+        );
+        assert_eq!(watch.manual_retry(), RetryAction::None);
+        watch.connection.lock().unwrap().observe(
+            ConnectionEvent::IceFailed {
+                local_v6: false,
+                remote_v6: false,
+            },
+            t0,
+        );
+        let ConnectionState::Retrying(retry) = watch.connection_state() else {
+            panic!("expected pending retry");
+        };
+        assert_eq!(
+            (retry.diagnostic.kind, retry.diagnostic.attempt),
+            (FailureKind::Initial, 1)
+        );
+        assert_eq!(watch.retry_now(), RetryAction::Start { attempt: 2 });
+        assert_eq!(watch.manual_retry(), RetryAction::None);
+        assert_eq!(
+            watch.connection_state(),
+            ConnectionState::Trying { attempt: 2 }
+        );
+    }
+
+    #[test]
+    fn cancellation_stops_and_never_schedules_retry() {
+        let t0 = Instant::now();
+        let mut connection = Connection::new();
+        assert_eq!(
+            observe_internet_attempt(
+                &mut connection,
+                Err((End::Stopped, false)),
+                AttemptMeta::default(),
+                t0,
+            ),
+            InternetAttemptOutcome::Stop
+        );
+        assert_eq!(
+            observe_internet_attempt(&mut connection, Ok(()), AttemptMeta::default(), t0,),
+            InternetAttemptOutcome::Stop
+        );
+        assert_eq!(connection.state(), &ConnectionState::Trying { attempt: 1 });
+        // Stop flag breaks a scheduled wait immediately (no extra attempt).
+        let mut ctx = ctx_1_4(false);
+        ctx.connection = Arc::new(Mutex::new(connection));
+        ctx.stop.store(true, Relaxed);
+        assert!(!wait_for_scheduled_retry(
+            &ctx,
+            t0 + Duration::from_secs(30)
+        ));
+    }
+
+    #[test]
+    fn lan_route_and_bounded_retry_stay_unchanged() {
+        assert!(matches!(
+            attempt_end(false, false, RunFailure::Transport, false, false),
+            End::Ice { .. }
+        ));
+        assert_eq!(
+            offer_route(&Link::Lan {
+                addr: "192.168.0.10:9000".into(),
+                token: "t".into(),
+            }),
+            crate::rtc::OfferRoute::LanHttp
+        );
+        let mut ever_live = false;
+        let mut retries = 0u64;
+        assert_eq!(
+            step_watch_retry(Err((End::Dropped, true)), &mut ever_live, &mut retries),
+            RetryStep::Retry(1)
+        );
+        assert!(ever_live);
+        for n in 2..=3u64 {
+            assert_eq!(
+                step_watch_retry(Err((End::Dropped, false)), &mut ever_live, &mut retries),
+                RetryStep::Retry(n)
+            );
+        }
+        assert_eq!(
+            step_watch_retry(Err((End::Dropped, false)), &mut ever_live, &mut retries),
+            RetryStep::End(End::Dropped)
         );
     }
 }

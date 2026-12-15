@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -29,6 +29,63 @@ pub const DEFAULT_BROKERS: [&str; 3] = [
     "wss://broker.hivemq.com:8884/mqtt",
     "wss://test.mosquitto.org:8081/mqtt",
 ];
+
+/// Public reserve broker (approved 15/12/2026): encrypted presence and
+/// signaling only. It is implicit ONLY for the unchanged default list; a
+/// user-edited broker list never gains it.
+pub const RESERVE_BROKER: &str = "wss://broker.connectmq.com:8084/mqtt";
+
+/// Reserve activation policy: all three primary brokers failed, or 5 s
+/// without an authenticated negotiation reply. The delay is anchored at the
+/// attempt start, not at connection completion, so slow DNS/TCP cannot
+/// stretch it. Once activated, a returning primary never resets the state.
+pub(crate) const RESERVE_AFTER: Duration = Duration::from_secs(5);
+
+/// Internal routing plan. The production entry point derives it from the
+/// configured broker list (`AppConfig::brokers`): exact default list => the
+/// three primaries plus the reserve; anything else => the list as-is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BrokerPlan {
+    pub primaries: Vec<String>,
+    pub reserve: Option<String>,
+}
+
+impl BrokerPlan {
+    pub(crate) fn from_configured(brokers: &[String]) -> Self {
+        let is_default = uses_default_brokers(brokers);
+        Self {
+            primaries: brokers.to_vec(),
+            reserve: is_default.then(|| RESERVE_BROKER.to_string()),
+        }
+    }
+
+    pub(crate) fn routes(&self) -> Vec<String> {
+        let mut routes = self.primaries.clone();
+        if let Some(reserve) = &self.reserve {
+            routes.push(reserve.clone());
+        }
+        routes
+    }
+
+    pub(crate) fn is_primary(&self, url: &str) -> bool {
+        self.primaries.iter().any(|primary| primary == url)
+    }
+
+    /// True only for the implicit reserve route: a URL explicitly listed by
+    /// the user is always an ordinary primary, even when it names ConnectMQ.
+    pub(crate) fn is_implicit_reserve(&self, url: &str) -> bool {
+        self.reserve.as_deref() == Some(url) && !self.is_primary(url)
+    }
+}
+
+/// True only for the shipped default broker list.
+pub(crate) fn uses_default_brokers(brokers: &[String]) -> bool {
+    brokers.len() == DEFAULT_BROKERS.len()
+        && brokers
+            .iter()
+            .zip(DEFAULT_BROKERS.iter())
+            .all(|(configured, default)| configured == default)
+}
 /// Canonical prefix of the native invite: `instscreen://sala/<id>#t=<token>`.
 /// The native viewer reads the id from the path and the token from the fragment
 /// and signals through the brokers, so no published page is involved. The old
@@ -51,6 +108,13 @@ impl Default for RelayConfig {
 impl RelayConfig {
     pub fn link(&self, room: &Room) -> String {
         format!("{INVITE_PREFIX}sala/{}#t={}", room.id, room.token)
+    }
+
+    /// Effective signaling routes for this configuration. The reserve broker
+    /// appears only for the exact default primary list; a custom list stays
+    /// exactly as configured.
+    pub(crate) fn broker_plan(&self) -> BrokerPlan {
+        BrokerPlan::from_configured(&self.brokers)
     }
 }
 
@@ -343,6 +407,116 @@ struct PresenceProof {
 /// Bound on LWT/graceful-offline tombstones kept per gate.
 const MAX_PRESENCE_TOMBSTONES: usize = 128;
 
+/// Outcome of the reserve attempt that runs beside primary negotiation.
+#[derive(Debug, Clone)]
+pub(crate) enum ReserveOutcome {
+    Response(serde_json::Value),
+    LiveHint,
+    Failed,
+}
+
+/// One signaling attempt's reserve coordination. All primary request
+/// threads share this handle through the attempt's [`PresenceGate`]: the
+/// third default primary registers it, the reserve connection subscribes
+/// immediately (ready before the 5 s trigger), and any winner wakes the
+/// waiting threads. The state is monotonic: all-primary failure and timeout
+/// latch activation; a returning primary never resets them.
+#[derive(Debug)]
+pub(crate) struct NegotiationAttempt {
+    plan: BrokerPlan,
+    started: Instant,
+    state: Mutex<NegotiationState>,
+}
+
+#[derive(Debug, Default)]
+struct NegotiationState {
+    failed_primaries: HashSet<String>,
+    triggered: bool,
+    outcome: Option<ReserveOutcome>,
+    // Live notices first observed by the reserve before its offer; the shared
+    // gate deduplicates the same notice on primaries, so they consume these
+    // markers to still rearm their retry.
+    pending_primary_live: Vec<(String, u64, u64)>,
+}
+
+impl NegotiationAttempt {
+    fn new(plan: BrokerPlan) -> Self {
+        Self {
+            plan,
+            started: Instant::now(),
+            state: Mutex::new(NegotiationState::default()),
+        }
+    }
+
+    fn plan(&self) -> BrokerPlan {
+        self.plan.clone()
+    }
+
+    fn note_primary_failed(&self, url: &str) {
+        if !self.plan.is_primary(url) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.failed_primaries.insert(url.to_string());
+        if !self.plan.primaries.is_empty()
+            && self
+                .plan
+                .primaries
+                .iter()
+                .all(|primary| state.failed_primaries.contains(primary))
+        {
+            state.triggered = true;
+        }
+    }
+
+    /// True when the reserve may be used: all primaries failed (latched) or
+    /// 5 s elapsed since the attempt began. The effective plan already
+    /// decided whether a reserve exists, so no registration order or
+    /// per-URL classification participates here.
+    fn should_activate(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !state.triggered && self.started.elapsed() >= RESERVE_AFTER {
+            state.triggered = true;
+        }
+        state.triggered
+    }
+
+    fn set_outcome(&self, outcome: ReserveOutcome) {
+        let mut state = self.state.lock().unwrap();
+        if state.outcome.is_none() {
+            state.outcome = Some(outcome);
+        }
+    }
+
+    fn outcome(&self) -> Option<ReserveOutcome> {
+        self.state.lock().unwrap().outcome.clone()
+    }
+
+    fn arm_primary_live_retry(&self, notice: &PresenceNotice) {
+        if notice.kind != PresenceKind::Live {
+            return;
+        }
+        let key = (notice.instance.clone(), notice.connection, notice.revision);
+        let mut state = self.state.lock().unwrap();
+        if !state.pending_primary_live.contains(&key) {
+            state.pending_primary_live.push(key);
+        }
+    }
+
+    fn take_primary_live_retry(&self, notice: &PresenceNotice) -> bool {
+        if notice.kind != PresenceKind::Live {
+            return false;
+        }
+        let key = (notice.instance.clone(), notice.connection, notice.revision);
+        let mut state = self.state.lock().unwrap();
+        let Some(pos) = state.pending_primary_live.iter().position(|k| k == &key) else {
+            return false;
+        };
+        state.pending_primary_live.swap_remove(pos);
+        true
+    }
+}
+
 /// Per-broker presence policy for one fixed room. Retained/live announcements are
 /// only hints; only a fresh, AEAD-proven response correlated to the current
 /// attempt confirms `Live`. Revision marks host-issued state changes (renewals
@@ -359,6 +533,10 @@ pub(crate) struct PresenceGate {
     dead_queue: VecDeque<(String, String, u64)>,
     best: Option<(u64, u64, String)>,
     last_media: Option<u64>,
+    plan: Option<BrokerPlan>,
+    #[cfg(test)]
+    test_plan: Option<BrokerPlan>,
+    negotiation: Option<Arc<NegotiationAttempt>>,
 }
 
 impl PresenceGate {
@@ -373,14 +551,67 @@ impl PresenceGate {
             dead_queue: VecDeque::new(),
             best: None,
             last_media: None,
+            plan: None,
+            #[cfg(test)]
+            test_plan: None,
+            negotiation: None,
         }
     }
 
+    /// Test seam: use local simulated brokers as the configured plan
+    /// (primaries + reserve) without touching global state.
+    #[cfg(test)]
+    pub(crate) fn set_test_plan(&mut self, plan: BrokerPlan) {
+        self.test_plan = Some(plan.clone());
+        self.plan = Some(plan);
+    }
+
+    pub(crate) fn negotiation(&self) -> Option<Arc<NegotiationAttempt>> {
+        self.negotiation.clone()
+    }
+
+    fn plan_for(&self, brokers: &[String]) -> BrokerPlan {
+        #[cfg(test)]
+        if let Some(plan) = &self.test_plan
+            && plan.primaries == brokers
+        {
+            return plan.clone();
+        }
+        BrokerPlan::from_configured(brokers)
+    }
+
+    /// Begins one attempt from the effective configured broker list and
+    /// returns its literal routes (the implicit reserve only for the exact
+    /// unchanged default list).
+    pub(crate) fn begin_attempt_for_brokers(
+        &mut self,
+        attempt: &str,
+        brokers: &[String],
+    ) -> Vec<String> {
+        let plan = self.plan_for(brokers);
+        self.plan = Some(plan.clone());
+        self.begin_attempt_inner(attempt, plan.clone());
+        plan.routes()
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn begin_attempt(&mut self, attempt: &str) {
+        // Legacy direct entry point without an effective broker list: no
+        // implicit reserve is assumed. Production attempts always go through
+        // `begin_attempt_for_brokers` (or a test plan installed above).
+        let plan = self.plan.clone().unwrap_or(BrokerPlan {
+            primaries: Vec::new(),
+            reserve: None,
+        });
+        self.begin_attempt_inner(attempt, plan);
+    }
+
+    fn begin_attempt_inner(&mut self, attempt: &str, plan: BrokerPlan) {
         self.attempt = Some(attempt.to_string());
         self.last_media = None;
         // Proofs belong to one attempt; hints may inform the next attempt.
         self.proofs.clear();
+        self.negotiation = Some(Arc::new(NegotiationAttempt::new(plan)));
     }
 
     #[cfg(test)]
@@ -1807,10 +2038,14 @@ pub(crate) struct OriginDiscovery {
 
 impl OriginDiscovery {
     pub(crate) fn start(brokers: &[String], token: &str) -> Self {
+        Self::start_with_plan(BrokerPlan::from_configured(brokers).routes(), token)
+    }
+
+    fn start_with_plan(routes: Vec<String>, token: &str) -> Self {
         let registry = Arc::new(Mutex::new(OriginRegistry::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let owner_topic = topic_presence(token);
-        for broker in brokers {
+        for broker in routes {
             let (registry, stop, token, owner_topic, broker) = (
                 registry.clone(),
                 stop.clone(),
@@ -3104,6 +3339,10 @@ pub(crate) struct TransmitterClientConfig {
 
 struct ClientShared {
     brokers: Vec<String>,
+    reserve_index: Option<usize>,
+    primary_count: usize,
+    reserve_active: AtomicBool,
+    auth_reply_seq: AtomicU64,
     room: Room,
     room_key: [u8; 32],
     owner_pubhex: String,
@@ -3142,13 +3381,63 @@ struct ClientShared {
     transition_lock: Mutex<()>,
 }
 
+struct PendingOpen {
+    id: u64,
+    claim: String,
+    day: u64,
+    cancel: Arc<AtomicBool>,
+}
+
 struct ClientBroker {
     url: String,
+    is_reserve: bool,
+    failed_once: bool,
     conn: Option<Conn>,
+    opening: Option<PendingOpen>,
     claim_used: String,
     day_used: u64,
     last_ping: Instant,
     next_try: Instant,
+}
+
+impl ClientBroker {
+    fn mark_connected(&mut self, conn: Conn, claim: &str, day: u64) {
+        self.conn = Some(conn);
+        // A reconnected primary clears the historical failure evidence so the
+        // reserve trigger reflects current unavailability, not past outages.
+        self.failed_once = false;
+        self.claim_used = claim.to_string();
+        self.day_used = day;
+        self.last_ping = Instant::now();
+    }
+
+    /// Reconciles open/pending connections with the current claim/day route.
+    /// A planned rotation closes/cancels the old route without recording a
+    /// primary connectivity failure.
+    fn rotate_if_stale(&mut self, claim: &str, day: u64) {
+        if self.conn.is_some() && (self.claim_used != claim || self.day_used != day) {
+            self.conn = None;
+            self.failed_once = false;
+        }
+        if let Some(pending) = self.opening.as_ref()
+            && (pending.claim != claim || pending.day != day)
+        {
+            pending.cancel.store(true, Relaxed);
+            self.opening = None;
+        }
+    }
+
+    fn unavailable(&self) -> bool {
+        self.failed_once && self.conn.is_none()
+    }
+}
+
+fn all_primaries_unavailable(brokers: &[ClientBroker], primary_count: usize) -> bool {
+    primary_count > 0
+        && brokers.len() >= primary_count
+        && brokers[..primary_count]
+            .iter()
+            .all(ClientBroker::unavailable)
 }
 
 /// Long-lived admission client of one transmitter session. One manager
@@ -3186,13 +3475,33 @@ struct ManagerDerivation {
 
 impl TransmitterClient {
     pub(crate) fn start(cfg: TransmitterClientConfig) -> Arc<Self> {
+        let plan = BrokerPlan::from_configured(&cfg.brokers);
+        Self::start_with_plan(cfg, plan)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_test_plan(
+        cfg: TransmitterClientConfig,
+        plan: BrokerPlan,
+    ) -> Arc<Self> {
+        Self::start_with_plan(cfg, plan)
+    }
+
+    fn start_with_plan(cfg: TransmitterClientConfig, plan: BrokerPlan) -> Arc<Self> {
         let identity = pubkey_hex(&cfg.identity_key);
+        let routes = plan.routes();
+        let reserve_index = plan.reserve.as_ref().map(|_| routes.len() - 1);
+        let primary_count = plan.primaries.len();
         let (attempt, claim) = (new_attempt_id(), new_viewer_id().0);
         let gate = Arc::new(Mutex::new(AdmissionGate::new()));
         gate.lock().unwrap().begin_attempt(&attempt);
         let shared = Arc::new(ClientShared {
             room_key: key_for(&cfg.room.token),
-            brokers: cfg.brokers,
+            brokers: routes,
+            reserve_index,
+            primary_count,
+            reserve_active: AtomicBool::new(false),
+            auth_reply_seq: AtomicU64::new(0),
             room: cfg.room,
             owner_pubhex: cfg.owner_pubhex,
             identity_key: cfg.identity_key,
@@ -3598,8 +3907,27 @@ impl ClientShared {
         )
     }
 
-    fn send_all(&self, brokers: &mut [ClientBroker], topic: &str, payload: &[u8], retained: bool) {
+    fn admission_route_ready(&self, brokers: &[ClientBroker]) -> bool {
+        let reserve_active = self.reserve_active.load(Relaxed);
+        brokers
+            .iter()
+            .any(|broker| broker.conn.is_some() && (!broker.is_reserve || reserve_active))
+    }
+
+    fn send_all(
+        &self,
+        brokers: &mut [ClientBroker],
+        topic: &str,
+        payload: &[u8],
+        retained: bool,
+        include_inactive_reserve: bool,
+    ) -> bool {
+        let reserve_active = self.reserve_active.load(Relaxed);
+        let mut sent_any = false;
         for broker in brokers {
+            if broker.is_reserve && !include_inactive_reserve && !reserve_active {
+                continue;
+            }
             if let Some(conn) = broker.conn.as_mut() {
                 let packet = if retained {
                     mqtt_publish_retained(topic, payload)
@@ -3608,18 +3936,26 @@ impl ClientShared {
                 };
                 if conn.ws.send(Message::binary(packet)).is_err() {
                     broker.conn = None;
+                    broker.failed_once = true;
                     broker.next_try = Instant::now() + Duration::from_secs(1);
+                } else {
+                    sent_any = true;
                 }
             }
         }
+        sent_any
     }
 
-    fn send_request(&self, brokers: &mut [ClientBroker]) {
+    fn send_request(&self, brokers: &mut [ClientBroker]) -> bool {
+        if !self.admission_route_ready(brokers) {
+            return false;
+        }
         let ts = now_secs();
         let day = utc_day(ts);
         let topic = topic_host_v2(&self.room.token, day);
         let attempt = self.attempt.lock().unwrap().clone();
         let (window, nonce) = self.next_outstanding();
+        let mut sent_any = false;
         for source in self.sources.lock().unwrap().iter().copied() {
             let req = AdmissionRequest {
                 identity: self.identity.clone(),
@@ -3636,11 +3972,15 @@ impl ClientShared {
                 "nonce": nonce, "window": window,
             });
             let payload = self.seal_envelope(&topic, ts, body);
-            self.send_all(brokers, &topic, &payload, false);
+            sent_any |= self.send_all(brokers, &topic, &payload, false, false);
         }
+        sent_any
     }
 
-    fn send_renew(&self, brokers: &mut [ClientBroker], grant: &AdmissionGrant) {
+    fn send_renew(&self, brokers: &mut [ClientBroker], grant: &AdmissionGrant) -> bool {
+        if !self.admission_route_ready(brokers) {
+            return false;
+        }
         let ts = now_secs();
         let topic = topic_host_v2(&self.room.token, utc_day(ts));
         let (window, nonce) = self.next_outstanding();
@@ -3653,7 +3993,7 @@ impl ClientShared {
             "nonce": nonce, "window": window,
         });
         let payload = self.seal_envelope(&topic, ts, body);
-        self.send_all(brokers, &topic, &payload, false);
+        self.send_all(brokers, &topic, &payload, false, false)
     }
 
     /// Signed release bound to the exact grant held (attempt,
@@ -3678,7 +4018,10 @@ impl ClientShared {
             "grant": grant_json(grant), "sig": sig,
         });
         let payload = self.seal_envelope(&topic, ts, body);
-        self.send_all(brokers, &topic, &payload, false);
+        // A release frees the exact held grant; it is not an admission and
+        // does not activate the reserve, but should reach an already
+        // connected reserve even if the primary routes are down/changed.
+        self.send_all(brokers, &topic, &payload, false, true);
     }
 
     fn publish_presence(
@@ -3701,7 +4044,7 @@ impl ClientShared {
         } else {
             seal_presence_notice(&self.room_key, &topic, &notice, false)
         };
-        self.send_all(brokers, &topic, &payload, true);
+        self.send_all(brokers, &topic, &payload, true, true);
     }
 
     fn handle_reply(&self, topic: &str, payload: &[u8], broker: &str) {
@@ -3765,6 +4108,7 @@ impl ClientShared {
                 // the deadline anchored below from the signed
                 // duration is the sole production bound.
                 self.gate.lock().unwrap().note_grant_authenticated(&grant);
+                self.auth_reply_seq.fetch_add(1, Relaxed);
                 // Anchor the monotonic deadline at FIRST receipt of
                 // this revision, from the signed duration minus the
                 // fixed 2 s margin. A duplicate of the same revision
@@ -3832,6 +4176,7 @@ impl ClientShared {
                         .lock()
                         .unwrap()
                         .note_room_full(broker, &attempt, now);
+                    self.auth_reply_seq.fetch_add(1, Relaxed);
                 }
             }
             Some("deny") => {
@@ -3883,6 +4228,7 @@ impl ClientShared {
                     // successor; the exact granted edge fires
                     // `on_lost` exactly once here.
                     self.apply_signed_deny(&attempt, revision);
+                    self.auth_reply_seq.fetch_add(1, Relaxed);
                 }
             }
             _ => {}
@@ -3905,20 +4251,29 @@ fn transmitter_manager(client: Arc<ClientShared>) {
     let mut brokers: Vec<ClientBroker> = client
         .brokers
         .iter()
-        .map(|url| ClientBroker {
+        .enumerate()
+        .map(|(index, url)| ClientBroker {
             url: url.clone(),
+            is_reserve: Some(index) == client.reserve_index,
+            failed_once: false,
             conn: None,
+            opening: None,
             claim_used: String::new(),
             day_used: 0,
             last_ping: Instant::now(),
             next_try: Instant::now(),
         })
         .collect();
+    let (open_tx, open_rx) = channel::<(usize, u64, Result<Conn>)>();
+    let mut next_open_id: u64 = 0;
     let mut last_request: Option<Instant> = None;
     let mut last_renew: Option<Instant> = None;
     let mut last_presence: Option<Instant> = None;
     let mut presence_kind: Option<PresenceKind> = None;
     let mut presence_revision: u64 = 1;
+    let mut last_reply_seq: u64 = 0;
+    let mut answered_waiting_since: Option<Instant> = None;
+    let mut last_connected_count: usize = 0;
     while !client.stop.load(Relaxed) {
         // The deadline is applied BEFORE any blocking network I/O
         // below (and by the watchdog while this thread is inside it):
@@ -3927,23 +4282,67 @@ fn transmitter_manager(client: Arc<ClientShared>) {
         let now_wall = now_secs();
         let day = utc_day(now_wall);
         let claim = client.claim.lock().unwrap().clone();
-        for broker in &mut brokers {
-            if broker.conn.is_some() && (broker.claim_used != claim || broker.day_used != day) {
-                broker.conn = None;
+        while let Ok((index, id, result)) = open_rx.try_recv() {
+            let Some(broker) = brokers.get_mut(index) else {
+                continue;
+            };
+            let Some(pending) = broker.opening.as_ref() else {
+                continue;
+            };
+            if pending.id != id {
+                continue;
             }
-            if broker.conn.is_none() && Instant::now() >= broker.next_try {
+            let pending = broker.opening.take().unwrap();
+            if client.stop.load(Relaxed)
+                || pending.claim != claim
+                || pending.day != day
+                || broker.conn.is_some()
+            {
+                continue;
+            }
+            match result {
+                Ok(conn) => broker.mark_connected(conn, &claim, day),
+                Err(_) => {
+                    broker.failed_once = true;
+                    broker.next_try = Instant::now() + Duration::from_secs(2);
+                }
+            }
+        }
+        for (index, broker) in brokers.iter_mut().enumerate() {
+            broker.rotate_if_stale(&claim, day);
+            if broker.conn.is_none()
+                && broker.opening.is_none()
+                && Instant::now() >= broker.next_try
+            {
                 let topics = vec![
                     topic_viewer_v2(&client.room.token, day, &claim),
                     topic_viewer_v2(&client.room.token, day.saturating_sub(1), &claim),
                 ];
-                match Conn::open(&broker.url, &topics) {
-                    Ok(conn) => {
-                        broker.conn = Some(conn);
-                        broker.claim_used = claim.clone();
-                        broker.day_used = day;
-                        broker.last_ping = Instant::now();
+                next_open_id = next_open_id.wrapping_add(1);
+                let id = next_open_id;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let thread_cancel = cancel.clone();
+                let thread_url = broker.url.clone();
+                let thread_tx = open_tx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("instscreen-tx-open".into())
+                    .spawn(move || {
+                        let result = Conn::open_cancellable(&thread_url, &topics, &thread_cancel);
+                        let _ = thread_tx.send((index, id, result));
+                    });
+                match spawned {
+                    Ok(_) => {
+                        broker.opening = Some(PendingOpen {
+                            id,
+                            claim: claim.clone(),
+                            day,
+                            cancel,
+                        });
                     }
-                    Err(_) => broker.next_try = Instant::now() + Duration::from_secs(2),
+                    Err(_) => {
+                        broker.failed_once = true;
+                        broker.next_try = Instant::now() + Duration::from_secs(2);
+                    }
                 }
             }
         }
@@ -3967,10 +4366,37 @@ fn transmitter_manager(client: Arc<ClientShared>) {
             }
             if dropped {
                 broker.conn = None;
+                broker.failed_once = true;
                 broker.next_try = Instant::now() + Duration::from_secs(1);
             }
         }
+        let reply_seq = client.auth_reply_seq.load(Relaxed);
+        if reply_seq != last_reply_seq {
+            last_reply_seq = reply_seq;
+            answered_waiting_since = None;
+        }
+        let all_primaries_failed = all_primaries_unavailable(&brokers, client.primary_count);
+        let reserve_newly_active =
+            if client.reserve_index.is_some() && !client.reserve_active.load(Relaxed) {
+                let no_reply_due =
+                    answered_waiting_since.is_some_and(|since| since.elapsed() >= RESERVE_AFTER);
+                let activate = all_primaries_failed || no_reply_due;
+                if activate {
+                    client.reserve_active.store(true, Relaxed);
+                }
+                activate
+            } else {
+                false
+            };
+        if reserve_newly_active {
+            last_request = None;
+            last_renew = None;
+        }
         let any_conn = brokers.iter().any(|b| b.conn.is_some());
+        let admission_ready = client.admission_route_ready(&brokers);
+        let connected_count = brokers.iter().filter(|b| b.conn.is_some()).count();
+        let connections_changed = connected_count != last_connected_count;
+        last_connected_count = connected_count;
         // Serialized snapshot-and-apply (monotonic deadline only, no
         // wall-clock expiry): derivation, validation, transition and
         // any deadline rotation happen under `transition_lock`, so a
@@ -3989,18 +4415,26 @@ fn transmitter_manager(client: Arc<ClientShared>) {
         }
         match &derived {
             TransmitterState::Waiting => {
-                if any_conn && last_request.is_none_or(|t| t.elapsed() >= client.request_retry) {
-                    client.send_request(&mut brokers);
+                if admission_ready
+                    && last_request.is_none_or(|t| t.elapsed() >= client.request_retry)
+                    && client.send_request(&mut brokers)
+                {
                     last_request = Some(Instant::now());
+                    if answered_waiting_since.is_none() {
+                        answered_waiting_since = Some(Instant::now());
+                    }
                 }
             }
             TransmitterState::Granted(grant) => {
                 if derivation.renew_due
-                    && any_conn
+                    && admission_ready
                     && last_renew.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                    && client.send_renew(&mut brokers, grant)
                 {
-                    client.send_renew(&mut brokers, grant);
                     last_renew = Some(Instant::now());
+                    if answered_waiting_since.is_none() {
+                        answered_waiting_since = Some(Instant::now());
+                    }
                 }
             }
             TransmitterState::RoomFull => {}
@@ -4011,7 +4445,7 @@ fn transmitter_manager(client: Arc<ClientShared>) {
             PresenceKind::Online
         };
         let renew_due = last_presence.is_none_or(|t| t.elapsed() >= PRESENCE_RENEW_AFTER);
-        if any_conn && (presence_kind != Some(desired) || renew_due) {
+        if any_conn && (connections_changed || presence_kind != Some(desired) || renew_due) {
             if presence_kind != Some(desired) {
                 presence_revision = presence_revision.saturating_add(1);
             }
@@ -4020,6 +4454,11 @@ fn transmitter_manager(client: Arc<ClientShared>) {
             last_presence = Some(Instant::now());
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    for broker in &mut brokers {
+        if let Some(pending) = broker.opening.take() {
+            pending.cancel.store(true, Relaxed);
+        }
     }
     // Stop: signed releases bound to the exact grant held free the
     // slot at the owner at once (no grant held, nothing to free),
@@ -4071,12 +4510,16 @@ pub(crate) mod simulated_broker {
         registered_wills: Mutex<Vec<(String, Vec<u8>, bool)>>,
         connects: AtomicUsize,
         disconnects: AtomicUsize,
+        drop_replies: AtomicBool,
+        hold_handshake: AtomicBool,
+        mute_publishes: AtomicBool,
     }
 
     pub(crate) struct SimulatedBroker {
         url: String,
         state: Arc<BrokerState>,
         stop: Arc<AtomicBool>,
+        reject: Arc<AtomicBool>,
         accept_thread: Option<JoinHandle<()>>,
     }
 
@@ -4167,19 +4610,24 @@ pub(crate) mod simulated_broker {
                 false
             }
             3 => {
+                if state.mute_publishes.load(Ordering::Relaxed) {
+                    return false;
+                }
                 if let Some((topic, payload)) = mqtt_parse_publish(flags, body) {
                     record_publish(state, &topic, &payload, flags & 1 != 0);
                     // Route to every other connected client, as a real
                     // broker would to its subscribers (subscriptions are
                     // not tracked; receivers ignore foreign topics).
-                    let packet = if flags & 1 != 0 {
-                        mqtt_publish_retained(&topic, &payload)
-                    } else {
-                        mqtt_publish(&topic, &payload)
-                    };
-                    for (id, tx) in state.outbound.lock().unwrap().iter() {
-                        if *id != sender_id {
-                            let _ = tx.send(packet.clone());
+                    if !(state.drop_replies.load(Ordering::Relaxed) && topic.contains("/v/")) {
+                        let packet = if flags & 1 != 0 {
+                            mqtt_publish_retained(&topic, &payload)
+                        } else {
+                            mqtt_publish(&topic, &payload)
+                        };
+                        for (id, tx) in state.outbound.lock().unwrap().iter() {
+                            if *id != sender_id {
+                                let _ = tx.send(packet.clone());
+                            }
                         }
                     }
                 }
@@ -4209,6 +4657,9 @@ pub(crate) mod simulated_broker {
         let _ = stream.set_nonblocking(false);
         if let Ok(socket) = stream.try_clone() {
             state.clients.lock().unwrap().push(socket);
+        }
+        while state.hold_handshake.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
         }
         let Ok(mut ws) = tungstenite::accept_hdr(stream, echo_mqtt_subprotocol) else {
             return;
@@ -4255,6 +4706,38 @@ pub(crate) mod simulated_broker {
 
     impl SimulatedBroker {
         pub(crate) fn start() -> Self {
+            Self::start_with_reject(false)
+        }
+
+        /// Listener bound but dropping every connection until `set_reject(false)`:
+        /// lets one URL fail first and later "return" without changing ports.
+        pub(crate) fn start_rejecting() -> Self {
+            Self::start_with_reject(true)
+        }
+
+        pub(crate) fn set_reject(&self, reject: bool) {
+            self.reject.store(reject, Ordering::Relaxed);
+        }
+
+        pub(crate) fn set_drop_replies(&self, drop: bool) {
+            self.state.drop_replies.store(drop, Ordering::Relaxed);
+        }
+
+        pub(crate) fn set_hold_handshake(&self, hold: bool) {
+            self.state.hold_handshake.store(hold, Ordering::Relaxed);
+        }
+
+        pub(crate) fn set_mute_publishes(&self, mute: bool) {
+            self.state.mute_publishes.store(mute, Ordering::Relaxed);
+        }
+
+        pub(crate) fn drop_clients(&self) {
+            for socket in self.state.clients.lock().unwrap().iter() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+
+        fn start_with_reject(reject: bool) -> Self {
             let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind simulated broker");
             let port = listener.local_addr().unwrap().port();
             let state = Arc::new(BrokerState {
@@ -4266,15 +4749,24 @@ pub(crate) mod simulated_broker {
                 registered_wills: Mutex::new(Vec::new()),
                 connects: AtomicUsize::new(0),
                 disconnects: AtomicUsize::new(0),
+                drop_replies: AtomicBool::new(false),
+                hold_handshake: AtomicBool::new(false),
+                mute_publishes: AtomicBool::new(false),
             });
             let stop = Arc::new(AtomicBool::new(false));
+            let reject = Arc::new(AtomicBool::new(reject));
             let thread_state = state.clone();
             let thread_stop = stop.clone();
+            let thread_reject = reject.clone();
             let accept_thread = std::thread::spawn(move || {
                 listener.set_nonblocking(true).unwrap();
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if thread_reject.load(Ordering::Relaxed) {
+                                drop(stream);
+                                continue;
+                            }
                             let s = thread_state.clone();
                             let (out_tx, out_rx) = channel();
                             let id = s
@@ -4294,6 +4786,7 @@ pub(crate) mod simulated_broker {
                 url: format!("ws://127.0.0.1:{port}/mqtt"),
                 state,
                 stop,
+                reject,
                 accept_thread: Some(accept_thread),
             }
         }
@@ -4527,7 +5020,7 @@ struct Conn {
 
 impl Conn {
     fn open(url: &str, topics: &[String]) -> Result<Self> {
-        Self::open_with_will(url, topics, None)
+        Self::open_inner(url, topics, None, None)
     }
 
     fn open_with_will(
@@ -4535,6 +5028,23 @@ impl Conn {
         topics: &[String],
         will: Option<(&str, &[u8], bool)>,
     ) -> Result<Self> {
+        Self::open_inner(url, topics, will, None)
+    }
+
+    fn open_cancellable(url: &str, topics: &[String], cancel: &AtomicBool) -> Result<Self> {
+        Self::open_inner(url, topics, None, Some(cancel))
+    }
+
+    fn open_inner(
+        url: &str,
+        topics: &[String],
+        will: Option<(&str, &[u8], bool)>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        let cancelled = || cancel.is_some_and(|c| c.load(Relaxed));
+        if cancelled() {
+            bail!("cancelado");
+        }
         let mut req = tungstenite::client::IntoClientRequest::into_client_request(url)?;
         req.headers_mut()
             .insert("Sec-WebSocket-Protocol", "mqtt".parse()?);
@@ -4553,6 +5063,9 @@ impl Conn {
         let mut tcp = None;
         let mut last_err = None;
         for addr in addrs {
+            if cancelled() {
+                bail!("cancelado");
+            }
             match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
                 Ok(s) => {
                     tcp = Some(s);
@@ -4566,11 +5079,23 @@ impl Conn {
                 .map(anyhow::Error::from)
                 .unwrap_or_else(|| anyhow!("sem endereço para {host}:{port}"))
         })?;
+        if cancelled() {
+            bail!("cancelado");
+        }
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
         let (mut ws, _) =
             tungstenite::client_tls(req, tcp).map_err(|e| anyhow!("conectar {url}: {e}"))?;
-        set_timeout(&ws, Some(Duration::from_secs(5)));
+        if cancelled() {
+            bail!("cancelado");
+        }
+        // Cancellable opens poll in short slices so cancellation is observed
+        // during CONNACK/SUBACK waits; ordinary opens keep the 5 s timeout.
+        if cancel.is_some() {
+            set_timeout(&ws, Some(Duration::from_millis(100)));
+        } else {
+            set_timeout(&ws, Some(Duration::from_secs(5)));
+        }
         let id = format!("is-{:016x}", rand::random::<u64>());
         let connect = match will {
             Some((will_topic, will_payload, will_retain)) => {
@@ -4584,16 +5109,36 @@ impl Conn {
             buf: Vec::new(),
             pending: VecDeque::new(),
         };
-        match c.read_packet_raw()? {
+        let conn_deadline = Instant::now() + Duration::from_secs(5);
+        let connack = loop {
+            if cancelled() {
+                bail!("cancelado");
+            }
+            match c.read_packet_raw()? {
+                Some(pkt) => break Some(pkt),
+                None if cancel.is_some() && Instant::now() < conn_deadline => continue,
+                None => break None,
+            }
+        };
+        match connack {
             Some((2, _, body)) if body.get(1) == Some(&0) => {}
             other => bail!("CONNACK inesperado: {other:?}"),
         }
         for (i, topic) in topics.iter().enumerate() {
+            if cancelled() {
+                bail!("cancelado");
+            }
             let pid = (i as u16) + 1;
             c.ws.send(Message::binary(mqtt_subscribe(pid, topic)))?;
             // Wait for SUBACK (type 9) so callers never race SUBSCRIBE vs PUBLISH.
             let sub_deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < sub_deadline {
+            loop {
+                if cancelled() {
+                    bail!("cancelado");
+                }
+                if Instant::now() >= sub_deadline {
+                    bail!("tempo esgotado aguardando SUBACK");
+                }
                 match c.read_packet_raw()? {
                     Some((9, _, body)) if body.len() >= 3 && body[0..2] == pid.to_be_bytes() => {
                         if body[2] == 0x80 {
@@ -4605,9 +5150,13 @@ impl Conn {
                         c.pending.push_back(pkt);
                         continue;
                     }
+                    None if cancel.is_some() => continue,
                     None => bail!("tempo esgotado aguardando SUBACK"),
                 }
             }
+        }
+        if cancelled() {
+            bail!("cancelado");
         }
         set_timeout(&c.ws, Some(Duration::from_millis(250)));
         Ok(c)
@@ -4619,6 +5168,22 @@ impl Conn {
             return Ok(Some(pkt));
         }
         self.read_packet_raw()
+    }
+
+    /// Same as `read_packet` with a shorter socket wait, restoring the normal
+    /// 250 ms timeout afterwards. Used to drain already-queued frames without
+    /// requiring an idle window before publishing.
+    fn read_packet_with_timeout(&mut self, timeout: Duration) -> Result<Option<(u8, u8, Vec<u8>)>> {
+        if let Some(pkt) = self.pending.pop_front() {
+            return Ok(Some(pkt));
+        }
+        if let Some(pkt) = mqtt_next(&mut self.buf) {
+            return Ok(Some(pkt));
+        }
+        set_timeout(&self.ws, Some(timeout));
+        let res = self.read_packet_raw();
+        set_timeout(&self.ws, Some(Duration::from_millis(250)));
+        res
     }
 
     fn read_packet_raw(&mut self) -> Result<Option<(u8, u8, Vec<u8>)>> {
@@ -4693,6 +5258,24 @@ impl Relay {
         // A relay started for a live session announces `Live` with its handler.
         Self::start_inner(
             cfg,
+            room,
+            PresenceKind::Live,
+            Some(handler),
+            Some(OwnerAdmissionConfig::ephemeral()),
+            true,
+            true,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_test_plan(
+        plan: BrokerPlan,
+        room: &Room,
+        handler: Handler,
+    ) -> Result<Self> {
+        Self::start_inner_with_plan(
+            plan,
             room,
             PresenceKind::Live,
             Some(handler),
@@ -4872,12 +5455,36 @@ impl Relay {
         presence_enabled: bool,
         joiner_identity: Option<String>,
     ) -> Result<Self> {
-        if cfg.brokers.is_empty() {
+        Self::start_inner_with_plan(
+            cfg.broker_plan(),
+            room,
+            initial,
+            handler,
+            authority_cfg,
+            self_admit,
+            presence_enabled,
+            joiner_identity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner_with_plan(
+        plan: BrokerPlan,
+        room: &Room,
+        initial: PresenceKind,
+        handler: Option<Handler>,
+        authority_cfg: Option<OwnerAdmissionConfig>,
+        self_admit: bool,
+        presence_enabled: bool,
+        joiner_identity: Option<String>,
+    ) -> Result<Self> {
+        let routes = plan.routes();
+        if routes.is_empty() {
             bail!("nenhum broker configurado");
         }
         let stop = Arc::new(AtomicBool::new(false));
         let key = key_for(&room.token);
-        let connected = Arc::new(Mutex::new(vec![false; cfg.brokers.len()]));
+        let connected = Arc::new(Mutex::new(vec![false; routes.len()]));
         let presence =
             PresenceHandle::with_enabled(new_presence_instance(), initial, presence_enabled);
         // The admission epoch is this publisher's presence instance: a
@@ -4902,10 +5509,12 @@ impl Relay {
             None => (Arc::new(AtomicBool::new(true)), None),
         };
         let handler_slot = Arc::new(Mutex::new(handler));
-        // Offers can arrive through several brokers at once; answer each viewer only once.
-        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        // Offers can arrive through several brokers at once; run the handler
+        // once per authenticated offer and deliver that same response on every
+        // route that received it.
+        let seen: Arc<Mutex<HostOfferBook>> = Arc::default();
         let mut threads = Vec::new();
-        for (i, url) in cfg.brokers.iter().enumerate() {
+        for (i, url) in routes.iter().enumerate() {
             let (
                 url,
                 thread_stop,
@@ -4950,6 +5559,7 @@ impl Relay {
                             &admission,
                             &media,
                             &joiner_identity,
+                            i,
                             conn_generation,
                             &|ok| {
                                 if ok {
@@ -5024,6 +5634,137 @@ impl Drop for Relay {
     }
 }
 
+struct HostOfferTarget {
+    route: (usize, u64),
+    reply_topic: String,
+    key: [u8; 32],
+    is_v2: bool,
+    vid: String,
+    presence: PresenceHandle,
+    tx: Sender<(String, Vec<u8>)>,
+}
+
+struct HostOfferEntry {
+    result: Option<(u16, String, u64)>,
+    waiters: Vec<HostOfferTarget>,
+    delivered: HashSet<(usize, u64)>,
+}
+
+#[derive(Default)]
+struct HostOfferBook {
+    entries: BTreeMap<String, HostOfferEntry>,
+    order: VecDeque<String>,
+}
+
+enum HostOfferAccept {
+    Run,
+    Waiting,
+    Ignored,
+    Reply(HostOfferTarget, (u16, String, u64)),
+}
+
+impl HostOfferBook {
+    fn remember(&mut self, key: String, entry: HostOfferEntry) {
+        self.order.push_back(key.clone());
+        self.entries.insert(key, entry);
+        while self.order.len() > 256 {
+            let Some(pos) = self.order.iter().position(|queued| {
+                self.entries
+                    .get(queued)
+                    .is_some_and(|entry| entry.result.is_some())
+            }) else {
+                break;
+            };
+            let Some(old) = self.order.remove(pos) else {
+                break;
+            };
+            self.entries.remove(&old);
+        }
+    }
+
+    fn accept(&mut self, key: &str, target: HostOfferTarget) -> HostOfferAccept {
+        if let Some(entry) = self.entries.get_mut(key) {
+            let route = target.route;
+            if let Some(result) = &entry.result {
+                return if entry.delivered.insert(route) {
+                    HostOfferAccept::Reply(target, result.clone())
+                } else {
+                    HostOfferAccept::Ignored
+                };
+            }
+            if entry.waiters.iter().any(|waiter| waiter.route == route) {
+                return HostOfferAccept::Ignored;
+            }
+            entry.waiters.push(target);
+            return HostOfferAccept::Waiting;
+        }
+        self.remember(
+            key.to_string(),
+            HostOfferEntry {
+                result: None,
+                waiters: vec![target],
+                delivered: HashSet::new(),
+            },
+        );
+        HostOfferAccept::Run
+    }
+
+    fn complete(
+        &mut self,
+        key: &str,
+        result: (u16, String, u64),
+    ) -> Option<((u16, String, u64), Vec<HostOfferTarget>)> {
+        let entry = self.entries.get_mut(key)?;
+        if entry.result.is_none() {
+            entry.result = Some(result);
+        }
+        let result = entry.result.clone()?;
+        let mut targets = Vec::new();
+        for target in std::mem::take(&mut entry.waiters) {
+            if entry.delivered.insert(target.route) {
+                targets.push(target);
+            }
+        }
+        (!targets.is_empty()).then_some((result, targets))
+    }
+}
+
+fn send_host_response(target: &HostOfferTarget, status: u16, json: &str, resp_ts: u64) {
+    let res: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let mut resp = serde_json::json!({ "ts": resp_ts, "status": status, "res": res });
+    if target.is_v2 {
+        // Presence proof for this very response, sealed with this route's
+        // exact reply topic as AAD and carrying this route's presence.
+        let (instance, kind, revision) = target.presence.snapshot();
+        let notice = PresenceNotice {
+            instance,
+            connection: target.route.1,
+            revision,
+            kind,
+            expires_at: resp_ts.saturating_add(PRESENCE_TTL_SECS),
+        };
+        resp["presence"] = serde_json::json!({
+            "v": target.vid,
+            "ts": resp_ts,
+            "i": notice.instance,
+            "c": notice.connection,
+            "r": notice.revision,
+            "k": presence_kind_str(notice.kind),
+            "e": notice.expires_at,
+        });
+    }
+    let bytes = if target.is_v2 {
+        seal_aad(
+            &target.key,
+            target.reply_topic.as_bytes(),
+            resp.to_string().as_bytes(),
+        )
+    } else {
+        seal(&target.key, resp.to_string().as_bytes())
+    };
+    let _ = target.tx.send((target.reply_topic.clone(), bytes));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn host_loop(
     url: &str,
@@ -5032,11 +5773,12 @@ fn host_loop(
     key: &[u8; 32],
     handler: &Mutex<Option<Handler>>,
     stop: &AtomicBool,
-    seen: &Mutex<Vec<String>>,
+    seen: &Arc<Mutex<HostOfferBook>>,
     presence: &PresenceHandle,
     admission: &Option<Arc<OwnerAdmission>>,
     media_granted: &AtomicBool,
     joiner_identity: &Option<String>,
+    route_index: usize,
     connection_generation: u64,
     set_connected: &dyn Fn(bool),
 ) -> Result<()> {
@@ -5203,55 +5945,40 @@ fn host_loop(
         if admission.is_some() && !media_granted.load(Relaxed) {
             continue;
         }
-        {
-            let mut s = seen.lock().unwrap();
-            let dedupe = format!("{}:{}", env.v, env.ts);
-            if s.contains(&dedupe) {
-                continue;
-            }
-            s.push(dedupe);
-            if s.len() > 256 {
-                s.remove(0);
-            }
-        }
-        let (handler, key, tx) = (handler, *key, reply_tx.clone());
-        let vid = env.v.clone();
-        let presence_resp = presence.clone();
-        std::thread::spawn(move || {
-            let (status, json) = handler(&env.body.to_string());
-            let resp_ts = now_secs();
-            let res: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-            let mut resp = serde_json::json!({ "ts": resp_ts, "status": status, "res": res });
-            if is_v2 {
-                // Presence proof for this very response: correlated to the
-                // viewer id/attempt and to this envelope's timestamp, sealed
-                // below with the exact reply topic as AAD. Legacy v1 replies
-                // keep their exact previous shape (no metadata).
-                let (instance, kind, revision) = presence_resp.snapshot();
-                let notice = PresenceNotice {
-                    instance,
-                    connection: connection_generation,
-                    revision,
-                    kind,
-                    expires_at: resp_ts.saturating_add(PRESENCE_TTL_SECS),
-                };
-                resp["presence"] = serde_json::json!({
-                    "v": vid,
-                    "ts": resp_ts,
-                    "i": notice.instance,
-                    "c": notice.connection,
-                    "r": notice.revision,
-                    "k": presence_kind_str(notice.kind),
-                    "e": notice.expires_at,
+        let target = HostOfferTarget {
+            route: (route_index, connection_generation),
+            reply_topic: reply_topic.clone(),
+            key: *key,
+            is_v2,
+            vid: env.v.clone(),
+            presence: presence.clone(),
+            tx: reply_tx.clone(),
+        };
+        let dedupe = format!("{}:{}", env.v, env.ts);
+        let accept = seen.lock().unwrap().accept(&dedupe, target);
+        match accept {
+            HostOfferAccept::Run => {
+                let (handler, book, queued_key, body_text) =
+                    (handler, seen.clone(), dedupe, env.body.to_string());
+                std::thread::spawn(move || {
+                    let (status, json) = handler(&body_text);
+                    let resp_ts = now_secs();
+                    let completed = book
+                        .lock()
+                        .unwrap()
+                        .complete(&queued_key, (status, json, resp_ts));
+                    if let Some((result, targets)) = completed {
+                        for target in targets {
+                            send_host_response(&target, result.0, &result.1, result.2);
+                        }
+                    }
                 });
             }
-            let bytes = if is_v2 {
-                seal_aad(&key, reply_topic.as_bytes(), resp.to_string().as_bytes())
-            } else {
-                seal(&key, resp.to_string().as_bytes())
-            };
-            let _ = tx.send((reply_topic, bytes));
-        });
+            HostOfferAccept::Reply(target, result) => {
+                send_host_response(&target, result.0, &result.1, result.2);
+            }
+            HostOfferAccept::Waiting | HostOfferAccept::Ignored => {}
+        }
     }
     // Graceful stop (shutdown/rotation): publish a sealed offline event
     // (presence-disabled joiner publishers publish nothing here).
@@ -5480,6 +6207,35 @@ pub(crate) fn is_live_hint_retry(err: &anyhow::Error) -> bool {
     err.downcast_ref::<LiveHintRetry>().is_some()
 }
 
+/// Typed real timeout after an offer was actually published and its route
+/// stayed operational waiting for the host response. Distinct from reserve
+/// unavailability or a reserve that never activated/sent, which use generic
+/// errors; the display preserves the historic "sem resposta do host".
+#[derive(Debug)]
+pub(crate) struct HostResponseTimeout;
+
+impl std::fmt::Display for HostResponseTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sem resposta do host")
+    }
+}
+
+impl std::error::Error for HostResponseTimeout {}
+
+pub(crate) fn host_response_timeout_error() -> anyhow::Error {
+    anyhow::Error::new(HostResponseTimeout)
+}
+
+pub(crate) fn is_host_response_timeout(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<HostResponseTimeout>().is_some()
+}
+
+enum PresenceRetryRoute<'a> {
+    None,
+    Arm(&'a NegotiationAttempt),
+    Consume(&'a NegotiationAttempt),
+}
+
 /// Feeds one authenticated presence publish into the gate. Returns true when
 /// a non-retained publish newly makes a `Live` hint current during an active
 /// wait, so the caller can cut the current request short and retry promptly
@@ -5491,7 +6247,13 @@ pub(crate) fn is_live_hint_retry(err: &anyhow::Error) -> bool {
 /// confirms. Renewals of the same revision and cross-broker duplicates of a
 /// hint already current likewise return false (no retry storm). A hint
 /// never confirms anything here: only the authenticated response proof does.
-fn feed_presence_publish(
+///
+/// The optional retry route acts under the same gate lock as the presence
+/// update, so a Live first observed by the inactive reserve is armed before
+/// the primary can process the duplicate, and the primary consumes that
+/// marker before releasing the lock: the deduplicated copy cannot miss it.
+#[allow(clippy::too_many_arguments)]
+fn feed_presence_publish_routed(
     gate: &Arc<Mutex<PresenceGate>>,
     key: &[u8; 32],
     broker: &str,
@@ -5499,6 +6261,7 @@ fn feed_presence_publish(
     payload: &[u8],
     now: u64,
     retained: bool,
+    route: PresenceRetryRoute<'_>,
 ) -> bool {
     let Some((notice, will, offline)) = open_presence_notice(key, topic, payload) else {
         return false;
@@ -5512,11 +6275,51 @@ fn feed_presence_publish(
             notice.revision,
             now,
         );
-        false
-    } else {
-        let became_live = gate.note_notice(broker, &notice, now, false);
-        became_live && !retained
+        return false;
     }
+    let became_live = gate.note_notice(broker, &notice, now, false);
+    let mut prompt_retry = became_live && !retained;
+    match route {
+        PresenceRetryRoute::None => {}
+        PresenceRetryRoute::Arm(attempt) => {
+            if prompt_retry {
+                attempt.arm_primary_live_retry(&notice);
+            }
+        }
+        PresenceRetryRoute::Consume(attempt) => {
+            if !prompt_retry
+                && !retained
+                && notice.kind == PresenceKind::Live
+                && now <= notice.expires_at
+                && attempt.take_primary_live_retry(&notice)
+            {
+                prompt_retry = true;
+            }
+        }
+    }
+    prompt_retry
+}
+
+#[cfg(test)]
+fn feed_presence_publish(
+    gate: &Arc<Mutex<PresenceGate>>,
+    key: &[u8; 32],
+    broker: &str,
+    topic: &str,
+    payload: &[u8],
+    now: u64,
+    retained: bool,
+) -> bool {
+    feed_presence_publish_routed(
+        gate,
+        key,
+        broker,
+        topic,
+        payload,
+        now,
+        retained,
+        PresenceRetryRoute::None,
+    )
 }
 
 /// Sends `body` on one broker using a shared `(vid, ts)` so the host deduplicates parallel requests,
@@ -5533,7 +6336,10 @@ pub fn viewer_request_with_vid(
     cancel: Option<&AtomicBool>,
 ) -> Result<serde_json::Value> {
     let gate = Arc::new(Mutex::new(PresenceGate::new()));
-    gate.lock().unwrap().begin_attempt(vid);
+    let brokers = [url.to_string()];
+    gate.lock()
+        .unwrap()
+        .begin_attempt_for_brokers(vid, &brokers);
     viewer_request_with_gate(url, room, token, vid, ts, body, timeout, cancel, gate)
 }
 
@@ -5586,6 +6392,67 @@ pub(crate) fn viewer_request_target(
     if cancel.is_some_and(|c| c.load(Relaxed)) {
         bail!("cancelado");
     }
+    let attempt = gate.lock().unwrap().negotiation();
+    if let Some(attempt) = &attempt
+        && attempt.plan().is_implicit_reserve(url)
+    {
+        return viewer_request_reserve(
+            attempt.clone(),
+            url,
+            room,
+            token,
+            vid,
+            ts,
+            body,
+            timeout,
+            cancel,
+            gate,
+            host_topic,
+            subscribe_presence,
+            allow_v1,
+        );
+    }
+    let is_primary = attempt
+        .as_ref()
+        .is_some_and(|attempt| attempt.plan().is_primary(url));
+    viewer_request_primary(
+        url,
+        room,
+        token,
+        vid,
+        ts,
+        body,
+        timeout,
+        cancel,
+        gate,
+        host_topic,
+        subscribe_presence,
+        allow_v1,
+        attempt,
+        is_primary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn viewer_request_primary(
+    url: &str,
+    room: &str,
+    token: &str,
+    vid: &str,
+    ts: u64,
+    body: serde_json::Value,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    gate: Arc<Mutex<PresenceGate>>,
+    host_topic: Option<String>,
+    subscribe_presence: bool,
+    allow_v1: bool,
+    attempt: Option<Arc<NegotiationAttempt>>,
+    is_primary: bool,
+) -> Result<serde_json::Value> {
+    if cancel.is_some_and(|c| c.load(Relaxed)) {
+        bail!("cancelado");
+    }
     let key = key_for(token);
     let day = utc_day(ts);
     let t_v2_h = host_topic.unwrap_or_else(|| topic_host_v2(token, day));
@@ -5604,9 +6471,24 @@ pub(crate) fn viewer_request_target(
         topics.push(t_v1_v.clone());
     }
     topics.extend(presence_topics.iter().cloned());
-    let mut c = Conn::open(url, &topics)?;
+    let mut c = match Conn::open(url, &topics) {
+        Ok(c) => c,
+        Err(e) => {
+            if is_primary && let Some(attempt) = &attempt {
+                attempt.note_primary_failed(url);
+            }
+            return Err(e);
+        }
+    };
     if cancel.is_some_and(|c| c.load(Relaxed)) {
         bail!("cancelado");
+    }
+    if let Some(attempt) = &attempt {
+        match attempt.outcome() {
+            Some(ReserveOutcome::Response(v)) => return Ok(v),
+            Some(ReserveOutcome::LiveHint) => return Err(live_hint_retry_error()),
+            _ => {}
+        }
     }
     let env = Envelope {
         v: vid.to_string(),
@@ -5615,16 +6497,28 @@ pub(crate) fn viewer_request_target(
     };
     let env_bytes = serde_json::to_vec(&env)?;
     // Always try v2 first (opaque daily topic + topic bound as AEAD AAD).
-    c.ws.send(Message::binary(mqtt_publish(
+    if let Err(e) = c.ws.send(Message::binary(mqtt_publish(
         &t_v2_h,
         &seal_aad(&key, t_v2_h.as_bytes(), &env_bytes),
-    )))?;
+    ))) {
+        if is_primary && let Some(attempt) = &attempt {
+            attempt.note_primary_failed(url);
+        }
+        return Err(e.into());
+    }
     let started = Instant::now();
     let end = started + timeout;
     let mut fell_back_v1 = false;
     while Instant::now() < end {
         if cancel.is_some_and(|c| c.load(Relaxed)) {
             bail!("cancelado");
+        }
+        if let Some(attempt) = &attempt {
+            match attempt.outcome() {
+                Some(ReserveOutcome::Response(v)) => return Ok(v),
+                Some(ReserveOutcome::LiveHint) => return Err(live_hint_retry_error()),
+                _ => {}
+            }
         }
         // Only fall back to legacy v1 if an older host did not respond to v2 within 4 seconds.
         if allow_v1 && !fell_back_v1 && started.elapsed() >= Duration::from_secs(4) {
@@ -5634,7 +6528,16 @@ pub(crate) fn viewer_request_target(
                 &seal(&key, &env_bytes),
             )));
         }
-        if let Some((3, flags, body)) = c.read_packet()?
+        let packet = match c.read_packet() {
+            Ok(packet) => packet,
+            Err(e) => {
+                if is_primary && let Some(attempt) = &attempt {
+                    attempt.note_primary_failed(url);
+                }
+                return Err(e);
+            }
+        };
+        if let Some((3, flags, body)) = packet
             && let Some((pub_topic, p)) = mqtt_parse_publish(flags, &body)
         {
             if presence_topics.contains(&pub_topic) {
@@ -5645,16 +6548,33 @@ pub(crate) fn viewer_request_target(
                 // next attempt — with a fresh viewer id, still deduplicated
                 // across brokers — promptly gets the authenticated response.
                 // Renewals/duplicates return false, so no offer storm.
-                let prompt_retry = feed_presence_publish(
-                    &gate,
-                    &key,
-                    url,
-                    &pub_topic,
-                    &p,
-                    now_secs(),
-                    flags & 0x01 != 0,
-                );
+                let retained = flags & 0x01 != 0;
+                let prompt_retry = match attempt.as_deref() {
+                    Some(attempt) => feed_presence_publish_routed(
+                        &gate,
+                        &key,
+                        url,
+                        &pub_topic,
+                        &p,
+                        now_secs(),
+                        retained,
+                        PresenceRetryRoute::Consume(attempt),
+                    ),
+                    None => feed_presence_publish_routed(
+                        &gate,
+                        &key,
+                        url,
+                        &pub_topic,
+                        &p,
+                        now_secs(),
+                        retained,
+                        PresenceRetryRoute::None,
+                    ),
+                };
                 if prompt_retry {
+                    if let Some(attempt) = &attempt {
+                        attempt.set_outcome(ReserveOutcome::LiveHint);
+                    }
                     if let Some(c) = cancel {
                         c.store(true, Relaxed);
                     }
@@ -5680,11 +6600,276 @@ pub(crate) fn viewer_request_target(
                         .unwrap()
                         .note_response(url, vid, &notice, now_secs());
                 }
+                if let Some(attempt) = &attempt {
+                    attempt.set_outcome(ReserveOutcome::Response(v.clone()));
+                }
                 return Ok(v);
             }
         }
     }
-    Err(anyhow!("sem resposta do host"))
+    if is_primary && let Some(attempt) = &attempt {
+        attempt.note_primary_failed(url);
+    }
+    Err(host_response_timeout_error())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn viewer_request_reserve(
+    attempt: Arc<NegotiationAttempt>,
+    url: &str,
+    room: &str,
+    token: &str,
+    vid: &str,
+    ts: u64,
+    body: serde_json::Value,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    gate: Arc<Mutex<PresenceGate>>,
+    host_topic: Option<String>,
+    subscribe_presence: bool,
+    allow_v1: bool,
+) -> Result<serde_json::Value> {
+    let key = key_for(token);
+    let day = utc_day(ts);
+    let t_v2_h = host_topic.unwrap_or_else(|| topic_host_v2(token, day));
+    let t_v2_v = topic_viewer_v2(token, day, vid);
+    let t_v1_h = topic_host(room);
+    let t_v1_v = topic_viewer(room, vid);
+    let presence_topics: Vec<String> = if subscribe_presence {
+        vec![topic_presence(token)]
+    } else {
+        Vec::new()
+    };
+    let mut topics = vec![t_v2_v.clone()];
+    if allow_v1 {
+        topics.push(t_v1_v.clone());
+    }
+    topics.extend(presence_topics.iter().cloned());
+    let env = Envelope {
+        v: vid.to_string(),
+        ts,
+        body,
+    };
+    let env_bytes = serde_json::to_vec(&env)?;
+    let end = Instant::now() + timeout;
+    enum ReservePublish {
+        Continue,
+        Response(serde_json::Value),
+        LiveHint,
+    }
+    // One forwarding path for every publish received by the reserve: pre-offer
+    // presence is consumed/armed atomically (both drain and normal reads),
+    // pre-offer replies are discarded, and post-offer replies/Live hints act.
+    let handle_publish = |pub_topic: &str, payload: &[u8], retained: bool, sent: bool| {
+        if presence_topics.iter().any(|topic| topic == pub_topic) {
+            let route = if sent {
+                PresenceRetryRoute::None
+            } else {
+                PresenceRetryRoute::Arm(attempt.as_ref())
+            };
+            let prompt_retry = feed_presence_publish_routed(
+                &gate,
+                &key,
+                url,
+                pub_topic,
+                payload,
+                now_secs(),
+                retained,
+                route,
+            );
+            return if sent && prompt_retry {
+                ReservePublish::LiveHint
+            } else {
+                ReservePublish::Continue
+            };
+        }
+        if !sent {
+            return ReservePublish::Continue;
+        }
+        let plain = if pub_topic == t_v2_v {
+            open_aad(&key, t_v2_v.as_bytes(), payload)
+        } else if pub_topic == t_v1_v {
+            open(&key, payload)
+        } else {
+            None
+        };
+        if let Some(plain) = plain
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain)
+            && v.get("res").is_some()
+        {
+            if pub_topic == t_v2_v
+                && let Some(notice) = presence_notice_from_response(&v, vid)
+            {
+                gate.lock()
+                    .unwrap()
+                    .note_response(url, vid, &notice, now_secs());
+            }
+            return ReservePublish::Response(v);
+        }
+        ReservePublish::Continue
+    };
+    let mut conn: Option<Conn> = None;
+    let mut last_connect: Option<Instant> = None;
+    let mut last_ping: Option<Instant> = None;
+    let mut sent = false;
+    let mut offer_started: Option<Instant> = None;
+    let mut fell_back_v1 = false;
+    while Instant::now() < end {
+        if let Some(outcome) = attempt.outcome() {
+            match outcome {
+                ReserveOutcome::Response(v) => return Ok(v),
+                ReserveOutcome::LiveHint => return Err(live_hint_retry_error()),
+                ReserveOutcome::Failed => return Err(anyhow!("reserva indisponível")),
+            }
+        }
+        if cancel.is_some_and(|c| c.load(Relaxed)) {
+            bail!("cancelado");
+        }
+        if conn.is_none() && last_connect.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+        {
+            last_connect = Some(Instant::now());
+            // Subscribe as soon as the attempt starts so the reserve is ready
+            // before the 5 s trigger and can receive the host's encrypted
+            // presence (mirrored on all routes).
+            if let Ok(c) = Conn::open(url, &topics) {
+                conn = Some(c);
+                last_ping = None;
+                sent = false;
+                offer_started = None;
+                fell_back_v1 = false;
+            } else {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+        }
+        let mut drop_conn = false;
+        if let Some(c) = conn.as_mut() {
+            let activate = !sent && attempt.should_activate();
+            if !activate && !sent && last_ping.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                last_ping = Some(Instant::now());
+                if c.ws.send(Message::binary(vec![0xC0, 0x00])).is_err() {
+                    drop_conn = true;
+                }
+            }
+            if !drop_conn {
+                if activate {
+                    // Drain only frames already queued/received before
+                    // publishing: bounded so continuous pre-offer traffic can
+                    // neither starve the offer nor require a 250 ms idle read.
+                    let drain_deadline = Instant::now() + Duration::from_millis(50);
+                    loop {
+                        match c.read_packet_with_timeout(Duration::from_millis(5)) {
+                            Ok(Some((3, flags, body))) => {
+                                if let Some((pub_topic, p)) = mqtt_parse_publish(flags, &body) {
+                                    match handle_publish(&pub_topic, &p, flags & 0x01 != 0, sent) {
+                                        ReservePublish::Continue => {}
+                                        ReservePublish::Response(v) => {
+                                            attempt
+                                                .set_outcome(ReserveOutcome::Response(v.clone()));
+                                            return Ok(v);
+                                        }
+                                        ReservePublish::LiveHint => {
+                                            attempt.set_outcome(ReserveOutcome::LiveHint);
+                                            if let Some(c) = cancel {
+                                                c.store(true, Relaxed);
+                                            }
+                                            return Err(live_hint_retry_error());
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(_) => {
+                                drop_conn = true;
+                                break;
+                            }
+                        }
+                        if Instant::now() >= drain_deadline {
+                            break;
+                        }
+                    }
+                    if !drop_conn
+                        && !cancel.is_some_and(|c| c.load(Relaxed))
+                        && attempt.outcome().is_none()
+                    {
+                        if c.ws
+                            .send(Message::binary(mqtt_publish(
+                                &t_v2_h,
+                                &seal_aad(&key, t_v2_h.as_bytes(), &env_bytes),
+                            )))
+                            .is_err()
+                        {
+                            drop_conn = true;
+                        } else {
+                            sent = true;
+                            offer_started = Some(Instant::now());
+                        }
+                    }
+                } else {
+                    // Presence is consumed as soon as the subscription is
+                    // ready, including before the offer is published. A reply
+                    // read before the offer exists is drained without being
+                    // accepted.
+                    match c.read_packet() {
+                        Ok(Some((3, flags, body))) => {
+                            if let Some((pub_topic, p)) = mqtt_parse_publish(flags, &body) {
+                                match handle_publish(&pub_topic, &p, flags & 0x01 != 0, sent) {
+                                    ReservePublish::Continue => {}
+                                    ReservePublish::Response(v) => {
+                                        attempt.set_outcome(ReserveOutcome::Response(v.clone()));
+                                        return Ok(v);
+                                    }
+                                    ReservePublish::LiveHint => {
+                                        attempt.set_outcome(ReserveOutcome::LiveHint);
+                                        if let Some(c) = cancel {
+                                            c.store(true, Relaxed);
+                                        }
+                                        return Err(live_hint_retry_error());
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => {}
+                        Err(_) => drop_conn = true,
+                    }
+                }
+            }
+            if !drop_conn
+                && sent
+                && allow_v1
+                && !fell_back_v1
+                && offer_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+            {
+                fell_back_v1 = true;
+                let _ = c.ws.send(Message::binary(mqtt_publish(
+                    &t_v1_h,
+                    &seal(&key, &env_bytes),
+                )));
+            }
+        }
+        if drop_conn {
+            conn = None;
+            last_connect = None;
+            last_ping = None;
+            sent = false;
+            offer_started = None;
+            fell_back_v1 = false;
+        }
+        if conn.is_none() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    attempt.set_outcome(ReserveOutcome::Failed);
+    if sent && conn.is_some() {
+        Err(host_response_timeout_error())
+    } else if conn.is_some() {
+        Err(anyhow!("reserva não ativou: oferta não publicada"))
+    } else {
+        Err(anyhow!("reserva indisponível"))
+    }
 }
 
 /// Test helper / CLI: acts as a viewer — sends `body` and waits for the host's reply.
@@ -9537,6 +10722,10 @@ mod tests {
         gate.lock().unwrap().begin_attempt(attempt);
         Arc::new(ClientShared {
             brokers: Vec::new(),
+            reserve_index: None,
+            primary_count: 0,
+            reserve_active: AtomicBool::new(false),
+            auth_reply_seq: AtomicU64::new(0),
             room: Room {
                 id: "sala-prazo-deterministico".into(),
                 token: "token-prazo-deterministico".into(),
@@ -9940,5 +11129,1800 @@ mod tests {
         drop(client_e);
         drop(client_a);
         drop(relay2);
+    }
+
+    fn wait_until(what: &str, timeout: Duration, mut pred: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !pred() {
+            assert!(
+                Instant::now() < deadline,
+                "tempo esgotado aguardando {what}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn synthetic_answer_handler() -> Handler {
+        Arc::new(|_body: &str| {
+            (
+                200,
+                serde_json::json!({
+                    "answer": { "type": "answer", "sdp": "resposta-sintetica" }
+                })
+                .to_string(),
+            )
+        })
+    }
+
+    fn reserve_test_plan(primaries: Vec<String>, reserve: &str) -> BrokerPlan {
+        BrokerPlan {
+            primaries,
+            reserve: Some(reserve.to_string()),
+        }
+    }
+
+    fn reserve_test_gate(plan: &BrokerPlan) -> Arc<Mutex<PresenceGate>> {
+        let mut gate = PresenceGate::new();
+        gate.set_test_plan(plan.clone());
+        Arc::new(Mutex::new(gate))
+    }
+
+    #[test]
+    fn reserve_negotiates_when_all_primaries_are_unavailable() {
+        use simulated_broker::SimulatedBroker;
+        // Primários rejeitando o handshake WebSocket: indisponíveis sem
+        // depender da internet nem de portas efêmeras soltas.
+        let p1 = SimulatedBroker::start_rejecting();
+        let p2 = SimulatedBroker::start_rejecting();
+        let p3 = SimulatedBroker::start_rejecting();
+        let reserve = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-reserva-fora".into(),
+            token: "token-reserva-fora".into(),
+        };
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve.url());
+        let host = Relay::start_with_test_plan(plan.clone(), &room, synthetic_answer_handler())
+            .expect("host com plano de reserva");
+        wait_until("host conectar à reserva", Duration::from_secs(3), || {
+            host.connected.lock().unwrap()[3]
+        });
+        let gate = reserve_test_gate(&plan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let target = None;
+        let started = Instant::now();
+        let (answer, returned_gate) = crate::viewer::signal(
+            &crate::viewer::Link::Internet {
+                room: room.id.clone(),
+                token: room.token.clone(),
+            },
+            serde_json::json!({ "sdp": "oferta-so-reserva" }),
+            &plan.primaries,
+            Some(gate),
+            &stop,
+            &target,
+        )
+        .expect("negociação pela reserva com primários indisponíveis");
+        assert_eq!(answer["answer"]["type"], "answer");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "ativação imediata com os três primários falhando: {:?}",
+            started.elapsed()
+        );
+        let day = utc_day(now_secs());
+        let host_topic = topic_host_v2(&room.token, day);
+        wait_until("oferta gravada na reserva", Duration::from_secs(2), || {
+            reserve.recorded().iter().any(|p| p.topic == host_topic)
+        });
+        assert!(
+            returned_gate.is_some(),
+            "gate de presença devolvido pelo caminho Internet"
+        );
+        assert_eq!(
+            returned_gate.unwrap().lock().unwrap().decision(now_secs()),
+            RoomDecision::Live,
+            "resposta autenticada pela reserva confirma presença"
+        );
+        drop(host);
+    }
+
+    #[test]
+    fn reserve_waits_five_seconds_of_mute_primaries_then_negotiates() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start();
+        let p3 = SimulatedBroker::start();
+        let reserve = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-reserva-mudo".into(),
+            token: "token-reserva-mudo".into(),
+        };
+        // Host só na reserva: os primários aceitam conexão mas ficam mudos
+        // (nenhum responde oferta).
+        let host = Relay::start(
+            RelayConfig {
+                brokers: vec![reserve.url()],
+            },
+            &room,
+            synthetic_answer_handler(),
+        )
+        .expect("host só na reserva");
+        wait_until("host na reserva", Duration::from_secs(3), || {
+            host.connected.lock().unwrap()[0]
+        });
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve.url());
+        let gate = reserve_test_gate(&plan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let target = None;
+        let started = Instant::now();
+        let (answer, _) = crate::viewer::signal(
+            &crate::viewer::Link::Internet {
+                room: room.id.clone(),
+                token: room.token.clone(),
+            },
+            serde_json::json!({ "sdp": "oferta-apos-cinco" }),
+            &plan.primaries,
+            Some(gate),
+            &stop,
+            &target,
+        )
+        .expect("negociação pela reserva após 5 s mudos");
+        let elapsed = started.elapsed();
+        assert_eq!(answer["answer"]["type"], "answer");
+        assert!(
+            elapsed >= RESERVE_AFTER - Duration::from_millis(250),
+            "reserva não pode ser acionada antes de 5 s: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "reserva deve entrar logo após 5 s: {elapsed:?}"
+        );
+        let day = utc_day(now_secs());
+        let host_topic = topic_host_v2(&room.token, day);
+        assert!(
+            p1.recorded().iter().any(|p| p.topic == host_topic),
+            "oferta foi enviada também ao primário mudo (conectado)"
+        );
+        wait_until("oferta na reserva", Duration::from_secs(1), || {
+            reserve.recorded().iter().any(|p| p.topic == host_topic)
+        });
+        drop(host);
+    }
+
+    #[test]
+    fn invalid_primary_reply_does_not_cancel_reserve_trigger() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start();
+        let p3 = SimulatedBroker::start();
+        let reserve = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-resposta-invalida".into(),
+            token: "token-resposta-invalida".into(),
+        };
+        let host = Relay::start(
+            RelayConfig {
+                brokers: vec![reserve.url()],
+            },
+            &room,
+            synthetic_answer_handler(),
+        )
+        .expect("host só na reserva");
+        wait_until("host na reserva", Duration::from_secs(3), || {
+            host.connected.lock().unwrap()[0]
+        });
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve.url());
+        let gate = reserve_test_gate(&plan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let (brokers_thread, room_thread, token_thread, gate_thread, stop_thread) = (
+            plan.primaries.clone(),
+            room.id.clone(),
+            room.token.clone(),
+            gate,
+            stop.clone(),
+        );
+        std::thread::spawn(move || {
+            let target = None;
+            let res = crate::viewer::signal(
+                &crate::viewer::Link::Internet {
+                    room: room_thread,
+                    token: token_thread,
+                },
+                serde_json::json!({ "sdp": "oferta-resposta-invalida" }),
+                &brokers_thread,
+                Some(gate_thread),
+                &stop_thread,
+                &target,
+            );
+            let _ = tx.send(res);
+        });
+        let day = utc_day(now_secs());
+        let host_topic = topic_host_v2(&room.token, day);
+        wait_until("oferta no primário", Duration::from_secs(2), || {
+            p1.recorded().iter().any(|p| p.topic == host_topic)
+        });
+        let offer_payload = p1
+            .recorded()
+            .into_iter()
+            .find(|p| p.topic == host_topic)
+            .expect("oferta gravada")
+            .payload;
+        let key = key_for(&room.token);
+        let plain = open_aad(&key, host_topic.as_bytes(), &offer_payload)
+            .expect("oferta cifrada abre com AAD do tópico");
+        let env: Envelope = serde_json::from_slice(&plain).expect("envelope da oferta");
+        let reply_topic = topic_viewer_v2(&room.token, utc_day(env.ts), &env.v);
+        p1.publish(&reply_topic, b"resposta-invalida-nao-cifrada", false);
+        let started = Instant::now();
+        let (answer, _) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("resultado da negociação")
+            .expect("reserva ainda negocia após resposta inválida");
+        assert_eq!(answer["answer"]["type"], "answer");
+        assert!(
+            started.elapsed() >= RESERVE_AFTER - Duration::from_millis(500),
+            "resposta inválida não antecipa nem cancela o gatilho: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            reserve.recorded().iter().any(|p| p.topic == host_topic),
+            "reserva recebeu a oferta após o gatilho"
+        );
+        drop(host);
+    }
+
+    #[test]
+    fn returning_primary_does_not_reset_activated_reserve_state() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start_rejecting();
+        let p2 = SimulatedBroker::start_rejecting();
+        let p3 = SimulatedBroker::start_rejecting();
+        let reserve = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-primario-volta".into(),
+            token: "token-primario-volta".into(),
+        };
+        let owner_key = new_signing_key();
+        let owner_pub = pubkey_hex(&owner_key);
+        let host = Relay::start_with_presence_admission(
+            RelayConfig {
+                brokers: vec![reserve.url()],
+            },
+            &room,
+            PresenceKind::Online,
+            OwnerAdmissionConfig {
+                signer: Some(owner_key),
+                seeded: Vec::new(),
+                blocked_until: 0,
+                persist: None,
+                ttl_secs: 90,
+                clock_margin_secs: 120,
+            },
+        )
+        .expect("host só na reserva");
+        wait_until("host na reserva", Duration::from_secs(3), || {
+            host.connected.lock().unwrap()[0]
+        });
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve.url());
+        let identity_key = Arc::new(new_signing_key());
+        let client = TransmitterClient::start_with_test_plan(
+            TransmitterClientConfig {
+                brokers: plan.primaries.clone(),
+                room: room.clone(),
+                owner_pubhex: owner_pub,
+                identity_key,
+                sources: vec![TransmitterSource::Screen],
+                on_granted: Arc::new(|| {}),
+                on_lost: Arc::new(|| {}),
+                request_retry: Duration::from_millis(200),
+            },
+            plan,
+        );
+        wait_transmitter(
+            &client,
+            Duration::from_secs(5),
+            "concessão pela reserva",
+            |s| matches!(s, TransmitterState::Granted(_)),
+        );
+        assert!(
+            client.shared.reserve_active.load(Relaxed),
+            "todos os primários falharam: reserva ativada"
+        );
+        // O primário volta a aceitar conexões: o cliente reconecta nele, mas
+        // o estado já ativado da reserva não é reiniciado.
+        p1.set_reject(false);
+        wait_until("retorno do primário", Duration::from_secs(5), || {
+            p1.connect_count() > 0
+        });
+        assert!(
+            client.shared.reserve_active.load(Relaxed),
+            "primário voltando não desativa a reserva"
+        );
+        assert!(
+            matches!(client.state(), TransmitterState::Granted(_)),
+            "concessão obtida pela reserva permanece ativa"
+        );
+        drop(client);
+        drop(host);
+    }
+
+    #[test]
+    fn same_presence_notice_across_primary_and_reserve_is_deduplicated() {
+        let token = "token-sintetico-dedup-reserva";
+        let key = key_for(token);
+        let topic = topic_presence(token);
+        let gate = Arc::new(Mutex::new(PresenceGate::new()));
+        gate.lock().unwrap().begin_attempt("attempt-1");
+        let live = PresenceNotice {
+            instance: "instancia-reserva".into(),
+            connection: 1,
+            revision: 1,
+            kind: PresenceKind::Live,
+            expires_at: NOW + 60,
+        };
+        let payload = seal_presence_notice(&key, &topic, &live, false);
+        assert!(
+            feed_presence_publish(&gate, &key, BROKER_A, &topic, &payload, NOW, false),
+            "primeira rota instala a dica Live e interrompe a oferta corrente"
+        );
+        assert!(
+            !feed_presence_publish(
+                &gate,
+                &key,
+                RESERVE_BROKER,
+                &topic,
+                &payload,
+                NOW + 1,
+                false,
+            ),
+            "mesmo aviso pela reserva não dispara segunda transição"
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(NOW + 1),
+            RoomDecision::Attempt,
+            "dica única orienta Attempt sem duplicar estado"
+        );
+    }
+
+    #[test]
+    fn custom_broker_list_never_gains_the_reserve() {
+        use simulated_broker::SimulatedBroker;
+        assert!(uses_default_brokers(
+            &DEFAULT_BROKERS
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        ));
+        assert!(!uses_default_brokers(&[DEFAULT_BROKERS[0].to_string()]));
+        assert!(!uses_default_brokers(&[DEFAULT_BROKERS[1].to_string()]));
+        // Lista editada que usa literalmente a URL da reserva continua
+        // literal: é primária, não ganha uma segunda cópia nem espera 5 s.
+        let explicit_reserve = vec![RESERVE_BROKER.to_string()];
+        let explicit_plan = BrokerPlan::from_configured(&explicit_reserve);
+        assert!(explicit_plan.reserve.is_none());
+        assert_eq!(explicit_plan.routes(), explicit_reserve);
+        assert!(explicit_plan.is_primary(RESERVE_BROKER));
+        assert!(!explicit_plan.is_implicit_reserve(RESERVE_BROKER));
+        let mut explicit_gate = PresenceGate::new();
+        let explicit_routes =
+            explicit_gate.begin_attempt_for_brokers("attempt-custom-reserve", &explicit_reserve);
+        assert_eq!(explicit_routes, explicit_reserve);
+        let attempt = explicit_gate.negotiation().expect("tentativa criada");
+        assert!(attempt.plan().is_primary(RESERVE_BROKER));
+        assert!(!attempt.plan().is_implicit_reserve(RESERVE_BROKER));
+        // Lista editada com a reserva no meio também permanece literal.
+        let custom = SimulatedBroker::start();
+        let custom_list = vec![custom.url(), RESERVE_BROKER.to_string()];
+        let plan = BrokerPlan::from_configured(&custom_list);
+        assert!(plan.reserve.is_none(), "lista editada não ganha reserva");
+        assert_eq!(plan.routes(), custom_list);
+        let mut gate = PresenceGate::new();
+        assert_eq!(
+            gate.begin_attempt_for_brokers("attempt-custom", &custom_list),
+            custom_list
+        );
+        let custom_list = vec![custom.url()];
+        let plan = BrokerPlan::from_configured(&custom_list);
+        assert_eq!(plan.routes(), custom_list);
+        let room = Room {
+            id: "sala-custom".into(),
+            token: "token-custom".into(),
+        };
+        let host = Relay::start(
+            RelayConfig {
+                brokers: custom_list.clone(),
+            },
+            &room,
+            synthetic_answer_handler(),
+        )
+        .expect("host custom");
+        wait_until("host custom", Duration::from_secs(3), || {
+            host.connected.lock().unwrap()[0]
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let target = None;
+        let (answer, _) = crate::viewer::signal(
+            &crate::viewer::Link::Internet {
+                room: room.id.clone(),
+                token: room.token.clone(),
+            },
+            serde_json::json!({ "sdp": "oferta-custom" }),
+            &custom_list,
+            None,
+            &stop,
+            &target,
+        )
+        .expect("negociação na lista custom");
+        assert_eq!(answer["answer"]["type"], "answer");
+        assert_eq!(
+            custom.connect_count(),
+            2,
+            "apenas host e espectador no broker custom; nenhum quarto broker"
+        );
+        drop(host);
+    }
+
+    #[test]
+    fn duplicate_offer_during_processing_gets_same_response_on_both_routes() {
+        let token = "token-oferta-em-processamento";
+        let key = key_for(token);
+        let vid = "vid-duplicado";
+        let topic = topic_viewer_v2(token, utc_day(1_000), vid);
+        let presence = PresenceHandle::new("instancia-host".into(), PresenceKind::Live);
+        let (tx1, rx1) = channel();
+        let (tx2, rx2) = channel();
+        let target = |route, tx| HostOfferTarget {
+            route,
+            reply_topic: topic.clone(),
+            key,
+            is_v2: true,
+            vid: vid.into(),
+            presence: presence.clone(),
+            tx,
+        };
+        let mut book = HostOfferBook::default();
+        assert!(matches!(
+            book.accept("vid:ts", target((0, 7), tx1)),
+            HostOfferAccept::Run
+        ));
+        assert!(matches!(
+            book.accept("vid:ts", target((1, 9), tx2)),
+            HostOfferAccept::Waiting
+        ));
+        let body = serde_json::json!({
+            "answer": { "type": "answer", "sdp": "mesma-resposta" }
+        })
+        .to_string();
+        let (result, targets) = book
+            .complete("vid:ts", (200, body, 1_234))
+            .expect("resposta concluída para as duas rotas");
+        assert_eq!(targets.len(), 2);
+        for waiter in &targets {
+            send_host_response(waiter, result.0, &result.1, result.2);
+        }
+        let (topic1, payload1) = rx1.try_recv().expect("resposta na rota primária");
+        let (topic2, payload2) = rx2.try_recv().expect("resposta na rota reserva");
+        assert_eq!(topic1, topic);
+        assert_eq!(topic2, topic);
+        let plain1 = open_aad(&key, topic1.as_bytes(), &payload1).expect("AAD rota 1");
+        let plain2 = open_aad(&key, topic2.as_bytes(), &payload2).expect("AAD rota 2");
+        let value1: serde_json::Value = serde_json::from_slice(&plain1).unwrap();
+        let value2: serde_json::Value = serde_json::from_slice(&plain2).unwrap();
+        assert_eq!(value1["res"]["answer"]["sdp"], "mesma-resposta");
+        assert_eq!(value1["res"], value2["res"]);
+        assert_eq!(value1["ts"], 1_234);
+        assert_eq!(value2["ts"], 1_234);
+        assert_eq!(value1["presence"]["c"], 7, "presença da rota primária");
+        assert_eq!(value2["presence"]["c"], 9, "presença da rota reserva");
+        // Nova conexão da mesma rota após conclusão recebe a resposta
+        // guardada sem reexecutar o handler.
+        let (tx3, rx3) = channel();
+        let accept = book.accept("vid:ts", target((0, 8), tx3));
+        let HostOfferAccept::Reply(waiter, stored) = accept else {
+            panic!("rota reconectada deveria receber a resposta guardada");
+        };
+        assert_eq!(stored, result);
+        send_host_response(&waiter, stored.0, &stored.1, stored.2);
+        let (topic3, payload3) = rx3.try_recv().expect("resposta na reconexão");
+        let plain3 = open_aad(&key, topic3.as_bytes(), &payload3).expect("AAD rota 3");
+        let value3: serde_json::Value = serde_json::from_slice(&plain3).unwrap();
+        assert_eq!(value3["res"], value1["res"]);
+        assert_eq!(value3["presence"]["c"], 8);
+    }
+
+    #[test]
+    fn reordered_default_list_does_not_gain_reserve() {
+        let mut reordered: Vec<String> = DEFAULT_BROKERS
+            .iter()
+            .map(|broker| broker.to_string())
+            .collect();
+        reordered.swap(0, 1);
+        let plan = BrokerPlan::from_configured(&reordered);
+        assert!(plan.reserve.is_none(), "ordem alterada não é o padrão");
+        assert_eq!(plan.routes(), reordered);
+        for url in &reordered {
+            assert!(plan.is_primary(url));
+            assert!(!plan.is_implicit_reserve(url));
+        }
+        let mut gate = PresenceGate::new();
+        let routes = gate.begin_attempt_for_brokers("attempt-reordered", &reordered);
+        assert_eq!(routes, reordered);
+        assert!(
+            !routes.iter().any(|url| url == RESERVE_BROKER),
+            "reordenar os padrões não acrescenta a reserva"
+        );
+    }
+
+    #[test]
+    fn primary_lost_reply_reserve_answers_same_sdp_with_single_handler_run() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start_rejecting();
+        let p3 = SimulatedBroker::start_rejecting();
+        let reserve = SimulatedBroker::start();
+        // Respostas publicadas pelo host para /v/ morrem neste broker: a
+        // oferta primária chega ao host, o retorno não chega ao espectador.
+        p1.set_drop_replies(true);
+        let room = Room {
+            id: "sala-retorno-perdido".into(),
+            token: "token-retorno-perdido".into(),
+        };
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve.url());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler_calls = calls.clone();
+        let handler: Handler = Arc::new(move |_body: &str| {
+            handler_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (
+                200,
+                serde_json::json!({
+                    "answer": { "type": "answer", "sdp": "resposta-unica-handler" }
+                })
+                .to_string(),
+            )
+        });
+        let host = Relay::start_with_test_plan(plan.clone(), &room, handler)
+            .expect("host com primário e reserva");
+        wait_until(
+            "host no primário e na reserva",
+            Duration::from_secs(4),
+            || {
+                let connected = host.connected.lock().unwrap();
+                connected[0] && connected[3]
+            },
+        );
+        let gate = reserve_test_gate(&plan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let target = None;
+        let started = Instant::now();
+        let (answer, _) = crate::viewer::signal(
+            &crate::viewer::Link::Internet {
+                room: room.id.clone(),
+                token: room.token.clone(),
+            },
+            serde_json::json!({ "sdp": "oferta-retorno-perdido" }),
+            &plan.primaries,
+            Some(gate),
+            &stop,
+            &target,
+        )
+        .expect("resposta pela reserva após retorno perdido do primário");
+        assert_eq!(answer["answer"]["type"], "answer");
+        assert_eq!(answer["answer"]["sdp"], "resposta-unica-handler");
+        assert!(
+            started.elapsed() >= RESERVE_AFTER - Duration::from_millis(500),
+            "reserva só responde após o gatilho: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "handler executou uma única vez para a oferta repetida"
+        );
+        assert!(
+            p1.recorded().iter().any(|p| p.topic.contains("/v/")),
+            "primário recebeu a resposta do host, depois descartada"
+        );
+        wait_until("resposta na reserva", Duration::from_secs(2), || {
+            reserve.recorded().iter().any(|p| p.topic.contains("/v/"))
+        });
+        drop(host);
+    }
+
+    fn silent_tcp_broker() -> (String, Arc<AtomicBool>, JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind silent broker");
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut held = Vec::new();
+            while !thread_stop.load(Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        held.push(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+        (format!("ws://127.0.0.1:{port}/mqtt"), stop, handle)
+    }
+
+    #[test]
+    fn slow_primary_open_does_not_block_reserve_admission_or_grant() {
+        use simulated_broker::SimulatedBroker;
+        let (slow1, stop1, thread1) = silent_tcp_broker();
+        let (slow2, stop2, thread2) = silent_tcp_broker();
+        let (slow3, stop3, thread3) = silent_tcp_broker();
+        let reserve = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-abertura-lenta".into(),
+            token: "token-abertura-lenta".into(),
+        };
+        let owner_key = new_signing_key();
+        let owner_pub = pubkey_hex(&owner_key);
+        let host = Relay::start_with_presence_admission(
+            RelayConfig {
+                brokers: vec![reserve.url()],
+            },
+            &room,
+            PresenceKind::Online,
+            OwnerAdmissionConfig {
+                signer: Some(owner_key),
+                seeded: Vec::new(),
+                blocked_until: 0,
+                persist: None,
+                ttl_secs: 90,
+                clock_margin_secs: 120,
+            },
+        )
+        .expect("host só na reserva");
+        wait_until("host na reserva", Duration::from_secs(3), || {
+            host.connected.lock().unwrap()[0]
+        });
+        let plan = reserve_test_plan(vec![slow1, slow2, slow3], &reserve.url());
+        let identity_key = Arc::new(new_signing_key());
+        let identity = pubkey_hex(&identity_key);
+        let granted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let granted_calls = granted.clone();
+        let started = Instant::now();
+        let client = TransmitterClient::start_with_test_plan(
+            TransmitterClientConfig {
+                brokers: plan.primaries.clone(),
+                room: room.clone(),
+                owner_pubhex: owner_pub,
+                identity_key,
+                sources: vec![TransmitterSource::Screen],
+                on_granted: Arc::new(move || {
+                    granted_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }),
+                on_lost: Arc::new(|| {}),
+                request_retry: Duration::from_millis(200),
+            },
+            plan,
+        );
+        // A reserva fica pronta e anuncia presença cifrada logo, mesmo com
+        // os três primários presos na abertura (Conn::open bloqueante).
+        let presence_topic = topic_transmitter_presence(&room.token, &identity);
+        wait_until(
+            "presença do transmissor na reserva",
+            Duration::from_secs(2),
+            || reserve.retained(&presence_topic).is_some(),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "presença na reserva não espera os primários: {:?}",
+            started.elapsed()
+        );
+        let day = utc_day(now_secs());
+        let host_topic = topic_host_v2(&room.token, day);
+        wait_until(
+            "pedido de admissão na reserva",
+            Duration::from_secs(7),
+            || reserve.recorded().iter().any(|p| p.topic == host_topic),
+        );
+        let request_at = started.elapsed();
+        assert!(
+            request_at >= RESERVE_AFTER - Duration::from_millis(500),
+            "oferta implícita só depois do gatilho: {request_at:?}"
+        );
+        wait_transmitter(
+            &client,
+            Duration::from_secs(4),
+            "concessão válida pela reserva com primários lentos",
+            |s| matches!(s, TransmitterState::Granted(_)),
+        );
+        assert!(client.shared.reserve_active.load(Relaxed));
+        assert_eq!(
+            granted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "grant aplicado uma vez"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "abertura lenta dos primários não atrasa a reserva: {:?}",
+            started.elapsed()
+        );
+        drop(client);
+        drop(host);
+        stop1.store(true, Relaxed);
+        stop2.store(true, Relaxed);
+        stop3.store(true, Relaxed);
+        let _ = thread1.join();
+        let _ = thread2.join();
+        let _ = thread3.join();
+    }
+
+    #[test]
+    fn reserve_mirrors_encrypted_presence_and_signaling() {
+        use simulated_broker::SimulatedBroker;
+        let primary = [
+            SimulatedBroker::start_rejecting(),
+            SimulatedBroker::start_rejecting(),
+            SimulatedBroker::start_rejecting(),
+        ];
+        let reserve = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-cifrada-reserva".into(),
+            token: "token-cifrado-reserva".into(),
+        };
+        let plan = reserve_test_plan(
+            primary.iter().map(SimulatedBroker::url).collect(),
+            &reserve.url(),
+        );
+        let host = Relay::start_with_test_plan(plan.clone(), &room, synthetic_answer_handler())
+            .expect("host com reserva");
+        wait_until("host conectar à reserva", Duration::from_secs(4), || {
+            host.connected.lock().unwrap()[3]
+        });
+        let presence_topic = topic_presence(&room.token);
+        wait_until(
+            "presença retida na reserva",
+            Duration::from_secs(3),
+            || reserve.retained(&presence_topic).is_some(),
+        );
+        let presence_payload = reserve.retained(&presence_topic).unwrap();
+        let (notice, _, _) = simulated_broker::presence_notice_for(&room.token, &presence_payload)
+            .expect("presença na reserva decifra com a chave da sala");
+        assert_eq!(notice.kind, PresenceKind::Live);
+        let raw_presence = String::from_utf8_lossy(&presence_payload);
+        assert!(!raw_presence.contains(&room.token));
+        assert!(!raw_presence.contains(&room.id));
+        assert!(!raw_presence.contains("live"));
+        let wills = reserve.registered_wills();
+        let will = wills
+            .iter()
+            .find(|(topic, _, _)| topic == &presence_topic)
+            .expect("LWT na reserva usa tópico de presença");
+        assert!(
+            simulated_broker::presence_notice_for(&room.token, &will.1).is_some(),
+            "LWT também é presença cifrada"
+        );
+        let gate = reserve_test_gate(&plan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let target = None;
+        let (answer, returned_gate) = crate::viewer::signal(
+            &crate::viewer::Link::Internet {
+                room: room.id.clone(),
+                token: room.token.clone(),
+            },
+            serde_json::json!({ "sdp": "oferta-cifrada-sintetica" }),
+            &plan.primaries,
+            Some(gate),
+            &stop,
+            &target,
+        )
+        .expect("negociação cifrada");
+        assert_eq!(answer["answer"]["type"], "answer");
+        let day = utc_day(now_secs());
+        let host_topic = topic_host_v2(&room.token, day);
+        wait_until("oferta cifrada na reserva", Duration::from_secs(2), || {
+            reserve.recorded().iter().any(|p| p.topic == host_topic)
+        });
+        let key = key_for(&room.token);
+        let offer_payload = reserve
+            .recorded()
+            .into_iter()
+            .find(|p| p.topic == host_topic)
+            .expect("oferta na reserva")
+            .payload;
+        let plain_offer = open_aad(&key, host_topic.as_bytes(), &offer_payload)
+            .expect("oferta da reserva decifra com AAD do tópico");
+        let env: Envelope = serde_json::from_slice(&plain_offer).expect("envelope");
+        assert_eq!(env.body["sdp"], "oferta-cifrada-sintetica");
+        assert!(!String::from_utf8_lossy(&offer_payload).contains("oferta-cifrada-sintetica"));
+        let reply_topic = topic_viewer_v2(&room.token, utc_day(env.ts), &env.v);
+        let reply = reserve
+            .recorded()
+            .into_iter()
+            .find(|p| p.topic == reply_topic)
+            .expect("resposta cifrada publicada na reserva");
+        let plain_reply = open_aad(&key, reply_topic.as_bytes(), &reply.payload)
+            .expect("resposta cifrada decifra com AAD do tópico do espectador");
+        let reply_json: serde_json::Value =
+            serde_json::from_slice(&plain_reply).expect("JSON da resposta");
+        assert_eq!(reply_json["res"]["answer"]["type"], "answer");
+        assert!(!String::from_utf8_lossy(&reply.payload).contains("resposta-sintetica"));
+        assert_eq!(
+            returned_gate.unwrap().lock().unwrap().decision(now_secs()),
+            RoomDecision::Live,
+            "resposta autenticada confirma presença Live (AAD/notificação)"
+        );
+        drop(host);
+    }
+
+    #[test]
+    fn reserve_connected_first_does_not_delay_healthy_primary_admission() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start_rejecting();
+        let p3 = SimulatedBroker::start_rejecting();
+        let reserve = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-reserva-antes".into(),
+            token: "token-reserva-antes".into(),
+        };
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve.url());
+        let host = Relay::start_with_test_plan(plan.clone(), &room, synthetic_answer_handler())
+            .expect("host com reserva");
+        wait_until(
+            "host no primário e na reserva",
+            Duration::from_secs(4),
+            || {
+                let connected = host.connected.lock().unwrap();
+                connected[0] && connected[3]
+            },
+        );
+        let (_, owner_pub) = parse_join_link(&host.invite_link(&room)).expect("âncora do dono");
+        // Segura o handshake do primário saudável: só a reserva fica
+        // conectada primeiro. O primário é liberado logo em seguida.
+        p1.set_hold_handshake(true);
+        let identity_key = Arc::new(new_signing_key());
+        let identity = pubkey_hex(&identity_key);
+        let client = TransmitterClient::start_with_test_plan(
+            TransmitterClientConfig {
+                brokers: plan.primaries.clone(),
+                room: room.clone(),
+                owner_pubhex: owner_pub,
+                identity_key,
+                sources: vec![TransmitterSource::Screen],
+                on_granted: Arc::new(|| {}),
+                on_lost: Arc::new(|| {}),
+                request_retry: Duration::from_secs(5),
+            },
+            plan.clone(),
+        );
+        let presence_topic = topic_transmitter_presence(&room.token, &identity);
+        wait_until(
+            "presença do transmissor na reserva conectada primeiro",
+            Duration::from_secs(3),
+            || reserve.retained(&presence_topic).is_some(),
+        );
+        assert!(
+            p1.connect_count() == 1,
+            "o cliente ainda não conectou no primário segurado"
+        );
+        let released_at = Instant::now();
+        p1.set_hold_handshake(false);
+        wait_transmitter(
+            &client,
+            Duration::from_secs(2),
+            "concessão imediata no primário recuperado",
+            |s| matches!(s, TransmitterState::Granted(_)),
+        );
+        assert!(
+            released_at.elapsed() < Duration::from_secs(2),
+            "primeira tentativa não espera o retry de 5 s: {:?}",
+            released_at.elapsed()
+        );
+        assert!(
+            !client.shared.reserve_active.load(Relaxed),
+            "resposta autenticada pontual mantém a reserva inativa"
+        );
+        let host_topic = topic_host_v2(&room.token, utc_day(now_secs()));
+        assert!(
+            !reserve.recorded().iter().any(|p| p.topic == host_topic),
+            "reserva inativa não recebeu a admissão"
+        );
+        drop(client);
+        drop(host);
+    }
+
+    #[test]
+    fn recovered_primary_then_claim_rotation_keeps_reserve_inactive() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start();
+        let p3 = SimulatedBroker::start();
+        let reserve = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-primario-recuperado".into(),
+            token: "token-primario-recuperado".into(),
+        };
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve.url());
+        let host = Relay::start_with_test_plan(plan.clone(), &room, synthetic_answer_handler())
+            .expect("host com reserva");
+        wait_until("host nas quatro rotas", Duration::from_secs(4), || {
+            host.connected.lock().unwrap().iter().all(|c| *c)
+        });
+        let (_, owner_pub) = parse_join_link(&host.invite_link(&room)).expect("âncora do dono");
+        let identity_key = Arc::new(new_signing_key());
+        let identity = pubkey_hex(&identity_key);
+        let client = TransmitterClient::start_with_test_plan(
+            TransmitterClientConfig {
+                brokers: plan.primaries.clone(),
+                room: room.clone(),
+                owner_pubhex: owner_pub,
+                identity_key,
+                sources: vec![TransmitterSource::Screen],
+                on_granted: Arc::new(|| {}),
+                on_lost: Arc::new(|| {}),
+                request_retry: Duration::from_millis(200),
+            },
+            plan.clone(),
+        );
+        wait_transmitter(&client, Duration::from_secs(5), "concessão inicial", |s| {
+            matches!(s, TransmitterState::Granted(_))
+        });
+        let presence_topic = topic_transmitter_presence(&room.token, &identity);
+        for broker in [&p1, &p2, &p3, &reserve] {
+            wait_until(
+                "presença do transmissor em todas as rotas",
+                Duration::from_secs(4),
+                || broker.retained(&presence_topic).is_some(),
+            );
+        }
+        // Falha de conectividade transitória no primário, seguida de
+        // reconexão bem-sucedida (limpa a evidência histórica).
+        let recorded_before = p1.recorded().len();
+        p1.drop_clients();
+        wait_until(
+            "primário reconectado pelo transmissor",
+            Duration::from_secs(5),
+            || {
+                p1.recorded()
+                    .iter()
+                    .skip(recorded_before)
+                    .any(|p| p.topic == presence_topic)
+            },
+        );
+        wait_until(
+            "host reconectado no primário",
+            Duration::from_secs(4),
+            || host.connected.lock().unwrap()[0],
+        );
+        // Os outros dois primários ficam fora; o primário recuperado segue
+        // conectado, então a reserva não pode ativar.
+        for broker in [&p2, &p3] {
+            broker.set_reject(true);
+            broker.drop_clients();
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(
+            !client.shared.reserve_active.load(Relaxed),
+            "reserva ainda inativa com o primário recuperado conectado"
+        );
+        let (attempt_before, grant_before) = match client.state() {
+            TransmitterState::Granted(g) => (g.attempt.clone(), g),
+            other => panic!("esperava concessão antes da rotação, obtido: {other:?}"),
+        };
+        let authority = host.admission().expect("autoridade do dono");
+        assert!(
+            authority.release_grant(&grant_before, TransmitterSource::Screen, now_secs()),
+            "concessão anterior encerrada antes da rotação"
+        );
+        // A rotação de claim (mesmo caminho da rotação de dia) fecha a
+        // conexão planejadamente e não pode contar como falha de primário.
+        client.retry();
+        wait_transmitter(
+            &client,
+            Duration::from_secs(5),
+            "nova concessão após rotação de claim",
+            |s| matches!(s, TransmitterState::Granted(g) if g.attempt != attempt_before),
+        );
+        assert!(
+            !client.shared.reserve_active.load(Relaxed),
+            "rotação de claim/dia não ativa a reserva"
+        );
+        drop(client);
+        drop(host);
+    }
+
+    #[test]
+    fn route_rotation_clears_connectivity_failure_for_claim_and_day() {
+        use simulated_broker::SimulatedBroker;
+        let sim = SimulatedBroker::start();
+        let url = sim.url();
+        // Reconexão bem-sucedida limpa a evidência histórica de falha.
+        let mut broker = ClientBroker {
+            url: url.clone(),
+            is_reserve: false,
+            failed_once: true,
+            conn: None,
+            opening: None,
+            claim_used: String::new(),
+            day_used: 0,
+            last_ping: Instant::now(),
+            next_try: Instant::now(),
+        };
+        assert!(broker.unavailable());
+        let conn = Conn::open(&url, &[]).expect("conexão sintética");
+        broker.mark_connected(conn, "claim-a", 10);
+        assert!(!broker.unavailable(), "reconexão limpa failed_once");
+        // Rotação de claim não classifica falha e limpa evidência antiga.
+        broker.failed_once = true;
+        broker.rotate_if_stale("claim-b", 10);
+        assert!(broker.conn.is_none());
+        assert!(!broker.failed_once && !broker.unavailable());
+        // Rotação de dia pelo mesmo caminho.
+        let conn = Conn::open(&url, &[]).expect("conexão sintética");
+        broker.mark_connected(conn, "claim-b", 10);
+        broker.failed_once = true;
+        broker.rotate_if_stale("claim-b", 11);
+        assert!(broker.conn.is_none());
+        assert!(!broker.failed_once && !broker.unavailable());
+        // O gatilho só dispara quando todos os primários estão atualmente
+        // indisponíveis.
+        let failed = |is_reserve: bool| ClientBroker {
+            url: url.clone(),
+            is_reserve,
+            failed_once: true,
+            conn: None,
+            opening: None,
+            claim_used: String::new(),
+            day_used: 0,
+            last_ping: Instant::now(),
+            next_try: Instant::now(),
+        };
+        let mut all_failed = vec![failed(false), failed(false), failed(false), failed(true)];
+        assert!(all_primaries_unavailable(&all_failed, 3));
+        all_failed[0].failed_once = false;
+        assert!(!all_primaries_unavailable(&all_failed, 3));
+        // Um broker conectado em rotação antiga fecha sem virar falha.
+        let conn = Conn::open(&url, &[]).expect("conexão sintética");
+        broker.mark_connected(conn, "claim-b", 11);
+        let mut brokers = vec![broker, failed(false), failed(false), failed(true)];
+        assert!(!all_primaries_unavailable(&brokers, 3));
+        brokers[0].rotate_if_stale("claim-c", 11);
+        assert!(brokers[0].conn.is_none());
+        assert!(!brokers[0].failed_once);
+        assert!(!all_primaries_unavailable(&brokers, 3));
+    }
+
+    #[test]
+    fn reserve_consumes_online_then_live_before_offer_with_mute_primaries() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start();
+        let p3 = SimulatedBroker::start();
+        let reserve = SimulatedBroker::start();
+        let reserve_url = reserve.url();
+        let room = Room {
+            id: "sala-online-live".into(),
+            token: "token-online-live".into(),
+        };
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve_url);
+        let gate = reserve_test_gate(&plan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let (brokers_t, room_t, gate_t, stop_t) = (
+            plan.primaries.clone(),
+            room.clone(),
+            gate.clone(),
+            stop.clone(),
+        );
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let target = None;
+            let res = crate::viewer::signal(
+                &crate::viewer::Link::Internet {
+                    room: room_t.id.clone(),
+                    token: room_t.token.clone(),
+                },
+                serde_json::json!({ "sdp": "oferta-online-live" }),
+                &brokers_t,
+                Some(gate_t),
+                &stop_t,
+                &target,
+            );
+            let _ = tx.send(res);
+        });
+        wait_until(
+            "espectador conectado à reserva",
+            Duration::from_secs(3),
+            || reserve.connect_count() >= 1,
+        );
+        let key = key_for(&room.token);
+        let topic = topic_presence(&room.token);
+        let expires_at = now_secs() + 120;
+        let online_payload = seal_presence_notice(
+            &key,
+            &topic,
+            &PresenceNotice {
+                instance: "instancia-pre-oferta".into(),
+                connection: 1,
+                revision: 1,
+                kind: PresenceKind::Online,
+                expires_at,
+            },
+            false,
+        );
+        // Repete até o espectador ter assinado e consumido a presença Online
+        // bem antes do gatilho de 5 s.
+        let online_deadline = Instant::now() + Duration::from_secs(2);
+        while !gate
+            .lock()
+            .unwrap()
+            .hints
+            .get(&reserve_url)
+            .is_some_and(|s| s.kind == PresenceKind::Online)
+        {
+            assert!(
+                Instant::now() < online_deadline,
+                "Online consumido antes da oferta"
+            );
+            reserve.publish(&topic, &online_payload, true);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            started.elapsed() < RESERVE_AFTER - Duration::from_millis(500),
+            "Online consumido antes do gatilho: {:?}",
+            started.elapsed()
+        );
+        let live_payload = seal_presence_notice(
+            &key,
+            &topic,
+            &PresenceNotice {
+                instance: "instancia-pre-oferta".into(),
+                connection: 1,
+                revision: 2,
+                kind: PresenceKind::Live,
+                expires_at,
+            },
+            false,
+        );
+        let live_deadline = Instant::now() + Duration::from_secs(2);
+        while !gate
+            .lock()
+            .unwrap()
+            .hints
+            .get(&reserve_url)
+            .is_some_and(|s| s.kind == PresenceKind::Live)
+        {
+            assert!(
+                Instant::now() < live_deadline,
+                "Live consumido antes da oferta"
+            );
+            reserve.publish(&topic, &live_payload, false);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            started.elapsed() < RESERVE_AFTER - Duration::from_millis(400),
+            "Online->Live consumidos antes do gatilho: {:?}",
+            started.elapsed()
+        );
+        let host_topic = topic_host_v2(&room.token, utc_day(now_secs()));
+        wait_until(
+            "oferta publicada após o gatilho",
+            Duration::from_secs(8),
+            || reserve.recorded().iter().any(|p| p.topic == host_topic),
+        );
+        assert!(
+            started.elapsed() >= RESERVE_AFTER - Duration::from_millis(500),
+            "gatilho aprovado de 5 s preservado: {:?}",
+            started.elapsed()
+        );
+        let offer_payload = reserve
+            .recorded()
+            .into_iter()
+            .find(|p| p.topic == host_topic)
+            .expect("oferta gravada")
+            .payload;
+        let plain =
+            open_aad(&key, host_topic.as_bytes(), &offer_payload).expect("oferta decifra com AAD");
+        let env: Envelope = serde_json::from_slice(&plain).expect("envelope da oferta");
+        let reply_topic = topic_viewer_v2(&room.token, utc_day(env.ts), &env.v);
+        let response = serde_json::json!({
+            "ts": now_secs(), "status": 200,
+            "res": { "answer": { "type": "answer", "sdp": "resposta-online-live" } }
+        });
+        reserve.publish(
+            &reply_topic,
+            &seal_aad(
+                &key,
+                reply_topic.as_bytes(),
+                response.to_string().as_bytes(),
+            ),
+            false,
+        );
+        let (answer, _) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("resultado da negociação")
+            .expect("oferta recém-enviada não foi cancelada");
+        assert_eq!(answer["answer"]["sdp"], "resposta-online-live");
+        assert!(
+            reserve
+                .recorded()
+                .iter()
+                .filter(|p| p.topic == host_topic)
+                .count()
+                == 1,
+            "uma única oferta, sem retry em loop"
+        );
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn reserve_ignores_response_read_before_offer_is_sent() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start();
+        let p3 = SimulatedBroker::start();
+        let reserve = SimulatedBroker::start();
+        let reserve_url = reserve.url();
+        let room = Room {
+            id: "sala-resposta-antes".into(),
+            token: "token-resposta-antes".into(),
+        };
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve_url);
+        let gate = reserve_test_gate(&plan);
+        let vid = "vid-antes-da-oferta";
+        let ts = now_secs();
+        gate.lock()
+            .unwrap()
+            .begin_attempt_for_brokers(vid, &plan.primaries);
+        let attempt = gate.lock().unwrap().negotiation().expect("tentativa");
+        let (tx, rx) = channel();
+        let (reserve_t, room_t, gate_t) = (reserve_url.clone(), room.clone(), gate.clone());
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let res = viewer_request_reserve(
+                attempt,
+                &reserve_t,
+                &room_t.id,
+                &room_t.token,
+                vid,
+                ts,
+                serde_json::json!({ "sdp": "oferta-depois" }),
+                Duration::from_secs(10),
+                None,
+                gate_t,
+                None,
+                true,
+                true,
+            );
+            let _ = tx.send(res);
+        });
+        wait_until("reserva conectada", Duration::from_secs(3), || {
+            reserve.connect_count() >= 1
+        });
+        let key = key_for(&room.token);
+        let reply_topic = topic_viewer_v2(&room.token, utc_day(ts), vid);
+        let stale = serde_json::json!({
+            "ts": now_secs(), "status": 200,
+            "res": { "answer": { "type": "answer", "sdp": "resposta-antes-da-oferta" } }
+        });
+        let stale_payload = seal_aad(&key, reply_topic.as_bytes(), stale.to_string().as_bytes());
+        let stale_until = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < stale_until {
+            reserve.publish(&reply_topic, &stale_payload, false);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let host_topic = topic_host_v2(&room.token, utc_day(ts));
+        wait_until(
+            "oferta enviada após o gatilho",
+            Duration::from_secs(7),
+            || reserve.recorded().iter().any(|p| p.topic == host_topic),
+        );
+        assert!(
+            started.elapsed() >= RESERVE_AFTER - Duration::from_millis(500),
+            "oferta só depois do gatilho: {:?}",
+            started.elapsed()
+        );
+        let fresh = serde_json::json!({
+            "ts": now_secs(), "status": 200,
+            "res": { "answer": { "type": "answer", "sdp": "resposta-depois-da-oferta" } }
+        });
+        reserve.publish(
+            &reply_topic,
+            &seal_aad(&key, reply_topic.as_bytes(), fresh.to_string().as_bytes()),
+            false,
+        );
+        let value = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("resultado da reserva")
+            .expect("resposta posterior à oferta aceita");
+        assert_eq!(
+            value["res"]["answer"]["sdp"], "resposta-depois-da-oferta",
+            "resposta lida antes da oferta foi descartada"
+        );
+    }
+
+    #[test]
+    fn release_uses_connected_inactive_reserve_and_frees_slot() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start_rejecting();
+        let p3 = SimulatedBroker::start_rejecting();
+        let reserve = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-release-reserva".into(),
+            token: "token-release-reserva".into(),
+        };
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve.url());
+        let host = Relay::start_with_test_plan(plan.clone(), &room, synthetic_answer_handler())
+            .expect("host com reserva");
+        wait_until(
+            "host no primário e na reserva",
+            Duration::from_secs(4),
+            || {
+                let connected = host.connected.lock().unwrap();
+                connected[0] && connected[3]
+            },
+        );
+        wait_until(
+            "concessão própria do host",
+            Duration::from_secs(3),
+            || host.media_granted(),
+        );
+        let authority = host.admission().expect("autoridade do dono");
+        let baseline = authority.occupied(now_secs());
+        let (_, owner_pub) = parse_join_link(&host.invite_link(&room)).expect("âncora do dono");
+        let identity_key = Arc::new(new_signing_key());
+        let client = TransmitterClient::start_with_test_plan(
+            TransmitterClientConfig {
+                brokers: plan.primaries.clone(),
+                room: room.clone(),
+                owner_pubhex: owner_pub,
+                identity_key,
+                sources: vec![TransmitterSource::Screen],
+                on_granted: Arc::new(|| {}),
+                on_lost: Arc::new(|| {}),
+                request_retry: Duration::from_millis(200),
+            },
+            plan.clone(),
+        );
+        wait_transmitter(
+            &client,
+            Duration::from_secs(5),
+            "concessão via primário",
+            |s| matches!(s, TransmitterState::Granted(_)),
+        );
+        wait_until(
+            "transmissor também conectado à reserva",
+            Duration::from_secs(3),
+            || reserve.connect_count() >= 2,
+        );
+        assert!(
+            !client.shared.reserve_active.load(Relaxed),
+            "reserva conectada porém inativa"
+        );
+        wait_until(
+            "vaga do transmissor ocupada",
+            Duration::from_secs(2),
+            || authority.occupied(now_secs()) > baseline,
+        );
+        let before = authority.occupied(now_secs());
+        // Primários fora para o release: p2/p3 rejeitam e p1 continua com o
+        // socket aberto (sem falha de conexão), mas descarta publicações do
+        // transmissor; só a reserva conectada pode entregar o release.
+        p1.set_mute_publishes(true);
+        let host_topic = topic_host_v2(&room.token, utc_day(now_secs()));
+        drop(client);
+        wait_until("vaga liberada via reserva", Duration::from_secs(4), || {
+            authority.occupied(now_secs()) < before
+        });
+        assert_eq!(
+            authority.occupied(now_secs()),
+            before - 1,
+            "release liberou exatamente a vaga do transmissor"
+        );
+        let key = key_for(&room.token);
+        let mut saw_release = false;
+        let mut saw_request = false;
+        for published in reserve
+            .recorded()
+            .into_iter()
+            .filter(|p| p.topic == host_topic)
+        {
+            let plain = open_aad(&key, host_topic.as_bytes(), &published.payload)
+                .expect("envelope de admissão na reserva");
+            let value: serde_json::Value = serde_json::from_slice(&plain).expect("JSON");
+            match value["body"]["adm"].as_str() {
+                Some("rel") => saw_release = true,
+                Some("req") => saw_request = true,
+                _ => {}
+            }
+        }
+        assert!(saw_release, "release assinado saiu pela reserva conectada");
+        assert!(
+            !saw_request,
+            "release não transformou a reserva inativa em admissão"
+        );
+        drop(host);
+    }
+
+    #[test]
+    fn reserve_publishes_offer_under_continuous_pre_offer_traffic() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start();
+        let p3 = SimulatedBroker::start();
+        let reserve = SimulatedBroker::start();
+        let reserve_url = reserve.url();
+        let room = Room {
+            id: "sala-trafego-continuo".into(),
+            token: "token-trafego-continuo".into(),
+        };
+        let host = Relay::start(
+            RelayConfig {
+                brokers: vec![reserve_url.clone()],
+            },
+            &room,
+            synthetic_answer_handler(),
+        )
+        .expect("host só na reserva");
+        wait_until("host na reserva", Duration::from_secs(3), || {
+            host.connected.lock().unwrap()[0]
+        });
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve_url);
+        let gate = reserve_test_gate(&plan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let (brokers_t, room_t, gate_t, stop_t) = (
+            plan.primaries.clone(),
+            room.clone(),
+            gate.clone(),
+            stop.clone(),
+        );
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let target = None;
+            let res = crate::viewer::signal(
+                &crate::viewer::Link::Internet {
+                    room: room_t.id.clone(),
+                    token: room_t.token.clone(),
+                },
+                serde_json::json!({ "sdp": "oferta-trafego-continuo" }),
+                &brokers_t,
+                Some(gate_t),
+                &stop_t,
+                &target,
+            );
+            let _ = tx.send(res);
+        });
+        wait_until(
+            "espectador conectado à reserva",
+            Duration::from_secs(3),
+            || reserve.connect_count() >= 1,
+        );
+        let key = key_for(&room.token);
+        let presence_topic = topic_presence(&room.token);
+        let noise_payload = seal_presence_notice(
+            &key,
+            &presence_topic,
+            &PresenceNotice {
+                instance: "instancia-trafego-continuo".into(),
+                connection: 1,
+                revision: 1,
+                kind: PresenceKind::Online,
+                expires_at: now_secs() + 120,
+            },
+            false,
+        );
+        let day = utc_day(now_secs());
+        let host_topic = topic_host_v2(&room.token, day);
+        // Tráfego contínuo (sem janela ociosa de 250 ms) desde antes do
+        // gatilho até a oferta ser publicada na reserva.
+        let offer_deadline = Instant::now() + Duration::from_secs(8);
+        while !reserve.recorded().iter().any(|p| p.topic == host_topic) {
+            reserve.publish(&presence_topic, &noise_payload, true);
+            assert!(
+                Instant::now() < offer_deadline,
+                "reserva deve publicar a oferta sob tráfego contínuo"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            started.elapsed() >= RESERVE_AFTER - Duration::from_millis(500),
+            "critério de 5 s preservado sob tráfego contínuo: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < RESERVE_AFTER + Duration::from_secs(1),
+            "publicação não pode exigir janela ociosa: {:?}",
+            started.elapsed()
+        );
+        let (answer, _) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("resultado da negociação sob tráfego contínuo")
+            .expect("host responde à oferta publicada na reserva");
+        assert_eq!(answer["answer"]["type"], "answer");
+        assert_eq!(
+            reserve
+                .recorded()
+                .iter()
+                .filter(|p| p.topic == host_topic)
+                .count(),
+            1,
+            "uma única oferta publicada"
+        );
+        handle.join().unwrap();
+        drop(host);
+    }
+
+    #[test]
+    fn live_first_on_inactive_reserve_rearms_primary_retry_when_duplicate_is_deduped() {
+        use simulated_broker::SimulatedBroker;
+        let p1 = SimulatedBroker::start();
+        let p2 = SimulatedBroker::start_rejecting();
+        let p3 = SimulatedBroker::start_rejecting();
+        let reserve = SimulatedBroker::start();
+        let reserve_url = reserve.url();
+        let room = Room {
+            id: "sala-live-reserva-inativa".into(),
+            token: "token-live-reserva-inativa".into(),
+        };
+        let plan = reserve_test_plan(vec![p1.url(), p2.url(), p3.url()], &reserve_url);
+        let gate = reserve_test_gate(&plan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let (brokers_t, room_t, gate_t, stop_t) = (
+            plan.primaries.clone(),
+            room.clone(),
+            gate.clone(),
+            stop.clone(),
+        );
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let target = None;
+            let res = crate::viewer::signal(
+                &crate::viewer::Link::Internet {
+                    room: room_t.id.clone(),
+                    token: room_t.token.clone(),
+                },
+                serde_json::json!({ "sdp": "oferta-live-reserva-inativa" }),
+                &brokers_t,
+                Some(gate_t),
+                &stop_t,
+                &target,
+            );
+            let _ = tx.send(res);
+        });
+        let host_topic = topic_host_v2(&room.token, utc_day(now_secs()));
+        wait_until(
+            "primário ativo com oferta enviada e reserva conectada",
+            Duration::from_secs(4),
+            || reserve.connect_count() >= 1 && p1.recorded().iter().any(|p| p.topic == host_topic),
+        );
+        let key = key_for(&room.token);
+        let presence_topic = topic_presence(&room.token);
+        let live_payload = seal_presence_notice(
+            &key,
+            &presence_topic,
+            &PresenceNotice {
+                instance: "instancia-live-reserva".into(),
+                connection: 1,
+                revision: 1,
+                kind: PresenceKind::Live,
+                expires_at: now_secs() + 120,
+            },
+            false,
+        );
+        // A reserva inativa lê o Live primeiro e registra a dica no gate
+        // compartilhado; a cópia que chega ao primário é deduplicada.
+        reserve.publish(&presence_topic, &live_payload, false);
+        wait_until(
+            "dica Live registrada pela reserva",
+            Duration::from_secs(2),
+            || {
+                gate.lock()
+                    .unwrap()
+                    .hints
+                    .get(&reserve_url)
+                    .is_some_and(|s| s.kind == PresenceKind::Live)
+            },
+        );
+        p1.publish(&presence_topic, &live_payload, false);
+        let res = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("retry primário rearmado pela reserva inativa");
+        let err = match res {
+            Err(e) => e,
+            Ok((v, _)) => panic!("dica Live não é resposta autenticada: {v}"),
+        };
+        assert!(
+            is_live_hint_retry(&err),
+            "motivo tipado de retry, obtido: {err:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "retry veio antes do gatilho de ativação: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !reserve.recorded().iter().any(|p| p.topic == host_topic),
+            "dica Live não antecipa a oferta nem a ativação da reserva"
+        );
+        assert_eq!(
+            gate.lock().unwrap().decision(now_secs()),
+            RoomDecision::Attempt,
+            "dica orienta Attempt sem confirmar Live"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn primary_published_timeout_is_typed_host_response_timeout() {
+        use simulated_broker::SimulatedBroker;
+        let broker = SimulatedBroker::start();
+        let room = Room {
+            id: "sala-timeout-primario".into(),
+            token: "token-timeout-primario".into(),
+        };
+        let (vid, ts) = new_viewer_id();
+        let started = Instant::now();
+        let err = viewer_request_with_vid(
+            &broker.url(),
+            &room.id,
+            &room.token,
+            &vid,
+            ts,
+            serde_json::json!({ "sdp": "oferta-timeout-primario" }),
+            Duration::from_millis(300),
+            None,
+        )
+        .expect_err("primário sem resposta deve expirar");
+        assert!(
+            is_host_response_timeout(&err),
+            "timeout real após envio é tipado: {err:#}"
+        );
+        assert_eq!(err.to_string(), "sem resposta do host");
+        let host_topic = topic_host_v2(&room.token, utc_day(ts));
+        assert!(
+            broker.recorded().iter().any(|p| p.topic == host_topic),
+            "oferta foi publicada antes do timeout"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn reserve_timeout_is_typed_only_when_published_and_online() {
+        use simulated_broker::SimulatedBroker;
+        let room = Room {
+            id: "sala-timeout-reserva".into(),
+            token: "token-timeout-reserva".into(),
+        };
+        let primaries = vec![
+            "ws://127.0.0.1:1/primario-1".to_string(),
+            "ws://127.0.0.1:1/primario-2".to_string(),
+            "ws://127.0.0.1:1/primario-3".to_string(),
+        ];
+        let run_reserve = |reserve_url: &str,
+                           plan: &BrokerPlan,
+                           timeout: Duration,
+                           trigger: bool|
+         -> anyhow::Error {
+            let gate = reserve_test_gate(plan);
+            let vid = "vid-timeout-reserva";
+            let ts = now_secs();
+            gate.lock()
+                .unwrap()
+                .begin_attempt_for_brokers(vid, &plan.primaries);
+            let attempt = gate.lock().unwrap().negotiation().expect("tentativa");
+            if trigger {
+                for primary in &plan.primaries {
+                    attempt.note_primary_failed(primary);
+                }
+            }
+            viewer_request_reserve(
+                attempt,
+                reserve_url,
+                &room.id,
+                &room.token,
+                vid,
+                ts,
+                serde_json::json!({ "sdp": "oferta-timeout-reserva" }),
+                timeout,
+                None,
+                gate,
+                None,
+                true,
+                true,
+            )
+            .expect_err("reserva sem resposta deve expirar")
+        };
+
+        // Nunca abriu: erro genérico, nunca timeout tipado.
+        let closed = SimulatedBroker::start_rejecting();
+        let plan = reserve_test_plan(primaries.clone(), &closed.url());
+        let err_never_open = run_reserve(&closed.url(), &plan, Duration::from_millis(250), false);
+        assert!(
+            !is_host_response_timeout(&err_never_open),
+            "reserva que nunca abriu não emite timeout tipado: {err_never_open:#}"
+        );
+        assert_ne!(err_never_open.to_string(), "sem resposta do host");
+
+        // Conectada mas sem ativar/publicar: erro genérico distinto.
+        let reserve = SimulatedBroker::start();
+        let plan = reserve_test_plan(primaries.clone(), &reserve.url());
+        let err_never_active =
+            run_reserve(&reserve.url(), &plan, Duration::from_millis(250), false);
+        assert!(
+            !is_host_response_timeout(&err_never_active),
+            "reserva que nunca ativou não emite timeout tipado: {err_never_active:#}"
+        );
+        assert_ne!(err_never_active.to_string(), "sem resposta do host");
+        assert_ne!(err_never_open.to_string(), err_never_active.to_string());
+
+        // Publicou e seguiu operacional aguardando resposta: timeout tipado.
+        let reserve = SimulatedBroker::start();
+        let plan = reserve_test_plan(primaries.clone(), &reserve.url());
+        let host_topic = topic_host_v2(&room.token, utc_day(now_secs()));
+        let err_timeout = run_reserve(&reserve.url(), &plan, Duration::from_millis(300), true);
+        assert!(
+            is_host_response_timeout(&err_timeout),
+            "reserva que publicou e aguardou expira tipada: {err_timeout:#}"
+        );
+        assert_eq!(err_timeout.to_string(), "sem resposta do host");
+        assert!(reserve.recorded().iter().any(|p| p.topic == host_topic));
+
+        // Publicou mas ficou indisponível depois: nunca vira timeout tipado.
+        let reserve = SimulatedBroker::start();
+        let plan = reserve_test_plan(primaries.clone(), &reserve.url());
+        let reserve_url = reserve.url();
+        let host_topic = topic_host_v2(&room.token, utc_day(now_secs()));
+        let gate = reserve_test_gate(&plan);
+        let vid = "vid-timeout-reserva-offline";
+        let ts = now_secs();
+        gate.lock()
+            .unwrap()
+            .begin_attempt_for_brokers(vid, &plan.primaries);
+        let attempt = gate.lock().unwrap().negotiation().expect("tentativa");
+        for primary in &plan.primaries {
+            attempt.note_primary_failed(primary);
+        }
+        let (tx, rx) = channel();
+        let room_id = room.id.clone();
+        let room_token = room.token.clone();
+        std::thread::spawn(move || {
+            let res = viewer_request_reserve(
+                attempt,
+                &reserve_url,
+                &room_id,
+                &room_token,
+                vid,
+                ts,
+                serde_json::json!({ "sdp": "oferta-reserva-offline" }),
+                Duration::from_secs(1),
+                None,
+                gate,
+                None,
+                true,
+                true,
+            );
+            let _ = tx.send(res);
+        });
+        wait_until(
+            "oferta publicada antes de cair",
+            Duration::from_secs(2),
+            || reserve.recorded().iter().any(|p| p.topic == host_topic),
+        );
+        reserve.set_reject(true);
+        reserve.drop_clients();
+        let err_offline = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("resultado da reserva offline")
+            .expect_err("reserva offline não responde");
+        assert!(
+            !is_host_response_timeout(&err_offline),
+            "reserva que ficou indisponível não emite timeout tipado: {err_offline:#}"
+        );
+        assert_ne!(err_offline.to_string(), "sem resposta do host");
     }
 }

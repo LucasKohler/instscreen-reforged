@@ -30,6 +30,55 @@ fn active_servers() -> Vec<String> {
     SERVERS.iter().map(|s| (*s).to_string()).collect()
 }
 
+/// True for a routable unicast address that can be advertised as an external ICE candidate.
+/// Loopback, unspecified, private, CGNAT, link-local, multicast, broadcast and
+/// documentation/TEST-NET ranges (including IPv4 TEST-NET and IPv6 2001:db8::/32) are rejected.
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            let cgnat = o[0] == 100 && (64..128).contains(&o[1]);
+            let this_net = o[0] == 0;
+            let ietf_proto = o[0] == 192 && o[1] == 0 && o[2] == 0;
+            let benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            let six_to_four_relay = o[0] == 192 && o[1] == 88 && o[2] == 99;
+            let reserved = o[0] >= 240;
+            !(v.is_private()
+                || v.is_link_local()
+                || v.is_loopback()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || cgnat
+                || this_net
+                || ietf_proto
+                || benchmark
+                || six_to_four_relay
+                || reserved)
+        }
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v.segments();
+            let global_unicast = (s[0] & 0xe000) == 0x2000;
+            let documentation = (s[0] == 0x2001 && s[1] == 0x0db8) || (s[0] & 0xfff0) == 0x3ff0;
+            let link_local = (s[0] & 0xffc0) == 0xfe80;
+            let site_local = (s[0] & 0xffc0) == 0xfec0;
+            let unique_local = (s[0] & 0xfe00) == 0xfc00;
+            global_unicast
+                && !documentation
+                && !v.is_loopback()
+                && !v.is_unspecified()
+                && !v.is_multicast()
+                && !link_local
+                && !site_local
+                && !unique_local
+        }
+    }
+}
+
 pub fn request(txid: [u8; 12]) -> [u8; 20] {
     let mut m = [0u8; 20];
     m[0..2].copy_from_slice(&0x0001u16.to_be_bytes()); // Binding Request
@@ -136,7 +185,9 @@ pub fn public_addr(sock: &UdpSocket, timeout: Duration) -> Option<SocketAddr> {
         ));
         match sock.recv_from(&mut buf) {
             Ok((n, _)) => {
-                if let Some(a) = parse_response(&buf[..n], &txid) {
+                if let Some(a) = parse_response(&buf[..n], &txid)
+                    && is_public_ip(a.ip())
+                {
                     result = Some(a);
                     break;
                 }
@@ -163,7 +214,7 @@ mod tests {
     #[test]
     fn xor_mapped_v4() {
         let txid = [7u8; 12];
-        let ip = [203u8, 0, 113, 9];
+        let ip = [8u8, 8, 8, 8];
         let port: u16 = 54321;
         let mut attr = vec![0x00, 0x20, 0x00, 0x08, 0x00, 0x01];
         attr.extend_from_slice(&(port ^ 0x2112).to_be_bytes());
@@ -177,9 +228,71 @@ mod tests {
         msg.extend_from_slice(&attr);
         assert_eq!(
             parse_response(&msg, &txid),
-            Some("203.0.113.9:54321".parse().unwrap())
+            Some("8.8.8.8:54321".parse().unwrap())
         );
         assert_eq!(parse_response(&msg, &[0u8; 12]), None);
+    }
+
+    #[test]
+    fn public_address_validation_rejects_non_routable_and_documentation() {
+        let v = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(is_public_ip(v("8.8.8.8")));
+        assert!(is_public_ip(v("2804:14d:5c40::1")));
+        for bad in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.2",
+            "100.64.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "ff02::1",
+            "2001:db8::1",
+            "3fff::1",
+            "::ffff:203.0.113.1",
+        ] {
+            assert!(!is_public_ip(v(bad)), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn public_addr_answers_from_loopback_stun_server() {
+        let server = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 128];
+            let (n, src) = server.recv_from(&mut buf).unwrap();
+            assert!(n >= 20, "binding request");
+            let txid: [u8; 12] = buf[8..20].try_into().unwrap();
+            let ip = [8u8, 8, 8, 8];
+            let port: u16 = 54321;
+            let mut attr = vec![0x00, 0x20, 0x00, 0x08, 0x00, 0x01];
+            attr.extend_from_slice(&(port ^ 0x2112).to_be_bytes());
+            for (b, m) in ip.iter().zip(MAGIC.to_be_bytes()) {
+                attr.push(b ^ m);
+            }
+            let mut msg = vec![0x01, 0x01];
+            msg.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+            msg.extend_from_slice(&MAGIC.to_be_bytes());
+            msg.extend_from_slice(&txid);
+            msg.extend_from_slice(&attr);
+            let _ = server.send_to(&msg, src);
+        });
+        let client = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        set_servers(vec![server_addr.to_string()]);
+        let got = public_addr(&client, Duration::from_millis(500));
+        set_servers(Vec::new());
+        handle.join().unwrap();
+        assert_eq!(got, Some("8.8.8.8:54321".parse().unwrap()));
     }
 
     #[test]
