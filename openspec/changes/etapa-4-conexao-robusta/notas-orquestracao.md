@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-4-conexao-robusta
 Sessão 1 | Codex | 2026-12-15 | ADE: Orca | branch: LucasKohler/etapa-4
-Próxima tarefa: Conferir correções do broker, revisar delta da 1.2 e aguardar decisão do Lucas nos 2 achados da R2 do diagnóstico. Fechar lote pelo passo F após workers.
+Próxima tarefa: Revisar o delta da 1.2 em R2 e aguardar decisão do Lucas nos dois achados de 1.3–1.4. Fechar lote pelo passo F após revisão.
 
 ## Decisões (com o porquê)
 - Run run_547320085f56. Base original de67170 (PR #6). Artefatos do Bootstrap em 42f09d6. Branch inclui preparo Orca do PR #10 e planejamento em ondas no 137e9df. conferir_ondas confirmou 6 tarefas em 3 ondas, sem disputa.
@@ -16,6 +16,7 @@ Próxima tarefa: Conferir correções do broker, revisar delta da 1.2 e aguardar
 - 1.2 aceita em dc1343f. Lista efetiva literal, resposta reaproveitada entre rotas sem reexecutar handler, e abertura paralela no TransmitterClient. just verify no código integrado Windows: 657 passam / 4 ignorados, gtk-guard OK. just clippy-windows e OpenSpec estrito OK. D.3 confirmou remoção do worktree.
 - Arch com dc1343f e a correção pontual de inferência de tipo na resolução de entidades XML em src/netcheck.rs: just verify passou, 754 testes aprovados, 12 ignorados e gtk-guard OK. just clippy-windows também passou. Reutilizar container instscreen-etapa4-verificacao para validar snapshot final, se disponível.
 - 5 achados R1 de 1.3–1.4 corrigidos em c25c8a6. Ajuste pequeno do Codex mantém espera autenticada com mensagem do host e em BeforeSdp, reservando NoTransmitter ao timeout com RoomDecision::Waiting. just verify Windows 663 passam / 4 ignorados, gtk-guard OK, just clippy-windows OK, D.3 executado.
+- 1.2 R1: 4 achados corrigidos pelo Pi ctx_ce58d47fc3f4. Somente src/relay.rs. Timers de admissão exigem envio, primário recuperado limpa histórico, reserva drena presença antes da oferta, release usa reserva já conectada. just verify no Windows: 669 passam / 4 ignorados, gtk-guard OK. just clippy-windows e OpenSpec estrito OK.
 
 ## Preferências e correções do Lucas
 - Pi implementa, agy revisa. Commits locais, sem push ou PR. Ao fechar o lote abrir sucessora Codex pelo passo F, preservando decisões e fila do Run.
@@ -29,8 +30,6 @@ Próxima tarefa: Conferir correções do broker, revisar delta da 1.2 e aguardar
 ## Pendências e dúvidas abertas
 - 1.6 depende de pessoas e operadoras, após o código. As únicas evidências da 1.1 são de simulação, sem roteador físico, rede entre operadoras ou CGNAT real.
 - As duas rodadas de revisão da 1.1 foram tratadas. Não solicitar terceira rodada para a 1.1.
-- R1 de 1.2 (agy ctx_5c363bfc3592, b314ae6...dc1343f): 4 achados sobre relógio de admissão sem envio, falhas antigas ao girar claim/dia, presença recebida antes do gatilho e release só pela reserva. Cobertura de teste por revisão não foi linha a linha. Log quando forem tratados.
 - R2 de 1.3–1.4 (agy ctx_5873f09e0faf, 199fd58..c25c8a6) achou dois casos: Waiting é o padrão mesmo sem internet ou falha local antes de signal e em origem não-dona sem presença, e pode gerar NoTransmitter errado; a UI de faixa de 92 px ou PiP de 90 px pode recortar o botão Tentar. Passo F e REVIEW.md encaminham achados residuais ao Lucas após a segunda rodada. Recomendado corrigir e validar localmente, sem nova rodada.
 
 ## Workers em andamento (dispatch: tarefa)
-- Pi ctx_ce58d47fc3f4 / task_89cedf568fba, etapa4-1-2-r1, corrige os 4 achados de broker em paralelo com a 1.4, com preparo normal.
