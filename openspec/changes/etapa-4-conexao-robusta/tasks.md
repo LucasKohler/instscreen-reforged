@@ -19,6 +19,6 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ### Depois do código
 
-- [ ] 1.6 [codex] Registrar os resultados da matriz real quando o Lucas rodar o roteiro da 1.5 (precisa de pessoas e redes diferentes; nenhum worker roda). Não bloqueia a revisão do código. DEPENDE DE 1.2, 1.4, 1.5. VALIDADOR cenário "Medição em operadoras distintas" do spec com as evidências.
+- [x] 1.6 [codex] Registrar a decisão sobre a matriz real do roteiro da 1.5. DEPENDE DE 1.2, 1.4, 1.5.
 
-Próximo passo: sessão nova de Codex neste worktree, pedindo: aplicar etapa-4-conexao-robusta.
+**Exceção autorizada pelo Lucas em 15/12/2026.** A etapa pode ser concluída antes da medição em operadoras distintas. A coleta com outras pessoas será feita em produção, seguindo o [roteiro de medição](../../../docs/roteiro-conexao-direta.md) e mantendo os critérios do cenário "Medição em operadoras distintas" da spec. Nenhuma sessão da matriz foi registrada até o fechamento desta tarefa.
