@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-4-conexao-robusta
 Sessão 1 | Codex | 2026-12-15 | ADE: Orca | branch: LucasKohler/etapa-4
-Próxima tarefa: Conferir as duas correções, rodar R2 dos deltas e fechar o lote pelo passo F.
+Próxima tarefa: Conferir correções de broker e iniciar R2 da 1.2. Tratar R2 do diagnóstico. Fechar lote pelo passo F quando não houver worker.
 
 ## Decisões (com o porquê)
 - Run run_547320085f56. Base original de67170 (PR #6). Artefatos do Bootstrap em 42f09d6. Branch inclui preparo Orca do PR #10 e planejamento em ondas no 137e9df. conferir_ondas confirmou 6 tarefas em 3 ondas, sem disputa.
@@ -15,6 +15,7 @@ Próxima tarefa: Conferir as duas correções, rodar R2 dos deltas e fechar o lo
 - 1.4 aceita em 397ce32, D.3 confirmou remoção. SDP válido mais falha real de ICE gera diagnóstico; vídeo congelado e transporte seguem recuperação sem ICE-TIMEOUT; UI usa uma captura. Ajuste pequeno do Codex preservou o End::Ice em LAN antes de conectar. just verify Windows: 646 passam / 4 ignorados, gtk-guard OK. just clippy-windows OK.
 - 1.2 aceita em dc1343f. Lista efetiva literal, resposta reaproveitada entre rotas sem reexecutar handler, e abertura paralela no TransmitterClient. just verify no código integrado Windows: 657 passam / 4 ignorados, gtk-guard OK. just clippy-windows e OpenSpec estrito OK. D.3 confirmou remoção do worktree.
 - Arch com dc1343f e a correção pontual de inferência de tipo na resolução de entidades XML em src/netcheck.rs: just verify passou, 754 testes aprovados, 12 ignorados e gtk-guard OK. just clippy-windows também passou. Reutilizar container instscreen-etapa4-verificacao para validar snapshot final, se disponível.
+- 5 achados R1 de 1.3–1.4 corrigidos em c25c8a6. Ajuste pequeno do Codex mantém espera autenticada com mensagem do host e em BeforeSdp, reservando NoTransmitter ao timeout com RoomDecision::Waiting. just verify Windows 663 passam / 4 ignorados, gtk-guard OK, just clippy-windows OK, D.3 executado.
 
 ## Preferências e correções do Lucas
 - Pi implementa, agy revisa. Commits locais, sem push ou PR. Ao fechar o lote abrir sucessora Codex pelo passo F, preservando decisões e fila do Run.
@@ -28,9 +29,8 @@ Próxima tarefa: Conferir as duas correções, rodar R2 dos deltas e fechar o lo
 ## Pendências e dúvidas abertas
 - 1.6 depende de pessoas e operadoras, após o código. As únicas evidências da 1.1 são de simulação, sem roteador físico, rede entre operadoras ou CGNAT real.
 - As duas rodadas de revisão da 1.1 foram tratadas. Não solicitar terceira rodada para a 1.1.
-- R1 de 1.3–1.4 (agy ctx_49954a41f63f, 4f264db...397ce32): 5 achados encaminhados juntos, sobre watchdog durante ICE Disconnected, estado sem transmissor, diagnóstico durante Trying, UI compacta e texto de espera após iniciar retry. Após corrigir, R2 só do delta e log da R1 com contagens reais.
 - R1 de 1.2 (agy ctx_5c363bfc3592, b314ae6...dc1343f): 4 achados sobre relógio de admissão sem envio, falhas antigas ao girar claim/dia, presença recebida antes do gatilho e release só pela reserva. Cobertura de teste por revisão não foi linha a linha. Log quando forem tratados.
 
 ## Workers em andamento (dispatch: tarefa)
-- Pi ctx_ffb8731d9a30 / task_5fb4673c0b06, etapa4-1-4-r1, correção dos 5 achados em worktree filha nova com preparo normal a partir de dc1343f.
 - Pi ctx_ce58d47fc3f4 / task_89cedf568fba, etapa4-1-2-r1, corrige os 4 achados de broker em paralelo com a 1.4, com preparo normal.
+- Agy ctx_5873f09e0faf / task_237b609fff5d, R2 de 1.3–1.4, apenas delta 199fd58..c25c8a62a10dd79e7e25cdf9c7612f2752fdd710.
