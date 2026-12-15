@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-4-conexao-robusta
 Sessão 2 | Codex | 2026-12-15 | ADE: Orca | branch: LucasKohler/etapa-4
-Próxima tarefa: Conferir e integrar as duas correções autorizadas, validar e atualizar o PR #11. Com CI verde, sincronizar a spec, arquivar no mesmo PR e aguardar novo CI verde antes do merge.
+Próxima tarefa: Confirmar CI verde no PR #11. Depois, sincronizar a spec, arquivar no mesmo PR, aguardar o CI do HEAD final e fazer merge.
 
 ## Decisões (com o porquê)
 - Run run_547320085f56. Base original de67170 (PR #6). Artefatos do Bootstrap em 42f09d6. Branch inclui preparo Orca do PR #10 e planejamento em ondas no 137e9df. conferir_ondas confirmou 6 tarefas em 3 ondas, sem disputa.
@@ -19,6 +19,7 @@ Próxima tarefa: Conferir e integrar as duas correções autorizadas, validar e 
 - 1.2 R1: 4 achados corrigidos pelo Pi ctx_ce58d47fc3f4. Somente src/relay.rs. Timers de admissão exigem envio, primário recuperado limpa histórico, reserva drena presença antes da oferta, release usa reserva já conectada. just verify no Windows: 669 passam / 4 ignorados, gtk-guard OK. just clippy-windows e OpenSpec estrito OK. Commit 8f9ddbc. D.3 confirmou remoção do worktree e da branch filha.
 - Fechamento do lote em 2b5e50e: just verify no Arch Linux (Docker) 766 passaram / 12 ignorados, gtk-guard OK; Windows 669 passaram / 4 ignorados em nova execução, gtk-guard OK. Na primeira execução de fechamento, software_mft_encodes_system_frames_as_low_layer falhou na asserção do quadro decodificado (0 vs. 1 em src/encoder.rs:1962). Passou na repetição sem mudança de código. just clippy-windows e OpenSpec estrito OK.
 - Lucas autorizou concluir a 1.6 por exceção e fazer a medição só em produção. Registro no commit 7c8384e. PR #11 em rascunho, base master. Lucas autorizou o arquivamento e o merge condicionados ao CI verde.
+- As quatro correções da R2 foram integradas em eb13ce5. O diagnóstico distingue timeout tipado de falha de broker. O retry compacto tem teste de geometria. just verify no Windows passou com 677 testes e 4 ignorados, gtk-guard OK. just clippy-windows e OpenSpec estrito passaram. O PR #11 está aberto e pronto.
 
 ## Preferências e correções do Lucas
 - Pi implementa, agy revisa. Commits locais, sem push ou PR. Ao fechar o lote abrir sucessora Codex pelo passo F, preservando decisões e fila do Run.
@@ -31,11 +32,7 @@ Próxima tarefa: Conferir e integrar as duas correções autorizadas, validar e 
 - 1.2 ctx_382ec05b99a6 tratava ConnectMQ explicitamente configurado como reserva implícita, perdia resposta pela reserva quando o primário já tinha entregado a oferta e podia atrasar reserva com aberturas de sockets seriais.
 
 ## Pendências e dúvidas abertas
-- As duas rodadas de revisão da 1.1 foram tratadas. Não solicitar terceira rodada para a 1.1.
-- R2 de 1.3–1.4 (agy ctx_5873f09e0faf, 199fd58..c25c8a6) achou dois casos: Waiting é o padrão mesmo sem internet ou falha local antes de signal e em origem não-dona sem presença, e pode gerar NoTransmitter errado; a UI de faixa de 92 px ou PiP de 90 px pode recortar o botão Tentar. Correção autorizada pelo Lucas após a segunda rodada.
-- R2 de 1.2 (agy ctx_f1625fe8d7ea, 23aafe8..8f9ddbc) encontrou 2 achados altos em viewer_request_reserve, src/relay.rs: o dreno pré-oferta só publica após uma janela de leitura ociosa de 250 ms e pode expirar com tráfego contínuo; Live recebido primeiro na reserva inativa registra a dica no PresenceGate compartilhado mas silencia o retry dos primários. Correção autorizada pelo Lucas. Recomendado corrigir ambos no mesmo Pi e validar sem terceira rodada.
+- O GitHub não criou execução de CI para o PR #11, mesmo com workflow ativo e após sincronizar, retirar rascunho e reabrir. O disparo manual retorna HTTP 422 porque ci.yml não declara workflow_dispatch. Arquivamento e merge condicionados ao CI verde.
 - Medição em produção segue como acompanhamento. A matriz permanece sem sessões registradas.
 
 ## Workers em andamento (dispatch: tarefa)
-- ctx_5a6460db70ab: correções residuais de MQTT (r2-mqtt).
-- ctx_363f805c5760: correções residuais de diagnóstico e botão (r2-diagnostico).
