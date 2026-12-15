@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-4-conexao-robusta
 Sessão 2 | Codex | 2026-12-15 | ADE: Orca | branch: LucasKohler/etapa-4
-Próxima tarefa: Confirmar CI verde no PR #11. Depois, sincronizar a spec, arquivar no mesmo PR, aguardar o CI do HEAD final e fazer merge.
+Acompanhamento: executar a matriz de medição em produção conforme a exceção da tarefa 1.6.
 
 ## Decisões (com o porquê)
 - Run run_547320085f56. Base original de67170 (PR #6). Artefatos do Bootstrap em 42f09d6. Branch inclui preparo Orca do PR #10 e planejamento em ondas no 137e9df. conferir_ondas confirmou 6 tarefas em 3 ondas, sem disputa.
@@ -18,12 +18,13 @@ Próxima tarefa: Confirmar CI verde no PR #11. Depois, sincronizar a spec, arqui
 - 5 achados R1 de 1.3–1.4 corrigidos em c25c8a6. Ajuste pequeno do Codex mantém espera autenticada com mensagem do host e em BeforeSdp, reservando NoTransmitter ao timeout com RoomDecision::Waiting. just verify Windows 663 passam / 4 ignorados, gtk-guard OK, just clippy-windows OK, D.3 executado.
 - 1.2 R1: 4 achados corrigidos pelo Pi ctx_ce58d47fc3f4. Somente src/relay.rs. Timers de admissão exigem envio, primário recuperado limpa histórico, reserva drena presença antes da oferta, release usa reserva já conectada. just verify no Windows: 669 passam / 4 ignorados, gtk-guard OK. just clippy-windows e OpenSpec estrito OK. Commit 8f9ddbc. D.3 confirmou remoção do worktree e da branch filha.
 - Fechamento do lote em 2b5e50e: just verify no Arch Linux (Docker) 766 passaram / 12 ignorados, gtk-guard OK; Windows 669 passaram / 4 ignorados em nova execução, gtk-guard OK. Na primeira execução de fechamento, software_mft_encodes_system_frames_as_low_layer falhou na asserção do quadro decodificado (0 vs. 1 em src/encoder.rs:1962). Passou na repetição sem mudança de código. just clippy-windows e OpenSpec estrito OK.
-- Lucas autorizou concluir a 1.6 por exceção e fazer a medição só em produção. Registro no commit 7c8384e. PR #11 em rascunho, base master. Lucas autorizou o arquivamento e o merge condicionados ao CI verde.
-- As quatro correções da R2 foram integradas em eb13ce5. O diagnóstico distingue timeout tipado de falha de broker. O retry compacto tem teste de geometria. just verify no Windows passou com 677 testes e 4 ignorados, gtk-guard OK. just clippy-windows e OpenSpec estrito passaram. O PR #11 está aberto e pronto.
+- Lucas autorizou concluir a 1.6 por exceção e fazer a medição só em produção. Registro no commit 7c8384e.
+- As quatro correções da R2 foram integradas em eb13ce5. O diagnóstico distingue timeout tipado de falha de broker. O retry compacto tem teste de geometria. just verify no Windows passou com 677 testes e 4 ignorados, gtk-guard OK. just clippy-windows e OpenSpec estrito passaram.
+- O GitHub não criou execução de CI para o PR #11. Com autorização do Lucas, o PR foi integrado a master em 69062cc. A especificação foi sincronizada e a mudança foi arquivada em um PR separado.
 
 ## Preferências e correções do Lucas
 - Pi implementa, agy revisa. Commits locais, sem push ou PR. Ao fechar o lote abrir sucessora Codex pelo passo F, preservando decisões e fila do Run.
-- A autorização desta sessão permite push, PR, arquivamento e merge da etapa 4, seguindo a condição de CI verde.
+- Lucas autorizou publicar, arquivar e fazer o merge da etapa 4 sem execução de CI.
 
 ## Tentativas rejeitadas (tarefa: motivo)
 - 1.1 ctx_9695ca9ec778 suprimia STUN, aceitava TEST-NET e não testava prioridade no SDP.
@@ -32,7 +33,6 @@ Próxima tarefa: Confirmar CI verde no PR #11. Depois, sincronizar a spec, arqui
 - 1.2 ctx_382ec05b99a6 tratava ConnectMQ explicitamente configurado como reserva implícita, perdia resposta pela reserva quando o primário já tinha entregado a oferta e podia atrasar reserva com aberturas de sockets seriais.
 
 ## Pendências e dúvidas abertas
-- O GitHub não criou execução de CI para o PR #11, mesmo com workflow ativo e após sincronizar, retirar rascunho e reabrir. O disparo manual retorna HTTP 422 porque ci.yml não declara workflow_dispatch. Arquivamento e merge condicionados ao CI verde.
 - Medição em produção segue como acompanhamento. A matriz permanece sem sessões registradas.
 
 ## Workers em andamento (dispatch: tarefa)

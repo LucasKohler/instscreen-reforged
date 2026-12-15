@@ -21,4 +21,4 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 - [x] 1.6 [codex] Registrar a decisão sobre a matriz real do roteiro da 1.5. DEPENDE DE 1.2, 1.4, 1.5.
 
-**Exceção autorizada pelo Lucas em 15/12/2026.** A etapa pode ser concluída antes da medição em operadoras distintas. A coleta com outras pessoas será feita em produção, seguindo o [roteiro de medição](../../../docs/roteiro-conexao-direta.md) e mantendo os critérios do cenário "Medição em operadoras distintas" da spec. Nenhuma sessão da matriz foi registrada até o fechamento desta tarefa.
+**Exceção autorizada pelo Lucas em 15/12/2026.** A etapa pode ser concluída antes da medição em operadoras distintas. A coleta com outras pessoas será feita em produção, seguindo o [roteiro de medição](../../../../docs/roteiro-conexao-direta.md) e mantendo os critérios do cenário "Medição em operadoras distintas" da spec. Nenhuma sessão da matriz foi registrada até o fechamento desta tarefa.
