@@ -13,6 +13,8 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 - [x] 2.1 [worker] ALVOS — `webcam.rs`, `media/webcam.rs`, `pipeline.rs`, `encoder.rs`, `rtc.rs`, `session.rs` e gêmeos. Negociar webcam independente, oferecer modo alto e 360p30, fallback de webcam só na baixa e contabilizar upload de ambas as fontes. Testar tela, webcam isolada e fontes juntas sem entrada de microfone. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 - [x] 2.2 [worker] ALVOS — `viewer.rs`, `rtc.rs`, `playback.rs`, `stats.rs` e `app/watch.rs`. Receber faixas por transmissor, trocar foco/camada, expor PiP e ganho de Opus por origem. Testar quadro-chave na troca, áudio em foco e orçamento de decode somado degradando primeiro miniaturas. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
-- [ ] 2.3 [pós-lançamento] Lucas coletará evidências a partir do uso real em produção. Registrar o cenário de três telas, duas webcams e cinco espectadores, o foco em 1080p60 e a latência do clique ao primeiro quadro em alta nos dois cenários de quadro-chave. A meta é <1 s com quadro-chave em alta disponível. Registrar também limite de sessões, fallback e ordem de degradação conforme o spec.
+- [x] 2.3 — Encerrada no checklist por decisão do Lucas. A coleta dos resultados foi transferida para o acompanhamento pós-lançamento.
 
-A coleta da 2.3 fica fora do aceite da implementação. As evidências locais existentes são parciais.
+## Acompanhamento pós-lançamento
+
+Lucas coletará dados do uso real em produção. O cenário de referência tem três telas, duas webcams e cinco espectadores com foco em 1080p60. A medição vai do clique ao primeiro quadro em alta, com resultados separados para quadro-chave disponível (meta de menos de 1 s) e espera do limitador. O acompanhamento também inclui limite de sessões, fallback e ordem de degradação conforme o spec. As evidências locais existentes são parciais.

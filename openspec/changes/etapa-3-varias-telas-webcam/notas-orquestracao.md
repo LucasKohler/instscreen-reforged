@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-3-varias-telas-webcam
 Sessão 3 | Codex gpt-6.2-sol medium | 2026-12-15 | ADE: Orca local — Run run_95940a045892 | branch: LucasKohler/etapa3-varias-telas-webcam
-Próxima tarefa: Acompanhar a 2.3 após o lançamento, quando houver dados de uso real.
+Próxima tarefa: Etapa 3 encerrada. Acompanhamento pós-lançamento pelo Lucas com dados de uso real.
 
 ## Decisões (com o porquê)
 - Decisões aprovadas em ded218d. Autoridade da instância ativa do dono, convidado ancorado, teto quatro incluindo dono e transmissão bloqueada sem concessão válida. Deadline independe de MQTT; quarentena protege restart; links legados aptos a assistir.
@@ -39,7 +39,7 @@ Próxima tarefa: Acompanhar a 2.3 após o lançamento, quando houver dados de us
 - agy R8 ctx_fc2af84dfa1f / task_fba1adf4f92a, gemini-4-neon high, confirmou dc5fc53 sem achados. 2.2 aceita e marcada. Transcript arquivado. Patches dos seis filhos aceitos conferidos em índice temporário, reproduzindo cada blob do filho e sem arquivos não rastreados. Commits de integração ae427bb, 97673c8, aa1a187, 32b4d8e, 4b02814 e 8d154a5 verificados na branch. No viewer original, o integrado preserva a admissão paralela e o RTC corrigido. Em R5.2, a integração ajusta unsafe, Clippy Linux e o custo por AU. D.3 concluído após 4ced0d2. Orca arquivou os transcripts e confirmou remoção das seis worktrees aceitas e de suas branches. Worktree rejeitada da R6 em base incorreta mantida com evidência local.
 
 ## Preferências e correções do Lucas
-- Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos. Em 15/12, Lucas decidiu acompanhar os cenários específicos da 2.3 com dados do uso real em produção, dispensando novos testes locais de Linux para esta etapa.
+- Sem push. Preservar evidências, validar Windows e Linux, revisar com agy, marcar tasks após aceite e D.3 após commits aceitos. Em 15/12, Lucas decidiu acompanhar os cenários específicos da 2.3 com dados do uso real em produção, dispensando novos testes locais de Linux para esta etapa. Lucas autorizou encerrar a 2.3 no checklist mantendo a coleta em produção como acompanhamento, além de fazer commit, push e abrir PR.
 
 ## Tentativas rejeitadas (tarefa: motivo)
 - 1.2 ctx_3d9ce453d78a: renovação do dono, HTTP e liberação desancorada. ctx_2fc22ee81147: falha Linux no teste de renovação e falhas de proteção de prazo/snapshot. Patches em %TEMP%/eng-fluxo-briefings.
