@@ -16,6 +16,7 @@ Próxima tarefa: Conferir o instalador Windows (1.2) e o convite na primeira abe
 ## Tentativas rejeitadas (tarefa: motivo)
 - 1.1 / ctx_4a7db3753645: URI inválida sem console não dava aviso visível e o cliente podia aguardar indefinidamente o pipe.
 - 1.1 / ctx_e36819826603: cliente com prazo e diálogo corrigidos, mas o encerramento da GUI aguardava a leitura síncrona no pipe. A correção de ctx_ef0515b03f97 passou.
+- 1.3 / ctx_102baa056abb: texto promete validade perpétua e acesso direto. O teste de cópia verifica o feedback, mas falta conferir o texto enviado à área de transferência.
 
 ## Pendências e dúvidas abertas
 - 1.4: instalações limpas, teste com clique no navegador em desktop Linux e percursos cronometrados após 1.2 e 1.3.
@@ -23,4 +24,4 @@ Próxima tarefa: Conferir o instalador Windows (1.2) e o convite na primeira abe
 
 ## Workers em andamento (dispatch: tarefa)
 - ctx_137eab7d9e4b: instalador Windows (1.2)
-- ctx_102baa056abb: convite na primeira abertura (1.3)
+- ctx_58a4a739ed1a: ajuste e validação da cópia na primeira abertura (1.3, task_fbdd3d5a109a)
