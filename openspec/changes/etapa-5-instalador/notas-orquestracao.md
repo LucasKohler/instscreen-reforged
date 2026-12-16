@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-5-instalador
 Sessão 2 | Codex | 2026-12-16 | ADE: Orca | branch: LucasKohler/etapa-5-instalador
-Próxima tarefa: Despachar 1.2 e 1.3 a partir da ativação integrada. Run Orca run_00a662372c7d.
+Próxima tarefa: Conferir o instalador Windows (1.2) e o convite na primeira abertura (1.3). Run Orca run_00a662372c7d.
 
 ## Decisões (com o porquê)
 - Base cf5eebd, merge do PR #12 que arquivou a etapa 4. Artefatos recuperados do checkpoint Orca 889638b.
@@ -18,8 +18,9 @@ Próxima tarefa: Despachar 1.2 e 1.3 a partir da ativação integrada. Run Orca 
 - 1.1 / ctx_e36819826603: cliente com prazo e diálogo corrigidos, mas o encerramento da GUI aguardava a leitura síncrona no pipe. A correção de ctx_ef0515b03f97 passou.
 
 ## Pendências e dúvidas abertas
-- 1.2 (task_d32b7617c59e) e 1.3 (task_2ca3b4f152b0) liberadas após aceite de 1.1.
 - 1.4: instalações limpas, teste com clique no navegador em desktop Linux e percursos cronometrados após 1.2 e 1.3.
 - 2.1: validar captura de monitor com a permissão concedida e bloqueada em Windows de teste, de preferência na instalação limpa de 1.4.
 
 ## Workers em andamento (dispatch: tarefa)
+- ctx_137eab7d9e4b: instalador Windows (1.2)
+- ctx_102baa056abb: convite na primeira abertura (1.3)
