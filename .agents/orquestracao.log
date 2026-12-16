@@ -97,3 +97,4 @@
 2026-12-16 | etapa-5-instalador/1.1 | rejeitada | não rodou (gate de diff) | Erro de URI inválida invisível no lançamento sem console; leitura no pipe sem limite de espera; falta validação Linux. | 1 | pi ctx_4a7db3753645 | Codex
 2026-12-16 | etapa-5-instalador/2.1 | pendente | ok (just verify) | Guia integrado e teste de janela no Windows 11 com permissão concedida; faltam captura de monitor e teste direto com permissão bloqueada em ambiente descartável. | 1 | pi ctx_83cacbd42c62 | Codex
 2026-12-16 | etapa-5-instalador/1.1 | rejeitada | não rodou (gate de diff) | Encerramento da GUI pode aguardar indefinidamente a leitura síncrona do pipe no servidor. | 2 | pi ctx_e36819826603 | Codex
+2026-12-16 | etapa-5-instalador/1.1 | aceita | ok (just verify Windows e Linux; just clippy-windows; GIO e diálogo Windows) | - | 3 | pi ctx_ef0515b03f97 | Codex

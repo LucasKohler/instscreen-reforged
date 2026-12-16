@@ -50,8 +50,7 @@ enum Cmd {
     SmartShare,
     Show,
     Quit,
-    /// `instscreen ctl watch <link>` / a second launch with a link (Linux single instance).
-    #[cfg(target_os = "linux")]
+    /// Link delivered by local activation: Linux `ctl watch` or Windows named-pipe IPC.
     Watch(String),
 }
 
@@ -451,6 +450,9 @@ pub struct App {
     /// A share waiting for the portal screen picker (Linux).
     #[cfg(target_os = "linux")]
     pending_share: Option<linux_ipc::PendingShare>,
+    /// Windows local IPC listener for warm invite activation; kept alive by the app.
+    #[cfg(windows)]
+    _activation: Option<crate::platform::windows_activation::Listener>,
     /// Always available (unlike `linux`, attached after `new` returns): wakes the UI when the
     /// portal screen picker answers.
     #[cfg(target_os = "linux")]
@@ -589,6 +591,21 @@ impl App {
         style(&cc.egui_ctx);
         let (tx, cmd_rx) = channel::<Cmd>();
         let ctx = cc.egui_ctx.clone();
+        #[cfg(windows)]
+        let activation = {
+            let tx = tx.clone();
+            let ctx = ctx.clone();
+            match crate::platform::windows_activation::Listener::start(move |link| {
+                let _ = tx.send(Cmd::Watch(link));
+                ctx.request_repaint();
+            }) {
+                Ok(listener) => Some(listener),
+                Err(e) => {
+                    eprintln!("[ativação] canal local indisponível: {e}");
+                    None
+                }
+            }
+        };
 
         // Tray + menu (D10).
         let toggle_item = MenuItem::new("Iniciar transmissão", true, None);
@@ -707,6 +724,8 @@ impl App {
             linux: None,
             #[cfg(target_os = "linux")]
             pending_share: None,
+            #[cfg(windows)]
+            _activation: activation,
             #[cfg(target_os = "linux")]
             repaint_ctx: cc.egui_ctx.clone(),
             gpu: None,
@@ -1836,8 +1855,14 @@ impl App {
                 self.watches.clear();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            #[cfg(target_os = "linux")]
-            Cmd::Watch(link) => self.open_link_from_ctl(ctx, link),
+            Cmd::Watch(link) => {
+                #[cfg(target_os = "linux")]
+                self.open_link_from_ctl(ctx, link);
+                #[cfg(windows)]
+                {
+                    let _ = self.open_activation_link(ctx, &link);
+                }
+            }
         }
     }
 }
@@ -2000,6 +2025,9 @@ impl eframe::App for App {
 }
 
 pub fn run(watch_link: Option<String>) -> Result<()> {
+    let watch_link = watch_link
+        .map(|raw| crate::platform::activation_link(&raw).map_err(|e| anyhow::anyhow!(e)))
+        .transpose()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)

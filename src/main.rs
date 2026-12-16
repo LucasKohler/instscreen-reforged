@@ -584,19 +584,67 @@ fn ctl_main(_args: &[String]) -> Result<()> {
     std::process::exit(1);
 }
 
+/// Link invocation forms accepted by the CLI and OS activation: `instscreen watch
+/// <link>` or a bare invite (`instscreen://…`, legacy `https://…`, LAN `http://…` or
+/// `#s=…&t=…`). `Ok(None)` means the arguments are another command. Invalid links are
+/// rejected here, before touching a running instance or opening a window, so the
+/// current room stays intact and the error never echoes the token.
+fn watch_argument(args: &[String]) -> Result<Option<String>, String> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(None);
+    };
+    if first == "watch" {
+        let link = args
+            .get(1)
+            .ok_or_else(|| "uso: instscreen watch <link>".to_string())?;
+        return platform::activation_link(link).map(Some);
+    }
+    let lower = first.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("instscreen:")
+        || first.starts_with('#')
+    {
+        return platform::activation_link(first).map(Some);
+    }
+    Ok(None)
+}
+
 /// GUI-subsystem exe: reattach to the terminal for CLI output, unless stdout is already
-/// redirected (pipes/files) — attaching would hide them.
-fn attach_terminal() {
+/// redirected (pipes/files) — attaching would hide them. Returns whether CLI output is
+/// available (redirected or attached to a parent console).
+fn attach_terminal() -> bool {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::System::Console::*;
         let redirected = GetStdHandle(STD_OUTPUT_HANDLE)
             .map(|h| !h.is_invalid() && !h.0.is_null())
             .unwrap_or(false);
-        if !redirected {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        if redirected {
+            true
+        } else {
+            AttachConsole(ATTACH_PARENT_PROCESS).is_ok()
         }
     }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Invalid or undeliverable invite: with a terminal/redirected output keep the normal CLI
+/// error; on a Windows GUI-subsystem launch without a console show a visible native error
+/// instead of exiting silently, without opening or changing any room.
+fn report_activation_error(message: String) -> Result<()> {
+    let cli = attach_terminal();
+    #[cfg(windows)]
+    if !cli {
+        platform::windows_activation::show_error(&message);
+        std::process::exit(1);
+    }
+    #[cfg(not(windows))]
+    let _ = cli;
+    bail!("{message}")
 }
 
 fn main() -> Result<()> {
@@ -641,24 +689,26 @@ fn main() -> Result<()> {
         // winit initializes OLE (STA) on this thread itself; capture/encoder threads init their own COM.
         return app::run(None);
     }
-    // `instscreen watch <link>` (or just a link): open the app on the matching tab.
-    let first = args.0[0].as_str();
-    if first == "watch"
-        || first.starts_with("http://")
-        || first.starts_with("https://")
-        || first.starts_with("instscreen://")
-        || first.starts_with('#')
-    {
-        let link = if first == "watch" {
-            args.0.get(1).cloned()
-        } else {
-            Some(first.to_string())
-        };
-        #[cfg(target_os = "linux")]
-        if ctl::forward_to_running(link.as_deref()) {
-            return Ok(());
+    // `instscreen watch <link>` (or just a link): warm activation forwards it to the
+    // running GUI; cold activation opens the app directly on the Watch flow.
+    match watch_argument(&args.0) {
+        Err(e) => return report_activation_error(e),
+        Ok(Some(link)) => {
+            #[cfg(target_os = "linux")]
+            match ctl::forward_link_to_running(&link) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => return report_activation_error(e),
+            }
+            #[cfg(windows)]
+            match platform::windows_activation::forward(&link) {
+                Ok(platform::windows_activation::Forward::Forwarded) => return Ok(()),
+                Ok(platform::windows_activation::Forward::NotRunning) => {}
+                Err(e) => return report_activation_error(e),
+            }
+            return app::run(Some(link));
         }
-        return app::run(link);
+        Ok(None) => {}
     }
     init_com();
     attach_terminal();
@@ -707,5 +757,49 @@ fn main() -> Result<()> {
         }
         Some(other) => bail!("comando desconhecido: {other}"),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::watch_argument;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn activation_link_forms_dispatch_to_watch() {
+        let token = "TokenFicticio123";
+        for link in [
+            format!("instscreen://sala/sala-ficticia#t={token}"),
+            format!("instscreen://#s=sala-ficticia&t={token}"),
+            format!("https://instscreen.example/#s=sala-ficticia&t={token}"),
+            format!("http://192.168.0.2:8787/#t={token}"),
+            format!("#s=sala-ficticia&t={token}"),
+        ] {
+            assert_eq!(watch_argument(&args(&[&link])), Ok(Some(link.clone())));
+            assert_eq!(
+                watch_argument(&args(&["watch", &link])),
+                Ok(Some(link.clone()))
+            );
+        }
+        assert_eq!(watch_argument(&args(&["serve"])), Ok(None));
+    }
+
+    #[test]
+    fn invalid_uri_is_an_error_without_echoing_the_token() {
+        let token = "TokenFicticioSecreto456";
+        for list in [
+            vec![format!("instscreen://sala/#t={token}")],
+            vec![format!("instscreen://sala/sala-ficticia#t={token}&t=outro")],
+            vec![format!("instscreen:/sala/sala-ficticia#t={token}")],
+            vec!["watch".to_string(), format!("instscreen://sala/#t={token}")],
+        ] {
+            let err = watch_argument(&list).expect_err("URI inválida");
+            assert!(!err.contains(token), "erro vazou token: {err}");
+        }
+        let err = watch_argument(&args(&["watch"])).expect_err("watch sem link");
+        assert!(err.contains("uso:"), "{err}");
     }
 }

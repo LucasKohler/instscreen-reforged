@@ -6,12 +6,12 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 1. Distribuição e ativação
 
-- [ ] 1.1 [worker] DEPENDE DE — nada. ALVOS — `Cargo.toml`, `src/main.rs`, `src/app/mod.rs`, `src/app/watch.rs`, `src/app/linux_ipc.rs`, `src/platform/linux/ctl.rs`, `src/platform/mod.rs`, `src/platform/windows_activation.rs` e `packaging/linux/instscreen.desktop`. Conectar a URI ao fluxo de sala e à instância em uso. Testar URI inválida e abertura a frio/quente. Conferir o acionamento pelo desktop Linux com o handler instalado. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [x] 1.1 [worker] DEPENDE DE — nada. ALVOS — `Cargo.toml`, `src/main.rs`, `src/app/mod.rs`, `src/app/watch.rs`, `src/app/linux_ipc.rs`, `src/platform/linux/ctl.rs`, `src/platform/mod.rs`, `src/platform/windows_activation.rs` e `packaging/linux/instscreen.desktop`. Conectar a URI ao fluxo de sala e à instância em uso. Testar URI inválida e abertura a frio/quente. Conferir o acionamento pelo desktop Linux com o handler instalado. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 - [ ] 1.2 [worker] DEPENDE DE — 1.1. ALVOS — `packaging/windows/instscreen.iss`, `.github/workflows/release.yml`, `LICENSE` e `src/update.rs`. Gerar o instalador Inno Setup `.exe` sem assinatura e registrar o protocolo por usuário. Validar instalação em caminho com espaços, atualização do registro e remoção na desinstalação. Conferir pacote, artefato de update e checksum com fixtures. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 - [ ] 1.3 [worker] DEPENDE DE — 1.1. ALVOS — `src/app/share.rs` e `src/app/mod.rs`. Mostrar o convite persistido na primeira abertura e permitir copiá-lo para uso na outra máquina. Testar copiar, reabrir e assistir ao acessar o convite. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 - [ ] 1.4 [codex] DEPENDE DE — 1.1, 1.2, 1.3. ALVOS — Instalações Windows limpas e integração de desktop Linux. Cronometrar cada percurso com pessoas sem conhecimento técnico, do início do download até a transmissão ou o primeiro quadro em sala já ao vivo. Incluir a interação com o SmartScreen e registrar se exibiu aviso. Medir separadamente a espera pela sala. Validar link nativo no Linux após usar a integração existente. VALIDADOR — Cenários de integração do spec e evidências dos resultados.
 
-Próximo passo: ativação do convite (1.1).
+Próximo passo: instalador Windows (1.2) e convite na primeira abertura (1.3).
 
 ## 2. Borda da captura no Windows
 

@@ -227,6 +227,17 @@ fn serve_one(
             let s = status.lock().map(|g| *g).unwrap_or_default();
             format!("ok {}", s.to_json())
         }
+        Ok(CtlCommand::Watch(link)) => match crate::platform::activation_link(&link) {
+            Err(e) => format!("err {e}"),
+            Ok(link) => {
+                if tx.send(CtlCommand::Watch(link)).is_ok() {
+                    wake();
+                    "ok".to_string()
+                } else {
+                    "err o app está encerrando".to_string()
+                }
+            }
+        },
         Ok(cmd) => {
             if tx.send(cmd).is_ok() {
                 wake();
@@ -292,17 +303,31 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Forwards a validated invite link to the running instance.
+/// `Ok(true)` means the running GUI accepted it, `Ok(false)` means no instance is
+/// listening (cold activation), `Err` means the link or the running instance
+/// rejected it; nothing in the running GUI changes on `Err`.
+pub fn forward_link_to_running(link: &str) -> Result<bool, String> {
+    forward_link_to_running_at(&default_socket_path(), link)
+}
+
+pub(crate) fn forward_link_to_running_at(path: &Path, link: &str) -> Result<bool, String> {
+    let link = crate::platform::activation_link(link)?;
+    match request(path, &format!("watch {link}")) {
+        Ok(r) if r == "ok" => Ok(true),
+        Ok(r) => Err(r.strip_prefix("err ").unwrap_or(r.as_str()).to_string()),
+        Err(ClientError::NotRunning) => Ok(false),
+        Err(ClientError::Io(e)) => Err(e),
+    }
+}
+
 /// Single-instance check: when another instance is alive, asks it to show itself (or to open
 /// `link`) and returns true, meaning this process should exit without opening a window.
 pub fn forward_to_running(link: Option<&str>) -> bool {
-    let line = match link {
-        Some(l) => format!("watch {l}"),
-        None => "show".to_string(),
-    };
-    if parse_command(&line).is_err() {
-        return false;
+    match link {
+        Some(link) => matches!(forward_link_to_running(link), Ok(true)),
+        None => matches!(request(&default_socket_path(), "show"), Ok(r) if r == "ok"),
     }
-    matches!(request(&default_socket_path(), &line), Ok(r) if r == "ok")
 }
 
 #[cfg(test)]
@@ -409,6 +434,40 @@ mod tests {
             request(&path, "show"),
             Err(ClientError::NotRunning)
         ));
+    }
+
+    #[test]
+    fn activation_warm_and_invalid_preserve_running_room() {
+        let path = tmp_sock("activation");
+        let (tx, rx) = channel();
+        let srv = Server::start(path.clone(), tx, Arc::new(|| {}), Arc::default()).unwrap();
+        let canonical = "instscreen://sala/sala-ficticia#t=TokenFicticio123";
+        assert_eq!(forward_link_to_running_at(&path, canonical), Ok(true));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CtlCommand::Watch(canonical.into())
+        );
+        let legacy = "instscreen://#s=sala-ficticia&t=TokenFicticio123";
+        assert_eq!(forward_link_to_running_at(&path, legacy), Ok(true));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CtlCommand::Watch(legacy.into())
+        );
+
+        // Invalid URI is rejected by the server before touching the UI: no
+        // command is delivered, so the current room/watches stay untouched.
+        let invalid = "instscreen://sala/sala-ficticia#t=TokenFicticio123&t=outro";
+        let err = forward_link_to_running_at(&path, invalid).unwrap_err();
+        assert!(!err.contains("TokenFicticio123"), "erro vazou token: {err}");
+        assert!(rx.try_recv().is_err(), "URI inválida não entrega comando");
+        let reply = request(&path, &format!("watch {invalid}")).unwrap();
+        assert!(reply.starts_with("err "), "{reply}");
+        assert!(!reply.contains("TokenFicticio123"), "{reply}");
+        assert!(rx.try_recv().is_err(), "URI inválida não entrega comando");
+
+        // No listener: cold activation is reported as not forwarded, not an error.
+        drop(srv);
+        assert_eq!(forward_link_to_running_at(&path, canonical), Ok(false));
     }
 
     #[test]

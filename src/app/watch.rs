@@ -564,6 +564,29 @@ impl App {
         }
     }
 
+    /// Opens a link delivered by OS activation or local IPC in the existing
+    /// Watch flow. Keeps the configured viewer name flow: with a name it starts
+    /// watching right away, without one it prefills the link field and waits.
+    /// An invalid link only reports an error and leaves the current room,
+    /// watches and prefilled link untouched.
+    pub(super) fn open_activation_link(&mut self, ctx: &egui::Context, raw: &str) -> bool {
+        let link = match crate::platform::activation_link(raw) {
+            Ok(link) => link,
+            Err(e) => {
+                self.error = Some(e);
+                self.set_window_visible(ctx, true);
+                return false;
+            }
+        };
+        self.tab = Tab::Watch;
+        self.watch_link = link;
+        if !self.cfg.viewer_name.trim().is_empty() {
+            self.start_watch(ctx);
+        }
+        self.set_window_visible(ctx, true);
+        true
+    }
+
     pub(super) fn start_watch(&mut self, ctx: &egui::Context) -> bool {
         let link = self.watch_link.trim().to_string();
         let room_link = canonical_room_link(&link);
