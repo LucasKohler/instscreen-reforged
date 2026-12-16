@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-6-redesign-ui
 Sessão 1 | Codex (gpt-6.2-sol, medium) | 2026-12-16 | ADE: Orca local / Run run_b51b0c7c5bd0 | branch: LucasKohler/etapa-6-redesign-ui
-Próxima tarefa: Conferir as segundas tentativas de 3.1 e 4.1. Depois liberar 7.1 e o ensaio 4.2.
+Próxima tarefa: Conferir a segunda tentativa da recepção (4.1). Após integração, liberar 7.1 e executar o ensaio 4.2.
 
 ## Decisões (com o porquê)
 - Base 749d05e (PR #13), artefatos de 889638b recuperados em 7a2aa18. Equivalentes ao checkpoint ignorando fim de linha; 27 links locais resolvem, incluindo 12 pares de referência.
@@ -11,6 +11,8 @@ Próxima tarefa: Conferir as segundas tentativas de 3.1 e 4.1. Depois liberar 7.
 - Para 1.1, manter a amostra restrita a debug, mas lançável sem abrir sessão de mídia. Autorizar apenas a entrada em App::run de mod.rs e a correção da atribuição OFL no README.
 - 1.1 aceita na segunda tentativa. Na integração, just verify (701 passaram, 4 ignorados no Windows; 792 passaram, 12 ignorados no Arch) e just clippy-windows passaram. Margem interna dos botões restaurada e glow restrito à ação primária e ao selo AO VIVO.
 - Amostra nativa debug conferida nos dois SOs. Capturas neon-arena-windows.png e neon-arena-linux.png no chat-scratch desta sessão. O Arch foi executado no Docker com Xvfb.
+- 3.1 aceita na segunda tentativa. HUD usa bitrate medido, tempo de encode p99, camadas do encoder e espectadores conectados; estado da sinalização vem dos brokers. Ajuste pequeno do orquestrador identificou a série de meta de bitrate.
+- Validação da 3.1 na integração: just verify em Windows (708 passaram, 4 ignorados) e Arch (799 passaram, 12 ignorados), mais just clippy-windows. Ensaio com duas máquinas e conferência visual seguem na 4.2.
 
 ## Preferências e correções do Lucas
 - Pedido atual é iniciar o primeiro lote; avançar trabalho independente. Levar ao Lucas só decisões que bloqueiam as tarefas afetadas.
@@ -25,8 +27,7 @@ Próxima tarefa: Conferir as segundas tentativas de 3.1 e 4.1. Depois liberar 7.
 - 5.1 gate_d732048be4f1: ocultar abertura automática no Linux ou implementar equivalente. Fechar alvos de integração de inicialização após a decisão.
 - 6.1 gate_47114d12c1f6: depende dos controles do change audio-por-aplicativo ainda pendente, além da 5.1 e 7.1.
 - 9.1 gate_0bbaa598601d: decisão sobre 360p real para miniaturas de tela, histerese e reinício do override. A Etapa 3 já usa 60% do orçamento por 2 avaliações, com limite de 5 s entre créditos válidos do foco; reaproveitamento depende da decisão. 360p existente é da webcam.
-- OpenSpec ready, 2/11 concluídas. Aceitar só após mudanças integradas, validação e evidência exigida pelo spec.
+- OpenSpec ready, 3/11 concluídas. Aceitar só após mudanças integradas, validação e evidência exigida pelo spec.
 
 ## Workers em andamento (dispatch: tarefa)
-- 3.1 Jornada de transmissão — Pi ctx_28420898a350, task_2b50236bcbd5, etapa6-transmissao, segunda tentativa.
 - 4.1 Jornada de recepção — Pi ctx_b5a75a4a0c9b, task_011d3f6ac938, etapa6-recepcao, segunda tentativa.

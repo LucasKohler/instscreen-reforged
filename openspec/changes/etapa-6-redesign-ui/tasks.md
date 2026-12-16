@@ -16,7 +16,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 3. Fluxo de quem transmite · 1.1–1.3
 
-- [ ] 3.1 [worker] ALVOS — `src/app/share.rs`. DEPENDE DE — 1.1, 2.1. Entregar a jornada de um transmissor só de tela. Verificar copiar com feedback ~2 s, selecionar monitor/janela, impedir iniciar sem fonte, mostrar HUD/lista que refletem sessão e parar voltando à 1.1. Ligar aviso do software 720p30 aos estados já integrados da Etapa 2. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [x] 3.1 [worker] ALVOS — `src/app/share.rs`. DEPENDE DE — 1.1, 2.1. Entregar a jornada de um transmissor só de tela. Verificar copiar com feedback ~2 s, selecionar monitor/janela, impedir iniciar sem fonte, mostrar HUD/lista que refletem sessão e parar voltando à 1.1. Ligar aviso do software 720p30 aos estados já integrados da Etapa 2. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 
 ## 4. Fluxo de quem assiste · 2.1–2.3 e 3.1
 
