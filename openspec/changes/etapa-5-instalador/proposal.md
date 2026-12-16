@@ -11,7 +11,7 @@ O cliente nativo precisa estar instalado para o convite abrir a sala. A jornada 
 - Entregar um instalador simples para Windows, compartilhado por quem transmite e por quem assiste. Registrar `instscreen://` e apresentar o link da sala na primeira abertura.
 - Validar o deep link na instalação Linux existente e integrar o artefato Windows ao release do fork com aviso MIT preservado.
 - Validar a captura de tela sem borda amarela no Windows quando o sistema permitir e orientar o usuário sobre a configuração de privacidade.
-- Cronometrar a instalação e a primeira transmissão ou recepção por pessoas sem conhecimento técnico.
+- Cronometrar a instalação e a primeira transmissão ou recepção com participante sem conhecimento técnico.
 
 ## Capabilities
 
@@ -39,7 +39,9 @@ Depende de `etapa-1-sala-fixa` pelo contrato da URI e de `etapa-0-cortes` pela d
 
 - Gerar um instalador `.exe` com Inno Setup. A instalação e o registro de `instscreen://` valem para o usuário atual.
 - Distribuir o instalador sem assinatura de código nesta etapa e registrar se o SmartScreen apresentou um aviso.
-- Medir menos de um minuto por pessoa desde o início do download até o início da transmissão ou o primeiro quadro recebido. Incluir o tempo de interação com o SmartScreen. Testar o percurso do espectador com a sala já ao vivo e medir à parte a espera quando a sala ainda estiver aguardando.
+- Medir menos de um minuto por percurso desde o início do download até o início da transmissão ou o primeiro quadro recebido. Incluir o tempo de interação com o SmartScreen. Testar o percurso do espectador com a sala já ao vivo e medir à parte a espera quando a sala ainda estiver aguardando.
+
+- Se houver apenas um participante, ele pode executar os dois percursos em instalações limpas separadas, com apoio para manter a sala ao vivo. Registrar que a mesma pessoa fez os dois percursos.
 
 ## Referências
 

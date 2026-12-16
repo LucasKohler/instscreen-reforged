@@ -26,4 +26,5 @@ A ativação do convite vem primeiro. O instalador precisa da chamada de linha d
 ## Risks / Trade-offs
 
 - Registrar a presença ou ausência de aviso do SmartScreen em cada percurso e contar o tempo de interação, desde o início do download. No percurso de transmissão, parar quando a transmissão começar. No percurso de recepção, parar no primeiro quadro da sala já ao vivo. Em um teste com a sala ainda aguardando, medir a espera à parte.
+- Com um participante, usar uma instalação limpa por percurso e preparar o outro lado fora do cronômetro. Registrar a ordem dos percursos, pois o primeiro pode familiarizar a pessoa com o instalador.
 - Testar a descoberta do executável da atualização e a verificação de checksum com o instalador presente na release.

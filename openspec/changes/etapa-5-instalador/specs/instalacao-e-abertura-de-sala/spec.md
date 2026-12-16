@@ -42,10 +42,15 @@ Ao compartilhar uma tela no Windows, o app SHALL solicitar captura sem a borda d
 
 Na primeira abertura o app SHALL mostrar o link fixo para copiar e permitir completar a primeira sessão com a meta de menos de um minuto por papel.
 
-#### Scenario: Duas pessoas leigas
+#### Scenario: Percursos de transmissão e recepção
 
 - **WHEN** Um transmissor baixa e instala o app, copia o convite e inicia a transmissão, e um amigo baixa e instala o app e abre o convite em uma sala já ao vivo
 - **THEN** O tempo do início do download até o início da transmissão ou o primeiro quadro recebido fica abaixo de um minuto para cada percurso, incluindo qualquer interação com o SmartScreen. O resultado registra se houve aviso.
+
+#### Scenario: Um participante disponível
+
+- **WHEN** Só há uma pessoa sem conhecimento técnico disponível para o teste
+- **THEN** Ela pode executar os dois percursos em instalações limpas separadas, com o outro lado preparado fora do cronômetro. O resultado registra a ordem dos percursos e que a mesma pessoa fez ambos.
 
 #### Scenario: Sala ainda aguardando
 

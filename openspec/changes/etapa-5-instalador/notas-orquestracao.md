@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-5-instalador
 Sessão 2 | Codex | 2026-12-16 | ADE: Orca | branch: LucasKohler/etapa-5-instalador
-Próxima tarefa: Executar instalações limpas, testes cronometrados e captura de monitor quando houver ambiente Windows de teste. Run Orca run_00a662372c7d.
+Próxima tarefa: Revisão cruzada do código e validação no Windows limpo quando disponível. Run Orca run_00a662372c7d.
 
 ## Decisões (com o porquê)
 - Base cf5eebd, merge do PR #12 que arquivou a etapa 4. Artefatos recuperados do checkpoint Orca 889638b.
@@ -11,6 +11,7 @@ Próxima tarefa: Executar instalações limpas, testes cronometrados e captura d
 - 1.3: convite fixo e botão de cópia na tela Transmitir. A suíte cobre egui CopyText, reabertura com o mesmo link, rotação confirmada e aceitação em Assistir. just verify passou no Windows (690 testes, 4 ignorados) e no Linux (782 testes, 12 ignorados), e just clippy-windows passou. Em Xvfb com perfil temporário e broker local de teste, a primeira abertura exibiu o cartão e o clique mudou Copiar para Copiado.
 - 2.1: Windows 11 23H2 (22631.6199), teste sintético de janela com permissão confirmou ausência visual da borda e quadros chegando. Exigir a borda na sessão deixou a borda visível e manteve os quadros. README integrado.
 - 1.2: ISCC 6.7.4 compilou o binário release nativo no Windows, pacote sem assinatura e SHA-256 6ba277c573769ac4776e55edbf70cdc9f819642fce0c9826c190f8ce1194a561. Wine isolado confirmou dois caminhos com espaços, cópia do executável e licença MIT, atualização de HKCU, preservação do segundo registro ao tirar a primeira instalação e remoção ao desinstalar a segunda. `just verify` passou no Windows (692 testes, 4 ignorados) e Linux (784 testes, 12 ignorados), incluindo fixtures do update. `just clippy-windows` também passou.
+- Lucas autorizou dispensar o segundo participante. Uma pessoa sem conhecimento técnico pode fazer os dois percursos em instalações limpas separadas, registrando ordem e participante único; SmartScreen, meta de tempo e espera medida à parte continuam previstos.
 
 ## Preferências e correções do Lucas
 - Lucas pediu a possibilidade de compartilhar tela no Windows sem a borda amarela.
@@ -21,7 +22,7 @@ Próxima tarefa: Executar instalações limpas, testes cronometrados e captura d
 - 1.3 / ctx_102baa056abb: texto promete validade perpétua e acesso direto. O teste de cópia verifica o feedback, mas falta conferir o texto enviado à área de transferência.
 
 ## Pendências e dúvidas abertas
-- 1.4: faltam instalações Windows limpas, observação do SmartScreen e os percursos cronometrados com participantes. A abertura Linux por protocolo já passou em Xvfb via GIO.
+- 1.4 (task_b0bf2e82c8ac): faltam ambiente Windows limpo, observação do SmartScreen e medição dos dois percursos. A abertura Linux por protocolo já passou em Xvfb via GIO.
 - 2.1: faltam captura de monitor e teste com permissão bloqueada em um Windows de teste. A máquina atual não tem Windows Sandbox disponível, e a sessão não tem acesso de gerenciamento ao Hyper-V.
 
 ## Workers em andamento (dispatch: tarefa)
