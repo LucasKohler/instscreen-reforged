@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-5-instalador
 Sessão 2 | Codex | 2026-12-16 | ADE: Orca | branch: LucasKohler/etapa-5-instalador
-Próxima tarefa: Receber o parecer da revisão cruzada e validar no Windows limpo quando houver ambiente disponível. Run Orca run_00a662372c7d.
+Próxima tarefa: Integrar e validar as correções dos três achados da revisão cruzada e pedir a segunda rodada. Run Orca run_00a662372c7d.
 
 ## Decisões (com o porquê)
 - Base cf5eebd, merge do PR #12 que arquivou a etapa 4. Artefatos recuperados do checkpoint Orca 889638b.
@@ -12,6 +12,7 @@ Próxima tarefa: Receber o parecer da revisão cruzada e validar no Windows limp
 - 2.1: Windows 11 23H2 (22631.6199), teste sintético de janela com permissão confirmou ausência visual da borda e quadros chegando. Exigir a borda na sessão deixou a borda visível e manteve os quadros. README integrado.
 - 1.2: ISCC 6.7.4 compilou o binário release nativo no Windows, pacote sem assinatura e SHA-256 6ba277c573769ac4776e55edbf70cdc9f819642fce0c9826c190f8ce1194a561. Wine isolado confirmou dois caminhos com espaços, cópia do executável e licença MIT, atualização de HKCU, preservação do segundo registro ao tirar a primeira instalação e remoção ao desinstalar a segunda. `just verify` passou no Windows (692 testes, 4 ignorados) e Linux (784 testes, 12 ignorados), incluindo fixtures do update. `just clippy-windows` também passou.
 - Lucas autorizou dispensar o segundo participante. Uma pessoa sem conhecimento técnico pode fazer os dois percursos em instalações limpas separadas, registrando ordem e participante único; SmartScreen, meta de tempo e espera medida à parte continuam previstos.
+- Revisão cruzada cf5eebd...b5bc01d (ctx_1e0a87da87d0): três achados encaminhados, sobre recuperação da escuta local no Windows, convite a quente com nome vazio e nova busca do ISCC após Chocolatey.
 
 ## Preferências e correções do Lucas
 - Lucas pediu a possibilidade de compartilhar tela no Windows sem a borda amarela.
@@ -26,4 +27,6 @@ Próxima tarefa: Receber o parecer da revisão cruzada e validar no Windows limp
 - 2.1: faltam captura de monitor e teste com permissão bloqueada em um Windows de teste. A máquina atual não tem Windows Sandbox disponível, e a sessão não tem acesso de gerenciamento ao Hyper-V.
 
 ## Workers em andamento (dispatch: tarefa)
-- ctx_1e0a87da87d0: revisão cruzada do intervalo cf5eebd...b5bc01d
+- ctx_0e3d6616c0ce: corrigir recuperação da escuta Windows
+- ctx_9b000320ee13: corrigir segundo convite com nome vazio
+- ctx_fae9703b9485: corrigir nova busca do ISCC
