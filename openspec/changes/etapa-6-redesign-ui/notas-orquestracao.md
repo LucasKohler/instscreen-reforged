@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-6-redesign-ui
 Sessão 1 | Codex (gpt-6.2-sol, medium) | 2026-12-16 | ADE: Orca local / Run run_b51b0c7c5bd0 | branch: LucasKohler/etapa-6-redesign-ui
-Próxima tarefa: Liberar 3.1 e 4.1 em paralelo sobre o commit do tema. Conferir as entregas no worktree de integração.
+Próxima tarefa: Conferir as entregas de 3.1 e 4.1 quando chegarem, integrar e liberar 7.1 e o ensaio 4.2.
 
 ## Decisões (com o porquê)
 - Base 749d05e (PR #13), artefatos de 889638b recuperados em 7a2aa18. Equivalentes ao checkpoint ignorando fim de linha; 27 links locais resolvem, incluindo 12 pares de referência.
@@ -26,3 +26,5 @@ Próxima tarefa: Liberar 3.1 e 4.1 em paralelo sobre o commit do tema. Conferir 
 - OpenSpec ready, 2/11 concluídas. Aceitar só após mudanças integradas, validação e evidência exigida pelo spec.
 
 ## Workers em andamento (dispatch: tarefa)
+- 3.1 Jornada de transmissão — Pi ctx_0a10d1a05bd5, task_2b50236bcbd5, etapa6-transmissao, base 2373d6a.
+- 4.1 Jornada de recepção — Pi ctx_463a48ede0fc, task_011d3f6ac938, etapa6-recepcao, base 2373d6a.
