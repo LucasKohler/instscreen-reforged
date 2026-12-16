@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-5-instalador
 Sessão 2 | Codex | 2026-12-16 | ADE: Orca | branch: LucasKohler/etapa-5-instalador
-Próxima tarefa: Receber segunda revisão cruzada e aguardar ambiente Windows limpo para concluir os cenários físicos. Run Orca run_00a662372c7d.
+Próxima tarefa: Validar SmartScreen, percursos cronometrados e captura de monitor nas duas condições de permissão quando houver Windows limpo de teste. Run Orca run_00a662372c7d.
 
 ## Decisões (com o porquê)
 - Base cf5eebd, merge do PR #12 que arquivou a etapa 4. Artefatos recuperados do checkpoint Orca 889638b.
@@ -17,6 +17,7 @@ Próxima tarefa: Receber segunda revisão cruzada e aguardar ambiente Windows li
 - R1 ativação Windows / ctx_e75de77fc825: rearme em desconexão recuperável com classificação compartilhada entre conexão imediata e overlapped. just clippy-windows e sete testes focados passaram no worktree de integração.
 - R1 segundo convite / ctx_a89a37ccea55: abre a janela de adicionar como parte do fluxo existente, preenche o segundo convite e preserva a sessão atual. O fixture de viewer reutilizado só compila para testes. Validação integrada dos três ajustes: just verify Windows 694/4, Arch Linux em Docker 785/12; just clippy-windows e OpenSpec estrito aprovados.
 - Instalador regenerado do commit 91812eb por cargo build --release --locked e ISCC 6.7.4. Pacote local sem assinatura, SHA-256 f3f54de59de274523d0a1b1ebfd120f03167c5a984d34355e8c99bc5da4d3099.
+- Revisão cruzada R2, b5bc01d..91812eb (ctx_d248d5648723): nenhum achado. Correções dos três achados R1 verificadas e revisão encerrada.
 
 ## Preferências e correções do Lucas
 - Lucas pediu a possibilidade de compartilhar tela no Windows sem a borda amarela.
@@ -33,4 +34,3 @@ Próxima tarefa: Receber segunda revisão cruzada e aguardar ambiente Windows li
 - 2.1: faltam captura de monitor e teste com permissão bloqueada em um Windows de teste. A máquina atual não tem Windows Sandbox disponível, e a sessão não tem acesso de gerenciamento ao Hyper-V.
 
 ## Workers em andamento (dispatch: tarefa)
-- ctx_d248d5648723: segunda e última rodada da revisão, intervalo b5bc01d..91812eb
