@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-5-instalador
 Sessão 2 | Codex | 2026-12-16 | ADE: Orca | branch: LucasKohler/etapa-5-instalador
-Próxima tarefa: Conferir o instalador Windows (1.2) e o convite na primeira abertura (1.3). Run Orca run_00a662372c7d.
+Próxima tarefa: Validar o instalador Windows (1.2). Run Orca run_00a662372c7d.
 
 ## Decisões (com o porquê)
 - Base cf5eebd, merge do PR #12 que arquivou a etapa 4. Artefatos recuperados do checkpoint Orca 889638b.
@@ -8,6 +8,7 @@ Próxima tarefa: Conferir o instalador Windows (1.2) e o convite na primeira abe
 - A medição começa no download, inclui SmartScreen e termina no início da transmissão ou no primeiro quadro em sala já ao vivo. Espera da sala medida à parte.
 - 1.1: no Windows, just verify passou com 687 testes e 4 ignorados, just clippy-windows e cargo build passaram. Teste com cliente incompleto confirma encerramento em menos de 1 s e reabertura do pipe. Abertura de URI inválida sem console exibiu diálogo nativo sem expor o token fictício e encerrou com código 1.
 - 1.1: no Arch Linux em Docker, just verify passou com 779 testes e 12 ignorados, gtk-guard aprovado. desktop-file-validate passou. Em Xvfb/D-Bus, just install-desktop e gio mime instalaram a associação. Dois convites fictícios via gio open preencheram a aba Assistir com os respectivos convites na mesma instância, mantendo o campo de nome vazio.
+- 1.3: convite fixo e botão de cópia na tela Transmitir. A suíte cobre egui CopyText, reabertura com o mesmo link, rotação confirmada e aceitação em Assistir. just verify passou no Windows (690 testes, 4 ignorados) e no Linux (782 testes, 12 ignorados), e just clippy-windows passou. Em Xvfb com perfil temporário e broker local de teste, a primeira abertura exibiu o cartão e o clique mudou Copiar para Copiado.
 - 2.1: Windows 11 23H2 (22631.6199), teste sintético de janela com permissão confirmou ausência visual da borda e quadros chegando. Exigir a borda na sessão deixou a borda visível e manteve os quadros. README integrado.
 
 ## Preferências e correções do Lucas
@@ -24,4 +25,3 @@ Próxima tarefa: Conferir o instalador Windows (1.2) e o convite na primeira abe
 
 ## Workers em andamento (dispatch: tarefa)
 - ctx_137eab7d9e4b: instalador Windows (1.2)
-- ctx_58a4a739ed1a: ajuste e validação da cópia na primeira abertura (1.3, task_fbdd3d5a109a)

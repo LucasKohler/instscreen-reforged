@@ -99,3 +99,4 @@
 2026-12-16 | etapa-5-instalador/1.1 | rejeitada | não rodou (gate de diff) | Encerramento da GUI pode aguardar indefinidamente a leitura síncrona do pipe no servidor. | 2 | pi ctx_e36819826603 | Codex
 2026-12-16 | etapa-5-instalador/1.1 | aceita | ok (just verify Windows e Linux; just clippy-windows; GIO e diálogo Windows) | - | 3 | pi ctx_ef0515b03f97 | Codex
 2026-12-16 | etapa-5-instalador/1.3 | rejeitada | não rodou (gate de diff) | Texto promete validade perpétua e acesso direto; teste de cópia inspeciona apenas o feedback, sem conferir a saída de clipboard. | 1 | pi ctx_102baa056abb | Codex
+2026-12-16 | etapa-5-instalador/1.3 | aceita | ok (just verify Windows e Linux; just clippy-windows; Xvfb) | - | 2 | pi ctx_58a4a739ed1a | Codex
