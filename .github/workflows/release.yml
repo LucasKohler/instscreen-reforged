@@ -37,10 +37,31 @@ jobs:
 
       - run: cargo build --release --locked
 
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Cargo.toml sem version" }
+          $version = $Matches[1]
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $found = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($found) { $iscc = $found.Source }
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup não encontrado" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & $iscc "/DAppVersion=$version" "packaging\windows\instscreen.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "dist\instscreen-setup.exe")) { throw "Inno Setup não gerou o instalador" }
+          Copy-Item target\release\instscreen.exe dist\instscreen.exe -Force
+
       - uses: actions/upload-artifact@v4
         with:
           name: dist-windows
-          path: target/release/instscreen.exe
+          path: dist/
 
   build-linux:
     runs-on: ubuntu-latest
@@ -91,10 +112,10 @@ jobs:
 
       - name: Compute checksums
         working-directory: dist
-        run: sha256sum instscreen.exe instscreen-linux-x86_64.tar.gz > SHA256SUMS.txt
+        run: sha256sum instscreen.exe instscreen-setup.exe instscreen-linux-x86_64.tar.gz > SHA256SUMS.txt
 
       - name: Create GitHub Release
         working-directory: dist
-        run: gh release create "$GITHUB_REF_NAME" instscreen.exe instscreen-linux-x86_64.tar.gz SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" instscreen.exe instscreen-setup.exe instscreen-linux-x86_64.tar.gz SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
