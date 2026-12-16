@@ -43,15 +43,48 @@ jobs:
           $cargo = Get-Content Cargo.toml -Raw
           if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Cargo.toml sem version" }
           $version = $Matches[1]
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            $found = Get-Command iscc.exe -ErrorAction SilentlyContinue
-            if ($found) { $iscc = $found.Source }
+          function Find-Iscc {
+            $roots = @()
+            foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, $env:ProgramW6432)) {
+              if ($root) { $roots += $root }
+            }
+            if ($env:LOCALAPPDATA) { $roots += (Join-Path $env:LOCALAPPDATA "Programs") }
+            foreach ($root in ($roots | Select-Object -Unique)) {
+              $candidate = Join-Path (Join-Path $root "Inno Setup 6") "ISCC.exe"
+              if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+            }
+            $found = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { return $found.Source }
+            return $null
           }
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup --no-progress -y
+
+          function Add-RegistryPathToSession {
+            $segments = @($env:PATH)
+            foreach ($scope in @("Machine", "User")) {
+              try {
+                $scopePath = [Environment]::GetEnvironmentVariable("Path", $scope)
+                if ($scopePath) { $segments += $scopePath }
+              } catch {}
+            }
+            $env:PATH = ($segments | Where-Object { $_ }) -join ([IO.Path]::PathSeparator)
           }
-          if (-not (Test-Path $iscc)) { throw "Inno Setup não encontrado" }
+
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
+              throw "Inno Setup não encontrado e Chocolatey (choco) não está disponível no PATH"
+            }
+            & choco install innosetup --no-progress -y
+            $chocoExit = $LASTEXITCODE
+            if ($chocoExit -ne 0) {
+              throw "Chocolatey falhou ao instalar innosetup (código de saída $chocoExit)"
+            }
+            Add-RegistryPathToSession
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            throw "Inno Setup 6 (ISCC.exe) não encontrado em Program Files (x86), Program Files, LocalAppData\Programs nem no PATH"
+          }
           New-Item -ItemType Directory -Force dist | Out-Null
           & $iscc "/DAppVersion=$version" "packaging\windows\instscreen.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
