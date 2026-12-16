@@ -113,3 +113,4 @@
 2026-12-16 | 1.1 | rejeitada | não rodou (rejeição na leitura do diff) | Amostra sem entrada gráfica e glow abaixo do intervalo previsto no design | 1 | pi ctx_a0fb8f2fba4f | codex
 2026-12-16 | 1.1 | aceita | ok (just verify em Windows e Arch; just clippy-windows) | - | 2 | pi ctx_b430e0a9057e | codex
 2026-12-16 | 1.1-ajustes-visuais | assumida | ok (just verify em Windows e Arch; just clippy-windows) | correção pequena | 1 | - | codex
+2026-12-16 | 3.1 | rejeitada | não rodou (rejeitada no gate de diff) | HUD exibia bitrate solicitado como medido e fixava resoluções sem dados reais | 1 | pi ctx_0a10d1a05bd5 | codex
