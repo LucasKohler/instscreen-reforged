@@ -16,15 +16,13 @@ Instalador Linux novo, portal de mídia, lançamento externo e redesenho da prim
 
 ## Decisions
 
-- Adicionar o instalador Windows como artefato de release do fork e manter o contrato do binário consumido pelo update. Incluir aviso MIT e cobertura de instalação, atualização e desinstalação para o registro do protocolo. O formato e o escopo de registro dependem da decisão da proposta.
-- Registrar a URI para chamar o binário instalado com um argumento e encaminhar a entrada ao parser da Etapa 1, incluindo instalação com espaços no caminho e cliente em execução. Reusar desktop entry e integração Linux; uma URI inválida deve produzir erro sem abrir uma sala errada.
+- Gerar o instalador `.exe` sem assinatura em `packaging/windows/instscreen.iss` e incluí-lo, com SHA-256, na release do fork. Preservar o contrato do `instscreen.exe` consumido pelo update e incluir o aviso MIT no pacote. Usar o modo não administrativo do Inno Setup. [Documentação do Inno Setup](https://jrsoftware.org/inno-setup/documentation/topic_setup_privilegesrequired.htm)
+- Registrar `instscreen://` em `HKCU\Software\Classes\instscreen` com o caminho do binário e o argumento da URI entre aspas. Atualizar o registro em reinstalações e removê-lo ao desinstalar se ainda pertencer a essa instalação. Encaminhar a entrada ao parser da Etapa 1, incluindo instalação com espaços no caminho e cliente em execução. Reusar a integração de desktop Linux. Exibir erro se a URI for inválida.
 - Usar a sala persistida na primeira abertura e preservar o fluxo de convite até a interface final da Etapa 6. Validar a jornada em instalações limpas com o mesmo pacote Windows para ambos os papéis.
 
 A ativação do convite vem primeiro. O instalador precisa da chamada de linha de comando validada, e a apresentação do convite usa o mesmo fluxo de sala. A verificação integrada vem depois que os dois estiverem prontos.
 
 ## Risks / Trade-offs
 
-- SmartScreen pode acrescentar passos → medir a jornada na condição de assinatura escolhida.
-- Mudança no release pode quebrar atualização → testar descoberta de artefato e checksum com fixtures.
-
-Condições que alteram o comportamento estão em [Perguntas em aberto](proposal.md#perguntas-em-aberto).
+- Registrar a presença ou ausência de aviso do SmartScreen em cada percurso e contar o tempo de interação, desde o início do download. No percurso de transmissão, parar quando a transmissão começar. No percurso de recepção, parar no primeiro quadro da sala já ao vivo. Em um teste com a sala ainda aguardando, medir a espera à parte.
+- Testar a descoberta do executável da atualização e a verificação de checksum com o instalador presente na release.

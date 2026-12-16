@@ -34,11 +34,11 @@ Instalador Linux novo, portal de mídia, lançamento externo e redesenho da prim
 
 Depende de `etapa-1-sala-fixa` pelo contrato da URI e de `etapa-0-cortes` pela distribuição do fork, via Etapa 1. O item 4 do redesign usa esta etapa para o teste ponta a ponta de link aberto pelo SO.
 
-## Perguntas em aberto
+## Decisões aprovadas
 
-- Qual formato/ferramenta de instalação e escopo de registro do protocolo são desejados no Windows?
-- O fork terá assinatura de código nesta etapa ou o aceite de instalação inclui o aviso SmartScreen?
-- O cronômetro de 1 min por pessoa inclui baixar o arquivo e passar pelo SmartScreen? Como medir o tempo de quem assiste quando a sala ainda está aguardando?
+- Gerar um instalador `.exe` com Inno Setup. A instalação e o registro de `instscreen://` valem para o usuário atual.
+- Distribuir o instalador sem assinatura de código nesta etapa e registrar se o SmartScreen apresentou um aviso.
+- Medir menos de um minuto por pessoa desde o início do download até o início da transmissão ou o primeiro quadro recebido. Incluir o tempo de interação com o SmartScreen. Testar o percurso do espectador com a sala já ao vivo e medir à parte a espera quando a sala ainda estiver aguardando.
 
 ## Referências
 
