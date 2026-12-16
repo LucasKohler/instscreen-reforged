@@ -45,6 +45,15 @@ Documentação interna do projeto: [PRD.md](PRD.md) (requisitos e decisões) e [
 
 O app fica no ícone da bandeja (vermelho enquanto transmite). Fechar a janela só a esconde; para sair, use **Sair** no menu da bandeja.
 
+#### Borda amarela da captura no Windows 11
+
+No Windows 11, o app pede ao sistema para capturar sem a borda de destaque. Se a opção estiver disponível, abra **Configurações → Privacidade e segurança → Bordas de captura de tela** (`ms-settings:privacy-graphicscapturewithoutborder`), permita que aplicativos da área de trabalho desativem a borda e inicie um novo compartilhamento.
+
+Comportamento confirmado no Windows 11 23H2 (build 22631.6199), em captura de janela:
+
+- com a permissão ativa para aplicativos da área de trabalho, a captura saiu sem a borda amarela e os quadros continuaram chegando;
+- com a sessão exigindo a borda (`IsBorderRequired = true`), a borda amarela apareceu e a captura continuou.
+
 ### Receber o convite (Assistir pelo app)
 
 Quem recebe o link precisa do app (Windows ou Linux): cole o link na aba **Assistir** e clique em **Assistir**. Tela cheia com **F11** ou duplo clique. O botão **+** adiciona mais um link (várias telas ao mesmo tempo, cada uma com volume e mute próprios).

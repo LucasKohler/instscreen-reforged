@@ -95,3 +95,4 @@
 2026-12-15 | Pós-R2 MQTT | aceita | ok (just verify) | - | 2 | pi ctx_8c0ec2f8cabb | Codex
 2026-12-15 | Pós-R2 diagnóstico e botão | aceita | ok (just verify) | - | 2 | pi ctx_058fe1ecd584 | Codex
 2026-12-16 | etapa-5-instalador/1.1 | rejeitada | não rodou (gate de diff) | Erro de URI inválida invisível no lançamento sem console; leitura no pipe sem limite de espera; falta validação Linux. | 1 | pi ctx_4a7db3753645 | Codex
+2026-12-16 | etapa-5-instalador/2.1 | pendente | ok (just verify) | Guia integrado e teste de janela no Windows 11 com permissão concedida; faltam captura de monitor e teste direto com permissão bloqueada em ambiente descartável. | 1 | pi ctx_83cacbd42c62 | Codex
