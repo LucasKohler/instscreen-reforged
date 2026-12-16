@@ -103,3 +103,5 @@
 2026-12-16 | etapa-5-instalador/1.2 | aceita | ok (ISCC nativo; Wine; just verify Windows e Linux; just clippy-windows) | - | 1 | pi ctx_137eab7d9e4b | Codex
 2026-12-16 | R1 instalador | aceita | ok (just verify) | - | 1 | pi ctx_fae9703b9485 | Codex
 2026-12-16 | R1 ativação Windows | rejeitada | não rodou (diff devolvido antes da integração) | duplicação de rearme do listener e de classificação da espera | 1 | pi ctx_0e3d6616c0ce | Codex
+2026-12-16 | R1 segundo convite | rejeitada | não rodou (diff devolvido antes da integração) | fixture fora dos alvos originais e atribuição repetida do convite | 1 | pi ctx_9b000320ee13 | Codex
+2026-12-16 | R1 ativação Windows | aceita | ok (just clippy-windows) | - | 2 | pi ctx_e75de77fc825 | Codex

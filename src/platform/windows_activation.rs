@@ -17,7 +17,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
+    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WIN32_ERROR,
 };
 use windows::Win32::Security::{
     ACL, ACL_REVISION, AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
@@ -258,7 +260,7 @@ fn finish_overlapped(
                 .map_err(|e| ChannelError::Io(win32_error(&e)))?;
             Ok(transferred)
         }
-        Err(e) if win32_code(&e) == 997 => {
+        Err(e) if win32_code(&e) == ERROR_IO_PENDING.0 => {
             if stop_requested(stop) {
                 cancel_and_wait(handle, ov);
                 return Err(ChannelError::Stopped);
@@ -659,6 +661,13 @@ fn create_pipe(name: &str, security: &PipeSecurity, first: bool) -> Result<HANDL
     Ok(handle)
 }
 
+fn close_pipe(handle: HANDLE) {
+    // SAFETY: the caller owns `handle` and transfers it here.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+}
+
 fn accept_loop(
     first: HANDLE,
     name: String,
@@ -673,23 +682,18 @@ fn accept_loop(
         let Some(handle) = current.take() else {
             break;
         };
-        if !wait_connect(handle, Some(shutdown.0)) {
-            // SAFETY: `handle` is owned by this thread here.
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
+        let outcome = wait_connect(handle, Some(shutdown.0));
+        if matches!(outcome, ConnectOutcome::Stopped | ConnectOutcome::Failed) {
+            close_pipe(handle);
             break;
         }
         if stop.load(Ordering::Relaxed) {
-            // SAFETY: `handle` is owned by this thread here.
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
+            close_pipe(handle);
             break;
         }
-        // Create the replacement listening instance before the connected
-        // handle can be closed by its worker: the pipe name must never vanish
-        // between two activations or a client would see absence.
+        // Create the replacement listening instance before the current handle
+        // is closed or handed to its worker: the pipe name must never vanish
+        // between two clients, including after a recoverable disconnect.
         let next = match create_pipe(&name, &security, false) {
             Ok(next) => Some(next),
             Err(e) => {
@@ -697,37 +701,39 @@ fn accept_loop(
                 None
             }
         };
-        // SAFETY: the connected handle is transferred to the worker File.
-        let raw = handle.0 as usize;
-        let on = on_link.clone();
-        let worker_shutdown = shutdown.clone();
-        let worker = std::thread::Builder::new()
-            .name("instscreen-activation-conn".into())
-            .spawn(move || {
-                // SAFETY: `raw` is the live pipe handle transferred above.
-                let file = unsafe { File::from_raw_handle(raw as RawHandle) };
-                handle_connection(file, on, worker_shutdown);
-            });
-        match worker {
-            Ok(worker) => {
-                if let Ok(mut list) = workers.lock() {
-                    list.retain(|handle| !handle.is_finished());
-                    list.push(worker);
+        if outcome == ConnectOutcome::Connected {
+            // SAFETY: the connected handle is transferred to the worker File.
+            let raw = handle.0 as usize;
+            let on = on_link.clone();
+            let worker_shutdown = shutdown.clone();
+            let worker = std::thread::Builder::new()
+                .name("instscreen-activation-conn".into())
+                .spawn(move || {
+                    // SAFETY: `raw` is the live pipe handle transferred above.
+                    let file = unsafe { File::from_raw_handle(raw as RawHandle) };
+                    handle_connection(file, on, worker_shutdown);
+                });
+            match worker {
+                Ok(worker) => {
+                    if let Ok(mut list) = workers.lock() {
+                        list.retain(|handle| !handle.is_finished());
+                        list.push(worker);
+                    }
+                }
+                Err(_) => {
+                    // SAFETY: the worker did not take the handle.
+                    close_pipe(handle);
                 }
             }
-            Err(_) => {
-                // SAFETY: the worker did not take the handle.
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-            }
+        } else {
+            // Recoverable disconnect: no client remains to handle, so close
+            // the stale instance without spawning a worker and keep listening
+            // on the replacement instance.
+            close_pipe(handle);
         }
         if stop.load(Ordering::Relaxed) {
             if let Some(next) = next {
-                // SAFETY: `next` is still owned by this thread.
-                unsafe {
-                    let _ = CloseHandle(next);
-                }
+                close_pipe(next);
             }
             break;
         }
@@ -737,54 +743,85 @@ fn accept_loop(
         }
     }
     if let Some(handle) = current {
-        // SAFETY: `handle` is still owned by this thread.
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
+        close_pipe(handle);
     }
 }
 
-fn wait_connect(handle: HANDLE, stop: Option<HANDLE>) -> bool {
+/// Classification of an immediate or overlapped `ConnectNamedPipe` attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectOutcome {
+    /// A client is connected and may be handled by a worker.
+    Connected,
+    /// A client disconnected before completion; listening can be re-armed.
+    Disconnected,
+    /// Shutdown was requested and cancellation already completed.
+    Stopped,
+    /// Fatal listener error; the accept loop must stop.
+    Failed,
+}
+
+/// Classifies a connect result (immediate return or overlapped completion).
+/// `None` is success; `Some` is the Win32 error code.
+fn classify_connect_code(code: Option<WIN32_ERROR>) -> ConnectOutcome {
+    match code {
+        None => ConnectOutcome::Connected,
+        // Client connected between CreateNamedPipeW and ConnectNamedPipe.
+        Some(ERROR_PIPE_CONNECTED) => ConnectOutcome::Connected,
+        // Normal disconnection before the connection completed.
+        Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED) => {
+            ConnectOutcome::Disconnected
+        }
+        Some(_) => ConnectOutcome::Failed,
+    }
+}
+
+fn wait_connect(handle: HANDLE, stop: Option<HANDLE>) -> ConnectOutcome {
     let event = match new_event() {
         Ok(event) => event,
-        Err(_) => return false,
+        Err(_) => return ConnectOutcome::Failed,
     };
     let mut ov = OVERLAPPED {
         hEvent: event.0,
         ..Default::default()
     };
     // SAFETY: `handle` is a live named-pipe server handle and `ov` lives for the call.
-    let result = unsafe { ConnectNamedPipe(handle, Some(&mut ov)) };
-    match result {
-        Ok(()) => true,
-        // ERROR_PIPE_CONNECTED (535): client connected between CreateNamedPipeW
-        // and ConnectNamedPipe; ERROR_NO_DATA (232): it already disconnected.
-        Err(e) if matches!(win32_code(&e), 535 | 232) => true,
-        Err(e) if win32_code(&e) == 997 => {
-            let connected = match stop {
-                Some(stop) => {
-                    let handles = [ov.hEvent, stop];
-                    // SAFETY: both handles are valid; watch connect and shutdown.
-                    let wait = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
-                    wait == WAIT_OBJECT_0
-                }
-                None => {
-                    // SAFETY: `ov.hEvent` is the event for the pending connect.
-                    let wait = unsafe { WaitForSingleObject(ov.hEvent, u32::MAX) };
-                    wait == WAIT_OBJECT_0
-                }
-            };
-            if connected {
-                let mut ignored = 0u32;
-                // SAFETY: the event signaled completion of the connect in `ov`.
-                unsafe { GetOverlappedResult(handle, &ov, &mut ignored, false) }.is_ok()
+    match unsafe { ConnectNamedPipe(handle, Some(&mut ov)) } {
+        Ok(()) => return classify_connect_code(None),
+        Err(e) if win32_code(&e) == ERROR_IO_PENDING.0 => {}
+        Err(e) => return classify_connect_code(Some(WIN32_ERROR(win32_code(&e)))),
+    }
+    let wait_outcome = match stop {
+        Some(stop) => {
+            let handles = [ov.hEvent, stop];
+            // SAFETY: both handles are valid; watch connect and shutdown.
+            let wait = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
+            if wait == WAIT_OBJECT_0 {
+                None
+            } else if wait.0 == 1 {
+                Some(ConnectOutcome::Stopped)
             } else {
-                cancel_and_wait(handle, &mut ov);
-                false
+                Some(ConnectOutcome::Failed)
             }
         }
-        Err(_) => false,
+        None => {
+            // SAFETY: `ov.hEvent` is the event for the pending connect.
+            let wait = unsafe { WaitForSingleObject(ov.hEvent, u32::MAX) };
+            if wait == WAIT_OBJECT_0 {
+                None
+            } else {
+                Some(ConnectOutcome::Failed)
+            }
+        }
+    };
+    if let Some(outcome) = wait_outcome {
+        cancel_and_wait(handle, &mut ov);
+        return outcome;
     }
+    let mut ignored = 0u32;
+    // SAFETY: the event signaled completion of the connect in `ov`.
+    let completion = unsafe { GetOverlappedResult(handle, &ov, &mut ignored, false) };
+    let code = completion.err().map(|e| WIN32_ERROR(win32_code(&e)));
+    classify_connect_code(code)
 }
 
 fn handle_connection(
@@ -843,6 +880,37 @@ mod tests {
             .unwrap()
             .as_nanos();
         format!("instscreen-test-{}-{}-{tag}", std::process::id(), nanos)
+    }
+
+    #[test]
+    fn connect_outcomes_classify_connection_disconnect_and_failure() {
+        assert_eq!(classify_connect_code(None), ConnectOutcome::Connected);
+        assert_eq!(
+            classify_connect_code(Some(ERROR_PIPE_CONNECTED)),
+            ConnectOutcome::Connected
+        );
+        for code in [ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED] {
+            assert_eq!(
+                classify_connect_code(Some(code)),
+                ConnectOutcome::Disconnected,
+                "código {}",
+                code.0
+            );
+        }
+        for code in [
+            WIN32_ERROR(2),
+            WIN32_ERROR(5),
+            WIN32_ERROR(6),
+            WIN32_ERROR(87),
+            WIN32_ERROR(995),
+        ] {
+            assert_eq!(
+                classify_connect_code(Some(code)),
+                ConnectOutcome::Failed,
+                "código {}",
+                code.0
+            );
+        }
     }
 
     #[test]
@@ -966,7 +1034,7 @@ mod tests {
             // SAFETY: the handle is transferred exclusively to this thread.
             let handle = HANDLE(raw as *mut c_void);
             let stop = new_event().unwrap();
-            if wait_connect(handle, Some(stop.0)) {
+            if wait_connect(handle, Some(stop.0)) == ConnectOutcome::Connected {
                 let _ = connected_tx.send(());
                 let _ = close_rx.recv_timeout(Duration::from_secs(5));
             }

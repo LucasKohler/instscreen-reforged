@@ -14,6 +14,7 @@ Próxima tarefa: Integrar e validar as correções dos três achados da revisão
 - Lucas autorizou dispensar o segundo participante. Uma pessoa sem conhecimento técnico pode fazer os dois percursos em instalações limpas separadas, registrando ordem e participante único; SmartScreen, meta de tempo e espera medida à parte continuam previstos.
 - Revisão cruzada cf5eebd...b5bc01d (ctx_1e0a87da87d0): três achados encaminhados, sobre recuperação da escuta local no Windows, convite a quente com nome vazio e nova busca do ISCC após Chocolatey.
 - R1 instalador / ctx_fae9703b9485: redetecção do ISCC com verificação de saída do Chocolatey. Em PowerShell, passaram detecção prévia fora de x86, descoberta após instalação simulada, PATH e falha simulada do Chocolatey. just verify no worktree de integração passou com 692 testes e 4 ignorados.
+- R1 ativação Windows / ctx_e75de77fc825: rearme em desconexão recuperável com classificação compartilhada entre conexão imediata e overlapped. just clippy-windows e sete testes focados passaram no worktree de integração.
 
 ## Preferências e correções do Lucas
 - Lucas pediu a possibilidade de compartilhar tela no Windows sem a borda amarela.
@@ -23,11 +24,11 @@ Próxima tarefa: Integrar e validar as correções dos três achados da revisão
 - 1.1 / ctx_e36819826603: cliente com prazo e diálogo corrigidos, mas o encerramento da GUI aguardava a leitura síncrona no pipe. A correção de ctx_ef0515b03f97 passou.
 - 1.3 / ctx_102baa056abb: texto promete validade perpétua e acesso direto. O teste de cópia verifica o feedback, mas falta conferir o texto enviado à área de transferência.
 - R1 ativação / ctx_0e3d6616c0ce: recuperação identifica a desconexão, mas duplica a transição de rearme e distingue artificialmente a classificação da espera. Simplificação solicitada ao mesmo worker.
+- R1 segundo convite / ctx_9b000320ee13: fixture reaproveitado exigia src/viewer.rs fora dos alvos originais. Escopo do teste ampliado explicitamente apenas para cfg(test) e solicitada simplificação do diff.
 
 ## Pendências e dúvidas abertas
 - 1.4 (task_b0bf2e82c8ac): faltam ambiente Windows limpo, observação do SmartScreen e medição dos dois percursos. A abertura Linux por protocolo já passou em Xvfb via GIO.
 - 2.1: faltam captura de monitor e teste com permissão bloqueada em um Windows de teste. A máquina atual não tem Windows Sandbox disponível, e a sessão não tem acesso de gerenciamento ao Hyper-V.
 
 ## Workers em andamento (dispatch: tarefa)
-- ctx_e75de77fc825: simplificar recuperação da escuta Windows
-- ctx_9b000320ee13: corrigir segundo convite com nome vazio
+- ctx_a89a37ccea55: simplificar segundo convite com nome vazio e reutilizar fixture de teste
