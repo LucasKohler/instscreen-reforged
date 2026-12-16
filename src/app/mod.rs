@@ -50,8 +50,7 @@ enum Cmd {
     SmartShare,
     Show,
     Quit,
-    /// `instscreen ctl watch <link>` / a second launch with a link (Linux single instance).
-    #[cfg(target_os = "linux")]
+    /// Link delivered by local activation: Linux `ctl watch` or Windows named-pipe IPC.
     Watch(String),
 }
 
@@ -82,6 +81,32 @@ pub(super) enum RoomIntent {
 #[cfg(test)]
 fn fixed_room_in_use<'a>(fixed: Option<&Room>, mut rooms: impl Iterator<Item = &'a Room>) -> bool {
     fixed.is_some_and(|fixed| rooms.any(|room| room == fixed))
+}
+
+/// Invite presented on the ready screen before any share starts: the
+/// persisted fixed room owned by this GUI with its publisher's signed
+/// owner anchor. `None` when this GUI is not the fixed-room publisher
+/// (spectator launch, lease held elsewhere, or publisher unavailable), so
+/// the ready screen never presents an invite that is not ready.
+fn fixed_invite_link(owner: Option<&OwnerPresence>) -> Option<String> {
+    owner.and_then(OwnerPresence::ready_invite)
+}
+
+/// Clipboard write plus the ~2 s "Copiado" feedback shared by copy actions.
+fn copy_text_with_feedback(
+    copied: &mut Option<(String, Instant)>,
+    ctx: &egui::Context,
+    text: &str,
+) {
+    ctx.copy_text(text.to_string());
+    *copied = Some((text.to_string(), Instant::now()));
+}
+
+/// True while `text` is the most recent copy within the ~2 s feedback window.
+fn text_was_copied(copied: &Option<(String, Instant)>, text: &str) -> bool {
+    copied
+        .as_ref()
+        .is_some_and(|(t, at)| t == text && at.elapsed() < Duration::from_secs(2))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -349,6 +374,14 @@ impl OwnerPresence {
         self.relay.as_ref().map(|relay| relay.invite_link(room))
     }
 
+    /// Invite presented on the ready screen before a share starts: the
+    /// persisted fixed pair with the publisher's signed owner anchor.
+    /// `None` while the publisher is down so the UI never presents a ready
+    /// invite without a publisher behind it.
+    pub(super) fn ready_invite(&self) -> Option<String> {
+        self.invite_link(self.room())
+    }
+
     /// The capture stopped, failed or aborted: remove its handler and fall
     /// back to `Online` on the same instance/connection/lease. Without a
     /// capture this is a no-op (already `Online`, no revision advance).
@@ -451,6 +484,9 @@ pub struct App {
     /// A share waiting for the portal screen picker (Linux).
     #[cfg(target_os = "linux")]
     pending_share: Option<linux_ipc::PendingShare>,
+    /// Windows local IPC listener for warm invite activation; kept alive by the app.
+    #[cfg(windows)]
+    _activation: Option<crate::platform::windows_activation::Listener>,
     /// Always available (unlike `linux`, attached after `new` returns): wakes the UI when the
     /// portal screen picker answers.
     #[cfg(target_os = "linux")]
@@ -589,6 +625,21 @@ impl App {
         style(&cc.egui_ctx);
         let (tx, cmd_rx) = channel::<Cmd>();
         let ctx = cc.egui_ctx.clone();
+        #[cfg(windows)]
+        let activation = {
+            let tx = tx.clone();
+            let ctx = ctx.clone();
+            match crate::platform::windows_activation::Listener::start(move |link| {
+                let _ = tx.send(Cmd::Watch(link));
+                ctx.request_repaint();
+            }) {
+                Ok(listener) => Some(listener),
+                Err(e) => {
+                    eprintln!("[ativação] canal local indisponível: {e}");
+                    None
+                }
+            }
+        };
 
         // Tray + menu (D10).
         let toggle_item = MenuItem::new("Iniciar transmissão", true, None);
@@ -707,6 +758,8 @@ impl App {
             linux: None,
             #[cfg(target_os = "linux")]
             pending_share: None,
+            #[cfg(windows)]
+            _activation: activation,
             #[cfg(target_os = "linux")]
             repaint_ctx: cc.egui_ctx.clone(),
             gpu: None,
@@ -804,6 +857,82 @@ impl App {
             app.start_watch(&cc.egui_ctx);
         }
         app
+    }
+
+    /// Minimal in-memory App for UI-flow tests: no tray, no broker and no
+    /// background worker besides the channels the real constructor owns.
+    /// Needed because `App::new` always starts tray/update threads and
+    /// profile side effects; there is no inert production constructor.
+    #[cfg(test)]
+    pub(super) fn test_fixture() -> Self {
+        let (_tx, cmd_rx) = channel::<Cmd>();
+        Self {
+            #[cfg(target_os = "linux")]
+            linux: None,
+            #[cfg(target_os = "linux")]
+            pending_share: None,
+            #[cfg(windows)]
+            _activation: None,
+            #[cfg(target_os = "linux")]
+            repaint_ctx: egui::Context::default(),
+            gpu: None,
+            cfg: AppConfig::default(),
+            owner: None,
+            sessions: vec![],
+            session_sources: vec![],
+            cur: 0,
+            adding_share: false,
+            pending_new_link: None,
+            error: None,
+            monitors: vec![],
+            thumbs: vec![],
+            windows: vec![],
+            webcams: vec![],
+            apps: vec![],
+            discord: false,
+            cmd_rx,
+            tray: None,
+            tray_live: false,
+            toggle_item: MenuItem::new("Iniciar transmissão", true, None),
+            #[cfg(windows)]
+            _hotkeys: None,
+            hotkey_ok: false,
+            hotkey_status: [false; 2],
+            quitting: false,
+            measuring: None,
+            copied: None,
+            hidden: false,
+            idle_hidden: Arc::default(),
+            tab: Tab::Share,
+            settings_tab: SettingsTab::Profile,
+            hist: VecDeque::with_capacity(60),
+            hist_at: Instant::now(),
+            watches: vec![],
+            discovery: None,
+            discovery_link: None,
+            focus: 0,
+            watch_layout: WatchLayout::Grid,
+            spare_views: vec![],
+            decode_budget: Arc::new(crate::stats::SharedDecodeBudget::default()),
+            self_view: VideoView::default(),
+            adding: false,
+            adding_focus: false,
+            add_error: None,
+            watch_link: String::new(),
+            join_link_draft: String::new(),
+            fullscreen: false,
+            pip: false,
+            show_stats: false,
+            last_move: Instant::now(),
+            toasts: vec![],
+            devices: None,
+            net_brokers_draft: String::new(),
+            net_stun_draft: String::new(),
+            net_dirty: false,
+            update: Arc::default(),
+            updating: None,
+            update_err: None,
+        }
     }
 
     pub(super) fn open_settings(&mut self, sub: SettingsTab) {
@@ -1572,15 +1701,18 @@ impl App {
         }
     }
 
+    /// Fixed-room invite to present on the ready screen before a share
+    /// starts; `None` when this GUI does not own/announce the fixed room.
+    pub(super) fn fixed_invite(&self) -> Option<String> {
+        fixed_invite_link(self.owner.as_ref())
+    }
+
     pub(super) fn copy(&mut self, ui: &egui::Ui, text: &str) {
-        ui.ctx().copy_text(text.to_string());
-        self.copied = Some((text.to_string(), Instant::now()));
+        copy_text_with_feedback(&mut self.copied, ui.ctx(), text);
     }
 
     pub(super) fn was_copied(&self, text: &str) -> bool {
-        self.copied
-            .as_ref()
-            .is_some_and(|(t, at)| t == text && at.elapsed() < Duration::from_secs(2))
+        text_was_copied(&self.copied, text)
     }
 
     /// Notification banners stacked at the top right, each for a few seconds.
@@ -1836,8 +1968,14 @@ impl App {
                 self.watches.clear();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            #[cfg(target_os = "linux")]
-            Cmd::Watch(link) => self.open_link_from_ctl(ctx, link),
+            Cmd::Watch(link) => {
+                #[cfg(target_os = "linux")]
+                self.open_link_from_ctl(ctx, link);
+                #[cfg(windows)]
+                {
+                    let _ = self.open_activation_link(ctx, &link);
+                }
+            }
         }
     }
 }
@@ -2000,6 +2138,9 @@ impl eframe::App for App {
 }
 
 pub fn run(watch_link: Option<String>) -> Result<()> {
+    let watch_link = watch_link
+        .map(|raw| crate::platform::activation_link(&raw).map_err(|e| anyhow::anyhow!(e)))
+        .transpose()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
@@ -2147,6 +2288,17 @@ mod tests {
         let path = dir.join("config.json");
         let json = serde_json::json!({"room": {"id": room.id, "token": room.token}});
         std::fs::write(&path, json.to_string()).unwrap();
+        (dir, path)
+    }
+
+    fn empty_profile(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-invite-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
         (dir, path)
     }
 
@@ -2488,6 +2640,222 @@ mod tests {
         wait_kind(&broker, &room.token, PresenceKind::Live);
         owner.capture_stopped();
         wait_kind(&broker, &room.token, PresenceKind::Online);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_open_presents_and_copies_the_persisted_fixed_invite() {
+        // Primeira abertura sem configuração: a sala fixa é gerada e
+        // persistida, o publisher sobe Online e o convite assinado já é
+        // apresentado antes de qualquer transmissão; copiá-lo emite o
+        // CopyText da egui e arma o feedback de 2 s existente.
+        let (dir, path) = empty_profile("first-open");
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let owner = enter_owner(&mut cfg, &path, &broker).expect("sala fixa na primeira abertura");
+        let link = super::fixed_invite_link(Some(&owner)).expect("convite apresentado");
+        assert!(link.starts_with("instscreen://sala/"));
+        let (room, anchor) = crate::relay::parse_join_link(&link).expect("convite assinado");
+        assert_eq!(&room, owner.room());
+        assert_eq!(
+            anchor,
+            super::anchor_pubhex(cfg.owner_signing_key.as_deref().unwrap_or_default())
+        );
+        assert_eq!(cfg.room, Some(room.clone()));
+        let disk = std::fs::read_to_string(&path).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(disk.trim_start_matches('\u{feff}')).unwrap();
+        assert_eq!(json["room"]["id"].as_str(), Some(room.id.as_str()));
+        assert_eq!(json["room"]["token"].as_str(), Some(room.token.as_str()));
+        assert!(super::fixed_invite_link(None).is_none());
+
+        let ctx = eframe::egui::Context::default();
+        let mut copied = None;
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::pos2(0.0, 0.0),
+                eframe::egui::vec2(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            super::copy_text_with_feedback(&mut copied, ctx, &link);
+        });
+        output.textures_delta.clear();
+        let copied_commands: Vec<&str> = output
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                eframe::egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied_commands, vec![link.as_str()]);
+        assert_eq!(
+            copied.as_ref().map(|(t, _)| t.as_str()),
+            Some(link.as_str())
+        );
+        assert!(super::text_was_copied(&copied, &link));
+        assert!(!super::text_was_copied(
+            &copied,
+            "instscreen://sala/outra#t=x"
+        ));
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopening_keeps_the_same_fixed_invite_and_only_confirmed_rotation_changes_it() {
+        // Reabrir o app (nova instância lendo o mesmo perfil) reutiliza a
+        // dupla persistida e a chave do dono: o convite apresentado é
+        // idêntico. Só a rotação explicitamente confirmada o substitui.
+        let (dir, path) = empty_profile("reopen");
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let first = enter_owner(&mut cfg, &path, &broker).expect("primeira abertura");
+        let first_room = first.room().clone();
+        let first_link = super::fixed_invite_link(Some(&first)).expect("convite da abertura");
+        drop(first);
+
+        let mut cfg2 = crate::config::AppConfig::default();
+        let mut second = enter_owner(&mut cfg2, &path, &broker).expect("reabertura");
+        let second_link = super::fixed_invite_link(Some(&second)).expect("convite reaberto");
+        assert_eq!(second.room(), &first_room);
+        assert_eq!(second_link, first_link);
+        assert_eq!(cfg2.room, Some(first_room.clone()));
+
+        second.rotate(&mut cfg2).unwrap();
+        let rotated_link = super::fixed_invite_link(Some(&second)).expect("convite novo");
+        assert_ne!(rotated_link, first_link);
+        let (rotated_room, _) =
+            crate::relay::parse_join_link(&rotated_link).expect("convite novo assinado");
+        assert_eq!(&rotated_room, second.room());
+        assert_ne!(rotated_room, first_room);
+
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn activate_link(app: &mut super::App, ctx: &eframe::egui::Context, raw: &str) -> bool {
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::pos2(0.0, 0.0),
+                eframe::egui::vec2(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut activated = false;
+        let mut output = ctx.run_ui(input, |ctx| {
+            activated = app.open_activation_link(ctx, raw);
+        });
+        output.textures_delta.clear();
+        activated
+    }
+
+    #[test]
+    fn second_activation_without_name_opens_add_watch_with_invite_ready() {
+        // Sem nome configurado e com uma sessão já em memória, ativar um
+        // convite reusa a janela existente de adicionar transmissão: o novo
+        // convite fica preenchido e focado para confirmação, a sessão atual
+        // permanece intacta e nenhuma rede é iniciada.
+        use super::{App, Stream, Tab};
+        use crate::video::VideoView;
+        use crate::viewer::{TrackKind, Watch};
+        const FIRST: &str = "instscreen://sala/sala-ficticia-um#t=TokenFicticioUm";
+        const SECOND: &str = "instscreen://sala/sala-ficticia-dois#t=TokenFicticioDois";
+        let ctx = eframe::egui::Context::default();
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.cfg.viewer_name.clear();
+
+        // Primeira abertura sem nome preserva o fluxo da tela Assistir.
+        assert!(activate_link(&mut app, &ctx, FIRST));
+        assert!(matches!(app.tab, Tab::Watch));
+        assert_eq!(app.watch_link, FIRST);
+        assert!(!app.adding);
+        assert!(app.watches.is_empty());
+
+        // Sessão existente em memória, sem thread nem sockets de rede.
+        let watch = Watch::test_watch("w-existente:", app.decode_budget.clone());
+        let phase = watch.phase.clone();
+        app.watches.push(Stream {
+            link: FIRST.to_string(),
+            room_link: FIRST.to_string(),
+            target: None,
+            watch,
+            views: [VideoView::default(), VideoView::default()],
+            volume: 1.0,
+            muted: false,
+            focus_kind: TrackKind::Screen,
+            prev_kind: TrackKind::Screen,
+        });
+        app.focus = 0;
+        app.adding = false;
+        app.watch_link.clear();
+
+        // Segunda ativação: abre a janela de adicionar com o novo convite.
+        assert!(activate_link(&mut app, &ctx, SECOND));
+        assert!(matches!(app.tab, Tab::Watch));
+        assert_eq!(app.watch_link, SECOND);
+        assert!(app.adding, "janela de adicionar transmissão visível");
+        assert!(app.adding_focus, "campo focado para confirmação");
+        assert!(app.add_error.is_none());
+        assert_eq!(app.watches.len(), 1, "sessão atual preservada");
+        assert_eq!(app.watches[0].link, FIRST);
+        assert_eq!(app.watches[0].room_link, FIRST);
+        assert!(std::sync::Arc::ptr_eq(&app.watches[0].watch.phase, &phase));
+        assert_eq!(app.focus, 0);
+        assert!(app.discovery.is_none(), "sem iniciar rede ou descoberta");
+
+        // Reativar o convite da própria sessão não pode ser apagado pelo
+        // open_add_watch (que limpa campo duplicado): o campo fica preenchido.
+        assert!(activate_link(&mut app, &ctx, FIRST));
+        assert_eq!(app.watch_link, FIRST);
+        assert!(app.adding);
+        assert_eq!(app.watches.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&app.watches[0].watch.phase, &phase));
+
+        // URI inválida só reporta erro e preserva sala, link e campos.
+        assert!(!activate_link(
+            &mut app,
+            &ctx,
+            "instscreen://sala/sala-ficticia#t=TokenA&t=TokenB"
+        ));
+        assert!(app.error.is_some());
+        assert_eq!(app.watch_link, FIRST);
+        assert!(app.adding);
+        assert_eq!(app.watches.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&app.watches[0].watch.phase, &phase));
+    }
+
+    #[test]
+    fn fixed_invite_opens_watch_flow_for_the_persisted_room() {
+        // O mesmo convite copiado na primeira abertura atravessa a ativação
+        // da 1.1 e o parse do fluxo Assistir, com a dupla persistida e a
+        // presença Online publicada no tópico da sala.
+        let (dir, path) = empty_profile("watch");
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        let owner = enter_owner(&mut cfg, &path, &broker).expect("dono da sala fixa");
+        let link = super::fixed_invite_link(Some(&owner)).expect("convite fixo");
+        let activated =
+            crate::platform::activation_link(&link).expect("ativação aceita o convite fixo");
+        assert_eq!(activated, link);
+        match crate::viewer::parse_link(&activated).expect("fluxo Assistir aceita o convite") {
+            crate::viewer::Link::Internet { room, token } => {
+                assert_eq!(room, owner.room().id);
+                assert!(crate::signal::token_eq(&token, &owner.room().token));
+            }
+            other => panic!("convite fixo deveria abrir Assistir pela internet: {other:?}"),
+        }
+        wait_kind(&broker, &owner.room().token, PresenceKind::Online);
+        let (notice, is_will, offline) = retained_notice(&broker, &owner.room().token);
+        assert_eq!(notice.kind, PresenceKind::Online);
+        assert!(!is_will && !offline);
+
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

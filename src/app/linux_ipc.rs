@@ -159,13 +159,10 @@ impl App {
     }
 
     /// Opens `link` from `instscreen ctl watch <link>` (or a second launch with a link).
+    /// Validation lives in the shared activation path so an invalid link keeps
+    /// the room in use intact and only reports an error.
     pub(super) fn open_link_from_ctl(&mut self, ctx: &egui::Context, link: String) {
-        self.tab = super::Tab::Watch;
-        self.watch_link = link;
-        if !self.cfg.viewer_name.trim().is_empty() {
-            self.start_watch(ctx);
-        }
-        self.set_window_visible(ctx, true);
+        let _ = self.open_activation_link(ctx, &link);
     }
 }
 

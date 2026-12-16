@@ -495,15 +495,19 @@ mod tests {
 
     #[test]
     fn picks_only_newer_own_release() {
+        let setup = "https://github.com/LucasKohler/instscreen-reforged/releases/download/v0.5.0/instscreen-setup.exe";
         let j = |tag: &str, url: &str| {
             serde_json::json!({"tag_name": tag, "assets": [
                 {"name": "outro.zip", "browser_download_url": "https://github.com/x", "size": 1},
+                {"name": "instscreen-setup.exe", "browser_download_url": setup, "size": 4096,
+                 "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"},
                 {"name": "instscreen.exe", "browser_download_url": url, "size": 15,
                  "digest": "sha256:ABCD"}
             ]})
         };
         let ok = "https://github.com/LucasKohler/instscreen-reforged/releases/download/v0.5.0/instscreen.exe";
         let r = newer(&j("v0.5.0", ok), "0.4.1").unwrap();
+        assert_eq!(r.url, ok, "o update escolhe o executável, não o instalador");
         assert_eq!(
             (r.version.as_str(), r.size, r.sha256.as_str()),
             ("0.5.0", 15, "abcd")
@@ -521,5 +525,92 @@ mod tests {
             {"name": "instscreen.exe", "browser_download_url": ok, "size": 15}
         ]});
         assert!(newer(&no_digest, "0.4.1").is_none());
+        // The installer alone is never a substitute for the update executable.
+        let only_installer = serde_json::json!({"tag_name": "v9.0.0", "assets": [
+            {"name": "instscreen-setup.exe", "browser_download_url": setup, "size": 4096,
+             "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"}
+        ]});
+        assert!(newer(&only_installer, "0.4.1").is_none());
+    }
+
+    #[test]
+    fn release_fixture_with_installer_picks_exe_and_verifies_its_sha256() {
+        let exe = b"fixture instscreen.exe binary";
+        let installer = b"fixture instscreen-setup.exe binary";
+        let exe_sha = sha256_hex(exe);
+        let setup_sha = sha256_hex(installer);
+        assert_ne!(exe_sha, setup_sha);
+
+        let release = serde_json::json!({
+            "tag_name": "v0.11.0",
+            "assets": [
+                {
+                    "name": "instscreen-setup.exe",
+                    "browser_download_url": "https://github.com/LucasKohler/instscreen-reforged/releases/download/v0.11.0/instscreen-setup.exe",
+                    "size": installer.len(),
+                    "digest": format!("sha256:{setup_sha}")
+                },
+                {
+                    "name": "instscreen.exe",
+                    "browser_download_url": "https://github.com/LucasKohler/instscreen-reforged/releases/download/v0.11.0/instscreen.exe",
+                    "size": exe.len(),
+                    "digest": format!("sha256:{exe_sha}")
+                }
+            ]
+        });
+        let picked = newer(&release, "0.10.1").expect("release mais nova");
+        assert!(picked.url.ends_with("/instscreen.exe"));
+        assert_eq!(picked.size, exe.len());
+        assert_eq!(picked.sha256, exe_sha);
+        assert!(verify_sha256(exe, &picked.sha256).is_ok());
+        assert!(
+            verify_sha256(installer, &picked.sha256).is_err(),
+            "o hash do instalador não pode validar o executável"
+        );
+    }
+
+    #[test]
+    fn windows_package_declares_per_user_protocol_and_release_artifacts() {
+        let iss = include_str!("../packaging/windows/instscreen.iss");
+        for contract in [
+            "PrivilegesRequired=lowest",
+            "DefaultDirName={localappdata}\\Programs\\instScreen",
+            "Software\\Classes\\instscreen",
+            "shell\\open\\command",
+            "LicenseFile=..\\..\\LICENSE",
+            "DestName: \"LICENSE.txt\"",
+            "CurUninstallStepChanged",
+            "RegQueryStringValue",
+            "RegDeleteKeyIncludingSubkeys",
+            "InstalledProtocolCommand",
+        ] {
+            assert!(
+                iss.contains(contract),
+                "instalador fora do contrato: {contract}"
+            );
+        }
+        let quoted_command = "ValueData: \"\"\"{app}\\instscreen.exe\"\" \"\"%1\"\"\"";
+        assert!(
+            iss.contains(quoted_command),
+            "comando do protocolo precisa citar executável e URI"
+        );
+        assert!(
+            !iss.contains("SignTool"),
+            "instalador não é assinado nesta etapa"
+        );
+        assert!(!iss.contains("PrivilegesRequired=admin"));
+        assert!(!iss.contains("uninsdeletekey"));
+
+        let release = include_str!("../.github/workflows/release.yml");
+        for contract in [
+            "packaging\\windows\\instscreen.iss",
+            "sha256sum instscreen.exe instscreen-setup.exe instscreen-linux-x86_64.tar.gz > SHA256SUMS.txt",
+            "instscreen.exe instscreen-setup.exe instscreen-linux-x86_64.tar.gz SHA256SUMS.txt",
+        ] {
+            assert!(
+                release.contains(contract),
+                "release fora do contrato: {contract}"
+            );
+        }
     }
 }

@@ -37,10 +37,64 @@ jobs:
 
       - run: cargo build --release --locked
 
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Cargo.toml sem version" }
+          $version = $Matches[1]
+          function Find-Iscc {
+            $roots = @()
+            foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, $env:ProgramW6432)) {
+              if ($root) { $roots += $root }
+            }
+            if ($env:LOCALAPPDATA) { $roots += (Join-Path $env:LOCALAPPDATA "Programs") }
+            foreach ($root in ($roots | Select-Object -Unique)) {
+              $candidate = Join-Path (Join-Path $root "Inno Setup 6") "ISCC.exe"
+              if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+            }
+            $found = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { return $found.Source }
+            return $null
+          }
+
+          function Add-RegistryPathToSession {
+            $segments = @($env:PATH)
+            foreach ($scope in @("Machine", "User")) {
+              try {
+                $scopePath = [Environment]::GetEnvironmentVariable("Path", $scope)
+                if ($scopePath) { $segments += $scopePath }
+              } catch {}
+            }
+            $env:PATH = ($segments | Where-Object { $_ }) -join ([IO.Path]::PathSeparator)
+          }
+
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
+              throw "Inno Setup não encontrado e Chocolatey (choco) não está disponível no PATH"
+            }
+            & choco install innosetup --no-progress -y
+            $chocoExit = $LASTEXITCODE
+            if ($chocoExit -ne 0) {
+              throw "Chocolatey falhou ao instalar innosetup (código de saída $chocoExit)"
+            }
+            Add-RegistryPathToSession
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            throw "Inno Setup 6 (ISCC.exe) não encontrado em Program Files (x86), Program Files, LocalAppData\Programs nem no PATH"
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & $iscc "/DAppVersion=$version" "packaging\windows\instscreen.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "dist\instscreen-setup.exe")) { throw "Inno Setup não gerou o instalador" }
+          Copy-Item target\release\instscreen.exe dist\instscreen.exe -Force
+
       - uses: actions/upload-artifact@v4
         with:
           name: dist-windows
-          path: target/release/instscreen.exe
+          path: dist/
 
   build-linux:
     runs-on: ubuntu-latest
@@ -91,10 +145,10 @@ jobs:
 
       - name: Compute checksums
         working-directory: dist
-        run: sha256sum instscreen.exe instscreen-linux-x86_64.tar.gz > SHA256SUMS.txt
+        run: sha256sum instscreen.exe instscreen-setup.exe instscreen-linux-x86_64.tar.gz > SHA256SUMS.txt
 
       - name: Create GitHub Release
         working-directory: dist
-        run: gh release create "$GITHUB_REF_NAME" instscreen.exe instscreen-linux-x86_64.tar.gz SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" instscreen.exe instscreen-setup.exe instscreen-linux-x86_64.tar.gz SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

@@ -487,6 +487,46 @@ impl App {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
+    /// Ready-screen fixed-room invite (etapa 5, 1.3; tela 1.1 as functional
+    /// reference): shows the persisted room invite before any share starts
+    /// and copies it with the existing ~2 s feedback. There is no rotate
+    /// action here: the pair only changes through the confirmed "Novo link"
+    /// flow, so reopening or starting a share keeps the same invite.
+    fn fixed_invite_card(&mut self, ui: &mut egui::Ui, link: &str) {
+        egui::Frame::new()
+            .fill(s1())
+            .stroke(Stroke::new(1.0, line()))
+            .corner_radius(4)
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(dt("Link fixo da sala", 13.5));
+                let mut shown = link;
+                ui.add(
+                    egui::TextEdit::singleline(&mut shown)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace)
+                        .margin(vec2(10.0, 9.0)),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let label = if self.was_copied(link) {
+                        "\u{E73E}  Copiado"
+                    } else {
+                        "\u{E8C8}  Copiar link"
+                    };
+                    if ghost(ui, label, 36.0).clicked() {
+                        self.copy(ui, link);
+                    }
+                    ui.add(
+                        egui::Label::new(muted("Mande o link para quem vai assistir.", 12.5))
+                            .wrap(),
+                    );
+                });
+            });
+    }
+
     pub(super) fn ready(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("share-actions")
             .resizable(false)
@@ -605,6 +645,12 @@ impl App {
         egui::Frame::new()
             .inner_margin(Margin::symmetric(24, 22))
             .show(ui, |ui| {
+                if self.sessions.is_empty()
+                    && let Some(link) = self.fixed_invite()
+                {
+                    self.fixed_invite_card(ui, &link);
+                    ui.add_space(14.0);
+                }
                 let (title, sub) = self.source_caption();
                 let r = self.monitor_rect(ui);
                 screen(ui, r, Stroke::new(1.0, line()));

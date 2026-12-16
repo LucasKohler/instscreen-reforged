@@ -1231,6 +1231,29 @@ impl Watch {
         *self.presence_state.lock().unwrap()
     }
 
+    /// Inert watch fixture shared with other modules' tests: no signaling
+    /// thread, no sockets and no decode accounts, only in-memory state.
+    #[cfg(test)]
+    pub(crate) fn test_watch(owner: &str, budget: Arc<crate::stats::SharedDecodeBudget>) -> Self {
+        Watch {
+            phase: Arc::new(Mutex::new(Phase::Connecting(String::new()))),
+            stats: Arc::default(),
+            volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            tracks: [TrackHandle::new(), TrackHandle::new()],
+            screen_absent: Arc::new(AtomicBool::new(false)),
+            focus_state: Arc::new(Mutex::new(SharedFocus::new())),
+            target: None,
+            presence_state: Arc::new(Mutex::new(None)),
+            tracker: Arc::new(Mutex::new(crate::stats::FrameLatencyTracker::new())),
+            internet: false,
+            stop: Arc::default(),
+            connection: Arc::new(Mutex::new(Connection::new())),
+            thread: None,
+            budget,
+            budget_owner: owner.to_string(),
+        }
+    }
+
     pub fn set_volume(&self, v: f32) {
         self.volume.store(v.clamp(0.0, 1.0).to_bits(), Relaxed);
     }
@@ -4453,26 +4476,6 @@ mod tests {
         assert!(!f.reduce(TrackKind::Webcam));
     }
 
-    fn test_watch(owner: &str, budget: Arc<crate::stats::SharedDecodeBudget>) -> Watch {
-        Watch {
-            phase: Arc::new(Mutex::new(Phase::Connecting(String::new()))),
-            stats: Arc::default(),
-            volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
-            tracks: [TrackHandle::new(), TrackHandle::new()],
-            screen_absent: Arc::new(AtomicBool::new(false)),
-            focus_state: Arc::new(Mutex::new(SharedFocus::new())),
-            target: None,
-            presence_state: Arc::new(Mutex::new(None)),
-            tracker: Arc::new(Mutex::new(crate::stats::FrameLatencyTracker::new())),
-            internet: false,
-            stop: Arc::default(),
-            connection: Arc::new(Mutex::new(Connection::new())),
-            thread: None,
-            budget,
-            budget_owner: owner.to_string(),
-        }
-    }
-
     fn cost_at(owner: &str, kind: TrackKind, ms_per_sec: f64) -> crate::stats::TrackCost {
         crate::stats::TrackCost {
             key: format!("{owner}{}", kind.key()),
@@ -4658,8 +4661,8 @@ mod tests {
     fn stale_plan_after_focus_swap_cannot_pause_new_focus_or_reduce_old() {
         use crate::media::encoder::Layer;
         let budget = Arc::new(crate::stats::SharedDecodeBudget::default());
-        let wa = test_watch("w1:", budget.clone());
-        let wb = test_watch("w2:", budget.clone());
+        let wa = Watch::test_watch("w1:", budget.clone());
+        let wb = Watch::test_watch("w2:", budget.clone());
         let sa = budget.begin_owner_session("w1:");
         let sb = budget.begin_owner_session("w2:");
         wa.focus_track(TrackKind::Screen);
@@ -4718,8 +4721,8 @@ mod tests {
     #[test]
     fn outdated_plan_from_same_focus_evaluation_is_rejected() {
         let budget = Arc::new(crate::stats::SharedDecodeBudget::default());
-        let wa = test_watch("w1:", budget.clone());
-        let wb = test_watch("w2:", budget.clone());
+        let wa = Watch::test_watch("w1:", budget.clone());
+        let wb = Watch::test_watch("w2:", budget.clone());
         let sa = budget.begin_owner_session("w1:");
         let sb = budget.begin_owner_session("w2:");
         wa.focus_track(TrackKind::Screen);
@@ -7964,7 +7967,7 @@ mod tests {
     fn connection_status_keeps_failed_diagnostic_while_trying_and_resets_on_frame() {
         let t0 = Instant::now();
         let budget = Arc::new(crate::stats::SharedDecodeBudget::default());
-        let watch = test_watch("w0:", budget);
+        let watch = Watch::test_watch("w0:", budget);
         watch.connection.lock().unwrap().observe(
             ConnectionEvent::IceFailed {
                 local_v6: false,
@@ -8258,7 +8261,7 @@ mod tests {
         );
 
         let budget = Arc::new(crate::stats::SharedDecodeBudget::default());
-        let watch = test_watch("w0:", budget);
+        let watch = Watch::test_watch("w0:", budget);
         assert_eq!(
             watch.connection_state(),
             ConnectionState::Trying { attempt: 1 }
