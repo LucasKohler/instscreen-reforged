@@ -12,3 +12,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 - [ ] 1.4 [codex] DEPENDE DE — 1.1, 1.2, 1.3. ALVOS — Instalações Windows limpas e integração de desktop Linux. Cronometrar cada percurso com pessoas sem conhecimento técnico, do início do download até a transmissão ou o primeiro quadro em sala já ao vivo. Incluir a interação com o SmartScreen e registrar se exibiu aviso. Medir separadamente a espera pela sala. Validar link nativo no Linux após usar a integração existente. VALIDADOR — Cenários de integração do spec e evidências dos resultados.
 
 Próximo passo: ativação do convite (1.1).
+
+## 2. Borda da captura no Windows
+
+- [ ] 2.1 [worker] DEPENDE DE — nada. ALVOS — `src/capture.rs` e `README.md`. Verificar a solicitação existente de captura sem borda no Windows 11 e documentar as condições confirmadas. Cobrir uma nova captura de tela com a permissão do sistema concedida e outra com a permissão bloqueada, em ambiente de teste autorizado. Registrar versão do Windows, estado visual da borda e continuidade da transmissão. Se a solicitação existente falhar, registrar a causa antes de propor alterações de captura ou empacotamento. VALIDADOR — Cenário da spec, `just verify` e `just clippy-windows` se houver mudança de código.

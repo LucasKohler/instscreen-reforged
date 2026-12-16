@@ -29,6 +29,15 @@ A instalação Linux existente SHALL encaminhar `instscreen://` ao mesmo fluxo d
 - **WHEN** O usuário clica no convite após instalar a integração de desktop Linux
 - **THEN** A sala abre no cliente nativo.
 
+### Requirement: Borda da captura de tela no Windows
+
+Ao compartilhar uma tela no Windows, o app SHALL solicitar captura sem a borda de destaque e respeitar a decisão do sistema operacional.
+
+#### Scenario: Captura com e sem permissão
+
+- **WHEN** O usuário inicia uma captura de tela em uma versão do Windows que permite ocultar a borda para aplicativos de desktop
+- **THEN** O compartilhamento segue sem a borda se o sistema autorizar. Se o Windows exigir a borda, o compartilhamento segue com a indicação visível.
+
 ### Requirement: Primeira transmissão e recepção
 
 Na primeira abertura o app SHALL mostrar o link fixo para copiar e permitir completar a primeira sessão com a meta de menos de um minuto por papel.
