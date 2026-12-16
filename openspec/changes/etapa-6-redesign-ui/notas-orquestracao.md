@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-6-redesign-ui
 Sessão 1 | Codex (gpt-6.2-sol, medium) | 2026-12-16 | ADE: Orca local / Run run_b51b0c7c5bd0 | branch: LucasKohler/etapa-6-redesign-ui
-Próxima tarefa: Conferir a segunda tentativa de 3.1 e o resultado de 4.1, depois liberar 7.1 e o ensaio 4.2.
+Próxima tarefa: Conferir as segundas tentativas de 3.1 e 4.1. Depois liberar 7.1 e o ensaio 4.2.
 
 ## Decisões (com o porquê)
 - Base 749d05e (PR #13), artefatos de 889638b recuperados em 7a2aa18. Equivalentes ao checkpoint ignorando fim de linha; 27 links locais resolvem, incluindo 12 pares de referência.
@@ -19,6 +19,7 @@ Próxima tarefa: Conferir a segunda tentativa de 3.1 e o resultado de 4.1, depoi
 - 2.1, tentativa 1 (ctx_76d9b33bba4d): rota lida antes da barra de navegação e espera derivada de texto. Orca recusou --retry-of de despacho que já tinha reportado sucesso; reabri a mesma tarefa, na mesma worktree, e enviei o briefing de correção ao novo despacho.
 - 1.1, tentativa 1 (ctx_a0fb8f2fba4f): amostra exclusiva do teste, sem janela nativa para a inspeção prevista, e glow abaixo de 30–50%. README ainda citava Archivo como fonte embutida.
 - 3.1, tentativa 1 (ctx_0a10d1a05bd5): HUD exibia bitrate solicitado como medido, fixava resoluções sem dados reais e inferia conectividade do link. Contagem incluía conexões pendentes e havia função artificial para manter código morto.
+- 4.1, tentativa 1 (ctx_463a48ede0fc): Segundo convite Internet podia ser ignorado quando discovery já existia. Falha terminal inicial sem retentativa, overlay persistente com cursor parado na barra, presença Online usada como última transmissão e progresso com latch de quadro anterior.
 
 ## Pendências e dúvidas abertas
 - 5.1 gate_d732048be4f1: ocultar abertura automática no Linux ou implementar equivalente. Fechar alvos de integração de inicialização após a decisão.
@@ -28,4 +29,4 @@ Próxima tarefa: Conferir a segunda tentativa de 3.1 e o resultado de 4.1, depoi
 
 ## Workers em andamento (dispatch: tarefa)
 - 3.1 Jornada de transmissão — Pi ctx_28420898a350, task_2b50236bcbd5, etapa6-transmissao, segunda tentativa.
-- 4.1 Jornada de recepção — Pi ctx_463a48ede0fc, task_011d3f6ac938, etapa6-recepcao, base 2373d6a. Solicitado estado após aviso de despacho sem sinal.
+- 4.1 Jornada de recepção — Pi ctx_b5a75a4a0c9b, task_011d3f6ac938, etapa6-recepcao, segunda tentativa.
