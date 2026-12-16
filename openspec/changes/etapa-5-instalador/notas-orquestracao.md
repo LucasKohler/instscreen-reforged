@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-5-instalador
 Sessão 2 | Codex | 2026-12-16 | ADE: Orca | branch: LucasKohler/etapa-5-instalador
-Próxima tarefa: Revisão cruzada do código e validação no Windows limpo quando disponível. Run Orca run_00a662372c7d.
+Próxima tarefa: Receber o parecer da revisão cruzada e validar no Windows limpo quando houver ambiente disponível. Run Orca run_00a662372c7d.
 
 ## Decisões (com o porquê)
 - Base cf5eebd, merge do PR #12 que arquivou a etapa 4. Artefatos recuperados do checkpoint Orca 889638b.
@@ -26,3 +26,4 @@ Próxima tarefa: Revisão cruzada do código e validação no Windows limpo quan
 - 2.1: faltam captura de monitor e teste com permissão bloqueada em um Windows de teste. A máquina atual não tem Windows Sandbox disponível, e a sessão não tem acesso de gerenciamento ao Hyper-V.
 
 ## Workers em andamento (dispatch: tarefa)
+- ctx_1e0a87da87d0: revisão cruzada do intervalo cf5eebd...b5bc01d
