@@ -94,3 +94,4 @@
 2026-12-15 | revisão 1.2 R2: 2 achados, 0 corrigidos, 0 justificados | revisão | ok (just verify e just clippy-windows) | - | 2 | agy ctx_f1625fe8d7ea | codex
 2026-12-15 | Pós-R2 MQTT | aceita | ok (just verify) | - | 2 | pi ctx_8c0ec2f8cabb | Codex
 2026-12-15 | Pós-R2 diagnóstico e botão | aceita | ok (just verify) | - | 2 | pi ctx_058fe1ecd584 | Codex
+2026-12-16 | etapa-5-instalador/1.1 | rejeitada | não rodou (gate de diff) | Erro de URI inválida invisível no lançamento sem console; leitura no pipe sem limite de espera; falta validação Linux. | 1 | pi ctx_4a7db3753645 | Codex
