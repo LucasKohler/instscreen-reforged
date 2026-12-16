@@ -859,6 +859,82 @@ impl App {
         app
     }
 
+    /// Minimal in-memory App for UI-flow tests: no tray, no broker and no
+    /// background worker besides the channels the real constructor owns.
+    /// Needed because `App::new` always starts tray/update threads and
+    /// profile side effects; there is no inert production constructor.
+    #[cfg(test)]
+    pub(super) fn test_fixture() -> Self {
+        let (_tx, cmd_rx) = channel::<Cmd>();
+        Self {
+            #[cfg(target_os = "linux")]
+            linux: None,
+            #[cfg(target_os = "linux")]
+            pending_share: None,
+            #[cfg(windows)]
+            _activation: None,
+            #[cfg(target_os = "linux")]
+            repaint_ctx: egui::Context::default(),
+            gpu: None,
+            cfg: AppConfig::default(),
+            owner: None,
+            sessions: vec![],
+            session_sources: vec![],
+            cur: 0,
+            adding_share: false,
+            pending_new_link: None,
+            error: None,
+            monitors: vec![],
+            thumbs: vec![],
+            windows: vec![],
+            webcams: vec![],
+            apps: vec![],
+            discord: false,
+            cmd_rx,
+            tray: None,
+            tray_live: false,
+            toggle_item: MenuItem::new("Iniciar transmissão", true, None),
+            #[cfg(windows)]
+            _hotkeys: None,
+            hotkey_ok: false,
+            hotkey_status: [false; 2],
+            quitting: false,
+            measuring: None,
+            copied: None,
+            hidden: false,
+            idle_hidden: Arc::default(),
+            tab: Tab::Share,
+            settings_tab: SettingsTab::Profile,
+            hist: VecDeque::with_capacity(60),
+            hist_at: Instant::now(),
+            watches: vec![],
+            discovery: None,
+            discovery_link: None,
+            focus: 0,
+            watch_layout: WatchLayout::Grid,
+            spare_views: vec![],
+            decode_budget: Arc::new(crate::stats::SharedDecodeBudget::default()),
+            self_view: VideoView::default(),
+            adding: false,
+            adding_focus: false,
+            add_error: None,
+            watch_link: String::new(),
+            join_link_draft: String::new(),
+            fullscreen: false,
+            pip: false,
+            show_stats: false,
+            last_move: Instant::now(),
+            toasts: vec![],
+            devices: None,
+            net_brokers_draft: String::new(),
+            net_stun_draft: String::new(),
+            net_dirty: false,
+            update: Arc::default(),
+            updating: None,
+            update_err: None,
+        }
+    }
+
     pub(super) fn open_settings(&mut self, sub: SettingsTab) {
         self.tab = Tab::Settings;
         self.settings_tab = sub;
@@ -2661,6 +2737,98 @@ mod tests {
 
         drop(second);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn activate_link(app: &mut super::App, ctx: &eframe::egui::Context, raw: &str) -> bool {
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::pos2(0.0, 0.0),
+                eframe::egui::vec2(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut activated = false;
+        let mut output = ctx.run_ui(input, |ctx| {
+            activated = app.open_activation_link(ctx, raw);
+        });
+        output.textures_delta.clear();
+        activated
+    }
+
+    #[test]
+    fn second_activation_without_name_opens_add_watch_with_invite_ready() {
+        // Sem nome configurado e com uma sessão já em memória, ativar um
+        // convite reusa a janela existente de adicionar transmissão: o novo
+        // convite fica preenchido e focado para confirmação, a sessão atual
+        // permanece intacta e nenhuma rede é iniciada.
+        use super::{App, Stream, Tab};
+        use crate::video::VideoView;
+        use crate::viewer::{TrackKind, Watch};
+        const FIRST: &str = "instscreen://sala/sala-ficticia-um#t=TokenFicticioUm";
+        const SECOND: &str = "instscreen://sala/sala-ficticia-dois#t=TokenFicticioDois";
+        let ctx = eframe::egui::Context::default();
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.cfg.viewer_name.clear();
+
+        // Primeira abertura sem nome preserva o fluxo da tela Assistir.
+        assert!(activate_link(&mut app, &ctx, FIRST));
+        assert!(matches!(app.tab, Tab::Watch));
+        assert_eq!(app.watch_link, FIRST);
+        assert!(!app.adding);
+        assert!(app.watches.is_empty());
+
+        // Sessão existente em memória, sem thread nem sockets de rede.
+        let watch = Watch::test_watch("w-existente:", app.decode_budget.clone());
+        let phase = watch.phase.clone();
+        app.watches.push(Stream {
+            link: FIRST.to_string(),
+            room_link: FIRST.to_string(),
+            target: None,
+            watch,
+            views: [VideoView::default(), VideoView::default()],
+            volume: 1.0,
+            muted: false,
+            focus_kind: TrackKind::Screen,
+            prev_kind: TrackKind::Screen,
+        });
+        app.focus = 0;
+        app.adding = false;
+        app.watch_link.clear();
+
+        // Segunda ativação: abre a janela de adicionar com o novo convite.
+        assert!(activate_link(&mut app, &ctx, SECOND));
+        assert!(matches!(app.tab, Tab::Watch));
+        assert_eq!(app.watch_link, SECOND);
+        assert!(app.adding, "janela de adicionar transmissão visível");
+        assert!(app.adding_focus, "campo focado para confirmação");
+        assert!(app.add_error.is_none());
+        assert_eq!(app.watches.len(), 1, "sessão atual preservada");
+        assert_eq!(app.watches[0].link, FIRST);
+        assert_eq!(app.watches[0].room_link, FIRST);
+        assert!(std::sync::Arc::ptr_eq(&app.watches[0].watch.phase, &phase));
+        assert_eq!(app.focus, 0);
+        assert!(app.discovery.is_none(), "sem iniciar rede ou descoberta");
+
+        // Reativar o convite da própria sessão não pode ser apagado pelo
+        // open_add_watch (que limpa campo duplicado): o campo fica preenchido.
+        assert!(activate_link(&mut app, &ctx, FIRST));
+        assert_eq!(app.watch_link, FIRST);
+        assert!(app.adding);
+        assert_eq!(app.watches.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&app.watches[0].watch.phase, &phase));
+
+        // URI inválida só reporta erro e preserva sala, link e campos.
+        assert!(!activate_link(
+            &mut app,
+            &ctx,
+            "instscreen://sala/sala-ficticia#t=TokenA&t=TokenB"
+        ));
+        assert!(app.error.is_some());
+        assert_eq!(app.watch_link, FIRST);
+        assert!(app.adding);
+        assert_eq!(app.watches.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&app.watches[0].watch.phase, &phase));
     }
 
     #[test]

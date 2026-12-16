@@ -579,8 +579,16 @@ impl App {
             }
         };
         self.tab = Tab::Watch;
+        let has_name = !self.cfg.viewer_name.trim().is_empty();
+        if !has_name && !self.watches.is_empty() {
+            // Reuse the existing "Mais uma tela" flow when a watch is
+            // already open. Open the dialog before prefilling: it clears
+            // a field matching an open watch to avoid duplicates, and
+            // that must not erase the invite that just arrived.
+            self.open_add_watch();
+        }
         self.watch_link = link;
-        if !self.cfg.viewer_name.trim().is_empty() {
+        if has_name {
             self.start_watch(ctx);
         }
         self.set_window_visible(ctx, true);

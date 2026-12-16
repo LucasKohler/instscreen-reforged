@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-5-instalador
 Sessão 2 | Codex | 2026-12-16 | ADE: Orca | branch: LucasKohler/etapa-5-instalador
-Próxima tarefa: Integrar e validar as correções dos três achados da revisão cruzada e pedir a segunda rodada. Run Orca run_00a662372c7d.
+Próxima tarefa: Segunda revisão cruzada dos três ajustes e validação no Windows limpo quando disponível. Run Orca run_00a662372c7d.
 
 ## Decisões (com o porquê)
 - Base cf5eebd, merge do PR #12 que arquivou a etapa 4. Artefatos recuperados do checkpoint Orca 889638b.
@@ -15,6 +15,7 @@ Próxima tarefa: Integrar e validar as correções dos três achados da revisão
 - Revisão cruzada cf5eebd...b5bc01d (ctx_1e0a87da87d0): três achados encaminhados, sobre recuperação da escuta local no Windows, convite a quente com nome vazio e nova busca do ISCC após Chocolatey.
 - R1 instalador / ctx_fae9703b9485: redetecção do ISCC com verificação de saída do Chocolatey. Em PowerShell, passaram detecção prévia fora de x86, descoberta após instalação simulada, PATH e falha simulada do Chocolatey. just verify no worktree de integração passou com 692 testes e 4 ignorados.
 - R1 ativação Windows / ctx_e75de77fc825: rearme em desconexão recuperável com classificação compartilhada entre conexão imediata e overlapped. just clippy-windows e sete testes focados passaram no worktree de integração.
+- R1 segundo convite / ctx_a89a37ccea55: abre a janela de adicionar como parte do fluxo existente, preenche o segundo convite e preserva a sessão atual. O fixture de viewer reutilizado só compila para testes. Validação integrada dos três ajustes: just verify Windows 694/4, Arch Linux em Docker 785/12; just clippy-windows e OpenSpec estrito aprovados.
 
 ## Preferências e correções do Lucas
 - Lucas pediu a possibilidade de compartilhar tela no Windows sem a borda amarela.
@@ -31,4 +32,3 @@ Próxima tarefa: Integrar e validar as correções dos três achados da revisão
 - 2.1: faltam captura de monitor e teste com permissão bloqueada em um Windows de teste. A máquina atual não tem Windows Sandbox disponível, e a sessão não tem acesso de gerenciamento ao Hyper-V.
 
 ## Workers em andamento (dispatch: tarefa)
-- ctx_a89a37ccea55: simplificar segundo convite com nome vazio e reutilizar fixture de teste
