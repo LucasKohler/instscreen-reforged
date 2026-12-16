@@ -54,11 +54,86 @@ enum Cmd {
     Watch(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Tab {
-    Share,
-    Watch,
-    Settings,
+/// Concrete screen selected by the router. Derived from the navigation
+/// intent plus the live session, selection, presence and watch state; it is
+/// never a second copy of media state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tela {
+    Inicio,
+    Escolher,
+    Transmitindo,
+    Aguardando,
+    Conectando,
+    Assistindo,
+    Erro,
+    Config,
+}
+
+/// Top-level navigation intent. The share/watch sub-screens are derived from
+/// this intent and the state already owned by sessions, selection, presence
+/// and `Watch` (Phase + delivered frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Intencao {
+    Inicio,
+    Escolher,
+    Assistir,
+    Config,
+}
+
+/// Assistir data needed by the router, captured from the existing watch
+/// state so no media state is duplicated here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EstadoAssistir {
+    pub origens: usize,
+    pub ao_vivo: bool,
+    pub encerrado: bool,
+    pub quadro_entregue: bool,
+    pub espera_dono: bool,
+}
+
+/// Pure route derivation, shared by the real dispatch and the router tests.
+pub(super) fn derivar_tela(
+    intencao: Intencao,
+    tem_sessao: bool,
+    escolhendo: bool,
+    assistir: EstadoAssistir,
+) -> Tela {
+    match intencao {
+        Intencao::Config => Tela::Config,
+        Intencao::Escolher => Tela::Escolher,
+        Intencao::Inicio => {
+            if escolhendo {
+                Tela::Escolher
+            } else if tem_sessao {
+                Tela::Transmitindo
+            } else {
+                Tela::Inicio
+            }
+        }
+        Intencao::Assistir => {
+            // The multi-origin player owns the whole area once 2+ origins
+            // are open, even if the focused one is still connecting/ended.
+            if assistir.origens >= 2 {
+                return Tela::Assistindo;
+            }
+            if assistir.origens == 0 {
+                return Tela::Aguardando;
+            }
+            if assistir.ao_vivo {
+                Tela::Assistindo
+            } else if assistir.encerrado {
+                Tela::Erro
+            } else if assistir.quadro_entregue {
+                // Reconnecting over the last delivered picture keeps the
+                // player up instead of going back to connecting/waiting.
+                Tela::Assistindo
+            } else if assistir.espera_dono {
+                Tela::Aguardando
+            } else {
+                Tela::Conectando
+            }
+        }
+    }
 }
 
 /// How a new session gets its room. `Resolve` carries no snapshot: possession
@@ -165,14 +240,13 @@ impl Stream {
     }
 }
 
-/// Keeps the player (and fullscreen) up: while Live, and also while an
-/// Internet watch that already delivered a frame sits in Connecting over
-/// its last picture waiting/reconnecting. Pre-video and LAN Connecting
-/// keep the legacy routing to the watch page.
+/// Keeps the player (and fullscreen) up: while Live, and also while a watch
+/// that already delivered a frame sits in Connecting over its last picture
+/// waiting/reconnecting.
 fn watch_in_player(watch: &Watch) -> bool {
     match watch.phase() {
         Phase::Live => true,
-        Phase::Connecting(_) => watch.is_internet() && watch.has_delivered_frame(),
+        Phase::Connecting(_) => watch.has_delivered_frame(),
         Phase::Ended { .. } => false,
     }
 }
@@ -532,7 +606,12 @@ pub struct App {
     hidden: bool,
     /// Hidden in the tray and not streaming: a helper thread hands our RAM back to Windows (M5.4).
     idle_hidden: Arc<std::sync::atomic::AtomicBool>,
-    pub(super) tab: Tab,
+    /// Navigation intent (top-level area / source selection), from which
+    /// [`App::tela`] derives the concrete [`Tela`].
+    pub(super) nav: Intencao,
+    /// Contextual return destination for Config (the last non-Config
+    /// intent), so closing Config returns to the screen it was opened from.
+    retorno_config: Intencao,
     pub(super) settings_tab: SettingsTab,
     pub(super) hist: VecDeque<Sample>,
     hist_at: Instant,
@@ -753,6 +832,11 @@ impl App {
         };
         let net_brokers_draft = cfg.brokers.join("\n");
         let net_stun_draft = cfg.stun_servers.join("\n");
+        let nav = if watch_link.is_some() {
+            Intencao::Assistir
+        } else {
+            Intencao::Inicio
+        };
         let mut app = Self {
             #[cfg(target_os = "linux")]
             linux: None,
@@ -790,11 +874,8 @@ impl App {
             copied: None,
             hidden: false,
             idle_hidden: Arc::default(),
-            tab: if watch_link.is_some() {
-                Tab::Watch
-            } else {
-                Tab::Share
-            },
+            nav,
+            retorno_config: nav,
             settings_tab: SettingsTab::Profile,
             hist: VecDeque::with_capacity(60),
             hist_at: Instant::now(),
@@ -903,7 +984,8 @@ impl App {
             copied: None,
             hidden: false,
             idle_hidden: Arc::default(),
-            tab: Tab::Share,
+            nav: Intencao::Inicio,
+            retorno_config: Intencao::Inicio,
             settings_tab: SettingsTab::Profile,
             hist: VecDeque::with_capacity(60),
             hist_at: Instant::now(),
@@ -935,8 +1017,116 @@ impl App {
         }
     }
 
+    /// Derives the active [`Tela`] from the navigation intent and the
+    /// existing session/selection/presence/Phase/frame data. Reception state
+    /// (and its locks) is consulted only when the intent is Assistir.
+    pub(super) fn tela(&self) -> Tela {
+        let tem_sessao = !self.sessions.is_empty();
+        let escolhendo = self.adding_share;
+        let estado = match self.nav {
+            Intencao::Assistir => self.estado_assistir(),
+            _ => EstadoAssistir::default(),
+        };
+        derivar_tela(self.nav, tem_sessao, escolhendo, estado)
+    }
+
+    /// Snapshot of the focused watch used by the router (no media state is
+    /// copied or cached: Phase and delivered frame are read from `Watch`).
+    fn estado_assistir(&self) -> EstadoAssistir {
+        let origens = self.watches.len();
+        let Some(s) = self.focused() else {
+            return EstadoAssistir {
+                origens,
+                ..Default::default()
+            };
+        };
+        // Phase only distinguishes Live / Ended / reconnecting-with-frame;
+        // the displayed message text never drives the route.
+        let (ao_vivo, encerrado) = match s.watch.phase() {
+            Phase::Live => (true, false),
+            Phase::Connecting(_) => (false, false),
+            Phase::Ended { .. } => (false, true),
+        };
+        let quadro_entregue = s.watch.has_delivered_frame();
+        let espera_dono = !ao_vivo && !encerrado && !quadro_entregue && self.espera_dono(s);
+        EstadoAssistir {
+            origens,
+            ao_vivo,
+            encerrado,
+            quadro_entregue,
+            espera_dono,
+        }
+    }
+
+    /// True while this watch is waiting for the room owner to go live: the
+    /// typed connection state says no transmitter, the presence decision says
+    /// waiting, or the room discovery only has non-Live presence for the
+    /// expected owner when no decision is available yet.
+    fn espera_dono(&self, s: &Stream) -> bool {
+        use crate::conexao::State as ConnectionState;
+        use crate::relay::RoomDecision;
+        // An attempt already in progress is fresher than a stale waiting
+        // decision from the previous wait: Trying/Retrying (and Established)
+        // take precedence over RoomDecision and discovery presence.
+        match s.watch.connection_status().state {
+            ConnectionState::Trying { .. }
+            | ConnectionState::Retrying(_)
+            | ConnectionState::Established => return false,
+            ConnectionState::NoTransmitter => return true,
+            ConnectionState::BeforeSdp => {}
+        }
+        match s.watch.presence_decision() {
+            Some(RoomDecision::Waiting) => return true,
+            Some(RoomDecision::Attempt | RoomDecision::Live) => return false,
+            None => {}
+        }
+        if let (Some(disc), Some(link)) = (&self.discovery, &self.discovery_link)
+            && s.watch.is_internet()
+            && s.room_link == *link
+        {
+            let now = crate::platform::clock::now_secs();
+            let mut reg = disc.registry.lock().unwrap();
+            let origins = reg.origins(now);
+            let live = match s.watch.target() {
+                Some(t) if !t.owner => origins
+                    .iter()
+                    .any(|o| !o.owner && o.identity == t.identity && o.live),
+                _ => origins.iter().any(|o| o.owner && o.live),
+            };
+            return !live;
+        }
+        false
+    }
+
+    /// True while the player owns the whole window (multi-origin priority or
+    /// the live / last-frame reconnecting watch).
+    #[cfg(test)]
+    fn em_player(&self) -> bool {
+        self.tela() == Tela::Assistindo
+    }
+
+    /// Hook for the share-flow task (3.1): explicit navigation to the source
+    /// picker without adding any media/selection state here.
+    #[allow(dead_code)]
+    pub(super) fn escolher(&mut self) {
+        self.nav = Intencao::Escolher;
+    }
+
+    /// Contextual back: closes Config to the destination it was opened from
+    /// (or steps the source picker back to Inicio).
+    pub(super) fn voltar(&mut self) {
+        match self.nav {
+            Intencao::Config => self.nav = self.retorno_config,
+            Intencao::Escolher => self.nav = Intencao::Inicio,
+            Intencao::Inicio | Intencao::Assistir => {}
+        }
+    }
+
     pub(super) fn open_settings(&mut self, sub: SettingsTab) {
-        self.tab = Tab::Settings;
+        if self.nav != Intencao::Config {
+            self.retorno_config = self.nav;
+        }
+        self.nav = Intencao::Config;
         self.settings_tab = sub;
         if sub == SettingsTab::Audio && self.devices.is_none() {
             self.refresh_audio_devices();
@@ -1356,7 +1546,7 @@ impl App {
                 self.show_share(self.sessions.len() - 1);
                 self.split_upload();
                 self.adding_share = false;
-                self.tab = Tab::Share;
+                self.nav = Intencao::Inicio;
                 if let (Some(owner), Some(handler)) = (&self.owner, handler) {
                     let hub = self
                         .sessions
@@ -1819,24 +2009,33 @@ impl App {
         }
     }
 
-    /// Logo, the four tabs, and on the right the update button and the tally light.
+    /// Logo, the navigation tabs, and on the right the update button and the tally light.
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             logo(ui);
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.x = 0.0;
+            let tela = self.tela();
             let live = (!self.sessions.is_empty()).then_some(live());
-            if tab(ui, self.tab == Tab::Share, "Transmitir", live).clicked() {
-                self.tab = Tab::Share;
+            let na_transmissao = matches!(tela, Tela::Inicio | Tela::Escolher | Tela::Transmitindo);
+            if tab(ui, na_transmissao, "Transmitir", live).clicked() {
+                self.nav = Intencao::Inicio;
             }
             let watching = (!self.watches.is_empty()).then_some(ok());
-            if tab(ui, self.tab == Tab::Watch, "Assistir", watching).clicked() {
-                self.tab = Tab::Watch;
+            let na_assistida = matches!(
+                tela,
+                Tela::Aguardando | Tela::Conectando | Tela::Assistindo | Tela::Erro
+            );
+            if tab(ui, na_assistida, "Assistir", watching).clicked() {
+                self.nav = Intencao::Assistir;
             }
-            if tab(ui, self.tab == Tab::Settings, "Configurações", None).clicked() {
+            if tab(ui, tela == Tela::Config, "Configurações", None).clicked() {
                 let cur = self.settings_tab;
                 self.open_settings(cur);
+            }
+            if tela == Tela::Config && ghost(ui, "Voltar", 28.0).clicked() {
+                self.voltar();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
@@ -2015,7 +2214,7 @@ impl eframe::App for App {
                 self.split_upload();
             }
         }
-        if self.tab != Tab::Share {
+        if !matches!(self.nav, Intencao::Inicio | Intencao::Escolher) {
             for s in &self.sessions {
                 if s.preview_on() {
                     s.set_preview(false);
@@ -2054,8 +2253,10 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let any_player = self.watches.iter().any(|s| watch_in_player(&s.watch));
-        if !(any_player && self.fullscreen) {
+        // Only the previous route decides whether the top bar stays hidden in
+        // fullscreen; clicking a tab in top_bar may change navigation.
+        let anterior = self.tela();
+        if !(anterior == Tela::Assistindo && self.fullscreen) {
             egui::Panel::top("top")
                 .resizable(false)
                 .exact_size(54.0)
@@ -2072,10 +2273,13 @@ impl eframe::App for App {
                 )
                 .show(ui, |ui| self.top_bar(ui));
         }
-        // In Assistir: keep the player open whenever 2+ screens are open (even if one is
-        // connecting/ended), 1 screen is live, or 1 Internet screen delivered a frame and
-        // is reconnecting. In Servidor: full screen shows only the player.
-        let in_player = self.tab == Tab::Watch && (self.watches.len() >= 2 || any_player);
+        // Recompute after top_bar so the same route drives both the panel
+        // background/player priority and the single dispatch match below.
+        // Player priority: 2+ origins keep the player open (even if one is
+        // connecting/ended); 1 origin uses the player while Live or while
+        // reconnecting over its last delivered frame.
+        let tela = self.tela();
+        let in_player = tela == Tela::Assistindo;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -2083,10 +2287,7 @@ impl eframe::App for App {
                     .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
-                if in_player {
-                    return self.player(ui);
-                }
-                if let Some(e) = self.error.clone() {
+                if !in_player && let Some(e) = self.error.clone() {
                     egui::Panel::top("error")
                         .resizable(false)
                         .frame(egui::Frame::new().inner_margin(Margin {
@@ -2124,11 +2325,16 @@ impl eframe::App for App {
                                 });
                         });
                 }
-                match self.tab {
-                    Tab::Share if !self.sessions.is_empty() && !self.adding_share => self.live(ui),
-                    Tab::Share => self.ready(ui),
-                    Tab::Watch => self.watch_page(ui),
-                    Tab::Settings => self.settings_page(ui),
+                // Existing renderers are the hooks for 3.1 (share flow) and
+                // 4.1 (watch flow). The router only selects the derived Tela.
+                match tela {
+                    Tela::Inicio | Tela::Escolher => self.ready(ui),
+                    Tela::Transmitindo => self.live(ui),
+                    Tela::Aguardando => self.watch_aguardando(ui),
+                    Tela::Conectando => self.watch_conectando(ui),
+                    Tela::Assistindo => self.watch_assistindo(ui),
+                    Tela::Erro => self.watch_erro(ui),
+                    Tela::Config => self.settings_page(ui),
                 }
             });
         self.add_watch_window(ui.ctx());
@@ -2761,7 +2967,7 @@ mod tests {
         // convite reusa a janela existente de adicionar transmissão: o novo
         // convite fica preenchido e focado para confirmação, a sessão atual
         // permanece intacta e nenhuma rede é iniciada.
-        use super::{App, Stream, Tab};
+        use super::{App, Stream, Tela};
         use crate::video::VideoView;
         use crate::viewer::{TrackKind, Watch};
         const FIRST: &str = "instscreen://sala/sala-ficticia-um#t=TokenFicticioUm";
@@ -2773,7 +2979,7 @@ mod tests {
 
         // Primeira abertura sem nome preserva o fluxo da tela Assistir.
         assert!(activate_link(&mut app, &ctx, FIRST));
-        assert!(matches!(app.tab, Tab::Watch));
+        assert_eq!(app.tela(), Tela::Aguardando);
         assert_eq!(app.watch_link, FIRST);
         assert!(!app.adding);
         assert!(app.watches.is_empty());
@@ -2798,7 +3004,7 @@ mod tests {
 
         // Segunda ativação: abre a janela de adicionar com o novo convite.
         assert!(activate_link(&mut app, &ctx, SECOND));
-        assert!(matches!(app.tab, Tab::Watch));
+        assert_eq!(app.tela(), Tela::Conectando);
         assert_eq!(app.watch_link, SECOND);
         assert!(app.adding, "janela de adicionar transmissão visível");
         assert!(app.adding_focus, "campo focado para confirmação");
@@ -2858,5 +3064,237 @@ mod tests {
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn inert_stream(
+        budget: std::sync::Arc<crate::stats::SharedDecodeBudget>,
+        link: &str,
+        phase: crate::viewer::Phase,
+    ) -> super::Stream {
+        use crate::video::VideoView;
+        use crate::viewer::{TrackKind, Watch};
+        let watch = Watch::test_watch("w-router:", budget);
+        *watch.phase.lock().unwrap() = phase;
+        super::Stream {
+            link: link.to_string(),
+            room_link: link.to_string(),
+            target: None,
+            watch,
+            views: [VideoView::default(), VideoView::default()],
+            volume: 1.0,
+            muted: false,
+            focus_kind: TrackKind::Screen,
+            prev_kind: TrackKind::Screen,
+        }
+    }
+
+    #[test]
+    fn router_derives_share_flow_and_stop() {
+        use super::{App, EstadoAssistir, Intencao, Tela, derivar_tela};
+        let parado = EstadoAssistir::default();
+        let mut app = App::test_fixture();
+        assert_eq!(app.tela(), Tela::Inicio);
+
+        // Escolher is an explicit intent (3.1 entry) and back returns Inicio.
+        app.escolher();
+        assert_eq!(app.tela(), Tela::Escolher);
+        app.voltar();
+        assert_eq!(app.tela(), Tela::Inicio);
+
+        // Iniciar: existing session count derives Transmitindo.
+        assert_eq!(
+            derivar_tela(Intencao::Inicio, true, false, parado),
+            Tela::Transmitindo
+        );
+        // Add another while live keeps the source selection up.
+        assert_eq!(
+            derivar_tela(Intencao::Inicio, true, true, parado),
+            Tela::Escolher
+        );
+        // Stop/exit: last session gone -> Inicio (share flow home).
+        assert_eq!(
+            derivar_tela(Intencao::Inicio, false, false, parado),
+            Tela::Inicio
+        );
+        assert_eq!(
+            derivar_tela(Intencao::Escolher, false, false, parado),
+            Tela::Escolher
+        );
+    }
+
+    #[test]
+    fn router_derives_watch_waiting_connecting_assisting_error_and_reconnect() {
+        use super::{App, EstadoAssistir, Intencao, Tela, derivar_tela};
+        use crate::viewer::Phase;
+        let mut app = App::test_fixture();
+        app.nav = Intencao::Assistir;
+
+        // Direct link with no watch yet waits for the owner (2.1).
+        assert_eq!(app.tela(), Tela::Aguardando);
+
+        let budget = app.decode_budget.clone();
+        app.watches.push(inert_stream(
+            budget,
+            "instscreen://sala/sala-router-um#t=TokenUm",
+            Phase::Connecting("Falando com quem transmite…".into()),
+        ));
+        app.focus = 0;
+        // Negotiating without a frame is 2.2 Conectando.
+        assert_eq!(app.tela(), Tela::Conectando);
+
+        // Displayed text never drives the route: the fixture's typed
+        // connection state is still an attempt in progress, so changing the
+        // Phase message (even to the old waiting wording) stays Conectando.
+        *app.watches[0].watch.phase.lock().unwrap() =
+            Phase::Connecting("Aguardando quem transmite…".into());
+        assert_eq!(app.tela(), Tela::Conectando);
+
+        *app.watches[0].watch.phase.lock().unwrap() = Phase::Live;
+        assert_eq!(app.tela(), Tela::Assistindo);
+        assert!(app.em_player());
+
+        // Fullscreen keeps the player route while live.
+        app.fullscreen = true;
+        assert_eq!(app.tela(), Tela::Assistindo);
+        assert!(app.em_player());
+
+        // Terminal initial failure -> Erro.
+        *app.watches[0].watch.phase.lock().unwrap() = Phase::Ended {
+            title: "Conexão encerrada".into(),
+            text: "falha inicial".into(),
+        };
+        assert_eq!(app.tela(), Tela::Erro);
+        assert!(!app.em_player());
+        app.fullscreen = false;
+
+        // Typed router snapshot transitions: waiting for the owner is 2.1,
+        // an active attempt without a frame is 2.2, and a delivered frame
+        // reconnecting over presence waits keeps the player (2.3).
+        let conectando = EstadoAssistir {
+            origens: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            derivar_tela(Intencao::Assistir, false, false, conectando),
+            Tela::Conectando
+        );
+        let aguardando = EstadoAssistir {
+            origens: 1,
+            espera_dono: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            derivar_tela(Intencao::Assistir, false, false, aguardando),
+            Tela::Aguardando
+        );
+        let reconectando = EstadoAssistir {
+            origens: 1,
+            quadro_entregue: true,
+            espera_dono: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            derivar_tela(Intencao::Assistir, false, false, reconectando),
+            Tela::Assistindo
+        );
+
+        // Multi-origin priority: 2+ origins keep the player even when the
+        // focused one ended/negotiates.
+        let budget = app.decode_budget.clone();
+        app.watches.push(inert_stream(
+            budget,
+            "instscreen://sala/sala-router-dois#t=TokenDois",
+            Phase::Connecting(String::new()),
+        ));
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Assistindo);
+        assert!(app.em_player());
+        app.focus = 1;
+        assert_eq!(app.tela(), Tela::Assistindo);
+    }
+
+    #[test]
+    fn router_config_back_is_contextual_and_stop_returns_to_waiting() {
+        use super::{App, Intencao, SettingsTab, Tela};
+        use crate::viewer::Phase;
+        let mut app = App::test_fixture();
+
+        // Config opened from Inicio returns to Inicio.
+        app.open_settings(SettingsTab::Profile);
+        assert_eq!(app.tela(), Tela::Config);
+        app.voltar();
+        assert_eq!(app.tela(), Tela::Inicio);
+
+        // Config opened from Escolher returns to Escolher.
+        app.escolher();
+        app.open_settings(SettingsTab::Audio);
+        assert_eq!(app.tela(), Tela::Config);
+        app.voltar();
+        assert_eq!(app.tela(), Tela::Escolher);
+
+        // Config opened while watching returns to the derived Assistir state.
+        app.nav = Intencao::Assistir;
+        let budget = app.decode_budget.clone();
+        let link = "instscreen://sala/sala-router-tres#t=TokenTres";
+        app.watches.push(inert_stream(budget, link, Phase::Live));
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Assistindo);
+        app.open_settings(SettingsTab::Profile);
+        app.voltar();
+        assert_eq!(app.tela(), Tela::Assistindo);
+
+        // Exit/stop of the watched session returns to 2.1 waiting.
+        let ctx = eframe::egui::Context::default();
+        app.stop_watch(&ctx);
+        assert!(app.watches.is_empty());
+        assert_eq!(app.tela(), Tela::Aguardando);
+
+        // Config still returns to that same contextual destination.
+        app.open_settings(SettingsTab::ShortcutsNet);
+        assert_eq!(app.tela(), Tela::Config);
+        app.voltar();
+        assert_eq!(app.tela(), Tela::Aguardando);
+    }
+
+    #[test]
+    fn router_has_only_the_eight_screens_and_no_cut_surfaces() {
+        use super::{EstadoAssistir, Intencao, Tela, derivar_tela};
+        let todas = [
+            Tela::Inicio,
+            Tela::Escolher,
+            Tela::Transmitindo,
+            Tela::Aguardando,
+            Tela::Conectando,
+            Tela::Assistindo,
+            Tela::Erro,
+            Tela::Config,
+        ];
+        assert_eq!(todas.len(), 8);
+        for tela in todas {
+            // Exhaustive match: the router has no route/variant for cut surfaces.
+            match tela {
+                Tela::Inicio
+                | Tela::Escolher
+                | Tela::Transmitindo
+                | Tela::Aguardando
+                | Tela::Conectando
+                | Tela::Assistindo
+                | Tela::Erro
+                | Tela::Config => {}
+            }
+            let nome = format!("{tela:?}").to_lowercase();
+            for cortada in ["chat", "social", "servidor", "marketplace", "loja"] {
+                assert!(!nome.contains(cortada), "rota cortada não deve existir");
+            }
+        }
+        for intencao in [
+            Intencao::Inicio,
+            Intencao::Escolher,
+            Intencao::Assistir,
+            Intencao::Config,
+        ] {
+            let tela = derivar_tela(intencao, false, false, EstadoAssistir::default());
+            assert!(todas.contains(&tela));
+        }
     }
 }

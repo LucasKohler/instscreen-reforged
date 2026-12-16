@@ -109,3 +109,4 @@
 2026-12-16 | revisão etapa 5 R1: 3 achados, 3 corrigidos, 0 justificados | revisão | ok (just verify) | - | 1 | antigravity ctx_1e0a87da87d0 | Codex
 2026-12-16 | revisão etapa 5 R2: 0 achados, 0 corrigidos, 0 justificados | revisão | ok (just verify) | - | 2 | antigravity ctx_d248d5648723 | Codex
 2026-12-16 | 2.1 | rejeitada | não rodou (rejeição na leitura do diff) | Rota calculada antes da barra de navegação e espera derivada de texto de apresentação | 1 | pi ctx_76d9b33bba4d | codex
+2026-12-16 | 2.1 | aceita | ok (just verify e just clippy-windows) | - | 2 | pi ctx_5f14ac678b4d | codex

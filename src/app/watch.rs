@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::theme::*;
 use super::widgets::*;
-use super::{App, Stream, Tab};
+use super::{App, Intencao, Stream};
 use crate::conexao::{Diagnostic, State as ConnectionState};
 use crate::viewer::{ConnectionStatus, OriginTarget, Phase, TrackKind, Watch};
 
@@ -578,7 +578,7 @@ impl App {
                 return false;
             }
         };
-        self.tab = Tab::Watch;
+        self.nav = Intencao::Assistir;
         let has_name = !self.cfg.viewer_name.trim().is_empty();
         if !has_name && !self.watches.is_empty() {
             // Reuse the existing "Mais uma tela" flow when a watch is
@@ -1087,6 +1087,24 @@ impl App {
     pub(super) fn stream_label(&self, link: &str, idx: usize) -> String {
         self.stream_name(link)
             .unwrap_or_else(|| format!("Tela {}", idx + 1))
+    }
+
+    /// Router hooks for 4.1 in the existing watch routes: currently each
+    /// state delegates to the existing watch page/player renderer.
+    pub(super) fn watch_aguardando(&mut self, ui: &mut egui::Ui) {
+        self.watch_page(ui);
+    }
+
+    pub(super) fn watch_conectando(&mut self, ui: &mut egui::Ui) {
+        self.watch_page(ui);
+    }
+
+    pub(super) fn watch_erro(&mut self, ui: &mut egui::Ui) {
+        self.watch_page(ui);
+    }
+
+    pub(super) fn watch_assistindo(&mut self, ui: &mut egui::Ui) {
+        self.player(ui);
     }
 
     pub(super) fn watch_page(&mut self, ui: &mut egui::Ui) {
@@ -1733,7 +1751,7 @@ impl App {
                         };
                     }
                 }
-                if (self.tab == Tab::Watch || self.fullscreen)
+                if (self.nav == Intencao::Assistir || self.fullscreen)
                     && ghost(
                         ui,
                         if narrow {

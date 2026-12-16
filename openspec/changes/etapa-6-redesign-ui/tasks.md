@@ -12,7 +12,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 2. Roteador de telas
 
-- [ ] 2.1 [worker] ALVOS — `src/app/mod.rs`, `src/app/watch.rs`. DEPENDE DE — nada. Introduzir e usar `Tela` no despacho central com Inicio, Escolher, Transmitindo, Aguardando, Conectando, Assistindo, Erro e Config. Testar rotas, voltar/sair e ausência de navegação para as superfícies cortadas. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [x] 2.1 [worker] ALVOS — `src/app/mod.rs`, `src/app/watch.rs`. DEPENDE DE — nada. Introduzir e usar `Tela` no despacho central com Inicio, Escolher, Transmitindo, Aguardando, Conectando, Assistindo, Erro e Config. Testar rotas, voltar/sair e ausência de navegação para as superfícies cortadas. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 
 ## 3. Fluxo de quem transmite · 1.1–1.3
 

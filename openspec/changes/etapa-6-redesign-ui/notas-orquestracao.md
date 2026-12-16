@@ -1,12 +1,13 @@
 # Notas de orquestração: etapa-6-redesign-ui
 Sessão 1 | Codex (gpt-6.2-sol, medium) | 2026-12-16 | ADE: Orca local / Run run_b51b0c7c5bd0 | branch: LucasKohler/etapa-6-redesign-ui
-Próxima tarefa: Conferir 1.1 e a segunda tentativa de 2.1; liberar 3.1/4.1 após aceitar ambas.
+Próxima tarefa: Conferir 1.1 e liberar 3.1/4.1 após o aceite do tema.
 
 ## Decisões (com o porquê)
 - Base 749d05e (PR #13), artefatos de 889638b recuperados em 7a2aa18. Equivalentes ao checkpoint ignorando fim de linha; 27 links locais resolvem, incluindo 12 pares de referência.
 - Ondas e alvos replanejados no commit 0c71d56; conferência OK em 6 ondas. Tema escreve tema/widgets/fontes; roteador escreve mod/watch. 4.2 e 9.2 são ensaios do orquestrador, sem editar código.
 - Usar COPIAR LINK como primária na 1.1 conforme design. Nas 1.1/2.1 preservar APIs e fluxos existentes durante a migração.
 - Windows e Arch em Docker foram usados no lote da Etapa 5. Ajustar a validação manual da amostra debug ao host disponível e registrar evidência por SO.
+- 2.1 aceita na segunda tentativa. Em Windows, just verify (698 passaram, 4 ignorados, guarda GTK OK) e just clippy-windows passaram no worktree de integração. O MCP eng-fluxo usa cmd e não encontra o shim shell do just; os mesmos comandos aprovados foram executados pelo Git Bash, sem mudar a lista de validadores.
 
 ## Preferências e correções do Lucas
 - Pedido atual é iniciar o primeiro lote; avançar trabalho independente. Levar ao Lucas só decisões que bloqueiam as tarefas afetadas.
@@ -18,8 +19,7 @@ Próxima tarefa: Conferir 1.1 e a segunda tentativa de 2.1; liberar 3.1/4.1 apó
 - 5.1 gate_d732048be4f1: ocultar abertura automática no Linux ou implementar equivalente. Fechar alvos de integração de inicialização após a decisão.
 - 6.1 gate_47114d12c1f6: depende dos controles do change audio-por-aplicativo ainda pendente, além da 5.1 e 7.1.
 - 9.1 gate_0bbaa598601d: decisão sobre 360p real para miniaturas de tela, histerese e reinício do override. A Etapa 3 já usa 60% do orçamento por 2 avaliações, com limite de 5 s entre créditos válidos do foco; reaproveitamento depende da decisão. 360p existente é da webcam.
-- OpenSpec ready, 0/11 concluídas. Aceitar só após mudanças integradas, validação e evidência exigida pelo spec.
+- OpenSpec ready, 1/11 concluídas. Aceitar só após mudanças integradas, validação e evidência exigida pelo spec.
 
 ## Workers em andamento (dispatch: tarefa)
 - 1.1 Tema — Pi ctx_a0fb8f2fba4f, task_023a875fa350, etapa6-tema.
-- 2.1 Roteador — Pi ctx_5f14ac678b4d, task_13a760a53a80, etapa6-roteador, segunda tentativa. Briefing enviado em msg_7ea671033c98.
