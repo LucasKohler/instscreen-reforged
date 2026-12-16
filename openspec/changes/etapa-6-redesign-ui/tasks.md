@@ -8,7 +8,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 1. Tema
 
-- [ ] 1.1 [worker] ALVOS — `src/app/theme.rs`, `src/app/widgets.rs`, `assets/fonts/Anybody-ExtraBold.ttf`, `assets/fonts/SpaceGrotesk-Regular.ttf`, `assets/fonts/JetBrainsMono-Regular.ttf`, `assets/fonts/Anybody-OFL.txt`, `assets/fonts/SpaceGrotesk-OFL.txt`, `assets/fonts/JetBrainsMono-OFL.txt`. DEPENDE DE — nada. Aplicar tokens, fontes OFL embutidas e widgets `chamfer_button`, `chamfer_frame`, `status_badge` e `hud_stat`. Conferir paleta, foco, 45°, raio, glow e tipografia numa amostra restrita a debug nos dois SOs. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [ ] 1.1 [worker] ALVOS — `src/app/theme.rs`, `src/app/widgets.rs`, `assets/fonts/Anybody-ExtraBold.ttf`, `assets/fonts/SpaceGrotesk-Regular.ttf`, `assets/fonts/JetBrainsMono-Regular.ttf`, `assets/fonts/Anybody-OFL.txt`, `assets/fonts/SpaceGrotesk-OFL.txt`, `assets/fonts/JetBrainsMono-OFL.txt`, `src/app/mod.rs` (entrada da amostra debug), `README.md` (atribuição OFL). DEPENDE DE — nada. Aplicar tokens, fontes OFL embutidas e widgets `chamfer_button`, `chamfer_frame`, `status_badge` e `hud_stat`. Conferir paleta, foco, 45°, raio, glow e tipografia numa amostra restrita a debug nos dois SOs. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 
 ## 2. Roteador de telas
 

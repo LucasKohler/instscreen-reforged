@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-6-redesign-ui
 Sessão 1 | Codex (gpt-6.2-sol, medium) | 2026-12-16 | ADE: Orca local / Run run_b51b0c7c5bd0 | branch: LucasKohler/etapa-6-redesign-ui
-Próxima tarefa: Conferir 1.1 e liberar 3.1/4.1 após o aceite do tema.
+Próxima tarefa: Conferir 1.1 na segunda tentativa. Validar a amostra gráfica em Windows e no contêiner instscreen-etapa5-linux-gate (Arch com Xvfb), depois liberar 3.1/4.1.
 
 ## Decisões (com o porquê)
 - Base 749d05e (PR #13), artefatos de 889638b recuperados em 7a2aa18. Equivalentes ao checkpoint ignorando fim de linha; 27 links locais resolvem, incluindo 12 pares de referência.
@@ -8,12 +8,14 @@ Próxima tarefa: Conferir 1.1 e liberar 3.1/4.1 após o aceite do tema.
 - Usar COPIAR LINK como primária na 1.1 conforme design. Nas 1.1/2.1 preservar APIs e fluxos existentes durante a migração.
 - Windows e Arch em Docker foram usados no lote da Etapa 5. Ajustar a validação manual da amostra debug ao host disponível e registrar evidência por SO.
 - 2.1 aceita na segunda tentativa. Em Windows, just verify (698 passaram, 4 ignorados, guarda GTK OK) e just clippy-windows passaram no worktree de integração. O MCP eng-fluxo usa cmd e não encontra o shim shell do just; os mesmos comandos aprovados foram executados pelo Git Bash, sem mudar a lista de validadores.
+- Para 1.1, manter a amostra restrita a debug, mas lançável sem abrir sessão de mídia. Autorizar apenas a entrada em App::run de mod.rs e a correção da atribuição OFL no README.
 
 ## Preferências e correções do Lucas
 - Pedido atual é iniciar o primeiro lote; avançar trabalho independente. Levar ao Lucas só decisões que bloqueiam as tarefas afetadas.
 
 ## Tentativas rejeitadas (tarefa: motivo)
 - 2.1, tentativa 1 (ctx_76d9b33bba4d): rota lida antes da barra de navegação e espera derivada de texto. Orca recusou --retry-of de despacho que já tinha reportado sucesso; reabri a mesma tarefa, na mesma worktree, e enviei o briefing de correção ao novo despacho.
+- 1.1, tentativa 1 (ctx_a0fb8f2fba4f): amostra exclusiva do teste, sem janela nativa para a inspeção prevista, e glow abaixo de 30–50%. README ainda citava Archivo como fonte embutida.
 
 ## Pendências e dúvidas abertas
 - 5.1 gate_d732048be4f1: ocultar abertura automática no Linux ou implementar equivalente. Fechar alvos de integração de inicialização após a decisão.
@@ -22,4 +24,4 @@ Próxima tarefa: Conferir 1.1 e liberar 3.1/4.1 após o aceite do tema.
 - OpenSpec ready, 1/11 concluídas. Aceitar só após mudanças integradas, validação e evidência exigida pelo spec.
 
 ## Workers em andamento (dispatch: tarefa)
-- 1.1 Tema — Pi ctx_a0fb8f2fba4f, task_023a875fa350, etapa6-tema.
+- 1.1 Tema — Pi ctx_b430e0a9057e, task_023a875fa350, etapa6-tema, segunda tentativa. Briefing enviado em msg_7303a4d11603.
