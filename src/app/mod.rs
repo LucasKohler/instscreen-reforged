@@ -2344,6 +2344,10 @@ impl eframe::App for App {
 }
 
 pub fn run(watch_link: Option<String>) -> Result<()> {
+    #[cfg(debug_assertions)]
+    if std::env::var("INSTSCREEN_DEBUG_NEON_SAMPLE").as_deref() == Ok("1") {
+        return widgets::run_debug_neon_sample();
+    }
     let watch_link = watch_link
         .map(|raw| crate::platform::activation_link(&raw).map_err(|e| anyhow::anyhow!(e)))
         .transpose()?;

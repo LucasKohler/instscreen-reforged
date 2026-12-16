@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-6-redesign-ui
 Sessão 1 | Codex (gpt-6.2-sol, medium) | 2026-12-16 | ADE: Orca local / Run run_b51b0c7c5bd0 | branch: LucasKohler/etapa-6-redesign-ui
-Próxima tarefa: Conferir 1.1 na segunda tentativa. Validar a amostra gráfica em Windows e no contêiner instscreen-etapa5-linux-gate (Arch com Xvfb), depois liberar 3.1/4.1.
+Próxima tarefa: Liberar 3.1 e 4.1 em paralelo sobre o commit do tema. Conferir as entregas no worktree de integração.
 
 ## Decisões (com o porquê)
 - Base 749d05e (PR #13), artefatos de 889638b recuperados em 7a2aa18. Equivalentes ao checkpoint ignorando fim de linha; 27 links locais resolvem, incluindo 12 pares de referência.
@@ -9,6 +9,8 @@ Próxima tarefa: Conferir 1.1 na segunda tentativa. Validar a amostra gráfica e
 - Windows e Arch em Docker foram usados no lote da Etapa 5. Ajustar a validação manual da amostra debug ao host disponível e registrar evidência por SO.
 - 2.1 aceita na segunda tentativa. Em Windows, just verify (698 passaram, 4 ignorados, guarda GTK OK) e just clippy-windows passaram no worktree de integração. O MCP eng-fluxo usa cmd e não encontra o shim shell do just; os mesmos comandos aprovados foram executados pelo Git Bash, sem mudar a lista de validadores.
 - Para 1.1, manter a amostra restrita a debug, mas lançável sem abrir sessão de mídia. Autorizar apenas a entrada em App::run de mod.rs e a correção da atribuição OFL no README.
+- 1.1 aceita na segunda tentativa. Na integração, just verify (701 passaram, 4 ignorados no Windows; 792 passaram, 12 ignorados no Arch) e just clippy-windows passaram. Margem interna dos botões restaurada e glow restrito à ação primária e ao selo AO VIVO.
+- Amostra nativa debug conferida nos dois SOs. Capturas neon-arena-windows.png e neon-arena-linux.png no chat-scratch desta sessão. O Arch foi executado no Docker com Xvfb.
 
 ## Preferências e correções do Lucas
 - Pedido atual é iniciar o primeiro lote; avançar trabalho independente. Levar ao Lucas só decisões que bloqueiam as tarefas afetadas.
@@ -21,7 +23,6 @@ Próxima tarefa: Conferir 1.1 na segunda tentativa. Validar a amostra gráfica e
 - 5.1 gate_d732048be4f1: ocultar abertura automática no Linux ou implementar equivalente. Fechar alvos de integração de inicialização após a decisão.
 - 6.1 gate_47114d12c1f6: depende dos controles do change audio-por-aplicativo ainda pendente, além da 5.1 e 7.1.
 - 9.1 gate_0bbaa598601d: decisão sobre 360p real para miniaturas de tela, histerese e reinício do override. A Etapa 3 já usa 60% do orçamento por 2 avaliações, com limite de 5 s entre créditos válidos do foco; reaproveitamento depende da decisão. 360p existente é da webcam.
-- OpenSpec ready, 1/11 concluídas. Aceitar só após mudanças integradas, validação e evidência exigida pelo spec.
+- OpenSpec ready, 2/11 concluídas. Aceitar só após mudanças integradas, validação e evidência exigida pelo spec.
 
 ## Workers em andamento (dispatch: tarefa)
-- 1.1 Tema — Pi ctx_b430e0a9057e, task_023a875fa350, etapa6-tema, segunda tentativa. Briefing enviado em msg_7303a4d11603.

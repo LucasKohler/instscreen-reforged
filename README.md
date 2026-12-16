@@ -214,4 +214,8 @@ O instScreen está licenciado sob a [MIT License](LICENSE). Copyright (c) 2026 E
 
 O `.exe` avulso traz esse texto embutido: rode `instscreen --license` para imprimir a licença completa no terminal, sem abrir o app. No pacote Arch (`/usr/share/licenses/instscreen/LICENSE`) e no tarball Linux o mesmo `LICENSE` vai como arquivo ao lado do binário.
 
-A fonte [Archivo](https://github.com/Omnibus-Type/Archivo) (Omnibus-Type), embutida no app, está sob a SIL Open Font License 1.1 — [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
+As fontes embutidas no app estão sob a SIL Open Font License 1.1.
+
+- [Anybody ExtraBold](https://github.com/Etcetera-Type-Co/Anybody) · [Licença OFL](assets/fonts/Anybody-OFL.txt)
+- [Space Grotesk Regular](https://github.com/floriankarsten/space-grotesk) · [Licença OFL](assets/fonts/SpaceGrotesk-OFL.txt)
+- [JetBrains Mono Regular](https://github.com/JetBrains/JetBrainsMono) · [Licença OFL](assets/fonts/JetBrainsMono-OFL.txt)
