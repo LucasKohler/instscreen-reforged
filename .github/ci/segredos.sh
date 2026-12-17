@@ -15,7 +15,7 @@ pasta=$(mktemp -d)
 curl -fsSL --retry 3 -o "$pasta/$pacote" \
   "https://github.com/gitleaks/gitleaks/releases/download/v$versao/$pacote"
 (cd "$pasta" && echo "$soma  $pacote" | sha256sum -c - > /dev/null)
-if [ "$RUNNER_OS" = Windows ]; then unzip -q "$pasta/$pacote" -d "$pasta"; else tar -xzf "$pasta/$pacote" -C "$pasta"; fi
+if [ "$RUNNER_OS" = Windows ]; then (cd "$pasta" && /c/Windows/System32/tar.exe -xf "$pacote"); else tar -xzf "$pasta/$pacote" -C "$pasta"; fi
 
 # PR: HEAD é o merge, então o intervalo são os commits do PR. Push: do ponto anterior até aqui.
 faixa="HEAD^1..HEAD"
