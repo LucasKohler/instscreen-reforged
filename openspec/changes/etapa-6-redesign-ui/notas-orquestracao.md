@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-6-redesign-ui
 Sessão 1 | Codex (gpt-6.2-sol, medium) | 2026-12-16 | ADE: Orca local / Run run_b51b0c7c5bd0 | branch: LucasKohler/etapa-6-redesign-ui
-Próxima tarefa: Conferir a segunda tentativa da recepção (4.1). Após integração, liberar 7.1 e executar o ensaio 4.2.
+Próxima tarefa: Aguardar Lucas pedir retomada. Após autorização, reabrir a 4.1 como continuação da segunda tentativa com Pi, na worktree etapa6-recepcao, e verificar o diff preservado antes de integrar.
 
 ## Decisões (com o porquê)
 - Base 749d05e (PR #13), artefatos de 889638b recuperados em 7a2aa18. Equivalentes ao checkpoint ignorando fim de linha; 27 links locais resolvem, incluindo 12 pares de referência.
@@ -16,6 +16,7 @@ Próxima tarefa: Conferir a segunda tentativa da recepção (4.1). Após integra
 
 ## Preferências e correções do Lucas
 - Pedido atual é iniciar o primeiro lote; avançar trabalho independente. Levar ao Lucas só decisões que bloqueiam as tarefas afetadas.
+- Lucas pediu pausar a implementação. Despacho da recepção interrompido no Orca.
 
 ## Tentativas rejeitadas (tarefa: motivo)
 - 2.1, tentativa 1 (ctx_76d9b33bba4d): rota lida antes da barra de navegação e espera derivada de texto. Orca recusou --retry-of de despacho que já tinha reportado sucesso; reabri a mesma tarefa, na mesma worktree, e enviei o briefing de correção ao novo despacho.
@@ -28,6 +29,6 @@ Próxima tarefa: Conferir a segunda tentativa da recepção (4.1). Após integra
 - 6.1 gate_47114d12c1f6: depende dos controles do change audio-por-aplicativo ainda pendente, além da 5.1 e 7.1.
 - 9.1 gate_0bbaa598601d: decisão sobre 360p real para miniaturas de tela, histerese e reinício do override. A Etapa 3 já usa 60% do orçamento por 2 avaliações, com limite de 5 s entre créditos válidos do foco; reaproveitamento depende da decisão. 360p existente é da webcam.
 - OpenSpec ready, 3/11 concluídas. Aceitar só após mudanças integradas, validação e evidência exigida pelo spec.
+- 4.1 pausada por Lucas, task_011d3f6ac938, despacho interrompido ctx_b5a75a4a0c9b. Alterações de src/app/watch.rs e src/viewer.rs preservadas na worktree etapa6-recepcao, sem aceite.
 
 ## Workers em andamento (dispatch: tarefa)
-- 4.1 Jornada de recepção — Pi ctx_b5a75a4a0c9b, task_011d3f6ac938, etapa6-recepcao, segunda tentativa.
