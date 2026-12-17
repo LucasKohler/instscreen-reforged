@@ -1,14 +1,21 @@
 # Runs tests and clippy on master, dev and PRs (dev profile, no debuginfo, lld-link).
 name: ci
-# Sem filtro de pasta: todo PR precisa da checagem, porque "não rodou" não pode contar como verde.
+# Sem filtro de pasta: a checagem `validar` sempre termina com resultado, mesmo quando não há Rust para testar.
 on:
   push:
     branches: [master, dev]
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
 
+# Commit novo no PR cancela a execução anterior. Na dev e na master nada é cancelado.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,7 +24,43 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
+  escopo:
+    # Rascunho não gasta minutos: a sessão marca o PR como pronto quando o validador local passa.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      codigo: ${{ steps.escopo.outputs.codigo }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Escopo
+        id: escopo
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          bash .github/ci/escopo.sh
+          'codigo=^(src|assets|packaging|bench)/|^(Cargo\.(toml|lock)|rust-toolchain\.toml|LICENSE)$'
+          'tudo=^\.github/'
+          'nada=^(openspec|docs|screens|\.agents|\.claude|\.codex|\.commandcode)/|^(AGENTS|CLAUDE|README|PRD|METRICS|IMPROVEMENTS)\.md$|^orca\.yaml$|^opencode\.jsonc?$|^\.mcp\.json$'
+      - name: Segredos
+        if: steps.escopo.outputs.pulado != 'true'
+        shell: bash
+        env:
+          ANTES: ${{ github.event.before }}
+        run: bash .github/ci/segredos.sh
+      # Código morto o clippy já reprova. Duplicado só informa, no resumo da execução.
+      - name: Código duplicado
+        if: github.event_name == 'pull_request' && steps.escopo.outputs.codigo == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        run: bash .github/ci/relatorio.sh duplicado
+
   test:
+    needs: escopo
+    if: needs.escopo.outputs.codigo == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -48,6 +91,8 @@ jobs:
         run: cargo test --locked
 
   linux:
+    needs: escopo
+    if: needs.escopo.outputs.codigo == 'true'
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
@@ -81,3 +126,15 @@ jobs:
           out=$(cargo tree --locked -e features -i gtk --target x86_64-unknown-linux-gnu 2>&1 || true)
           echo "$out"
           if echo "$out" | grep -qE '^gtk v'; then echo "gtk must not be in the Linux graph"; exit 1; fi
+
+  # Resultado único do CI: é esta checagem que precisa estar verde para o merge.
+  validar:
+    needs: [escopo, test, linux]
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Nada pode ter falhado
+        run: |
+          echo "escopo=${{ needs.escopo.result }} windows=${{ needs.test.result }} linux=${{ needs.linux.result }}"
+          [ "${{ needs.escopo.result }}" = success ]
+          [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = false ]
