@@ -1,2 +1,5 @@
 # log append-only: merge junta as linhas dos dois lados
 .agents/orquestracao.log merge=union
+
+# O runner Windows converteria para CRLF, e o bash não lê.
+.github/ci/*.sh text eol=lf

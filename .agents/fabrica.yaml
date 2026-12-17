@@ -1,0 +1,12 @@
+# Lido pelo eng-fluxo (classificar_risco e provar_falha), sempre da branch base.
+risco:
+  segredos e acesso:
+    - src/session.rs
+    - src/platform/secret.rs
+    - src/community.rs
+  protocolo entre versões:
+    - src/signal.rs
+    - src/relay.rs
+    - src/web_bridge.rs
+  atualização automática:
+    - src/update.rs
