@@ -1,29 +1,10 @@
-# Runs tests and clippy on master and PRs (dev profile, no debuginfo, lld-link).
+# Runs tests and clippy on master, dev and PRs (dev profile, no debuginfo, lld-link).
 name: ci
+# Sem filtro de pasta: todo PR precisa da checagem, porque "não rodou" não pode contar como verde.
 on:
   push:
-    branches: [master]
-    paths:
-      - 'src/**'
-      - 'tests/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.cargo/**'
-      - 'assets/fonts/**'
-      - '.github/workflows/ci.yml'
-      - 'justfile'
-      - 'rust-toolchain.toml'
+    branches: [master, dev]
   pull_request:
-    paths:
-      - 'src/**'
-      - 'tests/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.cargo/**'
-      - 'assets/fonts/**'
-      - '.github/workflows/ci.yml'
-      - 'justfile'
-      - 'rust-toolchain.toml'
 
 concurrency:
   group: ci-${{ github.ref }}
