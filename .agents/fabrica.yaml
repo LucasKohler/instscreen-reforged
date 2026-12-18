@@ -4,9 +4,17 @@ risco:
     - src/session.rs
     - src/platform/secret.rs
     - src/community.rs
+    - src/config.rs
   protocolo entre versões:
     - src/signal.rs
     - src/relay.rs
     - src/web_bridge.rs
+    - src/rtc.rs
   atualização automática:
     - src/update.rs
+  instalação:
+    - packaging/**
+  convites e comandos de fora do app:
+    - src/platform/windows_activation.rs
+    - src/platform/linux/ctl.rs
+    - src/app/linux_ipc.rs
