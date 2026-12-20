@@ -884,6 +884,7 @@ impl App {
         if self.cur >= self.sessions.len() {
             self.cur = self.sessions.len() - 1;
         }
+        let legacy_audio = self.note_session_legacy_audio_fallback(self.cur);
         let mut do_stop = false;
         let mut do_new_link = false;
         let mut do_retry = false;
@@ -941,7 +942,6 @@ impl App {
         let started = s.started;
         let size = s.out_size();
         let enc = s.encoder_label();
-        let legacy_audio = s.is_audio_legacy_fallback();
         egui::Panel::bottom("live-actions")
             .resizable(false)
             .exact_size(76.0)
@@ -1538,9 +1538,148 @@ mod tests {
     }
 
     #[test]
+    fn lone_discord_exclusion_warns_and_excludes_discordptb_literally() {
+        let mut app = App::test_fixture();
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = vec!["discord".into()];
+        app.active_audio_sessions = vec![("DiscordPTB.exe".into(), 0.7)];
+
+        // Captura usa a lista literal: DiscordPTB não está excluído por causa de "discord".
+        assert!(crate::app::audio_app_is_captured(
+            AudioAppMode::Exclude,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            "DiscordPTB.exe"
+        ));
+        let warnings = crate::app::audio_calls_to_warn(
+            AudioAppMode::Exclude,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            &app.active_audio_sessions,
+        );
+        assert_eq!(warnings.len(), 1, "DiscordPTB precisa avisar: {warnings:?}");
+        assert!(exe_matches(&warnings[0].0, "DiscordPTB.exe"));
+
+        app.show_active_apps = true;
+        let texts = render_audio_picker(&mut app);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Discord") && t.contains("vai aparecer na transmissão")),
+            "aviso âmbar do DiscordPTB: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Excluir"));
+        assert!(texts.iter().any(|t| t.eq_ignore_ascii_case("incluído")));
+        assert!(
+            !texts.iter().any(|t| t.eq_ignore_ascii_case("excluído")),
+            "DiscordPTB ainda não está excluído de fato: {texts:?}"
+        );
+
+        app.exclude_warned_audio_app("DiscordPTB.exe");
+        assert!(
+            app.cfg
+                .audio_excluded_apps
+                .iter()
+                .any(|e| exe_matches(e, "discordptb")),
+            "Excluir adiciona o executável ativo literal: {:?}",
+            app.cfg.audio_excluded_apps
+        );
+        assert!(!crate::app::audio_app_is_captured(
+            AudioAppMode::Exclude,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            "DiscordPTB.exe"
+        ));
+        assert!(!crate::app::audio_app_is_captured(
+            AudioAppMode::Exclude,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            "Discord.exe"
+        ));
+        let warnings = crate::app::audio_calls_to_warn(
+            AudioAppMode::Exclude,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            &app.active_audio_sessions,
+        );
+        assert!(
+            warnings.is_empty(),
+            "aviso some após excluir literal: {warnings:?}"
+        );
+
+        // Include também é literal: incluir "discord" não inclui DiscordPTB.
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.audio_included_apps = vec!["discord".into()];
+        app.cfg.audio = AudioChoice::Apps(app.audio_included_apps.clone());
+        assert!(!crate::app::audio_app_is_captured(
+            AudioAppMode::Include,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            "DiscordPTB.exe"
+        ));
+        assert!(crate::app::audio_app_is_captured(
+            AudioAppMode::Include,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            "Discord.exe"
+        ));
+        app.add_custom_audio_app("DiscordPTB.exe");
+        assert!(
+            app.audio_included_apps
+                .iter()
+                .any(|e| exe_matches(e, "discordptb"))
+        );
+        assert!(crate::app::audio_app_is_captured(
+            AudioAppMode::Include,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            "DiscordPTB.exe"
+        ));
+        let warnings = crate::app::audio_calls_to_warn(
+            AudioAppMode::Include,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            &app.active_audio_sessions,
+        );
+        assert_eq!(warnings.len(), 1, "aviso em Include: {warnings:?}");
+        app.exclude_warned_audio_app("DiscordPTB.exe");
+        assert!(!crate::app::audio_app_is_captured(
+            AudioAppMode::Include,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            "DiscordPTB.exe"
+        ));
+        assert!(crate::app::audio_app_is_captured(
+            AudioAppMode::Include,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            "Discord.exe"
+        ));
+        assert!(app.audio_app_is_listed("Discord.exe"));
+        assert!(!app.audio_app_is_listed("DiscordPTB.exe"));
+    }
+
+    #[test]
     fn legacy_windows_audio_warning_text_is_available() {
-        let app = App::test_fixture();
+        let mut app = App::test_fixture();
         assert!(!app.any_session_legacy_audio_fallback());
+        assert!(!crate::app::legacy_audio_warning_state(&mut false, false));
+        let mut seen = false;
+        assert!(crate::app::legacy_audio_warning_state(&mut seen, true));
+        assert!(crate::app::legacy_audio_warning_state(&mut seen, false));
+        app.audio_legacy_fallback_seen = true;
+        assert!(
+            app.any_session_legacy_audio_fallback(),
+            "aviso permanece mesmo sem sessões ativas depois de visto"
+        );
+        let texts = render_audio_picker(&mut app);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Seu Windows não separa o som por app")),
+            "aviso legado na 1.2 após latch: {texts:?}"
+        );
 
         let ctx = egui::Context::default();
         fonts(&ctx);

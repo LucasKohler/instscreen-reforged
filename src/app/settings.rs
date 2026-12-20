@@ -113,16 +113,21 @@ impl App {
     }
 
     fn audio_apps_section(&mut self, ui: &mut egui::Ui) {
+        let enabled = self.audio_app_controls_enabled();
         ui.horizontal(|ui| {
             ui.label(dt("Áudio de aplicativos", 16.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ghost(ui, "Restaurar padrão", 28.0).clicked() {
+                let restore = ui
+                    .add_enabled_ui(enabled, |ui| ghost(ui, "Restaurar padrão", 28.0))
+                    .inner
+                    .clicked();
+                if restore {
                     self.restore_default_audio_apps();
                 }
             });
         });
         ui.label(muted("Quem assiste não ouve a sua call.", 12.5));
-        if !self.audio_app_controls_enabled() {
+        if !enabled {
             ui.label(
                 RichText::new(
                     "O áudio do PC está desligado. Ligue em Transmitir para usar o áudio por aplicativo.",
@@ -131,7 +136,6 @@ impl App {
                 .color(warn()),
             );
         }
-        let enabled = self.audio_app_controls_enabled();
         ui.add_enabled_ui(enabled, |ui| self.audio_app_controls(ui));
     }
 
@@ -184,10 +188,10 @@ impl App {
         ui.add_space(8.0);
         ui.label(sb("Apps de chamada", 12.5));
         for &(label, exes) in super::audio_call_app_groups() {
-            let listed = self.audio_app_is_listed(exes[0]);
+            let listed = self.audio_group_is_listed(exes);
             let tip = format!("Executáveis: {}", exes.join(", "));
             if audio_list_row(ui, label, &tip, listed) {
-                self.set_audio_app_listed(exes[0], !listed);
+                self.set_audio_app_group_listed(exes, !listed);
             }
         }
 
@@ -594,6 +598,87 @@ mod tests {
         }
     }
 
+    fn find_text_center(shape: &egui::epaint::Shape, target: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == target => {
+                let size = t.galley.size();
+                Some(egui::pos2(t.pos.x + size.x / 2.0, t.pos.y + size.y / 2.0))
+            }
+            egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_text_center(s, target)),
+            _ => None,
+        }
+    }
+
+    fn run_settings_audio_frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+        target: Option<&str>,
+    ) -> (Vec<String>, Option<egui::Pos2>) {
+        app.devices = Some(Vec::new());
+        app.active_audio_at = Some(Instant::now());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 1800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| app.settings_audio(ui));
+            });
+        });
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        let mut pos = None;
+        for c in &output.shapes {
+            collect_texts(&c.shape, &mut texts);
+            if pos.is_none()
+                && let Some(t) = target
+            {
+                pos = find_text_center(&c.shape, t);
+            }
+        }
+        (texts, pos)
+    }
+
+    fn click_restore_default(app: &mut App) {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let (_, center) = run_settings_audio_frame(&ctx, app, Vec::new(), Some("Restaurar padrão"));
+        let center = center.expect("botão Restaurar padrão visível");
+        run_settings_audio_frame(
+            &ctx,
+            app,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            None,
+        );
+        run_settings_audio_frame(
+            &ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            None,
+        );
+    }
+
     fn render_settings_audio(app: &mut App) -> Vec<String> {
         app.devices = Some(Vec::new());
         app.active_audio_at = Some(Instant::now());
@@ -663,39 +748,72 @@ mod tests {
         }
     }
 
+    fn discord_group() -> &'static [&'static str] {
+        crate::app::audio_call_app_groups()
+            .iter()
+            .find(|(label, _)| *label == "Discord")
+            .map(|(_, exes)| *exes)
+            .expect("grupo Discord")
+    }
+
     #[test]
-    fn unified_exe_toggle_is_case_insensitive_in_exclude_and_include() {
+    fn group_and_literal_toggles_follow_literal_capture_semantics() {
         let mut app = App::test_fixture();
         app.cfg.audio = AudioChoice::Auto;
         app.cfg.audio_app_mode = AudioAppMode::Exclude;
         app.cfg.audio_excluded_apps = default_call_apps();
         app.active_audio_sessions = vec![("DISCORD.EXE".into(), 0.7), ("Spotify.EXE".into(), 0.3)];
+        let group = discord_group();
 
-        // Exclude: todas as variantes do grupo Discord compartilham o mesmo estado.
-        for exe in ["Discord.exe", "DISCORDPTB.EXE", "discordcanary"] {
+        // Exclude: grupo inteiro presente deixa a chave ligada; alternar tira todos.
+        assert!(app.audio_group_is_listed(group));
+        for exe in group {
             assert!(app.audio_app_is_listed(exe), "{exe} começa excluído");
         }
-        app.set_audio_app_listed("DISCORD.EXE", false);
-        for exe in ["Discord.exe", "DISCORDPTB.EXE", "discordcanary"] {
+        app.set_audio_app_group_listed(group, false);
+        assert!(!app.audio_group_is_listed(group));
+        for exe in group {
             assert!(!app.audio_app_is_listed(exe), "{exe} saiu do grupo");
         }
         assert!(
             app.cfg
                 .audio_excluded_apps
                 .iter()
-                .all(|e| !["discord", "discordptb", "discordcanary"]
-                    .iter()
-                    .any(|d| exe_matches(e, d))),
+                .all(|e| !group.iter().any(|d| exe_matches(e, d))),
             "lista excluída não mantém variantes: {:?}",
             app.cfg.audio_excluded_apps
         );
+
+        // Grupo parcial: chave desligada, captura literal só exclui quem está na lista.
         app.set_audio_app_listed("Discord", true);
-        for exe in ["Discord.exe", "DISCORDPTB.EXE", "discordcanary"] {
+        assert!(app.audio_app_is_listed("Discord.exe"));
+        assert!(
+            !app.audio_group_is_listed(group),
+            "parcial deixa a chave desligada"
+        );
+        assert!(!crate::app::audio_app_is_captured(
+            AudioAppMode::Exclude,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            "Discord.exe",
+        ));
+        assert!(
+            crate::app::audio_app_is_captured(
+                AudioAppMode::Exclude,
+                &app.cfg.audio_excluded_apps,
+                &app.audio_included_apps,
+                "DiscordPTB.exe",
+            ),
+            "só discord na lista não exclui DiscordPTB"
+        );
+        app.set_audio_app_group_listed(group, true);
+        assert!(app.audio_group_is_listed(group), "clicar liga todos");
+        for exe in group {
             assert!(app.audio_app_is_listed(exe), "{exe} voltou ao grupo");
         }
         assert!(matches!(app.cfg.audio, AudioChoice::Auto));
 
-        // App comum: comparação sem caixa e sem .exe.
+        // App comum: comparação literal sem caixa e sem .exe.
         assert!(!app.audio_app_is_listed("spotify.exe"));
         app.set_audio_app_listed("SPOTIFY.EXE", true);
         assert!(app.audio_app_is_listed("Spotify"));
@@ -708,19 +826,52 @@ mod tests {
         app.set_audio_app_listed("spotify", false);
         assert!(!app.audio_app_is_listed("SPOTIFY.EXE"));
 
-        // Include: marcar um app de chamada passa a incluí-lo de propósito.
+        // Include: grupo liga todos os canônicos; remover um literal deixa parcial.
         app.set_audio_app_mode(AudioAppMode::Include);
         assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Include);
-        app.set_audio_app_listed("DISCORD.EXE", true);
-        assert!(app.audio_app_is_listed("DiscordPTB.exe"));
-        assert!(app.audio_app_is_listed("discord"));
+        app.set_audio_app_group_listed(group, true);
+        assert!(app.audio_group_is_listed(group));
+        for exe in group {
+            assert!(app.audio_app_is_listed(exe), "{exe} incluído pelo grupo");
+            assert!(crate::app::audio_app_is_captured(
+                AudioAppMode::Include,
+                &app.cfg.audio_excluded_apps,
+                &app.audio_included_apps,
+                exe,
+            ));
+        }
         let list = match &app.cfg.audio {
             AudioChoice::Apps(list) => list.clone(),
             other => panic!("Include deve sincronizar AudioChoice::Apps, veio {other:?}"),
         };
-        assert!(list.iter().any(|e| exe_matches(e, "discord")));
+        for exe in group {
+            assert!(
+                list.iter().any(|e| exe_matches(e, exe)),
+                "lista Include sem {exe}: {list:?}"
+            );
+        }
         app.set_audio_app_listed("discordptb.exe", false);
-        for exe in ["Discord.exe", "DISCORDPTB.EXE", "discordcanary"] {
+        assert!(!app.audio_app_is_listed("discordptb.exe"));
+        assert!(app.audio_app_is_listed("discord.exe"));
+        assert!(
+            !app.audio_group_is_listed(group),
+            "remover uma variante desliga a chave"
+        );
+        assert!(!crate::app::audio_app_is_captured(
+            AudioAppMode::Include,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            "DiscordPTB.exe",
+        ));
+        assert!(crate::app::audio_app_is_captured(
+            AudioAppMode::Include,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            "Discord.exe",
+        ));
+        app.set_audio_app_group_listed(group, false);
+        assert!(!app.audio_group_is_listed(group));
+        for exe in group {
             assert!(!app.audio_app_is_listed(exe), "{exe} saiu do Include");
         }
         assert!(app.audio_included_apps.is_empty());
@@ -733,6 +884,81 @@ mod tests {
         );
         app.set_audio_app_listed("Game", false);
         assert!(!app.audio_app_is_listed("GAME.EXE"));
+    }
+
+    #[test]
+    fn active_row_uses_literal_membership_and_group_key_requires_all_variants() {
+        let mut app = App::test_fixture();
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = vec!["discord".into()];
+        app.active_audio_sessions = vec![("DiscordPTB.exe".into(), 0.6)];
+        let group = discord_group();
+
+        assert!(
+            !app.audio_app_is_listed("DiscordPTB.exe"),
+            "linha de Tocando agora confere presença literal, não o grupo"
+        );
+        assert!(app.audio_app_is_listed("Discord.exe"));
+        assert!(
+            !app.audio_group_is_listed(group),
+            "chave do grupo fica desligada quando só parte está presente"
+        );
+
+        let texts = render_settings_audio(&mut app);
+        assert!(
+            texts.iter().any(|t| t.contains("Discord")),
+            "app ativo aparece na 3.3: {texts:?}"
+        );
+
+        // A linha ativa alterna só aquele executável; o grupo continua parcial.
+        app.set_audio_app_listed("DiscordPTB.exe", true);
+        assert!(app.audio_app_is_listed("DiscordPTB.exe"));
+        assert!(
+            app.cfg
+                .audio_excluded_apps
+                .iter()
+                .any(|e| exe_matches(e, "discordptb"))
+        );
+        assert!(!app.audio_group_is_listed(group), "ainda parcial");
+
+        // Alternar o grupo liga todos os canônicos; alternar de novo tira todos.
+        app.set_audio_app_group_listed(group, true);
+        assert!(app.audio_group_is_listed(group));
+        app.set_audio_app_group_listed(group, false);
+        assert!(!app.audio_group_is_listed(group));
+        assert!(
+            app.cfg
+                .audio_excluded_apps
+                .iter()
+                .all(|e| !group.iter().any(|g| exe_matches(e, g)))
+        );
+    }
+
+    #[test]
+    fn restore_default_button_is_disabled_while_pc_audio_is_off() {
+        let mut app = App::test_fixture();
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.cfg.audio_excluded_apps = vec!["custom.exe".into()];
+        app.audio_included_apps = vec!["game.exe".into()];
+
+        click_restore_default(&mut app);
+        assert_eq!(app.cfg.audio, AudioChoice::Off);
+        assert_eq!(
+            app.cfg.audio_app_mode,
+            AudioAppMode::Include,
+            "desligado não pode restaurar padrões"
+        );
+        assert_eq!(app.cfg.audio_excluded_apps, vec!["custom.exe".to_string()]);
+        assert_eq!(app.audio_included_apps, vec!["game.exe".to_string()]);
+
+        app.cfg.audio = AudioChoice::Auto;
+        click_restore_default(&mut app);
+        assert_eq!(app.cfg.audio, AudioChoice::Auto);
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Exclude);
+        assert_eq!(app.cfg.audio_excluded_apps, default_call_apps());
+        assert!(app.audio_included_apps.is_empty());
     }
 
     #[test]

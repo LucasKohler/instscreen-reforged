@@ -66,6 +66,7 @@ enum AudioReconfigAction {
     Drop,
     Reconfigure,
     Start,
+    Noop,
 }
 
 fn audio_reconfig_action(
@@ -73,9 +74,17 @@ fn audio_reconfig_action(
     has_audio: bool,
     mode: &crate::audio::AudioMode,
 ) -> AudioReconfigAction {
-    if !has_screen || matches!(mode, crate::audio::AudioMode::Off) {
-        AudioReconfigAction::Drop
-    } else if has_audio {
+    if !has_screen {
+        return AudioReconfigAction::Drop;
+    }
+    if matches!(mode, crate::audio::AudioMode::Off) {
+        return if has_audio {
+            AudioReconfigAction::Reconfigure
+        } else {
+            AudioReconfigAction::Noop
+        };
+    }
+    if has_audio {
         AudioReconfigAction::Reconfigure
     } else {
         AudioReconfigAction::Start
@@ -1179,8 +1188,9 @@ impl Session {
     }
 
     /// Applies a live per-app audio rule without restarting video or signaling.
-    /// Webcam-only stays silent; `Off` drops capture; otherwise the existing
-    /// capture is reconfigured in place (or started if there was none).
+    /// Webcam-only drops any capture; with a screen, `Off` reconfigures the
+    /// existing capture in place (silence, preserving the Opus encoder and RTP
+    /// clock) or is a no-op when silent; active modes reconfigure or start.
     pub fn reconfigure_audio(&mut self, mode: crate::audio::AudioMode) -> anyhow::Result<()> {
         match audio_reconfig_action(self.tracks().0, self.audio.is_some(), &mode) {
             AudioReconfigAction::Drop => {
@@ -1196,6 +1206,7 @@ impl Session {
                 self.audio = crate::audio::AudioCapture::start(mode, self.hub.clone())?;
                 Ok(())
             }
+            AudioReconfigAction::Noop => Ok(()),
         }
     }
 
@@ -1569,10 +1580,16 @@ mod room_rotation_tests {
             }
         }
 
-        // Com tela: Off encerra a captura; modo ativo inicia ou reconfigura sem recriar.
+        // Com tela: Off reconfigura a captura existente in-place (preserva
+        // encoder Opus e relógio RTP) ou é no-op quando não há captura; modo
+        // ativo inicia ou reconfigura sem recriar.
         assert_eq!(
             audio_reconfig_action(true, true, &AudioMode::Off),
-            AudioReconfigAction::Drop
+            AudioReconfigAction::Reconfigure
+        );
+        assert_eq!(
+            audio_reconfig_action(true, false, &AudioMode::Off),
+            AudioReconfigAction::Noop
         );
         assert_eq!(
             audio_reconfig_action(true, false, &AudioMode::System),
