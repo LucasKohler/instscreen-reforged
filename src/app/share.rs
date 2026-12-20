@@ -722,8 +722,13 @@ impl App {
         };
         let webcam_only = screen.is_none() && webcam.is_some();
         let titulo = Self::titulo_fonte_sessao(screen.as_ref(), webcam.as_ref());
-        let audio = self.session_audios.get(self.cur).unwrap_or(&self.cfg.audio);
-        legenda_fonte_audio(&titulo, audio, webcam_only, self.discord)
+        let audio = self
+            .sessions
+            .get(self.cur)
+            .map(|session| super::audio_choice_from_mode(session.audio_mode()))
+            .or_else(|| self.session_audios.get(self.cur).cloned())
+            .unwrap_or_else(|| self.cfg.audio.clone());
+        legenda_fonte_audio(&titulo, &audio, webcam_only, self.discord)
     }
 
     fn cam_ativa_nome(&self) -> Option<String> {
@@ -3911,6 +3916,162 @@ mod tests {
         assert!(
             !has_text(&out, "vai aparecer na transmissão"),
             "aviso some depois de excluir: {:?}",
+            rendered_texts(&out)
+        );
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn global_exclusion_edit_preserves_smart_share_session_filter() {
+        use crate::audio::AudioMode;
+
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-share-sgs-global-edit-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broker = SimulatedBroker::start();
+        let mut cfg = AppConfig {
+            brokers: vec![broker.url()],
+            http_port: 0,
+            ..Default::default()
+        };
+        let owner = OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+        .expect("fixed room owner");
+        let mut app = App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.monitors = vec![monitor(0)];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = None;
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = vec!["discord".into()];
+
+        // Smart Game Share: filtro exclusivo do jogo, independente da regra global.
+        app.start_source_now_with_audio(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            super::super::RoomIntent::Resolve,
+            Some(AudioChoice::Apps(vec!["game.exe".into()])),
+        );
+        assert_eq!(
+            app.sessions.len(),
+            1,
+            "transmissão Smart ao vivo: {:?}",
+            app.error
+        );
+        let smart_mode = AudioMode::Apps(vec![(0, "game".into())]);
+        assert_eq!(app.sessions[0].audio_mode(), &smart_mode);
+
+        // Editar a exclusão global (3.3/1.2) não pode sobrescrever o filtro Smart.
+        app.set_audio_app_listed("zoom.exe", true);
+        assert!(
+            app.error.is_none(),
+            "edição global não deve falhar por causa da sessão Smart: {:?}",
+            app.error
+        );
+        assert!(
+            app.cfg
+                .audio_excluded_apps
+                .iter()
+                .any(|e| exe_matches(e, "zoom")),
+            "regra global atualizada: {:?}",
+            app.cfg.audio_excluded_apps
+        );
+        assert_eq!(
+            app.sessions[0].audio_mode(),
+            &smart_mode,
+            "sessão Smart preserva o filtro exclusivo do jogo"
+        );
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_hud_updates_after_audio_hot_reconfiguration() {
+        use crate::audio::AudioMode;
+
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-share-hud-audio-hot-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broker = SimulatedBroker::start();
+        let mut cfg = AppConfig {
+            brokers: vec![broker.url()],
+            http_port: 0,
+            ..Default::default()
+        };
+        let owner = OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+        .expect("fixed room owner");
+        let mut app = App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.monitors = vec![monitor(0)];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = None;
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = vec!["zoom".into()];
+
+        app.start_source_now(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            super::super::RoomIntent::Resolve,
+        );
+        assert_eq!(app.sessions.len(), 1, "transmissão local: {:?}", app.error);
+        assert_eq!(
+            app.sessions[0].audio_mode(),
+            &AudioMode::ExcludeApps(vec!["zoom".into()])
+        );
+
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let out = run_live_ui(&ctx, &mut app);
+        assert!(
+            !has_text(&out, "SEM ÁUDIO"),
+            "HUD inicial deveria indicar áudio ligado: {:?}",
+            rendered_texts(&out)
+        );
+
+        // Desligar o áudio do PC ao vivo (1.2/3.3) deve mudar o HUD da sessão.
+        app.set_audio_pc_enabled(false);
+        assert_eq!(app.sessions[0].audio_mode(), &AudioMode::Off);
+        let out = run_live_ui(&ctx, &mut app);
+        assert!(
+            has_text(&out, "SEM ÁUDIO"),
+            "HUD deve refletir o modo atual da sessão após reconfiguração: {:?}",
             rendered_texts(&out)
         );
 

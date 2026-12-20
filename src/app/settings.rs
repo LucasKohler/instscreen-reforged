@@ -13,7 +13,7 @@ use crate::config::{AudioAppMode, AudioChoice};
 const SAVE_FEEDBACK_MS: u64 = 1_500;
 const SAVE_AT_KEY: &str = "instscreen-settings-saved-at";
 const SAVE_FAILED_KEY: &str = "instscreen-settings-save-failed";
-const SAVE_ERROR_PREFIX: &str = "Não foi possível salvar as configurações:";
+pub(super) const SAVE_ERROR_PREFIX: &str = "Não foi possível salvar as configurações:";
 const PENDING_LINK_KEY: &str = "instscreen-settings-pending-new-link";
 #[cfg(test)]
 const TEST_SAVE_PATH_KEY: &str = "instscreen-settings-test-save-path";
@@ -136,7 +136,7 @@ fn save_feedback_visible(elapsed: Duration) -> bool {
     elapsed < Duration::from_millis(SAVE_FEEDBACK_MS)
 }
 
-fn mark_saved(ctx: &egui::Context) {
+pub(super) fn mark_saved(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::unique(SAVE_AT_KEY), Instant::now());
         d.insert_temp(egui::Id::unique(SAVE_FAILED_KEY), false);
@@ -144,17 +144,20 @@ fn mark_saved(ctx: &egui::Context) {
     ctx.request_repaint_after(Duration::from_millis(SAVE_FEEDBACK_MS));
 }
 
-fn clear_saved_feedback(ctx: &egui::Context) {
+pub(super) fn clear_saved_feedback(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SAVE_FAILED_KEY), true));
     ctx.request_repaint();
 }
 
-fn settings_save_path(_ctx: &egui::Context) -> Option<std::path::PathBuf> {
+#[cfg(test)]
+pub(super) fn test_save_path(ctx: &egui::Context) -> Option<std::path::PathBuf> {
+    ctx.data(|d| d.get_temp::<std::path::PathBuf>(egui::Id::unique(TEST_SAVE_PATH_KEY)))
+}
+
+pub(super) fn settings_save_path(_ctx: &egui::Context) -> Option<std::path::PathBuf> {
     #[cfg(test)]
     {
-        if let Some(path) =
-            _ctx.data(|d| d.get_temp::<std::path::PathBuf>(egui::Id::unique(TEST_SAVE_PATH_KEY)))
-        {
+        if let Some(path) = test_save_path(_ctx) {
             return Some(path);
         }
     }
@@ -507,33 +510,7 @@ impl App {
     }
 
     fn set_pc_audio_capture(&mut self, enabled: bool, ctx: &egui::Context) -> bool {
-        if pc_audio_enabled(&self.cfg) == enabled {
-            return false;
-        }
-        if enabled {
-            let restored = self
-                .cfg
-                .audio_before_off
-                .clone()
-                .filter(|choice| !matches!(choice, AudioChoice::Off))
-                .unwrap_or(AudioChoice::Auto);
-            if let AudioChoice::Apps(list) = &restored {
-                self.audio_included_apps = list.clone();
-            }
-            self.cfg.audio = restored;
-            self.cfg.audio_before_off = None;
-        } else {
-            let previous = self.cfg.audio.clone();
-            if !matches!(previous, AudioChoice::Off) {
-                self.cfg.audio_before_off = Some(previous);
-            }
-            if let AudioChoice::Apps(list) = &self.cfg.audio {
-                self.audio_included_apps = list.clone();
-            }
-            self.cfg.audio = AudioChoice::Off;
-        }
-        self.save_settings(ctx);
-        true
+        self.set_audio_pc_enabled_with(enabled, Some(ctx))
     }
 
     fn toggle_open_with_windows_with(
@@ -818,7 +795,7 @@ impl App {
                     .inner
                     .clicked();
                 if restore {
-                    self.restore_default_audio_apps();
+                    self.restore_default_audio_apps_with(Some(ui.ctx()));
                 }
             });
         });
@@ -846,7 +823,7 @@ impl App {
             AudioAppMode::Include
         };
         if new_mode != self.cfg.audio_app_mode {
-            self.set_audio_app_mode(new_mode);
+            self.set_audio_app_mode_with(new_mode, Some(ui.ctx()));
         }
 
         ui.add_space(10.0);
@@ -872,7 +849,7 @@ impl App {
                 });
             });
             if flip {
-                self.set_audio_app_listed(&name, !listed);
+                self.set_audio_app_listed_with(&name, !listed, Some(ui.ctx()));
             }
         }
 
@@ -882,7 +859,7 @@ impl App {
             let listed = self.audio_group_is_listed(exes);
             let tip = format!("Executáveis: {}", exes.join(", "));
             if audio_list_row(ui, label, &tip, listed) {
-                self.set_audio_app_group_listed(exes, !listed);
+                self.set_audio_app_group_listed_with(exes, !listed, Some(ui.ctx()));
             }
         }
 
@@ -903,7 +880,7 @@ impl App {
                     "App adicionado manualmente",
                     listed,
                 ) {
-                    self.set_audio_app_listed(&name, !listed);
+                    self.set_audio_app_listed_with(&name, !listed, Some(ui.ctx()));
                 }
             }
         }
@@ -954,7 +931,7 @@ impl App {
                     }
                 });
             if let Some(name) = pick {
-                self.add_custom_audio_app(&name);
+                self.add_custom_audio_app_with(&name, Some(ui.ctx()));
                 self.adding_audio_app = false;
             }
         }
@@ -977,7 +954,7 @@ impl App {
         if submit {
             let name = self.custom_audio_app_draft.trim().to_string();
             if !name.is_empty() {
-                self.add_custom_audio_app(&name);
+                self.add_custom_audio_app_with(&name, Some(ui.ctx()));
                 self.adding_audio_app = false;
             }
         }
@@ -1377,6 +1354,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_pc_audio_toggle_hot_reconfigures_live_session_with_rollback() {
+        use crate::audio::AudioMode;
+        use crate::capture::Source;
+        use crate::config::SourceChoice;
+
+        let ctx = egui::Context::default();
+        let (mut app, dir, path) = temp_profile("audio-live", &ctx);
+        app.test_config_path = Some(path.clone());
+        app.cfg.http_port = 0;
+        let broker = with_owner(&mut app, &path);
+        app.monitors = vec![Source::Monitor {
+            index: 0,
+            name: "M0".into(),
+            w: 1920,
+            h: 1080,
+        }];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = None;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_excluded_apps = vec!["zoom".into()];
+        app.start_source_now(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            super::super::RoomIntent::Resolve,
+        );
+        assert_eq!(app.sessions.len(), 1, "transmissão local: {:?}", app.error);
+        assert_eq!(
+            app.sessions[0].audio_mode(),
+            &AudioMode::ExcludeApps(vec!["zoom".into()])
+        );
+
+        assert!(app.set_pc_audio_capture(false, &ctx));
+        assert_eq!(app.cfg.audio, AudioChoice::Off);
+        assert_eq!(
+            app.sessions[0].audio_mode(),
+            &AudioMode::Off,
+            "desligar na 3.3 deve reconfigurar a sessão ao vivo"
+        );
+        assert_eq!(disk(&path).audio, AudioChoice::Off);
+        assert!(app.saved_recently(&ctx));
+
+        // Religar com uma regra que não resolve (Include vazio) deve falhar
+        // com rollback, sem gravar e sem mostrar SALVO.
+        app.cfg.audio_before_off = Some(AudioChoice::Apps(Vec::new()));
+        assert!(!app.set_pc_audio_capture(true, &ctx));
+        assert_eq!(app.cfg.audio, AudioChoice::Off, "rollback de cfg.audio");
+        assert_eq!(
+            app.sessions[0].audio_mode(),
+            &AudioMode::Off,
+            "sessão permanece no modo anterior após rollback"
+        );
+        assert_eq!(disk(&path).audio, AudioChoice::Off);
+        assert!(!app.saved_recently(&ctx));
+        let error = app.error.as_deref().expect("erro visível");
+        assert!(error.contains("Escolha pelo menos um app"), "erro: {error}");
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn r2_area1_open_with_windows_save_failure_leaves_registry_untouched() {
         let ctx = egui::Context::default();
@@ -1770,6 +1811,119 @@ mod audio_tests {
             collect_texts(&c.shape, &mut texts);
         }
         texts
+    }
+
+    #[test]
+    fn app_rule_save_failure_rolls_back_and_reports_in_3_3() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-settings-rule-save-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        remember_test_save_path(&ctx, &path);
+        let mut app = App::test_fixture();
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = vec!["custom.exe".into()];
+        app.cfg.save_to(&path);
+
+        let blocker = dir.join("sem-escrita");
+        std::fs::create_dir_all(&blocker).unwrap();
+        remember_test_save_path(&ctx, &blocker);
+        let (_, center) =
+            run_settings_audio_frame(&ctx, &mut app, Vec::new(), Some("Restaurar padrão"));
+        let center = center.expect("botão Restaurar padrão visível");
+        run_settings_audio_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            None,
+        );
+        run_settings_audio_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            None,
+        );
+
+        assert_eq!(
+            app.cfg.audio_excluded_apps,
+            vec!["custom.exe".to_string()],
+            "falha ao gravar a regra pela 3.3 deve fazer rollback"
+        );
+        let saved =
+            crate::config::AppConfig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved.audio_excluded_apps,
+            vec!["custom.exe".to_string()],
+            "arquivo em disco permanece com a regra anterior"
+        );
+        assert!(!app.saved_recently(&ctx), "falha não pode exibir SALVO");
+        let error = app.error.as_deref().expect("erro visível");
+        assert!(error.to_lowercase().contains("salvar"), "erro: {error}");
+
+        // Caminho gravável: a mesma alteração na 3.3 salva e acende o SALVO.
+        remember_test_save_path(&ctx, &path);
+        let (_, center) =
+            run_settings_audio_frame(&ctx, &mut app, Vec::new(), Some("Restaurar padrão"));
+        let center = center.expect("botão Restaurar padrão visível");
+        run_settings_audio_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            None,
+        );
+        run_settings_audio_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            None,
+        );
+        let defaults = default_call_apps();
+        assert_eq!(app.cfg.audio_excluded_apps, defaults);
+        let saved =
+            crate::config::AppConfig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.audio_excluded_apps, defaults);
+        assert!(app.saved_recently(&ctx), "sucesso na 3.3 alimenta SALVO");
+        assert!(
+            app.error.is_none(),
+            "erro limpo após salvar: {:?}",
+            app.error
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -160,3 +160,4 @@
 2026-12-20 | revisão area1-6.1-R2 R1: 7 achados, 5 corrigindo, 1 justificado, 1 fila | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_bb1f621695da | agy
 2026-12-20 | revisão area2-R2 R1: 5 achados, 5 corrigindo, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_3eadd7c95c4f | agy
 2026-12-20 | rev-area2-budget-viewer | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d953f6221b1e | agy
+2026-12-20 | rev-area1-audio-hud | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_0a44b4b0bbf6 | agy
