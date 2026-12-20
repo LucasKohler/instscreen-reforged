@@ -5,12 +5,12 @@ context: |
   All artifacts must be written in pt-BR.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
   Fluxo do plano v10: orquestrador, worker e revisor vêm da tabela "Modelos padrão"
-  do ~/eng-home/AGENTS.md (hoje Codex orquestra e delega a workers Pi pelo Orca ou `pi -p`),
+  do ~/eng-home/AGENTS.md (hoje agy orquestra e delega a workers Pi pelo Orca ou `pi -p`),
   com gates de build/testes e revisão de diff. Validador deste repositório: `just verify`.
 
 rules:
   proposal:
-    - "Inclua no topo a linha exata `Orquestrador: <agente> · Revisor: <agente>`, com os agentes da tabela Modelos padrão do ~/eng-home/AGENTS.md (hoje `Orquestrador: Codex · Revisor: Gemini`), para tarefas de tela ou de lógica."
+    - "Inclua no topo a linha exata `Orquestrador: <agente> · Revisor: <agente>`, com os agentes da tabela Modelos padrão do ~/eng-home/AGENTS.md (hoje `Orquestrador: agy · Revisor: Codex`), para qualquer tarefa."
     - Sempre declare o que está fora de escopo.
     - Se a feature tiver tela, inclua a referência visual (link do Figma ou descrição das telas).
   specs:

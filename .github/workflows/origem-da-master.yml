@@ -1,0 +1,26 @@
+# Avisa quando a master recebe algo que não passou pela dev. Só o Lucas leva a dev para a master.
+# O aviso não bloqueia: no plano grátis o GitHub não protege branch de repositório privado.
+# Hotfix direto também cai aqui: leve o commit de volta para a dev.
+name: origem-da-master
+on:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  conferir:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Todo commit novo precisa estar na dev
+        env:
+          ANTES: ${{ github.event.before }}
+        run: |
+          fora=$(git rev-list --no-merges "$ANTES..$GITHUB_SHA" --not origin/dev)
+          if [ -n "$fora" ]; then
+            echo "::error::A master recebeu commit que não está na dev:"
+            git log --no-walk --format='%h %an %s' $fora
+            exit 1
+          fi
