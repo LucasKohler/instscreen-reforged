@@ -61,6 +61,36 @@ fn session_audio(has_screen: bool, audio: crate::audio::AudioMode) -> crate::aud
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioReconfigAction {
+    Drop,
+    Reconfigure,
+    Start,
+    Noop,
+}
+
+fn audio_reconfig_action(
+    has_screen: bool,
+    has_audio: bool,
+    mode: &crate::audio::AudioMode,
+) -> AudioReconfigAction {
+    if !has_screen {
+        return AudioReconfigAction::Drop;
+    }
+    if matches!(mode, crate::audio::AudioMode::Off) {
+        return if has_audio {
+            AudioReconfigAction::Reconfigure
+        } else {
+            AudioReconfigAction::Noop
+        };
+    }
+    if has_audio {
+        AudioReconfigAction::Reconfigure
+    } else {
+        AudioReconfigAction::Start
+    }
+}
+
 /// A fixed room: an indivisible id/token pair. Serialized whole (both fields
 /// or, as `Option<Room>`, neither) so a persisted room never keeps one half.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -553,6 +583,10 @@ pub struct Session {
     /// borrows (`start_via_owner_relay`); `None` when the session owns its
     /// relay above. Keeps `relay_status` truthful for shared publishers.
     relay_connected: Option<Arc<Mutex<Vec<bool>>>>,
+    /// Effective audio mode currently held by this session (webcam-only is
+    /// always `Off`). Used as the per-session snapshot when a live rule change
+    /// has to roll back.
+    audio_mode: crate::audio::AudioMode,
     audio: Option<crate::audio::AudioCapture>,
     pipeline: Arc<Mutex<Option<VideoPipeline>>>,
     /// Secondary webcam pipeline (etapa 3, 2.1): `Some` only when a
@@ -792,7 +826,7 @@ impl Session {
         if !has_screen && !matches!(cfg.audio, crate::audio::AudioMode::Off) {
             eprintln!("[audio] desativado: webcam não envia áudio");
         }
-        let audio = match crate::audio::AudioCapture::start(audio_mode, hub.clone()) {
+        let audio = match crate::audio::AudioCapture::start(audio_mode.clone(), hub.clone()) {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("[audio] desativado: {e:#}");
@@ -1134,6 +1168,7 @@ impl Session {
             admission,
             local_lease,
             relay_connected: owner_connected,
+            audio_mode,
             audio,
             pipeline,
             webcam_pipeline,
@@ -1150,6 +1185,51 @@ impl Session {
     /// possession, not a comparison against a possibly stale persisted pair).
     pub fn is_fixed_room(&self) -> bool {
         self.room_acquisition.as_ref().is_some_and(|a| a.is_fixed())
+    }
+
+    /// Effective tracks of this sender (`screen`, `webcam`).
+    pub fn tracks(&self) -> (bool, bool) {
+        self.hub.sender_tracks()
+    }
+
+    /// Effective audio mode this session currently holds.
+    pub fn audio_mode(&self) -> &crate::audio::AudioMode {
+        &self.audio_mode
+    }
+
+    /// Applies a live per-app audio rule without restarting video or signaling.
+    /// Webcam-only drops any capture; with a screen, `Off` reconfigures the
+    /// existing capture in place (silence, preserving the Opus encoder and RTP
+    /// clock) or is a no-op when silent; active modes reconfigure or start.
+    /// The stored effective mode changes only after success.
+    pub fn reconfigure_audio(&mut self, mode: crate::audio::AudioMode) -> anyhow::Result<()> {
+        let action = audio_reconfig_action(self.tracks().0, self.audio.is_some(), &mode);
+        match action {
+            AudioReconfigAction::Drop => {
+                self.audio.take();
+            }
+            AudioReconfigAction::Reconfigure => self
+                .audio
+                .as_ref()
+                .expect("ação de reconfigurar exige captura ativa")
+                .reconfigure(mode.clone())?,
+            AudioReconfigAction::Start => {
+                self.audio = crate::audio::AudioCapture::start(mode.clone(), self.hub.clone())?;
+            }
+            AudioReconfigAction::Noop => {}
+        }
+        self.audio_mode = if matches!(action, AudioReconfigAction::Drop) {
+            crate::audio::AudioMode::Off
+        } else {
+            mode
+        };
+        Ok(())
+    }
+
+    pub fn is_audio_legacy_fallback(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|audio| audio.is_legacy_fallback())
     }
 
     /// Effective encoder state for the share screen (1.2): backend kind
@@ -1494,6 +1574,60 @@ mod room_rotation_tests {
             "webcam sozinha: sem microfone, sem Opus"
         );
         assert_eq!(session_audio(false, AudioMode::Off), AudioMode::Off);
+    }
+
+    #[test]
+    fn audio_reconfiguration_drops_webcam_only_and_applies_live_modes() {
+        use super::{AudioReconfigAction, audio_reconfig_action};
+        use crate::audio::AudioMode;
+
+        // Webcam-only nunca abre nem mantém captura, mesmo com áudio já existente.
+        for mode in [
+            AudioMode::System,
+            AudioMode::ExcludeApps(vec!["discord".into()]),
+            AudioMode::Off,
+        ] {
+            for has_audio in [false, true] {
+                assert_eq!(
+                    audio_reconfig_action(false, has_audio, &mode),
+                    AudioReconfigAction::Drop,
+                    "webcam-only deve descartar o áudio ({mode:?}, has_audio={has_audio})"
+                );
+            }
+        }
+
+        // Com tela: Off reconfigura a captura existente in-place (preserva
+        // encoder Opus e relógio RTP) ou é no-op quando não há captura; modo
+        // ativo inicia ou reconfigura sem recriar.
+        assert_eq!(
+            audio_reconfig_action(true, true, &AudioMode::Off),
+            AudioReconfigAction::Reconfigure
+        );
+        assert_eq!(
+            audio_reconfig_action(true, false, &AudioMode::Off),
+            AudioReconfigAction::Noop
+        );
+        assert_eq!(
+            audio_reconfig_action(true, false, &AudioMode::System),
+            AudioReconfigAction::Start
+        );
+        assert_eq!(
+            audio_reconfig_action(true, true, &AudioMode::System),
+            AudioReconfigAction::Reconfigure
+        );
+        assert_eq!(
+            audio_reconfig_action(true, true, &AudioMode::ExcludeApps(vec!["zoom".into()])),
+            AudioReconfigAction::Reconfigure
+        );
+        assert_eq!(
+            audio_reconfig_action(true, false, &AudioMode::Apps(vec![(7, "game".into())])),
+            AudioReconfigAction::Start
+        );
+
+        // A API pública do gêmeo Session continua idêntica nos dois SOs.
+        let _: fn(&mut Session, AudioMode) -> anyhow::Result<()> = Session::reconfigure_audio;
+        let _: fn(&Session) -> &AudioMode = Session::audio_mode;
+        let _: fn(&Session) -> bool = Session::is_audio_legacy_fallback;
     }
 
     // Caminho real de configuração (sem GPU): preset -> Hub (capacidade) ->
