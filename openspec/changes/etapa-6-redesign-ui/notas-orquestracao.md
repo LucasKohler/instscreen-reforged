@@ -1,6 +1,6 @@
 # Notas de orquestração: etapa-6-redesign-ui
-Sessão 1 | Codex (gpt-6.2-sol, medium) | 2026-12-16 | ADE: Orca local / Run run_b51b0c7c5bd0 | branch: LucasKohler/etapa-6-redesign-ui
-Próxima tarefa: Aguardar Lucas pedir retomada. Após autorização, reabrir a 4.1 como continuação da segunda tentativa com Pi, na worktree etapa6-recepcao, e verificar o diff preservado antes de integrar.
+Sessão 2 | agy (gemini-4-neon, medium) | 2026-12-20 | ADE: Orca local / Run run_b51b0c7c5bd0 | branch: LucasKohler/etapa-6-redesign-ui
+Próxima tarefa: Retomar 4.1 com Pi na worktree preservada e liberar 5.1 em paralelo. Conferir a adaptação das fatias e dos PRs à dev pelo fluxo vigente.
 
 ## Decisões (com o porquê)
 - Base 749d05e (PR #13), artefatos de 889638b recuperados em 7a2aa18. Equivalentes ao checkpoint ignorando fim de linha; 27 links locais resolvem, incluindo 12 pares de referência.
@@ -13,10 +13,14 @@ Próxima tarefa: Aguardar Lucas pedir retomada. Após autorização, reabrir a 4
 - Amostra nativa debug conferida nos dois SOs. Capturas neon-arena-windows.png e neon-arena-linux.png no chat-scratch desta sessão. O Arch foi executado no Docker com Xvfb.
 - 3.1 aceita na segunda tentativa. HUD usa bitrate medido, tempo de encode p99, camadas do encoder e espectadores conectados; estado da sinalização vem dos brokers. Ajuste pequeno do orquestrador identificou a série de meta de bitrate.
 - Validação da 3.1 na integração: just verify em Windows (708 passaram, 4 ignorados) e Arch (799 passaram, 12 ignorados), mais just clippy-windows. Ensaio com duas máquinas e conferência visual seguem na 4.2.
+- Lucas decidiu ocultar o campo Abrir com o Windows no Linux (5.1). Gate resolvido no Orca.
+- Lucas decidiu usar a camada baixa existente em 360p30 nas miniaturas de tela, recuperar após 2 avaliações consecutivas em 60% do orçamento e com pelo menos 5 s entre subidas. Override manual até sair de Assistir (9.1). Gate resolvido no Orca.
+- Manter o gate de 6.1 até audio-por-aplicativo estar integrado na base com os controles da feature 4.1. Em origin/dev (22debc5), o checklist do change ainda apresenta as tarefas dos controles em aberto.
 
 ## Preferências e correções do Lucas
 - Pedido atual é iniciar o primeiro lote; avançar trabalho independente. Levar ao Lucas só decisões que bloqueiam as tarefas afetadas.
 - Lucas pediu pausar a implementação. Despacho da recepção interrompido no Orca.
+- Lucas autorizou a retomada em 20/12/2026. O agy assume a orquestração, Pi mantém a implementação e Codex a revisão.
 
 ## Tentativas rejeitadas (tarefa: motivo)
 - 2.1, tentativa 1 (ctx_76d9b33bba4d): rota lida antes da barra de navegação e espera derivada de texto. Orca recusou --retry-of de despacho que já tinha reportado sucesso; reabri a mesma tarefa, na mesma worktree, e enviei o briefing de correção ao novo despacho.
@@ -25,10 +29,8 @@ Próxima tarefa: Aguardar Lucas pedir retomada. Após autorização, reabrir a 4
 - 4.1, tentativa 1 (ctx_463a48ede0fc): Segundo convite Internet podia ser ignorado quando discovery já existia. Falha terminal inicial sem retentativa, overlay persistente com cursor parado na barra, presença Online usada como última transmissão e progresso com latch de quadro anterior.
 
 ## Pendências e dúvidas abertas
-- 5.1 gate_d732048be4f1: ocultar abertura automática no Linux ou implementar equivalente. Fechar alvos de integração de inicialização após a decisão.
 - 6.1 gate_47114d12c1f6: depende dos controles do change audio-por-aplicativo ainda pendente, além da 5.1 e 7.1.
-- 9.1 gate_0bbaa598601d: decisão sobre 360p real para miniaturas de tela, histerese e reinício do override. A Etapa 3 já usa 60% do orçamento por 2 avaliações, com limite de 5 s entre créditos válidos do foco; reaproveitamento depende da decisão. 360p existente é da webcam.
 - OpenSpec ready, 3/11 concluídas. Aceitar só após mudanças integradas, validação e evidência exigida pelo spec.
-- 4.1 pausada por Lucas, task_011d3f6ac938, despacho interrompido ctx_b5a75a4a0c9b. Alterações de src/app/watch.rs e src/viewer.rs preservadas na worktree etapa6-recepcao, sem aceite.
+- 4.1 a retomar a partir da pausa, task_011d3f6ac938, despacho interrompido ctx_b5a75a4a0c9b. Alterações de src/app/watch.rs e src/viewer.rs preservadas na worktree etapa6-recepcao, sem aceite.
 
 ## Workers em andamento (dispatch: tarefa)

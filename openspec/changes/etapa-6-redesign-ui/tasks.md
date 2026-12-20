@@ -2,7 +2,7 @@
 
 Cada grupo cabe em um lote de até cinco tarefas. As decisões em aberto ficam no [proposal.md](proposal.md#perguntas-em-aberto) e precisam ser resolvidas antes das tarefas que delas dependem.
 
-As Etapas 0–5 já estão na base `749d05e`. As dependências numeradas abaixo são deste change. A 5.1 aguarda a decisão sobre a abertura automática no Linux. A 6.1 precisa da integração de áudio por aplicativo disponível na branch base, incluindo os controles da feature 4.1. A 9.1 aguarda as decisões sobre o degrau de 360p, a histerese e o limite do override manual. As referências de `docs/telas/` são insumos de leitura para todas as tarefas.
+As Etapas 0–5 já estão na base `749d05e`. As dependências numeradas abaixo são deste change. A 6.1 precisa da integração de áudio por aplicativo disponível na branch base, incluindo os controles da feature 4.1. As referências de `docs/telas/` são insumos de leitura para todas as tarefas.
 
 Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e `just clippy-windows`, API pública igual nos gêmeos Windows/Linux e Linux sem GTK/libappindicator. `[worker]` indica o worker da tabela vigente. Os validadores de cenário seguem a [spec](specs/interface-neon-arena/spec.md).
 
@@ -25,7 +25,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 5. Configurações · 3.3
 
-- [ ] 5.1 [worker] ALVOS — `src/app/settings.rs`, `src/config.rs`, `src/session.rs`. DEPENDE DE — 1.1, 2.1. Conectar nome, qualidade, áudio do PC, abertura com o Windows, cópia e troca de link. Verificar feedback de autosave e que cancelar mantém o link enquanto confirmar o invalida. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [ ] 5.1 [worker] ALVOS — `src/app/settings.rs`, `src/config.rs`, `src/session.rs`. DEPENDE DE — 1.1, 2.1. Conectar nome, qualidade, áudio do PC, abertura com o Windows (ocultar no Linux), cópia e troca de link. Verificar feedback de autosave e que cancelar mantém o link enquanto confirmar o invalida. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 
 ## 6. Áudio de aplicativos · feature 4.1
 
@@ -41,7 +41,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 9. Degradação · 3.2
 
-- [ ] 9.1 [worker] ALVOS — `src/app/watch.rs`, `src/stats.rs`. DEPENDE DE — 8.1. Ligar escada e histerese ao orçamento somado, exibir aviso na 2.6 nos primeiros degraus e 3.2 só no último. Testar ordem, retorno com folga e VOLTAR PARA 1080p60 até a próxima sessão. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [ ] 9.1 [worker] ALVOS — `src/app/watch.rs`, `src/stats.rs`. DEPENDE DE — 8.1. Ligar escada e histerese ao orçamento somado, exibir aviso na 2.6 nos primeiros degraus e 3.2 só no último. Rebaixar a camada baixa existente das miniaturas de tela para 360p30. Testar ordem, recuperação com 2 avaliações seguidas em 60% do orçamento e pelo menos 5 s entre subidas, e VOLTAR PARA 1080p60 até sair da tela de assistir. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 - [ ] 9.2 [codex] ALVOS — `docs/evidencias-etapa-6-redesign-ui.md`. DEPENDE DE — 4.2, 6.1, 9.1. Usar os 12 pares da tabela abaixo. Executar a jornada visual e comparar layout, hierarquia, cores, fontes, chanfro, pt-BR, ação primária e status textual. Registrar capturas e divergências das referências, além dos ensaios de carga do spec. VALIDADOR — Cenários de integração do spec e evidências dos resultados.
 
 ## Referências visuais

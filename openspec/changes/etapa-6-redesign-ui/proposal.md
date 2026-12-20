@@ -1,4 +1,4 @@
-Orquestrador: Codex · Revisor: agy
+Orquestrador: agy · Revisor: Codex
 
 # Proposal
 
@@ -34,11 +34,11 @@ Port de HTML/Tailwind, substituição de framework, nova lógica de vídeo já a
 
 Começa por tema e roteador sobre `etapa-0-cortes`. A Etapa 1 abastece os itens 3–5. Itens 4 e 5 usam, respectivamente, os diagnósticos da Etapa 4 e os estados de sala da Etapa 1. O item 4 valida o deep link pelo SO após a Etapa 5. O item 6 usa `audio-por-aplicativo` e pode avançar em paralelo aos itens 3–5. Itens 7–8 exigem Etapa 3 e o item 9 exige Etapas 2–3.
 
-## Perguntas em aberto
+## Decisões do Lucas
 
-- Onde já se esgotou 720p30 das miniaturas, como entregar o degrau de 360p para telas da seção 4 sem adicionar uma terceira camada?
-- Qual é a janela/margem para retorno da escada de degradação e como marcar o início da próxima sessão após o override manual?
-- A 3.3 prevê “Abrir com o Windows”. Qual comportamento é esperado no Linux (ocultar o campo ou oferecer equivalente)?
+- Na 3.3, ocultar “Abrir com o Windows” no Linux.
+- No Modo Leve, rebaixar a camada baixa existente das miniaturas de tela para 360p30. Recuperar após duas avaliações consecutivas em 60% do orçamento e com pelo menos 5 s entre subidas. O comando “Voltar para 1080p60” vale até sair da tela de assistir.
+- A tarefa 6.1 só é liberada quando `audio-por-aplicativo` estiver integrado na branch base, incluindo os controles da feature 4.1.
 
 ## Referências
 
