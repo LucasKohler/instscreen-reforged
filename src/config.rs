@@ -855,7 +855,7 @@ impl AppConfig {
     /// The whole read-modify-write runs under the short write lock, and the
     /// pair currently on disk wins: a plain save applies this instance's
     /// preferences but never resurrects a room pair an older load saw.
-    fn save_to_result(&self, p: &std::path::Path) -> anyhow::Result<()> {
+    pub(crate) fn save_to_result(&self, p: &std::path::Path) -> anyhow::Result<()> {
         let _lock = Self::acquire_write_lock(p)?;
         self.save_to_result_locked(p)
     }

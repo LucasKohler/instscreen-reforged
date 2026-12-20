@@ -260,42 +260,17 @@ pub(super) fn audio_choice_from_mode(mode: &AudioMode) -> AudioChoice {
     }
 }
 
-fn audio_choices_match(a: &AudioChoice, b: &AudioChoice) -> bool {
-    match (a, b) {
-        (AudioChoice::App(app), AudioChoice::Apps(list))
-        | (AudioChoice::Apps(list), AudioChoice::App(app)) => list.len() == 1 && list[0] == *app,
-        _ => a == b,
-    }
-}
-
-fn audio_rule_persisted(expected: &AppConfig, saved: &AppConfig) -> bool {
-    audio_choices_match(&expected.audio, &saved.audio)
-        && match (&expected.audio_before_off, &saved.audio_before_off) {
-            (None, None) => true,
-            (Some(a), Some(b)) => audio_choices_match(a, b),
-            _ => false,
-        }
-        && expected.audio_app_mode == saved.audio_app_mode
-        && expected.audio_excluded_apps == saved.audio_excluded_apps
+fn audio_session_follows_rule(follows_global: Option<bool>, master_off: bool) -> bool {
+    master_off || follows_global.unwrap_or(true)
 }
 
 fn persist_audio_rule(cfg: &AppConfig, path: &std::path::Path) -> Result<(), String> {
-    cfg.save_to(path);
-    let detail = |reason: String| {
+    cfg.save_to_result(path).map_err(|e| {
         format!(
-            "{} não foi possível gravar a regra de áudio em disco ({reason}).",
+            "{} não foi possível gravar a regra de áudio em disco ({e:#}).",
             settings::SAVE_ERROR_PREFIX
         )
-    };
-    let text = std::fs::read_to_string(path).map_err(|e| detail(e.to_string()))?;
-    let Some((saved, _)) = AppConfig::parse_with_migration(&text) else {
-        return Err(detail("arquivo inválido".into()));
-    };
-    if audio_rule_persisted(cfg, &saved) {
-        Ok(())
-    } else {
-        Err(detail("conteúdo não confere".into()))
-    }
+    })
 }
 
 const AUDIO_APPLY_ERROR_PREFIX: &str = "Não foi possível aplicar a regra de áudio.";
@@ -360,7 +335,9 @@ fn finish_audio_rollback(
 /// Applies the already-mutated audio rule to eligible live sessions first,
 /// then persists the configuration. On any failure the pre-mutation snapshot
 /// is restored and every attempted session is asked back to its OWN previous
-/// mode (Smart Game Share sessions are skipped forward and rollback alike).
+/// mode. Non-Off rules skip Smart Game Share sessions forward and rollback
+/// alike; turning PC audio Off silences every live session (Smart Game Share
+/// included), and rollback still restores each touched session's own mode.
 /// If restoring a session fails, force `AudioMode::Off` on it as fail-closed
 /// and include that failure in the error shown to the user.
 fn apply_audio_rule_apply(
@@ -383,6 +360,13 @@ fn apply_audio_rule_apply(
             AudioAppMode::Include => AudioChoice::Apps(included.clone()),
         };
     }
+    if empty_include_falls_back_off
+        && cfg.audio_app_mode == AudioAppMode::Include
+        && matches!(&cfg.audio, AudioChoice::Apps(list) if list.is_empty())
+    {
+        eprintln!("[audio] regra Include vazia vira Off após excluir o último app");
+        cfg.audio = AudioChoice::Off;
+    }
     // Any live session means the global rule must still resolve, even if all
     // of them are Smart Game Share sessions that opt out of following it:
     // saving an unresolvable rule would block the next share from starting.
@@ -390,14 +374,6 @@ fn apply_audio_rule_apply(
     let desired = if has_live_sessions {
         match resolve_audio_from(cfg) {
             Ok(mode) => Some(mode),
-            Err(_)
-                if empty_include_falls_back_off
-                    && cfg.audio_app_mode == AudioAppMode::Include
-                    && matches!(&cfg.audio, AudioChoice::Apps(list) if list.is_empty()) =>
-            {
-                eprintln!("[audio] regra Include vazia vira Off após excluir o último app");
-                Some(AudioMode::Off)
-            }
             Err(e) => {
                 snapshot.restore(cfg, included);
                 return Err(e);
@@ -406,10 +382,11 @@ fn apply_audio_rule_apply(
     } else {
         None
     };
+    let master_off = matches!(cfg.audio, AudioChoice::Off);
     let mut touched: Vec<usize> = Vec::new();
     if let Some(desired) = desired.as_ref() {
         for i in 0..session_modes.len() {
-            if !session_follows_global.get(i).copied().unwrap_or(true) {
+            if !audio_session_follows_rule(session_follows_global.get(i).copied(), master_off) {
                 continue;
             }
             touched.push(i);
@@ -1152,6 +1129,10 @@ pub struct App {
     /// Test-only profile path so start flows never touch the real config.
     #[cfg(test)]
     pub(super) test_config_path: Option<std::path::PathBuf>,
+    /// Test-only marker for audio-rule flows that need an active share
+    /// without provisioning a real capture pipeline (GPU/PipeWire).
+    #[cfg(test)]
+    pub(super) test_live_sessions: bool,
     pub(super) cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     pub(super) adding_share: bool,
@@ -1453,6 +1434,8 @@ impl App {
             session_audio_overrides: vec![],
             #[cfg(test)]
             test_config_path: None,
+            #[cfg(test)]
+            test_live_sessions: false,
             cur: 0,
             adding_share: false,
             pending_new_link: None,
@@ -1575,6 +1558,8 @@ impl App {
             session_audio_overrides: vec![],
             #[cfg(test)]
             test_config_path: None,
+            #[cfg(test)]
+            test_live_sessions: false,
             cur: 0,
             adding_share: false,
             pending_new_link: None,
@@ -1767,6 +1752,16 @@ impl App {
         !matches!(self.cfg.audio, AudioChoice::Off)
     }
 
+    fn has_live_sessions(&self) -> bool {
+        #[cfg(test)]
+        {
+            if self.test_live_sessions {
+                return true;
+            }
+        }
+        !self.sessions.is_empty()
+    }
+
     pub(super) fn refresh_active_audio_if_due(&mut self, ctx: &egui::Context) {
         let due = self
             .active_audio_at
@@ -1877,6 +1872,14 @@ impl App {
     ) -> bool {
         if self.cfg.audio_app_mode == mode {
             return false;
+        }
+        if mode == AudioAppMode::Include
+            && self.audio_included_apps.is_empty()
+            && self.has_live_sessions()
+            && !matches!(self.cfg.audio, AudioChoice::Off)
+        {
+            self.cfg.audio_app_mode = AudioAppMode::Include;
+            return true;
         }
         let snapshot = self.audio_rule_snapshot();
         if mode == AudioAppMode::Exclude
@@ -2061,11 +2064,14 @@ impl App {
         );
         match result {
             Ok(()) => {
+                let master_off = matches!(self.cfg.audio, AudioChoice::Off);
                 let updated: Vec<(usize, AudioChoice)> = self
                     .sessions
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| follows.get(*i).copied().unwrap_or(true))
+                    .filter(|(i, _)| {
+                        audio_session_follows_rule(follows.get(*i).copied(), master_off)
+                    })
                     .map(|(i, session)| (i, audio_choice_from_mode(session.audio_mode())))
                     .collect();
                 for (i, choice) in updated {
@@ -3878,6 +3884,354 @@ mod tests {
             ],
             "falha na restauração força Off fail-closed e ainda restaura as demais"
         );
+    }
+
+    fn audio_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-app-audio-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn pc_audio_off_silences_smart_share_sessions_too() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Off,
+            audio_app_mode: AudioAppMode::Include,
+            ..Default::default()
+        };
+        let mut included = vec!["game.exe".to_string()];
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        let normal = AudioMode::ExcludeApps(vec!["discord".into()]);
+        let smart = AudioMode::Apps(vec![(0, "game".into())]);
+        let mut calls = Vec::new();
+        let mut persisted = false;
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![normal, smart],
+                session_follows_global: vec![true, false],
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |cfg| {
+                persisted = true;
+                assert_eq!(cfg.audio, AudioChoice::Off);
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert!(persisted);
+        assert_eq!(
+            calls,
+            vec![(0, AudioMode::Off), (1, AudioMode::Off)],
+            "desligar Áudio do PC silencia também a sessão Smart Share"
+        );
+    }
+
+    #[test]
+    fn pc_audio_off_rollback_restores_smart_share_own_mode() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio_before_off = Some(cfg.audio.clone());
+        cfg.audio = AudioChoice::Off;
+        let normal = AudioMode::ExcludeApps(vec!["discord".into()]);
+        let smart = AudioMode::Apps(vec![(42, "game.exe".into())]);
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![normal.clone(), smart.clone()],
+                session_follows_global: vec![true, false],
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |_| Err("disco cheio".into()),
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Err("disco cheio".into()));
+        assert_eq!(
+            calls,
+            vec![
+                (0, AudioMode::Off),
+                (1, AudioMode::Off),
+                (0, normal),
+                (1, smart),
+            ],
+            "rollback devolve cada sessão tocada, inclusive Smart Share, ao próprio modo"
+        );
+        assert_eq!(cfg.audio, AudioChoice::Auto, "rollback de cfg.audio");
+    }
+
+    #[test]
+    fn non_off_rule_change_still_skips_smart_share_session() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio_excluded_apps.push("zoom".into());
+        let normal = AudioMode::ExcludeApps(vec!["discord".into(), "zoom".into()]);
+        let smart = AudioMode::Apps(vec![(0, "game".into())]);
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![normal.clone(), smart],
+                session_follows_global: vec![true, false],
+                sync_audio: true,
+                empty_include_falls_back_off: false,
+            },
+            |_| Ok(()),
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            calls,
+            vec![(0, normal)],
+            "mudança de lista/modo com áudio ligado continua pulando a sessão Smart Share"
+        );
+        assert_eq!(cfg.audio, AudioChoice::Auto);
+    }
+
+    #[test]
+    fn excluding_last_included_app_by_warning_persists_off_and_allows_new_start() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let dir = audio_test_dir("last-include-warning");
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg.audio = AudioChoice::Apps(vec!["Teams.exe".into()]);
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.audio_included_apps = vec!["Teams.exe".into()];
+        app.active_audio_sessions = vec![("Teams.exe".into(), 0.8)];
+
+        app.exclude_warned_audio_app("Teams.exe");
+
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Off,
+            "excluir o último app Include pelo aviso vira Off"
+        );
+        assert!(app.audio_included_apps.is_empty());
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(
+            disk.audio,
+            AudioChoice::Off,
+            "o disco não pode guardar AudioChoice::Apps([])"
+        );
+        assert_eq!(
+            app.resolve_start_audio(true),
+            Ok(AudioMode::Off),
+            "um novo compartilhamento resolve sem falhar"
+        );
+        let mut restarted = super::App::test_fixture();
+        restarted.test_config_path = Some(path.clone());
+        restarted.cfg = disk;
+        assert_eq!(restarted.resolve_start_audio(true), Ok(AudioMode::Off));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excluding_last_included_app_with_live_session_persists_off() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Apps(vec!["Teams.exe".into()]),
+            audio_app_mode: AudioAppMode::Include,
+            ..Default::default()
+        };
+        let mut included = vec!["Teams.exe".to_string()];
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        included.clear();
+        let mut persisted_audio = None;
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![AudioMode::ExcludeApps(vec!["zoom".into()])],
+                session_follows_global: vec![true],
+                sync_audio: true,
+                empty_include_falls_back_off: true,
+            },
+            |cfg| {
+                persisted_audio = Some(cfg.audio.clone());
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            persisted_audio,
+            Some(AudioChoice::Off),
+            "persistir deve receber Off, nunca Apps([])"
+        );
+        assert_eq!(cfg.audio, AudioChoice::Off);
+        assert_eq!(calls, vec![(0, AudioMode::Off)]);
+    }
+
+    #[test]
+    fn include_mode_switch_with_live_share_and_no_included_apps_waits_for_first_app() {
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let dir = audio_test_dir("include-live-switch");
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = vec!["zoom".into()];
+        app.audio_included_apps.clear();
+        // Capacidade de sessão ao vivo sem pipeline real de captura.
+        app.test_live_sessions = true;
+        assert!(app.test_live_sessions);
+
+        assert!(app.set_audio_app_mode_with(AudioAppMode::Include, None));
+        assert_eq!(
+            app.cfg.audio_app_mode,
+            AudioAppMode::Include,
+            "trocar Exclude -> Include com transmissão ativa fica em Include"
+        );
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Auto,
+            "não pode virar Apps([]) nem fazer rollback para Exclude"
+        );
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+
+        assert!(app.set_audio_app_listed_with("game.exe", true, None));
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(app.cfg.audio, AudioChoice::Apps(vec!["game.exe".into()]));
+        assert!(app.error.is_none(), "erro: {:?}", app.error);
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(disk.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(disk.audio, AudioChoice::Apps(vec!["game.exe".into()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_audio_rule_propagates_save_to_result_error() {
+        use crate::config::{AppConfig, AudioChoice};
+
+        let dir = audio_test_dir("persist-error");
+        let blocker = dir.join("sem-escrita");
+        std::fs::create_dir_all(&blocker).unwrap();
+        let cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            ..Default::default()
+        };
+        let real = cfg
+            .save_to_result(&blocker)
+            .expect_err("caminho inválido deve falhar no save_to_result");
+        let real_msg = format!("{real:#}");
+        let err = super::persist_audio_rule(&cfg, &blocker)
+            .expect_err("erro real do save_to_result deve subir");
+        assert!(
+            err.starts_with(super::settings::SAVE_ERROR_PREFIX),
+            "prefixo de erro: {err}"
+        );
+        assert!(
+            err.contains(&real_msg),
+            "mensagem real do save_to_result ({real_msg}) deve propagar: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_audio_rule_does_not_fail_when_disk_is_rewritten_concurrently() {
+        use crate::config::{AppConfig, AudioChoice};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = audio_test_dir("persist-race");
+        let path = dir.join("config.json");
+        let lock_path = path.with_extension("write.lock");
+        let expected = AppConfig {
+            audio: AudioChoice::Auto,
+            ..Default::default()
+        };
+        let competing = AppConfig {
+            audio: AudioChoice::Off,
+            viewer_name: "x".repeat(16 * 1024),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&competing).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = stop.clone();
+        let writer_path = path.clone();
+        let writer_lock = lock_path.clone();
+        let writer = std::thread::spawn(move || {
+            while !stop_writer.load(Ordering::Relaxed) {
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&writer_lock)
+                    .unwrap();
+                lock.lock().unwrap();
+                std::fs::write(&writer_path, &json).unwrap();
+            }
+        });
+        for _ in 0..500 {
+            super::persist_audio_rule(&expected, &path)
+                .expect("outro escritor não pode invalidar nosso save");
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- Publicador proprietário da GUI (objetivo 1.3, testes primeiro) ----
