@@ -5405,6 +5405,9 @@ mod tests {
         let ctx = eframe::egui::Context::default();
         crate::app::theme::fonts(&ctx);
         crate::app::theme::style(&ctx);
+        // Linux maps Segoe PUA icons through `gl()`/`icon_glyph()`; click the glyph actually rendered.
+        let volume_glyph = crate::app::theme::gl("\u{E767}").into_owned();
+        let muted_glyph = crate::app::theme::gl("\u{E74F}").into_owned();
         let vol = |app: &App| {
             f32::from_bits(
                 app.watches[0]
@@ -5421,7 +5424,7 @@ mod tests {
                 app.last_move = Instant::now();
                 app.watch_assistindo(ui);
             },
-            "\u{E767}",
+            &volume_glyph,
         );
         assert!(app.watches[0].muted, "mute control mutes the stream");
         assert_eq!(vol(&app), 0.0, "muted stream volume reaches the watch");
@@ -5432,7 +5435,7 @@ mod tests {
                 app.last_move = Instant::now();
                 app.watch_assistindo(ui);
             },
-            "\u{E74F}",
+            &muted_glyph,
         );
         assert!(!app.watches[0].muted, "unmute control restores audio");
         assert!((vol(&app) - 0.8).abs() < 0.01);

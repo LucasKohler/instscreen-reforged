@@ -2918,7 +2918,9 @@ mod tests {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
-                vec2(1280.0, 900.0),
+                // Tall enough for the right rack's final section (other-room invite)
+                // to stay inside the scroll viewport and actually paint.
+                vec2(1280.0, 1600.0),
             )),
             events,
             ..Default::default()
@@ -3060,7 +3062,12 @@ mod tests {
     fn click_picker_text(ctx: &egui::Context, app: &mut App, needle: &str) {
         let out = run_picker_ui(ctx, app, vec![]);
         let pos = find_text_rect(&out, needle)
-            .unwrap_or_else(|| panic!("texto {needle:?} não renderizou"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "texto {needle:?} não renderizou: {:?}",
+                    rendered_texts(&out)
+                )
+            })
             .center();
         run_picker_ui(
             ctx,
@@ -3304,7 +3311,6 @@ mod tests {
         assert!(!has_text(&out, "CAM ON"));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn secondary_enter_as_transmitter_blocks_invalid_source_like_main_button() {
         let mut app = App::test_fixture();
@@ -3317,12 +3323,14 @@ mod tests {
         app.join_link_draft =
             RelayConfig::default().link_with_pubkey(&room, &crate::relay::pubkey_hex(&key));
         assert_eq!(app.motivo_bloqueio_inicio(), Some(BloqueioInicio::SemFonte));
+        app.escolher();
 
         let ctx = egui::Context::default();
         crate::app::theme::fonts(&ctx);
         crate::app::theme::style(&ctx);
         click_picker_text(&ctx, &mut app, "Entrar como transmissor");
 
+        #[cfg(target_os = "linux")]
         assert!(
             app.pending_share.is_none(),
             "fonte inválida não pode abrir o portal"
@@ -3842,7 +3850,7 @@ mod tests {
         style(&ctx);
         let out = run_audio_picker_ui(&ctx, &mut app, vec![]);
         assert!(
-            has_text(&out, "O Teams vai aparecer na transmissão"),
+            has_text(&out, "O Microsoft Teams vai aparecer na transmissão"),
             "aviso âmbar do app de chamada: {:?}",
             rendered_texts(&out)
         );
