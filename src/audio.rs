@@ -5,9 +5,12 @@ pub(crate) use crate::media::audio::*;
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -58,6 +61,8 @@ const FRAME: usize = 960; // 20 ms
 const FRAME_MS: Duration = Duration::from_millis(20);
 const SESSION_TTL_MS: u64 = 1500;
 const SESSION_REFRESH_MS: u64 = 400;
+const RECONNECT_MIN_MS: u64 = 250;
+const RECONNECT_MAX_MS: u64 = 1000;
 
 /// IAudioMeterInformation is not enabled by the windows crate features this repo pulls; the same
 /// COM interface is declared here by IID with just the method we need (vtable slot after IUnknown).
@@ -152,6 +157,81 @@ fn raw_depth(ps: &[(u32, u32, String)], pid: u32) -> usize {
     depth
 }
 
+fn process_snapshot_usable(ps: &[(u32, u32, String)], own_pid: u32) -> bool {
+    !ps.is_empty() && ps.iter().any(|(pid, _, _)| *pid == own_pid)
+}
+
+fn excluded_tree_pids<F: Fn(u32) -> Option<u64>>(
+    ps: &[(u32, u32, String)],
+    birth: &F,
+    own_pid: u32,
+    excluded_names: &[String],
+    extra_excluded_roots: &[u32],
+) -> HashSet<u32> {
+    let mut out = real_subtree(ps, birth, own_pid);
+    for &root in extra_excluded_roots {
+        out.extend(real_subtree(ps, birth, root));
+    }
+    for (pid, _, name) in ps {
+        if excluded_names.iter().any(|n| exe_matches(name, n)) {
+            out.extend(real_subtree(ps, birth, *pid));
+        }
+    }
+    out
+}
+
+/// Whether an INCLUDE target would capture our own process or an excluded app, either through
+/// a real excluded ancestor or through the raw recorded tree Windows walks (including adopted
+/// children).
+fn tree_is_unsafe(
+    ps: &[(u32, u32, String)],
+    excluded_tree: &HashSet<u32>,
+    own_pid: u32,
+    excluded_names: &[String],
+    extra_excluded_roots: &[u32],
+    target_pid: u32,
+) -> bool {
+    if excluded_tree.contains(&target_pid) {
+        return true;
+    }
+    raw_subtree(ps, target_pid).iter().any(|&p| {
+        p == own_pid
+            || extra_excluded_roots.contains(&p)
+            || ps
+                .iter()
+                .any(|(q, _, name)| *q == p && excluded_names.iter().any(|n| exe_matches(name, n)))
+    })
+}
+
+fn prune_unsafe_tracked<F: Fn(u32) -> Option<u64>>(
+    tracked: &mut BTreeMap<u32, u64>,
+    ps: &[(u32, u32, String)],
+    birth: &F,
+    own_pid: u32,
+    excluded_names: &[String],
+    extra_excluded_roots: &[u32],
+) -> Vec<u32> {
+    let excluded_tree =
+        excluded_tree_pids(ps, birth, own_pid, excluded_names, extra_excluded_roots);
+    let mut removed = Vec::new();
+    tracked.retain(|&pid, _| {
+        let unsafe_tree = tree_is_unsafe(
+            ps,
+            &excluded_tree,
+            own_pid,
+            excluded_names,
+            extra_excluded_roots,
+            pid,
+        );
+        if unsafe_tree {
+            removed.push(pid);
+        }
+        !unsafe_tree
+    });
+    removed.sort_unstable();
+    removed
+}
+
 /// Active session trees allowed in the multi-exclude mode, as INCLUDE target pids.
 /// Own pid/tree and excluded app trees (including an excluded adopted process in a target's
 /// recorded tree) are never captured; nested allowed sessions fold into their top allowed root.
@@ -163,25 +243,24 @@ fn plan_include_targets<F: Fn(u32) -> Option<u64>>(
     extra_excluded_roots: &[u32],
     session_pids: &[u32],
 ) -> Vec<u32> {
-    let mut allowed = resolve_included_pids(ps, birth, own_pid, true, excluded_names, session_pids);
-    if !extra_excluded_roots.is_empty() {
-        let mut excluded = HashSet::new();
-        for &root in extra_excluded_roots {
-            excluded.extend(real_subtree(ps, birth, root));
-        }
-        allowed.retain(|pid| !excluded.contains(pid));
+    if !process_snapshot_usable(ps, own_pid) {
+        return Vec::new();
     }
+    let excluded_tree =
+        excluded_tree_pids(ps, birth, own_pid, excluded_names, extra_excluded_roots);
+    let mut allowed = resolve_included_pids(ps, birth, own_pid, true, excluded_names, session_pids);
+    allowed.retain(|pid| !excluded_tree.contains(pid));
     let mut safe: Vec<u32> = allowed
         .into_iter()
         .filter(|&pid| {
-            let raw = raw_subtree(ps, pid);
-            !raw.iter().any(|&p| {
-                p == own_pid
-                    || extra_excluded_roots.contains(&p)
-                    || ps.iter().any(|(q, _, name)| {
-                        *q == p && excluded_names.iter().any(|n| exe_matches(name, n))
-                    })
-            })
+            !tree_is_unsafe(
+                ps,
+                &excluded_tree,
+                own_pid,
+                excluded_names,
+                extra_excluded_roots,
+                pid,
+            )
         })
         .collect();
     safe.sort_by_key(|&pid| (raw_depth(ps, pid), pid));
@@ -207,6 +286,9 @@ fn app_pids_excluding_own<F: Fn(u32) -> Option<u64>>(
     own_pid: u32,
     requested: &[u32],
 ) -> Vec<u32> {
+    if !process_snapshot_usable(ps, own_pid) {
+        return Vec::new();
+    }
     let own_tree = real_subtree(ps, birth, own_pid);
     let mut seen = HashSet::new();
     requested
@@ -262,6 +344,112 @@ fn reconcile_clients(open: &[u32], desired: &[u32]) -> (Vec<u32>, Vec<u32>) {
     (to_open, to_close)
 }
 
+fn enqueue_pending_pid(pending: &Mutex<Vec<u32>>, pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+    queue.push(pid);
+}
+
+fn take_pending_pids(pending: &Mutex<Vec<u32>>) -> Vec<u32> {
+    let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *queue)
+}
+
+fn merge_observed_pids(mut enumerated: Vec<u32>, pending: Vec<u32>) -> Vec<u32> {
+    enumerated.extend(pending.into_iter().filter(|&pid| pid != 0));
+    enumerated.sort_unstable();
+    enumerated.dedup();
+    enumerated
+}
+
+fn endpoint_set_changed(current_ids: &[String], active_ids: &[String]) -> bool {
+    let mut current: Vec<&str> = current_ids.iter().map(String::as_str).collect();
+    let mut active: Vec<&str> = active_ids.iter().map(String::as_str).collect();
+    current.sort_unstable();
+    current.dedup();
+    active.sort_unstable();
+    active.dedup();
+    current != active
+}
+
+fn should_probe_process_loopback(open_process_clients: usize) -> bool {
+    open_process_clients == 0
+}
+
+fn frames_for_elapsed(elapsed: Duration) -> u64 {
+    (elapsed.as_millis() / FRAME_MS.as_millis()) as u64
+}
+
+/// Advance the RTP clock by whole 20 ms frames missed while the audio thread was blocked, and
+/// move the anchor to the latest due frame. The pump then sends at most the frames still due,
+/// keeping timestamps real-time aligned without replaying a long burst.
+fn align_rtp_clock(rtp: &mut u64, anchor: &mut Instant, now: Instant) -> u64 {
+    let frames = frames_for_elapsed(now.saturating_duration_since(*anchor));
+    if frames == 0 {
+        return 0;
+    }
+    *rtp = rtp.saturating_add(frames.saturating_mul(FRAME as u64));
+    let advance = FRAME_MS.saturating_mul(frames.min(u32::MAX as u64) as u32);
+    *anchor = anchor.checked_add(advance).unwrap_or(now);
+    frames
+}
+
+fn next_reconnect_backoff_ms(current_ms: u64) -> u64 {
+    current_ms
+        .saturating_mul(2)
+        .clamp(RECONNECT_MIN_MS, RECONNECT_MAX_MS)
+}
+
+struct ReconnectState {
+    next_attempt: Instant,
+    backoff_ms: u64,
+}
+
+impl ReconnectState {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_attempt: now + Duration::from_millis(RECONNECT_MIN_MS),
+            backoff_ms: RECONNECT_MIN_MS,
+        }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        now >= self.next_attempt
+    }
+
+    fn on_failure(&mut self, now: Instant) {
+        self.backoff_ms = next_reconnect_backoff_ms(self.backoff_ms);
+        self.next_attempt = now + Duration::from_millis(self.backoff_ms);
+    }
+}
+
+fn cancelled_request(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled.is_some_and(|c| c.load(Acquire))
+}
+
+fn commit_mode_pair(
+    state: &mut CaptureState,
+    mode: &mut AudioMode,
+    new_state: CaptureState,
+    new_mode: AudioMode,
+    cancelled: Option<&AtomicBool>,
+) -> bool {
+    if cancelled_request(cancelled) {
+        return false;
+    }
+    let previous_state = std::mem::replace(state, new_state);
+    let previous_mode = std::mem::replace(mode, new_mode);
+    if cancelled_request(cancelled) {
+        *state = previous_state;
+        *mode = previous_mode;
+        return false;
+    }
+    drop(previous_state);
+    true
+}
+
 fn is_legacy_loopback_error(code: i32) -> bool {
     matches!(
         code as u32,
@@ -307,6 +495,7 @@ pub struct AudioCapture {
 struct ModeRequest {
     mode: AudioMode,
     reply: SyncSender<Result<()>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 fn validate_mode(mode: &AudioMode) -> Result<()> {
@@ -348,15 +537,25 @@ impl AudioCapture {
     pub fn reconfigure(&self, mode: AudioMode) -> Result<()> {
         validate_mode(&mode)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
         self.mode_tx
             .send(ModeRequest {
                 mode,
                 reply: reply_tx,
+                cancelled: cancelled.clone(),
             })
             .map_err(|_| anyhow!("thread de áudio encerrada"))?;
-        reply_rx
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| anyhow!("thread de áudio não respondeu"))?
+        match reply_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Release);
+                Err(anyhow!("thread de áudio não respondeu"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Release);
+                Err(anyhow!("thread de áudio encerrada"))
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -439,9 +638,10 @@ enum CaptureState {
 }
 
 struct DynamicCapture {
-    manager: IAudioSessionManager2,
+    managers: Vec<(String, IAudioSessionManager2)>,
     notification: IAudioSessionNotification,
     notify_event: Arc<Event>,
+    pending_pids: Arc<Mutex<Vec<u32>>>,
     excluded_names: Vec<String>,
     extra_excluded_roots: Vec<u32>,
     tracked: BTreeMap<u32, u64>,
@@ -452,27 +652,36 @@ struct DynamicCapture {
 
 impl Drop for DynamicCapture {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self
-                .manager
-                .UnregisterSessionNotification(&self.notification);
+        for (_, manager) in &self.managers {
+            unsafe {
+                let _ = manager.UnregisterSessionNotification(&self.notification);
+            }
         }
     }
 }
 
 impl DynamicCapture {
     fn new(excluded_names: Vec<String>, extra_excluded_roots: Vec<u32>) -> Result<Self> {
-        let manager = session_manager()?;
-        let notify_event = Arc::new(Event(unsafe { CreateEventW(None, false, false, None)? }));
-        let notification: IAudioSessionNotification =
-            SessionNotification(notify_event.clone()).into();
-        unsafe {
-            manager.RegisterSessionNotification(&notification)?;
+        if should_probe_process_loopback(0) {
+            probe_process_loopback()?;
         }
+        let managers = active_render_managers()?;
+        if managers.is_empty() {
+            bail!("sem saída de áudio");
+        }
+        let notify_event = Arc::new(Event(unsafe { CreateEventW(None, false, false, None)? }));
+        let pending_pids = Arc::new(Mutex::new(Vec::new()));
+        let notification: IAudioSessionNotification = SessionNotification {
+            event: notify_event.clone(),
+            pending_pids: pending_pids.clone(),
+        }
+        .into();
+        register_session_notifications(&managers, &notification)?;
         let mut dynamic = Self {
-            manager,
+            managers,
             notification,
             notify_event,
+            pending_pids,
             excluded_names,
             extra_excluded_roots,
             tracked: BTreeMap::new(),
@@ -484,26 +693,66 @@ impl DynamicCapture {
         Ok(dynamic)
     }
 
+    fn sync_managers(&mut self) -> Result<()> {
+        let wanted = active_render_managers()?;
+        let current_ids: Vec<String> = self.managers.iter().map(|(id, _)| id.clone()).collect();
+        let wanted_ids: Vec<String> = wanted.iter().map(|(id, _)| id.clone()).collect();
+        if !endpoint_set_changed(&current_ids, &wanted_ids) {
+            return Ok(());
+        }
+        register_session_notifications(&wanted, &self.notification)?;
+        for (_, manager) in &self.managers {
+            unsafe {
+                let _ = manager.UnregisterSessionNotification(&self.notification);
+            }
+        }
+        self.managers = wanted;
+        Ok(())
+    }
+
     fn refresh(&mut self, now_ms: u64) -> Result<()> {
         self.last_refresh_ms = now_ms;
         let ps = processes();
+        let own = std::process::id();
         let alive: HashSet<u32> = ps.iter().map(|(pid, _, _)| *pid).collect();
-        let mut observed: Vec<u32> = enumerate_active_sessions(&self.manager)?
-            .into_iter()
-            .map(|(pid, _)| pid)
-            .collect();
-        observed.sort_unstable();
-        observed.dedup();
         let cache = std::cell::RefCell::new(HashMap::new());
         let birth_cached = |pid| *cache.borrow_mut().entry(pid).or_insert_with(|| birth(pid));
-        let desired = plan_include_targets(
-            &ps,
-            &birth_cached,
-            std::process::id(),
-            &self.excluded_names,
-            &self.extra_excluded_roots,
-            &observed,
-        );
+        let snapshot_ok = process_snapshot_usable(&ps, own);
+        if snapshot_ok {
+            let _ = prune_unsafe_tracked(
+                &mut self.tracked,
+                &ps,
+                &birth_cached,
+                own,
+                &self.excluded_names,
+                &self.extra_excluded_roots,
+            );
+        } else {
+            self.tracked.clear();
+        }
+        let pending = take_pending_pids(&self.pending_pids);
+        self.sync_managers()?;
+        let mut observed = Vec::new();
+        for (_, manager) in &self.managers {
+            observed.extend(
+                enumerate_active_sessions(manager)?
+                    .into_iter()
+                    .map(|(pid, _)| pid),
+            );
+        }
+        let observed = merge_observed_pids(observed, pending);
+        let desired = if snapshot_ok {
+            plan_include_targets(
+                &ps,
+                &birth_cached,
+                own,
+                &self.excluded_names,
+                &self.extra_excluded_roots,
+                &observed,
+            )
+        } else {
+            Vec::new()
+        };
         let _ = update_tracked_targets(&mut self.tracked, &desired, &alive, now_ms, SESSION_TTL_MS);
         let desired_now: Vec<u32> = self.tracked.keys().copied().collect();
         let open: Vec<u32> = self.clients.iter().map(|(pid, _)| *pid).collect();
@@ -555,7 +804,8 @@ struct AudioEngine {
     packet: Vec<u8>,
     mode: AudioMode,
     state: CaptureState,
-    next_silence: Instant,
+    rtp_anchor: Instant,
+    reconnect: Option<ReconnectState>,
     start: Instant,
     cmd_rx: Receiver<ModeRequest>,
 }
@@ -589,7 +839,8 @@ fn audio_thread(
         packet: vec![0u8; 4000],
         mode: AudioMode::Off,
         state: CaptureState::Off,
-        next_silence: Instant::now() + FRAME_MS,
+        rtp_anchor: Instant::now() + FRAME_MS,
+        reconnect: None,
         start: Instant::now(),
         cmd_rx,
     };
@@ -609,22 +860,48 @@ fn audio_thread(
 
 impl AudioEngine {
     fn apply_mode(&mut self, mode: AudioMode) -> Result<()> {
+        self.apply_mode_cancellable(mode, None)
+    }
+
+    fn apply_mode_cancellable(
+        &mut self,
+        mode: AudioMode,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<()> {
         validate_mode(&mode)?;
+        if cancelled_request(cancelled) {
+            bail!("reconfiguração cancelada");
+        }
         if self.legacy.load(Relaxed) {
-            self.mode = mode;
-            self.state = CaptureState::Legacy;
+            if !commit_mode_pair(
+                &mut self.state,
+                &mut self.mode,
+                CaptureState::Legacy,
+                mode,
+                cancelled,
+            ) {
+                bail!("reconfiguração cancelada");
+            }
             return Ok(());
         }
         match build_state(&mode) {
             Ok(state) => {
-                self.state = state;
-                self.mode = mode;
+                if !commit_mode_pair(&mut self.state, &mut self.mode, state, mode, cancelled) {
+                    bail!("reconfiguração cancelada");
+                }
                 Ok(())
             }
             Err(e) if is_legacy_error(&e) => {
-                self.legacy.store(true, Relaxed);
-                self.state = CaptureState::Legacy;
-                self.mode = mode;
+                if !commit_mode_pair(
+                    &mut self.state,
+                    &mut self.mode,
+                    CaptureState::Legacy,
+                    mode,
+                    cancelled,
+                ) {
+                    bail!("reconfiguração cancelada");
+                }
+                self.legacy.store(true, Release);
                 Ok(())
             }
             Err(e) => Err(e),
@@ -640,7 +917,7 @@ impl AudioEngine {
                 Ok(())
             }
             Err(e) if is_legacy_error(&e) => {
-                self.legacy.store(true, Relaxed);
+                self.legacy.store(true, Release);
                 self.state = CaptureState::Legacy;
                 Ok(())
             }
@@ -648,51 +925,108 @@ impl AudioEngine {
         }
     }
 
+    fn enter_reconnect(&mut self) {
+        self.state = CaptureState::Off;
+        self.reconnect = Some(ReconnectState::new(Instant::now()));
+    }
+
+    fn sync_rtp_clock(&mut self, now: Instant) -> u64 {
+        align_rtp_clock(&mut self.rtp, &mut self.rtp_anchor, now)
+    }
+
     fn run(&mut self) -> Result<()> {
-        self.next_silence = Instant::now() + FRAME_MS;
+        self.rtp_anchor = Instant::now() + FRAME_MS;
         while !self.stop.load(Relaxed) {
             while let Ok(req) = self.cmd_rx.try_recv() {
-                let result = self.apply_mode(req.mode);
-                let _ = req.reply.send(result);
+                let ModeRequest {
+                    mode,
+                    reply,
+                    cancelled,
+                } = req;
+                if cancelled.load(Acquire) {
+                    let _ = reply.try_send(Err(anyhow!("reconfiguração cancelada")));
+                    continue;
+                }
+                let result = self.apply_mode_cancellable(mode, Some(&cancelled));
+                if result.is_ok() {
+                    self.reconnect = None;
+                }
+                self.sync_rtp_clock(Instant::now());
+                let _ = reply.try_send(result);
             }
             if matches!(self.state, CaptureState::Legacy) {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
+
+            let now = Instant::now();
+            self.sync_rtp_clock(now);
+            let reconnect_due = self.reconnect.as_ref().is_some_and(|r| r.is_due(now));
+            if reconnect_due {
+                let result = self.rebuild_current();
+                self.sync_rtp_clock(Instant::now());
+                match result {
+                    Ok(()) => {
+                        self.reconnect = None;
+                    }
+                    Err(e) if is_legacy_error(&e) => {
+                        self.legacy.store(true, Release);
+                        self.state = CaptureState::Legacy;
+                        self.reconnect = None;
+                    }
+                    Err(e) => {
+                        eprintln!("[audio] reconexão pendente: {e:#}");
+                        let now = Instant::now();
+                        if let Some(reconnect) = self.reconnect.as_mut() {
+                            reconnect.on_failure(now);
+                        }
+                    }
+                }
+                if matches!(self.state, CaptureState::Legacy) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            }
+
             let mut refresh_err = None;
+            let mut refreshed = false;
             if let CaptureState::Dynamic(dynamic) = &mut self.state {
                 let now_ms = self.start.elapsed().as_millis() as u64;
                 let notified =
                     unsafe { WaitForSingleObject(dynamic.notify_event.0, 0) == WAIT_OBJECT_0 };
-                if (notified
-                    || now_ms.saturating_sub(dynamic.last_refresh_ms) >= SESSION_REFRESH_MS)
-                    && let Err(e) = dynamic.refresh(now_ms)
+                if notified || now_ms.saturating_sub(dynamic.last_refresh_ms) >= SESSION_REFRESH_MS
                 {
-                    refresh_err = Some(e);
+                    refreshed = true;
+                    if let Err(e) = dynamic.refresh(now_ms) {
+                        refresh_err = Some(e);
+                    }
                 }
+            }
+            if refreshed {
+                self.sync_rtp_clock(Instant::now());
             }
             if let Some(e) = refresh_err {
                 if is_legacy_error(&e) {
-                    self.legacy.store(true, Relaxed);
+                    self.legacy.store(true, Release);
                     self.state = CaptureState::Legacy;
                     continue;
                 }
                 if is_device_invalidated(&e) && !self.stop.load(Relaxed) {
-                    std::thread::sleep(Duration::from_millis(250));
-                    self.rebuild_current()?;
+                    self.enter_reconnect();
+                    self.sync_rtp_clock(Instant::now());
                     continue;
                 }
                 return Err(e);
             }
             if let Err(e) = self.wait_and_drain() {
                 if is_legacy_error(&e) {
-                    self.legacy.store(true, Relaxed);
+                    self.legacy.store(true, Release);
                     self.state = CaptureState::Legacy;
                     continue;
                 }
                 if is_device_invalidated(&e) && !self.stop.load(Relaxed) {
-                    std::thread::sleep(Duration::from_millis(250));
-                    self.rebuild_current()?;
+                    self.enter_reconnect();
+                    self.sync_rtp_clock(Instant::now());
                     continue;
                 }
                 return Err(e);
@@ -738,6 +1072,7 @@ impl AudioEngine {
     }
 
     fn pump(&mut self) -> Result<()> {
+        self.sync_rtp_clock(Instant::now());
         let has_peers = self.hub.len() > 0;
         let mut empty = Vec::new();
         let AudioEngine {
@@ -746,7 +1081,7 @@ impl AudioEngine {
             rtp,
             frame,
             packet,
-            next_silence,
+            rtp_anchor,
             state,
             ..
         } = self;
@@ -756,16 +1091,7 @@ impl AudioEngine {
             CaptureState::Off => &mut empty,
             CaptureState::Legacy => return Ok(()),
         };
-        pump_audio(
-            queues,
-            enc,
-            hub,
-            rtp,
-            frame,
-            packet,
-            next_silence,
-            has_peers,
-        )
+        pump_audio(queues, enc, hub, rtp, frame, packet, rtp_anchor, has_peers)
     }
 }
 
@@ -839,7 +1165,7 @@ fn pump_audio(
     rtp: &mut u64,
     frame: &mut [f32],
     packet: &mut [u8],
-    next_silence: &mut Instant,
+    rtp_anchor: &mut Instant,
     has_peers: bool,
 ) -> Result<()> {
     let need = FRAME * 2;
@@ -862,11 +1188,11 @@ fn pump_audio(
     }
     let now = Instant::now();
     if emitted {
-        *next_silence = now + FRAME_MS;
-    } else if now >= *next_silence {
+        *rtp_anchor = now + FRAME_MS;
+    } else if now >= *rtp_anchor {
         // Loopback delivers nothing while nothing plays: keep audio RTP advancing at real-time 20 ms
         // (and drain any partial multi-app cushion without stalling).
-        while now >= *next_silence {
+        while now >= *rtp_anchor {
             mix_frame(qs, frame);
             if has_peers {
                 let len = enc
@@ -875,10 +1201,10 @@ fn pump_audio(
                 hub.send_audio(&packet[..len], *rtp);
             }
             *rtp += FRAME as u64;
-            *next_silence += FRAME_MS;
+            *rtp_anchor += FRAME_MS;
             // If we woke up after a long sleep, don't burst more than 3 frames.
-            if now.saturating_duration_since(*next_silence) > Duration::from_millis(60) {
-                *next_silence = now + FRAME_MS;
+            if now.saturating_duration_since(*rtp_anchor) > Duration::from_millis(60) {
+                *rtp_anchor = now + FRAME_MS;
                 break;
             }
         }
@@ -911,14 +1237,26 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
 }
 
 #[implement(IAudioSessionNotification)]
-struct SessionNotification(Arc<Event>);
+struct SessionNotification {
+    event: Arc<Event>,
+    pending_pids: Arc<Mutex<Vec<u32>>>,
+}
 
 impl IAudioSessionNotification_Impl for SessionNotification_Impl {
     fn OnSessionCreated(
         &self,
-        _new_session: windows_core::Ref<IAudioSessionControl>,
+        new_session: windows_core::Ref<IAudioSessionControl>,
     ) -> windows::core::Result<()> {
-        unsafe { SetEvent(self.0.0) }
+        let pid = unsafe {
+            new_session
+                .as_ref()
+                .and_then(|ctrl| ctrl.cast::<IAudioSessionControl2>().ok())
+                .and_then(|ctrl| ctrl.GetProcessId().ok())
+        };
+        if let Some(pid) = pid {
+            enqueue_pending_pid(&self.pending_pids, pid);
+        }
+        unsafe { SetEvent(self.event.0) }
     }
 }
 
@@ -931,6 +1269,55 @@ fn session_manager() -> Result<IAudioSessionManager2> {
         let manager: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None)?;
         Ok(manager)
     }
+}
+
+fn active_render_managers() -> Result<Vec<(String, IAudioSessionManager2)>> {
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let all = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let count = all.GetCount()?;
+        let mut out = Vec::new();
+        for i in 0..count {
+            let Ok(dev) = all.Item(i) else {
+                continue;
+            };
+            let Ok(id) = dev.GetId() else {
+                continue;
+            };
+            let id_s = match id.to_string() {
+                Ok(id_s) => id_s,
+                Err(_) => {
+                    windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as _));
+                    continue;
+                }
+            };
+            windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as _));
+            let manager: IAudioSessionManager2 = match dev.Activate(CLSCTX_ALL, None) {
+                Ok(manager) => manager,
+                Err(_) => continue,
+            };
+            out.push((id_s, manager));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+}
+
+fn register_session_notifications(
+    managers: &[(String, IAudioSessionManager2)],
+    notification: &IAudioSessionNotification,
+) -> Result<()> {
+    for (registered, (_, manager)) in managers.iter().enumerate() {
+        if let Err(err) = unsafe { manager.RegisterSessionNotification(notification) } {
+            for (_, old) in &managers[..registered] {
+                unsafe {
+                    let _ = old.UnregisterSessionNotification(notification);
+                }
+            }
+            return Err(err.into());
+        }
+    }
+    Ok(())
 }
 
 fn enumerate_active_sessions(manager: &IAudioSessionManager2) -> Result<Vec<(u32, f32)>> {
@@ -1063,6 +1450,15 @@ fn open_tree_client(
         client.SetEventHandle(event.0)?;
         Ok((client, event))
     }
+}
+
+fn probe_process_loopback() -> Result<()> {
+    let (audio, _event) = open_tree_client(
+        std::process::id(),
+        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    )?;
+    drop(audio);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1298,9 +1694,14 @@ mod planning_tests {
     #[test]
     fn adopted_children_are_handled_for_exclusion_and_tree_safety() {
         // 61 is recorded under Discord 60 but was born before it: adopted, not Discord's tree.
-        let ps = [proc(60, 0, "Discord.exe"), proc(61, 60, "game.exe")];
+        let ps = [
+            proc(999, 0, "instscreen.exe"),
+            proc(60, 0, "Discord.exe"),
+            proc(61, 60, "game.exe"),
+        ];
         let birth = |pid: u32| -> Option<u64> {
             match pid {
+                999 => Some(50),
                 60 => Some(500),
                 61 => Some(100),
                 _ => None,
@@ -1314,9 +1715,14 @@ mod planning_tests {
         );
 
         // 71 is adopted under allowed game 70; including 70 would drag 71 (Discord) in.
-        let ps = [proc(70, 0, "game.exe"), proc(71, 70, "Discord.exe")];
+        let ps = [
+            proc(999, 0, "instscreen.exe"),
+            proc(70, 0, "game.exe"),
+            proc(71, 70, "Discord.exe"),
+        ];
         let birth = |pid: u32| -> Option<u64> {
             match pid {
+                999 => Some(50),
                 70 => Some(500),
                 71 => Some(100),
                 _ => None,
@@ -1328,9 +1734,14 @@ mod planning_tests {
         );
 
         // Real child Discord 81 must not leak through allowed parent game 80 either.
-        let ps = [proc(80, 0, "game.exe"), proc(81, 80, "Discord.exe")];
+        let ps = [
+            proc(999, 0, "instscreen.exe"),
+            proc(80, 0, "game.exe"),
+            proc(81, 80, "Discord.exe"),
+        ];
         let birth = |pid: u32| -> Option<u64> {
             match pid {
+                999 => Some(50),
                 80 => Some(100),
                 81 => Some(200),
                 _ => None,
@@ -1476,6 +1887,199 @@ mod planning_tests {
         assert_eq!(out.len(), 2, "same executable aggregates once: {out:?}");
         assert_eq!(out[0], ("Chrome.exe".to_string(), 0.4));
         assert_eq!(out[1], ("Discord.exe".to_string(), 0.6));
+    }
+
+    #[test]
+    fn unsafe_tracked_tree_is_pruned_immediately_without_ttl() {
+        let ps = [
+            proc(10, 0, "instscreen.exe"),
+            proc(11, 10, "instscreen_helper.exe"),
+            proc(20, 0, "game.exe"),
+            proc(21, 20, "Discord.exe"),
+            proc(30, 0, "zoom.exe"),
+            proc(40, 0, "music.exe"),
+        ];
+        let birth = |pid: u32| -> Option<u64> {
+            match pid {
+                10 => Some(100),
+                11 => Some(200),
+                // 21 was born before 20, so Windows' recorded tree is an adopted Discord child.
+                20 => Some(500),
+                21 => Some(100),
+                30 => Some(100),
+                40 => Some(100),
+                _ => None,
+            }
+        };
+        let mut tracked = BTreeMap::from([(11, 0), (20, 0), (30, 0), (40, 0)]);
+        let removed = prune_unsafe_tracked(
+            &mut tracked,
+            &ps,
+            &birth,
+            10,
+            &names(&["discord", "zoom"]),
+            &[],
+        );
+        assert_eq!(removed, vec![11, 20, 30]);
+        assert_eq!(tracked.keys().copied().collect::<Vec<_>>(), vec![40]);
+    }
+
+    #[test]
+    fn include_planning_fails_closed_when_process_snapshot_lacks_own_pid() {
+        let birth = |_pid: u32| Some(1);
+        let empty: Vec<(u32, u32, String)> = Vec::new();
+        let partial = [proc(20, 0, "game.exe")];
+        assert!(!process_snapshot_usable(&empty, 10));
+        assert!(!process_snapshot_usable(&partial, 10));
+        assert!(app_pids_excluding_own(&empty, &birth, 10, &[20]).is_empty());
+        assert!(app_pids_excluding_own(&partial, &birth, 10, &[20]).is_empty());
+        assert!(plan_include_targets(&empty, &birth, 10, &[], &[], &[20]).is_empty());
+        assert!(plan_include_targets(&partial, &birth, 10, &[], &[], &[20]).is_empty());
+
+        let ok = [proc(10, 0, "instscreen.exe"), proc(20, 0, "game.exe")];
+        assert!(process_snapshot_usable(&ok, 10));
+        assert_eq!(app_pids_excluding_own(&ok, &birth, 10, &[20]), vec![20]);
+        assert_eq!(
+            plan_include_targets(&ok, &birth, 10, &[], &[], &[20]),
+            vec![20]
+        );
+    }
+
+    #[test]
+    fn callback_pending_pids_are_queued_and_merged_into_refresh_observation() {
+        let pending = Mutex::new(Vec::new());
+        enqueue_pending_pid(&pending, 0);
+        enqueue_pending_pid(&pending, 77);
+        enqueue_pending_pid(&pending, 42);
+        enqueue_pending_pid(&pending, 42);
+        let queued = take_pending_pids(&pending);
+        assert_eq!(queued, vec![77, 42, 42]);
+        assert!(take_pending_pids(&pending).is_empty());
+
+        let observed = merge_observed_pids(vec![20, 42], queued);
+        assert_eq!(observed, vec![20, 42, 77]);
+    }
+
+    #[test]
+    fn dynamic_start_probes_process_loopback_before_any_client_exists() {
+        assert!(should_probe_process_loopback(0));
+        assert!(!should_probe_process_loopback(1));
+        let legacy = legacy_error(0x80004001u32 as i32);
+        assert!(is_legacy_error(&legacy));
+    }
+
+    #[test]
+    fn endpoint_set_change_requests_manager_reload() {
+        let current = names(&["endpoint-a", "endpoint-b"]);
+        assert!(!endpoint_set_changed(
+            &current,
+            &names(&["endpoint-b", "endpoint-a"])
+        ));
+        assert!(!endpoint_set_changed(
+            &names(&["a", "a", "b"]),
+            &names(&["b", "a"])
+        ));
+        assert!(endpoint_set_changed(
+            &current,
+            &names(&["endpoint-a", "endpoint-c"])
+        ));
+        assert!(endpoint_set_changed(&current, &names(&["endpoint-a"])));
+        assert!(endpoint_set_changed(
+            &current,
+            &names(&["endpoint-a", "endpoint-b", "endpoint-c"])
+        ));
+    }
+
+    #[test]
+    fn rtp_anchor_skips_elapsed_20ms_frames_without_burst() {
+        assert_eq!(frames_for_elapsed(Duration::from_millis(19)), 0);
+        assert_eq!(frames_for_elapsed(Duration::from_millis(20)), 1);
+        assert_eq!(frames_for_elapsed(Duration::from_millis(1050)), 52);
+
+        let base = Instant::now();
+        let mut rtp = 10 * FRAME as u64;
+        let mut anchor = base + FRAME_MS;
+        let now = base + Duration::from_millis(1020);
+        let frames = align_rtp_clock(&mut rtp, &mut anchor, now);
+        assert_eq!(frames, 50);
+        assert_eq!(rtp, 60 * FRAME as u64);
+        assert_eq!(anchor, now);
+        assert!(
+            now.saturating_duration_since(anchor) < FRAME_MS,
+            "after catch-up at most one 20 ms frame is due, so no packet burst"
+        );
+        assert_eq!(align_rtp_clock(&mut rtp, &mut anchor, now), 0);
+
+        let next = base + Duration::from_millis(1040);
+        assert_eq!(align_rtp_clock(&mut rtp, &mut anchor, next), 1);
+        assert_eq!(rtp, 61 * FRAME as u64);
+    }
+
+    #[test]
+    fn cancelled_reconfigure_is_ignored_before_and_during_apply() {
+        let never = AtomicBool::new(false);
+        let already_cancelled = AtomicBool::new(true);
+        assert!(cancelled_request(Some(&already_cancelled)));
+        assert!(!cancelled_request(Some(&never)));
+        assert!(!cancelled_request(None));
+
+        let mut state = CaptureState::Off;
+        let mut mode = AudioMode::System;
+        assert!(!commit_mode_pair(
+            &mut state,
+            &mut mode,
+            CaptureState::Legacy,
+            AudioMode::Off,
+            Some(&already_cancelled),
+        ));
+        assert!(matches!(state, CaptureState::Off));
+        assert_eq!(mode, AudioMode::System);
+
+        never.store(true, Release);
+        assert!(!commit_mode_pair(
+            &mut state,
+            &mut mode,
+            CaptureState::Legacy,
+            AudioMode::Off,
+            Some(&never),
+        ));
+        assert!(matches!(state, CaptureState::Off));
+        assert_eq!(mode, AudioMode::System);
+
+        let accepted = AtomicBool::new(false);
+        assert!(commit_mode_pair(
+            &mut state,
+            &mut mode,
+            CaptureState::Legacy,
+            AudioMode::Off,
+            Some(&accepted),
+        ));
+        assert!(matches!(state, CaptureState::Legacy));
+        assert_eq!(mode, AudioMode::Off);
+    }
+
+    #[test]
+    fn reconnect_backoff_is_bounded_and_retries_after_failures() {
+        assert_eq!(next_reconnect_backoff_ms(RECONNECT_MIN_MS), 500);
+        assert_eq!(next_reconnect_backoff_ms(500), RECONNECT_MAX_MS);
+        assert_eq!(
+            next_reconnect_backoff_ms(RECONNECT_MAX_MS),
+            RECONNECT_MAX_MS
+        );
+
+        let base = Instant::now();
+        let mut reconnecting = ReconnectState::new(base);
+        assert!(!reconnecting.is_due(base + Duration::from_millis(249)));
+        assert!(reconnecting.is_due(base + Duration::from_millis(250)));
+        reconnecting.on_failure(base + Duration::from_millis(250));
+        assert!(!reconnecting.is_due(base + Duration::from_millis(749)));
+        assert!(reconnecting.is_due(base + Duration::from_millis(750)));
+        reconnecting.on_failure(base + Duration::from_millis(750));
+        assert!(!reconnecting.is_due(base + Duration::from_millis(1749)));
+        assert!(reconnecting.is_due(base + Duration::from_millis(1750)));
+        reconnecting.on_failure(base + Duration::from_millis(1750));
+        assert!(!reconnecting.is_due(base + Duration::from_millis(2749)));
+        assert!(reconnecting.is_due(base + Duration::from_millis(2750)));
     }
 }
 
