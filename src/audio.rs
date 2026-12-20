@@ -382,18 +382,49 @@ fn frames_for_elapsed(elapsed: Duration) -> u64 {
     (elapsed.as_millis() / FRAME_MS.as_millis()) as u64
 }
 
-/// Advance the RTP clock by whole 20 ms frames missed while the audio thread was blocked, and
-/// move the anchor to the latest due frame. The pump then sends at most the frames still due,
-/// keeping timestamps real-time aligned without replaying a long burst.
-fn align_rtp_clock(rtp: &mut u64, anchor: &mut Instant, now: Instant) -> u64 {
+/// Advance the RTP clock by whole 20 ms frames missed while the audio thread was blocked, skipping
+/// only intervals not already covered by `pending_frames` queued for emission, and move the anchor
+/// to the latest due frame. Queued frames advance RTP when the pump emits them, so they are never
+/// counted twice.
+fn align_rtp_clock_with_pending(
+    rtp: &mut u64,
+    anchor: &mut Instant,
+    now: Instant,
+    pending_frames: u64,
+) -> u64 {
     let frames = frames_for_elapsed(now.saturating_duration_since(*anchor));
     if frames == 0 {
         return 0;
     }
-    *rtp = rtp.saturating_add(frames.saturating_mul(FRAME as u64));
+    let silent_frames = frames.saturating_sub(pending_frames);
+    *rtp = rtp.saturating_add(silent_frames.saturating_mul(FRAME as u64));
     let advance = FRAME_MS.saturating_mul(frames.min(u32::MAX as u64) as u32);
     *anchor = anchor.checked_add(advance).unwrap_or(now);
     frames
+}
+
+#[cfg(test)]
+fn align_rtp_clock(rtp: &mut u64, anchor: &mut Instant, now: Instant) -> u64 {
+    align_rtp_clock_with_pending(rtp, anchor, now, 0)
+}
+
+fn queued_pcm_frames(queues: &[Vec<f32>]) -> u64 {
+    let need = FRAME * 2;
+    queues
+        .iter()
+        .map(|q| q.len().div_ceil(need) as u64)
+        .max()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn align_rtp_clock_for_queues(
+    rtp: &mut u64,
+    anchor: &mut Instant,
+    now: Instant,
+    queues: &[Vec<f32>],
+) -> u64 {
+    align_rtp_clock_with_pending(rtp, anchor, now, queued_pcm_frames(queues))
 }
 
 fn next_reconnect_backoff_ms(current_ms: u64) -> u64 {
@@ -688,6 +719,46 @@ fn aggregate_audio_sessions(samples: &[(String, f32)]) -> Vec<(String, f32)> {
     by_exe.into_values().collect()
 }
 
+fn active_audio_sessions_from<T, F>(
+    endpoints: &[(String, T)],
+    names: &HashMap<u32, String>,
+    mut enumerate_sessions: F,
+) -> Vec<(String, f32)>
+where
+    F: FnMut(&T) -> Result<Vec<(u32, f32)>>,
+{
+    let mut samples = Vec::new();
+    for (id, endpoint) in endpoints {
+        match enumerate_sessions(endpoint) {
+            Ok(sessions) => {
+                for (pid, peak) in sessions {
+                    if let Some(name) = names.get(&pid) {
+                        samples.push((name.clone(), peak));
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("[audio] falha ao enumerar sessões da saída {id}: {err:#}");
+            }
+        }
+    }
+    aggregate_audio_sessions(&samples)
+}
+
+fn endpoints_with_default<T, E, D>(
+    enumerate_all: E,
+    default_endpoint: D,
+) -> Result<Vec<(String, T)>>
+where
+    E: FnOnce() -> Result<Vec<(String, T)>>,
+    D: FnOnce() -> Result<T>,
+{
+    match enumerate_all() {
+        Ok(endpoints) if !endpoints.is_empty() => Ok(endpoints),
+        _ => Ok(vec![("default".to_string(), default_endpoint()?)]),
+    }
+}
+
 pub struct AudioCapture {
     stop: Arc<AtomicBool>,
     mode_tx: Sender<ModeRequest>,
@@ -869,10 +940,28 @@ impl Drop for DynamicCapture {
 
 impl DynamicCapture {
     fn new(excluded_names: Vec<String>, extra_excluded_roots: Vec<u32>) -> Result<Self> {
+        Self::new_with_startup(
+            excluded_names,
+            extra_excluded_roots,
+            probe_process_loopback,
+            active_render_managers,
+        )
+    }
+
+    fn new_with_startup<P, M>(
+        excluded_names: Vec<String>,
+        extra_excluded_roots: Vec<u32>,
+        probe: P,
+        load_managers: M,
+    ) -> Result<Self>
+    where
+        P: FnOnce() -> Result<()>,
+        M: FnOnce() -> Result<Vec<(String, IAudioSessionManager2)>>,
+    {
         if should_probe_process_loopback(0) {
-            probe_process_loopback()?;
+            probe()?;
         }
-        let managers = active_render_managers()?;
+        let managers = load_managers()?;
         if managers.is_empty() {
             bail!("sem saída de áudio");
         }
@@ -1210,7 +1299,12 @@ impl AudioEngine {
     }
 
     fn sync_rtp_clock(&mut self, now: Instant) -> u64 {
-        align_rtp_clock(&mut self.rtp, &mut self.rtp_anchor, now)
+        let pending = match &self.state {
+            CaptureState::Static { queues, .. } => queued_pcm_frames(queues),
+            CaptureState::Dynamic(dynamic) => queued_pcm_frames(&dynamic.queues),
+            _ => 0,
+        };
+        align_rtp_clock_with_pending(&mut self.rtp, &mut self.rtp_anchor, now, pending)
     }
 
     fn run(&mut self) -> Result<()> {
@@ -1231,7 +1325,6 @@ impl AudioEngine {
             }
 
             let now = Instant::now();
-            self.sync_rtp_clock(now);
             let reconnect_due = self.reconnect.as_ref().is_some_and(|r| r.is_due(now));
             if reconnect_due {
                 let result = self.rebuild_current();
@@ -1260,21 +1353,16 @@ impl AudioEngine {
             }
 
             let mut refresh_err = None;
-            let mut refreshed = false;
             if let CaptureState::Dynamic(dynamic) = &mut self.state {
                 let now_ms = self.start.elapsed().as_millis() as u64;
                 let notified =
                     unsafe { WaitForSingleObject(dynamic.notify_event.0, 0) == WAIT_OBJECT_0 };
-                if notified || now_ms.saturating_sub(dynamic.last_refresh_ms) >= SESSION_REFRESH_MS
+                if (notified
+                    || now_ms.saturating_sub(dynamic.last_refresh_ms) >= SESSION_REFRESH_MS)
+                    && let Err(e) = dynamic.refresh(now_ms)
                 {
-                    refreshed = true;
-                    if let Err(e) = dynamic.refresh(now_ms) {
-                        refresh_err = Some(e);
-                    }
+                    refresh_err = Some(e);
                 }
-            }
-            if refreshed {
-                self.sync_rtp_clock(Instant::now());
             }
             if let Some(e) = refresh_err {
                 if is_legacy_error(&e) {
@@ -1637,25 +1725,24 @@ fn enumerate_active_sessions(manager: &IAudioSessionManager2) -> Result<Vec<(u32
     }
 }
 
-/// Apps playing audio on the default render endpoint: (exe name, peak 0..1), aggregated by
+/// Apps playing audio on active render endpoints: (exe name, peak 0..1), aggregated by
 /// executable keeping the largest peak.
 #[allow(dead_code)]
 pub fn active_audio_sessions() -> Vec<(String, f32)> {
     let _com = ComGuard::init();
-    let samples = (|| -> Result<Vec<(String, f32)>> {
-        let manager = session_manager()?;
-        let sessions = enumerate_active_sessions(&manager)?;
+    (|| -> Result<Vec<(String, f32)>> {
+        let endpoints = endpoints_with_default(active_render_managers, session_manager)?;
         let names: HashMap<u32, String> = processes()
             .into_iter()
             .map(|(pid, _, name)| (pid, name))
             .collect();
-        Ok(sessions
-            .into_iter()
-            .filter_map(|(pid, peak)| names.get(&pid).map(|name| (name.clone(), peak)))
-            .collect())
+        Ok(active_audio_sessions_from(
+            &endpoints,
+            &names,
+            enumerate_active_sessions,
+        ))
     })()
-    .unwrap_or_default();
-    aggregate_audio_sessions(&samples)
+    .unwrap_or_default()
 }
 
 fn open_tree_client(
@@ -2773,6 +2860,119 @@ mod lote1_regression_tests {
         assert!(
             all_failed.fatal.is_some(),
             "no healthy output plus device invalidation stays fatal"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lote2_regression_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn pump_with_queued_pcm_after_pause_does_not_double_advance_rtp() {
+        let need = FRAME * 2;
+        let base = Instant::now();
+        let mut rtp = 0u64;
+        let mut anchor = base + FRAME_MS;
+        let now = anchor + Duration::from_millis(100);
+        let mut queues = vec![vec![0.25f32; need * 5]];
+        align_rtp_clock_for_queues(&mut rtp, &mut anchor, now, &queues);
+        assert_eq!(
+            rtp, 0,
+            "five queued frames cover the 100 ms pause; no silent interval may be skipped"
+        );
+
+        let hub = Hub::new(6000, 0, 0, Arc::new(|| {}));
+        let mut enc =
+            rusty_opus::OpusEncoder::new(RATE as i32, 2, rusty_opus::Application::Audio).unwrap();
+        let mut frame = vec![0f32; need];
+        let mut packet = vec![0u8; 4000];
+        pump_audio(
+            &mut queues,
+            &mut enc,
+            &hub,
+            &mut rtp,
+            &mut frame,
+            &mut packet,
+            &mut anchor,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rtp,
+            5 * FRAME as u64,
+            "five queued frames must advance RTP exactly once each"
+        );
+        assert!(queues[0].is_empty());
+    }
+
+    #[test]
+    fn active_audio_sessions_aggregates_all_outputs_isolating_failed_secondary() {
+        let endpoints = vec![
+            ("primary".to_string(), 1u8),
+            ("broken".to_string(), 2u8),
+            ("headset".to_string(), 3u8),
+        ];
+        let names: HashMap<u32, String> = [
+            (10, "Game.exe".to_string()),
+            (20, "Music.exe".to_string()),
+            (30, "VOICE.exe".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let out = active_audio_sessions_from(&endpoints, &names, |id| match *id {
+            1 => Ok(vec![(10, 0.2), (20, 0.5)]),
+            2 => Err(anyhow!("secondary output enumeration failed")),
+            3 => Ok(vec![(10, 0.8), (20, 0.4), (30, 0.7)]),
+            _ => unreachable!(),
+        });
+        assert_eq!(
+            out,
+            vec![
+                ("Game.exe".to_string(), 0.8),
+                ("Music.exe".to_string(), 0.5),
+                ("VOICE.exe".to_string(), 0.7),
+            ],
+            "all healthy outputs contribute, same app keeps max peak, failed output is skipped"
+        );
+    }
+
+    #[test]
+    fn active_session_endpoints_fall_back_to_default_output_when_collection_fails() {
+        let failed = endpoints_with_default::<u8, _, _>(
+            || Err(anyhow!("collection enumeration failed")),
+            || Ok(7),
+        )
+        .unwrap();
+        assert_eq!(failed, vec![("default".to_string(), 7)]);
+
+        let empty = endpoints_with_default::<u8, _, _>(|| Ok(Vec::new()), || Ok(8)).unwrap();
+        assert_eq!(empty, vec![("default".to_string(), 8)]);
+
+        let healthy = endpoints_with_default::<u8, _, _>(
+            || Ok(vec![("primary".to_string(), 1)]),
+            || panic!("must not use default when active outputs were enumerated"),
+        )
+        .unwrap();
+        assert_eq!(healthy, vec![("primary".to_string(), 1)]);
+    }
+
+    #[test]
+    fn dynamic_startup_propagates_legacy_probe_failure_with_empty_sessions() {
+        let code = 0x80004001u32 as i32;
+        let result = DynamicCapture::new_with_startup(
+            Vec::new(),
+            Vec::new(),
+            || Err(legacy_error(code)),
+            || panic!("endpoint enumeration must not run after a failed legacy probe"),
+        );
+        let err = result
+            .err()
+            .expect("legacy Windows must fail dynamic startup when sessions are empty");
+        assert!(
+            is_legacy_error(&err),
+            "dynamic startup must propagate the legacy loopback error: {err:#}"
         );
     }
 }
