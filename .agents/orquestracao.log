@@ -151,3 +151,6 @@
 2026-12-20 | 2.1 correção R1 (5 achados) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_962fd803bd6f | agy
 2026-12-20 | revisão 2.1 R2: 3 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_1cd99e83a837 | agy
 2026-12-20 | 2.1 correção final R2 (3 achados) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_1c496d114677 | agy
+2026-12-20 | 6.1 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_4276fbe7f5b2 | agy
+2026-12-20 | R2-watch-stats | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_9cea3f30dbe4 | agy
+2026-12-20 | R2-settings-share-mod | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_71e5a01ff6d1 | agy

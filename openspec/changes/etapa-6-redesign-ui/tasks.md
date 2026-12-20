@@ -29,7 +29,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 6. Áudio de aplicativos · feature 4.1
 
-- [ ] 6.1 [worker] ALVOS — `src/app/settings.rs`, `src/app/share.rs`. DEPENDE DE — 5.1, 7.1. Integrar a seção da 3.3 e os apps ativos, resumo e alerta da 1.2 no layout final. Conferir mesmas regras e valores da feature 4.1 nas duas superfícies e alteração a quente. Aplicar o layout sobre os controles entregues pelo change de áudio, nos pontos já redesenhados pela 5.1 e 7.1. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [x] 6.1 [worker] ALVOS — `src/app/settings.rs`, `src/app/share.rs`. DEPENDE DE — 5.1, 7.1. Integrar a seção da 3.3 e os apps ativos, resumo e alerta da 1.2 no layout final. Conferir mesmas regras e valores da feature 4.1 nas duas superfícies e alteração a quente. Aplicar o layout sobre os controles entregues pelo change de áudio, nos pontos já redesenhados pela 5.1 e 7.1. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 
 ## 7. Webcam · 1.2/1.3 e 2.3
 
