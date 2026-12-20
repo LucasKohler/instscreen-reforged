@@ -113,3 +113,8 @@
 2026-12-20 | 1.2 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_2d02a4033249 | agy
 2026-12-20 | revisão 1.1+1.2 R1: 6 achados, 5 corrigidos, 1 justificado | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_2b1d7ab4a13a | agy
 2026-12-20 | revisão 1.1+1.2 R2: 6 achados, 0 corrigidos, 1 justificado | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_7f34b503e3c1 | agy
+2026-12-20 | 1.4 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_e83b90cb1670 | agy
+2026-12-20 | 1.3 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_83f13ef8295c | agy
+2026-12-20 | 1.4 | revisão | ok (CI PR #20 verde) | - | 1 | codex ctx_b67abc249776 | agy
+2026-12-20 | 1.3 | revisão | ok (CI PR #21 verde) | - | 1 | codex ctx_53ee08801c4f | agy
+2026-12-20 | 1.4 | revisão | ok (CI PR #20 verde R2) | - | 2 | codex ctx_fd0505b24faf | agy
