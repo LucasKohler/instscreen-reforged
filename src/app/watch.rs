@@ -766,12 +766,20 @@ fn paint_focus_hint(ui: &egui::Ui, main: Rect) {
     );
 }
 
-/// True only when the focused track is the screen and the decoded picture
-/// already confirms the final low layer (height <= 360 and cadence <= 30
-/// fps). Prior 720p30/1080p60 stats cannot confirm 3.2: while the low
-/// keyframe has not arrived the stats still describe the old layer.
-fn focused_screen_reduction_confirmed(kind: TrackKind, st: &crate::viewer::WatchStats) -> bool {
+/// True only when the focused track is the screen and the decoded AU was
+/// actually delivered/proven in the low layer (height <= 360 and cadence
+/// <= 30 fps). Resolution/FPS alone cannot prove the switch: an overloaded
+/// PC can decode a 360p high layer at 27 fps. Prior high-layer stats cannot
+/// confirm 3.2: while the low keyframe has not arrived the stats still
+/// describe the old layer.
+fn focused_screen_reduction_confirmed(
+    kind: TrackKind,
+    st: &crate::viewer::WatchStats,
+    delivered_layer: Option<crate::media::encoder::Layer>,
+) -> bool {
+    use crate::media::encoder::Layer;
     kind == TrackKind::Screen
+        && delivered_layer == Some(Layer::Low)
         && st.w > 0
         && st.h > 0
         && st.h <= 360
@@ -3170,7 +3178,8 @@ impl App {
         let confirmed_screen_reduction = self.focused().is_some_and(|s| {
             let kind = s.focus_kind;
             let st = s.watch.track(kind).stats.lock().unwrap().clone();
-            focused_screen_reduction_confirmed(kind, &st)
+            let delivered_layer = s.watch.delivered_layer(kind);
+            focused_screen_reduction_confirmed(kind, &st, delivered_layer)
         });
         if self.decode_budget.modo_leve_step() == ModoLeveStep::FocusReduced
             && !self.decode_budget.manual_override_active()
@@ -6262,6 +6271,9 @@ mod tests {
             2500,
             Some(42),
         );
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, crate::media::encoder::Layer::Low);
         let joined = render(&mut app, &ctx);
         assert!(joined.contains("MODO LEVE ATIVADO"), "{joined}");
         assert!(
@@ -6330,6 +6342,9 @@ mod tests {
         );
 
         app.watches[0].focus_kind = TrackKind::Screen;
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, crate::media::encoder::Layer::Low);
         // 720p30 ainda não é a baixa 360p30 final: não pode confirmar 3.2.
         seed_stats(
             &app.watches[0].watch,
@@ -6402,6 +6417,9 @@ mod tests {
             2500,
             Some(42),
         );
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, crate::media::encoder::Layer::Low);
         let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
             app.last_move = Instant::now();
             app.watch_assistindo(ui);
@@ -6578,5 +6596,189 @@ mod tests {
             "rejeição SDP explica a causa: {rejected}"
         );
         assert_ne!(timeout, rejected, "3.1 não pode achatar as duas causas");
+    }
+
+    #[test]
+    fn modo_leve_card_32_uses_delivered_low_layer_not_stats_heuristic() {
+        use crate::media::encoder::Layer;
+        use crate::stats::ModoLeveStep;
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        let budget = app.decode_budget.clone();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w-teste:");
+        budget.set_focus_key(Some("w-teste:tela".to_string()));
+        let costs = hot_room_costs("w-teste:");
+        for _ in 0..3 {
+            budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+        }
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
+        // Fonte de 360p que ainda está decodificando a camada alta a 27 fps
+        // num PC sobrecarregado: só a estatística não prova a camada baixa.
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            27.0,
+            2500,
+            Some(42),
+        );
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, Layer::High);
+        let ctx = fresh_ctx();
+        let render = |app: &mut App, ctx: &eframe::egui::Context| {
+            let out = run_ui(ctx, vec![], |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            });
+            rendered_texts(&out).join("\n")
+        };
+        let high = render(&mut app, &ctx);
+        assert!(
+            !high.contains("MODO LEVE ATIVADO"),
+            "camada alta entregue não pode confirmar a troca para 360p30: {high}"
+        );
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, Layer::Low);
+        let low = render(&mut app, &ctx);
+        assert!(
+            low.contains("MODO LEVE ATIVADO"),
+            "camada baixa realmente entregue confirma o card 3.2: {low}"
+        );
+        assert!(low.contains("caímos para 360p30"), "{low}");
+    }
+
+    #[test]
+    fn live_discovered_secondary_timeout_reaches_31_with_signal_timeout_code() {
+        use crate::relay::RoomDecision;
+        use crate::viewer::{
+            AttemptMeta, End, InternetRecovery, InternetRetryState, Link, OriginTarget, end_phase,
+            presence_decision_for_attempt, recover_internet_attempt_with_decision,
+        };
+        let target = Some(OriginTarget {
+            identity: "tx-secundario".into(),
+            owner: false,
+        });
+        let res: Result<(), (End, bool)> =
+            Err((End::SignalTimeout("sem resposta do host".into()), false));
+        // Joiner direto não assina presença do dono: o gate fica no estado
+        // bruto Waiting, sem evidência própria; a tentativa publicou a oferta.
+        let decision =
+            presence_decision_for_attempt(&target, &res, Some(RoomDecision::Waiting), false);
+        assert_eq!(
+            decision,
+            Some(RoomDecision::Attempt),
+            "timeout tipado de transmissor secundário ao vivo não pode voltar ao loop pré-SDP"
+        );
+        let mut connection = crate::conexao::Connection::new();
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt_with_decision(
+            &mut connection,
+            res,
+            AttemptMeta::default(),
+            decision,
+            &mut state,
+            Instant::now(),
+        );
+        let InternetRecovery::Terminal(end) = recovery else {
+            panic!("expected terminal 3.1 error, got {recovery:?}");
+        };
+        assert!(matches!(end, End::SignalTimeout(_)), "{end:?}");
+        let phase = end_phase(
+            end,
+            &Link::Internet {
+                room: "sala".into(),
+                token: "t".into(),
+            },
+        );
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-secundario#t=TokenSecundario123",
+            phase,
+        );
+        stream.watch.test_before_sdp();
+        app.watches.push(stream);
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Erro);
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let rendered = rendered_texts(&out).join("\n");
+        assert!(
+            rendered.contains("CÓDIGO: SIGNAL-TIMEOUT"),
+            "3.1 preserves the typed transmitter timeout: {rendered}"
+        );
+        assert!(
+            rendered.to_lowercase().contains("tempo limite"),
+            "3.1 explains the transmitter response timeout: {rendered}"
+        );
+    }
+
+    #[test]
+    fn broker_suback_timeout_is_not_reported_as_transmitter_signal_timeout() {
+        use crate::relay::RoomDecision;
+        use crate::viewer::{
+            AttemptMeta, End, InternetRecovery, InternetRetryState, Link, end_phase,
+            recover_internet_attempt_with_decision,
+        };
+        let mut connection = crate::conexao::Connection::new();
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt_with_decision(
+            &mut connection,
+            Err((
+                End::Signal("tempo esgotado aguardando SUBACK".into()),
+                false,
+            )),
+            AttemptMeta::default(),
+            Some(RoomDecision::Attempt),
+            &mut state,
+            Instant::now(),
+        );
+        let InternetRecovery::Terminal(end) = recovery else {
+            panic!("expected terminal 3.1 error, got {recovery:?}");
+        };
+        let phase = end_phase(
+            end,
+            &Link::Internet {
+                room: "sala".into(),
+                token: "t".into(),
+            },
+        );
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-broker#t=TokenBroker123",
+            phase,
+        );
+        stream.watch.test_before_sdp();
+        app.watches.push(stream);
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Erro);
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let rendered = rendered_texts(&out).join("\n");
+        assert!(
+            !rendered.contains("SIGNAL-TIMEOUT"),
+            "broker SUBACK timeout must not blame the transmitter: {rendered}"
+        );
+        assert!(
+            rendered.contains("serviço de sinalização"),
+            "3.1 explains that the signaling service did not respond: {rendered}"
+        );
+        assert!(
+            rendered.contains("SUBACK"),
+            "the real broker timeout detail is preserved: {rendered}"
+        );
+        assert!(
+            rendered.to_lowercase().contains("tentar de novo"),
+            "3.1 still offers manual retry: {rendered}"
+        );
     }
 }

@@ -1472,6 +1472,19 @@ impl Watch {
     /// the sender-proven layer when evidence pairs with a decoded AU,
     /// otherwise the visual/budget effective ask. Consumed by the
     /// 2.5 HUD and 2.6 quality panel; never a hardcoded label.
+    /// The layer of the newest decoded AU the sender has proven for
+    /// `kind` (budget evidence paired with that AU's decode snapshot),
+    /// or `None` while no decoded AU carries sender proof. This is the
+    /// actual delivered/decoded layer indicator, never derived from
+    /// resolution/fps.
+    pub fn delivered_layer(&self, kind: TrackKind) -> Option<crate::media::encoder::Layer> {
+        self.focus_state
+            .lock()
+            .unwrap()
+            .proven_snapshot_of(kind)
+            .map(|p| p.layer)
+    }
+
     pub fn effective_layer(&self, kind: TrackKind) -> Option<crate::media::encoder::Layer> {
         let fs = self.focus_state.lock().unwrap();
         fs.proven_snapshot_of(kind)
@@ -2046,6 +2059,26 @@ fn filtered_presence_decision(
     }
 }
 
+/// Presence classification of one finished attempt. A non-owner target is a
+/// joiner transmitter discovered live by the room; its direct offer route has
+/// no owner-presence subscription, so the shared gate stays at its raw default
+/// (`Waiting`, no evidence of its own). A typed host-response timeout after
+/// that offer was published is known-live signaling failure, not absence and
+/// not an empty pre-SDP room retry.
+pub(crate) fn presence_decision_for_attempt(
+    target: &Option<OriginTarget>,
+    res: &std::result::Result<(), (End, bool)>,
+    raw_decision: Option<RoomDecision>,
+    absence_eligible: bool,
+) -> Option<RoomDecision> {
+    if let Some(decision) = filtered_presence_decision(raw_decision, absence_eligible) {
+        return Some(decision);
+    }
+    let live_secondary_timeout =
+        target.as_ref().is_some_and(|t| !t.owner) && matches!(res, Err((End::SignalTimeout(_), _)));
+    live_secondary_timeout.then_some(RoomDecision::Attempt)
+}
+
 /// Feeds a real Internet session result to the pure connection module.
 ///
 /// Only a real ICE failure/timeout after authenticated SDP becomes an ICE
@@ -2516,9 +2549,12 @@ fn signal_cause_from_detail(detail: &str) -> Option<SignalCause> {
         || lower.contains("oferta invalida")
     {
         Some(SignalCause::SdpRejected)
-    } else if lower.contains("sem resposta do host") || lower.contains("tempo esgotado") {
+    } else if lower.contains("sem resposta do host") {
         Some(SignalCause::HostTimeout)
     } else {
+        // A generic timeout such as "tempo esgotado aguardando SUBACK" is
+        // the broker failing before the offer was published, not the
+        // transmitter failing to answer it.
         None
     }
 }
@@ -2531,11 +2567,7 @@ pub(crate) fn signal_failure_code_for_text(text: &str) -> Option<&'static str> {
         || lower.contains("oferta invalida")
     {
         Some(SDP_REJECTED_CODE)
-    } else if text.contains(SIGNAL_TIMEOUT_DESCRIPTION)
-        || lower.contains("sem resposta do host")
-        || lower.contains("tempo esgotado")
-        || lower.contains("tempo limite")
-    {
+    } else if text.contains(SIGNAL_TIMEOUT_DESCRIPTION) || lower.contains("sem resposta do host") {
         Some(SIGNAL_TIMEOUT_CODE)
     } else {
         None
@@ -2824,13 +2856,12 @@ fn session(
 ) {
     let gate_for_decision = gate.clone();
     let (res, absence_eligible) = session_inner(ctx, link, name, brokers, gate);
-    let decision = gate_for_decision.and_then(|g| {
-        let decision = g
-            .lock()
+    let raw_decision = gate_for_decision.map(|g| {
+        g.lock()
             .unwrap()
-            .decision(crate::platform::clock::now_secs());
-        filtered_presence_decision(Some(decision), absence_eligible)
+            .decision(crate::platform::clock::now_secs())
     });
+    let decision = presence_decision_for_attempt(&ctx.target, &res, raw_decision, absence_eligible);
     (res, decision)
 }
 
@@ -3253,6 +3284,51 @@ fn video_watchdog_expired(
         && idle_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
 }
 
+/// True when this watch has at least one present track and every present track
+/// is currently paused by the decode budget: no media is expected, so the
+/// video stall watchdog must not interpret the intentional pause as loss.
+fn stream_paused_by_budget(tracks: &[TrackHandle; 2]) -> bool {
+    let mut any_present = false;
+    for track in tracks {
+        if track.present() {
+            any_present = true;
+            if !track.paused() {
+                return false;
+            }
+        }
+    }
+    any_present
+}
+
+/// Advances the watchdog's pause state for one loop turn. While all present
+/// tracks are budget-paused, and on the turn they resume, the idle clock is
+/// refreshed so the pause duration is not counted as stall and the resume
+/// gets a fresh 10 s grace window.
+fn budget_pause_watchdog_step(
+    tracks: &[TrackHandle; 2],
+    last_frame_at: &Arc<Mutex<Option<Instant>>>,
+    was_paused: &mut bool,
+    now: Instant,
+) -> bool {
+    let paused = stream_paused_by_budget(tracks);
+    if paused || *was_paused {
+        *last_frame_at.lock().unwrap() = Some(now);
+    }
+    *was_paused = paused;
+    paused
+}
+
+fn video_watchdog_expired_with_pause(
+    internet: bool,
+    connected: bool,
+    ice_disconnected: bool,
+    idle_since: Option<Instant>,
+    now: Instant,
+    budget_paused: bool,
+) -> bool {
+    !budget_paused && video_watchdog_expired(internet, connected, ice_disconnected, idle_since, now)
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn run(
     ctx: &Ctx,
@@ -3301,6 +3377,7 @@ fn run(
     let frame_delivered_flag = ctx.attempt_first_frame.clone();
     // Last frame handed to the slot this attempt (stall watchdog below).
     let last_frame_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let mut watchdog_was_paused = false;
     let mut pressure_open = false;
     let audio = Playback::start(ctx.volume.clone(), crate::playback::STREAM)
         .map_err(|e| eprintln!("[watch] sem áudio: {e:#}"))
@@ -3675,6 +3752,8 @@ fn run(
             ));
         };
         let now = Instant::now();
+        let watchdog_paused =
+            budget_pause_watchdog_step(&ctx.tracks, &last_frame_at, &mut watchdog_was_paused, now);
         if ice_disconnect_expired(disconnected_at, now) {
             break Err((
                 attempt_end(
@@ -3704,12 +3783,13 @@ fn run(
         // While ICE reported Disconnected its 4 s reconnection grace owns the
         // outcome: the video watchdog must not cut that grace short.
         let idle_since = (*last_frame_at.lock().unwrap()).or(connected_at);
-        if video_watchdog_expired(
+        if video_watchdog_expired_with_pause(
             internet,
             connected,
             disconnected_at.is_some(),
             idle_since,
             now,
+            watchdog_paused,
         ) {
             break Err((
                 attempt_end(
@@ -8940,6 +9020,232 @@ mod tests {
             budget.modo_leve_step(),
             ModoLeveStep::ThumbnailsWebcamsPaused
         );
+    }
+
+    #[test]
+    fn interleaved_focus_publish_after_webcam_pause_ignores_stale_webcam_cost() {
+        use crate::media::encoder::Layer;
+        use crate::stats::{DecodeLevel, ModoLeveStep, SharedDecodeBudget, TrackCost};
+        use std::sync::Arc;
+        let budget = Arc::new(SharedDecodeBudget::new(500.0));
+        budget.enable_modo_leve_ladder();
+        let focus = Watch::test_watch("w1:", budget.clone());
+        let thumb = Watch::test_watch("w2:", budget.clone());
+        focus.test_set_track_present(TrackKind::Screen, true);
+        thumb.test_set_track_present(TrackKind::Webcam, true);
+        let s1 = budget.begin_owner_session("w1:");
+        let s2 = budget.begin_owner_session("w2:");
+        focus.focus_track(TrackKind::Screen);
+        {
+            let mut st = focus.track(TrackKind::Screen).stats.lock().unwrap();
+            st.decode_latest = Some(Duration::from_millis(400) / 60);
+            st.decode_latest_seq = 1;
+            st.fps = 60.0;
+        }
+        {
+            let mut st = thumb.track(TrackKind::Webcam).stats.lock().unwrap();
+            st.decode_latest = Some(Duration::from_millis(150) / 30);
+            st.decode_latest_seq = 1;
+            st.fps = 30.0;
+        }
+        let cost = |key: &str, watch: &Watch, kind: TrackKind| {
+            let st = watch.track(kind).stats.lock().unwrap().clone();
+            TrackCost {
+                key: key.into(),
+                is_focus: false,
+                decode_ms: published_decode_ms(None, st.decode_latest, st.decode_latest_seq),
+                fps: st.fps as f64,
+                proven: None,
+            }
+        };
+        let first = budget.publish_at(
+            "w1:",
+            s1,
+            vec![cost("w1:tela", &focus, TrackKind::Screen)],
+            Instant::now(),
+        );
+        assert_eq!(first.level, DecodeLevel::Normal);
+        let down = budget.publish_at(
+            "w2:",
+            s2,
+            vec![cost("w2:webcam", &thumb, TrackKind::Webcam)],
+            Instant::now(),
+        );
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        assert!(!down.reduce_focus);
+        let paused_plan = budget.publish_at(
+            "w2:",
+            s2,
+            vec![cost("w2:webcam", &thumb, TrackKind::Webcam)],
+            Instant::now(),
+        );
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::ThumbnailsWebcamsPaused
+        );
+        assert_eq!(paused_plan.paused_keys, vec!["w2:webcam"]);
+        assert!(apply_budget_plan(
+            &budget,
+            "w2:",
+            s2,
+            &paused_plan,
+            &thumb.tracks,
+            &thumb.focus_state,
+        ));
+        assert!(thumb.track(TrackKind::Webcam).paused());
+        // Foco publica logo depois, antes de a webcam pausada publicar fps 0.
+        let interleaved = budget.publish_at(
+            "w1:",
+            s1,
+            vec![cost("w1:tela", &focus, TrackKind::Screen)],
+            Instant::now(),
+        );
+        assert!(
+            (interleaved.total_ms_per_sec - 400.0).abs() < 0.001,
+            "a webcam pausada não pode seguir cobrando 150 ms/s: {}",
+            interleaved.total_ms_per_sec
+        );
+        assert_eq!(interleaved.level, DecodeLevel::ThumbnailsPaused);
+        assert!(
+            !interleaved.reduce_focus,
+            "foco não pode ser reduzido pela webcam já pausada: {interleaved:?}"
+        );
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::ThumbnailsWebcamsPaused
+        );
+        assert!(apply_budget_plan(
+            &budget,
+            "w1:",
+            s1,
+            &interleaved,
+            &focus.tracks,
+            &focus.focus_state,
+        ));
+        assert_eq!(
+            focus.effective_layer(TrackKind::Screen),
+            Some(Layer::High),
+            "o foco continua na camada alta"
+        );
+    }
+
+    #[test]
+    fn lan_watchdog_does_not_end_stalled_while_modo_leve_pauses_webcam() {
+        use crate::stats::{ModoLeveStep, SharedDecodeBudget, TrackCost};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Relaxed;
+        let budget = Arc::new(SharedDecodeBudget::new(500.0));
+        budget.enable_modo_leve_ladder();
+        let focus = Watch::test_watch("w1:", budget.clone());
+        let thumb = Watch::test_watch("w2:", budget.clone());
+        focus.test_set_track_present(TrackKind::Screen, true);
+        // Secundário só-webcam: a tela nunca aparece; a webcam é a única track presente.
+        thumb.test_set_track_present(TrackKind::Webcam, true);
+        assert!(!thumb.track_present(TrackKind::Screen));
+        let s1 = budget.begin_owner_session("w1:");
+        let s2 = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w1:tela".into()));
+        {
+            let mut st = focus.track(TrackKind::Screen).stats.lock().unwrap();
+            st.decode_latest = Some(Duration::from_millis(400) / 60);
+            st.decode_latest_seq = 1;
+            st.fps = 60.0;
+        }
+        {
+            let mut st = thumb.track(TrackKind::Webcam).stats.lock().unwrap();
+            st.decode_latest = Some(Duration::from_millis(150) / 30);
+            st.decode_latest_seq = 1;
+            st.fps = 30.0;
+        }
+        let cost = |key: &str, watch: &Watch, kind: TrackKind| {
+            let st = watch.track(kind).stats.lock().unwrap().clone();
+            TrackCost {
+                key: key.into(),
+                is_focus: false,
+                decode_ms: published_decode_ms(None, st.decode_latest, st.decode_latest_seq),
+                fps: st.fps as f64,
+                proven: None,
+            }
+        };
+        let first = budget.publish_at(
+            "w1:",
+            s1,
+            vec![cost("w1:tela", &focus, TrackKind::Screen)],
+            Instant::now(),
+        );
+        assert_eq!(first.level, crate::stats::DecodeLevel::Normal);
+        budget.publish_at(
+            "w2:",
+            s2,
+            vec![cost("w2:webcam", &thumb, TrackKind::Webcam)],
+            Instant::now(),
+        );
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        let paused_plan = budget.publish_at(
+            "w2:",
+            s2,
+            vec![cost("w2:webcam", &thumb, TrackKind::Webcam)],
+            Instant::now(),
+        );
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::ThumbnailsWebcamsPaused
+        );
+        assert_eq!(paused_plan.paused_keys, vec!["w2:webcam"]);
+        assert!(apply_budget_plan(
+            &budget,
+            "w2:",
+            s2,
+            &paused_plan,
+            &thumb.tracks,
+            &thumb.focus_state,
+        ));
+        assert!(thumb.track(TrackKind::Webcam).paused());
+
+        let t0 = Instant::now();
+        let last_frame_at = Arc::new(Mutex::new(Some(t0)));
+        let mut was_paused = false;
+        let during = t0 + Duration::from_secs(11);
+        let paused_now =
+            budget_pause_watchdog_step(&thumb.tracks, &last_frame_at, &mut was_paused, during);
+        assert!(paused_now, "webcam-only secondary is intentionally paused");
+        let idle = (*last_frame_at.lock().unwrap()).or(Some(t0));
+        assert!(
+            !video_watchdog_expired_with_pause(false, true, false, idle, during, paused_now),
+            "LAN estável com webcam pausada pelo Modo Leve não pode virar End::Stalled"
+        );
+
+        // Retomada: o temporizador reinicia no instante da retomada.
+        thumb.track(TrackKind::Webcam).paused.store(false, Relaxed);
+        let resumed_at = during + Duration::from_secs(1);
+        let paused_now =
+            budget_pause_watchdog_step(&thumb.tracks, &last_frame_at, &mut was_paused, resumed_at);
+        assert!(!paused_now);
+        let resumed_idle = (*last_frame_at.lock().unwrap()).unwrap();
+        assert_eq!(
+            resumed_idle, resumed_at,
+            "retomar zera o relógio do watchdog no instante da retomada"
+        );
+        assert!(!video_watchdog_expired_with_pause(
+            false,
+            true,
+            false,
+            Some(resumed_idle),
+            resumed_at + Duration::from_secs(9),
+            paused_now,
+        ));
+        assert!(video_watchdog_expired_with_pause(
+            false,
+            true,
+            false,
+            Some(resumed_idle),
+            resumed_at + Duration::from_secs(11),
+            paused_now,
+        ));
+        assert!(matches!(
+            attempt_end(false, true, RunFailure::VideoStall, false, false),
+            End::Stalled
+        ));
     }
 
     #[test]

@@ -2152,13 +2152,24 @@ impl SharedDecodeBudget {
     where
         F: FnOnce(),
     {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state.sessions.get(owner) != Some(&session)
             || state.plan_seq != plan.plan_seq
             || state.focus_epoch != plan.focus_epoch
             || state.focus_key != plan.focus_key
         {
             return false;
+        }
+        // Applying the pause immediately zeroes the paused entries' billed
+        // cost so an interleaved publish from another origin (the focused
+        // watch publishing before the paused track reports fps 0) no longer
+        // sums stale paused webcam cost against the budget.
+        if state.tracker.modo_leve {
+            for key in &plan.paused_keys {
+                if let Some(entry) = state.entries.get_mut(key) {
+                    entry.fps = 0.0;
+                }
+            }
         }
         apply();
         true
