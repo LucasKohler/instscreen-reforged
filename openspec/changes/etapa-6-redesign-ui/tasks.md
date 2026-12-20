@@ -25,7 +25,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 5. Configurações · 3.3
 
-- [ ] 5.1 [worker] ALVOS — `src/app/settings.rs`, `src/config.rs`, `src/session.rs`. DEPENDE DE — 1.1, 2.1. Conectar nome, qualidade, áudio do PC, abertura com o Windows (ocultar no Linux), cópia e troca de link. Verificar feedback de autosave e que cancelar mantém o link enquanto confirmar o invalida. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [x] 5.1 [worker] ALVOS — `src/app/settings.rs`, `src/config.rs`, `src/session.rs`. DEPENDE DE — 1.1, 2.1. Conectar nome, qualidade, áudio do PC, abertura com o Windows (ocultar no Linux), cópia e troca de link. Verificar feedback de autosave e que cancelar mantém o link enquanto confirmar o invalida. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 
 ## 6. Áudio de aplicativos · feature 4.1
 
