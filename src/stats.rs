@@ -823,7 +823,7 @@ impl FocusLatencyTracker {
 /// budget; over budget, degradation walks down a fixed ladder —
 /// thumbnails lose frames / pause FIRST, and only when the focused
 /// track alone still busts the budget does the focus itself drop
-/// (the sender's low layer, 720p30 for a screen share, requested as
+/// (the sender's low layer, 360p30 for a screen share, requested as
 /// the last resort). Recovery walks back up one rung at a time and
 /// only after consecutive evaluations comfortably under the budget,
 /// so a borderline load cannot flap pause/resume every second.
@@ -838,7 +838,7 @@ pub(crate) enum DecodeLevel {
 /// Degradation ladder of the summed decode budget (etapa 6, 9.1 / 3.2):
 /// 1. existing low layer of screen thumbnails goes to 360p30;
 /// 2. thumbnail webcams are paused;
-/// 3. last resort: the focused track drops to 720p30 (3.2 card).
+/// 3. last resort: the focused track drops to its low layer (360p30; 3.2 card).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ModoLeveStep {
     #[default]
@@ -926,7 +926,7 @@ pub(crate) struct DecodePlan {
     /// being shed). The focused track is never in this list.
     pub paused_keys: Vec<String>,
     /// True only at [`DecodeLevel::FocusReduced`]: ask the sender
-    /// for the focus track's low layer (720p30 screen / 360p30
+    /// for the focus track's low layer (360p30 screen / 360p30
     /// webcam) as the last resort.
     pub reduce_focus: bool,
     /// Measured total (latest cost per track at its retained fps).
@@ -1094,7 +1094,7 @@ impl DecodeBudgetTracker {
     }
 
     /// Tracker already on the 9.1 ladder: screen thumbnails 360p30,
-    /// then thumbnail webcams paused, then focused track 720p30.
+    /// then thumbnail webcams paused, then focused track's low layer.
     #[cfg(test)]
     pub(crate) fn new_modo_leve(budget_ms_per_sec: f64) -> Self {
         let mut tracker = Self::new(budget_ms_per_sec);
@@ -1137,7 +1137,11 @@ impl DecodeBudgetTracker {
 
     /// Back to a fresh tracker: no degradation level retained and no
     /// recovery credit carried (the shared-budget reset when the
-    /// last contributing watch leaves the room view).
+    /// last contributing watch leaves the room view). `manual_override`
+    /// is PRESERVED: leaving Assistir calls `clear_manual_override`
+    /// explicitly before the last watch retires, while a reset caused
+    /// by replacing/reconnecting the last owner must not end the
+    /// user's manual choice.
     pub(crate) fn reset(&mut self) {
         self.level = DecodeLevel::Normal;
         self.recovery_streak = 0;
@@ -1146,7 +1150,6 @@ impl DecodeBudgetTracker {
         self.bound_focus_known = false;
         self.modo_leve_step = ModoLeveStep::Normal;
         self.last_rise_at = None;
-        self.manual_override = false;
     }
 
     /// Binds the tracker to an explicitly swapped visual focus:
@@ -1294,7 +1297,7 @@ impl DecodeBudgetTracker {
     /// Plan for the 9.1 ladder: step 1 keeps every thumbnail decoding
     /// (screen thumbnails' existing low layer is the 360p30 reduction),
     /// step 2 pauses only thumbnail webcams, step 3 additionally lowers
-    /// the focused track to its low (720p30 screen) layer.
+    /// the focused track to its low (360p30 screen) layer.
     fn plan_modo_leve(&self, tracks: &[TrackCost], total: f64, step: ModoLeveStep) -> DecodePlan {
         let paused_keys = match step {
             ModoLeveStep::Normal | ModoLeveStep::Thumbnails360 => Vec::new(),
@@ -1945,7 +1948,10 @@ impl DecodeBudgetTracker {
 /// would impose if resumed from zeroing the room total and
 /// manufacturing recovery credit -- under the same load the
 /// level then stays put (no pause/resume flap), and recovery
-/// still steps up when the measured costs genuinely fall.
+/// still steps up when the measured costs genuinely fall. On the
+/// 9.1 modo_leve ladder paused thumbnail webcams are instead left
+/// at `fps = 0`, so their retained cost never counts toward the
+/// active sum that decides the focus reduction.
 ///
 /// The same anti-fabrication applies to a reduced focus (R2):
 /// the tracker records a per-focus prospective reference at
@@ -2046,7 +2052,7 @@ impl SharedDecodeBudget {
     }
 
     /// Turns on the 9.1 summed-budget ladder (screen thumbnails 360p30,
-    /// thumbnail webcams paused, focused track 720p30) for this room
+    /// thumbnail webcams paused, focused track's low layer) for this room
     /// viewing session. Idempotent so every watch sync can call it.
     pub(crate) fn enable_modo_leve_ladder(&self) {
         self.state.lock().unwrap().tracker.enable_modo_leve();
@@ -2218,13 +2224,16 @@ impl SharedDecodeBudget {
                 state
                     .last_fps
                     .insert(track.key.clone(), RetainedFps::of(&track));
-            } else if prev_paused.iter().any(|k| k == &track.key) {
-                // Paused last pass: this track decoded nothing, so
-                // fps 0 is the pause talking, not a load drop.
-                // Bill it at a comparable fps only (see type
-                // docs): its proven snapshot's own fps first,
-                // else the retained fps recorded under the same
-                // proven layer/session.
+            } else if prev_paused.iter().any(|k| k == &track.key) && !state.tracker.modo_leve {
+                // Paused last pass (legacy ladder): this track decoded
+                // nothing, so fps 0 is the pause talking, not a load
+                // drop. Bill it at a comparable fps only (see type
+                // docs): its proven snapshot's own fps first, else the
+                // retained fps recorded under the same proven
+                // layer/session. On the 9.1 ladder paused webcams are
+                // deliberately left at fps 0 so the active sum is what
+                // decides whether the budget still busts and forces the
+                // focus reduction.
                 if let Some(p) = &track.proven
                     && p.fps > 0.0
                 {
@@ -3034,8 +3043,133 @@ mod tests {
         let third = b.evaluate(&hot);
         assert_eq!(b.modo_leve_step(), ModoLeveStep::FocusReduced);
         assert_eq!(third.level, DecodeLevel::FocusReduced);
-        assert!(third.reduce_focus, "degrau 3 baixa o foco para 720p30");
+        assert!(
+            third.reduce_focus,
+            "degrau 3 baixa o foco para a baixa 360p30"
+        );
         assert_eq!(third.paused_keys, vec!["w2:webcam"]);
+    }
+
+    #[test]
+    fn modo_leve_thumbnails360_matches_real_360p30_screen_layer() {
+        use super::{DecodeLevel, ModoLeveStep};
+        use crate::media::encoder::Layer;
+        use crate::media::pipeline::Preset;
+        let p = Preset::ALL
+            .iter()
+            .map(|(_, p)| *p)
+            .find(|p| p.height == 1080 && p.fps == 60)
+            .expect("1080p60");
+        let low = p
+            .layer_plan(1920, 1080)
+            .into_iter()
+            .find(|s| s.layer == Layer::Low)
+            .expect("camada baixa de tela");
+        assert_eq!(
+            (low.width(), low.height(), low.fps()),
+            (640, 360, 30),
+            "o degrau Thumbnails360 tem de corresponder à baixa real"
+        );
+        let mut b = super::DecodeBudgetTracker::new_modo_leve(500.0);
+        let hot = vec![
+            cost("w1:tela", true, 4.0, 60.0),  // 240 cabe sozinho
+            cost("w2:tela", false, 5.0, 60.0), // 300 -> soma 540 > 500
+        ];
+        let first = b.evaluate(&hot);
+        assert_eq!(b.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        assert_eq!(first.level, DecodeLevel::ThumbnailsPaused);
+        assert!(
+            first.paused_keys.is_empty(),
+            "degrau 1 mantém a miniatura de tela decodificando na baixa 360p30"
+        );
+        assert!(!first.reduce_focus);
+        assert_eq!(ModoLeveStep::Thumbnails360.label(), "miniaturas em 360p30");
+    }
+
+    #[test]
+    fn modo_leve_paused_webcam_cost_does_not_force_focus_reduction() {
+        use super::{DecodeLevel, ModoLeveStep};
+        let t0 = Instant::now();
+        let budget = super::SharedDecodeBudget::default();
+        budget.enable_modo_leve_ladder();
+        let sa = budget.begin_owner_session("w1:");
+        let sb = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        // 400 ms/s nas telas + 150 ms/s na webcam secundária = 550 > 500.
+        budget.publish_at("w1:", sa, vec![room_cost("w1", "tela", true, 400.0)], t0);
+        let first = budget.publish_at("w2:", sb, vec![room_cost("w2", "webcam", false, 150.0)], t0);
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        assert!(!first.reduce_focus);
+        let second =
+            budget.publish_at("w2:", sb, vec![room_cost("w2", "webcam", false, 150.0)], t0);
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::ThumbnailsWebcamsPaused
+        );
+        assert_eq!(second.paused_keys, vec!["w2:webcam"]);
+
+        // Webcam pausada não decodifica e publica fps 0: o custo retido
+        // dela não pode entrar na soma que decide baixar o foco.
+        let paused = super::TrackCost {
+            key: "w2:webcam".to_string(),
+            is_focus: false,
+            decode_ms: 150.0 / 60.0,
+            fps: 0.0,
+            proven: None,
+        };
+        let third = budget.publish_at("w2:", sb, vec![paused], t0);
+        assert!(
+            (third.total_ms_per_sec - 400.0).abs() < 0.001,
+            "só a carga ativa (400 ms/s) conta: {}",
+            third.total_ms_per_sec
+        );
+        assert_eq!(third.level, DecodeLevel::ThumbnailsPaused);
+        assert!(!third.reduce_focus, "webcam pausada não derruba o foco");
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::ThumbnailsWebcamsPaused
+        );
+        assert_eq!(third.paused_keys, vec!["w2:webcam"]);
+    }
+
+    #[test]
+    fn modo_leve_manual_override_survives_last_owner_retire_until_cleared() {
+        use super::{DecodeLevel, ModoLeveStep};
+        let t0 = Instant::now();
+        let budget = super::SharedDecodeBudget::default();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w1:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        budget.engage_manual_override();
+        let hot = vec![room_cost("w1", "tela", true, 600.0)];
+        let under = budget.publish_at("w1:", session, hot.clone(), t0);
+        assert_eq!(under.level, DecodeLevel::Normal);
+        assert!(budget.manual_override_active());
+
+        // Aposentar o último owner esvazia entries/sessions e chama
+        // tracker.reset() via drop_owner_entries: o override precisa ficar.
+        budget.retire_owner("w1:");
+        assert_eq!(budget.entry_count(), 0);
+        assert!(
+            budget.manual_override_active(),
+            "reset do último owner não pode limpar manual_override"
+        );
+
+        // Nova sessão quente continua protegida pelo override ativo.
+        let next = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w2:tela".to_string()));
+        let hot2 = vec![room_cost("w2", "tela", true, 600.0)];
+        let still = budget.publish_at("w2:", next, hot2.clone(), t0);
+        assert_eq!(still.level, DecodeLevel::Normal);
+        assert!(!still.reduce_focus);
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Normal);
+
+        // Só clear_manual_override (ao sair de Assistir) encerra o override.
+        budget.clear_manual_override();
+        assert!(!budget.manual_override_active());
+        let back = budget.publish_at("w2:", next, hot2, t0);
+        assert_eq!(back.level, DecodeLevel::ThumbnailsPaused);
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
     }
 
     #[test]
@@ -3097,7 +3231,7 @@ mod tests {
     }
 
     #[test]
-    fn modo_leve_manual_override_suspends_automatic_and_ends_with_session() {
+    fn modo_leve_manual_override_suspends_automatic_until_cleared_on_leave() {
         use super::{DecodeLevel, ModoLeveStep};
         let t0 = Instant::now();
         let budget = super::SharedDecodeBudget::default();
@@ -3132,7 +3266,10 @@ mod tests {
         }
         assert_eq!(budget.modo_leve_step(), ModoLeveStep::Normal);
 
-        // Sair da sessão encerra o override: a próxima sessão volta a degradar.
+        // Sair de Assistir chama clear_manual_override antes de aposentar o
+        // último watch; aí sim a próxima sessão volta a degradar.
+        budget.clear_manual_override();
+        assert!(!budget.manual_override_active());
         budget.retire_owner("w1:");
         assert!(!budget.manual_override_active());
         let next = budget.begin_owner_session("w2:");
