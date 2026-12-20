@@ -35,6 +35,14 @@ pub struct AppConfig {
     pub webcam: Option<String>,
     pub audio: AudioChoice,
     pub preset: usize,
+    /// Settings 3.3 quality control: true = AUTO (each viewer gets what
+    /// their PC/connection can handle, capped at the 1080p60 plan), false =
+    /// the explicit `preset` (1080p60 or 720p30). Absent in older configs.
+    pub quality_auto: bool,
+    /// Windows: launch instScreen at login so the fixed room is online as
+    /// soon as the PC boots. The field is kept on Linux (where the control
+    /// is hidden) so a shared config stays portable. Absent in older configs.
+    pub open_with_windows: bool,
     /// 0 = unknown (BWE only).
     pub upload_mbps: f32,
     pub max_viewers: usize,
@@ -245,6 +253,8 @@ impl Default for AppConfig {
             webcam: None,
             audio: AudioChoice::Auto,
             preset: 2, // 1080p60
+            quality_auto: true,
+            open_with_windows: false,
             upload_mbps: 0.0,
             max_viewers: 5,
             brokers: crate::relay::DEFAULT_BROKERS
@@ -756,7 +766,7 @@ impl AppConfig {
         self.save_to(&p);
     }
 
-    fn save_to(&self, p: &std::path::Path) {
+    pub(crate) fn save_to(&self, p: &std::path::Path) {
         let _ = self.save_to_result(p);
     }
 
@@ -1148,6 +1158,28 @@ mod tests {
         let old = AppConfig::parse(r#"{"preset":1,"cursor":false}"#).unwrap();
         assert!(old.screencast_tokens.is_empty());
         assert!(old.screencast_window_token.is_none());
+    }
+
+    #[test]
+    fn settings_33_quality_and_windows_startup_roundtrip_with_old_defaults() {
+        let old = AppConfig::parse(r#"{"preset":1}"#).unwrap();
+        assert!(old.quality_auto);
+        assert!(!old.open_with_windows);
+
+        let c = AppConfig {
+            quality_auto: false,
+            preset: 0,
+            open_with_windows: true,
+            ..Default::default()
+        };
+        let dir = temp_config_dir("settings-33");
+        let p = dir.join("config.json");
+        c.save_to(&p);
+        let loaded = AppConfig::load_from(&p);
+        assert!(!loaded.quality_auto);
+        assert_eq!(loaded.preset, 0);
+        assert!(loaded.open_with_windows);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
