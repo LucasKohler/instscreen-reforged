@@ -118,3 +118,4 @@
 2026-12-20 | 1.4 | revisão | ok (CI PR #20 verde) | - | 1 | codex ctx_b67abc249776 | agy
 2026-12-20 | 1.3 | revisão | ok (CI PR #21 verde) | - | 1 | codex ctx_53ee08801c4f | agy
 2026-12-20 | 1.4 | revisão | ok (CI PR #20 verde R2) | - | 2 | codex ctx_fd0505b24faf | agy
+2026-12-20 | revisão 1.3 R2: 7 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_4f398c8ed442 | agy
