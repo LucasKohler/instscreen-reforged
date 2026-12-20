@@ -58,7 +58,7 @@ As telas 2.4–2.6 SHALL permitir foco, webcam ampliada, volume por transmissor 
 
 ### Requirement: Modo Leve
 
-A 3.2 SHALL aparecer apenas quando as reduções de miniaturas forem insuficientes e o foco cair para 720p30.
+A 3.2 SHALL aparecer apenas quando as reduções de miniaturas forem insuficientes e o foco cair para 360p30, com a decodificação da camada baixa 360p30 confirmada na tela em foco.
 
 #### Scenario: Sobrecarga em etapas
 

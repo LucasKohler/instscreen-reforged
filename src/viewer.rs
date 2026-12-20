@@ -999,6 +999,11 @@ fn apply_budget_plan(
                     tracks[idx].need_kf.store(true, Relaxed);
                 }
             }
+            if should_pause {
+                // Paused tracks decode nothing and publish fps 0 so the
+                // decode budget stops billing their stale positive rate.
+                tracks[idx].stats.lock().unwrap().fps = 0.0;
+            }
         }
         let mut focus_state = focus_state.lock().unwrap();
         if plan.level == crate::stats::DecodeLevel::FocusReduced {
@@ -1623,6 +1628,10 @@ pub(crate) enum End {
     /// A private stream: waiting for the streamer to let us in (we ask again).
     Wait(String),
     Signal(String),
+    /// Host did not answer the offer inside the relay response window.
+    SignalTimeout(String),
+    /// Host or local SDP parsing rejected the offer/answer.
+    SdpRejected(String),
     Ice {
         local_v6: bool,
         remote_v6: bool,
@@ -2079,32 +2088,34 @@ pub(crate) fn observe_internet_attempt_with_decision(
             observe_ice_failure(connection, local_v6, remote_v6, delivered, now)
         }
         Err((End::Ice { .. }, delivered)) => transient(connection, delivered),
-        Err((End::Signal(_), delivered)) => match decision {
-            // Discovery expired in the room without any transmitter indication:
-            // wait as no transmitter, never as an ICE timeout.
-            Some(RoomDecision::Waiting) => {
-                connection.observe(ConnectionEvent::NoTransmitter, now);
-                InternetAttemptOutcome::Wait {
-                    msg: "Aguardando quem transmite…".into(),
-                    delivered,
+        Err((End::Signal(_) | End::SignalTimeout(_) | End::SdpRejected(_), delivered)) => {
+            match decision {
+                // Discovery expired in the room without any transmitter indication:
+                // wait as no transmitter, never as an ICE timeout.
+                Some(RoomDecision::Waiting) => {
+                    connection.observe(ConnectionEvent::NoTransmitter, now);
+                    InternetAttemptOutcome::Wait {
+                        msg: "Aguardando quem transmite…".into(),
+                        delivered,
+                    }
+                }
+                // Retained Live hint (Attempt) or confirmed Live indicates a
+                // transmitter; a signaling failure before SDP is a pre-SDP issue,
+                // not absence and never an ICE failure. Preserve whether the
+                // origin was already present so recovery can surface a terminal
+                // 3.1 error instead of looping silently in 2.2 before any video.
+                Some(RoomDecision::Attempt | RoomDecision::Live) if !meta.sdp_authenticated => {
+                    connection.observe(ConnectionEvent::BeforeSdp, now);
+                    InternetAttemptOutcome::WaitBeforeSdp {
+                        delivered,
+                        live_present: true,
+                    }
+                }
+                Some(RoomDecision::Attempt | RoomDecision::Live) | None => {
+                    transient(connection, delivered)
                 }
             }
-            // Retained Live hint (Attempt) or confirmed Live indicates a
-            // transmitter; a signaling failure before SDP is a pre-SDP issue,
-            // not absence and never an ICE failure. Preserve whether the
-            // origin was already present so recovery can surface a terminal
-            // 3.1 error instead of looping silently in 2.2 before any video.
-            Some(RoomDecision::Attempt | RoomDecision::Live) if !meta.sdp_authenticated => {
-                connection.observe(ConnectionEvent::BeforeSdp, now);
-                InternetAttemptOutcome::WaitBeforeSdp {
-                    delivered,
-                    live_present: true,
-                }
-            }
-            Some(RoomDecision::Attempt | RoomDecision::Live) | None => {
-                transient(connection, delivered)
-            }
-        },
+        }
         // The session loop classifies the cause before returning: a video
         // stall with ICE connected, local/transport errors and legacy generic
         // drops are transient recoveries, not ICE timeouts.
@@ -2182,6 +2193,12 @@ pub(crate) fn recover_internet_attempt_with_decision(
     state: &mut InternetRetryState,
     now: Instant,
 ) -> InternetRecovery {
+    let signal_failure_end = match &res {
+        Err((End::Signal(detail), _)) => Some(End::Signal(detail.clone())),
+        Err((End::SignalTimeout(detail), _)) => Some(End::SignalTimeout(detail.clone())),
+        Err((End::SdpRejected(detail), _)) => Some(End::SdpRejected(detail.clone())),
+        _ => None,
+    };
     match observe_internet_attempt_with_decision(connection, res, meta, decision, now) {
         InternetAttemptOutcome::Stop => InternetRecovery::Stop,
         InternetAttemptOutcome::Terminal(end) => InternetRecovery::Terminal(end),
@@ -2228,10 +2245,12 @@ pub(crate) fn recover_internet_attempt_with_decision(
             } else if live_present {
                 // Origin already announced Live but initial signaling failed
                 // or expired before SDP: leave the silent 2.2 loop and reach
-                // 3.1 with its code line and TENTAR DE NOVO.
-                InternetRecovery::Terminal(End::Signal(
-                    "A sinalização falhou antes do SDP com a origem ao vivo.".into(),
-                ))
+                // 3.1 preserving the typed cause (host timeout vs SDP
+                // rejection), its description and code line, with TENTAR DE
+                // NOVO.
+                InternetRecovery::Terminal(signal_failure_end.unwrap_or_else(|| {
+                    End::Signal("A sinalização falhou antes do SDP com a origem ao vivo.".into())
+                }))
             } else {
                 InternetRecovery::Wait {
                     msg: "Aguardando quem transmite…".into(),
@@ -2477,6 +2496,69 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
     }
 }
 
+pub(crate) const SIGNAL_TIMEOUT_CODE: &str = "SIGNAL-TIMEOUT";
+pub(crate) const SDP_REJECTED_CODE: &str = "SDP-REJECTED";
+pub(crate) const SIGNAL_TIMEOUT_DESCRIPTION: &str =
+    "O PC de quem transmite não respondeu à oferta de conexão dentro do tempo limite.";
+pub(crate) const SDP_REJECTED_DESCRIPTION: &str =
+    "Quem transmite rejeitou a oferta de conexão (SDP inválido ou incompatível).";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignalCause {
+    HostTimeout,
+    SdpRejected,
+}
+
+fn signal_cause_from_detail(detail: &str) -> Option<SignalCause> {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("sdp")
+        || lower.contains("oferta inválida")
+        || lower.contains("oferta invalida")
+    {
+        Some(SignalCause::SdpRejected)
+    } else if lower.contains("sem resposta do host") || lower.contains("tempo esgotado") {
+        Some(SignalCause::HostTimeout)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn signal_failure_code_for_text(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if text.contains(SDP_REJECTED_DESCRIPTION)
+        || lower.contains("sdp")
+        || lower.contains("oferta inválida")
+        || lower.contains("oferta invalida")
+    {
+        Some(SDP_REJECTED_CODE)
+    } else if text.contains(SIGNAL_TIMEOUT_DESCRIPTION)
+        || lower.contains("sem resposta do host")
+        || lower.contains("tempo esgotado")
+        || lower.contains("tempo limite")
+    {
+        Some(SIGNAL_TIMEOUT_CODE)
+    } else {
+        None
+    }
+}
+
+fn signal_end_phase(cause: Option<SignalCause>, detail: &str, link: &Link) -> (String, String) {
+    let title = "Não foi possível falar com quem transmite".to_string();
+    let text = match cause {
+        Some(SignalCause::HostTimeout) => format!("{SIGNAL_TIMEOUT_DESCRIPTION} ({detail})"),
+        Some(SignalCause::SdpRejected) => format!("{SDP_REJECTED_DESCRIPTION} ({detail})"),
+        None => match link {
+            Link::Internet { .. } => format!(
+                "O serviço de sinalização não respondeu. A transmissão pode ter parado, ou o link é antigo. ({detail})"
+            ),
+            Link::Lan { .. } => {
+                format!("O PC de quem transmite não respondeu nesta rede. ({detail})")
+            }
+        },
+    };
+    (title, text)
+}
+
 pub(crate) fn end_phase(e: End, link: &Link) -> Phase {
     let (title, text) = match e {
         End::Refused(t) | End::Wait(t) => ("Não deu para entrar".into(), t),
@@ -2486,17 +2568,14 @@ pub(crate) fn end_phase(e: End, link: &Link) -> Phase {
             "Não deu para entrar".into(),
             "Aguardando quem transmite…".into(),
         ),
-        End::Signal(detail) => (
-            "Não foi possível falar com quem transmite".into(),
-            match link {
-                Link::Internet { .. } => format!(
-                    "O serviço de sinalização não respondeu. A transmissão pode ter parado, ou o link é antigo. ({detail})"
-                ),
-                Link::Lan { .. } => {
-                    format!("O PC de quem transmite não respondeu nesta rede. ({detail})")
-                }
-            },
-        ),
+        End::Signal(detail) => {
+            let cause = signal_cause_from_detail(&detail);
+            signal_end_phase(cause, &detail, link)
+        }
+        End::SignalTimeout(detail) => {
+            signal_end_phase(Some(SignalCause::HostTimeout), &detail, link)
+        }
+        End::SdpRejected(detail) => signal_end_phase(Some(SignalCause::SdpRejected), &detail, link),
         End::Ice {
             local_v6,
             remote_v6,
@@ -2730,8 +2809,8 @@ fn http_post(addr: &str, path: &str, body: &str) -> Result<serde_json::Value> {
     Ok(serde_json::from_str(json)?)
 }
 
-/// One connection attempt (Err carries why + "was live": ICE-connected on LAN,
-/// a frame delivered to the slot on Internet) plus the presence classification
+/// One connection attempt (Err carries why + "was live": a frame delivered to
+/// the slot, on both LAN and Internet) plus the presence classification
 /// it produced (`None` on LAN), computed from the shared gate after signaling/media.
 fn session(
     ctx: &Ctx,
@@ -2851,7 +2930,14 @@ fn session_inner_attempt(
     gate: Option<Arc<Mutex<crate::relay::PresenceGate>>>,
     absence_eligible: &mut bool,
 ) -> std::result::Result<(), (End, bool)> {
-    let sig = |e: anyhow::Error| (End::Signal(format!("{e:#}")), false);
+    let sig = |e: anyhow::Error| {
+        let detail = format!("{e:#}");
+        if crate::relay::is_host_response_timeout(&e) {
+            (End::SignalTimeout(detail), false)
+        } else {
+            (End::Signal(detail), false)
+        }
+    };
     prepare_attempt_phase(ctx);
     *ctx.attempt_meta.lock().unwrap() = AttemptMeta::default();
     ctx.dtls_connected.store(false, Relaxed);
@@ -2912,14 +2998,20 @@ fn session_inner_attempt(
         return Err((End::Wait(w.chars().take(80).collect()), false));
     }
     if let Some(e) = res["error"].as_str() {
-        return Err((End::Refused(e.to_string()), false));
+        let msg = e.to_string();
+        let end = match signal_cause_from_detail(&msg) {
+            Some(SignalCause::SdpRejected) => End::SdpRejected(msg),
+            Some(SignalCause::HostTimeout) => End::SignalTimeout(msg),
+            None => End::Refused(msg),
+        };
+        return Err((end, false));
     }
     let remote_v6 = res["answer"]["sdp"].as_str().is_some_and(sdp_has_ipv6);
-    let answer: SdpAnswer =
-        serde_json::from_value(res["answer"].clone()).map_err(|e| sig(e.into()))?;
+    let answer: SdpAnswer = serde_json::from_value(res["answer"].clone())
+        .map_err(|e| (End::SdpRejected(format!("SDP: {e}")), false))?;
     rtc.sdp_api()
         .accept_answer(pending, answer)
-        .map_err(|e| sig(anyhow!("SDP: {e}")))?;
+        .map_err(|e| (End::SdpRejected(format!("SDP: {e}")), false))?;
     {
         let mut meta = ctx.attempt_meta.lock().unwrap();
         meta.sdp_authenticated = true;
@@ -3139,7 +3231,7 @@ fn attempt_end(
             local_v6,
             remote_v6,
         },
-        RunFailure::VideoStall if internet => End::Stalled,
+        RunFailure::VideoStall => End::Stalled,
         RunFailure::Transport if internet => End::Transport,
         _ if connected => End::Dropped,
         _ => End::Ice {
@@ -3150,14 +3242,13 @@ fn attempt_end(
 }
 
 fn video_watchdog_expired(
-    internet: bool,
+    _internet: bool,
     connected: bool,
     ice_disconnected: bool,
     idle_since: Option<Instant>,
     now: Instant,
 ) -> bool {
-    internet
-        && connected
+    connected
         && !ice_disconnected
         && idle_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
 }
@@ -3602,13 +3693,14 @@ fn run(
                 false,
             ));
         }
-        // Stall watchdog (Internet only; LAN keeps its legacy path): ICE can stay
-        // connected while no frame reaches the slot — host frozen sending, or the
-        // decode thread dead (decoder_dead stops the handoff). A static screen
-        // resends every 200 ms, so 10 s without a delivered frame is a drop even
-        // though ICE never disconnected; ending the session respawns the decoder
-        // and re-enters the wait/retry policy, which stamps resume on delivery.
-        // The session loop selects `End::Stalled` (not an ICE failure) here.
+        // Stall watchdog (Internet and LAN): ICE can stay connected while no
+        // frame reaches the slot — host frozen sending, or the decode thread
+        // dead (decoder_dead stops the handoff). A static screen resends every
+        // 200 ms, so 10 s without a delivered frame is a drop even though ICE
+        // never disconnected; LAN also must not sit in 2.2 forever awaiting a
+        // first frame. Ending the session respawns the decoder and re-enters
+        // the wait/retry policy, which stamps resume on delivery. The session
+        // loop selects `End::Stalled` (not an ICE failure) here.
         // While ICE reported Disconnected its 4 s reconnection grace owns the
         // outcome: the video watchdog must not cut that grace short.
         let idle_since = (*last_frame_at.lock().unwrap()).or(connected_at);
@@ -3705,6 +3797,7 @@ fn run(
                     // guards are dropped (lock order budget ->
                     // focus, never the reverse), so `is_focus` is a
                     // placeholder the budget overwrites.
+                    let paused = ctx.tracks[kind.idx()].paused.load(Relaxed);
                     let focus_state = ctx.focus_state.lock().unwrap();
                     let proven = focus_state.proven_snapshot_of(kind);
                     let latest = focus_state.latest_snapshot_of(kind);
@@ -3728,7 +3821,7 @@ fn run(
                                 st.decode_latest,
                                 st.decode_latest_seq,
                             ),
-                            fps: st.fps as f64,
+                            fps: if paused { 0.0 } else { st.fps as f64 },
                             proven,
                         }
                     })
@@ -3883,14 +3976,7 @@ fn run(
     }
     match result {
         Ok(()) => Ok(()),
-        Err((e, _)) => Err((
-            e,
-            if internet {
-                frame_delivered_flag.load(Relaxed)
-            } else {
-                connected
-            },
-        )),
+        Err((e, _)) => Err((e, frame_delivered_flag.load(Relaxed))),
     }
 }
 
@@ -4420,6 +4506,15 @@ fn decode_loop_inner(
     let mut input_open = true;
     while input_open || !buffer.is_empty() {
         pressure_tracker.tick(Instant::now());
+        if paused.as_ref().is_some_and(|p| p.load(Relaxed)) {
+            let mut st = stats.lock().unwrap();
+            if st.fps != 0.0 {
+                st.fps = 0.0;
+            }
+            drop(st);
+            n = 0;
+            mark = Instant::now();
+        }
         match rx.recv_timeout(buffer.wait_until_due(Instant::now())) {
             Ok((au, media_ms, identity)) => {
                 let size = au.len();
@@ -4438,7 +4533,12 @@ fn decode_loop_inner(
             if paused.as_ref().is_some_and(|p| p.load(Relaxed)) {
                 // Decode budget shed this thumbnail (2.2): drop the
                 // AU without decoding; the slot keeps its last
-                // picture and no pressure sample is fabricated.
+                // picture and no pressure sample is fabricated. A
+                // paused track publishes fps 0 (never the stale
+                // positive rate from before the pause).
+                stats.lock().unwrap().fps = 0.0;
+                n = 0;
+                mark = Instant::now();
                 continue;
             }
             // Submit-side tagging (R5): this AU gets a fresh token,
@@ -6626,8 +6726,9 @@ mod tests {
     #[test]
     fn ice_connected_frozen_video_recovers_without_ice_timeout() {
         let t0 = Instant::now();
-        // O watchdog só dispara com ICE conectado e escolhe VideoStall;
-        // a sessão converte isso em End::Stalled, nunca em End::Ice.
+        // O watchdog dispara com transporte conectado (Internet e LAN) e
+        // escolhe VideoStall; a sessão converte isso em End::Stalled, nunca
+        // em End::Ice.
         assert!(video_watchdog_expired(
             true,
             true,
@@ -6642,15 +6743,40 @@ mod tests {
             Some(t0),
             t0 + Duration::from_millis(9_999)
         ));
+        assert!(
+            video_watchdog_expired(false, true, false, Some(t0), t0 + Duration::from_secs(10)),
+            "LAN conectada sem primeiro quadro também precisa do watchdog"
+        );
         assert!(!video_watchdog_expired(
             false,
             true,
             false,
             Some(t0),
-            t0 + Duration::from_secs(30)
+            t0 + Duration::from_millis(9_999)
         ));
         let end = attempt_end(true, true, RunFailure::VideoStall, false, false);
         assert_eq!(end, End::Stalled);
+        let lan_end = attempt_end(false, true, RunFailure::VideoStall, false, false);
+        assert_eq!(
+            lan_end,
+            End::Stalled,
+            "LAN conectada sem primeiro quadro termina como stall, não ICE"
+        );
+        let mut lan_live = false;
+        let mut lan_retries = 0u64;
+        assert_eq!(
+            step_watch_retry(Err((lan_end, false)), &mut lan_live, &mut lan_retries),
+            RetryStep::End(End::Stalled),
+            "falha inicial na LAN sem primeiro quadro vai para 3.1, sem loop em 2.2"
+        );
+        let phase = end_phase(
+            End::Stalled,
+            &Link::Lan {
+                addr: "192.168.0.10:9000".into(),
+                token: "t".into(),
+            },
+        );
+        assert!(matches!(phase, Phase::Ended { .. }));
         let mut connection = Connection::new();
         connection.observe(ConnectionEvent::FirstFrame, t0 + Duration::from_secs(1));
         let mut state = InternetRetryState::default();
@@ -8717,6 +8843,164 @@ mod tests {
         assert_eq!(
             step_watch_retry(Err((End::Dropped, false)), &mut ever_live, &mut retries),
             RetryStep::End(End::Dropped)
+        );
+    }
+
+    #[test]
+    fn paused_secondary_webcam_publishes_zero_fps_in_production_budget_path() {
+        use crate::stats::{DecodeLevel, ModoLeveStep, SharedDecodeBudget, TrackCost};
+        let budget = std::sync::Arc::new(SharedDecodeBudget::new(500.0));
+        budget.enable_modo_leve_ladder();
+        let focus = Watch::test_watch("w1:", budget.clone());
+        let thumb = Watch::test_watch("w2:", budget.clone());
+        focus.test_set_track_present(TrackKind::Screen, true);
+        thumb.test_set_track_present(TrackKind::Webcam, true);
+        let s1 = budget.begin_owner_session("w1:");
+        let s2 = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w1:tela".into()));
+        // Medidas reais publicadas antes da pausa: foco 400 ms/s + webcam 150 ms/s.
+        {
+            let mut st = focus.track(TrackKind::Screen).stats.lock().unwrap();
+            st.decode_latest = Some(Duration::from_millis(400) / 60);
+            st.decode_latest_seq = 1;
+            st.fps = 60.0;
+        }
+        {
+            let mut st = thumb.track(TrackKind::Webcam).stats.lock().unwrap();
+            st.decode_latest = Some(Duration::from_millis(150) / 30);
+            st.decode_latest_seq = 1;
+            st.fps = 30.0;
+        }
+        let cost = |key: &str, watch: &Watch, kind: TrackKind| {
+            let st = watch.track(kind).stats.lock().unwrap().clone();
+            TrackCost {
+                key: key.into(),
+                is_focus: false,
+                decode_ms: published_decode_ms(None, st.decode_latest, st.decode_latest_seq),
+                fps: st.fps as f64,
+                proven: None,
+            }
+        };
+        let first = budget.publish_at(
+            "w1:",
+            s1,
+            vec![cost("w1:tela", &focus, TrackKind::Screen)],
+            Instant::now(),
+        );
+        assert_eq!(first.level, DecodeLevel::Normal);
+        let second = budget.publish_at(
+            "w2:",
+            s2,
+            vec![cost("w2:webcam", &thumb, TrackKind::Webcam)],
+            Instant::now(),
+        );
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        assert!(!second.reduce_focus);
+        let paused_plan = budget.publish_at(
+            "w2:",
+            s2,
+            vec![cost("w2:webcam", &thumb, TrackKind::Webcam)],
+            Instant::now(),
+        );
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::ThumbnailsWebcamsPaused
+        );
+        assert_eq!(paused_plan.paused_keys, vec!["w2:webcam"]);
+        assert!(apply_budget_plan(
+            &budget,
+            "w2:",
+            s2,
+            &paused_plan,
+            &thumb.tracks,
+            &thumb.focus_state,
+        ));
+        assert!(thumb.track(TrackKind::Webcam).paused());
+        let paused_fps = thumb.track(TrackKind::Webcam).stats.lock().unwrap().fps;
+        assert_eq!(
+            paused_fps, 0.0,
+            "a pausa do orçamento zera o fps publicado da webcam pausada"
+        );
+        // Próximo passe periódico usa o mesmo custo publicado pelo decoder real
+        // (fps da TrackHandle, já zerado pela pausa) e não pode cobrar a webcam.
+        let third = budget.publish_at(
+            "w2:",
+            s2,
+            vec![cost("w2:webcam", &thumb, TrackKind::Webcam)],
+            Instant::now(),
+        );
+        assert!(
+            (third.total_ms_per_sec - 400.0).abs() < 0.001,
+            "só o foco ativo conta no orçamento: {}",
+            third.total_ms_per_sec
+        );
+        assert_eq!(third.level, DecodeLevel::ThumbnailsPaused);
+        assert!(!third.reduce_focus);
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::ThumbnailsWebcamsPaused
+        );
+    }
+
+    #[test]
+    fn live_origin_initial_failure_preserves_distinct_signal_causes() {
+        use crate::relay::RoomDecision;
+        let link = Link::Internet {
+            room: "sala".into(),
+            token: "t".into(),
+        };
+        let render = |end: End| {
+            let mut connection = Connection::new();
+            let mut state = InternetRetryState::default();
+            let recovery = recover_internet_attempt_with_decision(
+                &mut connection,
+                Err((end, false)),
+                AttemptMeta::default(),
+                Some(RoomDecision::Live),
+                &mut state,
+                Instant::now(),
+            );
+            let InternetRecovery::Terminal(end) = recovery else {
+                panic!("expected terminal error for live presence, got {recovery:?}");
+            };
+            let Phase::Ended { title, text } = end_phase(end, &link) else {
+                panic!("expected ended phase");
+            };
+            (title, text)
+        };
+        let timeout = render(End::Signal("sem resposta do host".into()));
+        let rejected = render(End::Signal("SDP: oferta inválida".into()));
+        assert_ne!(
+            timeout.1, rejected.1,
+            "host timeout e rejeição SDP precisam de descrições distintas"
+        );
+        assert!(
+            timeout.1.to_lowercase().contains("tempo limite"),
+            "host timeout preserva a causa: {}",
+            timeout.1
+        );
+        assert!(
+            rejected.1.to_lowercase().contains("sdp"),
+            "rejeição SDP preserva a causa: {}",
+            rejected.1
+        );
+        assert_eq!(
+            signal_failure_code_for_text(&timeout.1),
+            Some("SIGNAL-TIMEOUT")
+        );
+        assert_eq!(
+            signal_failure_code_for_text(&rejected.1),
+            Some("SDP-REJECTED")
+        );
+        assert_eq!(
+            render(End::SignalTimeout("sem resposta do host".into())),
+            timeout,
+            "causa tipada de host timeout mantém descrição e código"
+        );
+        assert_eq!(
+            render(End::SdpRejected("SDP: oferta inválida".into())),
+            rejected,
+            "causa tipada de rejeição SDP mantém descrição e código"
         );
     }
 }

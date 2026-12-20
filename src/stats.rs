@@ -883,7 +883,7 @@ impl ModoLeveStep {
             ModoLeveStep::Normal => "normal",
             ModoLeveStep::Thumbnails360 => "miniaturas em 360p30",
             ModoLeveStep::ThumbnailsWebcamsPaused => "webcams das miniaturas pausadas",
-            ModoLeveStep::FocusReduced => "modo leve ativado · foco em 720p30",
+            ModoLeveStep::FocusReduced => "modo leve ativado · foco em 360p30",
         }
     }
 }
@@ -3084,6 +3084,10 @@ mod tests {
         );
         assert!(!first.reduce_focus);
         assert_eq!(ModoLeveStep::Thumbnails360.label(), "miniaturas em 360p30");
+        assert_eq!(
+            ModoLeveStep::FocusReduced.label(),
+            "modo leve ativado · foco em 360p30"
+        );
     }
 
     #[test]

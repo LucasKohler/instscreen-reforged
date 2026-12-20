@@ -767,16 +767,16 @@ fn paint_focus_hint(ui: &egui::Ui, main: Rect) {
 }
 
 /// True only when the focused track is the screen and the decoded picture
-/// already confirms the reduced low layer (720p or lower, <=30 fps). While
-/// the low keyframe has not arrived the stats still describe the high layer,
-/// and a webcam's low layer is 360p30 (never announced as 720p30).
+/// already confirms the final low layer (height <= 360 and cadence <= 30
+/// fps). Prior 720p30/1080p60 stats cannot confirm 3.2: while the low
+/// keyframe has not arrived the stats still describe the old layer.
 fn focused_screen_reduction_confirmed(kind: TrackKind, st: &crate::viewer::WatchStats) -> bool {
     kind == TrackKind::Screen
         && st.w > 0
         && st.h > 0
-        && st.h <= 720
+        && st.h <= 360
         && st.fps > 0.0
-        && st.fps <= 31.0
+        && st.fps <= 30.0
 }
 
 /// 3.2 Modo Leve card: shown only on the last budget rung, when the
@@ -805,7 +805,7 @@ fn modo_leve_card(ui: &mut egui::Ui, full: Rect, actions: &mut Vec<StreamAction>
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Seu PC estava sofrendo, então caímos para 720p30 para não travar.",
+                                "Seu PC estava sofrendo, então caímos para 360p30 para não travar.",
                             )
                             .size(13.5)
                             .color(tx()),
@@ -1263,7 +1263,19 @@ impl App {
                                 );
                                 let step = self.decode_budget.modo_leve_step();
                                 let budget_label = if step != ModoLeveStep::Normal {
-                                    step.label().to_uppercase()
+                                    match step {
+                                        ModoLeveStep::Thumbnails360
+                                            if miniatura_label == "—"
+                                                || miniatura_label.is_empty() =>
+                                        {
+                                            "miniaturas em qualidade reduzida".to_uppercase()
+                                        }
+                                        ModoLeveStep::Thumbnails360 => {
+                                            format!("miniaturas em {miniatura_label}")
+                                                .to_uppercase()
+                                        }
+                                        other => other.label().to_uppercase(),
+                                    }
                                 } else {
                                     agg.decode_budget_level.to_uppercase()
                                 };
@@ -1306,12 +1318,18 @@ impl App {
                                     );
                                     ui.add(egui::Label::new(notice).wrap());
                                     let detail = match step {
-                                        ModoLeveStep::Thumbnails360 => {
-                                            "MINIATURAS DE TELA EM 360P30"
+                                        ModoLeveStep::Thumbnails360
+                                            if miniatura_label == "—"
+                                                || miniatura_label.is_empty() =>
+                                        {
+                                            "MINIATURAS DE TELA EM QUALIDADE REDUZIDA".to_string()
                                         }
-                                        _ => "WEBCAMS DAS MINIATURAS PAUSADAS",
+                                        ModoLeveStep::Thumbnails360 => {
+                                            format!("MINIATURAS DE TELA EM {miniatura_label}")
+                                        }
+                                        _ => "WEBCAMS DAS MINIATURAS PAUSADAS".to_string(),
                                     };
-                                    ui.label(muted(detail, 10.0).color(info()));
+                                    ui.label(muted(detail.as_str(), 10.0).color(info()));
                                 });
                         }
                     });
@@ -2191,8 +2209,12 @@ impl App {
             Phase::Ended { title, text } => (title.clone(), text.clone()),
             _ => ("Conexão encerrada".to_string(), String::new()),
         };
-        let code_line =
-            error_code_text(&status).unwrap_or_else(|| "CÓDIGO: FALHA DE CONEXÃO".to_string());
+        let code_line = error_code_text(&status)
+            .or_else(|| {
+                crate::viewer::signal_failure_code_for_text(&text)
+                    .map(|code| format!("CÓDIGO: {code}"))
+            })
+            .unwrap_or_else(|| "CÓDIGO: FALHA DE CONEXÃO".to_string());
         let reason = notice
             .as_ref()
             .and_then(|n| n.reason.clone())
@@ -6158,6 +6180,16 @@ mod tests {
         use crate::stats::ModoLeveStep;
         let mut app = App::test_fixture();
         live_room(&mut app, 2, true);
+        // Miniatura real já na camada baixa 360p30 para o aviso ser fiel.
+        seed_stats(
+            &app.watches[1].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            30.0,
+            1200,
+            Some(35),
+        );
         let budget = app.decode_budget.clone();
         budget.enable_modo_leve_ladder();
         let session = budget.begin_owner_session("w-teste:");
@@ -6221,8 +6253,8 @@ mod tests {
         seed_stats(
             &app.watches[0].watch,
             TrackKind::Screen,
-            1280,
-            720,
+            640,
+            360,
             30.0,
             2500,
             Some(42),
@@ -6230,9 +6262,10 @@ mod tests {
         let joined = render(&mut app, &ctx);
         assert!(joined.contains("MODO LEVE ATIVADO"), "{joined}");
         assert!(
-            joined.contains("Seu PC estava sofrendo, então caímos para 720p30 para não travar."),
+            joined.contains("Seu PC estava sofrendo, então caímos para 360p30 para não travar."),
             "{joined}"
         );
+        assert!(!joined.contains("720p30"), "{joined}");
         assert!(
             joined.to_uppercase().contains("VOLTAR PARA 1080P60"),
             "{joined}"
@@ -6280,7 +6313,7 @@ mod tests {
             !joined.contains("MODO LEVE ATIVADO"),
             "focus still decoding 1080p60 while awaiting the low keyframe: {joined}"
         );
-        assert!(!joined.contains("caímos para 720p30"), "{joined}");
+        assert!(!joined.contains("caímos para 360p30"), "{joined}");
 
         app.watches[0].focus_kind = TrackKind::Webcam;
         let joined = render(&mut app, &ctx);
@@ -6289,11 +6322,12 @@ mod tests {
             "webcam focus has a 360p30 low layer, not the screen card: {joined}"
         );
         assert!(
-            !joined.contains("720p30"),
-            "must never announce 720p30 for a 360p30 webcam: {joined}"
+            !joined.contains("360p30") && !joined.contains("720p30"),
+            "must never announce a reduced screen card for a webcam: {joined}"
         );
 
         app.watches[0].focus_kind = TrackKind::Screen;
+        // 720p30 ainda não é a baixa 360p30 final: não pode confirmar 3.2.
         seed_stats(
             &app.watches[0].watch,
             TrackKind::Screen,
@@ -6305,10 +6339,40 @@ mod tests {
         );
         let joined = render(&mut app, &ctx);
         assert!(
-            joined.contains("MODO LEVE ATIVADO"),
-            "focused screen confirmed 720p30 frames: {joined}"
+            !joined.contains("MODO LEVE ATIVADO"),
+            "720p30 não confirma a camada baixa 360p30 do último degrau: {joined}"
         );
-        assert!(joined.contains("caímos para 720p30"), "{joined}");
+        // 360p60 tampouco: a baixa real entrega 30 fps.
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            60.0,
+            2500,
+            Some(42),
+        );
+        let joined = render(&mut app, &ctx);
+        assert!(
+            !joined.contains("MODO LEVE ATIVADO"),
+            "360p60 não é a cadência da camada baixa 360p30: {joined}"
+        );
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            30.0,
+            2500,
+            Some(42),
+        );
+        let joined = render(&mut app, &ctx);
+        assert!(
+            joined.contains("MODO LEVE ATIVADO"),
+            "focused screen confirmed real 360p30 low layer frames: {joined}"
+        );
+        assert!(joined.contains("caímos para 360p30"), "{joined}");
+        assert!(!joined.contains("720p30"), "{joined}");
     }
 
     #[test]
@@ -6329,8 +6393,8 @@ mod tests {
         seed_stats(
             &app.watches[0].watch,
             TrackKind::Screen,
-            1280,
-            720,
+            640,
+            360,
             30.0,
             2500,
             Some(42),
@@ -6380,5 +6444,136 @@ mod tests {
         );
         assert_eq!(fresh.level, DecodeLevel::ThumbnailsPaused);
         assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+    }
+
+    #[test]
+    fn software_720p30_thumbnail_does_not_announce_360p30_under_modo_leve() {
+        use crate::stats::ModoLeveStep;
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        let budget = app.decode_budget.clone();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w-teste:");
+        budget.set_focus_key(Some("w-teste:tela".into()));
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            1920,
+            1080,
+            60.0,
+            5000,
+            Some(42),
+        );
+        // Remetente sem GPU: a única camada baixa fica no teto 720p30.
+        seed_stats(
+            &app.watches[1].watch,
+            TrackKind::Screen,
+            1280,
+            720,
+            30.0,
+            2500,
+            Some(35),
+        );
+        let costs = hot_room_costs("w-teste:");
+        budget.publish_at("w-teste:", session, costs, Instant::now());
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        let ctx = fresh_ctx();
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        };
+        click_text(&ctx, |ui| draw(&mut app, ui), "SOM");
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(joined.contains("PC NO LIMITE"), "{joined}");
+        assert!(
+            !joined.contains("MINIATURAS DE TELA EM 360P30")
+                && !joined.contains("MINIATURAS EM 360P30"),
+            "miniatura 720p30 real não pode anunciar 360p30: {joined}"
+        );
+        assert!(
+            joined.contains("MINIATURAS DE TELA EM 720P30"),
+            "o aviso reflete a resolução real entregue: {joined}"
+        );
+        seed_stats(
+            &app.watches[1].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            30.0,
+            1200,
+            Some(35),
+        );
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(
+            joined.contains("MINIATURAS DE TELA EM 360P30"),
+            "com miniatura real 360p30 o aviso anuncia 360p30: {joined}"
+        );
+    }
+
+    #[test]
+    fn initial_failure_with_live_shows_distinct_signal_codes_on_31() {
+        use crate::relay::RoomDecision;
+        use crate::viewer::{
+            AttemptMeta, End, InternetRecovery, InternetRetryState, Link, end_phase,
+            recover_internet_attempt_with_decision,
+        };
+        let render = |detail: &str| {
+            let mut connection = crate::conexao::Connection::new();
+            let mut retry_state = InternetRetryState::default();
+            let recovery = recover_internet_attempt_with_decision(
+                &mut connection,
+                Err((End::Signal(detail.into()), false)),
+                AttemptMeta::default(),
+                Some(RoomDecision::Live),
+                &mut retry_state,
+                Instant::now(),
+            );
+            let InternetRecovery::Terminal(end) = recovery else {
+                panic!("expected terminal error for live origin, got {recovery:?}");
+            };
+            let phase = end_phase(
+                end,
+                &Link::Internet {
+                    room: "sala".into(),
+                    token: "t".into(),
+                },
+            );
+            let mut app = App::test_fixture();
+            app.cfg.brokers.clear();
+            app.nav = Intencao::Assistir;
+            let stream = inert_stream(
+                &mut app,
+                "instscreen://sala/sala-cause#t=TokenCause123",
+                phase,
+            );
+            stream.watch.test_before_sdp();
+            app.watches.push(stream);
+            app.focus = 0;
+            assert_eq!(app.tela(), Tela::Erro);
+            let ctx = fresh_ctx();
+            let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+            rendered_texts(&out).join("\n")
+        };
+        let timeout = render("sem resposta do host");
+        let rejected = render("SDP: oferta inválida");
+        assert!(
+            timeout.contains("CÓDIGO: SIGNAL-TIMEOUT"),
+            "host timeout tem código próprio: {timeout}"
+        );
+        assert!(
+            timeout.to_lowercase().contains("tempo limite"),
+            "host timeout explica a causa: {timeout}"
+        );
+        assert!(
+            rejected.contains("CÓDIGO: SDP-REJECTED"),
+            "rejeição SDP tem código próprio: {rejected}"
+        );
+        assert!(
+            rejected.to_lowercase().contains("sdp"),
+            "rejeição SDP explica a causa: {rejected}"
+        );
+        assert_ne!(timeout, rejected, "3.1 não pode achatar as duas causas");
     }
 }
