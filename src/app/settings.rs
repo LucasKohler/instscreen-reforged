@@ -2094,7 +2094,8 @@ mod audio_tests {
             assert!(!app.audio_app_is_listed(exe), "{exe} saiu do Include");
         }
         assert!(app.audio_included_apps.is_empty());
-        assert_eq!(app.cfg.audio, AudioChoice::Apps(Vec::new()));
+        assert_eq!(app.cfg.audio, AudioChoice::Off);
+        assert!(app.audio_app_controls_enabled());
 
         app.set_audio_app_listed("GAME.EXE", true);
         assert!(app.audio_app_is_listed("game.exe"));

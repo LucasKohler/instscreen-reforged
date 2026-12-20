@@ -165,3 +165,5 @@
 2026-12-20 | revisão R2: 7 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_c70134a80a99 | agy
 2026-12-20 | R2-fix-stats-viewer | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_c0c349806537 | agy
 2026-12-20 | R2-fix-audio-mod | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_27f689861735 | agy
+2026-12-20 | revisão R2-fix: 5 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_76234c89a028 | agy
+2026-12-20 | R2-fix-audio-edge-cases | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_7c1f4322fede | agy
