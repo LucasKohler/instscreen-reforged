@@ -46,7 +46,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub audio_app_mode: AudioAppMode,
     /// Executable names excluded in `AudioAppMode::Exclude` (case-insensitive).
-    #[serde(default)]
     pub audio_excluded_apps: Vec<String>,
     pub preset: usize,
     /// 0 = unknown (BWE only).
@@ -259,7 +258,7 @@ impl Default for AppConfig {
             webcam: None,
             audio: AudioChoice::Auto,
             audio_app_mode: AudioAppMode::Exclude,
-            audio_excluded_apps: Vec::new(),
+            audio_excluded_apps: crate::media::audio::default_call_apps(),
             preset: 2, // 1080p60
             upload_mbps: 0.0,
             max_viewers: 5,
@@ -712,16 +711,18 @@ impl AppConfig {
         }
     }
 
-    /// Parses config JSON and applies the audio-app migration (stub for task 1.1).
+    /// Parses config JSON and applies the audio-app migration.
     #[allow(dead_code)]
     pub fn parse_config_str(raw: &str) -> Result<Self, serde_json::Error> {
-        let _parsed: Self = serde_json::from_str(raw)?;
-        Ok(Self::default())
+        Self::parse_config_result(raw).map(|(c, _)| c)
     }
 
-    /// Restores the default call-app exclusion list (stub for task 1.1).
+    /// Restores the default call-app exclusion list.
     #[allow(dead_code)]
-    pub fn restore_default_excluded_apps(&mut self) {}
+    pub fn restore_default_excluded_apps(&mut self) {
+        self.audio_app_mode = AudioAppMode::Exclude;
+        self.audio_excluded_apps = crate::media::audio::default_call_apps();
+    }
 
     /// Settings from JSON (a UTF-8 BOM, as old Notepad writes, is fine), values kept in range.
     /// Unknown legacy keys (e.g. the removed `viewer_url`) are ignored by serde.
@@ -731,7 +732,18 @@ impl AppConfig {
     }
 
     pub(crate) fn parse_with_migration(s: &str) -> Option<(Self, bool)> {
-        let mut c: AppConfig = serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()?;
+        Self::parse_config_result(s).ok()
+    }
+
+    fn parse_config_result(s: &str) -> Result<(Self, bool), serde_json::Error> {
+        let raw = s.trim_start_matches('\u{feff}');
+        let value: serde_json::Value = serde_json::from_str(raw)?;
+        // A legacy file is one that has an explicit `audio` choice but none of the new
+        // per-app fields; new files always serialize both fields (even when empty).
+        let legacy_audio = value.get("audio").is_some()
+            && value.get("audio_app_mode").is_none()
+            && value.get("audio_excluded_apps").is_none();
+        let mut c: AppConfig = serde_json::from_value(value)?;
         c.preset = c.preset.min(crate::pipeline::Preset::ALL.len() - 1);
         c.max_viewers = c.max_viewers.clamp(1, 10);
         c.stream_volume = if c.stream_volume.is_finite() {
@@ -757,6 +769,26 @@ impl AppConfig {
                 .map(|s| s.to_string())
                 .collect();
         }
+        let mut migrated = false;
+        if legacy_audio {
+            match c.audio.clone() {
+                AudioChoice::Auto => {
+                    c.audio_app_mode = AudioAppMode::Exclude;
+                    c.audio_excluded_apps = crate::media::audio::default_call_apps();
+                }
+                AudioChoice::System => {
+                    c.audio_app_mode = AudioAppMode::Exclude;
+                    c.audio_excluded_apps = Vec::new();
+                }
+                AudioChoice::App(a) => {
+                    c.audio_app_mode = AudioAppMode::Include;
+                    c.audio = AudioChoice::Apps(vec![a]);
+                }
+                AudioChoice::Apps(_) => c.audio_app_mode = AudioAppMode::Include,
+                AudioChoice::Off => {}
+            }
+            migrated = true;
+        }
         if let AudioChoice::App(a) = &c.audio {
             c.audio = AudioChoice::Apps(vec![a.clone()]);
         }
@@ -775,7 +807,7 @@ impl AppConfig {
         {
             c.transmitter_signing_key = None;
         }
-        Some((c, false))
+        Ok((c, migrated))
     }
 
     pub fn save(&self) {

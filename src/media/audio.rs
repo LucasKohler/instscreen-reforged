@@ -14,6 +14,8 @@ pub enum AudioMode {
         pid: u32,
         name: String,
     },
+    /// Everything except the named apps' process trees (own process always excluded).
+    ExcludeApps(Vec<String>),
     /// Only these apps' process trees (e.g. the game and a music player), mixed.
     Apps(Vec<(u32, String)>),
     /// Only one app's process tree (e.g. the game).
@@ -40,6 +42,8 @@ impl AudioMode {
             AudioMode::Off => "Sem áudio".into(),
             AudioMode::System => "Todo o sistema".into(),
             AudioMode::SystemExcept { name, .. } => format!("Sistema sem o {name}"),
+            AudioMode::ExcludeApps(names) if names.is_empty() => "Todo o sistema".into(),
+            AudioMode::ExcludeApps(names) => format!("Sistema sem {}", names.join(", ")),
             AudioMode::App { name, .. } => format!("Só {name}"),
             AudioMode::Apps(a) => format!(
                 "Só {}",
@@ -53,34 +57,118 @@ impl AudioMode {
 }
 
 /// Default list of call apps excluded from broadcast audio (case-insensitive names).
-#[allow(dead_code)]
 pub fn default_call_apps() -> Vec<String> {
-    Vec::new()
+    [
+        "discord",
+        "discordptb",
+        "discordcanary",
+        "vesktop",
+        "equibop",
+        "legcord",
+        "teamspeak",
+        "mumble",
+        "zoom",
+        "teams",
+        "slack",
+        "whatsapp",
+        "telegram",
+        "skype",
+        "guilded",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
-/// Normalizes an executable name for case-insensitive comparison (stub for task 1.1).
+/// Normalizes an executable name for case-insensitive comparison: strips any directory and a
+/// trailing `.exe`, then lowercases it.
 #[allow(dead_code)]
-pub fn normalize_exe_name(_name: &str) -> String {
-    String::new()
+pub fn normalize_exe_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    let lower = base.to_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
-/// Whether two executable names refer to the same app (stub for task 1.1).
+/// Whether two executable names refer to the same app (case/path/`.exe` insensitive).
 #[allow(dead_code)]
-pub fn exe_matches(_a: &str, _b: &str) -> bool {
-    false
+pub fn exe_matches(a: &str, b: &str) -> bool {
+    let (a, b) = (normalize_exe_name(a), normalize_exe_name(b));
+    !a.is_empty() && a == b
 }
 
-/// Resolves which active audio-session PIDs the per-app rule includes (stub for task 1.1).
+/// PIDs of `root` and its real descendants, skipping children born before their recorded parent
+/// (PID reuse adoption, matching `adopted_in`).
+#[allow(dead_code)]
+fn tree_pids<F: Fn(u32) -> Option<u64>>(
+    ps: &[(u32, u32, String)],
+    birth: &F,
+    root: u32,
+) -> Vec<u32> {
+    let mut visited = std::collections::HashSet::from([root]);
+    let mut out = vec![root];
+    let mut stack = vec![root];
+    while let Some(p) = stack.pop() {
+        let parent_born = birth(p);
+        for (c, _, _) in ps.iter().filter(|(c, parent, _)| *parent == p && *c != p) {
+            let adopted = matches!((parent_born, birth(*c)), (Some(pb), Some(cb)) if cb < pb);
+            if !adopted && visited.insert(*c) {
+                out.push(*c);
+                stack.push(*c);
+            }
+        }
+    }
+    out
+}
+
+/// Resolves which active audio-session PIDs the per-app rule includes.
+///
+/// `exclude_mode == true` (`AudioAppMode::Exclude`) keeps everything except the listed apps'
+/// trees; `false` (`Include`) keeps only the listed apps' trees. Adopted children do not belong
+/// to their recorded parent's tree, and `own_pid` plus its real descendants are always removed.
 #[allow(dead_code)]
 pub fn resolve_included_pids(
-    _ps: &[(u32, u32, String)],
-    _birth: impl Fn(u32) -> Option<u64>,
-    _own_pid: u32,
-    _exclude_mode: bool,
-    _app_names: &[String],
-    _session_pids: &[u32],
+    ps: &[(u32, u32, String)],
+    birth: impl Fn(u32) -> Option<u64>,
+    own_pid: u32,
+    exclude_mode: bool,
+    app_names: &[String],
+    session_pids: &[u32],
 ) -> Vec<u32> {
-    Vec::new()
+    let own_tree: std::collections::HashSet<u32> =
+        tree_pids(ps, &birth, own_pid).into_iter().collect();
+    let matches_any = |exe: &str| app_names.iter().any(|n| exe_matches(exe, n));
+    let mut selected = std::collections::HashSet::new();
+    if exclude_mode {
+        let mut excluded = own_tree.clone();
+        for (pid, _, exe) in ps {
+            if matches_any(exe) {
+                excluded.extend(tree_pids(ps, &birth, *pid));
+            }
+        }
+        for &pid in session_pids {
+            if !excluded.contains(&pid) {
+                selected.insert(pid);
+            }
+        }
+    } else {
+        let mut included = std::collections::HashSet::new();
+        for (pid, _, exe) in ps {
+            if matches_any(exe) {
+                included.extend(tree_pids(ps, &birth, *pid));
+            }
+        }
+        for &pid in session_pids {
+            if included.contains(&pid) && !own_tree.contains(&pid) {
+                selected.insert(pid);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    session_pids
+        .iter()
+        .copied()
+        .filter(|pid| selected.contains(pid) && seen.insert(*pid))
+        .collect()
 }
 
 pub(crate) const RATE: u32 = 48_000;

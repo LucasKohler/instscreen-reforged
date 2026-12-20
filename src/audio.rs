@@ -176,7 +176,9 @@ fn open_client(mode: &AudioMode) -> Result<(IAudioClient, Event)> {
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         let client: IAudioClient = match mode {
-            AudioMode::System => {
+            // Transition only: the full multi-session WASAPI path lands in task 1.3; until then
+            // ExcludeApps falls back to capturing the whole system (never panicking the capture).
+            AudioMode::System | AudioMode::ExcludeApps(_) => {
                 let en: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
                 let dev = en

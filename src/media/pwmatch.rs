@@ -106,6 +106,13 @@ impl Selector {
                 discord: name.eq_ignore_ascii_case("discord")
                     || mentions_discord(&name.to_lowercase()),
             }),
+            // Always a selector, even with no names: the empty Exclude still excludes our own
+            // PID through `node_matches`, instead of falling back to full-sink capture.
+            AudioMode::ExcludeApps(names) => Some(Self::Exclude {
+                names: names.clone(),
+                pids: vec![],
+                discord: names.iter().any(|n| mentions_discord(&normalize_name(n))),
+            }),
         }
     }
 }

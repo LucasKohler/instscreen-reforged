@@ -27,7 +27,7 @@ use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::audio::{self, AudioMode};
 use crate::capture::{self, Source};
-use crate::config::{AppConfig, AudioChoice, RoomAcquisition, SourceChoice};
+use crate::config::{AppConfig, AudioAppMode, AudioChoice, RoomAcquisition, SourceChoice};
 use crate::gpu::Gpu;
 use crate::pipeline::Preset;
 use crate::relay::{
@@ -81,6 +81,32 @@ pub(super) enum RoomIntent {
 #[cfg(test)]
 fn fixed_room_in_use<'a>(fixed: Option<&Room>, mut rooms: impl Iterator<Item = &'a Room>) -> bool {
     fixed.is_some_and(|fixed| rooms.any(|room| room == fixed))
+}
+
+/// Resolves the configured audio choice into the capture mode. `Off` always wins; otherwise the
+/// per-app rule decides, and `Exclude` always carries the rule (even when empty) so capture
+/// excludes our own process regardless of any other setting.
+fn resolve_audio_from(cfg: &AppConfig) -> Result<AudioMode, String> {
+    if cfg.audio == AudioChoice::Off {
+        return Ok(AudioMode::Off);
+    }
+    match cfg.audio_app_mode {
+        AudioAppMode::Exclude => Ok(AudioMode::ExcludeApps(cfg.audio_excluded_apps.clone())),
+        AudioAppMode::Include => match &cfg.audio {
+            AudioChoice::App(exe) => Ok(AudioMode::Apps(vec![app_audio(exe)?])),
+            AudioChoice::Apps(exes) if exes.is_empty() => {
+                Err("Escolha pelo menos um app para o áudio.".into())
+            }
+            AudioChoice::Apps(exes) => Ok(AudioMode::Apps(
+                exes.iter()
+                    .map(|e| app_audio(e))
+                    .collect::<Result<_, _>>()?,
+            )),
+            AudioChoice::Auto | AudioChoice::System | AudioChoice::Off => {
+                Err("Escolha pelo menos um app para o áudio.".into())
+            }
+        },
+    }
 }
 
 /// Invite presented on the ready screen before any share starts: the
@@ -1019,20 +1045,7 @@ impl App {
     }
 
     pub(super) fn resolve_audio(&self) -> Result<AudioMode, String> {
-        Ok(match &self.cfg.audio {
-            AudioChoice::Auto => AudioMode::default_auto(),
-            AudioChoice::System => AudioMode::System,
-            AudioChoice::Off => AudioMode::Off,
-            AudioChoice::App(exe) => AudioMode::Apps(vec![app_audio(exe)?]),
-            AudioChoice::Apps(exes) if exes.is_empty() => {
-                return Err("Escolha pelo menos um app para o áudio.".into());
-            }
-            AudioChoice::Apps(exes) => AudioMode::Apps(
-                exes.iter()
-                    .map(|e| app_audio(e))
-                    .collect::<Result<_, _>>()?,
-            ),
-        })
+        resolve_audio_from(&self.cfg)
     }
 
     /// The quality to stream at: a preset, or its resolution with our own bitrate.
