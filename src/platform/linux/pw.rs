@@ -1343,7 +1343,12 @@ fn sample_peaks_sync(targets: Vec<PeakTarget>, window: Duration) -> HashMap<Peak
         let quit_on_fail = mainloop.clone();
         arm_meter_timer(
             window,
-            |timeout, interval| timer.update_timer(timeout, interval).into_result(),
+            |timeout, interval| {
+                timer
+                    .update_timer(timeout, interval)
+                    .into_result()
+                    .map(|_| ())
+            },
             || quit_on_fail.quit(),
         )?;
 
@@ -1508,7 +1513,7 @@ mod tests {
 
     #[test]
     fn timed_out_selector_command_is_cancelled_and_ignored_by_loop() {
-        let (done_tx, done_rx) = sync_channel::<Result<()>>(1);
+        let (_done_tx, done_rx) = sync_channel::<Result<()>>(1);
         let state = AtomicU8::new(SELECTOR_PENDING);
         let result = await_selector_result(&done_rx, &state, Duration::from_millis(5));
         assert!(result.is_err(), "caller must see the timeout");
