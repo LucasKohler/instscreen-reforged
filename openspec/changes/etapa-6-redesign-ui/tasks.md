@@ -20,7 +20,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 4. Fluxo de quem assiste · 2.1–2.3 e 3.1
 
-- [ ] 4.1 [worker] ALVOS — `src/app/watch.rs`, `src/viewer.rs`, `src/rtc.rs`, `src/video.rs`. DEPENDE DE — 1.1, 2.1. Ligar espera, conexão por eventos, overlay que some em 3 s, volume/tela cheia/sair, último quadro em perda transitória e erro com retry. Testar transições de presença, negociação e falha com estados das Etapas 1 e 4. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [x] 4.1 [worker] ALVOS — `src/app/watch.rs`, `src/viewer.rs`, `src/rtc.rs`, `src/video.rs`. DEPENDE DE — 1.1, 2.1. Ligar espera, conexão por eventos, overlay que some em 3 s, volume/tela cheia/sair, último quadro em perda transitória e erro com retry. Testar transições de presença, negociação e falha com estados das Etapas 1 e 4. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 - [ ] 4.2 [codex] ALVOS — `docs/evidencias-etapa-6-ativacao.md`. DEPENDE DE — 3.1, 4.1. Abrir o convite pelo SO em outra máquina após reiniciar o dono, observar espera e conexão automática. Verificar visualmente 2.1–2.3 e 3.1 em Windows/Linux. VALIDADOR — Cenários de integração do spec e evidências dos resultados.
 
 ## 5. Configurações · 3.3
