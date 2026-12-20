@@ -730,6 +730,54 @@ fn webcam_only_mutes_others(
     cur_pair.1 == TrackKind::Webcam && screen_absent && prev_pair != Some(cur_pair)
 }
 
+/// Webcam strip presentation on 2.3, derived from real reception state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebcamStripPlan {
+    /// No webcam track in this reception.
+    None,
+    /// Screen + webcam: webcam thumbnail inset over the main screen.
+    Inset,
+    /// Webcam-only: webcam fills the player, with CAM chrome.
+    Fullscreen,
+}
+
+fn webcam_strip_plan(screen_absent: bool, webcam_present: bool) -> WebcamStripPlan {
+    if !webcam_present {
+        WebcamStripPlan::None
+    } else if screen_absent {
+        WebcamStripPlan::Fullscreen
+    } else {
+        WebcamStripPlan::Inset
+    }
+}
+
+/// Extra CAM chrome is part of the overlay and follows its 3 s idle rule.
+fn webcam_strip_chrome_visible(show_ui: bool, hovered: bool) -> bool {
+    show_ui || hovered
+}
+
+/// Neon Arena CAM seal for a transmitted webcam track.
+fn cam_chip(ui: &mut egui::Ui) {
+    egui::Frame::new()
+        .fill(live())
+        .corner_radius(3)
+        .inner_margin(Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.label(rich("CAM ON", 11.0, Color32::WHITE));
+        });
+}
+
+/// Compact CAM tag for a webcam strip thumbnail.
+fn strip_cam_tag(ui: &mut egui::Ui, rect: Rect) {
+    let g = ui
+        .painter()
+        .layout_no_wrap("CAM".into(), FontId::new(9.5, mono()), Color32::WHITE);
+    let tag = Rect::from_min_size(rect.min + vec2(6.0, 6.0), g.size() + vec2(10.0, 4.0));
+    ui.painter().rect_filled(tag, 3, live());
+    ui.painter()
+        .galley(tag.min + vec2(5.0, 2.0), g, Color32::WHITE);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CellMode {
     Single,
@@ -1941,24 +1989,41 @@ impl App {
         // the origin demonstrably has no screen track — plus a
         // webcam cell for every origin actually producing one. A
         // legacy/screen-only origin contributes just its screen.
-        let cells: Vec<(usize, TrackKind)> = self
-            .watches
-            .iter()
-            .enumerate()
-            .flat_map(|(i, s)| {
-                let mut v = Vec::new();
-                if !s.watch.screen_absent() {
-                    v.push((i, TrackKind::Screen));
+        let cells: Vec<(usize, TrackKind)> = if self.watches.len() == 1 {
+            let s = &self.watches[0];
+            match webcam_strip_plan(
+                s.watch.screen_absent(),
+                s.watch.track_present(TrackKind::Webcam),
+            ) {
+                WebcamStripPlan::Inset => vec![(0, TrackKind::Screen), (0, TrackKind::Webcam)],
+                WebcamStripPlan::Fullscreen => vec![(0, TrackKind::Webcam)],
+                WebcamStripPlan::None => {
+                    if s.watch.screen_absent() {
+                        vec![(0, s.focus_kind)]
+                    } else {
+                        vec![(0, TrackKind::Screen)]
+                    }
                 }
-                if s.watch.track_present(TrackKind::Webcam) {
-                    v.push((i, TrackKind::Webcam));
-                }
-                if v.is_empty() {
-                    v.push((i, s.focus_kind));
-                }
-                v
-            })
-            .collect();
+            }
+        } else {
+            self.watches
+                .iter()
+                .enumerate()
+                .flat_map(|(i, s)| {
+                    let mut v = Vec::new();
+                    if !s.watch.screen_absent() {
+                        v.push((i, TrackKind::Screen));
+                    }
+                    if s.watch.track_present(TrackKind::Webcam) {
+                        v.push((i, TrackKind::Webcam));
+                    }
+                    if v.is_empty() {
+                        v.push((i, s.focus_kind));
+                    }
+                    v
+                })
+                .collect()
+        };
         let cell_count = cells.len();
         if self.focus >= count {
             self.focus = count - 1;
@@ -2866,6 +2931,9 @@ impl App {
                             } else {
                                 live_pill(ui, "AO VIVO");
                             }
+                            if kind == TrackKind::Webcam {
+                                cam_chip(ui);
+                            }
                         }
                         if mode == CellMode::FocusMain {
                             egui::Frame::new()
@@ -3132,6 +3200,9 @@ impl App {
             }
             CellMode::Strip => {
                 // Compact name bar at bottom + hover mute/close buttons at top-right.
+                if kind == TrackKind::Webcam && webcam_strip_chrome_visible(show_ui, hovered) {
+                    strip_cam_tag(ui, rect);
+                }
                 let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 22.0), rect.max);
                 ui.painter().rect_filled(
                     bar,
@@ -3220,6 +3291,8 @@ impl App {
         if framed {
             let stroke = if hovered {
                 Stroke::new(1.5, acc())
+            } else if kind == TrackKind::Webcam {
+                Stroke::new(1.0, live())
             } else if mode == CellMode::Grid && i == self.focus && show_ui {
                 Stroke::new(1.0, acc().gamma_multiply(0.55))
             } else {
@@ -3470,12 +3543,13 @@ impl App {
 mod tests {
     use super::super::{App, Intencao, Stream, Tela};
     use super::{
-        BudgetFocusPublish, CellMode, OVERLAY_IDLE, SenderFocusAsk, StepState,
+        BudgetFocusPublish, CellMode, OVERLAY_IDLE, SenderFocusAsk, StepState, WebcamStripPlan,
         budget_focus_publish, cell_interaction_id, compact_connecting_layout, compact_retry_button,
         compute_grid, connecting_notice, connecting_tooltip, connection_checklist, error_code_text,
         failure_can_retry, focus_layout_plan, format_last_live, grid_cell_rect, keeps_last_frame,
         overlay_visible, retry_action_accessible_label, retry_action_label, sender_focus_plan,
         waiting_status_line, webcam_only_focus_correction, webcam_only_mutes_others,
+        webcam_strip_chrome_visible, webcam_strip_plan,
     };
     use crate::conexao::{
         Diagnostic, FailureKind, IceCode, ScheduledRetry, State as ConnectionState,
@@ -4028,6 +4102,35 @@ mod tests {
         assert!(overlay_visible(Duration::from_millis(2999)));
         assert!(!overlay_visible(Duration::from_millis(3000)));
         assert!(!overlay_visible(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn webcam_strip_plan_shows_webcam_for_screen_with_webcam_and_webcam_only() {
+        assert_eq!(webcam_strip_plan(false, false), WebcamStripPlan::None);
+        assert_eq!(webcam_strip_plan(true, false), WebcamStripPlan::None);
+        assert_eq!(
+            webcam_strip_plan(false, true),
+            WebcamStripPlan::Inset,
+            "screen + webcam shows the webcam thumbnail over the screen"
+        );
+        assert_eq!(
+            webcam_strip_plan(true, true),
+            WebcamStripPlan::Fullscreen,
+            "webcam-only shows the webcam track as the full player"
+        );
+    }
+
+    #[test]
+    fn webcam_strip_chrome_respects_three_second_overlay_idle() {
+        let shown = overlay_visible(Duration::from_millis(2999));
+        let hidden = overlay_visible(Duration::from_secs(3));
+        assert!(webcam_strip_chrome_visible(shown, false));
+        assert!(
+            !webcam_strip_chrome_visible(hidden, false),
+            "CAM chrome must hide with the 3 s overlay"
+        );
+        assert!(webcam_strip_chrome_visible(hidden, true));
+        assert!(!webcam_strip_chrome_visible(false, false));
     }
 
     #[test]

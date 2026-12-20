@@ -33,6 +33,41 @@ impl BloqueioInicio {
     }
 }
 
+/// 1.3 CAM indicator: derived from the session's real sender tracks
+/// `(screen, webcam)` so screen-only live never claims a camera.
+fn indicador_cam_ui(ui: &mut egui::Ui, sender_tracks: (bool, bool)) {
+    if !sender_tracks.1 {
+        return;
+    }
+    let resp = egui::Frame::new()
+        .fill(live())
+        .corner_radius(3)
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.label(rich("CAM ON", 11.5, Color32::WHITE));
+        })
+        .response;
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "CAM ON"));
+}
+
+/// Empty-screen placeholder: no screen chosen while the webcam is off.
+fn sem_tela() -> SourceChoice {
+    SourceChoice::Window(String::new())
+}
+
+fn tela_selecionada(choice: &SourceChoice) -> Option<&SourceChoice> {
+    match choice {
+        SourceChoice::Window(t) if t.is_empty() => None,
+        SourceChoice::Webcam(_) => None,
+        other => Some(other),
+    }
+}
+
+fn fonte_vazia(choice: &SourceChoice) -> bool {
+    matches!(choice, SourceChoice::Window(t) if t.is_empty())
+        || matches!(choice, SourceChoice::Webcam(n) if n.is_empty())
+}
+
 /// Whether the selected source resolves to a real, startable source.
 fn fonte_valida(
     choice: &SourceChoice,
@@ -70,6 +105,9 @@ fn bloqueio_inicio(
     if fonte_valida(choice, monitors, windows, webcams) {
         return None;
     }
+    if fonte_vazia(choice) {
+        return Some(BloqueioInicio::SemFonte);
+    }
     let tem_opcoes = !monitors.is_empty() || !windows.is_empty() || !webcams.is_empty();
     Some(if tem_opcoes {
         BloqueioInicio::FonteIndisponivel
@@ -104,6 +142,17 @@ impl FonteAba {
 }
 
 const FONTE_ABA_ID: &str = "instscreen-share-source-tab";
+const CAM_DISPOSITIVO_ID: &str = "instscreen-share-cam-device";
+
+fn cam_dispositivo_salvo(ui: &egui::Ui) -> Option<String> {
+    ui.ctx()
+        .data_mut(|d| d.get_temp::<String>(egui::Id::unique(CAM_DISPOSITIVO_ID)))
+}
+
+fn salvar_cam_dispositivo(ui: &egui::Ui, nome: &str) {
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::unique(CAM_DISPOSITIVO_ID), nome.to_string()));
+}
 
 fn aba_salva(ui: &egui::Ui) -> Option<FonteAba> {
     ui.ctx()
@@ -626,48 +675,147 @@ impl App {
         }
     }
 
-    /// "Webcam junto da tela" (etapa 3, 2.1): shown only when a
-    /// screen (not the webcam itself) is the selected source and a
-    /// camera exists. Persists the camera by name; the share then
-    /// sends screen+webcam as two tracks under one identity.
-    pub(super) fn webcam_together(&mut self, ui: &mut egui::Ui, id: &str) {
-        if matches!(self.cfg.source, SourceChoice::Webcam(_)) || self.webcams.is_empty() {
-            return;
+    fn cam_ativa_nome(&self) -> Option<String> {
+        match &self.cfg.source {
+            SourceChoice::Webcam(n) if !n.is_empty() => Some(n.clone()),
+            _ => self.cfg.webcam.clone().filter(|n| !n.is_empty()),
         }
-        let mut on = self.cfg.webcam.is_some();
-        if ui
-            .checkbox(&mut on, "Webcam junto da tela")
-            .on_hover_text(
-                "Envia sua câmera como uma segunda faixa (sem áudio) junto da tela, na mesma transmissão. Quem assiste escolhe o foco.",
-            )
-            .changed()
-        {
-            self.cfg.webcam = if on {
-                Some(self.webcams.first().map(|c| c.label()).unwrap_or_default())
+    }
+
+    fn cam_dispositivo_escolhido(&self, ui: &egui::Ui) -> String {
+        self.cam_ativa_nome()
+            .or_else(|| cam_dispositivo_salvo(ui))
+            .filter(|n| self.webcams.iter().any(|c| c.label() == *n))
+            .or_else(|| self.webcams.first().map(|c| c.label()))
+            .unwrap_or_default()
+    }
+
+    /// 1.2 Webcam section: on/off selector, device picker and live
+    /// preview card. Off leaves screen-only untouched; on adds the
+    /// camera track next to the screen or makes it the sole source.
+    fn webcam_card(&mut self, ui: &mut egui::Ui, id: &str) {
+        let tem_cameras = !self.webcams.is_empty();
+        let cam_on = self.cam_ativa_nome().is_some();
+        let mut device = self.cam_dispositivo_escolhido(ui);
+        let mut toggle_clicked = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(icon(I_WEBCAM, 18.0, if cam_on { live() } else { mut_() }));
+            let label = if !tem_cameras && !cam_on {
+                "SEM WEBCAM"
+            } else if cam_on {
+                "WEBCAM LIGADA"
             } else {
-                None
+                "LIGAR WEBCAM"
             };
-            self.cfg.save();
-        }
-        if on && self.webcams.len() >= 2 {
-            let mut name = self.cfg.webcam.clone().unwrap_or_default();
-            let before = name.clone();
-            ui.horizontal(|ui| {
-                ui.label(muted("Webcam", 13.0));
-                egui::ComboBox::from_id_salt((id, "together"))
-                    .width(ui.available_width())
-                    .selected_text(name.as_str())
-                    .show_ui(ui, |ui| {
-                        for c in &self.webcams {
-                            ui.selectable_value(&mut name, c.label(), c.label());
-                        }
-                    });
-            });
-            if name != before {
-                self.cfg.webcam = Some(name);
-                self.cfg.save();
+            let enabled = tem_cameras || cam_on;
+            let resp = ui
+                .add_enabled_ui(enabled, |ui| toggle(ui, cam_on, label, 30.0))
+                .inner;
+            if resp.clicked() {
+                toggle_clicked = true;
+            }
+        });
+        if toggle_clicked {
+            if cam_on {
+                if matches!(self.cfg.source, SourceChoice::Webcam(_)) {
+                    self.cfg.source = sem_tela();
+                }
+                self.cfg.webcam = None;
+            } else if !device.is_empty() {
+                if tela_selecionada(&self.cfg.source).is_some() {
+                    self.cfg.webcam = Some(device.clone());
+                } else {
+                    self.cfg.source = SourceChoice::Webcam(device.clone());
+                    self.cfg.webcam = None;
+                }
             }
         }
+        let w = ui.available_width().max(120.0);
+        let ph = (w * 9.0 / 16.0).clamp(90.0, 190.0);
+        let (preview_rect, _) = ui.allocate_exact_size(vec2(w, ph), Sense::hover());
+        screen(
+            ui,
+            preview_rect,
+            Stroke::new(
+                if cam_on { 1.5 } else { 1.0 },
+                if cam_on { live() } else { line() },
+            ),
+        );
+        if cam_on {
+            ui.painter().text(
+                preview_rect.center() - vec2(0.0, 10.0),
+                Align2::CENTER_CENTER,
+                gl(I_WEBCAM),
+                FontId::new(30.0, icons()),
+                live(),
+            );
+            ui.painter().text(
+                preview_rect.center() + vec2(0.0, 22.0),
+                Align2::CENTER_CENTER,
+                "PRÉVIA AO VIVO",
+                FontId::new(10.5, mono()),
+                accent(),
+            );
+            screen_tag(ui, preview_rect, "CAM ON", live());
+            if !device.is_empty() {
+                ui.painter().text(
+                    egui::pos2(preview_rect.left() + 12.0, preview_rect.bottom() - 12.0),
+                    Align2::LEFT_BOTTOM,
+                    device.to_uppercase(),
+                    FontId::new(9.5, mono()),
+                    muted_fg(),
+                );
+            }
+        } else {
+            ui.painter().text(
+                preview_rect.center() - vec2(0.0, 10.0),
+                Align2::CENTER_CENTER,
+                gl(I_WEBCAM),
+                FontId::new(28.0, icons()),
+                dim(),
+            );
+            ui.painter().text(
+                preview_rect.center() + vec2(0.0, 20.0),
+                Align2::CENTER_CENTER,
+                "CÂMERA DESLIGADA",
+                FontId::new(10.5, mono()),
+                muted_fg(),
+            );
+        }
+        ui.label(
+            RichText::new("DISPOSITIVO DE VÍDEO")
+                .font(FontId::new(10.5, mono()))
+                .color(muted_fg()),
+        );
+        if tem_cameras {
+            if self.webcams.len() > 1 {
+                let before = device.clone();
+                egui::ComboBox::from_id_salt((id, "cam-device"))
+                    .width(ui.available_width())
+                    .selected_text(device.clone())
+                    .show_ui(ui, |ui| {
+                        for c in &self.webcams {
+                            let label = c.label();
+                            ui.selectable_value(&mut device, label.clone(), label);
+                        }
+                    });
+                if device != before {
+                    if matches!(self.cfg.source, SourceChoice::Webcam(_)) {
+                        self.cfg.source = SourceChoice::Webcam(device.clone());
+                    } else if self.cfg.webcam.is_some() {
+                        self.cfg.webcam = Some(device.clone());
+                    } else {
+                        salvar_cam_dispositivo(ui, &device);
+                    }
+                }
+            } else {
+                ui.add(egui::Label::new(sb(&device, 13.0)).truncate());
+            }
+        } else {
+            ui.label(muted("Nenhuma webcam encontrada", 12.5));
+        }
+        ui.label(muted("ATÉ 1080P · CAMADA BAIXA 360P30", 11.5));
     }
 
     /// Only shown with more than one camera to pick from.
@@ -825,13 +973,38 @@ impl App {
         self.cfg.source = choice;
     }
 
+    /// Real occupied transmitter slots: the owner admission authority
+    /// (with TTL expiry and exit release), joined-session room-full
+    /// state, or local sessions — whichever is highest, never a guess.
+    fn transmissores_ativos(&self) -> usize {
+        let now = crate::platform::clock::now_secs();
+        let owner_room = self
+            .owner
+            .as_ref()
+            .and_then(|o| o.relay.as_ref())
+            .and_then(|r| r.admission())
+            .map(|a| a.occupied(now))
+            .unwrap_or(0);
+        let join_full = self.sessions.iter().any(|s| {
+            matches!(
+                s.admission_state(),
+                Some(crate::relay::TransmitterState::RoomFull)
+            )
+        });
+        owner_room.max(self.sessions.len()).max(if join_full {
+            crate::relay::MAX_TRANSMITTER_SLOTS
+        } else {
+            0
+        })
+    }
+
     fn motivo_bloqueio_inicio(&self) -> Option<BloqueioInicio> {
         bloqueio_inicio(
             &self.cfg.source,
             &self.monitors,
             &self.windows,
             &self.webcams,
-            self.sessions.len(),
+            self.transmissores_ativos(),
         )
     }
 
@@ -1281,6 +1454,15 @@ impl App {
                             ui.add_space(10.0);
                             ui.vertical(|ui| {
                                 ui.set_width((ui.available_width() - 10.0).max(120.0));
+                                if let Some(b) = bloqueio {
+                                    banner_aviso(ui, b.mensagem());
+                                }
+                                section(
+                                    ui,
+                                    "WEBCAM",
+                                    "prévia e faixa de câmera",
+                                    |ui| self.webcam_card(ui, "picker"),
+                                );
                                 section(ui, "TRANSMISSÃO", "passo 2 de 2", |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 10.0;
@@ -1301,7 +1483,6 @@ impl App {
                                             .font(FontId::new(11.5, mono()))
                                             .color(muted_fg()),
                                     );
-                                    self.webcam_together(ui, "picker");
                                 });
                                 section(ui, "ÁUDIO DO PC", "", |ui| self.audio_picker(ui));
                                 section(
@@ -1313,9 +1494,6 @@ impl App {
                                 section(ui, "CAPTURA", "", |ui| self.capture_options(ui));
                                 if let Some(aviso) = &aviso_soft {
                                     banner_aviso(ui, aviso);
-                                }
-                                if let Some(b) = bloqueio {
-                                    banner_aviso(ui, b.mensagem());
                                 }
                                 if pending {
                                     ui.label(muted(
@@ -1626,6 +1804,8 @@ impl App {
         let enc_state = s.encoder_state();
         let qual = qualidade_do_encoder(&enc_state);
         let warning = enc_state.warning();
+        let sender_tracks = s.hub.sender_tracks();
+        let tem_cam = sender_tracks.1;
         let on = s.preview_on();
         let preview = s.preview.clone();
         let link_sala = link.clone().or_else(|| lan.clone());
@@ -1897,6 +2077,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     status_badge(ui, BadgeState::Live);
                     ui.label(dt(hms(started.elapsed()), 26.0).color(live()));
+                    indicador_cam_ui(ui, sender_tracks);
                     if self.sessions.len() > 1 {
                         let tabs: Vec<(usize, String)> = self
                             .sessions
@@ -1952,14 +2133,31 @@ impl App {
                     );
                 }
                 screen_tag(ui, r, "AO VIVO", live());
+                if tem_cam {
+                    let g = ui.painter().layout_no_wrap(
+                        "CAM".into(),
+                        FontId::new(11.0, display()),
+                        Color32::WHITE,
+                    );
+                    let tag = Rect::from_min_size(
+                        egui::pos2(r.right() - g.size().x - 28.0, r.top() + 12.0),
+                        g.size() + vec2(16.0, 8.0),
+                    );
+                    ui.painter().rect_filled(tag, CORNER_RADIUS, live());
+                    ui.painter()
+                        .galley(tag.min + vec2(8.0, 4.0), g, Color32::WHITE);
+                }
                 ui.add_space(10.0);
                 let (titulo_fonte, _) = self.source_caption();
-                let legenda = legenda_fonte_audio(
+                let mut legenda = legenda_fonte_audio(
                     &titulo_fonte,
                     &self.cfg.audio,
                     matches!(self.cfg.source, SourceChoice::Webcam(_)),
                     self.discord,
                 );
+                if tem_cam {
+                    legenda.push_str(" · CAM ON");
+                }
                 ui.horizontal(|ui| {
                     let room = (ui.available_width() - 260.0).max(100.0);
                     ui.allocate_ui(vec2(room, 46.0), |ui| {
@@ -2464,5 +2662,317 @@ mod tests {
         assert_eq!(app.tela(), Tela::Inicio);
         assert_eq!(crate::app::stop_share_transition(1, 0, 0), Some((0, true)));
         assert_eq!(crate::app::stop_share_transition(0, 0, 0), None);
+    }
+
+    fn run_picker_ui(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(1280.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.ready(ui));
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    fn walk_texts(shape: &egui::Shape, texts: &mut Vec<String>, rects: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let rect = t.galley.rect.translate(t.pos.to_vec2());
+                let text = t.galley.text().to_string();
+                texts.push(text.clone());
+                rects.push((text, rect));
+            }
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk_texts(s, texts, rects);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_texts(out: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for clipped in &out.shapes {
+            walk_texts(&clipped.shape, &mut texts, &mut rects);
+        }
+        texts
+    }
+
+    fn find_text_rect(out: &egui::FullOutput, needle: &str) -> Option<Rect> {
+        let needle_lower = needle.to_lowercase();
+        let mut exact = None;
+        let mut partial = None;
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for clipped in &out.shapes {
+            walk_texts(&clipped.shape, &mut texts, &mut rects);
+        }
+        for (text, rect) in rects {
+            let lower = text.to_lowercase();
+            if exact.is_none() && lower.trim() == needle_lower {
+                exact = Some(rect);
+            } else if partial.is_none() && lower.contains(&needle_lower) {
+                partial = Some(rect);
+            }
+        }
+        exact.or(partial)
+    }
+
+    fn click_picker_text(ctx: &egui::Context, app: &mut App, needle: &str) {
+        let out = run_picker_ui(ctx, app, vec![]);
+        let pos = find_text_rect(&out, needle)
+            .unwrap_or_else(|| panic!("texto {needle:?} não renderizou"))
+            .center();
+        run_picker_ui(
+            ctx,
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        run_picker_ui(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+    }
+
+    fn has_text(out: &egui::FullOutput, needle: &str) -> bool {
+        let needle = needle.to_lowercase();
+        rendered_texts(out)
+            .iter()
+            .any(|t| t.to_lowercase().contains(&needle))
+    }
+
+    #[test]
+    fn source_modes_screen_camera_only_and_both_start_enabled_and_no_source_blocked() {
+        let mut app = App::test_fixture();
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![webcam("Cam")];
+        app.escolher();
+        let ctx = egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+
+        // Screen only: webcam off, preview says off, start enabled.
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = None;
+        assert!(app.pode_iniciar(), "screen-only must start");
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(has_text(&out, "DISPOSITIVO DE VÍDEO"));
+        assert!(has_text(&out, "CÂMERA DESLIGADA"));
+        assert!(!has_text(&out, "CAM ON"));
+
+        // Turning the webcam on next to the screen yields screen + camera.
+        click_picker_text(&ctx, &mut app, "LIGAR WEBCAM");
+        assert_eq!(app.cfg.source, SourceChoice::Monitor(0));
+        assert_eq!(app.cfg.webcam.as_deref(), Some("Cam"));
+        assert!(app.pode_iniciar(), "screen + camera must start");
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(has_text(&out, "CAM ON"), "active preview seal");
+        assert!(has_text(&out, "PRÉVIA AO VIVO"));
+        assert!(has_text(&out, "DISPOSITIVO DE VÍDEO"));
+
+        // Turning it off returns to screen-only.
+        click_picker_text(&ctx, &mut app, "WEBCAM LIGADA");
+        assert_eq!(app.cfg.source, SourceChoice::Monitor(0));
+        assert_eq!(app.cfg.webcam, None);
+        assert!(app.pode_iniciar());
+
+        // Camera only: selecting the webcam source starts with no audio.
+        app.selecionar(SourceChoice::Webcam("Cam".into()));
+        app.cfg.webcam = None;
+        assert!(app.pode_iniciar(), "camera-only must start");
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(has_text(&out, "CAM ON"));
+        assert!(has_text(&out, "Webcam não envia áudio."));
+
+        // No source at all (screen deselected and webcam off) blocks start.
+        app.selecionar(SourceChoice::Window(String::new()));
+        app.cfg.webcam = None;
+        assert_eq!(app.motivo_bloqueio_inicio(), Some(BloqueioInicio::SemFonte));
+        assert!(!app.pode_iniciar(), "no source must block start");
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(has_text(
+            &out,
+            "Escolha uma tela, janela ou webcam para entrar ao vivo."
+        ));
+
+        // Toggling the camera on with no screen selected gives camera-only.
+        click_picker_text(&ctx, &mut app, "LIGAR WEBCAM");
+        assert_eq!(app.cfg.source, SourceChoice::Webcam("Cam".into()));
+        assert_eq!(app.cfg.webcam, None);
+        assert!(app.pode_iniciar(), "camera-only via toggle must start");
+    }
+
+    #[test]
+    fn fifth_transmitter_is_blocked_on_1_2_when_four_are_active_with_clear_message() {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-share-full-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broker = SimulatedBroker::start();
+        let mut cfg = AppConfig::default();
+        let owner = OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+        .expect("fixed room owner");
+        let room = owner.room().clone();
+        let link = owner.invite_link(&room).expect("owner invite");
+        let (_, anchor) = crate::relay::parse_join_link(&link).expect("signed invite");
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let client =
+                crate::relay::TransmitterClient::start(crate::relay::TransmitterClientConfig {
+                    brokers: vec![broker.url()],
+                    room: room.clone(),
+                    owner_pubhex: anchor.clone(),
+                    identity_key: std::sync::Arc::new(crate::relay::new_signing_key()),
+                    sources: vec![crate::relay::TransmitterSource::Screen],
+                    on_granted: std::sync::Arc::new(|| {}),
+                    on_lost: std::sync::Arc::new(|| {}),
+                    request_retry: Duration::from_millis(250),
+                });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !matches!(client.state(), crate::relay::TransmitterState::Granted(_)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "admissão do transmissor"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            clients.push(client);
+        }
+
+        let mut app = App::test_fixture();
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![webcam("Cam")];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = Some("Cam".into());
+        app.escolher();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.motivo_bloqueio_inicio() != Some(BloqueioInicio::SalaCheia) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "quatro transmissores ativos ocupam a sala"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!app.pode_iniciar(), "fifth transmitter must be blocked");
+        let ctx = egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(
+            has_text(&out, "Sala cheia: 4 pessoas já estão transmitindo"),
+            "clear pt-BR full-room message: {:?}",
+            rendered_texts(&out)
+        );
+
+        // One transmitter leaves: the real occupied count drops and 1.2 recovers.
+        drop(clients.remove(0));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.motivo_bloqueio_inicio() == Some(BloqueioInicio::SalaCheia) {
+            assert!(std::time::Instant::now() < deadline, "vaga liberada");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(app.pode_iniciar(), "start recovers after one leaves");
+        drop(clients);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_cam_indicator_reflects_real_sender_tracks() {
+        let hub = crate::rtc::Hub::new(6_000, 5_000, 4, std::sync::Arc::new(|| {}));
+        let ctx = egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        let render = |tracks: (bool, bool)| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    vec2(640.0, 120.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        indicador_cam_ui(ui, tracks);
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Screen-only: real hub sender tracks have no webcam, so no CAM indicator.
+        assert_eq!(hub.sender_tracks(), (true, false));
+        let out = render(hub.sender_tracks());
+        assert!(
+            !has_text(&out, "CAM ON"),
+            "screen-only live must not claim a webcam: {:?}",
+            rendered_texts(&out)
+        );
+
+        // Screen + webcam: the hub's real sender tracks drive CAM ON.
+        hub.set_sender_tracks(true, true);
+        assert_eq!(hub.sender_tracks(), (true, true));
+        let out = render(hub.sender_tracks());
+        assert!(
+            has_text(&out, "CAM ON"),
+            "screen + webcam live shows CAM ON: {:?}",
+            rendered_texts(&out)
+        );
+
+        // Camera-only: still CAM ON.
+        hub.set_sender_tracks(false, true);
+        assert_eq!(hub.sender_tracks(), (false, true));
+        let out = render(hub.sender_tracks());
+        assert!(
+            has_text(&out, "CAM ON"),
+            "camera-only live shows CAM ON: {:?}",
+            rendered_texts(&out)
+        );
+
+        // Back to screen-only: indicator disappears.
+        hub.set_sender_tracks(true, false);
+        let out = render(hub.sender_tracks());
+        assert!(!has_text(&out, "CAM ON"));
     }
 }
