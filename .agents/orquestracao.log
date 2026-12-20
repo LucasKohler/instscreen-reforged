@@ -156,3 +156,4 @@
 2026-12-20 | R2-settings-share-mod | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_71e5a01ff6d1 | agy
 2026-12-20 | CI-linux clippy field_reassign_with_default em share.rs e mod.rs | assumida | ok (cargo fmt --check && cargo clippy --all-targets -- -D warnings) | correção pequena | 1 | - | agy
 2026-12-20 | CI-linux-tests | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_b56167226e27 | agy
+2026-12-20 | CI-linux-live-excluir | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_20c09389158c | agy

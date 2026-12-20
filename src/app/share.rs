@@ -3013,7 +3013,6 @@ mod tests {
         texts
     }
 
-    #[cfg(target_os = "linux")]
     fn run_audio_picker_ui(
         ctx: &egui::Context,
         app: &mut App,
@@ -3845,6 +3844,16 @@ mod tests {
             &AudioMode::ExcludeApps(vec!["zoom".into()])
         );
 
+        // O CI Linux roda sem daemon PipeWire: subir uma captura ativa falha
+        // e o rollback devolveria a regra anterior. Para exercitar o caminho
+        // real de reconfiguração ao vivo sem PipeWire, deixamos a regra
+        // Include com apenas o app ativo incluído: Excluir tira o último
+        // incluído e resolve para Off, modo que a sessão aplica ao vivo sem
+        // recriar a captura.
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.cfg.audio = AudioChoice::Apps(vec!["Teams.exe".into()]);
+        app.audio_included_apps = vec!["Teams.exe".into()];
+
         let ctx = egui::Context::default();
         fonts(&ctx);
         style(&ctx);
@@ -3883,18 +3892,20 @@ mod tests {
         );
 
         assert!(
-            app.cfg
-                .audio_excluded_apps
-                .iter()
-                .any(|e| exe_matches(e, "teams")),
-            "Excluir adiciona o executável ativo: {:?}",
-            app.cfg.audio_excluded_apps
+            app.audio_included_apps.is_empty(),
+            "Excluir tira o app ativo da regra Include: {:?}",
+            app.audio_included_apps
         );
         assert_eq!(app.sessions.len(), 1, "reconfiguração não recria sessão");
         assert_eq!(
             app.sessions[0].audio_mode(),
-            &AudioMode::ExcludeApps(app.cfg.audio_excluded_apps.clone()),
+            &AudioMode::Off,
             "sessão ao vivo recebe o novo modo via reconfigure_audio"
+        );
+        assert!(
+            app.error.is_none(),
+            "reconfiguração ao vivo sem erro: {:?}",
+            app.error
         );
         let out = run_audio_picker_ui(&ctx, &mut app, vec![]);
         assert!(
@@ -3906,6 +3917,72 @@ mod tests {
         drop(app);
         drop(broker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excluir_call_app_warning_adds_app_to_exclude_rule() {
+        let mut app = App::test_fixture();
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = vec!["zoom".into()];
+        app.active_audio_sessions = vec![("Teams.exe".into(), 0.8)];
+
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let out = run_audio_picker_ui(&ctx, &mut app, vec![]);
+        assert!(
+            has_text(&out, "O Microsoft Teams vai aparecer na transmissão"),
+            "aviso âmbar do app de chamada: {:?}",
+            rendered_texts(&out)
+        );
+        assert!(has_text(&out, "Excluir"));
+        let pos = find_text_rect(&out, "Excluir")
+            .expect("botão Excluir visível")
+            .center();
+        run_audio_picker_ui(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        run_audio_picker_ui(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(
+            app.cfg
+                .audio_excluded_apps
+                .iter()
+                .any(|e| exe_matches(e, "teams")),
+            "Excluir adiciona o executável ativo: {:?}",
+            app.cfg.audio_excluded_apps
+        );
+        assert!(
+            app.error.is_none(),
+            "aplicação da regra sem erro: {:?}",
+            app.error
+        );
+        let out = run_audio_picker_ui(&ctx, &mut app, vec![]);
+        assert!(
+            !has_text(&out, "vai aparecer na transmissão"),
+            "aviso some depois de excluir: {:?}",
+            rendered_texts(&out)
+        );
     }
 
     #[test]
