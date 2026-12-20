@@ -6,8 +6,8 @@ pub(crate) use crate::media::audio::*;
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{
-    AtomicBool,
-    Ordering::{Acquire, Relaxed, Release},
+    AtomicBool, AtomicU8,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -425,10 +425,12 @@ impl ReconnectState {
     }
 }
 
+#[cfg(test)]
 fn cancelled_request(cancelled: Option<&AtomicBool>) -> bool {
     cancelled.is_some_and(|c| c.load(Acquire))
 }
 
+#[cfg(test)]
 fn commit_mode_pair(
     state: &mut CaptureState,
     mode: &mut AudioMode,
@@ -448,6 +450,207 @@ fn commit_mode_pair(
     }
     drop(previous_state);
     true
+}
+
+const REQUEST_PENDING: u8 = 0;
+const REQUEST_COMMITTED: u8 = 1;
+const REQUEST_CANCELLED: u8 = 2;
+const SNAPSHOT_RETRY_LIMIT: usize = 3;
+
+struct ReconfigureGate(AtomicU8);
+
+impl ReconfigureGate {
+    fn new() -> Self {
+        Self(AtomicU8::new(REQUEST_PENDING))
+    }
+
+    fn try_commit(&self) -> bool {
+        self.0
+            .compare_exchange(REQUEST_PENDING, REQUEST_COMMITTED, AcqRel, Acquire)
+            .is_ok()
+    }
+
+    fn try_cancel(&self) -> bool {
+        self.0
+            .compare_exchange(REQUEST_PENDING, REQUEST_CANCELLED, AcqRel, Acquire)
+            .is_ok()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Acquire) == REQUEST_CANCELLED
+    }
+}
+
+fn await_reconfigure_reply(
+    reply_rx: &Receiver<Result<()>>,
+    gate: &ReconfigureGate,
+    timeout: Duration,
+) -> Result<()> {
+    match reply_rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if gate.try_cancel() {
+                Err(anyhow!("thread de áudio não respondeu"))
+            } else {
+                match reply_rx.recv() {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow!("thread de áudio encerrada")),
+                }
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = gate.try_cancel();
+            Err(anyhow!("thread de áudio encerrada"))
+        }
+    }
+}
+
+fn reply_then_drop<T>(reply: SyncSender<Result<()>>, result: Result<()>, retired: Option<T>) {
+    let _ = reply.try_send(result);
+    drop(retired);
+}
+
+struct CommitOutcome {
+    committed: bool,
+    retired: Option<CaptureState>,
+}
+
+fn commit_capture_state(
+    state: &mut CaptureState,
+    mode: &mut AudioMode,
+    new_state: CaptureState,
+    new_mode: AudioMode,
+    gate: Option<&ReconfigureGate>,
+) -> CommitOutcome {
+    if gate.is_some_and(|gate| !gate.try_commit()) {
+        return CommitOutcome {
+            committed: false,
+            retired: Some(new_state),
+        };
+    }
+    let previous_state = std::mem::replace(state, new_state);
+    *mode = new_mode;
+    CommitOutcome {
+        committed: true,
+        retired: Some(previous_state),
+    }
+}
+
+fn snapshot_misses_notified_pid(ps: &[(u32, u32, String)], pending: &[u32]) -> bool {
+    pending
+        .iter()
+        .any(|&pid| pid != 0 && !ps.iter().any(|(candidate, _, _)| *candidate == pid))
+}
+
+fn process_snapshot_for_refresh<F: FnMut() -> Vec<(u32, u32, String)>>(
+    mut snapshot: F,
+    pending: &[u32],
+    endpoints_synced: bool,
+) -> Vec<(u32, u32, String)> {
+    let mut ps = snapshot();
+    if endpoints_synced || snapshot_misses_notified_pid(&ps, pending) {
+        let mut retries = 0;
+        loop {
+            ps = snapshot();
+            retries += 1;
+            if !snapshot_misses_notified_pid(&ps, pending) || retries >= SNAPSHOT_RETRY_LIMIT {
+                break;
+            }
+        }
+    }
+    ps
+}
+
+fn active_held_session_pids<S>(
+    held: &mut Vec<S>,
+    alive: &HashSet<u32>,
+    pid_of: impl Fn(&S) -> u32,
+    state_of: impl Fn(&S) -> Option<AudioSessionState>,
+) -> Vec<u32> {
+    let mut active = Vec::new();
+    held.retain(|session| {
+        let pid = pid_of(session);
+        if !alive.contains(&pid) {
+            return false;
+        }
+        match state_of(session) {
+            Some(state) if state == AudioSessionStateActive => {
+                active.push(pid);
+                true
+            }
+            Some(state) if state == AudioSessionStateInactive => true,
+            _ => false,
+        }
+    });
+    active.sort_unstable();
+    active.dedup();
+    active
+}
+
+fn take_active_held_session_pids(
+    held: &Arc<Mutex<Vec<HeldSession>>>,
+    alive: &HashSet<u32>,
+) -> Vec<u32> {
+    let mut sessions = held.lock().unwrap_or_else(|e| e.into_inner());
+    active_held_session_pids(
+        &mut sessions,
+        alive,
+        |session| session.pid,
+        |session| unsafe { session.control.GetState().ok() },
+    )
+}
+
+fn merge_session_observations(
+    enumerated: Vec<u32>,
+    pending: Vec<u32>,
+    held_active: Vec<u32>,
+) -> Vec<u32> {
+    let mut observed = merge_observed_pids(enumerated, pending);
+    observed.extend(held_active);
+    observed.sort_unstable();
+    observed.dedup();
+    observed
+}
+
+struct EndpointEnumeration {
+    observed: Vec<u32>,
+    failed: Vec<usize>,
+    fatal: Option<anyhow::Error>,
+}
+
+fn enumerate_endpoint_sessions<T, F>(
+    endpoints: &[(String, T)],
+    mut enumerate: F,
+) -> EndpointEnumeration
+where
+    F: FnMut(&T) -> Result<Vec<u32>>,
+{
+    let mut observed = Vec::new();
+    let mut failed = Vec::new();
+    let mut fatal = None;
+    let mut healthy = 0usize;
+    for (idx, (id, endpoint)) in endpoints.iter().enumerate() {
+        match enumerate(endpoint) {
+            Ok(pids) => {
+                healthy += 1;
+                observed.extend(pids);
+            }
+            Err(err) => {
+                let is_fatal = is_device_invalidated(&err) || is_legacy_error(&err);
+                eprintln!("[audio] falha ao enumerar sessões da saída {id}: {err:#}");
+                failed.push(idx);
+                if is_fatal && fatal.is_none() {
+                    fatal = Some(err);
+                }
+            }
+        }
+    }
+    let fatal = if healthy == 0 { fatal } else { None };
+    EndpointEnumeration {
+        observed,
+        failed,
+        fatal,
+    }
 }
 
 fn is_legacy_loopback_error(code: i32) -> bool {
@@ -495,7 +698,7 @@ pub struct AudioCapture {
 struct ModeRequest {
     mode: AudioMode,
     reply: SyncSender<Result<()>>,
-    cancelled: Arc<AtomicBool>,
+    gate: Arc<ReconfigureGate>,
 }
 
 fn validate_mode(mode: &AudioMode) -> Result<()> {
@@ -537,25 +740,15 @@ impl AudioCapture {
     pub fn reconfigure(&self, mode: AudioMode) -> Result<()> {
         validate_mode(&mode)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(ReconfigureGate::new());
         self.mode_tx
             .send(ModeRequest {
                 mode,
                 reply: reply_tx,
-                cancelled: cancelled.clone(),
+                gate: gate.clone(),
             })
             .map_err(|_| anyhow!("thread de áudio encerrada"))?;
-        match reply_rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                cancelled.store(true, Release);
-                Err(anyhow!("thread de áudio não respondeu"))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                cancelled.store(true, Release);
-                Err(anyhow!("thread de áudio encerrada"))
-            }
-        }
+        await_reconfigure_reply(&reply_rx, &gate, Duration::from_secs(10))
     }
 
     #[allow(dead_code)]
@@ -637,11 +830,21 @@ enum CaptureState {
     Dynamic(DynamicCapture),
 }
 
+struct HeldSession {
+    pid: u32,
+    control: IAudioSessionControl,
+}
+
+// WASAPI session controls are free-threaded MTA objects; the callback that stores the control
+// and the audio worker that queries GetState both run in MTA, serialized by the shared mutex.
+unsafe impl Send for HeldSession {}
+
 struct DynamicCapture {
     managers: Vec<(String, IAudioSessionManager2)>,
     notification: IAudioSessionNotification,
     notify_event: Arc<Event>,
     pending_pids: Arc<Mutex<Vec<u32>>>,
+    held_sessions: Arc<Mutex<Vec<HeldSession>>>,
     excluded_names: Vec<String>,
     extra_excluded_roots: Vec<u32>,
     tracked: BTreeMap<u32, u64>,
@@ -657,6 +860,10 @@ impl Drop for DynamicCapture {
                 let _ = manager.UnregisterSessionNotification(&self.notification);
             }
         }
+        self.held_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -671,9 +878,11 @@ impl DynamicCapture {
         }
         let notify_event = Arc::new(Event(unsafe { CreateEventW(None, false, false, None)? }));
         let pending_pids = Arc::new(Mutex::new(Vec::new()));
+        let held_sessions = Arc::new(Mutex::new(Vec::new()));
         let notification: IAudioSessionNotification = SessionNotification {
             event: notify_event.clone(),
             pending_pids: pending_pids.clone(),
+            held_sessions: held_sessions.clone(),
         }
         .into();
         register_session_notifications(&managers, &notification)?;
@@ -682,6 +891,7 @@ impl DynamicCapture {
             notification,
             notify_event,
             pending_pids,
+            held_sessions,
             excluded_names,
             extra_excluded_roots,
             tracked: BTreeMap::new(),
@@ -693,26 +903,55 @@ impl DynamicCapture {
         Ok(dynamic)
     }
 
-    fn sync_managers(&mut self) -> Result<()> {
+    fn sync_managers(&mut self) -> Result<bool> {
         let wanted = active_render_managers()?;
         let current_ids: Vec<String> = self.managers.iter().map(|(id, _)| id.clone()).collect();
         let wanted_ids: Vec<String> = wanted.iter().map(|(id, _)| id.clone()).collect();
         if !endpoint_set_changed(&current_ids, &wanted_ids) {
-            return Ok(());
+            return Ok(false);
         }
-        register_session_notifications(&wanted, &self.notification)?;
-        for (_, manager) in &self.managers {
-            unsafe {
-                let _ = manager.UnregisterSessionNotification(&self.notification);
+        let existing: HashMap<String, IAudioSessionManager2> = self
+            .managers
+            .iter()
+            .map(|(id, manager)| (id.clone(), manager.clone()))
+            .collect();
+        let mut next = Vec::with_capacity(wanted.len());
+        let mut newly_registered: Vec<IAudioSessionManager2> = Vec::new();
+        for (id, wanted_manager) in wanted {
+            if let Some(current) = existing.get(&id) {
+                next.push((id, current.clone()));
+                continue;
+            }
+            if let Err(err) =
+                unsafe { wanted_manager.RegisterSessionNotification(&self.notification) }
+            {
+                for manager in &newly_registered {
+                    unsafe {
+                        let _ = manager.UnregisterSessionNotification(&self.notification);
+                    }
+                }
+                return Err(err.into());
+            }
+            newly_registered.push(wanted_manager.clone());
+            next.push((id, wanted_manager));
+        }
+        let retained: HashSet<&str> = next.iter().map(|(id, _)| id.as_str()).collect();
+        for (id, manager) in &self.managers {
+            if !retained.contains(id.as_str()) {
+                unsafe {
+                    let _ = manager.UnregisterSessionNotification(&self.notification);
+                }
             }
         }
-        self.managers = wanted;
-        Ok(())
+        self.managers = next;
+        Ok(true)
     }
 
     fn refresh(&mut self, now_ms: u64) -> Result<()> {
         self.last_refresh_ms = now_ms;
-        let ps = processes();
+        let endpoints_synced = self.sync_managers()?;
+        let pending = take_pending_pids(&self.pending_pids);
+        let ps = process_snapshot_for_refresh(processes, &pending, endpoints_synced);
         let own = std::process::id();
         let alive: HashSet<u32> = ps.iter().map(|(pid, _, _)| *pid).collect();
         let cache = std::cell::RefCell::new(HashMap::new());
@@ -730,17 +969,39 @@ impl DynamicCapture {
         } else {
             self.tracked.clear();
         }
-        let pending = take_pending_pids(&self.pending_pids);
-        self.sync_managers()?;
-        let mut observed = Vec::new();
-        for (_, manager) in &self.managers {
-            observed.extend(
-                enumerate_active_sessions(manager)?
-                    .into_iter()
-                    .map(|(pid, _)| pid),
-            );
+        let EndpointEnumeration {
+            observed: enumerated,
+            failed,
+            fatal,
+        } = enumerate_endpoint_sessions(&self.managers, |manager| {
+            Ok(enumerate_active_sessions(manager)?
+                .into_iter()
+                .map(|(pid, _)| pid)
+                .collect())
+        });
+        if let Some(err) = fatal {
+            return Err(err);
         }
-        let observed = merge_observed_pids(observed, pending);
+        if !failed.is_empty() {
+            let failed: HashSet<usize> = failed.into_iter().collect();
+            let old = std::mem::take(&mut self.managers);
+            for (idx, (id, manager)) in old.into_iter().enumerate() {
+                if failed.contains(&idx) {
+                    unsafe {
+                        let _ = manager.UnregisterSessionNotification(&self.notification);
+                    }
+                    eprintln!("[audio] saída {id} descartada para re-sincronizar no próximo ciclo");
+                } else {
+                    self.managers.push((id, manager));
+                }
+            }
+        }
+        let held_active = if snapshot_ok {
+            take_active_held_session_pids(&self.held_sessions, &alive)
+        } else {
+            Vec::new()
+        };
+        let observed = merge_session_observations(enumerated, pending, held_active);
         let desired = if snapshot_ok {
             plan_include_targets(
                 &ps,
@@ -860,51 +1121,69 @@ fn audio_thread(
 
 impl AudioEngine {
     fn apply_mode(&mut self, mode: AudioMode) -> Result<()> {
-        self.apply_mode_cancellable(mode, None)
+        let (result, retired) = self.apply_mode_gated(mode, None);
+        drop(retired);
+        result
     }
 
-    fn apply_mode_cancellable(
+    fn apply_mode_gated(
         &mut self,
         mode: AudioMode,
-        cancelled: Option<&AtomicBool>,
-    ) -> Result<()> {
-        validate_mode(&mode)?;
-        if cancelled_request(cancelled) {
-            bail!("reconfiguração cancelada");
+        gate: Option<&ReconfigureGate>,
+    ) -> (Result<()>, Option<CaptureState>) {
+        if let Err(e) = validate_mode(&mode) {
+            if gate.is_some_and(|gate| !gate.try_commit()) {
+                return (Err(anyhow!("reconfiguração cancelada")), None);
+            }
+            return (Err(e), None);
+        }
+        if gate.is_some_and(ReconfigureGate::is_cancelled) {
+            return (Err(anyhow!("reconfiguração cancelada")), None);
         }
         if self.legacy.load(Relaxed) {
-            if !commit_mode_pair(
+            let outcome = commit_capture_state(
                 &mut self.state,
                 &mut self.mode,
                 CaptureState::Legacy,
                 mode,
-                cancelled,
-            ) {
-                bail!("reconfiguração cancelada");
+                gate,
+            );
+            if outcome.committed {
+                return (Ok(()), outcome.retired);
             }
-            return Ok(());
+            return (Err(anyhow!("reconfiguração cancelada")), outcome.retired);
         }
         match build_state(&mode) {
             Ok(state) => {
-                if !commit_mode_pair(&mut self.state, &mut self.mode, state, mode, cancelled) {
-                    bail!("reconfiguração cancelada");
+                let outcome =
+                    commit_capture_state(&mut self.state, &mut self.mode, state, mode, gate);
+                if outcome.committed {
+                    (Ok(()), outcome.retired)
+                } else {
+                    (Err(anyhow!("reconfiguração cancelada")), outcome.retired)
                 }
-                Ok(())
             }
             Err(e) if is_legacy_error(&e) => {
-                if !commit_mode_pair(
+                let outcome = commit_capture_state(
                     &mut self.state,
                     &mut self.mode,
                     CaptureState::Legacy,
                     mode,
-                    cancelled,
-                ) {
-                    bail!("reconfiguração cancelada");
+                    gate,
+                );
+                if outcome.committed {
+                    self.legacy.store(true, Release);
+                    (Ok(()), outcome.retired)
+                } else {
+                    (Err(anyhow!("reconfiguração cancelada")), outcome.retired)
                 }
-                self.legacy.store(true, Release);
-                Ok(())
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                if gate.is_some_and(|gate| !gate.try_commit()) {
+                    return (Err(anyhow!("reconfiguração cancelada")), None);
+                }
+                (Err(e), None)
+            }
         }
     }
 
@@ -938,21 +1217,13 @@ impl AudioEngine {
         self.rtp_anchor = Instant::now() + FRAME_MS;
         while !self.stop.load(Relaxed) {
             while let Ok(req) = self.cmd_rx.try_recv() {
-                let ModeRequest {
-                    mode,
-                    reply,
-                    cancelled,
-                } = req;
-                if cancelled.load(Acquire) {
-                    let _ = reply.try_send(Err(anyhow!("reconfiguração cancelada")));
-                    continue;
-                }
-                let result = self.apply_mode_cancellable(mode, Some(&cancelled));
+                let ModeRequest { mode, reply, gate } = req;
+                let (result, retired) = self.apply_mode_gated(mode, Some(&gate));
                 if result.is_ok() {
                     self.reconnect = None;
                 }
                 self.sync_rtp_clock(Instant::now());
-                let _ = reply.try_send(result);
+                reply_then_drop(reply, result, retired);
             }
             if matches!(self.state, CaptureState::Legacy) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1240,6 +1511,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
 struct SessionNotification {
     event: Arc<Event>,
     pending_pids: Arc<Mutex<Vec<u32>>>,
+    held_sessions: Arc<Mutex<Vec<HeldSession>>>,
 }
 
 impl IAudioSessionNotification_Impl for SessionNotification_Impl {
@@ -1253,8 +1525,19 @@ impl IAudioSessionNotification_Impl for SessionNotification_Impl {
                 .and_then(|ctrl| ctrl.cast::<IAudioSessionControl2>().ok())
                 .and_then(|ctrl| ctrl.GetProcessId().ok())
         };
-        if let Some(pid) = pid {
+        if let Some(pid) = pid
+            && pid != 0
+        {
             enqueue_pending_pid(&self.pending_pids, pid);
+            if let Some(control) = new_session.as_ref() {
+                self.held_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(HeldSession {
+                        pid,
+                        control: control.clone(),
+                    });
+            }
         }
         unsafe { SetEvent(self.event.0) }
     }
@@ -2221,5 +2504,275 @@ mod isolation_tests {
         let birth = |p| Some([0, 100, 200, 0, 0, 0, 0, 0, 0, 500, 600][p as usize]);
         assert_eq!(adopted_in(&ps, birth, 9), ["explorer.exe"]);
         assert!(adopted_in(&ps, birth, 10).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod lote1_regression_tests {
+    use super::*;
+
+    fn proc(pid: u32, parent: u32, exe: &str) -> (u32, u32, String) {
+        (pid, parent, exe.to_string())
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    struct SlowDrop {
+        started: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            let _ = self.started.send(());
+            let _ = self.release.recv_timeout(Duration::from_millis(300));
+        }
+    }
+
+    #[test]
+    fn reconfigure_cancelled_before_commit_does_not_apply_filter_or_legacy() {
+        let gate = ReconfigureGate::new();
+        assert!(gate.try_cancel());
+        let mut state = CaptureState::Off;
+        let mut mode = AudioMode::System;
+        let result = commit_capture_state(
+            &mut state,
+            &mut mode,
+            CaptureState::Legacy,
+            AudioMode::Off,
+            Some(&gate),
+        );
+        assert!(
+            !result.committed,
+            "worker must be rejected after caller cancelled"
+        );
+        assert!(
+            matches!(state, CaptureState::Off),
+            "new filter or legacy fallback must not be applied"
+        );
+        assert_eq!(mode, AudioMode::System);
+        assert!(
+            !gate.try_commit(),
+            "worker cannot commit once caller cancelled"
+        );
+
+        let accepted = ReconfigureGate::new();
+        let previous = commit_capture_state(
+            &mut state,
+            &mut mode,
+            CaptureState::Legacy,
+            AudioMode::Off,
+            Some(&accepted),
+        );
+        assert!(previous.committed, "pending request commits");
+        assert!(matches!(previous.retired, Some(CaptureState::Off)));
+        assert!(matches!(state, CaptureState::Legacy));
+        assert_eq!(mode, AudioMode::Off);
+    }
+
+    #[test]
+    fn reconfigure_timeout_after_commit_waits_for_real_result() {
+        let gate = Arc::new(ReconfigureGate::new());
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let (committed_tx, committed_rx) = mpsc::channel();
+        let worker_gate = gate.clone();
+        let worker = std::thread::spawn(move || {
+            assert!(worker_gate.try_commit());
+            committed_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            reply_tx.send(Ok(())).unwrap();
+        });
+        committed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let result = await_reconfigure_reply(&reply_rx, &gate, Duration::from_millis(20));
+        assert!(
+            result.is_ok(),
+            "committed request must return its real result instead of timeout: {result:?}"
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn reconfigure_reply_arrives_before_slow_previous_state_drop() {
+        let gate = Arc::new(ReconfigureGate::new());
+        assert!(gate.try_commit());
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let (drop_started_tx, drop_started_rx) = mpsc::channel();
+        let (drop_release_tx, drop_release_rx) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            reply_then_drop(
+                reply_tx,
+                Ok(()),
+                Some(SlowDrop {
+                    started: drop_started_tx,
+                    release: drop_release_rx,
+                }),
+            );
+        });
+        drop_started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("slow previous state drop should start");
+        let started = Instant::now();
+        let result = await_reconfigure_reply(&reply_rx, &gate, Duration::from_millis(50));
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_ok(),
+            "worker already committed; caller must receive confirmation, not timeout: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "reply must not wait for slow previous-state drop: {elapsed:?}"
+        );
+        let _ = drop_release_tx.send(());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn refresh_snapshot_retakes_when_notified_child_missing_from_first_snapshot() {
+        let stale = vec![proc(10, 0, "instscreen.exe"), proc(20, 0, "game.exe")];
+        let fresh = vec![
+            proc(10, 0, "instscreen.exe"),
+            proc(20, 0, "game.exe"),
+            proc(30, 20, "Discord.exe"),
+        ];
+        let mut calls = 0usize;
+        let pending = vec![30u32];
+        let ps = process_snapshot_for_refresh(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    stale.clone()
+                } else {
+                    fresh.clone()
+                }
+            },
+            &pending,
+            false,
+        );
+        assert!(
+            calls >= 2,
+            "missing notified pid must force a fresh process snapshot"
+        );
+        assert_eq!(ps, fresh);
+        let birth = |pid: u32| -> Option<u64> {
+            match pid {
+                10 => Some(50),
+                20 => Some(100),
+                30 => Some(200),
+                _ => None,
+            }
+        };
+        let observed = merge_observed_pids(vec![20], pending);
+        let desired = plan_include_targets(&ps, &birth, 10, &names(&["Discord"]), &[], &observed);
+        assert!(
+            desired.is_empty(),
+            "parent tree with a newly notified Discord child must be cut: {desired:?}"
+        );
+        let (_, to_close) = reconcile_clients(&[20], &desired);
+        assert_eq!(to_close, vec![20], "parent client must not survive");
+    }
+
+    #[test]
+    fn refresh_snapshot_retakes_after_endpoint_resync() {
+        let mut calls = 0usize;
+        let ps = process_snapshot_for_refresh(
+            || {
+                calls += 1;
+                vec![proc(10 + calls as u32, 0, "instscreen.exe")]
+            },
+            &[],
+            true,
+        );
+        assert!(calls >= 2, "endpoint resync must retake the snapshot");
+        assert_eq!(ps[0].0, 12);
+    }
+
+    #[test]
+    fn notified_session_stays_captured_when_enumerator_omits_it_and_expires_when_inactive() {
+        struct MockSession {
+            pid: u32,
+            active: bool,
+            expired: bool,
+        }
+
+        let ps = vec![proc(10, 0, "instscreen.exe"), proc(20, 0, "game.exe")];
+        let birth = |pid: u32| -> Option<u64> {
+            match pid {
+                10 => Some(50),
+                20 => Some(100),
+                _ => None,
+            }
+        };
+        let alive: HashSet<u32> = [10, 20].into_iter().collect();
+        let mut held = vec![MockSession {
+            pid: 20,
+            active: true,
+            expired: false,
+        }];
+        let mut tracked = BTreeMap::new();
+        let mut pending = vec![20u32];
+        let state_of = |s: &MockSession| {
+            if s.expired {
+                None
+            } else if s.active {
+                Some(AudioSessionStateActive)
+            } else {
+                Some(AudioSessionStateInactive)
+            }
+        };
+        for now_ms in [0u64, 400, 800, 1200, 1600, 2000] {
+            let held_active = active_held_session_pids(&mut held, &alive, |s| s.pid, state_of);
+            let observed =
+                merge_session_observations(Vec::new(), std::mem::take(&mut pending), held_active);
+            let desired = plan_include_targets(&ps, &birth, 10, &[], &[], &observed);
+            update_tracked_targets(&mut tracked, &desired, &alive, now_ms, SESSION_TTL_MS);
+            assert!(
+                tracked.contains_key(&20),
+                "notified session must stay captured at {now_ms}ms while active (observed={observed:?}, desired={desired:?})"
+            );
+        }
+        assert_eq!(held.len(), 1, "active session reference is retained");
+
+        held[0].active = false;
+        for (now_ms, expect_present) in [(2400u64, true), (3601, false)] {
+            let held_active = active_held_session_pids(&mut held, &alive, |s| s.pid, state_of);
+            let observed = merge_session_observations(Vec::new(), Vec::new(), held_active);
+            let desired = plan_include_targets(&ps, &birth, 10, &[], &[], &observed);
+            update_tracked_targets(&mut tracked, &desired, &alive, now_ms, SESSION_TTL_MS);
+            assert_eq!(
+                tracked.contains_key(&20),
+                expect_present,
+                "inactive session ttl behavior at {now_ms}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_endpoint_enumeration_error_is_isolated_and_keeps_healthy_sessions() {
+        let endpoints = vec![("primary".to_string(), 1u8), ("usb".to_string(), 2u8)];
+        let result = enumerate_endpoint_sessions(&endpoints, |id| match *id {
+            1 => Ok(vec![20]),
+            _ => Err(windows::core::HRESULT(0x80004005u32 as i32)
+                .ok()
+                .unwrap_err()
+                .into()),
+        });
+        assert_eq!(result.observed, vec![20]);
+        assert_eq!(result.failed, vec![1]);
+        assert!(
+            result.fatal.is_none(),
+            "secondary generic failure must not abort healthy endpoint capture"
+        );
+
+        let all_failed = enumerate_endpoint_sessions(&endpoints, |_| {
+            Err(AUDCLNT_E_DEVICE_INVALIDATED.ok().unwrap_err().into())
+        });
+        assert!(all_failed.observed.is_empty());
+        assert_eq!(all_failed.failed, vec![0, 1]);
+        assert!(
+            all_failed.fatal.is_some(),
+            "no healthy output plus device invalidation stays fatal"
+        );
     }
 }
