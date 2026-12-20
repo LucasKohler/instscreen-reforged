@@ -126,3 +126,7 @@
 2026-12-20 | R1-A stats-pipeline | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_2d96bf83665e | agy
 2026-12-20 | R1-B watch-viewer | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d5ce8e0445c6 | agy
 2026-12-20 | R1-D mod-share | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_ef2d1b3fb44f | agy
+2026-12-20 | revisão area-1 R1: 12 achados, 10 corrigidos, 2 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_360488158e94 | agy
+2026-12-20 | revisão area-2 R1: 8 achados, 8 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_18dcc9e34243 | agy
+2026-12-20 | revisão area-1 R2: 8 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_4abceca64fab | agy
+2026-12-20 | revisão area-2 R2: 7 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_935c86e4433d | agy
