@@ -119,3 +119,4 @@
 2026-12-16 | 3.1-rotulo-bitrate | assumida | ok (just verify em Windows e Arch; just clippy-windows) | correção pequena | 1 | - | codex
 2026-12-20 | 4.1 | aceita | ok (just verify; just clippy-windows) | - | 2 | pi ctx_9737090bbe24 | agy
 2026-12-20 | 5.1 | aceita | ok (just verify; just clippy-windows) | - | 1 | pi ctx_750ee271bdb1 | agy
+2026-12-20 | 7.1 | aceita | ok (just verify; just clippy-windows) | - | 1 | pi ctx_cae65dd29bf7 | agy

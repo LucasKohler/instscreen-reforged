@@ -33,7 +33,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 7. Webcam · 1.2/1.3 e 2.3
 
-- [ ] 7.1 [worker] ALVOS — `src/app/share.rs`, `src/app/watch.rs`. DEPENDE DE — 3.1, 4.1. Adicionar seletor, prévia e indicador CAM nas telas do transmissor e faixa de webcam na 2.3. Verificar tela só, câmera só e ambas, além de bloqueio de iniciar para quinto transmissor com mensagem. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [x] 7.1 [worker] ALVOS — `src/app/share.rs`, `src/app/watch.rs`. DEPENDE DE — 3.1, 4.1. Adicionar seletor, prévia e indicador CAM nas telas do transmissor e faixa de webcam na 2.3. Verificar tela só, câmera só e ambas, além de bloqueio de iniciar para quinto transmissor com mensagem. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 
 ## 8. Várias transmissões · 2.4–2.6
 
