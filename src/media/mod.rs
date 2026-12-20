@@ -14,7 +14,9 @@ pub mod gpu;
 pub mod h264;
 pub mod pipeline;
 pub mod playback;
-#[cfg(target_os = "linux")]
+// Pure PipeWire matching logic: production only on Linux, but its unit tests must run on both
+// targets (same pattern as `vdec` below).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod pwmatch;
 // On Windows only the staging copy is used in production (the VA launch string and state
 // machines are Linux-only there); their tests still run on both platforms.
