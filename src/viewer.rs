@@ -1045,6 +1045,11 @@ pub struct Watch {
     stop: Arc<AtomicBool>,
     /// Pure direct-connection state shared with the watch loop (screen 3.1).
     connection: Arc<Mutex<Connection>>,
+    /// Real attempt progress shared with the watch loop (screen 2.2):
+    /// authenticated SDP (signaling) and the DTLS/ICE `Event::Connected`.
+    attempt_meta: Arc<Mutex<AttemptMeta>>,
+    dtls_connected: Arc<AtomicBool>,
+    attempt_first_frame: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     /// Room-wide decode budget account (R1): the shared registry
     /// this watch publishes its tracks into, keyed by `budget_owner`.
@@ -1131,6 +1136,9 @@ impl Watch {
         tracker.lock().unwrap().started(Instant::now());
         let tracks = [TrackHandle::new(), TrackHandle::new()];
         let budget_owner = format!("w{}:", NEXT_WATCH_BUDGET_ID.fetch_add(1, Relaxed));
+        let attempt_meta = Arc::new(Mutex::new(AttemptMeta::default()));
+        let dtls_connected = Arc::new(AtomicBool::new(false));
+        let attempt_first_frame = Arc::new(AtomicBool::new(false));
         let mut w = Self {
             phase: Arc::new(Mutex::new(Phase::Connecting("Preparando conexão…".into()))),
             stats: Arc::default(),
@@ -1144,6 +1152,9 @@ impl Watch {
             internet,
             stop: Arc::default(),
             connection: Arc::new(Mutex::new(Connection::new())),
+            attempt_meta: attempt_meta.clone(),
+            dtls_connected: dtls_connected.clone(),
+            attempt_first_frame: attempt_first_frame.clone(),
             thread: None,
             budget: budget.clone(),
             budget_owner: budget_owner.clone(),
@@ -1160,7 +1171,9 @@ impl Watch {
             tracker,
             stop: w.stop.clone(),
             connection: w.connection.clone(),
-            attempt_meta: Arc::new(Mutex::new(AttemptMeta::default())),
+            attempt_meta,
+            dtls_connected,
+            attempt_first_frame,
             repaint,
             budget,
             budget_owner,
@@ -1197,6 +1210,48 @@ impl Watch {
         self.tracker.lock().unwrap().has_delivered()
     }
 
+    /// Real progress of the current attempt for the 2.2 checklist: only
+    /// authenticated signaling, the ICE/DTLS connected event and a decoded
+    /// frame ever advance a step.
+    pub(crate) fn connection_progress(&self) -> ConnectionProgress {
+        ConnectionProgress {
+            signaling: self.attempt_meta.lock().unwrap().sdp_authenticated,
+            dtls: self.dtls_connected.load(Relaxed),
+            first_frame: self.attempt_first_frame.load(Relaxed),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_progress(&self, signaling: bool, dtls: bool, first_frame: bool) {
+        self.attempt_meta.lock().unwrap().sdp_authenticated = signaling;
+        self.dtls_connected.store(dtls, Relaxed);
+        self.attempt_first_frame.store(first_frame, Relaxed);
+        if first_frame {
+            let now = Instant::now();
+            let mut tracker = self.tracker.lock().unwrap();
+            tracker.started(now);
+            tracker.frame_delivered(now);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reset_progress(&self) {
+        *self.attempt_meta.lock().unwrap() = AttemptMeta::default();
+        self.dtls_connected.store(false, Relaxed);
+        self.attempt_first_frame.store(false, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_initial_ice_failure(&self) {
+        self.connection.lock().unwrap().observe(
+            ConnectionEvent::IceFailed {
+                local_v6: false,
+                remote_v6: false,
+            },
+            Instant::now(),
+        );
+    }
+
     /// Observable direct-connection state consumed by the connection screen (3.1).
     #[cfg(test)]
     pub(crate) fn connection_state(&self) -> ConnectionState {
@@ -1215,8 +1270,17 @@ impl Watch {
 
     /// Manual "try again": advances a pending ICE retry immediately, once.
     /// Never starts a parallel attempt; while one is active this is a no-op.
+    /// Leaving the 3.1 error screen immediately announces the next attempt (2.2)
+    /// instead of waiting for the retry-wait thread to tick.
     pub(crate) fn retry_now(&self) -> RetryAction {
-        self.manual_retry()
+        let action = self.manual_retry();
+        if matches!(action, RetryAction::Start { .. }) {
+            let mut phase = self.phase.lock().unwrap();
+            if matches!(*phase, Phase::Ended { .. }) {
+                *phase = Phase::Connecting(PREPARING_PHASE.into());
+            }
+        }
+        action
     }
 
     /// Module API spelling of the manual action (same semantics as `retry_now`).
@@ -1248,6 +1312,9 @@ impl Watch {
             internet: false,
             stop: Arc::default(),
             connection: Arc::new(Mutex::new(Connection::new())),
+            attempt_meta: Arc::new(Mutex::new(AttemptMeta::default())),
+            dtls_connected: Arc::new(AtomicBool::new(false)),
+            attempt_first_frame: Arc::new(AtomicBool::new(false)),
             thread: None,
             budget,
             budget_owner: owner.to_string(),
@@ -1370,6 +1437,15 @@ pub(crate) struct AttemptMeta {
     pub(crate) remote_v6: bool,
 }
 
+/// Observable stages of one connection attempt, derived only from real
+/// events: authenticated signaling, ICE/DTLS connected, decoded first frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ConnectionProgress {
+    pub(crate) signaling: bool,
+    pub(crate) dtls: bool,
+    pub(crate) first_frame: bool,
+}
+
 struct Ctx {
     phase: Arc<Mutex<Phase>>,
     stats: Arc<Mutex<WatchStats>>,
@@ -1379,6 +1455,8 @@ struct Ctx {
     stop: Arc<AtomicBool>,
     connection: Arc<Mutex<Connection>>,
     attempt_meta: Arc<Mutex<AttemptMeta>>,
+    dtls_connected: Arc<AtomicBool>,
+    attempt_first_frame: Arc<AtomicBool>,
     repaint: Repaint,
     tracks: [TrackHandle; 2],
     screen_absent: Arc<AtomicBool>,
@@ -2076,6 +2154,13 @@ fn prepare_attempt_phase(ctx: &Ctx) {
     ctx.set(Phase::Connecting(PREPARING_PHASE.into()));
 }
 
+/// Records the DTLS/ICE connected event for the 2.2 checklist.
+fn note_dtls_connected(ctx: &Ctx) {
+    if !ctx.dtls_connected.swap(true, Relaxed) {
+        (ctx.repaint)();
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn recover_internet_attempt(
     connection: &mut Connection,
@@ -2210,8 +2295,19 @@ fn watch_loop(ctx: &Ctx, link: &Link, name: &str, brokers: &[String]) {
                     if dropped_after_video {
                         ctx.tracker.lock().unwrap().disconnected(now);
                     }
-                    let msg = ice_retry_message(&retry);
-                    ctx.set(Phase::Connecting(msg));
+                    if retry.diagnostic.kind == FailureKind::Initial && !dropped_after_video {
+                        // Initial direct-connection failure: screen 3.1 shows
+                        // the real diagnostic code and a manual retry. The
+                        // scheduled wait still runs; leaving it (auto or via
+                        // retry_now) moves the phase back to Connecting (2.2).
+                        ctx.set(Phase::Ended {
+                            title: "Não deu para conectar".into(),
+                            text: retry.diagnostic.reason.into(),
+                        });
+                    } else {
+                        let msg = ice_retry_message(&retry);
+                        ctx.set(Phase::Connecting(msg));
+                    }
                     if !wait_for_scheduled_retry(ctx, retry.next_at) {
                         return;
                     }
@@ -2620,6 +2716,8 @@ fn session_inner_attempt(
     let sig = |e: anyhow::Error| (End::Signal(format!("{e:#}")), false);
     prepare_attempt_phase(ctx);
     *ctx.attempt_meta.lock().unwrap() = AttemptMeta::default();
+    ctx.dtls_connected.store(false, Relaxed);
+    ctx.attempt_first_frame.store(false, Relaxed);
     let _timer = crate::prio::HighResTimer::acquire();
     let mut rtc = viewer_rtc_config().build(Instant::now());
     let gathered =
@@ -2971,9 +3069,9 @@ fn run(
     let mut decoders: [Option<JoinHandle<()>>; 2] = [None, None];
     let mut decoder_dead = [false, false];
     // Set by the decode thread when a frame reaches the slot this attempt;
-    // reads back after the join below, so queued frames drained during the
-    // join still count as delivered here.
-    let frame_delivered_flag = Arc::new(AtomicBool::new(false));
+    // shared with the UI checklist so each attempt starts at 0% without
+    // clearing the separate last-frame latch used for transient retention.
+    let frame_delivered_flag = ctx.attempt_first_frame.clone();
     // Last frame handed to the slot this attempt (stall watchdog below).
     let last_frame_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let mut pressure_open = false;
@@ -3074,6 +3172,7 @@ fn run(
                             connected_at = Some(Instant::now());
                         }
                         connected = true;
+                        note_dtls_connected(ctx);
                         disconnected_at = None;
                         // LAN goes Live on ICE; Internet only on a delivered frame.
                         if !internet {
@@ -6059,6 +6158,8 @@ mod tests {
             stop: Arc::new(AtomicBool::new(stopped)),
             connection: Arc::new(Mutex::new(Connection::new())),
             attempt_meta: Arc::new(Mutex::new(AttemptMeta::default())),
+            dtls_connected: Arc::new(AtomicBool::new(false)),
+            attempt_first_frame: Arc::new(AtomicBool::new(false)),
             repaint: Arc::new(|| {}),
             tracks: [TrackHandle::new(), TrackHandle::new()],
             screen_absent: Arc::new(AtomicBool::new(false)),
@@ -8005,6 +8106,83 @@ mod tests {
         let status = watch.connection_status();
         assert_eq!(status.state, ConnectionState::Established);
         assert_eq!(status.diagnostic, None);
+    }
+
+    #[test]
+    fn connection_progress_advances_only_with_real_stages() {
+        let budget = Arc::new(crate::stats::SharedDecodeBudget::default());
+        let watch = Watch::test_watch("w-progress:", budget);
+        assert_eq!(
+            watch.connection_progress(),
+            ConnectionProgress::default(),
+            "nothing advanced before signaling"
+        );
+
+        watch.test_set_progress(true, false, false);
+        let p = watch.connection_progress();
+        assert!(p.signaling && !p.dtls && !p.first_frame);
+
+        watch.test_set_progress(true, true, false);
+        let p = watch.connection_progress();
+        assert!(p.signaling && p.dtls && !p.first_frame);
+
+        watch.test_set_progress(true, true, true);
+        let p = watch.connection_progress();
+        assert!(p.signaling && p.dtls && p.first_frame);
+
+        // A new attempt clears every 2.2 progress step (no inherited 100%
+        // latch), while the last-frame latch stays true on its own track so a
+        // transient loss keeps the last picture under RECONECTANDO.
+        watch.test_reset_progress();
+        let p = watch.connection_progress();
+        assert!(
+            !p.signaling && !p.dtls && !p.first_frame,
+            "new attempt must not inherit the previous 100% checklist"
+        );
+        assert!(
+            watch.has_delivered_frame(),
+            "last delivered frame remains available for transient retention"
+        );
+    }
+
+    #[test]
+    fn manual_retry_from_initial_error_leaves_error_screen_immediately() {
+        let budget = Arc::new(crate::stats::SharedDecodeBudget::default());
+        let watch = Watch::test_watch("w-retry-phase:", budget);
+        watch.connection.lock().unwrap().observe(
+            ConnectionEvent::IceFailed {
+                local_v6: false,
+                remote_v6: false,
+            },
+            Instant::now(),
+        );
+        *watch.phase.lock().unwrap() = Phase::Ended {
+            title: "Não deu para conectar".into(),
+            text: "falhou".into(),
+        };
+        assert_eq!(watch.retry_now(), RetryAction::Start { attempt: 2 });
+        assert_eq!(
+            watch.phase(),
+            Phase::Connecting(PREPARING_PHASE.into()),
+            "retry must repaint 2.2 instead of staying on 3.1 until the next wait tick"
+        );
+    }
+
+    #[test]
+    fn dtls_connected_advances_progress_and_requests_repaint() {
+        let repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = repaints.clone();
+        let mut ctx = ctx_1_4(false);
+        ctx.repaint = Arc::new(move || {
+            counter.fetch_add(1, Relaxed);
+        });
+        assert!(!ctx.dtls_connected.load(Relaxed));
+        note_dtls_connected(&ctx);
+        assert!(ctx.dtls_connected.load(Relaxed));
+        assert!(
+            repaints.load(Relaxed) >= 1,
+            "DTLS connected must request a repaint for the 2.2 checklist"
+        );
     }
 
     #[test]
