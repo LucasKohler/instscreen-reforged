@@ -7,6 +7,7 @@ use std::time::Instant;
 use super::theme::*;
 use super::widgets::*;
 use super::{App, SettingsTab};
+use crate::config::AudioAppMode;
 
 impl App {
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
@@ -105,6 +106,178 @@ impl App {
         ui.separator();
 
         self.device_picker(ui);
+        ui.add_space(2.0);
+        ui.separator();
+        self.refresh_active_audio_if_due(ui.ctx());
+        self.audio_apps_section(ui);
+    }
+
+    fn audio_apps_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(dt("Áudio de aplicativos", 16.5));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ghost(ui, "Restaurar padrão", 28.0).clicked() {
+                    self.restore_default_audio_apps();
+                }
+            });
+        });
+        ui.label(muted("Quem assiste não ouve a sua call.", 12.5));
+        if !self.audio_app_controls_enabled() {
+            ui.label(
+                RichText::new(
+                    "O áudio do PC está desligado. Ligue em Transmitir para usar o áudio por aplicativo.",
+                )
+                .size(12.0)
+                .color(warn()),
+            );
+        }
+        let enabled = self.audio_app_controls_enabled();
+        ui.add_enabled_ui(enabled, |ui| self.audio_app_controls(ui));
+    }
+
+    fn audio_app_controls(&mut self, ui: &mut egui::Ui) {
+        let mut mode_sel = match self.cfg.audio_app_mode {
+            AudioAppMode::Exclude => 0,
+            AudioAppMode::Include => 1,
+        };
+        segmented(ui, &["Todo o PC, menos…", "Só estes apps"], &mut mode_sel);
+        let new_mode = if mode_sel == 0 {
+            AudioAppMode::Exclude
+        } else {
+            AudioAppMode::Include
+        };
+        if new_mode != self.cfg.audio_app_mode {
+            self.set_audio_app_mode(new_mode);
+        }
+
+        ui.add_space(8.0);
+        ui.label(sb("Tocando agora", 12.5));
+        let active = super::audio_active_sessions_filtered(&self.active_audio_sessions);
+        if active.is_empty() {
+            ui.label(muted("Nenhum app tocando som agora.", 12.0));
+        }
+        for (name, peak) in active {
+            let listed = self.audio_app_is_listed(&name);
+            let mut flip = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(super::audio_display_name(&name))
+                        .size(13.0)
+                        .color(tx()),
+                );
+                super::audio_level_bar(ui, peak);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle(ui, listed, if listed { "Sim" } else { "Não" }, 26.0)
+                        .on_hover_text("Incluir ou tirar este app da regra")
+                        .clicked()
+                    {
+                        flip = true;
+                    }
+                });
+            });
+            if flip {
+                self.set_audio_app_listed(&name, !listed);
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.label(sb("Apps de chamada", 12.5));
+        for &(label, exes) in super::audio_call_app_groups() {
+            let listed = self.audio_app_is_listed(exes[0]);
+            let tip = format!("Executáveis: {}", exes.join(", "));
+            if audio_list_row(ui, label, &tip, listed) {
+                self.set_audio_app_listed(exes[0], !listed);
+            }
+        }
+
+        let custom = super::audio_custom_rule_apps(
+            self.cfg.audio_app_mode,
+            &self.cfg.audio_excluded_apps,
+            &self.audio_included_apps,
+            &self.active_audio_sessions,
+        );
+        if !custom.is_empty() {
+            ui.add_space(6.0);
+            ui.label(sb("Outros apps", 12.0));
+            for name in custom {
+                let listed = self.audio_app_is_listed(&name);
+                if audio_list_row(
+                    ui,
+                    &super::audio_display_name(&name),
+                    "App adicionado manualmente",
+                    listed,
+                ) {
+                    self.set_audio_app_listed(&name, !listed);
+                }
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.label(muted(
+            "instscreen (sempre fora: é o som dos outros transmissores)",
+            12.0,
+        ));
+
+        ui.add_space(6.0);
+        if ghost(ui, "+ Adicionar app", 30.0).clicked() {
+            self.adding_audio_app = !self.adding_audio_app;
+        }
+        if self.adding_audio_app {
+            self.audio_add_panel(ui);
+        }
+    }
+
+    fn audio_add_panel(&mut self, ui: &mut egui::Ui) {
+        let procs = crate::audio::processes();
+        #[cfg(target_os = "linux")]
+        let playing = crate::audio::audio_apps();
+        #[cfg(not(target_os = "linux"))]
+        let playing: Vec<String> = Vec::new();
+        let candidates = super::audio_add_candidates(&procs, &playing);
+        ui.add_space(4.0);
+        if candidates.is_empty() {
+            ui.label(muted("Nenhum app tocando ou aberto encontrado.", 12.0));
+        } else {
+            let mut pick = None;
+            egui::ScrollArea::vertical()
+                .id_salt("audio-add-list")
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for cand in candidates {
+                        if ghost(ui, &cand, 26.0).clicked() {
+                            pick = Some(cand);
+                        }
+                    }
+                });
+            if let Some(name) = pick {
+                self.add_custom_audio_app(&name);
+                self.adding_audio_app = false;
+            }
+        }
+        let mut submit = false;
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.custom_audio_app_draft)
+                    .hint_text("Nome do executável (ex.: obs64.exe)")
+                    .desired_width(240.0),
+            );
+            let can_add = !self.custom_audio_app_draft.trim().is_empty();
+            if ui
+                .add_enabled(can_add, egui::Button::new("Adicionar"))
+                .clicked()
+                || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            {
+                submit = true;
+            }
+        });
+        if submit {
+            let name = self.custom_audio_app_draft.trim().to_string();
+            if !name.is_empty() {
+                self.add_custom_audio_app(&name);
+                self.adding_audio_app = false;
+            }
+        }
     }
 
     pub(super) fn device_picker(&mut self, ui: &mut egui::Ui) {
@@ -382,5 +555,269 @@ bind = CTRL SHIFT, G, exec, instscreen ctl game-share";
                     .push(("Rede restaurada para os padrões.".into(), Instant::now()));
             }
         });
+    }
+}
+
+fn audio_list_row(ui: &mut egui::Ui, label: &str, tooltip: &str, listed: bool) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new(label).size(13.0).color(tx()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if toggle(ui, listed, if listed { "Sim" } else { "Não" }, 26.0)
+                .on_hover_text(tooltip)
+                .clicked()
+            {
+                clicked = true;
+            }
+        });
+    });
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::theme::{fonts, style};
+    use crate::config::{AudioAppMode, AudioChoice};
+    use crate::media::audio::{default_call_apps, exe_matches};
+
+    fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_settings_audio(app: &mut App) -> Vec<String> {
+        app.devices = Some(Vec::new());
+        app.active_audio_at = Some(Instant::now());
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 1800.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| app.settings_audio(ui));
+            });
+        });
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for c in &output.shapes {
+            collect_texts(&c.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn audio_app_controls_are_disabled_while_pc_audio_is_off() {
+        let mut app = App::test_fixture();
+        app.cfg.audio = AudioChoice::Off;
+        assert!(!app.audio_app_controls_enabled());
+        let texts = render_settings_audio(&mut app);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.to_lowercase().contains("áudio do pc está desligado")),
+            "aviso de áudio do PC desligado: {texts:?}"
+        );
+
+        app.cfg.audio = AudioChoice::Auto;
+        assert!(app.audio_app_controls_enabled());
+        let texts = render_settings_audio(&mut app);
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.to_lowercase().contains("áudio do pc está desligado")),
+            "controles ativos não mostram aviso de desligado: {texts:?}"
+        );
+        for expected in [
+            "áudio de aplicativos",
+            "todo o pc, menos",
+            "só estes apps",
+            "tocando agora",
+            "apps de chamada",
+            "adicionar app",
+            "restaurar padrão",
+            "discord",
+            "microsoft teams",
+            "zoom",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.to_lowercase().contains(expected)),
+                "faltou {expected:?} na 3.3: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_exe_toggle_is_case_insensitive_in_exclude_and_include() {
+        let mut app = App::test_fixture();
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = default_call_apps();
+        app.active_audio_sessions = vec![("DISCORD.EXE".into(), 0.7), ("Spotify.EXE".into(), 0.3)];
+
+        // Exclude: todas as variantes do grupo Discord compartilham o mesmo estado.
+        for exe in ["Discord.exe", "DISCORDPTB.EXE", "discordcanary"] {
+            assert!(app.audio_app_is_listed(exe), "{exe} começa excluído");
+        }
+        app.set_audio_app_listed("DISCORD.EXE", false);
+        for exe in ["Discord.exe", "DISCORDPTB.EXE", "discordcanary"] {
+            assert!(!app.audio_app_is_listed(exe), "{exe} saiu do grupo");
+        }
+        assert!(
+            app.cfg
+                .audio_excluded_apps
+                .iter()
+                .all(|e| !["discord", "discordptb", "discordcanary"]
+                    .iter()
+                    .any(|d| exe_matches(e, d))),
+            "lista excluída não mantém variantes: {:?}",
+            app.cfg.audio_excluded_apps
+        );
+        app.set_audio_app_listed("Discord", true);
+        for exe in ["Discord.exe", "DISCORDPTB.EXE", "discordcanary"] {
+            assert!(app.audio_app_is_listed(exe), "{exe} voltou ao grupo");
+        }
+        assert!(matches!(app.cfg.audio, AudioChoice::Auto));
+
+        // App comum: comparação sem caixa e sem .exe.
+        assert!(!app.audio_app_is_listed("spotify.exe"));
+        app.set_audio_app_listed("SPOTIFY.EXE", true);
+        assert!(app.audio_app_is_listed("Spotify"));
+        assert!(
+            app.cfg
+                .audio_excluded_apps
+                .iter()
+                .any(|e| exe_matches(e, "spotify"))
+        );
+        app.set_audio_app_listed("spotify", false);
+        assert!(!app.audio_app_is_listed("SPOTIFY.EXE"));
+
+        // Include: marcar um app de chamada passa a incluí-lo de propósito.
+        app.set_audio_app_mode(AudioAppMode::Include);
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Include);
+        app.set_audio_app_listed("DISCORD.EXE", true);
+        assert!(app.audio_app_is_listed("DiscordPTB.exe"));
+        assert!(app.audio_app_is_listed("discord"));
+        let list = match &app.cfg.audio {
+            AudioChoice::Apps(list) => list.clone(),
+            other => panic!("Include deve sincronizar AudioChoice::Apps, veio {other:?}"),
+        };
+        assert!(list.iter().any(|e| exe_matches(e, "discord")));
+        app.set_audio_app_listed("discordptb.exe", false);
+        for exe in ["Discord.exe", "DISCORDPTB.EXE", "discordcanary"] {
+            assert!(!app.audio_app_is_listed(exe), "{exe} saiu do Include");
+        }
+        assert!(app.audio_included_apps.is_empty());
+        assert_eq!(app.cfg.audio, AudioChoice::Apps(Vec::new()));
+
+        app.set_audio_app_listed("GAME.EXE", true);
+        assert!(app.audio_app_is_listed("game.exe"));
+        assert!(
+            matches!(&app.cfg.audio, AudioChoice::Apps(l) if l.iter().any(|e| exe_matches(e, "GAME")))
+        );
+        app.set_audio_app_listed("Game", false);
+        assert!(!app.audio_app_is_listed("GAME.EXE"));
+    }
+
+    #[test]
+    fn restore_default_brings_back_call_apps_in_exclude_mode() {
+        let mut app = App::test_fixture();
+        app.cfg.audio = AudioChoice::Apps(vec!["game.exe".into()]);
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.cfg.audio_excluded_apps = vec!["custom.exe".into()];
+        app.audio_included_apps = vec!["game.exe".into()];
+
+        app.restore_default_audio_apps();
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Exclude);
+        assert_eq!(app.cfg.audio_excluded_apps, default_call_apps());
+        assert!(matches!(app.cfg.audio, AudioChoice::Auto));
+        assert!(app.audio_included_apps.is_empty());
+
+        // Restaurar com o áudio do PC desligado preserva o desligado.
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.audio_excluded_apps.clear();
+        app.restore_default_audio_apps();
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Exclude);
+        assert_eq!(app.cfg.audio_excluded_apps, default_call_apps());
+        assert_eq!(app.cfg.audio, AudioChoice::Off);
+    }
+
+    #[test]
+    fn instscreen_is_always_out_without_toggle_and_custom_apps_can_be_added() {
+        let active = vec![
+            ("instscreen.exe".into(), 0.9),
+            ("Spotify.exe".into(), 0.2),
+            ("InstScreen".into(), 0.1),
+        ];
+        let shown = crate::app::audio_active_sessions_filtered(&active);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].0, "Spotify.exe");
+
+        let procs = vec![
+            (1, 0, "instscreen.exe".into()),
+            (2, 0, "Discord.exe".into()),
+            (3, 0, "chrome.exe".into()),
+        ];
+        let playing = vec!["Firefox.exe".into(), "instscreen.exe".into()];
+        let candidates = crate::app::audio_add_candidates(&procs, &playing);
+        assert!(!candidates.iter().any(|n| exe_matches(n, "instscreen")));
+        assert!(candidates.iter().any(|n| exe_matches(n, "discord")));
+        assert!(candidates.iter().any(|n| exe_matches(n, "chrome")));
+        assert!(candidates.iter().any(|n| exe_matches(n, "firefox")));
+
+        let mut app = App::test_fixture();
+        app.cfg.audio_excluded_apps = vec!["zoom".into()];
+        app.active_audio_sessions = active;
+        let texts = render_settings_audio(&mut app);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("instscreen (sempre fora: é o som dos outros transmissores)")),
+            "linha fixa do instscreen: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.contains("Spotify")));
+        assert!(
+            !texts.iter().any(|t| t.eq_ignore_ascii_case("instscreen")
+                || t.eq_ignore_ascii_case("instscreen.exe")),
+            "instscreen não aparece como app alternável: {texts:?}"
+        );
+
+        app.set_audio_app_listed("instscreen.exe", true);
+        assert!(!app.audio_app_is_listed("instscreen.exe"));
+        assert!(
+            !app.cfg
+                .audio_excluded_apps
+                .iter()
+                .any(|e| exe_matches(e, "instscreen"))
+        );
+
+        app.add_custom_audio_app("OBS64.EXE");
+        assert!(app.audio_app_is_listed("obs64"));
+        let custom = crate::app::audio_custom_rule_apps(
+            AudioAppMode::Exclude,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            &app.active_audio_sessions,
+        );
+        assert!(custom.iter().any(|e| exe_matches(e, "obs64")));
+
+        app.add_custom_audio_app("instscreen.exe");
+        assert!(!app.audio_app_is_listed("instscreen"));
     }
 }
