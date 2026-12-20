@@ -2163,10 +2163,15 @@ impl SharedDecodeBudget {
         // Applying the pause immediately zeroes the paused entries' billed
         // cost so an interleaved publish from another origin (the focused
         // watch publishing before the paused track reports fps 0) no longer
-        // sums stale paused webcam cost against the budget.
+        // sums stale paused webcam cost against the budget. Only the
+        // applying owner's own entries are zeroed: another owner's paused
+        // track keeps billing until that owner applies its slice of the
+        // plan, so a focused publish cannot fabricate recovery credit.
         if state.tracker.modo_leve {
             for key in &plan.paused_keys {
-                if let Some(entry) = state.entries.get_mut(key) {
+                if key.starts_with(owner)
+                    && let Some(entry) = state.entries.get_mut(key)
+                {
                     entry.fps = 0.0;
                 }
             }
@@ -3145,6 +3150,91 @@ mod tests {
             ModoLeveStep::ThumbnailsWebcamsPaused
         );
         assert_eq!(third.paused_keys, vec!["w2:webcam"]);
+    }
+
+    #[test]
+    fn apply_plan_zeroes_paused_fps_only_for_the_applying_owner() {
+        use super::ModoLeveStep;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let budget = super::SharedDecodeBudget::default();
+        budget.enable_modo_leve_ladder();
+        let s1 = budget.begin_owner_session("w1:");
+        let s2 = budget.begin_owner_session("w2:");
+        budget.set_focus_key(Some("w1:tela".to_string()));
+        let focus_cost = || vec![room_cost("w1", "tela", true, 250.0)];
+        let cam_cost = || vec![room_cost("w2", "webcam", false, 300.0)];
+
+        // 250 ms/s no foco + 300 ms/s na webcam secundária = 550 > 500.
+        budget.publish_at("w1:", s1, focus_cost(), at(0));
+        let down = budget.publish_at("w2:", s2, cam_cost(), at(0));
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        assert!(down.paused_keys.is_empty());
+
+        let paused = budget.publish_at("w1:", s1, focus_cost(), at(0));
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::ThumbnailsWebcamsPaused
+        );
+        assert_eq!(paused.paused_keys, vec!["w2:webcam"]);
+
+        // w1 aplica o plano e volta a publicar antes de w2 aplicar sua pausa:
+        // a webcam de w2 continua sendo cobrada e o tracker não recupera,
+        // nem depois da janela de recuperação.
+        assert!(budget.apply_plan("w1:", s1, &paused, || {}));
+        let after_a = budget.publish_at("w1:", s1, focus_cost(), at(1_000));
+        assert!(
+            (after_a.total_ms_per_sec - 550.0).abs() < 0.001,
+            "o custo de w2:webcam segue contabilizado até w2 aplicar a pausa: {}",
+            after_a.total_ms_per_sec
+        );
+        assert_ne!(
+            budget.modo_leve_step(),
+            ModoLeveStep::Thumbnails360,
+            "w1 aplicar a pausa de w2 não pode dar crédito de recuperação"
+        );
+        assert!(budget.apply_plan("w1:", s1, &after_a, || {}));
+        let after_b = budget.publish_at("w1:", s1, focus_cost(), at(7_000));
+        assert!(
+            (after_b.total_ms_per_sec - 550.0).abs() < 0.001,
+            "o custo de w2:webcam permanece após a janela de recuperação: {}",
+            after_b.total_ms_per_sec
+        );
+        assert_ne!(
+            budget.modo_leve_step(),
+            ModoLeveStep::Thumbnails360,
+            "nem após a janela de recuperação o tracker sobe antes de w2 pausar"
+        );
+        assert!(budget.apply_plan("w1:", s1, &after_b, || {}));
+
+        // Só quando w2 aplica a própria pausa o custo dela sai do orçamento.
+        assert!(budget.apply_plan("w2:", s2, &after_b, || {}));
+        let cool1 = budget.publish_at("w1:", s1, focus_cost(), at(8_000));
+        assert!(
+            (cool1.total_ms_per_sec - 250.0).abs() < 0.001,
+            "o custo de w2:webcam some após w2 aplicar a pausa: {}",
+            cool1.total_ms_per_sec
+        );
+        assert_ne!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        budget.publish_at("w1:", s1, focus_cost(), at(9_000));
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::ThumbnailsWebcamsPaused,
+            "1º degrau recuperado após w2 aplicar a pausa"
+        );
+        budget.publish_at("w1:", s1, focus_cost(), at(14_000));
+        assert_ne!(
+            budget.modo_leve_step(),
+            ModoLeveStep::Thumbnails360,
+            "2ª subida exige nova janela de 5 s"
+        );
+        let cool4 = budget.publish_at("w1:", s1, focus_cost(), at(20_000));
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::Thumbnails360,
+            "recupera até Thumbnails360 depois de w2 aplicar a pausa"
+        );
+        assert!(cool4.paused_keys.is_empty());
     }
 
     #[test]

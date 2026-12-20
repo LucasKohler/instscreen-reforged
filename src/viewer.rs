@@ -2062,9 +2062,10 @@ fn filtered_presence_decision(
 /// Presence classification of one finished attempt. A non-owner target is a
 /// joiner transmitter discovered live by the room; its direct offer route has
 /// no owner-presence subscription, so the shared gate stays at its raw default
-/// (`Waiting`, no evidence of its own). A typed host-response timeout after
-/// that offer was published is known-live signaling failure, not absence and
-/// not an empty pre-SDP room retry.
+/// (`Waiting`, no evidence of its own). Any pre-SDP signaling failure
+/// (`Signal`, `SignalTimeout`, `SdpRejected`) after that offer was published
+/// is known-live signaling failure, not absence and not an empty pre-SDP room
+/// retry.
 pub(crate) fn presence_decision_for_attempt(
     target: &Option<OriginTarget>,
     res: &std::result::Result<(), (End, bool)>,
@@ -2074,9 +2075,15 @@ pub(crate) fn presence_decision_for_attempt(
     if let Some(decision) = filtered_presence_decision(raw_decision, absence_eligible) {
         return Some(decision);
     }
-    let live_secondary_timeout =
-        target.as_ref().is_some_and(|t| !t.owner) && matches!(res, Err((End::SignalTimeout(_), _)));
-    live_secondary_timeout.then_some(RoomDecision::Attempt)
+    let live_secondary_presdp_failure = target.as_ref().is_some_and(|t| !t.owner)
+        && matches!(
+            res,
+            Err((
+                End::Signal(_) | End::SignalTimeout(_) | End::SdpRejected(_),
+                _
+            ))
+        );
+    live_secondary_presdp_failure.then_some(RoomDecision::Attempt)
 }
 
 /// Feeds a real Internet session result to the pure connection module.
@@ -8416,6 +8423,85 @@ mod tests {
         assert_eq!(retry.diagnostic.kind, FailureKind::Initial);
         assert_eq!(retry.diagnostic.code.as_str(), "ICE-TIMEOUT");
         assert_eq!(retry.delay, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn secondary_live_signal_and_sdp_failures_reach_terminal_31_instead_of_waiting() {
+        use crate::relay::RoomDecision;
+        let t0 = Instant::now();
+        let target = Some(OriginTarget {
+            identity: "tx-secundario".into(),
+            owner: false,
+        });
+        let link = Link::Internet {
+            room: "sala".into(),
+            token: "t".into(),
+        };
+        let cases: [fn() -> End; 2] = [
+            || End::Signal("SUBACK timeout".into()),
+            || End::SdpRejected("SDP inválido".into()),
+        ];
+        for failure in cases {
+            let label = format!("{:?}", failure());
+            // Origem secundária descoberta ao vivo: o gate cru fica em
+            // Waiting sem evidência própria (absence_eligible = false).
+            let res = Err((failure(), false));
+            let decision =
+                presence_decision_for_attempt(&target, &res, Some(RoomDecision::Waiting), false);
+            assert_eq!(
+                decision,
+                Some(RoomDecision::Attempt),
+                "erro pré-SDP de transmissor secundário ao vivo não pode ser ausência: {label}"
+            );
+
+            // Cadeia real: observe classifica como pré-SDP com origem viva
+            // (nunca NoTransmitter) e a recuperação chega ao erro 3.1 com a
+            // causa tipada, sem voltar à espera por transmissor.
+            let mut connection = Connection::new();
+            let outcome = observe_internet_attempt_with_decision(
+                &mut connection,
+                Err((failure(), false)),
+                AttemptMeta::default(),
+                decision,
+                t0,
+            );
+            assert_eq!(
+                outcome,
+                InternetAttemptOutcome::WaitBeforeSdp {
+                    delivered: false,
+                    live_present: true,
+                }
+            );
+            assert_eq!(connection.state(), &ConnectionState::BeforeSdp);
+            assert_eq!(connection.diagnostic(), None);
+
+            let mut connection = Connection::new();
+            let mut state = InternetRetryState::default();
+            let recovery = recover_internet_attempt_with_decision(
+                &mut connection,
+                Err((failure(), false)),
+                AttemptMeta::default(),
+                decision,
+                &mut state,
+                t0,
+            );
+            let InternetRecovery::Terminal(end) = recovery else {
+                panic!("expected terminal 3.1 error for {label}, got {recovery:?}");
+            };
+            assert_eq!(
+                end,
+                failure(),
+                "a causa tipada chega preservada ao 3.1: {label}"
+            );
+            let Phase::Ended { title, text } = end_phase(end, &link) else {
+                panic!("expected ended phase (3.1) for {label}");
+            };
+            assert!(!title.is_empty());
+            assert!(
+                !text.contains("Aguardando quem transmite"),
+                "erro 3.1 não pode voltar à espera por transmissor: {text}"
+            );
+        }
     }
 
     #[test]
