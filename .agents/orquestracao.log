@@ -162,3 +162,4 @@
 2026-12-20 | rev-area2-budget-viewer | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d953f6221b1e | agy
 2026-12-20 | rev-area1-audio-hud | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_0a44b4b0bbf6 | agy
 2026-12-20 | R1-mod-monitor-position | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_cb069cfa8e3c | agy
+2026-12-20 | revisão R2: 7 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_c70134a80a99 | agy
