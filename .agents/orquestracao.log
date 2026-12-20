@@ -108,3 +108,24 @@
 2026-12-16 | R1 segundo convite | aceita | ok (just verify) | - | 2 | pi ctx_a89a37ccea55 | Codex
 2026-12-16 | revisão etapa 5 R1: 3 achados, 3 corrigidos, 0 justificados | revisão | ok (just verify) | - | 1 | antigravity ctx_1e0a87da87d0 | Codex
 2026-12-16 | revisão etapa 5 R2: 0 achados, 0 corrigidos, 0 justificados | revisão | ok (just verify) | - | 2 | antigravity ctx_d248d5648723 | Codex
+2026-12-20 | 1.1 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked; 694 ok, 13 novos falhando antes da 1.2) | - | 1 | pi ctx_591bd752fd87 | agy
+2026-12-20 | 1.2 | rejeitada | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | AppConfig::default() deixou audio_excluded_apps vazio em vez de default_call_apps(); parse_with_migration faz parse duplo; Selector::from_mode(ExcludeApps) colocou discord:false ignorando WEBRTC VoiceEngine quando discord/vesktop está na lista | 1 | pi ctx_ec46e9d72939 | agy
+2026-12-20 | 1.2 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_2d02a4033249 | agy
+2026-12-20 | revisão 1.1+1.2 R1: 6 achados, 5 corrigidos, 1 justificado | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_2b1d7ab4a13a | agy
+2026-12-20 | revisão 1.1+1.2 R2: 6 achados, 0 corrigidos, 1 justificado | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_7f34b503e3c1 | agy
+2026-12-20 | 1.4 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_e83b90cb1670 | agy
+2026-12-20 | 1.3 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_83f13ef8295c | agy
+2026-12-20 | 1.4 | revisão | ok (CI PR #20 verde) | - | 1 | codex ctx_b67abc249776 | agy
+2026-12-20 | 1.3 | revisão | ok (CI PR #21 verde) | - | 1 | codex ctx_53ee08801c4f | agy
+2026-12-20 | 1.4 | revisão | ok (CI PR #20 verde R2) | - | 2 | codex ctx_fd0505b24faf | agy
+2026-12-20 | revisão 1.3 R2: 7 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_4f398c8ed442 | agy
+2026-12-20 | 1.4 correção R2 (4 achados) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_8d3dcf8b4c71 | agy
+2026-12-20 | 1.3 correção R2 lote 1/2 (4 achados) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_4f05ff4df874 | agy
+2026-12-20 | 1.4 fix CI linux (2 linhas pw.rs) | assumida | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | correção pequena | 1 | - | agy
+2026-12-20 | 1.3 correção R2 lote 2/2 (3 achados) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_99f8b4ebb06f | agy
+2026-12-20 | 2.1 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_fb24790e227a | agy
+2026-12-20 | 2.1 CI Linux clippy | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_cec3f512e435 | agy
+2026-12-20 | revisão 2.1 R1: 8 achados, 5 corrigidos, 3 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_4ef973f06949 | agy
+2026-12-20 | 2.1 correção R1 (5 achados) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_962fd803bd6f | agy
+2026-12-20 | revisão 2.1 R2: 3 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_1cd99e83a837 | agy
+2026-12-20 | 2.1 correção final R2 (3 achados) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_1c496d114677 | agy
