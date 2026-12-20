@@ -36,7 +36,7 @@ use pw::main_loop::MainLoopRc;
 use pw::properties::properties;
 use pw::registry::{GlobalObject, RegistryRc};
 use pw::spa;
-use pw::stream::{Stream, StreamFlags, StreamRc};
+use pw::stream::{Stream, StreamFlags, StreamListener, StreamRc};
 use pw::types::ObjectType;
 use spa::param::ParamType;
 use spa::param::audio::{AudioFormat, AudioInfoRaw, MAX_CHANNELS};
@@ -49,20 +49,26 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::media::frames::FrameSlicer;
 use crate::media::pwmatch::{
-    Chan, KnownNode, LinkEnd, NodeProps, Selector, parse_channel, process_tree_pids,
-    reconcile_links,
+    Chan, ClientProps, KnownNode, LinkEnd, NodeProps, Selector, merge_client_props, pair_ports,
+    parse_channel, process_tree_pids, reconcile_links,
 };
 
 /// How long `start()` waits for the PipeWire thread to connect before giving up.
 const READY_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a live selector update waits for the PipeWire loop to apply it.
+const SELECTOR_TIMEOUT: Duration = Duration::from_secs(1);
 /// Hard cap of a one-shot registry query.
 const QUERY_TIMEOUT: Duration = Duration::from_millis(500);
+/// Duration of one background peak-measurement window.
+const PEAK_WINDOW: Duration = Duration::from_millis(120);
+/// Minimum interval between background peak-measurement windows.
+const PEAK_REFRESH: Duration = Duration::from_millis(750);
 /// Sample rate of every instscreen stream.
 pub(crate) const RATE: u32 = 48_000;
 
@@ -226,9 +232,15 @@ pub(crate) struct PortInfo {
     pub monitor: bool,
 }
 
+pub(crate) struct ClientInfo {
+    pub id: u32,
+    pub props: ClientProps,
+}
+
 pub(crate) enum Global {
     Node(NodeInfo),
     Port(PortInfo),
+    Client(ClientInfo),
 }
 
 /// Everything the registry told us in one round trip.
@@ -260,6 +272,8 @@ pub(crate) fn parse_global(g: &GlobalObject<&DictRef>) -> Option<Global> {
                 pid: props
                     .get("application.process.id")
                     .and_then(|s| s.parse().ok()),
+                node_name: get(props, "node.name"),
+                client_id: props.get("client.id").and_then(|s| s.parse().ok()),
             },
         })),
         ObjectType::Port => Some(Global::Port(PortInfo {
@@ -268,6 +282,17 @@ pub(crate) fn parse_global(g: &GlobalObject<&DictRef>) -> Option<Global> {
             out: props.get("port.direction") == Some("out"),
             chan: parse_channel(props.get("audio.channel").unwrap_or_default()),
             monitor: props.get("port.monitor") == Some("true"),
+        })),
+        ObjectType::Client => Some(Global::Client(ClientInfo {
+            id: g.id,
+            props: ClientProps {
+                binary: get(props, "application.process.binary"),
+                app_name: get(props, "application.name"),
+                portal_app_id: get(props, "pipewire.access.portal.app_id"),
+                pid: props
+                    .get("application.process.id")
+                    .and_then(|s| s.parse().ok()),
+            },
         })),
         _ => None,
     }
@@ -286,12 +311,17 @@ fn run_snapshot() -> Result<Snapshot> {
     let core = context.connect_rc(None).map_err(|e| anyhow!("{e}"))?;
     let registry = core.get_registry_rc().map_err(|e| anyhow!("{e}"))?;
     let snap: Rc<RefCell<Snapshot>> = Rc::default();
+    let clients: Rc<RefCell<HashMap<u32, ClientProps>>> = Rc::default();
     let sink = snap.clone();
+    let clients_sink = clients.clone();
     let _reg = registry
         .add_listener_local()
         .global(move |g| match parse_global(g) {
             Some(Global::Node(n)) => sink.borrow_mut().nodes.push(n),
             Some(Global::Port(p)) => sink.borrow_mut().ports.push(p),
+            Some(Global::Client(c)) => {
+                clients_sink.borrow_mut().insert(c.id, c.props);
+            }
             None => {}
         })
         .register();
@@ -320,7 +350,12 @@ fn run_snapshot() -> Result<Snapshot> {
     if !done.get() {
         bail!("PipeWire não respondeu");
     }
-    let out = snap.borrow().clone();
+    let mut out = snap.borrow().clone();
+    let clients = clients.borrow();
+    for node in &mut out.nodes {
+        let client = node.props.client_id.and_then(|id| clients.get(&id));
+        merge_client_props(&mut node.props, client);
+    }
     Ok(out)
 }
 
@@ -435,12 +470,14 @@ struct CapCtx {
     dropped: Arc<AtomicU64>,
 }
 
+type SelectorMsg = (Option<Selector>, SyncSender<Result<()>>);
+
 /// Thread-safe sender for live selector changes on a capture loop.
 #[derive(Clone)]
-pub(crate) struct SelectorHandle(Arc<Mutex<pw::channel::Sender<Option<Selector>>>>);
+pub(crate) struct SelectorHandle(Arc<Mutex<pw::channel::Sender<SelectorMsg>>>);
 
 impl SelectorHandle {
-    fn new(tx: pw::channel::Sender<Option<Selector>>) -> Self {
+    fn new(tx: pw::channel::Sender<SelectorMsg>) -> Self {
         Self(Arc::new(Mutex::new(tx)))
     }
 
@@ -449,8 +486,14 @@ impl SelectorHandle {
             .0
             .lock()
             .map_err(|_| anyhow!("canal do seletor encerrado"))?;
-        let _ = tx.send(selector);
-        Ok(())
+        let (done_tx, done_rx) = sync_channel::<Result<()>>(1);
+        tx.send((selector, done_tx))
+            .map_err(|_| anyhow!("captura PipeWire encerrada"))?;
+        match done_rx.recv_timeout(SELECTOR_TIMEOUT) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => bail!("o PipeWire não respondeu a tempo"),
+            Err(RecvTimeoutError::Disconnected) => bail!("captura PipeWire encerrada"),
+        }
     }
 }
 
@@ -523,8 +566,9 @@ pub(crate) fn start_capture(spec: CaptureSpec) -> Result<CaptureTap> {
     let node_name = format!("{}-{}", spec.node_name, TAP_SEQ.fetch_add(1, Relaxed));
     let thread_name = format!("instscreen-pw-{}", spec.node_name);
     let own_pid = std::process::id();
-    let own_pids = process_tree_pids(&crate::audio::processes(), own_pid);
-    let (sel_tx, sel_rx) = pw::channel::channel::<Option<Selector>>();
+    let procs = crate::audio::processes();
+    let own_pids = process_tree_pids(&procs, own_pid);
+    let (sel_tx, sel_rx) = pw::channel::channel::<SelectorMsg>();
     let selector = SelectorHandle::new(sel_tx);
     let lp = spawn_loop(&thread_name, move |mainloop, core, runner| {
         let mut props = properties! {
@@ -578,14 +622,20 @@ pub(crate) fn start_capture(spec: CaptureSpec) -> Result<CaptureTap> {
                 node_name.clone(),
                 own_pid,
                 own_pids,
+                procs,
             )?),
             None => None,
         };
         let state = _links.as_ref().map(LinkManager::handle);
-        let _sel_cmd = sel_rx.attach(mainloop.loop_(), move |selector| {
-            if let Some(state) = &state {
-                state.borrow_mut().set_selector(selector);
-            }
+        let _sel_cmd = sel_rx.attach(mainloop.loop_(), move |(selector, done)| {
+            let result = match &state {
+                Some(state) => {
+                    state.borrow_mut().set_selector(selector);
+                    Ok(())
+                }
+                None => Err(anyhow!("captura sem gerenciador de seleção")),
+            };
+            let _ = done.send(result);
         });
         runner.run();
         Ok(())
@@ -645,9 +695,11 @@ struct Linker {
     selector: Option<Selector>,
     own_pid: u32,
     own_pids: HashSet<u32>,
+    procs: Vec<(u32, u32, String)>,
     my_name: String,
     my_node: Option<u32>,
     apps: HashMap<u32, NodeProps>,
+    clients: HashMap<u32, ClientProps>,
     ports: HashMap<u32, PortInfo>,
     /// (output port, input port) -> (app node, link proxy). Only links WE created.
     links: HashMap<(u32, u32), (u32, Link)>,
@@ -660,26 +712,33 @@ impl Linker {
             Global::Node(n) => {
                 if n.name == self.my_name {
                     self.my_node = Some(n.id);
-                    self.refresh_own_pids();
+                    self.refresh_processes();
                 } else if n.class == CLASS_APP_OUT {
-                    self.refresh_own_pids();
+                    self.refresh_processes();
                     self.apps.insert(n.id, n.props);
                 }
             }
             Global::Port(p) => {
                 self.ports.insert(p.id, p);
             }
+            Global::Client(c) => {
+                self.clients.insert(c.id, c.props);
+                if self.apps.values().any(|p| p.client_id == Some(c.id)) {
+                    self.refresh_processes();
+                }
+            }
         }
         self.reconcile();
     }
 
-    fn refresh_own_pids(&mut self) {
-        self.own_pids = process_tree_pids(&crate::audio::processes(), self.own_pid);
+    fn refresh_processes(&mut self) {
+        self.procs = crate::audio::processes();
+        self.own_pids = process_tree_pids(&self.procs, self.own_pid);
     }
 
     fn set_selector(&mut self, selector: Option<Selector>) {
         self.selector = selector;
-        self.refresh_own_pids();
+        self.refresh_processes();
         self.failed.clear();
         self.reconcile();
     }
@@ -693,7 +752,10 @@ impl Linker {
             self.drop_links(|node, _, _| node == id);
         } else if self.ports.remove(&id).is_some() {
             self.drop_links(|_, o, i| o == id || i == id);
+        } else {
+            self.clients.remove(&id);
         }
+        self.reconcile();
     }
 
     fn drop_links(&mut self, pred: impl Fn(u32, u32, u32) -> bool) {
@@ -729,15 +791,20 @@ impl Linker {
         let nodes: Vec<KnownNode> = self
             .apps
             .iter()
-            .map(|(&id, props)| KnownNode {
-                id,
-                props: props.clone(),
-                outputs: self
-                    .ports
-                    .values()
-                    .filter(|p| p.node == id && p.out && !p.monitor)
-                    .map(|p| (p.id, p.chan))
-                    .collect(),
+            .map(|(&id, raw)| {
+                let mut props = raw.clone();
+                let client = props.client_id.and_then(|cid| self.clients.get(&cid));
+                merge_client_props(&mut props, client);
+                KnownNode {
+                    id,
+                    props,
+                    outputs: self
+                        .ports
+                        .values()
+                        .filter(|p| p.node == id && p.out && !p.monitor)
+                        .map(|p| (p.id, p.chan))
+                        .collect(),
+                }
             })
             .collect();
         let active: Vec<LinkEnd> = self
@@ -752,6 +819,7 @@ impl Linker {
         let plan = reconcile_links(
             self.selector.as_ref(),
             &self.own_pids,
+            &self.procs,
             &nodes,
             &inputs,
             &active,
@@ -817,6 +885,7 @@ impl LinkManager {
         my_name: String,
         own_pid: u32,
         own_pids: HashSet<u32>,
+        procs: Vec<(u32, u32, String)>,
     ) -> Result<Self> {
         let registry = core
             .get_registry_rc()
@@ -826,9 +895,11 @@ impl LinkManager {
             selector: Some(selector),
             own_pid,
             own_pids,
+            procs,
             my_name,
             my_node: None,
             apps: HashMap::new(),
+            clients: HashMap::new(),
             ports: HashMap::new(),
             links: HashMap::new(),
             failed: HashSet::new(),
@@ -849,6 +920,351 @@ impl LinkManager {
             _state: state,
         })
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-app peak meter: short background sampling windows, manual links, cached readout
+// ---------------------------------------------------------------------------------------------
+
+struct PeakTarget {
+    node: u32,
+    outputs: Vec<(u32, Chan)>,
+}
+
+struct PeakEntry {
+    target: u32,
+    stream_name: String,
+    outputs: Vec<(u32, Chan)>,
+    peak: Rc<Cell<f32>>,
+    node: Option<u32>,
+    inputs: Vec<(u32, Chan)>,
+    links: HashMap<(u32, u32), Link>,
+    failed: HashSet<(u32, u32)>,
+}
+
+struct PeakCtx {
+    peak: Rc<Cell<f32>>,
+}
+
+fn drop_meter_links(core: &CoreRc, entry: &mut PeakEntry, pred: impl Fn(u32, u32) -> bool) {
+    let gone: Vec<(u32, u32)> = entry
+        .links
+        .keys()
+        .copied()
+        .filter(|&(out_port, in_port)| pred(out_port, in_port))
+        .collect();
+    for key in gone {
+        if let Some(link) = entry.links.remove(&key) {
+            let _ = core.destroy_object(link);
+        }
+        entry.failed.remove(&key);
+    }
+}
+
+struct MeterState {
+    core: CoreRc,
+    entries: Vec<PeakEntry>,
+}
+
+impl MeterState {
+    fn on_global(&mut self, g: Global) {
+        let core = self.core.clone();
+        match g {
+            Global::Node(n) => {
+                if let Some(entry) = self
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.stream_name == n.name)
+                    && entry.node != Some(n.id)
+                {
+                    entry.node = Some(n.id);
+                    entry.inputs.clear();
+                    drop_meter_links(&core, entry, |_, _| true);
+                }
+            }
+            Global::Port(p) => {
+                for entry in &mut self.entries {
+                    if entry.node == Some(p.node)
+                        && !p.out
+                        && !entry.inputs.iter().any(|(id, _)| *id == p.id)
+                    {
+                        entry.inputs.push((p.id, p.chan));
+                    }
+                }
+            }
+            Global::Client(_) => {}
+        }
+        self.reconcile();
+    }
+
+    fn on_remove(&mut self, id: u32) {
+        let core = self.core.clone();
+        for entry in &mut self.entries {
+            if entry.node == Some(id) {
+                entry.node = None;
+                entry.inputs.clear();
+                drop_meter_links(&core, entry, |_, _| true);
+                continue;
+            }
+            if entry.target == id {
+                entry.outputs.clear();
+                drop_meter_links(&core, entry, |_, _| true);
+                continue;
+            }
+            let had_out = entry.outputs.iter().any(|(port, _)| *port == id);
+            let had_in = entry.inputs.iter().any(|(port, _)| *port == id);
+            if had_out {
+                entry.outputs.retain(|(port, _)| *port != id);
+            }
+            if had_in {
+                entry.inputs.retain(|(port, _)| *port != id);
+            }
+            if had_out || had_in {
+                drop_meter_links(&core, entry, |out_port, in_port| {
+                    (had_out && out_port == id) || (had_in && in_port == id)
+                });
+            }
+        }
+        self.reconcile();
+    }
+
+    fn reconcile(&mut self) {
+        let core = self.core.clone();
+        for entry in &mut self.entries {
+            let Some(meter_node) = entry.node else {
+                drop_meter_links(&core, entry, |_, _| true);
+                entry.failed.clear();
+                continue;
+            };
+            let mut wanted = pair_ports(&entry.outputs, &entry.inputs);
+            wanted.sort_unstable();
+            wanted.dedup();
+            let wanted_set: HashSet<(u32, u32)> = wanted.iter().copied().collect();
+            let active: Vec<(u32, u32)> = entry.links.keys().copied().collect();
+            for key in active {
+                if !wanted_set.contains(&key) {
+                    if let Some(link) = entry.links.remove(&key) {
+                        let _ = core.destroy_object(link);
+                    }
+                    entry.failed.remove(&key);
+                }
+            }
+            for key in wanted {
+                if entry.links.contains_key(&key) || entry.failed.contains(&key) {
+                    continue;
+                }
+                let (out_port, in_port) = key;
+                let created = core.create_object::<Link>(
+                    "link-factory",
+                    &properties! {
+                        *pw::keys::LINK_OUTPUT_NODE => entry.target.to_string(),
+                        *pw::keys::LINK_OUTPUT_PORT => out_port.to_string(),
+                        *pw::keys::LINK_INPUT_NODE => meter_node.to_string(),
+                        *pw::keys::LINK_INPUT_PORT => in_port.to_string(),
+                        *pw::keys::OBJECT_LINGER => "false",
+                    },
+                );
+                match created {
+                    Ok(link) => {
+                        entry.links.insert(key, link);
+                    }
+                    Err(_) => {
+                        entry.failed.insert(key);
+                    }
+                }
+            }
+            let stale: Vec<(u32, u32)> = entry
+                .failed
+                .iter()
+                .copied()
+                .filter(|&(out_port, in_port)| {
+                    !entry.outputs.iter().any(|(port, _)| *port == out_port)
+                        || !entry.inputs.iter().any(|(port, _)| *port == in_port)
+                })
+                .collect();
+            for key in stale {
+                entry.failed.remove(&key);
+            }
+        }
+    }
+}
+
+fn meter_process(stream: &Stream, ctx: &mut PeakCtx) {
+    let Some(mut buffer) = stream.dequeue_buffer() else {
+        return;
+    };
+    let Some(data) = buffer.datas_mut().first_mut() else {
+        return;
+    };
+    let (off, size) = (data.chunk().offset() as usize, data.chunk().size() as usize);
+    let Some(bytes) = data.data() else { return };
+    let end = off.saturating_add(size).min(bytes.len());
+    let bytes = &bytes[off.min(end)..end];
+    let mut peak = ctx.peak.get();
+    for chunk in bytes.as_chunks::<4>().0 {
+        let sample = f32::from_le_bytes(*chunk);
+        if sample.is_finite() {
+            let level = sample.abs();
+            if level > peak {
+                peak = level;
+            }
+        }
+    }
+    ctx.peak.set(peak.clamp(0.0, 1.0));
+}
+
+static METER_SEQ: AtomicU32 = AtomicU32::new(0);
+
+fn sample_peaks_sync(targets: Vec<PeakTarget>, window: Duration) -> HashMap<u32, f32> {
+    if targets.is_empty() {
+        return HashMap::new();
+    }
+    let peaks_out: Arc<Mutex<HashMap<u32, f32>>> = Arc::new(Mutex::new(HashMap::new()));
+    let result_sink = peaks_out.clone();
+    let spawned = spawn_raw("instscreen-meter", move |mainloop, core, runner| {
+        let seq = METER_SEQ.fetch_add(1, Relaxed);
+        let mut entries = Vec::with_capacity(targets.len());
+        let mut specs: Vec<(String, Rc<Cell<f32>>)> = Vec::with_capacity(targets.len());
+        for (idx, target) in targets.into_iter().enumerate() {
+            let stream_name = format!("instscreen-meter-{seq}-{idx}");
+            let peak = Rc::new(Cell::new(0.0f32));
+            entries.push(PeakEntry {
+                target: target.node,
+                stream_name: stream_name.clone(),
+                outputs: target.outputs,
+                peak: peak.clone(),
+                node: None,
+                inputs: Vec::new(),
+                links: HashMap::new(),
+                failed: HashSet::new(),
+            });
+            specs.push((stream_name, peak));
+        }
+        let state = Rc::new(RefCell::new(MeterState {
+            core: core.clone(),
+            entries,
+        }));
+        let registry = core
+            .get_registry_rc()
+            .map_err(|e| anyhow!("registro do PipeWire: {e}"))?;
+        let (add, rem) = (state.clone(), state.clone());
+        let _registry_listener = registry
+            .add_listener_local()
+            .global(move |g| {
+                if let Some(parsed) = parse_global(g) {
+                    add.borrow_mut().on_global(parsed);
+                }
+            })
+            .global_remove(move |id| rem.borrow_mut().on_remove(id))
+            .register();
+
+        let mut streams: Vec<(StreamListener<PeakCtx>, StreamRc)> = Vec::with_capacity(specs.len());
+        for (name, peak) in specs {
+            let props = properties! {
+                *pw::keys::MEDIA_TYPE => "Audio",
+                *pw::keys::MEDIA_CATEGORY => "Capture",
+                *pw::keys::MEDIA_ROLE => "Music",
+                *pw::keys::NODE_NAME => name.as_str(),
+                *pw::keys::APP_NAME => "instScreen",
+                *pw::keys::NODE_AUTOCONNECT => "false",
+            };
+            let stream = StreamRc::new(core.clone(), &name, props)
+                .map_err(|e| anyhow!("criar o stream de medição: {e}"))?;
+            let listener = stream
+                .add_local_listener_with_user_data(PeakCtx { peak })
+                .process(meter_process)
+                .register()
+                .map_err(|e| anyhow!("ouvir o stream de medição: {e}"))?;
+            connect_stream(&stream, Direction::Input, StreamFlags::MAP_BUFFERS, 2)?;
+            streams.push((listener, stream));
+        }
+
+        let ml = mainloop.clone();
+        let timer = mainloop.loop_().add_timer(move |_| ml.quit());
+        let _ = timer.update_timer(Some(window), None);
+
+        runner.run();
+
+        if let Ok(mut out) = result_sink.lock() {
+            let entries = state.borrow();
+            out.clear();
+            for entry in &entries.entries {
+                out.insert(entry.target, entry.peak.get().clamp(0.0, 1.0));
+            }
+        }
+        Ok(())
+    });
+    match spawned {
+        Ok((thread, quit)) => {
+            let _ = thread.join();
+            drop(quit);
+            peaks_out
+                .lock()
+                .map(|peaks| peaks.clone())
+                .unwrap_or_default()
+        }
+        Err(_) => HashMap::new(),
+    }
+}
+
+#[derive(Default)]
+struct PeakCache {
+    peaks: HashMap<u32, f32>,
+    in_flight: bool,
+    last_start: Option<Instant>,
+}
+
+static PEAK_CACHE: OnceLock<Mutex<PeakCache>> = OnceLock::new();
+
+/// Peaks measured during the last background window, keyed by app node id. Never blocks the
+/// caller: stale values are returned while at most one short sampling loop is in flight.
+pub(crate) fn cached_audio_peaks(snap: &Snapshot) -> HashMap<u32, f32> {
+    let mut targets = Vec::new();
+    for node in snap.nodes.iter().filter(|n| n.class == CLASS_APP_OUT) {
+        let outputs: Vec<(u32, Chan)> = snap
+            .ports
+            .iter()
+            .filter(|p| p.node == node.id && p.out && !p.monitor)
+            .map(|p| (p.id, p.chan))
+            .collect();
+        if !outputs.is_empty() {
+            targets.push(PeakTarget {
+                node: node.id,
+                outputs,
+            });
+        }
+    }
+    let mutex = PEAK_CACHE.get_or_init(|| Mutex::new(PeakCache::default()));
+    let Ok(mut cache) = mutex.lock() else {
+        return HashMap::new();
+    };
+    let out = cache.peaks.clone();
+    let now = Instant::now();
+    let due = cache
+        .last_start
+        .is_none_or(|started| now.saturating_duration_since(started) >= PEAK_REFRESH);
+    if !cache.in_flight && due && !targets.is_empty() {
+        cache.in_flight = true;
+        cache.last_start = Some(now);
+        drop(cache);
+        let spawned = std::thread::Builder::new()
+            .name("instscreen-meter".into())
+            .spawn(move || {
+                let peaks = sample_peaks_sync(targets, PEAK_WINDOW);
+                if let Some(mutex) = PEAK_CACHE.get()
+                    && let Ok(mut cache) = mutex.lock()
+                {
+                    cache.peaks = peaks;
+                    cache.in_flight = false;
+                }
+            });
+        if spawned.is_err()
+            && let Ok(mut cache) = mutex.lock()
+        {
+            cache.in_flight = false;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

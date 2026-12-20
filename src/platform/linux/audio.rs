@@ -252,12 +252,14 @@ pub fn audio_apps() -> Vec<String> {
 #[allow(dead_code)]
 pub fn active_audio_sessions() -> Vec<(String, f32)> {
     let snap = pw::snapshot();
-    let own_pids = process_tree_pids(&processes(), std::process::id());
+    let procs = processes();
+    let own_pids = process_tree_pids(&procs, std::process::id());
+    let peaks = pw::cached_audio_peaks(&snap);
     session_list(
         snap.nodes
             .iter()
             .filter(|n| n.class == pw::CLASS_APP_OUT)
-            .map(|n| &n.props),
+            .map(|n| (&n.props, peaks.get(&n.id).copied().unwrap_or(0.0))),
         &own_pids,
     )
 }

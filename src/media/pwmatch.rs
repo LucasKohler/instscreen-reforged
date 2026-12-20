@@ -3,7 +3,7 @@
 //! Everything here is hermetic and unit-tested; the PipeWire glue lives in `platform/linux/pw.rs`.
 
 use super::audio::AudioMode;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,37 @@ pub(crate) struct NodeProps {
     pub portal_app_id: String,
     /// `application.process.id`
     pub pid: Option<u32>,
+    /// `node.name`
+    pub node_name: String,
+    /// `client.id` (links the node to a PipeWire Client global)
+    pub client_id: Option<u32>,
+}
+
+/// Identity properties carried by a PipeWire `Client` global, used to enrich nodes that omit
+/// `application.process.id` or identity fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ClientProps {
+    pub binary: String,
+    pub app_name: String,
+    pub portal_app_id: String,
+    pub pid: Option<u32>,
+}
+
+/// Fills only missing node identity fields from its PipeWire client.
+pub(crate) fn merge_client_props(p: &mut NodeProps, client: Option<&ClientProps>) {
+    let Some(c) = client else { return };
+    if p.binary.trim().is_empty() {
+        p.binary = c.binary.clone();
+    }
+    if p.app_name.trim().is_empty() {
+        p.app_name = c.app_name.clone();
+    }
+    if p.portal_app_id.trim().is_empty() {
+        p.portal_app_id = c.portal_app_id.clone();
+    }
+    if p.pid.is_none() {
+        p.pid = c.pid;
+    }
 }
 
 /// A PID or a set of PIDs that belong to our own process tree. Kept generic so callers that
@@ -196,6 +227,43 @@ fn normalize_name(n: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
+fn exe_name_matches(name: &str, wanted: &str) -> bool {
+    let w = normalize_name(wanted);
+    !w.is_empty() && normalize_name(name) == w
+}
+
+fn process_matches_names(name: &str, names: &[String]) -> bool {
+    names.iter().any(|wanted| exe_name_matches(name, wanted))
+}
+
+fn ancestor_processes(procs: &[(u32, u32, String)], pid: u32) -> Vec<(u32, &str)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = pid;
+    while cur != 0 && seen.insert(cur) {
+        let Some((p, ppid, name)) = procs.iter().find(|(p, _, _)| *p == cur) else {
+            break;
+        };
+        out.push((*p, name.as_str()));
+        cur = *ppid;
+    }
+    out
+}
+
+fn is_own_node(p: &NodeProps, own_pids: &impl OwnPids) -> bool {
+    if p.pid.is_some_and(|pid| own_pids.contains_pid(pid)) {
+        return true;
+    }
+    if p.node_name
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("instscreen-")
+    {
+        return true;
+    }
+    normalize_name(&p.app_name) == "instscreen" || normalize_name(&p.binary) == "instscreen"
+}
+
 fn name_matches(p: &NodeProps, wanted: &str) -> bool {
     let w = normalize_name(wanted);
     if w.is_empty() {
@@ -220,15 +288,40 @@ fn has_explicit_client_identity(p: &NodeProps) -> bool {
 }
 
 /// Should this app stream be linked into the capture? Our own process tree never is, in any
-/// mode (that would feed our own voice and watch playback back to the viewers).
-pub(crate) fn node_matches(p: &NodeProps, sel: &Selector, own_pids: impl OwnPids) -> bool {
-    if p.pid.is_some_and(|pid| own_pids.contains_pid(pid)) {
+/// mode (that would feed our own voice and watch playback back to the viewers), and a node's
+/// configured app rule also applies through its process ancestry (e.g. a call-worker child of
+/// DiscordPTB).
+pub(crate) fn node_matches(
+    p: &NodeProps,
+    sel: &Selector,
+    own_pids: impl OwnPids,
+    procs: &[(u32, u32, String)],
+) -> bool {
+    if is_own_node(p, &own_pids) {
         return false;
     }
+    let ancestors: Vec<(u32, &str)> = p
+        .pid
+        .filter(|_| !procs.is_empty())
+        .map(|pid| ancestor_processes(procs, pid))
+        .unwrap_or_default();
     let by_pid = |pids: &[u32]| p.pid.is_some_and(|x| x != 0 && pids.contains(&x));
+    let ancestor_by_pid = |pids: &[u32]| {
+        ancestors
+            .iter()
+            .any(|(pid, _)| *pid != 0 && pids.contains(pid))
+    };
+    let ancestor_by_name = |names: &[String]| {
+        ancestors
+            .iter()
+            .any(|(_, exe)| process_matches_names(exe, names))
+    };
     match sel {
         Selector::Include { names, pids } => {
-            by_pid(pids) || names.iter().any(|n| name_matches(p, n))
+            by_pid(pids)
+                || names.iter().any(|n| name_matches(p, n))
+                || ancestor_by_pid(pids)
+                || ancestor_by_name(names)
         }
         Selector::Exclude {
             names,
@@ -238,10 +331,17 @@ pub(crate) fn node_matches(p: &NodeProps, sel: &Selector, own_pids: impl OwnPids
             let listed_discord = names.iter().any(|n| mentions_discord(&normalize_name(n)));
             let generic_voice =
                 listed_discord && is_discord_voice(p) && !has_explicit_client_identity(p);
-            !(by_pid(pids)
+            let direct = by_pid(pids)
                 || names.iter().any(|n| name_matches(p, n))
                 || (*discord && is_discord(p))
-                || generic_voice)
+                || generic_voice;
+            let ancestor_excluded = ancestor_by_pid(pids)
+                || ancestor_by_name(names)
+                || (*discord
+                    && ancestors
+                        .iter()
+                        .any(|(_, exe)| mentions_discord(&normalize_name(exe))));
+            !(direct || ancestor_excluded)
         }
     }
 }
@@ -264,7 +364,7 @@ pub(crate) fn app_list<'a>(
 ) -> Vec<String> {
     let mut names: Vec<String> = nodes
         .into_iter()
-        .filter(|p| !p.pid.is_some_and(|pid| own_pids.contains_pid(pid)))
+        .filter(|p| !is_own_node(p, &own_pids))
         .filter_map(display_name)
         .collect();
     names.sort_by_cached_key(|n| n.to_lowercase());
@@ -272,16 +372,31 @@ pub(crate) fn app_list<'a>(
     names
 }
 
-/// Active app streams for the picker: distinct names with their output peak. PipeWire does not
-/// expose a per-node meter here, so the meter stays at 0.0 instead of inventing a level.
+/// Active app streams for the picker: distinct names with their output peak, aggregated by the
+/// highest peak per executable. Peaks are clamped to 0.0..=1.0.
 pub(crate) fn session_list<'a>(
-    nodes: impl IntoIterator<Item = &'a NodeProps>,
+    nodes: impl IntoIterator<Item = (&'a NodeProps, f32)>,
     own_pids: impl OwnPids,
 ) -> Vec<(String, f32)> {
-    app_list(nodes, own_pids)
-        .into_iter()
-        .map(|name| (name, 0.0))
-        .collect()
+    let mut sessions: BTreeMap<String, (String, f32)> = BTreeMap::new();
+    for (p, peak) in nodes {
+        if is_own_node(p, &own_pids) {
+            continue;
+        }
+        let Some(name) = display_name(p) else {
+            continue;
+        };
+        let peak = if peak.is_finite() {
+            peak.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        sessions
+            .entry(name.to_lowercase())
+            .and_modify(|(_, best)| *best = best.max(peak))
+            .or_insert((name, peak));
+    }
+    sessions.into_values().collect()
 }
 
 /// Audio channel of a port (`audio.channel`).
@@ -363,6 +478,7 @@ pub(crate) struct LinkPlan {
 pub(crate) fn reconcile_links<O: OwnPids + ?Sized>(
     selector: Option<&Selector>,
     own_pids: &O,
+    procs: &[(u32, u32, String)],
     nodes: &[KnownNode],
     inputs: &[(u32, Chan)],
     active: &[LinkEnd],
@@ -372,7 +488,7 @@ pub(crate) fn reconcile_links<O: OwnPids + ?Sized>(
         && !inputs.is_empty()
     {
         for node in nodes {
-            if !node_matches(&node.props, sel, own_pids) {
+            if !node_matches(&node.props, sel, own_pids, procs) {
                 continue;
             }
             for (out_port, in_port) in pair_ports(&node.outputs, inputs) {
@@ -437,12 +553,28 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn node_matches(p: &NodeProps, sel: &Selector, own_pids: impl OwnPids) -> bool {
+        super::node_matches(p, sel, own_pids, &[])
+    }
+
+    fn reconcile_links<O: OwnPids + ?Sized>(
+        selector: Option<&Selector>,
+        own_pids: &O,
+        nodes: &[KnownNode],
+        inputs: &[(u32, Chan)],
+        active: &[LinkEnd],
+    ) -> LinkPlan {
+        super::reconcile_links(selector, own_pids, &[], nodes, inputs, active)
+    }
+
     fn props(binary: &str, app: &str, portal: &str, pid: Option<u32>) -> NodeProps {
         NodeProps {
             binary: binary.into(),
             app_name: app.into(),
             portal_app_id: portal.into(),
             pid,
+            node_name: String::new(),
+            client_id: None,
         }
     }
 
@@ -1163,6 +1295,22 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_remaining_mono_output_pairs_both_inputs_after_port_removed() {
+        let inputs = [(1, Chan::Left), (2, Chan::Right)];
+        let nodes = vec![known_node(
+            20,
+            props("game", "Game", "", Some(20)),
+            &[(10, Chan::Left)],
+        )];
+        let own = HashSet::from([100]);
+        let system = Selector::from_mode(&AudioMode::System).unwrap();
+        let active = [link_end(20, 10, 1), link_end(20, 11, 2)];
+        let plan = reconcile_links(Some(&system), &own, &nodes, &inputs, &active);
+        assert_eq!(plan.disconnect, vec![link_end(20, 11, 2)]);
+        assert_eq!(plan.connect, vec![link_end(20, 10, 2)]);
+    }
+
+    #[test]
     fn reconcile_off_disconnects_every_active_link() {
         let inputs = [(1, Chan::Left), (2, Chan::Right)];
         let nodes = vec![known_node(
@@ -1181,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn active_sessions_have_zero_peak_no_duplicates_and_skip_own_tree() {
+    fn active_sessions_have_zero_peak_without_measurement_no_duplicates_and_skip_own_tree() {
         let nodes = [
             props("Firefox", "Firefox", "", Some(1)),
             props("firefox", "Firefox", "", Some(2)),
@@ -1189,12 +1337,152 @@ mod tests {
             props("instscreen", "instScreen", "", Some(101)),
         ];
         let own = HashSet::from([100, 101]);
-        let sessions = session_list(&nodes, &own);
+        let sessions = session_list(nodes.iter().map(|p| (p, 0.0)), &own);
         assert_eq!(
             sessions,
             vec![("Firefox".to_string(), 0.0), ("game".to_string(), 0.0)]
         );
         assert!(sessions.iter().all(|(_, peak)| *peak == 0.0));
+    }
+
+    #[test]
+    fn active_sessions_aggregate_highest_real_peak_per_app() {
+        let nodes = [
+            (props("Firefox", "Firefox", "", Some(1)), 0.25),
+            (props("firefox", "Firefox", "", Some(2)), 0.8),
+            (props("firefox", "Firefox", "", Some(3)), 0.55),
+            (props("Spotify", "Spotify", "", Some(4)), 0.42),
+            (props("instscreen", "instScreen", "", Some(101)), 0.99),
+            (props("game", "Game", "", Some(5)), f32::NAN),
+        ];
+        let own = HashSet::from([100, 101]);
+        let sessions = session_list(nodes.iter().map(|(p, peak)| (p, *peak)), &own);
+        assert_eq!(
+            sessions,
+            vec![
+                ("Firefox".to_string(), 0.8),
+                ("game".to_string(), 0.0),
+                ("Spotify".to_string(), 0.42),
+            ]
+        );
+        assert!(
+            session_list([(&props("loud", "Loud", "", Some(6)), 9.5)], &own)[0].1 == 1.0,
+            "peaks clamp to the normalized 0..=1 range"
+        );
+    }
+
+    #[test]
+    fn own_instscreen_identity_is_excluded_without_pid() {
+        let mut playback = props("", "instScreen", "", None);
+        playback.node_name = "instscreen-playback-7".into();
+        for p in [
+            playback,
+            props("instscreen", "", "", None),
+            props("/usr/bin/instscreen.exe", "", "", Some(5)),
+            props("", "instScreen", "", Some(5)),
+        ] {
+            for sel in [
+                Selector::from_mode(&AudioMode::System).unwrap(),
+                include(&["instscreen", "instScreen", "instscreen-playback-7"], &[5]),
+                exclude(&[], &[], false),
+            ] {
+                assert!(
+                    !super::node_matches(&p, &sel, 999, &[]),
+                    "own node identity must never be captured: {p:?} {sel:?}"
+                );
+            }
+        }
+        let other = props("firefox", "Firefox", "", Some(5));
+        assert!(super::node_matches(
+            &other,
+            &exclude(&[], &[], false),
+            999,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn client_props_fill_missing_node_identity() {
+        let mut node = props("", "", "", None);
+        node.client_id = Some(42);
+        let client = ClientProps {
+            binary: "firefox".into(),
+            app_name: "Firefox".into(),
+            portal_app_id: "org.mozilla.firefox".into(),
+            pid: Some(1234),
+        };
+        merge_client_props(&mut node, Some(&client));
+        assert_eq!(node.binary, "firefox");
+        assert_eq!(node.app_name, "Firefox");
+        assert_eq!(node.portal_app_id, "org.mozilla.firefox");
+        assert_eq!(node.pid, Some(1234));
+        assert_eq!(node.client_id, Some(42));
+        assert!(node_matches(
+            &node,
+            &Selector::from_mode(&AudioMode::Apps(vec![(1234, "Firefox".into())])).unwrap(),
+            999
+        ));
+
+        let mut direct = props("custom", "Custom", "", Some(77));
+        merge_client_props(&mut direct, Some(&client));
+        assert_eq!(direct.binary, "custom");
+        assert_eq!(direct.app_name, "Custom");
+        assert_eq!(direct.pid, Some(77));
+    }
+
+    #[test]
+    fn process_tree_matches_child_worker_for_include_and_exclude() {
+        let procs = vec![
+            (100, 0, "instscreen".to_string()),
+            (200, 0, "DiscordPTB".to_string()),
+            (201, 200, "call-worker".to_string()),
+            (300, 0, "Game".to_string()),
+            (301, 300, "GameChild".to_string()),
+        ];
+        let discord_child = props("", "", "", Some(201));
+        let exclude_discord =
+            Selector::from_mode(&AudioMode::ExcludeApps(vec!["DiscordPTB".into()])).unwrap();
+        assert!(
+            !super::node_matches(&discord_child, &exclude_discord, 999, &procs),
+            "child of excluded DiscordPTB must be excluded"
+        );
+        let include_discord =
+            Selector::from_mode(&AudioMode::Apps(vec![(200, "DiscordPTB".into())])).unwrap();
+        assert!(
+            super::node_matches(&discord_child, &include_discord, 999, &procs),
+            "child of selected DiscordPTB must be included"
+        );
+        let include_other =
+            Selector::from_mode(&AudioMode::Apps(vec![(300, "Game".into())])).unwrap();
+        assert!(!super::node_matches(
+            &discord_child,
+            &include_other,
+            999,
+            &procs
+        ));
+        let game_child = props("", "", "", Some(301));
+        assert!(super::node_matches(
+            &game_child,
+            &include_other,
+            999,
+            &procs
+        ));
+        assert!(!super::node_matches(
+            &props("DiscordPTB", "DiscordPTB", "", Some(200)),
+            &exclude_discord,
+            999,
+            &procs
+        ));
+        // Own tree still wins even if explicitly included by ancestor pid/name.
+        let mut own_child = props("", "", "", Some(101));
+        own_child.pid = Some(101);
+        let own = process_tree_pids(&procs, 100);
+        assert!(!super::node_matches(
+            &own_child,
+            &include(&["instscreen"], &[100]),
+            &own,
+            &procs
+        ));
     }
 
     #[test]
