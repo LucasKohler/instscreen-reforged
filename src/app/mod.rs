@@ -4380,9 +4380,11 @@ mod tests {
     ) {
         let (dir, path) = empty_profile(tag);
         let broker = SimulatedBroker::start();
-        let mut cfg = crate::config::AppConfig::default();
-        cfg.brokers = vec![broker.url()];
-        cfg.http_port = 0;
+        let mut cfg = crate::config::AppConfig {
+            brokers: vec![broker.url()],
+            http_port: 0,
+            ..Default::default()
+        };
         let owner = enter_owner(&mut cfg, &path, &broker).expect("dono da sala fixa");
         let mut app = super::App::test_fixture();
         app.test_config_path = Some(path.clone());

@@ -3440,9 +3440,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         let broker = SimulatedBroker::start();
-        let mut cfg = AppConfig::default();
-        cfg.brokers = vec![broker.url()];
-        cfg.http_port = 0;
+        let mut cfg = AppConfig {
+            brokers: vec![broker.url()],
+            http_port: 0,
+            ..Default::default()
+        };
         let owner = OwnerPresence::enter(
             &mut cfg,
             &path,
@@ -3549,9 +3551,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         let broker = SimulatedBroker::start();
-        let mut cfg = AppConfig::default();
-        cfg.brokers = vec![broker.url()];
-        cfg.http_port = 0;
+        let mut cfg = AppConfig {
+            brokers: vec![broker.url()],
+            http_port: 0,
+            ..Default::default()
+        };
         let owner = OwnerPresence::enter(
             &mut cfg,
             &path,
@@ -3790,9 +3794,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         let broker = SimulatedBroker::start();
-        let mut cfg = AppConfig::default();
-        cfg.brokers = vec![broker.url()];
-        cfg.http_port = 0;
+        let mut cfg = AppConfig {
+            brokers: vec![broker.url()],
+            http_port: 0,
+            ..Default::default()
+        };
         let owner = OwnerPresence::enter(
             &mut cfg,
             &path,
