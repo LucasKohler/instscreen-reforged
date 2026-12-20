@@ -578,6 +578,13 @@ pub struct App {
     /// `(screen, webcam)` per live session (etapa 3, 2.1), parallel
     /// to `sessions`: what a rotation restart must reproduce.
     pub(super) session_sources: Vec<(Option<Source>, Option<Source>)>,
+    /// Audio choice each live session was actually started with (parallel to
+    /// `sessions`), so the HUD of tab i reflects that session's audio rather
+    /// than the current global draft.
+    pub(super) session_audios: Vec<AudioChoice>,
+    /// Test-only profile path so start flows never touch the real config.
+    #[cfg(test)]
+    pub(super) test_config_path: Option<std::path::PathBuf>,
     pub(super) cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     pub(super) adding_share: bool,
@@ -851,6 +858,9 @@ impl App {
             owner,
             sessions: vec![],
             session_sources: vec![],
+            session_audios: vec![],
+            #[cfg(test)]
+            test_config_path: None,
             cur: 0,
             adding_share: false,
             pending_new_link: None,
@@ -961,6 +971,9 @@ impl App {
             owner: None,
             sessions: vec![],
             session_sources: vec![],
+            session_audios: vec![],
+            #[cfg(test)]
+            test_config_path: None,
             cur: 0,
             adding_share: false,
             pending_new_link: None,
@@ -1208,8 +1221,8 @@ impl App {
         }
     }
 
-    pub(super) fn resolve_audio(&self) -> Result<AudioMode, String> {
-        Ok(match &self.cfg.audio {
+    pub(super) fn resolve_audio_choice(choice: &AudioChoice) -> Result<AudioMode, String> {
+        Ok(match choice {
             AudioChoice::Auto => AudioMode::default_auto(),
             AudioChoice::System => AudioMode::System,
             AudioChoice::Off => AudioMode::Off,
@@ -1276,11 +1289,15 @@ impl App {
 
     /// Windows: starts right away. Linux: asks the portal first (without blocking the UI) and
     /// finishes in `poll_pending_share` once the user picked a screen.
-    pub(super) fn start_with_source(&mut self, source: Source) {
+    pub(super) fn start_with_source_audio(
+        &mut self,
+        source: Source,
+        audio_override: Option<AudioChoice>,
+    ) {
         // No room decision here: `Resolve` decides in `start_source_now`, when
         // the share really starts (on Linux, after the portal answers).
         let (screen, webcam) = self.split_tracks(source);
-        self.start_with_room_intent(screen, webcam, RoomIntent::Resolve);
+        self.start_with_room_intent_with_audio(screen, webcam, RoomIntent::Resolve, audio_override);
     }
 
     pub(super) fn start_with_room_intent(
@@ -1288,6 +1305,16 @@ impl App {
         screen: Option<Source>,
         webcam: Option<Source>,
         intent: RoomIntent,
+    ) {
+        self.start_with_room_intent_with_audio(screen, webcam, intent, None);
+    }
+
+    fn start_with_room_intent_with_audio(
+        &mut self,
+        screen: Option<Source>,
+        webcam: Option<Source>,
+        intent: RoomIntent,
+        audio_override: Option<AudioChoice>,
     ) {
         // On Linux the portal may take over the start (the intent — including
         // a transferred fixed-room possession — then waits inside the pending
@@ -1298,14 +1325,32 @@ impl App {
         #[cfg(target_os = "linux")]
         match &screen {
             Some(source) => {
-                if let Some(intent) = self.begin_portal_share(source, intent, webcam.clone()) {
-                    self.start_source_now(screen, webcam, intent);
+                if let Some(intent) =
+                    self.begin_portal_share(source, intent, webcam.clone(), audio_override.clone())
+                {
+                    self.start_source_now_with_audio(screen, webcam, intent, audio_override);
                 }
             }
-            None => self.start_source_now(screen, webcam, intent),
+            None => self.start_source_now_with_audio(screen, webcam, intent, audio_override),
         }
         #[cfg(not(target_os = "linux"))]
-        self.start_source_now(screen, webcam, intent);
+        self.start_source_now_with_audio(screen, webcam, intent, audio_override);
+    }
+
+    fn config_path(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(p) = &self.test_config_path {
+            return Some(p.clone());
+        }
+        crate::config::path()
+    }
+
+    fn save_config(&self) {
+        if let Some(p) = self.config_path() {
+            self.cfg.save_to(&p);
+        } else {
+            self.cfg.save();
+        }
     }
 
     /// Builds the joiner acquisition for the share screen's draft invite:
@@ -1314,7 +1359,7 @@ impl App {
     fn join_acquisition(&mut self) -> Result<RoomAcquisition, String> {
         let link = self.join_link_draft.trim().to_string();
         let (room, anchor) = crate::relay::parse_join_link(&link).map_err(|e| format!("{e:#}"))?;
-        let Some(config_path) = crate::config::path() else {
+        let Some(config_path) = self.config_path() else {
             return Err(
                 "Não foi possível salvar a identidade deste transmissor. A transmissão não começou."
                     .to_string(),
@@ -1337,11 +1382,22 @@ impl App {
         ))
     }
 
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn start_source_now(
         &mut self,
         screen: Option<Source>,
         webcam: Option<Source>,
+        intent: RoomIntent,
+    ) {
+        self.start_source_now_with_audio(screen, webcam, intent, None);
+    }
+
+    pub(super) fn start_source_now_with_audio(
+        &mut self,
+        screen: Option<Source>,
+        webcam: Option<Source>,
         mut intent: RoomIntent,
+        audio_override: Option<AudioChoice>,
     ) {
         self.error = None;
         // A draft invite in the share screen turns this start into a
@@ -1362,7 +1418,8 @@ impl App {
             }
         }
         let gpu = self.gpu.clone().unwrap();
-        let audio = match self.resolve_audio() {
+        let audio_choice = audio_override.unwrap_or_else(|| self.cfg.audio.clone());
+        let audio = match Self::resolve_audio_choice(&audio_choice) {
             Ok(a) => a,
             Err(e) => return self.error = Some(e),
         };
@@ -1383,7 +1440,7 @@ impl App {
         // keeps announcing `Online` after the share stops.
         if matches!(intent, RoomIntent::Resolve)
             && self.owner.is_none()
-            && let Some(config_path) = crate::config::path()
+            && let Some(config_path) = self.config_path()
         {
             let brokers = self.cfg.brokers.clone();
             match OwnerPresence::enter(&mut self.cfg, &config_path, RelayConfig { brokers }, false)
@@ -1410,13 +1467,16 @@ impl App {
         };
         let (acquisition, room, via_owner) = match (intent, owner_room) {
             (_, Some(room)) => (None, room, true),
-            (RoomIntent::Resolve, None) => match self.cfg.acquire_room_for_share() {
+            (RoomIntent::Resolve, None) => match match self.config_path() {
+                Some(p) => self.cfg.acquire_room_for_share_at(&p),
+                None => self.cfg.acquire_room_for_share(),
+            } {
                 Ok(mut acquisition) => {
                     // Fixed lease holder without an owner publisher: ensure
                     // the persisted owner key so this session's own relay
                     // arbitrates and signs the room.
                     if acquisition.is_fixed()
-                        && let Some(p) = crate::config::path()
+                        && let Some(p) = self.config_path()
                     {
                         match self.cfg.ensure_owner_signing_key_at(&p) {
                             Ok(_) => {
@@ -1500,7 +1560,7 @@ impl App {
             room,
             room_acquisition: acquisition,
         };
-        self.cfg.save();
+        self.save_config();
         // A fixed-pair session of the owner starts no relay of its own: only
         // after it comes up do we install its handler on the owner's
         // publisher (which flips the announcement to `Live`).
@@ -1543,10 +1603,13 @@ impl App {
                 self.hist.clear();
                 self.sessions.push(s);
                 self.session_sources.push((screen, webcam));
+                self.session_audios.push(audio_choice);
                 self.show_share(self.sessions.len() - 1);
                 self.split_upload();
                 self.adding_share = false;
-                self.nav = Intencao::Inicio;
+                if self.nav != Intencao::Assistir {
+                    self.nav = Intencao::Inicio;
+                }
                 if let (Some(owner), Some(handler)) = (&self.owner, handler) {
                     let hub = self
                         .sessions
@@ -1722,12 +1785,8 @@ impl App {
             return;
         };
         let label = src.label();
-        let prev_audio = self.cfg.audio.clone();
-        if let Some(exe_name) = exe {
-            self.cfg.audio = AudioChoice::Apps(vec![exe_name]);
-        }
-        self.start_with_source(src);
-        self.cfg.audio = prev_audio;
+        let audio_override = exe.map(|exe_name| AudioChoice::Apps(vec![exe_name]));
+        self.start_with_source_audio(src, audio_override);
         #[cfg(target_os = "linux")]
         if self
             .defer_post(linux_ipc::PostStart::CopyLink {
@@ -1799,6 +1858,9 @@ impl App {
         if i < self.session_sources.len() {
             self.session_sources.remove(i);
         }
+        if i < self.session_audios.len() {
+            self.session_audios.remove(i);
+        }
         self.self_view.clear();
         // Keep the current share's sparkline unless we stopped it (or nothing is left).
         if clear_hist {
@@ -1816,6 +1878,7 @@ impl App {
         }
         self.sessions.clear();
         self.session_sources.clear();
+        self.session_audios.clear();
         self.cur = 0;
         self.hist.clear();
         self.self_view.clear();
@@ -3258,6 +3321,142 @@ mod tests {
         assert_eq!(app.tela(), Tela::Config);
         app.voltar();
         assert_eq!(app.tela(), Tela::Aguardando);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn answered_portal_stream() -> crate::portal::PortalStream {
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        crate::portal::PortalStream {
+            session_id: u64::MAX,
+            fd,
+            node_id: 0,
+            size: Some((320, 180)),
+            position: None,
+            kind: Some(crate::portal::PortalKind::Monitor),
+            restore_token: None,
+            closed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn answered_pending_share(
+        preset: usize,
+        audio: crate::config::AudioChoice,
+        cursor: bool,
+    ) -> super::linux_ipc::PendingShare {
+        let (tx, rx) = std::sync::mpsc::channel::<
+            Result<crate::portal::PortalStream, crate::portal::ScreencastError>,
+        >();
+        tx.send(Ok(answered_portal_stream())).unwrap();
+        super::linux_ipc::PendingShare::for_test(
+            rx,
+            crate::capture::test_source::source(320, 180),
+            None,
+            super::RoomIntent::Resolve,
+            preset,
+            audio,
+            cursor,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn portal_owner_app(
+        tag: &str,
+    ) -> (
+        super::App,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        SimulatedBroker,
+    ) {
+        let (dir, path) = empty_profile(tag);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.brokers = vec![broker.url()];
+        cfg.http_port = 0;
+        let owner = enter_owner(&mut cfg, &path, &broker).expect("dono da sala fixa");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.repaint_ctx = eframe::egui::Context::default();
+        (app, dir, path, broker)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_portal_completion_preserves_current_preferences_not_old_snapshot() {
+        use crate::config::AudioChoice;
+
+        let (mut app, dir, path, broker) = portal_owner_app("portal-prefs");
+        let old_audio = AudioChoice::Apps(vec!["Antigo".into()]);
+        app.pending_share = Some(answered_pending_share(0, old_audio.clone(), false));
+        // User changed preferences while the portal picker was open.
+        app.cfg.preset = 1;
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.cursor = true;
+
+        let ctx = eframe::egui::Context::default();
+        app.poll_pending_share(&ctx);
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert_eq!(
+            app.sessions.len(),
+            1,
+            "a seleção concluída inicia a transmissão"
+        );
+        assert_eq!(app.cfg.preset, 1);
+        assert_eq!(app.cfg.audio, AudioChoice::Off);
+        assert!(app.cfg.cursor);
+
+        let disk =
+            crate::config::AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+                .expect("config válido em disco");
+        assert_eq!(
+            disk.preset, 1,
+            "o preset atual deve persistir, não o snapshot antigo"
+        );
+        assert_eq!(
+            disk.audio,
+            AudioChoice::Off,
+            "o áudio atual deve persistir, não o snapshot antigo"
+        );
+        assert_ne!(disk.audio, old_audio);
+        assert!(disk.cursor, "o cursor atual deve persistir, não o antigo");
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_portal_completion_after_invite_activation_keeps_assistir() {
+        use crate::config::AudioChoice;
+
+        let (mut app, dir, _path, broker) = portal_owner_app("portal-assistir");
+        app.cfg.audio = AudioChoice::Off;
+        let link = super::fixed_invite_link(app.owner.as_ref()).expect("convite do dono");
+        app.pending_share = Some(answered_pending_share(0, AudioChoice::Off, false));
+        let ctx = eframe::egui::Context::default();
+        assert!(activate_link(&mut app, &ctx, &link), "ativação válida");
+        assert_eq!(app.nav, super::Intencao::Assistir);
+
+        app.poll_pending_share(&ctx);
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert_eq!(app.sessions.len(), 1, "a seleção pendente ainda inicia");
+        assert_eq!(
+            app.nav,
+            super::Intencao::Assistir,
+            "concluir o portal não pode puxar a navegação para Início"
+        );
+        assert_eq!(
+            app.tela(),
+            super::Tela::Aguardando,
+            "a sala deve continuar em Assistir/Aguardando, não em Transmitindo"
+        );
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

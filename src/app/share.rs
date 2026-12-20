@@ -413,7 +413,7 @@ fn hud_valores(snap: &Snapshot, peers: &[PeerInfo]) -> HudValores {
     };
     HudValores {
         taxa: format!("{:.0} FPS", snap.fps_encoded),
-        bitrate: format!("{:.1} Mbps ↑", snap.kbps / 1000.0),
+        bitrate: format!("{:.1} Mbps", snap.kbps / 1000.0),
         encode_p99: format!("{:.1} ms", snap.encode_p99),
         rede: rede.into(),
     }
@@ -675,6 +675,57 @@ impl App {
         }
     }
 
+    fn titulo_fonte_sessao(screen: Option<&Source>, webcam: Option<&Source>) -> String {
+        match (screen, webcam) {
+            (Some(Source::Monitor { index, name, w, h }), _) => {
+                #[cfg(target_os = "linux")]
+                {
+                    if *w > 0 {
+                        Source::Monitor {
+                            index: *index,
+                            name: name.clone(),
+                            w: *w,
+                            h: *h,
+                        }
+                        .label()
+                        .split(" · ")
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                    } else {
+                        "Monitor".into()
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let _ = (name, w, h);
+                    format!("Monitor {}", index + 1)
+                }
+            }
+            (Some(Source::Window { .. }), _) => "Uma janela".into(),
+            (Some(Source::Webcam { .. }), _) | (None, Some(_)) => "Webcam".into(),
+            (None, None) => "—".into(),
+        }
+    }
+
+    /// Source and audio captions of the selected live tab, read from that
+    /// session's actual tracks/audio rather than the global picker draft.
+    fn legenda_hud_sessao(&self) -> String {
+        let Some((screen, webcam)) = self.session_sources.get(self.cur) else {
+            let (titulo, _) = self.source_caption();
+            return legenda_fonte_audio(
+                &titulo,
+                &self.cfg.audio,
+                matches!(self.cfg.source, SourceChoice::Webcam(_)),
+                self.discord,
+            );
+        };
+        let webcam_only = screen.is_none() && webcam.is_some();
+        let titulo = Self::titulo_fonte_sessao(screen.as_ref(), webcam.as_ref());
+        let audio = self.session_audios.get(self.cur).unwrap_or(&self.cfg.audio);
+        legenda_fonte_audio(&titulo, audio, webcam_only, self.discord)
+    }
+
     fn cam_ativa_nome(&self) -> Option<String> {
         match &self.cfg.source {
             SourceChoice::Webcam(n) if !n.is_empty() => Some(n.clone()),
@@ -753,7 +804,7 @@ impl App {
             ui.painter().text(
                 preview_rect.center() + vec2(0.0, 22.0),
                 Align2::CENTER_CENTER,
-                "PRÉVIA AO VIVO",
+                "CÂMERA PRONTA",
                 FontId::new(10.5, mono()),
                 accent(),
             );
@@ -973,29 +1024,63 @@ impl App {
         self.cfg.source = choice;
     }
 
-    /// Real occupied transmitter slots: the owner admission authority
-    /// (with TTL expiry and exit release), joined-session room-full
-    /// state, or local sessions — whichever is highest, never a guess.
-    fn transmissores_ativos(&self) -> usize {
+    /// Destination room named by the pasted invite, when it is a valid link.
+    fn sala_convite_destino(&self) -> Option<crate::session::Room> {
+        let link = self.join_link_draft.trim();
+        if link.is_empty() {
+            return None;
+        }
+        crate::relay::parse_join_link(link)
+            .ok()
+            .map(|(room, _)| room)
+    }
+
+    /// Real occupied transmitter slots in the chosen destination room: the
+    /// owner admission authority (with TTL expiry and exit release),
+    /// joined-session room-full state, or local sessions in that room —
+    /// whichever is highest, never a guess. Occupancy of other rooms (e.g. a
+    /// full fixed room) does not block pasting an invite to a room with slots.
+    fn transmissores_ativos_na_sala(&self, destino: Option<&crate::session::Room>) -> usize {
         let now = crate::platform::clock::now_secs();
-        let owner_room = self
-            .owner
-            .as_ref()
+        let owner_present = self.owner.as_ref();
+        let fixed_room = owner_present.map(|o| o.room());
+        let Some(alvo) = destino.or(fixed_room) else {
+            let join_full = self.sessions.iter().any(|s| {
+                matches!(
+                    s.admission_state(),
+                    Some(crate::relay::TransmitterState::RoomFull)
+                )
+            });
+            return self.sessions.len().max(if join_full {
+                crate::relay::MAX_TRANSMITTER_SLOTS
+            } else {
+                0
+            });
+        };
+        let owner_room = owner_present
+            .filter(|o| o.room() == alvo)
             .and_then(|o| o.relay.as_ref())
             .and_then(|r| r.admission())
             .map(|a| a.occupied(now))
             .unwrap_or(0);
+        let local = self.sessions.iter().filter(|s| &s.room == alvo).count();
         let join_full = self.sessions.iter().any(|s| {
-            matches!(
-                s.admission_state(),
-                Some(crate::relay::TransmitterState::RoomFull)
-            )
+            &s.room == alvo
+                && matches!(
+                    s.admission_state(),
+                    Some(crate::relay::TransmitterState::RoomFull)
+                )
         });
-        owner_room.max(self.sessions.len()).max(if join_full {
+        owner_room.max(local).max(if join_full {
             crate::relay::MAX_TRANSMITTER_SLOTS
         } else {
             0
         })
+    }
+
+    fn transmissores_ativos(&self) -> usize {
+        let destino = self.sala_convite_destino();
+        self.transmissores_ativos_na_sala(destino.as_ref())
     }
 
     fn motivo_bloqueio_inicio(&self) -> Option<BloqueioInicio> {
@@ -1529,7 +1614,14 @@ impl App {
                                                 .margin(vec2(12.0, 11.0)),
                                         );
                                         ui.add_space(6.0);
-                                        if ghost(ui, "Entrar como transmissor", 36.0).clicked()
+                                        let pode_convite = self.pode_iniciar();
+                                        let convite = ui
+                                            .add_enabled_ui(pode_convite, |ui| {
+                                                ghost(ui, "Entrar como transmissor", 36.0)
+                                            })
+                                            .inner;
+                                        if convite.clicked()
+                                            && pode_convite
                                             && !self.join_link_draft.trim().is_empty()
                                         {
                                             self.start();
@@ -2148,13 +2240,7 @@ impl App {
                         .galley(tag.min + vec2(8.0, 4.0), g, Color32::WHITE);
                 }
                 ui.add_space(10.0);
-                let (titulo_fonte, _) = self.source_caption();
-                let mut legenda = legenda_fonte_audio(
-                    &titulo_fonte,
-                    &self.cfg.audio,
-                    matches!(self.cfg.source, SourceChoice::Webcam(_)),
-                    self.discord,
-                );
+                let mut legenda = self.legenda_hud_sessao();
                 if tem_cam {
                     legenda.push_str(" · CAM ON");
                 }
@@ -2472,8 +2558,8 @@ mod tests {
         let hud = hud_valores(&snap, &peers);
         assert_eq!(hud.taxa, "60 FPS");
         assert_eq!(
-            hud.bitrate, "4.2 Mbps ↑",
-            "measured kbps, not the requested target"
+            hud.bitrate, "4.2 Mbps",
+            "measured kbps without a fake upload arrow"
         );
         assert_eq!(hud.encode_p99, "12.4 ms");
         assert_eq!(hud.rede, "REDE LOCAL");
@@ -2684,6 +2770,22 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "linux")]
+    fn run_live_ui(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.live(ui));
+        });
+        out.textures_delta.clear();
+        out
+    }
+
     fn walk_texts(shape: &egui::Shape, texts: &mut Vec<String>, rects: &mut Vec<(String, Rect)>) {
         match shape {
             egui::Shape::Text(t) => {
@@ -2793,7 +2895,8 @@ mod tests {
         assert!(app.pode_iniciar(), "screen + camera must start");
         let out = run_picker_ui(&ctx, &mut app, vec![]);
         assert!(has_text(&out, "CAM ON"), "active preview seal");
-        assert!(has_text(&out, "PRÉVIA AO VIVO"));
+        assert!(has_text(&out, "CÂMERA PRONTA"));
+        assert!(!has_text(&out, "PRÉVIA AO VIVO"));
         assert!(has_text(&out, "DISPOSITIVO DE VÍDEO"));
 
         // Turning it off returns to screen-only.
@@ -2974,5 +3077,226 @@ mod tests {
         hub.set_sender_tracks(true, false);
         let out = render(hub.sender_tracks());
         assert!(!has_text(&out, "CAM ON"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secondary_enter_as_transmitter_blocks_invalid_source_like_main_button() {
+        let mut app = App::test_fixture();
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![webcam("Cam")];
+        app.cfg.source = SourceChoice::Window(String::new());
+        app.cfg.webcam = None;
+        let room = crate::session::Room::generate();
+        let key = crate::relay::new_signing_key();
+        app.join_link_draft =
+            RelayConfig::default().link_with_pubkey(&room, &crate::relay::pubkey_hex(&key));
+        assert_eq!(app.motivo_bloqueio_inicio(), Some(BloqueioInicio::SemFonte));
+
+        let ctx = egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        click_picker_text(&ctx, &mut app, "Entrar como transmissor");
+
+        assert!(
+            app.pending_share.is_none(),
+            "fonte inválida não pode abrir o portal"
+        );
+        assert!(app.sessions.is_empty(), "nenhuma transmissão deve iniciar");
+        assert!(
+            app.error.is_none(),
+            "o bloqueio de fonte deve impedir o início, não virar erro do portal: {:?}",
+            app.error
+        );
+    }
+
+    #[test]
+    fn full_fixed_room_does_not_block_invite_to_another_room_with_slots() {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-share-invite-other-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broker = SimulatedBroker::start();
+        let mut cfg = AppConfig::default();
+        let owner = OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+        .expect("fixed room owner");
+        let room = owner.room().clone();
+        let owner_link = owner.invite_link(&room).expect("owner invite");
+        let (_, anchor) = crate::relay::parse_join_link(&owner_link).expect("signed invite");
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let client =
+                crate::relay::TransmitterClient::start(crate::relay::TransmitterClientConfig {
+                    brokers: vec![broker.url()],
+                    room: room.clone(),
+                    owner_pubhex: anchor.clone(),
+                    identity_key: std::sync::Arc::new(crate::relay::new_signing_key()),
+                    sources: vec![crate::relay::TransmitterSource::Screen],
+                    on_granted: std::sync::Arc::new(|| {}),
+                    on_lost: std::sync::Arc::new(|| {}),
+                    request_retry: Duration::from_millis(250),
+                });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !matches!(client.state(), crate::relay::TransmitterState::Granted(_)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "admissão do transmissor"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            clients.push(client);
+        }
+
+        let mut app = App::test_fixture();
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![webcam("Cam")];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = Some("Cam".into());
+        app.escolher();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.motivo_bloqueio_inicio() != Some(BloqueioInicio::SalaCheia) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "quatro transmissores ativos ocupam a sala fixa"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let other = crate::session::Room::generate();
+        let key = crate::relay::new_signing_key();
+        app.join_link_draft =
+            RelayConfig::default().link_with_pubkey(&other, &crate::relay::pubkey_hex(&key));
+        assert_eq!(
+            app.motivo_bloqueio_inicio(),
+            None,
+            "sala fixa cheia não pode bloquear convite para outra sala com vaga"
+        );
+        assert!(
+            app.pode_iniciar(),
+            "Entrar ao vivo deve liberar para a sala de destino do convite"
+        );
+
+        // O mesmo convite da sala fixa continua sujeito à lotação dela.
+        app.join_link_draft = owner_link;
+        assert_eq!(
+            app.motivo_bloqueio_inicio(),
+            Some(BloqueioInicio::SalaCheia),
+            "convite da própria sala fixa cheia continua bloqueado"
+        );
+
+        drop(clients);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_hud_reads_source_and_audio_from_the_displayed_session_not_global_draft() {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-share-hud-tabs-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broker = SimulatedBroker::start();
+        let mut cfg = AppConfig::default();
+        cfg.brokers = vec![broker.url()];
+        cfg.http_port = 0;
+        let owner = OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+        .expect("fixed room owner");
+        let mut app = App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![webcam("Cam")];
+        app.cfg.preset = 0;
+
+        // First tab: screen + app audio (Sync).
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = None;
+        app.cfg.audio = AudioChoice::Apps(vec!["Sync".into()]);
+        app.start_source_now(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            super::super::RoomIntent::Resolve,
+        );
+        assert_eq!(
+            app.sessions.len(),
+            1,
+            "primeira transmissão: {:?}",
+            app.error
+        );
+
+        // Add a second tab: webcam only, with the global draft now webcam/off.
+        app.cfg.source = SourceChoice::Webcam("Cam".into());
+        app.cfg.webcam = None;
+        app.cfg.audio = AudioChoice::Off;
+        app.start_source_now(
+            None,
+            Some(crate::capture::test_source::source(320, 180)),
+            super::super::RoomIntent::Resolve,
+        );
+        assert_eq!(
+            app.sessions.len(),
+            2,
+            "segunda transmissão: {:?}",
+            app.error
+        );
+        assert_eq!(app.cur, 1);
+
+        let ctx = egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        let out = run_live_ui(&ctx, &mut app);
+        assert!(
+            has_text(&out, "WEBCAM · SEM ÁUDIO"),
+            "aba atual é a webcam sem áudio: {:?}",
+            rendered_texts(&out)
+        );
+
+        // Back to tab 1: the HUD must show tab 1's source and audio, not the
+        // global draft left by tab 2 (Webcam / Sem áudio).
+        app.show_share(0);
+        let out = run_live_ui(&ctx, &mut app);
+        let texts = rendered_texts(&out);
+        assert!(
+            has_text(&out, "ÁUDIO SÓ DE SYNC"),
+            "HUD da sessão exibida deve mostrar o áudio dela: {texts:?}"
+        );
+        assert!(
+            !has_text(&out, "SEM ÁUDIO"),
+            "HUD não pode ler o áudio do rascunho global: {texts:?}"
+        );
+        assert!(
+            has_text(&out, crate::capture::test_source::TEST_SOURCE_NAME),
+            "HUD da sessão exibida deve mostrar a fonte dela, não a webcam global: {texts:?}"
+        );
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
