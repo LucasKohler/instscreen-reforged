@@ -108,3 +108,8 @@
 2026-12-16 | R1 segundo convite | aceita | ok (just verify) | - | 2 | pi ctx_a89a37ccea55 | Codex
 2026-12-16 | revisão etapa 5 R1: 3 achados, 3 corrigidos, 0 justificados | revisão | ok (just verify) | - | 1 | antigravity ctx_1e0a87da87d0 | Codex
 2026-12-16 | revisão etapa 5 R2: 0 achados, 0 corrigidos, 0 justificados | revisão | ok (just verify) | - | 2 | antigravity ctx_d248d5648723 | Codex
+2026-12-20 | 1.1 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked; 694 ok, 13 novos falhando antes da 1.2) | - | 1 | pi ctx_591bd752fd87 | agy
+2026-12-20 | 1.2 | rejeitada | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | AppConfig::default() deixou audio_excluded_apps vazio em vez de default_call_apps(); parse_with_migration faz parse duplo; Selector::from_mode(ExcludeApps) colocou discord:false ignorando WEBRTC VoiceEngine quando discord/vesktop está na lista | 1 | pi ctx_ec46e9d72939 | agy
+2026-12-20 | 1.2 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_2d02a4033249 | agy
+2026-12-20 | revisão 1.1+1.2 R1: 6 achados, 5 corrigidos, 1 justificado | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_2b1d7ab4a13a | agy
+2026-12-20 | revisão 1.1+1.2 R2: 6 achados, 0 corrigidos, 1 justificado | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_7f34b503e3c1 | agy
