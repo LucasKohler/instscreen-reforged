@@ -69,7 +69,12 @@ pub(crate) fn is_discord(p: &NodeProps) -> bool {
     [&p.binary, &p.app_name, &p.portal_app_id]
         .into_iter()
         .any(|f| mentions_discord(&f.to_lowercase()))
-        || p.app_name.trim().eq_ignore_ascii_case("WEBRTC VoiceEngine")
+        || is_discord_voice(p)
+}
+
+/// Chromium's shared voice stream, used by Discord and its clients for calls.
+fn is_discord_voice(p: &NodeProps) -> bool {
+    p.app_name.trim().eq_ignore_ascii_case("WEBRTC VoiceEngine")
 }
 
 /// Which node streams to capture: only these apps, or everything except these.
@@ -106,6 +111,13 @@ impl Selector {
                 discord: name.eq_ignore_ascii_case("discord")
                     || mentions_discord(&name.to_lowercase()),
             }),
+            // Always a selector, even with no names: the empty Exclude still excludes our own
+            // PID through `node_matches`, instead of falling back to full-sink capture.
+            AudioMode::ExcludeApps(names) => Some(Self::Exclude {
+                names: names.clone(),
+                pids: vec![],
+                discord: false,
+            }),
         }
     }
 }
@@ -120,10 +132,25 @@ fn normalize_name(n: &str) -> String {
 
 fn name_matches(p: &NodeProps, wanted: &str) -> bool {
     let w = normalize_name(wanted);
-    !w.is_empty()
-        && [&p.binary, &p.app_name, &p.portal_app_id]
-            .into_iter()
-            .any(|f| !f.is_empty() && normalize_name(f) == w)
+    if w.is_empty() {
+        return false;
+    }
+    let exact = |f: &str| !f.is_empty() && normalize_name(f) == w;
+    if exact(&p.binary) || exact(&p.app_name) || exact(&p.portal_app_id) {
+        return true;
+    }
+    p.portal_app_id
+        .rsplit('.')
+        .next()
+        .is_some_and(|last| !last.is_empty() && normalize_name(last) == w)
+}
+
+/// Generic Chromium/Electron binaries do not identify a specific client; a real binary or a
+/// portal application id does.
+fn has_explicit_client_identity(p: &NodeProps) -> bool {
+    let binary = normalize_name(&p.binary);
+    let explicit_binary = !binary.is_empty() && binary != "electron" && binary != "chromium";
+    explicit_binary || !p.portal_app_id.trim().is_empty()
 }
 
 /// Should this app stream be linked into the capture? Our own process never is, in any mode
@@ -142,9 +169,13 @@ pub(crate) fn node_matches(p: &NodeProps, sel: &Selector, own_pid: u32) -> bool 
             pids,
             discord,
         } => {
+            let listed_discord = names.iter().any(|n| mentions_discord(&normalize_name(n)));
+            let generic_voice =
+                listed_discord && is_discord_voice(p) && !has_explicit_client_identity(p);
             !(by_pid(pids)
                 || names.iter().any(|n| name_matches(p, n))
-                || (*discord && is_discord(p)))
+                || (*discord && is_discord(p))
+                || generic_voice)
         }
     }
 }
@@ -559,6 +590,147 @@ mod tests {
             sorted.sort();
             sorted.dedup();
             prop_assert_eq!(lower, sorted);
+        }
+    }
+
+    #[test]
+    fn exclude_multiple_call_apps_and_linux_variants() {
+        let mut names = crate::media::audio::default_call_apps();
+        names.extend(["Zoom.exe".to_string(), "teams".to_string()]);
+        let sel = Selector::Exclude {
+            names,
+            pids: vec![],
+            discord: false,
+        };
+        for blocked in [
+            props("DISCORD.EXE", "", "", None),
+            props("DiscordPTB", "Discord PTB", "", None),
+            props("C:\\Apps\\vesktop.exe", "", "", Some(3)),
+            props("Equibop", "", "", None),
+            props("legcord.EXE", "", "", None),
+            props("zoom", "Zoom", "", None),
+            props("TEAMS.EXE", "", "", None),
+        ] {
+            assert!(!node_matches(&blocked, &sel, 7), "{blocked:?}");
+        }
+        let game = props("game.exe", "Game", "", Some(99));
+        assert!(node_matches(&game, &sel, 7));
+    }
+
+    #[test]
+    fn exclude_vesktop_does_not_block_stable_discord() {
+        let vesktop_sel =
+            Selector::from_mode(&AudioMode::ExcludeApps(vec!["vesktop".into()])).unwrap();
+        assert!(
+            matches!(vesktop_sel, Selector::Exclude { discord: false, .. }),
+            "ExcludeApps keeps discord false and matches the named client only"
+        );
+        let vesktop = props("vesktop", "Vesktop", "", Some(3));
+        let discord = props("Discord", "Discord", "com.discordapp.Discord", Some(4));
+        let voice = props("electron", "WEBRTC VoiceEngine", "", Some(5));
+        assert!(!node_matches(&vesktop, &vesktop_sel, 7));
+        assert!(
+            node_matches(&discord, &vesktop_sel, 7),
+            "excluding Vesktop must not block stable Discord"
+        );
+        assert!(
+            !node_matches(&voice, &vesktop_sel, 7),
+            "WEBRTC VoiceEngine is blocked when a Discord client is excluded"
+        );
+
+        let discord_sel =
+            Selector::from_mode(&AudioMode::ExcludeApps(vec!["Discord.exe".into()])).unwrap();
+        assert!(!node_matches(&discord, &discord_sel, 7));
+        assert!(
+            node_matches(&vesktop, &discord_sel, 7),
+            "excluding Discord must not block Vesktop's own stream"
+        );
+        assert!(!node_matches(&voice, &discord_sel, 7));
+
+        let game_sel = Selector::from_mode(&AudioMode::ExcludeApps(vec!["game".into()])).unwrap();
+        assert!(
+            node_matches(&voice, &game_sel, 7),
+            "WEBRTC VoiceEngine passes when no Discord client is listed"
+        );
+    }
+
+    #[test]
+    fn portal_app_id_last_segment_matches_flatpak_clients() {
+        let vesktop = Selector::from_mode(&AudioMode::ExcludeApps(vec!["vesktop".into()])).unwrap();
+        let flatpak = props("", "", "dev.vencord.Vesktop", Some(8));
+        assert!(
+            !node_matches(&flatpak, &vesktop, 7),
+            "a portal-only Vesktop stream must match vesktop"
+        );
+        let discord = Selector::from_mode(&AudioMode::ExcludeApps(vec!["discord".into()])).unwrap();
+        assert!(!node_matches(
+            &props("", "", "com.discordapp.Discord", None),
+            &discord,
+            7
+        ));
+        assert!(
+            node_matches(&flatpak, &discord, 7),
+            "vesktop portal must not match discord"
+        );
+    }
+
+    #[test]
+    fn exclude_vesktop_does_not_block_voice_with_explicit_discord_identity() {
+        let sel = Selector::from_mode(&AudioMode::ExcludeApps(vec!["vesktop".into()])).unwrap();
+        for stable in [
+            props("Discord", "WEBRTC VoiceEngine", "", Some(4)),
+            props("", "WEBRTC VoiceEngine", "com.discordapp.Discord", Some(4)),
+            props(
+                "Discord",
+                "WEBRTC VoiceEngine",
+                "com.discordapp.Discord",
+                Some(4),
+            ),
+        ] {
+            assert!(
+                node_matches(&stable, &sel, 7),
+                "explicit stable Discord identity must not be blocked by excluding Vesktop: {stable:?}"
+            );
+        }
+        for generic in [
+            props("", "WEBRTC VoiceEngine", "", Some(5)),
+            props("electron", "WEBRTC VoiceEngine", "", Some(5)),
+            props("chromium", "WEBRTC VoiceEngine", "", Some(5)),
+        ] {
+            assert!(
+                !node_matches(&generic, &sel, 7),
+                "generic WEBRTC VoiceEngine stream must be blocked: {generic:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn own_pid_never_matches_exclude_or_include_selector() {
+        let me = props("instscreen.exe", "instScreen", "", Some(4242));
+        for sel in [
+            Selector::Exclude {
+                names: vec![],
+                pids: vec![],
+                discord: false,
+            },
+            Selector::Exclude {
+                names: vec!["instscreen".to_string()],
+                pids: vec![4242],
+                discord: true,
+            },
+            Selector::Include {
+                names: vec!["instscreen".to_string()],
+                pids: vec![4242],
+            },
+            Selector::Include {
+                names: vec!["INSTSCREEN.EXE".to_string()],
+                pids: vec![],
+            },
+        ] {
+            assert!(
+                !node_matches(&me, &sel, 4242),
+                "own_pid never matches: {sel:?}"
+            );
         }
     }
 }

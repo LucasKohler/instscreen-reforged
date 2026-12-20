@@ -77,15 +77,23 @@ impl AudioCapture {
                         AudioMode::Apps(apps) if apps.is_empty() => {
                             bail!("nenhum app selecionado para o áudio")
                         }
-                        AudioMode::Apps(apps) => apps
-                            .iter()
-                            .map(|(pid, name)| {
-                                open_client(&AudioMode::App {
-                                    pid: *pid,
-                                    name: name.clone(),
+                        AudioMode::Apps(apps) => {
+                            let own = std::process::id();
+                            let clients = apps
+                                .iter()
+                                .filter(|(pid, _)| *pid != own)
+                                .map(|(pid, name)| {
+                                    open_client(&AudioMode::App {
+                                        pid: *pid,
+                                        name: name.clone(),
+                                    })
                                 })
-                            })
-                            .collect(),
+                                .collect::<Result<Vec<_>>>()?;
+                            if clients.is_empty() {
+                                bail!("nenhum app selecionado para o áudio");
+                            }
+                            Ok(clients)
+                        }
                         m => open_client(m).map(|c| vec![c]),
                     }
                 };
@@ -167,6 +175,24 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
     }
 }
 
+/// Transitional single-tree target for `ExcludeApps`: the full multi-session WASAPI path lands
+/// in task 1.3. Try only the names explicitly listed (plus their `.exe` spelling on Windows),
+/// and fall back to our own process so an empty or non-running list still self-excludes.
+fn exclude_apps_target_pid(names: &[String]) -> u32 {
+    names
+        .iter()
+        .find_map(|name| {
+            root_pid(name).or_else(|| {
+                if name.to_ascii_lowercase().ends_with(".exe") {
+                    None
+                } else {
+                    root_pid(&format!("{name}.exe"))
+                }
+            })
+        })
+        .unwrap_or_else(std::process::id)
+}
+
 fn open_client(mode: &AudioMode) -> Result<(IAudioClient, Event)> {
     unsafe {
         let event = Event(CreateEventW(None, false, false, None)?);
@@ -175,8 +201,22 @@ fn open_client(mode: &AudioMode) -> Result<(IAudioClient, Event)> {
             | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        let client: IAudioClient = match mode {
-            AudioMode::System => {
+        let process_loopback = match mode {
+            AudioMode::System => None,
+            AudioMode::ExcludeApps(names) => Some((
+                exclude_apps_target_pid(names),
+                PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            )),
+            AudioMode::SystemExcept { pid, .. } => {
+                Some((*pid, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE))
+            }
+            AudioMode::App { pid, .. } => {
+                Some((*pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE))
+            }
+            AudioMode::Off | AudioMode::Apps(_) => unreachable!(),
+        };
+        let client: IAudioClient = match process_loopback {
+            None => {
                 let en: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
                 let dev = en
@@ -184,17 +224,12 @@ fn open_client(mode: &AudioMode) -> Result<(IAudioClient, Event)> {
                     .context("sem saída de áudio")?;
                 dev.Activate(CLSCTX_ALL, None)?
             }
-            AudioMode::SystemExcept { pid, .. } | AudioMode::App { pid, .. } => {
-                let loopback_mode = if matches!(mode, AudioMode::App { .. }) {
-                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
-                } else {
-                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
-                };
+            Some((target_pid, loopback_mode)) => {
                 let params = AUDIOCLIENT_ACTIVATION_PARAMS {
                     ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
                     Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                         ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                            TargetProcessId: *pid,
+                            TargetProcessId: target_pid,
                             ProcessLoopbackMode: loopback_mode,
                         },
                     },
@@ -229,7 +264,6 @@ fn open_client(mode: &AudioMode) -> Result<(IAudioClient, Event)> {
                     .context("loopback por processo não suportado (Windows 10 2004+ necessário)")?;
                 iface.ok_or_else(|| anyhow!("sem IAudioClient"))?.cast()?
             }
-            AudioMode::Off | AudioMode::Apps(_) => unreachable!(),
         };
         // 100 ms buffer: plenty for a 10-20 ms poll, tiny latency cost.
         client
