@@ -1321,6 +1321,74 @@ impl Watch {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_set_track_present(&self, kind: TrackKind, present: bool) {
+        self.tracks[kind.idx()]
+            .present
+            .store(present, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test seam: proves `layer` for a decoded AU on `kind` exactly as
+    /// the sender budget evidence + decode snapshot pairing does.
+    #[cfg(test)]
+    pub(crate) fn test_prove_layer(&self, kind: TrackKind, layer: crate::media::encoder::Layer) {
+        let sink = Arc::new(Mutex::new(FocusSink::new("sessao-teste".into())));
+        let mut fs = self.focus_state.lock().unwrap();
+        fs.register_sink(sink);
+        let identity = crate::stats::AuIdentity {
+            session: "sessao-teste".into(),
+            key: kind.key(),
+            rtp_ticks: 1,
+        };
+        assert!(fs.note_budget_evidence(kind, identity.clone(), layer));
+        fs.note_decode_snapshot(
+            kind,
+            crate::stats::AuDecodeSnapshot {
+                identity: Some(identity),
+                cost: Duration::ZERO,
+                fps: 60.0,
+                fps_stable: true,
+                sample_seq: 1,
+            },
+        );
+        assert_eq!(fs.proven_snapshot_of(kind).map(|p| p.layer), Some(layer));
+    }
+
+    /// Test seam: completes the pending focus switch through the real
+    /// `FocusLatencyTracker` contract (classification + delivered AU
+    /// identity + decoded frame) with a chosen click-to-decode latency.
+    #[cfg(test)]
+    pub(crate) fn test_finish_focus_switch(
+        &self,
+        kind: TrackKind,
+        latency: Duration,
+        wait: crate::stats::FocusWait,
+    ) {
+        let mut fs = self.focus_state.lock().unwrap();
+        let generation = fs.generation.max(1);
+        let key = kind.key();
+        let end = Instant::now();
+        let at = end - latency;
+        fs.tracker.begin(generation, key, at);
+        let identity = crate::stats::AuIdentity {
+            session: "sessao-teste".into(),
+            key,
+            rtp_ticks: 1,
+        };
+        assert!(
+            fs.tracker
+                .note_delivered(generation, key, identity.clone())
+                .is_none()
+        );
+        assert!(fs.tracker.note_classified(generation, key, wait).is_none());
+        let record = fs
+            .tracker
+            .on_decoded_frame(key, Some(identity), end)
+            .expect("focus record completes");
+        assert_eq!(record.latency, latency);
+        assert_eq!(record.wait, Some(wait));
+    }
+
     pub fn set_volume(&self, v: f32) {
         self.volume.store(v.clamp(0.0, 1.0).to_bits(), Relaxed);
     }
@@ -1386,6 +1454,17 @@ impl Watch {
     /// from re-promoting it while the budget restricts it.
     pub fn desired_layer(&self, kind: TrackKind) -> Option<crate::media::encoder::Layer> {
         self.focus_state.lock().unwrap().desired[kind.idx()]
+    }
+
+    /// Effective layer currently in force for `kind` on this watch:
+    /// the sender-proven layer when evidence pairs with a decoded AU,
+    /// otherwise the visual/budget effective ask. Consumed by the
+    /// 2.5 HUD and 2.6 quality panel; never a hardcoded label.
+    pub fn effective_layer(&self, kind: TrackKind) -> Option<crate::media::encoder::Layer> {
+        let fs = self.focus_state.lock().unwrap();
+        fs.proven_snapshot_of(kind)
+            .map(|p| p.layer)
+            .or_else(|| fs.effective_layer(kind))
     }
 
     /// Sender-classified wait of the pending focus switch on
