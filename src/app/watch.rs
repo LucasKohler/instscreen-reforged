@@ -12,6 +12,7 @@ use super::theme::*;
 use super::widgets::*;
 use super::{App, Intencao, Stream};
 use crate::conexao::{Diagnostic, State as ConnectionState};
+use crate::stats::ModoLeveStep;
 use crate::viewer::{
     ConnectionProgress, ConnectionStatus, Link, OriginTarget, Phase, TrackKind, Watch,
 };
@@ -765,6 +766,49 @@ fn paint_focus_hint(ui: &egui::Ui, main: Rect) {
     );
 }
 
+/// 3.2 Modo Leve card: shown only on the last budget rung, when the
+/// focused track itself was lowered to 720p30. The action lifts the
+/// automatic restriction immediately and suspends it until the user
+/// leaves the watch screen.
+fn modo_leve_card(ui: &mut egui::Ui, full: Rect, actions: &mut Vec<StreamAction>) {
+    let card_w = (full.width() - 32.0).clamp(280.0, 460.0);
+    let card = Rect::from_min_size(
+        pos2(full.center().x - card_w * 0.5, full.top() + 16.0),
+        vec2(card_w, 136.0),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(card)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            let _ = ChamferFrame::new(Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 244))
+                .stroke(Stroke::new(1.0, info()))
+                .cut(10.0)
+                .margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(rich("MODO LEVE ATIVADO", 12.0, info()));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Seu PC estava sofrendo, então caímos para 720p30 para não travar.",
+                            )
+                            .size(13.5)
+                            .color(tx()),
+                        )
+                        .wrap(),
+                    );
+                    if chamfer_button(ui, "VOLTAR PARA 1080p60", ChamferButtonTone::Primary, 32.0)
+                        .clicked()
+                    {
+                        actions.push(StreamAction::ManualOverride1080);
+                    }
+                });
+        },
+    );
+}
+
 fn focus_return_button(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -907,6 +951,7 @@ enum StreamAction {
     UnmuteAll,
     Reconnect(usize),
     ManualRetry(usize),
+    ManualOverride1080,
     Close(usize),
 }
 
@@ -1203,15 +1248,59 @@ impl App {
                                         mut_()
                                     },
                                 );
-                                if !agg.decode_budget_level.is_empty() {
-                                    row(
-                                        ui,
-                                        "ORÇAMENTO",
-                                        &agg.decode_budget_level.to_uppercase(),
-                                        warn(),
-                                    );
+                                let step = self.decode_budget.modo_leve_step();
+                                let budget_label = if step != ModoLeveStep::Normal {
+                                    step.label().to_uppercase()
+                                } else {
+                                    agg.decode_budget_level.to_uppercase()
+                                };
+                                if !budget_label.is_empty() {
+                                    row(ui, "ORÇAMENTO", &budget_label, warn());
                                 }
                             });
+                        let step = self.decode_budget.modo_leve_step();
+                        if matches!(
+                            step,
+                            ModoLeveStep::Thumbnails360
+                                | ModoLeveStep::ThumbnailsWebcamsPaused
+                        ) {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 235))
+                                .stroke(Stroke::new(1.0, info()))
+                                .corner_radius(4)
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    let mut notice = egui::text::LayoutJob::default();
+                                    notice.append(
+                                        "PC NO LIMITE",
+                                        0.0,
+                                        egui::text::TextFormat {
+                                            font_id: FontId::new(10.5, mono()),
+                                            color: warn(),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    notice.append(
+                                        " — MINIATURAS EM QUALIDADE MENOR PARA MANTER O FOCO EM 1080P60",
+                                        0.0,
+                                        egui::text::TextFormat {
+                                            font_id: FontId::new(11.0, semibold()),
+                                            color: tx(),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    ui.add(egui::Label::new(notice).wrap());
+                                    let detail = match step {
+                                        ModoLeveStep::Thumbnails360 => {
+                                            "MINIATURAS DE TELA EM 360P30"
+                                        }
+                                        _ => "WEBCAMS DAS MINIATURAS PAUSADAS",
+                                    };
+                                    ui.label(muted(detail, 10.0).color(info()));
+                                });
+                        }
                     });
             },
         );
@@ -1294,6 +1383,7 @@ impl App {
     }
 
     pub(super) fn start_watch(&mut self, ctx: &egui::Context) -> bool {
+        self.decode_budget.enable_modo_leve_ladder();
         let link = self.watch_link.trim().to_string();
         let room_link = canonical_room_link(&link);
         let existing = self.watches.iter().position(|s| {
@@ -1425,6 +1515,7 @@ impl App {
     /// grants no media: each watch is a direct offer the origin
     /// may still refuse.
     fn sync_discovered(&mut self, ctx: &egui::Context) {
+        self.decode_budget.enable_modo_leve_ladder();
         let Some(disc) = &self.discovery else { return };
         ctx.request_repaint_after(Duration::from_secs(2));
         let now = crate::platform::clock::now_secs();
@@ -1502,6 +1593,7 @@ impl App {
 
     /// Reconnects stream `i` in place, keeping its grid position and per-stream audio settings.
     fn reconnect_stream(&mut self, ctx: &egui::Context, i: usize) {
+        self.decode_budget.enable_modo_leve_ladder();
         let Some((link, target, vol, muted)) = self
             .watches
             .get(i)
@@ -1606,6 +1698,7 @@ impl App {
         let Some(_) = self.watches.get(self.focus) else {
             return;
         };
+        self.decode_budget.enable_modo_leve_ladder();
         // R1: correct an emphasized-but-absent screen to the webcam
         // BEFORE planning the asks, on every sync path (initial
         // focus, inherited emphasis on reconnect, focus moving by
@@ -1756,6 +1849,7 @@ impl App {
         if self.watches.is_empty() {
             self.adding = false;
             self.add_error = None;
+            self.decode_budget.clear_manual_override();
             if self.fullscreen {
                 self.fullscreen = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -1784,6 +1878,7 @@ impl App {
 
     /// Leaves EVERY watched stream (used when hiding to tray, quitting, or "Parar todas").
     pub(super) fn stop_all_watches(&mut self, ctx: &egui::Context) {
+        self.decode_budget.clear_manual_override();
         if let Some(disc) = self.discovery.take() {
             disc.stop();
         }
@@ -3025,6 +3120,11 @@ impl App {
                 sound_quality_open = false;
             }
         }
+        if self.decode_budget.modo_leve_step() == ModoLeveStep::FocusReduced
+            && !self.decode_budget.manual_override_active()
+        {
+            modo_leve_card(ui, full, &mut actions);
+        }
         ui.ctx()
             .data_mut(|d| d.insert_temp(panel_id, sound_quality_open));
 
@@ -3128,6 +3228,12 @@ impl App {
                 }
                 StreamAction::Solo(i) => self.solo_stream(i),
                 StreamAction::UnmuteAll => self.unmute_all_streams(),
+                StreamAction::ManualOverride1080 => {
+                    self.decode_budget.engage_manual_override();
+                    if let Some(s) = self.watches.get(self.focus) {
+                        s.watch.focus_track(s.focus_kind);
+                    }
+                }
                 StreamAction::Reconnect(i) => reconnect_idx = Some(i),
                 StreamAction::ManualRetry(i) => {
                     if let Some(s) = self.watches.get(i) {
@@ -5882,5 +5988,167 @@ mod tests {
         assert!((gain(&app, 2) - 0.2).abs() < 1e-6);
         assert!((gain(&app, 0) - 0.5).abs() < 1e-6);
         assert!((gain(&app, 1) - 0.3).abs() < 1e-6);
+    }
+
+    fn hot_room_costs(owner: &str) -> Vec<crate::stats::TrackCost> {
+        vec![
+            crate::stats::TrackCost {
+                key: format!("{owner}tela"),
+                is_focus: false,
+                decode_ms: 240.0 / 60.0,
+                fps: 60.0,
+                proven: None,
+            },
+            crate::stats::TrackCost {
+                key: format!("{owner}webcam"),
+                is_focus: false,
+                decode_ms: 360.0 / 60.0,
+                fps: 60.0,
+                proven: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn modo_leve_notice_in_26_first_steps_and_32_card_only_last() {
+        use crate::stats::ModoLeveStep;
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        let budget = app.decode_budget.clone();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w-teste:");
+        budget.set_focus_key(Some("w-teste:tela".to_string()));
+        let ctx = fresh_ctx();
+        let costs = hot_room_costs("w-teste:");
+        let render = |app: &mut App, ctx: &eframe::egui::Context| {
+            let out = run_ui(ctx, vec![], |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            });
+            rendered_texts(&out).join("\n")
+        };
+
+        let first = budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        assert_eq!(first.level, crate::stats::DecodeLevel::ThumbnailsPaused);
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "SOM",
+        );
+        let joined = render(&mut app, &ctx);
+        assert!(
+            joined.contains(
+                "PC NO LIMITE — MINIATURAS EM QUALIDADE MENOR PARA MANTER O FOCO EM 1080P60"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("MINIATURAS DE TELA EM 360P30"), "{joined}");
+        assert!(!joined.contains("MODO LEVE ATIVADO"), "{joined}");
+        assert!(
+            !joined.to_uppercase().contains("VOLTAR PARA 1080P60"),
+            "{joined}"
+        );
+
+        let second = budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::ThumbnailsWebcamsPaused
+        );
+        assert_eq!(second.paused_keys, vec!["w-teste:webcam"]);
+        let joined = render(&mut app, &ctx);
+        assert!(joined.contains("PC NO LIMITE"), "{joined}");
+        assert!(
+            joined.contains("WEBCAMS DAS MINIATURAS PAUSADAS"),
+            "{joined}"
+        );
+        assert!(!joined.contains("MODO LEVE ATIVADO"), "{joined}");
+        assert!(
+            !joined.to_uppercase().contains("VOLTAR PARA 1080P60"),
+            "{joined}"
+        );
+
+        let last = budget.publish_at("w-teste:", session, costs, Instant::now());
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
+        assert!(last.reduce_focus);
+        let joined = render(&mut app, &ctx);
+        assert!(joined.contains("MODO LEVE ATIVADO"), "{joined}");
+        assert!(
+            joined.contains("Seu PC estava sofrendo, então caímos para 720p30 para não travar."),
+            "{joined}"
+        );
+        assert!(
+            joined.to_uppercase().contains("VOLTAR PARA 1080P60"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("PC NO LIMITE"),
+            "3.2 substitui o aviso da 2.6: {joined}"
+        );
+    }
+
+    #[test]
+    fn modo_leve_voltar_1080p60_suspends_until_leaving_watch() {
+        use crate::stats::{DecodeLevel, ModoLeveStep};
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        let budget = app.decode_budget.clone();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w-teste:");
+        budget.set_focus_key(Some("w-teste:tela".to_string()));
+        let ctx = fresh_ctx();
+        let costs = hot_room_costs("w-teste:");
+        for _ in 0..3 {
+            budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+        }
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        };
+        click_text(&ctx, |ui| draw(&mut app, ui), "VOLTAR PARA 1080p60");
+        assert!(budget.manual_override_active());
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Normal);
+
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(!joined.contains("MODO LEVE ATIVADO"), "{joined}");
+        assert!(
+            !joined.to_uppercase().contains("VOLTAR PARA 1080P60"),
+            "{joined}"
+        );
+
+        // Enquanto assiste, o automático fica suspenso mesmo sob sobrecarga.
+        for _ in 0..3 {
+            let plan = budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+            assert_eq!(plan.level, DecodeLevel::Normal);
+            assert!(plan.paused_keys.is_empty());
+            assert!(!plan.reduce_focus);
+        }
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Normal);
+
+        // Sair da tela de assistir encerra o override e a próxima sessão degrada.
+        app.leave_watching(&ctx);
+        assert!(app.watches.is_empty());
+        assert!(!budget.manual_override_active());
+        let next = budget.begin_owner_session("w-nova:");
+        budget.set_focus_key(Some("w-nova:tela".to_string()));
+        let fresh = budget.publish_at(
+            "w-nova:",
+            next,
+            vec![crate::stats::TrackCost {
+                key: "w-nova:tela".to_string(),
+                is_focus: false,
+                decode_ms: 600.0 / 60.0,
+                fps: 60.0,
+                proven: None,
+            }],
+            Instant::now(),
+        );
+        assert_eq!(fresh.level, DecodeLevel::ThumbnailsPaused);
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
     }
 }
