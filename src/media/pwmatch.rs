@@ -3,6 +3,9 @@
 //! Everything here is hermetic and unit-tested; the PipeWire glue lives in `platform/linux/pw.rs`.
 
 use super::audio::AudioMode;
+use std::collections::HashSet;
+#[cfg(any(target_os = "linux", test))]
+use std::time::{Duration, Instant};
 
 /// Whether a PipeWire audio device node is something to play to or something to record from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +54,62 @@ pub(crate) struct NodeProps {
     pub pid: Option<u32>,
 }
 
+/// A PID or a set of PIDs that belong to our own process tree. Kept generic so callers that
+/// only know their own PID and callers passing the whole descendant set share one matcher.
+pub(crate) trait OwnPids {
+    fn contains_pid(&self, pid: u32) -> bool;
+}
+
+impl OwnPids for u32 {
+    fn contains_pid(&self, pid: u32) -> bool {
+        pid != 0 && *self == pid
+    }
+}
+
+impl OwnPids for HashSet<u32> {
+    fn contains_pid(&self, pid: u32) -> bool {
+        pid != 0 && self.contains(&pid)
+    }
+}
+
+impl OwnPids for Vec<u32> {
+    fn contains_pid(&self, pid: u32) -> bool {
+        pid != 0 && self.contains(&pid)
+    }
+}
+
+impl OwnPids for [u32] {
+    fn contains_pid(&self, pid: u32) -> bool {
+        pid != 0 && self.contains(&pid)
+    }
+}
+
+impl<const N: usize> OwnPids for [u32; N] {
+    fn contains_pid(&self, pid: u32) -> bool {
+        pid != 0 && self.contains(&pid)
+    }
+}
+
+impl<T: OwnPids + ?Sized> OwnPids for &T {
+    fn contains_pid(&self, pid: u32) -> bool {
+        (**self).contains_pid(pid)
+    }
+}
+
+/// `root` plus every process reachable through recorded parent links.
+pub(crate) fn process_tree_pids(ps: &[(u32, u32, String)], root: u32) -> HashSet<u32> {
+    let mut out = HashSet::from([root]);
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        for &(pid, ppid, _) in ps {
+            if ppid == parent && pid != parent && out.insert(pid) {
+                stack.push(pid);
+            }
+        }
+    }
+    out
+}
+
 /// Substrings that identify Discord and its third-party clients (all lowercase).
 const DISCORD_TOKENS: [&str; 7] = [
     "discord", "vesktop", "equibop", "armcord", "legcord", "dorion", "webcord",
@@ -92,11 +151,18 @@ pub(crate) enum Selector {
 }
 
 impl Selector {
-    /// The per-stream selector of a capture mode; `System` (and `Off`) need none.
+    /// The per-stream selector of a capture mode; only `Off` yields `None`.
     pub(crate) fn from_mode(mode: &AudioMode) -> Option<Self> {
         let pids = |v: &[u32]| v.iter().copied().filter(|p| *p != 0).collect::<Vec<_>>();
         match mode {
-            AudioMode::Off | AudioMode::System => None,
+            AudioMode::Off => None,
+            // Always an explicit selector: the empty Exclude still drops our own process tree,
+            // so playback from instscreen is never recaptured through the sink monitor.
+            AudioMode::System => Some(Self::Exclude {
+                names: Vec::new(),
+                pids: Vec::new(),
+                discord: false,
+            }),
             AudioMode::App { pid, name } => Some(Self::Include {
                 names: vec![name.clone()],
                 pids: pids(&[*pid]),
@@ -153,10 +219,10 @@ fn has_explicit_client_identity(p: &NodeProps) -> bool {
     explicit_binary || !p.portal_app_id.trim().is_empty()
 }
 
-/// Should this app stream be linked into the capture? Our own process never is, in any mode
-/// (that would feed our own voice and watch playback back to the viewers).
-pub(crate) fn node_matches(p: &NodeProps, sel: &Selector, own_pid: u32) -> bool {
-    if p.pid == Some(own_pid) {
+/// Should this app stream be linked into the capture? Our own process tree never is, in any
+/// mode (that would feed our own voice and watch playback back to the viewers).
+pub(crate) fn node_matches(p: &NodeProps, sel: &Selector, own_pids: impl OwnPids) -> bool {
+    if p.pid.is_some_and(|pid| own_pids.contains_pid(pid)) {
         return false;
     }
     let by_pid = |pids: &[u32]| p.pid.is_some_and(|x| x != 0 && pids.contains(&x));
@@ -190,20 +256,32 @@ pub(crate) fn display_name(p: &NodeProps) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Distinct picker names of the given app streams (own process excluded), sorted
+/// Distinct picker names of the given app streams (own process tree excluded), sorted
 /// case-insensitively.
 pub(crate) fn app_list<'a>(
     nodes: impl IntoIterator<Item = &'a NodeProps>,
-    own_pid: u32,
+    own_pids: impl OwnPids,
 ) -> Vec<String> {
     let mut names: Vec<String> = nodes
         .into_iter()
-        .filter(|p| p.pid != Some(own_pid))
+        .filter(|p| !p.pid.is_some_and(|pid| own_pids.contains_pid(pid)))
         .filter_map(display_name)
         .collect();
     names.sort_by_cached_key(|n| n.to_lowercase());
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     names
+}
+
+/// Active app streams for the picker: distinct names with their output peak. PipeWire does not
+/// expose a per-node meter here, so the meter stays at 0.0 instead of inventing a level.
+pub(crate) fn session_list<'a>(
+    nodes: impl IntoIterator<Item = &'a NodeProps>,
+    own_pids: impl OwnPids,
+) -> Vec<(String, f32)> {
+    app_list(nodes, own_pids)
+        .into_iter()
+        .map(|name| (name, 0.0))
+        .collect()
 }
 
 /// Audio channel of a port (`audio.channel`).
@@ -254,6 +332,104 @@ pub(crate) fn pair_ports(outs: &[(u32, Chan)], ins: &[(u32, Chan)]) -> Vec<(u32,
         }
     }
     pairs
+}
+
+/// An app stream as known to the link manager: node id, identity and its output ports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KnownNode {
+    pub id: u32,
+    pub props: NodeProps,
+    pub outputs: Vec<(u32, Chan)>,
+}
+
+/// One link from an app output port into our capture input port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct LinkEnd {
+    pub node: u32,
+    pub out_port: u32,
+    pub in_port: u32,
+}
+
+/// Links to create and links to destroy to realize a selector over the current graph.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LinkPlan {
+    pub connect: Vec<LinkEnd>,
+    pub disconnect: Vec<LinkEnd>,
+}
+
+/// Pure link reconciliation: wants every matching app stream paired to our input ports, keeps
+/// already-active wanted links, disconnects stale or no-longer-matching links and returns an
+/// empty desired set for `None` (paused/off).
+pub(crate) fn reconcile_links<O: OwnPids + ?Sized>(
+    selector: Option<&Selector>,
+    own_pids: &O,
+    nodes: &[KnownNode],
+    inputs: &[(u32, Chan)],
+    active: &[LinkEnd],
+) -> LinkPlan {
+    let mut wanted = Vec::new();
+    if let Some(sel) = selector
+        && !inputs.is_empty()
+    {
+        for node in nodes {
+            if !node_matches(&node.props, sel, own_pids) {
+                continue;
+            }
+            for (out_port, in_port) in pair_ports(&node.outputs, inputs) {
+                wanted.push(LinkEnd {
+                    node: node.id,
+                    out_port,
+                    in_port,
+                });
+            }
+        }
+    }
+    wanted.sort();
+    wanted.dedup();
+    let mut active = active.to_vec();
+    active.sort();
+    active.dedup();
+    let wanted_set: HashSet<LinkEnd> = wanted.iter().copied().collect();
+    let active_set: HashSet<LinkEnd> = active.iter().copied().collect();
+    LinkPlan {
+        connect: wanted
+            .into_iter()
+            .filter(|link| !active_set.contains(link))
+            .collect(),
+        disconnect: active
+            .into_iter()
+            .filter(|link| !wanted_set.contains(link))
+            .collect(),
+    }
+}
+
+/// Real-time 20 ms cadence of the audio RTP clock.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const FRAME_MS: Duration = Duration::from_millis(20);
+
+/// How many silent 20 ms frames are due now, and the next deadline (mirrors the Windows
+/// keep-alive: real-time cadence, never a burst of more than 4 frames after a long sleep).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn keepalive_step(now: Instant, mut next: Instant) -> (u32, Instant) {
+    let mut due = 0;
+    while now >= next {
+        due += 1;
+        next += FRAME_MS;
+        if now.saturating_duration_since(next) > Duration::from_millis(60) {
+            next = now + FRAME_MS;
+            break;
+        }
+    }
+    (due, next)
+}
+
+/// Returns the current RTP timestamp and advances the clock by `samples`, keeping audio and
+/// silence frames on one monotonic timeline across filter changes.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn advance_rtp(rtp: &mut u64, samples: usize) -> u64 {
+    let current = *rtp;
+    *rtp = rtp.wrapping_add(samples as u64);
+    current
 }
 
 #[cfg(test)]
@@ -432,7 +608,10 @@ mod tests {
 
     #[test]
     fn selector_from_modes() {
-        assert_eq!(Selector::from_mode(&AudioMode::System), None);
+        assert_eq!(
+            Selector::from_mode(&AudioMode::System),
+            Some(exclude(&[], &[], false))
+        );
         assert_eq!(Selector::from_mode(&AudioMode::Off), None);
         assert_eq!(
             Selector::from_mode(&AudioMode::App {
@@ -444,6 +623,10 @@ mod tests {
         assert_eq!(
             Selector::from_mode(&AudioMode::Apps(vec![(5, "a".into()), (6, "b".into())])),
             Some(include(&["a", "b"], &[5, 6]))
+        );
+        assert_eq!(
+            Selector::from_mode(&AudioMode::ExcludeApps(vec![])),
+            Some(exclude(&[], &[], false))
         );
         assert_eq!(
             Selector::from_mode(&AudioMode::SystemExcept {
@@ -732,5 +915,323 @@ mod tests {
                 "own_pid never matches: {sel:?}"
             );
         }
+    }
+
+    fn known_node(id: u32, props: NodeProps, outputs: &[(u32, Chan)]) -> KnownNode {
+        KnownNode {
+            id,
+            props,
+            outputs: outputs.to_vec(),
+        }
+    }
+
+    fn link_end(node: u32, out_port: u32, in_port: u32) -> LinkEnd {
+        LinkEnd {
+            node,
+            out_port,
+            in_port,
+        }
+    }
+
+    #[test]
+    fn own_pid_and_descendants_never_match_in_exclude_include_or_system() {
+        let ps = vec![
+            (100, 0, "instscreen".to_string()),
+            (101, 100, "helper".to_string()),
+            (102, 101, "child".to_string()),
+            (200, 0, "game".to_string()),
+            (201, 200, "game-helper".to_string()),
+        ];
+        let own = process_tree_pids(&ps, 100);
+        assert_eq!(own, HashSet::from([100, 101, 102]));
+        assert!(!own.contains(&200) && !own.contains(&201));
+
+        let system = Selector::from_mode(&AudioMode::System).unwrap();
+        let exclude_apps =
+            Selector::from_mode(&AudioMode::ExcludeApps(vec!["discord".into()])).unwrap();
+        let system_except = Selector::from_mode(&AudioMode::SystemExcept {
+            pid: 100,
+            name: "instscreen".into(),
+        })
+        .unwrap();
+        let own_include = Selector::from_mode(&AudioMode::App {
+            pid: 101,
+            name: "helper".into(),
+        })
+        .unwrap();
+        let all_own = include(&["instscreen", "helper", "child"], &[100, 101, 102]);
+        let exclude_game = exclude(&["game"], &[200], false);
+
+        for sel in [
+            &system,
+            &exclude_apps,
+            &system_except,
+            &own_include,
+            &all_own,
+            &exclude_game,
+        ] {
+            for pid in [100, 101, 102] {
+                let node = props("instscreen", "instScreen", "", Some(pid));
+                assert!(
+                    !node_matches(&node, sel, &own),
+                    "own tree pid {pid} must never match {sel:?}"
+                );
+            }
+        }
+        for pid in [200, 201] {
+            let other = props("game", "Game", "", Some(pid));
+            assert!(
+                node_matches(&other, &system, &own),
+                "other app pid {pid} must stay capturable in System"
+            );
+        }
+    }
+
+    #[test]
+    fn exclude_apps_empty_and_multiple_variants() {
+        let empty = Selector::from_mode(&AudioMode::ExcludeApps(Vec::new())).unwrap();
+        assert!(matches!(empty, Selector::Exclude { .. }));
+        for p in [
+            props("Discord", "Discord", "", Some(1)),
+            props("zoom", "Zoom", "", Some(2)),
+            props("game", "Game", "", Some(3)),
+        ] {
+            assert!(node_matches(&p, &empty, 99), "{p:?}");
+        }
+        assert!(!node_matches(
+            &props("instscreen", "instScreen", "", Some(99)),
+            &empty,
+            99
+        ));
+
+        let multi = Selector::from_mode(&AudioMode::ExcludeApps(vec![
+            "DISCORD.EXE".into(),
+            "DiscordPTB".into(),
+            "vesktop".into(),
+            "ZooM".into(),
+            "TEAMS".into(),
+        ]))
+        .unwrap();
+        for blocked in [
+            props("Discord", "Discord", "", Some(10)),
+            props("", "", "com.discordapp.Discord", Some(11)),
+            props("DiscordPTB", "Discord PTB", "", Some(12)),
+            props("", "", "dev.vencord.Vesktop", Some(13)),
+            props("vesktop", "Vesktop", "", Some(14)),
+            props("", "ZooM", "", Some(15)),
+            props("", "", "us.zoom.Zoom", Some(16)),
+            props("TEAMS.EXE", "Microsoft Teams", "", Some(17)),
+            props("", "", "com.microsoft.Teams", Some(18)),
+            props("", "WEBRTC VoiceEngine", "", Some(19)),
+        ] {
+            assert!(!node_matches(&blocked, &multi, 99), "{blocked:?}");
+        }
+        for allowed in [
+            props("game.exe", "Game", "", Some(20)),
+            props("firefox", "Firefox", "org.mozilla.firefox", Some(21)),
+            props("spotify", "Spotify", "com.spotify.Client", Some(22)),
+        ] {
+            assert!(node_matches(&allowed, &multi, 99), "{allowed:?}");
+        }
+    }
+
+    #[test]
+    fn reconcile_switches_from_exclude_to_include() {
+        let inputs = [(1, Chan::Left), (2, Chan::Right)];
+        let nodes = vec![
+            known_node(
+                10,
+                props("Discord", "Discord", "", Some(10)),
+                &[(100, Chan::Left), (101, Chan::Right)],
+            ),
+            known_node(
+                20,
+                props("game", "Game", "", Some(20)),
+                &[(200, Chan::Left), (201, Chan::Right)],
+            ),
+            known_node(
+                30,
+                props("instscreen", "instScreen", "", Some(101)),
+                &[(300, Chan::Left), (301, Chan::Right)],
+            ),
+        ];
+        let own = HashSet::from([100, 101]);
+        let exclude_sel =
+            Selector::from_mode(&AudioMode::ExcludeApps(vec!["discord".into()])).unwrap();
+        let first = reconcile_links(Some(&exclude_sel), &own, &nodes, &inputs, &[]);
+        let game_links = vec![link_end(20, 200, 1), link_end(20, 201, 2)];
+        assert_eq!(first.connect, game_links);
+        assert!(first.disconnect.is_empty());
+
+        let include_sel = Selector::from_mode(&AudioMode::Apps(vec![
+            (10, "Discord".into()),
+            (101, "instscreen".into()),
+        ]))
+        .unwrap();
+        let second = reconcile_links(Some(&include_sel), &own, &nodes, &inputs, &first.connect);
+        assert_eq!(second.disconnect, game_links);
+        assert_eq!(
+            second.connect,
+            vec![link_end(10, 100, 1), link_end(10, 101, 2)]
+        );
+    }
+
+    #[test]
+    fn reconcile_adds_and_removes_excluded_app_without_recreating_others() {
+        let inputs = [(1, Chan::Left), (2, Chan::Right)];
+        let nodes = vec![
+            known_node(
+                10,
+                props("Discord", "Discord", "", Some(10)),
+                &[(100, Chan::Left), (101, Chan::Right)],
+            ),
+            known_node(
+                20,
+                props("game", "Game", "", Some(20)),
+                &[(200, Chan::Left), (201, Chan::Right)],
+            ),
+            known_node(
+                30,
+                props("music", "Music", "", Some(30)),
+                &[(300, Chan::Left), (301, Chan::Right)],
+            ),
+        ];
+        let own = HashSet::from([100]);
+        let sel_discord =
+            Selector::from_mode(&AudioMode::ExcludeApps(vec!["discord".into()])).unwrap();
+        let sel_discord_game = Selector::from_mode(&AudioMode::ExcludeApps(vec![
+            "discord".into(),
+            "game".into(),
+        ]))
+        .unwrap();
+
+        let initial = reconcile_links(Some(&sel_discord), &own, &nodes, &inputs, &[]);
+        let game_links = vec![link_end(20, 200, 1), link_end(20, 201, 2)];
+        let music_links = vec![link_end(30, 300, 1), link_end(30, 301, 2)];
+        assert_eq!(
+            initial.connect,
+            [game_links.clone(), music_links.clone()].concat()
+        );
+
+        let excluding = reconcile_links(
+            Some(&sel_discord_game),
+            &own,
+            &nodes,
+            &inputs,
+            &initial.connect,
+        );
+        assert_eq!(excluding.disconnect, game_links);
+        assert!(excluding.connect.is_empty(), "music stays linked");
+
+        let reenabled = reconcile_links(Some(&sel_discord), &own, &nodes, &inputs, &music_links);
+        assert_eq!(reenabled.connect, game_links);
+        assert!(reenabled.disconnect.is_empty(), "music stays linked");
+    }
+
+    #[test]
+    fn reconcile_new_node_arrives_during_streaming_keeps_active_links() {
+        let inputs = [(1, Chan::Left), (2, Chan::Right)];
+        let game = known_node(
+            20,
+            props("game", "Game", "", Some(20)),
+            &[(200, Chan::Left), (201, Chan::Right)],
+        );
+        let music = known_node(
+            30,
+            props("music", "Music", "", Some(30)),
+            &[(300, Chan::Left), (301, Chan::Right)],
+        );
+        let own_child = known_node(
+            40,
+            props("instscreen", "instScreen", "", Some(101)),
+            &[(400, Chan::Left), (401, Chan::Right)],
+        );
+        let own = HashSet::from([100, 101]);
+        let system = Selector::from_mode(&AudioMode::System).unwrap();
+        let game_links = vec![link_end(20, 200, 1), link_end(20, 201, 2)];
+        let nodes = vec![game, music, own_child];
+        let plan = reconcile_links(Some(&system), &own, &nodes, &inputs, &game_links);
+        assert!(plan.disconnect.is_empty());
+        assert_eq!(
+            plan.connect,
+            vec![link_end(30, 300, 1), link_end(30, 301, 2)]
+        );
+        assert!(
+            plan.connect.iter().all(|l| l.node != 40),
+            "a new own descendant node must never be linked"
+        );
+    }
+
+    #[test]
+    fn reconcile_off_disconnects_every_active_link() {
+        let inputs = [(1, Chan::Left), (2, Chan::Right)];
+        let nodes = vec![known_node(
+            20,
+            props("game", "Game", "", Some(20)),
+            &[(200, Chan::Left), (201, Chan::Right)],
+        )];
+        let own = HashSet::from([100]);
+        let active = vec![link_end(20, 201, 2), link_end(20, 200, 1)];
+        let plan = reconcile_links(None, &own, &nodes, &inputs, &active);
+        assert!(plan.connect.is_empty());
+        assert_eq!(
+            plan.disconnect,
+            vec![link_end(20, 200, 1), link_end(20, 201, 2)]
+        );
+    }
+
+    #[test]
+    fn active_sessions_have_zero_peak_no_duplicates_and_skip_own_tree() {
+        let nodes = [
+            props("Firefox", "Firefox", "", Some(1)),
+            props("firefox", "Firefox", "", Some(2)),
+            props("game", "Game", "", Some(3)),
+            props("instscreen", "instScreen", "", Some(101)),
+        ];
+        let own = HashSet::from([100, 101]);
+        let sessions = session_list(&nodes, &own);
+        assert_eq!(
+            sessions,
+            vec![("Firefox".to_string(), 0.0), ("game".to_string(), 0.0)]
+        );
+        assert!(sessions.iter().all(|(_, peak)| *peak == 0.0));
+    }
+
+    #[test]
+    fn keepalive_and_rtp_stay_continuous_across_selector_changes() {
+        let t0 = Instant::now();
+        let next = t0 + FRAME_MS;
+        let mut rtp = 0u64;
+        assert_eq!(advance_rtp(&mut rtp, 960), 0);
+        assert_eq!(rtp, 960);
+
+        // Reconfiguring to Off stops captured frames; keepalive still emits silence on time.
+        let (due, next2) = keepalive_step(t0 + FRAME_MS, next);
+        assert_eq!(due, 1);
+        assert_eq!(next2, t0 + 2 * FRAME_MS);
+        let mut timestamps = vec![advance_rtp(&mut rtp, 960)];
+
+        // A long stall never bursts more than 4 frames and reanchors the cadence.
+        let later = t0 + Duration::from_millis(200);
+        let (due, next3) = keepalive_step(later, next2);
+        assert!((1..=4).contains(&due), "due={due}");
+        for _ in 0..due {
+            timestamps.push(advance_rtp(&mut rtp, 960));
+        }
+        assert_eq!(timestamps.first().copied(), Some(960));
+        for pair in timestamps.windows(2) {
+            assert_eq!(pair[1] - pair[0], 960, "RTP must not jump or reset");
+        }
+        assert_eq!(rtp, (2 + due as u64) * 960);
+
+        // Before the next deadline no silence is due and the RTP clock does not move.
+        let (before, next4) = keepalive_step(next3 - Duration::from_millis(1), next3);
+        assert_eq!(before, 0);
+        assert_eq!(next4, next3);
+        assert_eq!(rtp, (2 + due as u64) * 960);
+
+        // A new selector's audio frame continues the same timeline (no Opus/RTP reset).
+        assert_eq!(advance_rtp(&mut rtp, 960), (2 + due as u64) * 960);
+        assert_eq!(rtp, (3 + due as u64) * 960);
     }
 }

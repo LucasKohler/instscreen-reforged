@@ -49,12 +49,15 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::media::frames::FrameSlicer;
-use crate::media::pwmatch::{Chan, NodeProps, Selector, node_matches, pair_ports, parse_channel};
+use crate::media::pwmatch::{
+    Chan, KnownNode, LinkEnd, NodeProps, Selector, parse_channel, process_tree_pids,
+    reconcile_links,
+};
 
 /// How long `start()` waits for the PipeWire thread to connect before giving up.
 const READY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -432,6 +435,25 @@ struct CapCtx {
     dropped: Arc<AtomicU64>,
 }
 
+/// Thread-safe sender for live selector changes on a capture loop.
+#[derive(Clone)]
+pub(crate) struct SelectorHandle(Arc<Mutex<pw::channel::Sender<Option<Selector>>>>);
+
+impl SelectorHandle {
+    fn new(tx: pw::channel::Sender<Option<Selector>>) -> Self {
+        Self(Arc::new(Mutex::new(tx)))
+    }
+
+    pub(crate) fn set(&self, selector: Option<Selector>) -> Result<()> {
+        let tx = self
+            .0
+            .lock()
+            .map_err(|_| anyhow!("canal do seletor encerrado"))?;
+        let _ = tx.send(selector);
+        Ok(())
+    }
+}
+
 /// Receives exact frames from a capture stream running on its own PipeWire thread.
 pub(crate) struct CaptureTap {
     // Field order matters: the loop thread is joined before the channels go away.
@@ -439,6 +461,7 @@ pub(crate) struct CaptureTap {
     frames: Receiver<Vec<f32>>,
     pool: SyncSender<Vec<f32>>,
     dropped: Arc<AtomicU64>,
+    selector: SelectorHandle,
 }
 
 impl CaptureTap {
@@ -459,6 +482,16 @@ impl CaptureTap {
     /// Has the PipeWire thread exited (daemon gone)?
     pub(crate) fn is_dead(&self) -> bool {
         self.lp.is_finished()
+    }
+
+    pub(crate) fn selector_handle(&self) -> SelectorHandle {
+        self.selector.clone()
+    }
+
+    /// Replaces the live selector in the PipeWire loop without rebuilding the stream.
+    #[allow(dead_code)]
+    pub(crate) fn set_selector(&self, selector: Option<Selector>) -> Result<()> {
+        self.selector.set(selector)
     }
 }
 
@@ -489,7 +522,11 @@ pub(crate) fn start_capture(spec: CaptureSpec) -> Result<CaptureTap> {
     };
     let node_name = format!("{}-{}", spec.node_name, TAP_SEQ.fetch_add(1, Relaxed));
     let thread_name = format!("instscreen-pw-{}", spec.node_name);
-    let lp = spawn_loop(&thread_name, move |_mainloop, core, runner| {
+    let own_pid = std::process::id();
+    let own_pids = process_tree_pids(&crate::audio::processes(), own_pid);
+    let (sel_tx, sel_rx) = pw::channel::channel::<Option<Selector>>();
+    let selector = SelectorHandle::new(sel_tx);
+    let lp = spawn_loop(&thread_name, move |mainloop, core, runner| {
         let mut props = properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -535,9 +572,21 @@ pub(crate) fn start_capture(spec: CaptureSpec) -> Result<CaptureTap> {
         };
         connect_stream(&stream, Direction::Input, flags, spec.channels)?;
         let _links = match spec.link {
-            Some(sel) => Some(LinkManager::attach(core, sel, node_name.clone())?),
+            Some(sel) => Some(LinkManager::attach(
+                core,
+                sel,
+                node_name.clone(),
+                own_pid,
+                own_pids,
+            )?),
             None => None,
         };
+        let state = _links.as_ref().map(LinkManager::handle);
+        let _sel_cmd = sel_rx.attach(mainloop.loop_(), move |selector| {
+            if let Some(state) = &state {
+                state.borrow_mut().set_selector(selector);
+            }
+        });
         runner.run();
         Ok(())
     })?;
@@ -546,6 +595,7 @@ pub(crate) fn start_capture(spec: CaptureSpec) -> Result<CaptureTap> {
         frames: out_rx,
         pool: pool_tx,
         dropped,
+        selector,
     })
 }
 
@@ -592,8 +642,9 @@ fn capture_process(stream: &Stream, ctx: &mut CapCtx) {
 
 struct Linker {
     core: CoreRc,
-    selector: Selector,
+    selector: Option<Selector>,
     own_pid: u32,
+    own_pids: HashSet<u32>,
     my_name: String,
     my_node: Option<u32>,
     apps: HashMap<u32, NodeProps>,
@@ -609,7 +660,9 @@ impl Linker {
             Global::Node(n) => {
                 if n.name == self.my_name {
                     self.my_node = Some(n.id);
+                    self.refresh_own_pids();
                 } else if n.class == CLASS_APP_OUT {
+                    self.refresh_own_pids();
                     self.apps.insert(n.id, n.props);
                 }
             }
@@ -617,6 +670,17 @@ impl Linker {
                 self.ports.insert(p.id, p);
             }
         }
+        self.reconcile();
+    }
+
+    fn refresh_own_pids(&mut self) {
+        self.own_pids = process_tree_pids(&crate::audio::processes(), self.own_pid);
+    }
+
+    fn set_selector(&mut self, selector: Option<Selector>) {
+        self.selector = selector;
+        self.refresh_own_pids();
+        self.failed.clear();
         self.reconcile();
     }
 
@@ -651,58 +715,87 @@ impl Linker {
     /// Links every matching app stream's output ports into our input ports; never touches links
     /// that other clients made.
     fn reconcile(&mut self) {
-        let Some(me) = self.my_node else { return };
-        let ins: Vec<(u32, Chan)> = self
+        let Some(me) = self.my_node else {
+            self.drop_links(|_, _, _| true);
+            self.failed.clear();
+            return;
+        };
+        let inputs: Vec<(u32, Chan)> = self
             .ports
             .values()
             .filter(|p| p.node == me && !p.out)
             .map(|p| (p.id, p.chan))
             .collect();
-        if ins.is_empty() {
-            return;
-        }
-        let mut wanted: Vec<(u32, u32, u32)> = Vec::new();
-        for (&node, props) in &self.apps {
-            if !node_matches(props, &self.selector, self.own_pid) {
-                continue;
+        let nodes: Vec<KnownNode> = self
+            .apps
+            .iter()
+            .map(|(&id, props)| KnownNode {
+                id,
+                props: props.clone(),
+                outputs: self
+                    .ports
+                    .values()
+                    .filter(|p| p.node == id && p.out && !p.monitor)
+                    .map(|p| (p.id, p.chan))
+                    .collect(),
+            })
+            .collect();
+        let active: Vec<LinkEnd> = self
+            .links
+            .iter()
+            .map(|(&(out_port, in_port), value)| LinkEnd {
+                node: value.0,
+                out_port,
+                in_port,
+            })
+            .collect();
+        let plan = reconcile_links(
+            self.selector.as_ref(),
+            &self.own_pids,
+            &nodes,
+            &inputs,
+            &active,
+        );
+        for stale in plan.disconnect {
+            let key = (stale.out_port, stale.in_port);
+            if let Some((_, link)) = self.links.remove(&key) {
+                // The server may already have removed it with its node: errors are fine.
+                let _ = self.core.destroy_object(link);
             }
-            let outs: Vec<(u32, Chan)> = self
-                .ports
-                .values()
-                .filter(|p| p.node == node && p.out && !p.monitor)
-                .map(|p| (p.id, p.chan))
-                .collect();
-            wanted.extend(
-                pair_ports(&outs, &ins)
-                    .into_iter()
-                    .map(|(o, i)| (node, o, i)),
-            );
+            self.failed.remove(&key);
         }
-        for (node, out_port, in_port) in wanted {
-            let key = (out_port, in_port);
+        for want in plan.connect {
+            let key = (want.out_port, want.in_port);
             if self.links.contains_key(&key) || self.failed.contains(&key) {
                 continue;
             }
             let created = self.core.create_object::<Link>(
                 "link-factory",
                 &properties! {
-                    *pw::keys::LINK_OUTPUT_NODE => node.to_string(),
-                    *pw::keys::LINK_OUTPUT_PORT => out_port.to_string(),
+                    *pw::keys::LINK_OUTPUT_NODE => want.node.to_string(),
+                    *pw::keys::LINK_OUTPUT_PORT => want.out_port.to_string(),
                     *pw::keys::LINK_INPUT_NODE => me.to_string(),
-                    *pw::keys::LINK_INPUT_PORT => in_port.to_string(),
+                    *pw::keys::LINK_INPUT_PORT => want.in_port.to_string(),
                     *pw::keys::OBJECT_LINGER => "false",
                 },
             );
             match created {
                 Ok(link) => {
-                    self.links.insert(key, (node, link));
+                    self.links.insert(key, (want.node, link));
                 }
                 Err(e) => {
-                    eprintln!("[audio] não consegui ligar {out_port} -> {in_port}: {e}");
+                    eprintln!(
+                        "[audio] não consegui ligar {} -> {}: {e}",
+                        want.out_port, want.in_port
+                    );
                     self.failed.insert(key);
                 }
             }
         }
+        let ports = &self.ports;
+        self.failed.retain(|&(out_port, in_port)| {
+            ports.contains_key(&out_port) && ports.contains_key(&in_port)
+        });
     }
 }
 
@@ -714,14 +807,25 @@ struct LinkManager {
 }
 
 impl LinkManager {
-    fn attach(core: &CoreRc, selector: Selector, my_name: String) -> Result<Self> {
+    fn handle(&self) -> Rc<RefCell<Linker>> {
+        self._state.clone()
+    }
+
+    fn attach(
+        core: &CoreRc,
+        selector: Selector,
+        my_name: String,
+        own_pid: u32,
+        own_pids: HashSet<u32>,
+    ) -> Result<Self> {
         let registry = core
             .get_registry_rc()
             .map_err(|e| anyhow!("registro do PipeWire: {e}"))?;
         let state = Rc::new(RefCell::new(Linker {
             core: core.clone(),
-            selector,
-            own_pid: std::process::id(),
+            selector: Some(selector),
+            own_pid,
+            own_pids,
             my_name,
             my_node: None,
             apps: HashMap::new(),

@@ -14,8 +14,10 @@ pub(crate) use crate::media::audio::*;
 
 use super::pw;
 use crate::media::pwmatch::{
-    DeviceKind, Selector, app_list, classify_device, device_label, sort_devices,
+    DeviceKind, Selector, advance_rtp, app_list, classify_device, device_label, process_tree_pids,
+    session_list, sort_devices,
 };
+pub(crate) use crate::media::pwmatch::{FRAME_MS, keepalive_step};
 use crate::rtc::Hub;
 use anyhow::{Result, anyhow, bail};
 use std::sync::Arc;
@@ -26,11 +28,11 @@ use std::time::{Duration, Instant};
 
 /// 20 ms at 48 kHz, per channel.
 const FRAME: usize = 960;
-const FRAME_MS: Duration = Duration::from_millis(20);
 
 /// Per-app/system audio capture handle; dropping it stops capture and joins both threads.
 pub struct AudioCapture {
     stop: Arc<AtomicBool>,
+    selector: pw::SelectorHandle,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -42,7 +44,7 @@ impl AudioCapture {
         if matches!(&mode, AudioMode::Apps(a) if a.is_empty()) {
             bail!("nenhum app selecionado para o áudio");
         }
-        let selector = Selector::from_mode(&mode);
+        let link = Selector::from_mode(&mode);
         let tap = pw::start_capture(pw::CaptureSpec {
             node_name: "instscreen-capture",
             role: "Music",
@@ -50,9 +52,10 @@ impl AudioCapture {
             frame_samples: FRAME,
             out_channels: 2,
             target: None,
-            capture_sink: selector.is_none(),
-            link: selector,
+            capture_sink: link.is_none(),
+            link,
         })?;
+        let selector = tap.selector_handle();
         let mut enc = rusty_opus::OpusEncoder::new(RATE as i32, 2, rusty_opus::Application::Audio)
             .map_err(|e| anyhow!("opus: {e:?}"))?;
         enc.bitrate_bps = 128_000;
@@ -69,8 +72,24 @@ impl AudioCapture {
             })?;
         Ok(Some(Self {
             stop,
+            selector,
             thread: Some(thread),
         }))
+    }
+
+    /// Changes the filter on the live capture without dropping the PipeWire stream, the Opus
+    /// encoder or the RTP timeline. `Off` keeps the track alive as silence.
+    #[allow(dead_code)]
+    pub fn reconfigure(&self, mode: AudioMode) -> Result<()> {
+        if matches!(&mode, AudioMode::Apps(apps) if apps.is_empty()) {
+            bail!("nenhum app selecionado para o áudio");
+        }
+        self.selector.set(Selector::from_mode(&mode))
+    }
+
+    #[allow(dead_code)]
+    pub fn is_legacy_fallback(&self) -> bool {
+        false
     }
 }
 
@@ -83,21 +102,7 @@ impl Drop for AudioCapture {
     }
 }
 
-/// How many silent frames are due now, and the next deadline (mirrors the Windows keep-alive:
-/// real-time 20 ms cadence, never a burst of more than 3 frames after a long sleep).
-pub(crate) fn keepalive_step(now: Instant, mut next: Instant) -> (u32, Instant) {
-    let mut due = 0;
-    while now >= next {
-        due += 1;
-        next += FRAME_MS;
-        if now.saturating_duration_since(next) > Duration::from_millis(60) {
-            next = now + FRAME_MS;
-            break;
-        }
-    }
-    (due, next)
-}
-
+/// Encodes 20 ms stereo frames, or silence when nothing is linked, into the Opus/RTP track.
 fn encode_loop(
     tap: &pw::CaptureTap,
     mut enc: rusty_opus::OpusEncoder,
@@ -108,14 +113,14 @@ fn encode_loop(
     let mut packet = vec![0u8; 4000];
     let silence = vec![0f32; FRAME * 2];
     let mut send = |frame: &[f32], rtp: &mut u64| -> Result<()> {
+        let timestamp = advance_rtp(rtp, FRAME);
         // Only encode when somebody listens; the RTP clock always advances.
         if hub.len() > 0 {
             let len = enc
                 .encode(frame, FRAME, &mut packet)
                 .map_err(|e| anyhow!("opus: {e:?}"))?;
-            hub.send_audio(&packet[..len], *rtp);
+            hub.send_audio(&packet[..len], timestamp);
         }
-        *rtp += FRAME as u64;
         Ok(())
     };
     let mut next_silence = Instant::now() + FRAME_MS;
@@ -233,12 +238,27 @@ pub fn endpoints(render: bool) -> Vec<(String, String)> {
 /// Apps that currently play audio, as shown in the "Share audio" picker.
 pub fn audio_apps() -> Vec<String> {
     let snap = pw::snapshot();
+    let own_pids = process_tree_pids(&processes(), std::process::id());
     app_list(
         snap.nodes
             .iter()
             .filter(|n| n.class == pw::CLASS_APP_OUT)
             .map(|n| &n.props),
-        std::process::id(),
+        &own_pids,
+    )
+}
+
+/// Active output app streams with their peak level for the settings list.
+#[allow(dead_code)]
+pub fn active_audio_sessions() -> Vec<(String, f32)> {
+    let snap = pw::snapshot();
+    let own_pids = process_tree_pids(&processes(), std::process::id());
+    session_list(
+        snap.nodes
+            .iter()
+            .filter(|n| n.class == pw::CLASS_APP_OUT)
+            .map(|n| &n.props),
+        &own_pids,
     )
 }
 
