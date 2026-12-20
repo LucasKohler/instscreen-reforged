@@ -124,3 +124,4 @@
 2026-12-20 | 9.1 | aceita | ok (just verify; just clippy-windows) | - | 1 | pi ctx_ed60e6d3242d | agy
 2026-12-20 | R1-C settings | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_0f957034550b | agy
 2026-12-20 | R1-A stats-pipeline | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_2d96bf83665e | agy
+2026-12-20 | R1-B watch-viewer | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d5ce8e0445c6 | agy

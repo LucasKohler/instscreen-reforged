@@ -766,10 +766,23 @@ fn paint_focus_hint(ui: &egui::Ui, main: Rect) {
     );
 }
 
+/// True only when the focused track is the screen and the decoded picture
+/// already confirms the reduced low layer (720p or lower, <=30 fps). While
+/// the low keyframe has not arrived the stats still describe the high layer,
+/// and a webcam's low layer is 360p30 (never announced as 720p30).
+fn focused_screen_reduction_confirmed(kind: TrackKind, st: &crate::viewer::WatchStats) -> bool {
+    kind == TrackKind::Screen
+        && st.w > 0
+        && st.h > 0
+        && st.h <= 720
+        && st.fps > 0.0
+        && st.fps <= 31.0
+}
+
 /// 3.2 Modo Leve card: shown only on the last budget rung, when the
-/// focused track itself was lowered to 720p30. The action lifts the
-/// automatic restriction immediately and suspends it until the user
-/// leaves the watch screen.
+/// focused screen itself is confirmed decoded at the reduced layer. The
+/// action lifts the automatic restriction immediately and suspends it until
+/// the user leaves the watch screen.
 fn modo_leve_card(ui: &mut egui::Ui, full: Rect, actions: &mut Vec<StreamAction>) {
     let card_w = (full.width() - 32.0).clamp(280.0, 460.0);
     let card = Rect::from_min_size(
@@ -2184,7 +2197,6 @@ impl App {
             .as_ref()
             .and_then(|n| n.reason.clone())
             .unwrap_or_else(|| text.clone());
-        let can_retry = failure_can_retry(&status);
         let mut retry = false;
         let mut leave = false;
         let area = ui.available_rect_before_wrap().shrink(24.0);
@@ -2255,13 +2267,26 @@ impl App {
             },
         );
         if retry {
-            if can_retry {
-                if let Some(s) = self.focused() {
-                    s.watch.retry_now();
+            // The click can race an automatic attempt that just started
+            // (connection already Trying while the phase snapshot was still
+            // Ended). Re-read the current state before deciding: an active
+            // attempt must never be replaced by a fresh reconnect.
+            let current = self
+                .focused()
+                .map(|s| (s.watch.phase(), s.watch.connection_status()));
+            if let Some((phase, status)) = current {
+                if !matches!(phase, Phase::Ended { .. }) {
+                    ui.ctx().request_repaint();
+                } else if failure_can_retry(&status) {
+                    if let Some(s) = self.focused() {
+                        s.watch.retry_now();
+                    }
+                    ui.ctx().request_repaint();
+                } else if matches!(status.state, ConnectionState::Trying { .. }) {
+                    ui.ctx().request_repaint();
+                } else {
+                    self.reconnect_stream(ui.ctx(), self.focus);
                 }
-                ui.ctx().request_repaint();
-            } else {
-                self.reconnect_stream(ui.ctx(), self.focus);
             }
         } else if leave {
             self.leave_watching(ui.ctx());
@@ -3120,8 +3145,14 @@ impl App {
                 sound_quality_open = false;
             }
         }
+        let confirmed_screen_reduction = self.focused().is_some_and(|s| {
+            let kind = s.focus_kind;
+            let st = s.watch.track(kind).stats.lock().unwrap().clone();
+            focused_screen_reduction_confirmed(kind, &st)
+        });
         if self.decode_budget.modo_leve_step() == ModoLeveStep::FocusReduced
             && !self.decode_budget.manual_override_active()
+            && confirmed_screen_reduction
         {
             modo_leve_card(ui, full, &mut actions);
         }
@@ -5460,6 +5491,111 @@ mod tests {
     }
 
     #[test]
+    fn retry_button_does_not_replace_auto_attempt_already_trying() {
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-auto-race#t=TokenRace123",
+            Phase::Ended {
+                title: "Não deu para conectar".into(),
+                text: "falha inicial".into(),
+            },
+        );
+        stream.watch.test_initial_ice_failure();
+        assert_eq!(
+            stream.watch.manual_retry(),
+            crate::conexao::RetryAction::Start { attempt: 2 }
+        );
+        app.watches.push(stream);
+        app.focus = 0;
+        assert_eq!(
+            app.watches[0].watch.connection_status().state,
+            ConnectionState::Trying { attempt: 2 }
+        );
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let rendered = rendered_texts(&out).join("\n");
+        assert!(
+            rendered.to_lowercase().contains("tentar de novo"),
+            "3.1 still renders the retry action: {rendered}"
+        );
+        click_text(&ctx, |ui| app.watch_erro(ui), "Tentar de novo");
+        let status = app.watches[0].watch.connection_status();
+        assert_eq!(
+            status.state,
+            ConnectionState::Trying { attempt: 2 },
+            "the active automatic attempt 2 must not be replaced by reconnect_stream"
+        );
+        assert!(
+            status.diagnostic.is_some(),
+            "preserved failed-attempt diagnostic proves the watch was not replaced"
+        );
+        assert!(
+            matches!(app.watches[0].watch.phase(), Phase::Ended { .. }),
+            "no fresh watch was spawned while the auto attempt is active"
+        );
+    }
+
+    #[test]
+    fn live_origin_initial_signal_failure_reaches_error_screen_with_retry() {
+        use crate::relay::RoomDecision;
+        use crate::viewer::{
+            AttemptMeta, End, InternetRecovery, InternetRetryState, Link, end_phase,
+            recover_internet_attempt_with_decision,
+        };
+        let mut connection = crate::conexao::Connection::new();
+        let mut retry_state = InternetRetryState::default();
+        let recovery = recover_internet_attempt_with_decision(
+            &mut connection,
+            Err((End::Signal("tempo esgotado".into()), false)),
+            AttemptMeta::default(),
+            Some(RoomDecision::Live),
+            &mut retry_state,
+            Instant::now(),
+        );
+        let InternetRecovery::Terminal(end) = recovery else {
+            panic!("expected terminal error for live origin pre-SDP failure, got {recovery:?}");
+        };
+        let phase = end_phase(
+            end,
+            &Link::Internet {
+                room: "sala".into(),
+                token: "t".into(),
+            },
+        );
+        assert!(matches!(phase, Phase::Ended { .. }));
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-live-erro#t=TokenLiveErro123",
+            phase,
+        );
+        stream.watch.test_before_sdp();
+        app.watches.push(stream);
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Erro);
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let rendered = rendered_texts(&out).join("\n");
+        assert!(
+            rendered.contains("CÓDIGO:"),
+            "3.1 shows the diagnostic code line: {rendered}"
+        );
+        assert!(
+            rendered.to_lowercase().contains("tentar de novo"),
+            "3.1 offers TENTAR DE NOVO: {rendered}"
+        );
+        assert!(
+            rendered.contains("Não foi possível falar com quem transmite"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn terminal_failure_without_retry_schedule_still_offers_retry_action() {
         let mut app = App::test_fixture();
         app.cfg.brokers.clear();
@@ -5738,15 +5874,23 @@ mod tests {
             app.watches[2].watch.desired_layer(TrackKind::Screen),
             Some(Layer::Low)
         );
-        app.watches[1].watch.test_finish_focus_switch(
+        app.watches[1].watch.test_complete_pending_focus_switch(
             TrackKind::Screen,
-            Duration::from_millis(800),
             crate::stats::FocusWait::Immediate,
         );
         let (immediate, limited) = app.watches[1].watch.focus_latencies(TrackKind::Screen);
-        assert_eq!(immediate, Some(Duration::from_millis(800)));
-        assert!(immediate.expect("medido") < Duration::from_secs(1));
+        let measured = immediate.expect("medido");
+        assert!(measured < Duration::from_secs(1), "meta <1 s: {measured:?}");
+        assert!(
+            measured <= started.elapsed(),
+            "a latência medida precisa caber no tempo real desde o clique, sem valor injetado"
+        );
         assert_eq!(limited, None);
+        assert_eq!(
+            app.watches[1].watch.focus_pending_wait(TrackKind::Screen),
+            None,
+            "a medição pendente foi concluída pelo contrato real do tracker"
+        );
     }
 
     #[test]
@@ -6074,6 +6218,15 @@ mod tests {
         let last = budget.publish_at("w-teste:", session, costs, Instant::now());
         assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
         assert!(last.reduce_focus);
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            1280,
+            720,
+            30.0,
+            2500,
+            Some(42),
+        );
         let joined = render(&mut app, &ctx);
         assert!(joined.contains("MODO LEVE ATIVADO"), "{joined}");
         assert!(
@@ -6091,6 +6244,74 @@ mod tests {
     }
 
     #[test]
+    fn modo_leve_card_requires_focused_screen_confirmed_reduction() {
+        use crate::stats::ModoLeveStep;
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            1920,
+            1080,
+            60.0,
+            5000,
+            Some(42),
+        );
+        let budget = app.decode_budget.clone();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w-teste:");
+        budget.set_focus_key(Some("w-teste:tela".to_string()));
+        let costs = hot_room_costs("w-teste:");
+        for _ in 0..3 {
+            budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+        }
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
+        let ctx = fresh_ctx();
+        let render = |app: &mut App, ctx: &eframe::egui::Context| {
+            let out = run_ui(ctx, vec![], |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            });
+            rendered_texts(&out).join("\n")
+        };
+
+        let joined = render(&mut app, &ctx);
+        assert!(
+            !joined.contains("MODO LEVE ATIVADO"),
+            "focus still decoding 1080p60 while awaiting the low keyframe: {joined}"
+        );
+        assert!(!joined.contains("caímos para 720p30"), "{joined}");
+
+        app.watches[0].focus_kind = TrackKind::Webcam;
+        let joined = render(&mut app, &ctx);
+        assert!(
+            !joined.contains("MODO LEVE ATIVADO"),
+            "webcam focus has a 360p30 low layer, not the screen card: {joined}"
+        );
+        assert!(
+            !joined.contains("720p30"),
+            "must never announce 720p30 for a 360p30 webcam: {joined}"
+        );
+
+        app.watches[0].focus_kind = TrackKind::Screen;
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            1280,
+            720,
+            30.0,
+            2500,
+            Some(42),
+        );
+        let joined = render(&mut app, &ctx);
+        assert!(
+            joined.contains("MODO LEVE ATIVADO"),
+            "focused screen confirmed 720p30 frames: {joined}"
+        );
+        assert!(joined.contains("caímos para 720p30"), "{joined}");
+    }
+
+    #[test]
     fn modo_leve_voltar_1080p60_suspends_until_leaving_watch() {
         use crate::stats::{DecodeLevel, ModoLeveStep};
         let mut app = App::test_fixture();
@@ -6105,6 +6326,15 @@ mod tests {
             budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
         }
         assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            1280,
+            720,
+            30.0,
+            2500,
+            Some(42),
+        );
         let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
             app.last_move = Instant::now();
             app.watch_assistindo(ui);

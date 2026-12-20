@@ -1252,6 +1252,14 @@ impl Watch {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_before_sdp(&self) {
+        self.connection
+            .lock()
+            .unwrap()
+            .observe(ConnectionEvent::BeforeSdp, Instant::now());
+    }
+
     /// Observable direct-connection state consumed by the connection screen (3.1).
     #[cfg(test)]
     pub(crate) fn connection_state(&self) -> ConnectionState {
@@ -1356,37 +1364,36 @@ impl Watch {
 
     /// Test seam: completes the pending focus switch through the real
     /// `FocusLatencyTracker` contract (classification + delivered AU
-    /// identity + decoded frame) with a chosen click-to-decode latency.
+    /// identity + decoded frame) using the click timestamp already registered
+    /// by `focus_track`; no latency is injected.
     #[cfg(test)]
-    pub(crate) fn test_finish_focus_switch(
+    pub(crate) fn test_complete_pending_focus_switch(
         &self,
         kind: TrackKind,
-        latency: Duration,
         wait: crate::stats::FocusWait,
     ) {
         let mut fs = self.focus_state.lock().unwrap();
         let generation = fs.generation.max(1);
         let key = kind.key();
-        let end = Instant::now();
-        let at = end - latency;
-        fs.tracker.begin(generation, key, at);
         let identity = crate::stats::AuIdentity {
             session: "sessao-teste".into(),
             key,
             rtp_ticks: 1,
         };
+        let end = Instant::now();
+        assert!(fs.tracker.note_classified(generation, key, wait).is_none());
         assert!(
             fs.tracker
                 .note_delivered(generation, key, identity.clone())
                 .is_none()
         );
-        assert!(fs.tracker.note_classified(generation, key, wait).is_none());
         let record = fs
             .tracker
             .on_decoded_frame(key, Some(identity), end)
             .expect("focus record completes");
-        assert_eq!(record.latency, latency);
         assert_eq!(record.wait, Some(wait));
+        drop(fs);
+        apply_focus_record(&self.tracks[kind.idx()].stats, &record);
     }
 
     pub fn set_volume(&self, v: f32) {
@@ -1970,6 +1977,7 @@ pub(crate) enum InternetAttemptOutcome {
     PromptRetry,
     WaitBeforeSdp {
         delivered: bool,
+        live_present: bool,
     },
     IceRetry {
         retry: ScheduledRetry,
@@ -2046,7 +2054,10 @@ pub(crate) fn observe_internet_attempt_with_decision(
 ) -> InternetAttemptOutcome {
     let transient = |connection: &mut Connection, delivered| {
         connection.observe(ConnectionEvent::BeforeSdp, now);
-        InternetAttemptOutcome::WaitBeforeSdp { delivered }
+        InternetAttemptOutcome::WaitBeforeSdp {
+            delivered,
+            live_present: false,
+        }
     };
     match res {
         Ok(()) | Err((End::Stopped, _)) => InternetAttemptOutcome::Stop,
@@ -2080,7 +2091,16 @@ pub(crate) fn observe_internet_attempt_with_decision(
             }
             // Retained Live hint (Attempt) or confirmed Live indicates a
             // transmitter; a signaling failure before SDP is a pre-SDP issue,
-            // not absence and never an ICE failure.
+            // not absence and never an ICE failure. Preserve whether the
+            // origin was already present so recovery can surface a terminal
+            // 3.1 error instead of looping silently in 2.2 before any video.
+            Some(RoomDecision::Attempt | RoomDecision::Live) if !meta.sdp_authenticated => {
+                connection.observe(ConnectionEvent::BeforeSdp, now);
+                InternetAttemptOutcome::WaitBeforeSdp {
+                    delivered,
+                    live_present: true,
+                }
+            }
             Some(RoomDecision::Attempt | RoomDecision::Live) | None => {
                 transient(connection, delivered)
             }
@@ -2189,7 +2209,10 @@ pub(crate) fn recover_internet_attempt_with_decision(
                 }
             }
         }
-        InternetAttemptOutcome::WaitBeforeSdp { delivered } => {
+        InternetAttemptOutcome::WaitBeforeSdp {
+            delivered,
+            live_present,
+        } => {
             if delivered {
                 state.ever_delivered = true;
                 state.retries = 0;
@@ -2202,6 +2225,13 @@ pub(crate) fn recover_internet_attempt_with_decision(
                     delay,
                     dropped_after_video: true,
                 }
+            } else if live_present {
+                // Origin already announced Live but initial signaling failed
+                // or expired before SDP: leave the silent 2.2 loop and reach
+                // 3.1 with its code line and TENTAR DE NOVO.
+                InternetRecovery::Terminal(End::Signal(
+                    "A sinalização falhou antes do SDP com a origem ao vivo.".into(),
+                ))
             } else {
                 InternetRecovery::Wait {
                     msg: "Aguardando quem transmite…".into(),
@@ -2237,6 +2267,35 @@ fn prepare_attempt_phase(ctx: &Ctx) {
 fn note_dtls_connected(ctx: &Ctx) {
     if !ctx.dtls_connected.swap(true, Relaxed) {
         (ctx.repaint)();
+    }
+}
+
+/// Handles the transport connected event: marks the secure stage only;
+/// entering Live waits for the first decoded frame on both transports.
+fn note_connected(ctx: &Ctx) {
+    note_dtls_connected(ctx);
+}
+
+/// Production decoded-frame callback shared by LAN and Internet: stores the
+/// frame, advances the real 2.2 video stage and marks Live on the first one.
+#[allow(clippy::too_many_arguments)]
+fn note_track_frame_delivered(
+    internet: bool,
+    frame: &Arc<Mutex<Option<Nv12>>>,
+    phase: &Arc<Mutex<Phase>>,
+    tracker: &Arc<Mutex<crate::stats::FrameLatencyTracker>>,
+    attempt_first_frame: &Arc<AtomicBool>,
+    connection: &Arc<Mutex<Connection>>,
+    decoded: Nv12,
+    now: Instant,
+) {
+    let first = !attempt_first_frame.swap(true, Relaxed);
+    note_frame_delivered(frame, phase, tracker, decoded, now);
+    if internet && first {
+        connection
+            .lock()
+            .unwrap()
+            .observe(ConnectionEvent::FirstFrame, now);
     }
 }
 
@@ -3005,18 +3064,16 @@ fn spawn_track_decoder(
                         return;
                     }
                     let now = Instant::now();
-                    if internet {
-                        note_frame_delivered(&frame, &phase, &tracker, f, now);
-                        if !flag.swap(true, Relaxed) {
-                            connection
-                                .lock()
-                                .unwrap()
-                                .observe(ConnectionEvent::FirstFrame, now);
-                        }
-                    } else {
-                        *frame.lock().unwrap() = Some(f);
-                        tracker.lock().unwrap().frame_delivered(now);
-                    }
+                    note_track_frame_delivered(
+                        internet,
+                        &frame,
+                        &phase,
+                        &tracker,
+                        &flag,
+                        &connection,
+                        f,
+                        now,
+                    );
                     // Focus measurement: this decoded frame is a
                     // candidate by AU identity. It completes the
                     // pending switch only when the sender's final
@@ -3251,12 +3308,8 @@ fn run(
                             connected_at = Some(Instant::now());
                         }
                         connected = true;
-                        note_dtls_connected(ctx);
+                        note_connected(ctx);
                         disconnected_at = None;
-                        // LAN goes Live on ICE; Internet only on a delivered frame.
-                        if !internet {
-                            ctx.set(Phase::Live);
-                        }
                     }
                     Event::MediaAdded(m) if track_mids.iter().any(|(_, mid)| *mid == m.mid) => {
                         if let Some((kind, _)) = track_mids.iter().find(|(_, mid)| *mid == m.mid) {
@@ -7955,11 +8008,27 @@ mod tests {
             );
             assert_eq!(
                 outcome,
-                InternetAttemptOutcome::WaitBeforeSdp { delivered: false }
+                InternetAttemptOutcome::WaitBeforeSdp {
+                    delivered: false,
+                    live_present: true,
+                }
             );
             assert_eq!(connection.state(), &ConnectionState::BeforeSdp);
             assert_eq!(connection.diagnostic(), None);
             assert_eq!(connection.manual_retry(), RetryAction::None);
+            let mut state = InternetRetryState::default();
+            let recovery = recover_internet_attempt_with_decision(
+                &mut connection,
+                Err((End::Signal("sem resposta".into()), false)),
+                AttemptMeta::default(),
+                Some(decision),
+                &mut state,
+                t0,
+            );
+            assert!(
+                matches!(recovery, InternetRecovery::Terminal(End::Signal(_))),
+                "live origin pre-SDP failure reaches 3.1 instead of silent 2.2: {recovery:?}"
+            );
         }
 
         // Authenticated End::Wait (host online/slot) keeps its own message
@@ -8185,6 +8254,51 @@ mod tests {
         let status = watch.connection_status();
         assert_eq!(status.state, ConnectionState::Established);
         assert_eq!(status.diagnostic, None);
+    }
+
+    #[test]
+    fn lan_stays_connecting_until_first_frame_and_marks_checklist_progress() {
+        let ctx = ctx_1_4(false);
+        *ctx.phase.lock().unwrap() = Phase::Connecting("Abrindo conexão direta…".into());
+        let now = Instant::now();
+        note_connected(&ctx);
+        assert!(
+            matches!(*ctx.phase.lock().unwrap(), Phase::Connecting(_)),
+            "ICE/DTLS Connected must not enter the player or complete the video step"
+        );
+        assert!(ctx.dtls_connected.load(Relaxed), "secure stage marked");
+        assert!(
+            !ctx.attempt_first_frame.load(Relaxed),
+            "first-frame checklist step waits for a decoded frame"
+        );
+        let first = Nv12 {
+            w: 640,
+            h: 360,
+            stride: 640,
+            rows: 360,
+            data: vec![0; 8],
+            pool: None,
+        };
+        note_track_frame_delivered(
+            false,
+            &ctx.tracks[TrackKind::Screen.idx()].frame,
+            &ctx.phase,
+            &ctx.tracker,
+            &ctx.attempt_first_frame,
+            &ctx.connection,
+            first,
+            now + Duration::from_millis(50),
+        );
+        assert_eq!(
+            *ctx.phase.lock().unwrap(),
+            Phase::Live,
+            "the first decoded frame enters the player"
+        );
+        assert!(
+            ctx.attempt_first_frame.load(Relaxed),
+            "the video checklist step completes on the first decoded frame"
+        );
+        assert!(ctx.tracker.lock().unwrap().has_delivered());
     }
 
     #[test]
