@@ -169,17 +169,18 @@ fn legacy_audio_warning_state(seen: &mut bool, active_legacy: bool) -> bool {
 
 /// Applies the already-mutated audio rule to live sessions first. On any
 /// failure the pre-mutation snapshot is restored and every session already
-/// attempted is asked back to the previous mode, so UI and capture agree.
+/// attempted is asked back to its OWN previous mode (snapshotted before any
+/// reconfigure, so a Smart Game Share session never inherits the global rule).
+/// If restoring a session fails, force `AudioMode::Off` on it as fail-closed
+/// and include that failure in the error shown to the user.
 fn apply_audio_rule_transaction(
     cfg: &mut AppConfig,
     included: &mut Vec<String>,
     snapshot: AudioRuleSnapshot,
-    session_count: usize,
+    session_modes: Vec<AudioMode>,
     mut reconfigure: impl FnMut(usize, &AudioMode) -> Result<(), String>,
 ) -> Result<(), String> {
-    let previous_mode =
-        resolve_audio_choice(&snapshot.audio, &snapshot.audio_excluded_apps, app_audio)
-            .unwrap_or(AudioMode::Off);
+    let session_count = session_modes.len();
     if !matches!(cfg.audio, AudioChoice::Off) {
         cfg.audio = match cfg.audio_app_mode {
             AudioAppMode::Exclude => AudioChoice::Auto,
@@ -196,12 +197,42 @@ fn apply_audio_rule_transaction(
     for i in 0..session_count {
         if let Err(e) = reconfigure(i, &desired) {
             snapshot.restore(cfg, included);
-            for j in 0..=i {
-                if let Err(restore_err) = reconfigure(j, &previous_mode) {
-                    eprintln!("[audio] restauração da sessão {j} falhou: {restore_err}");
+            let mut rollback_errors = Vec::new();
+            for (j, previous) in session_modes.iter().enumerate().take(i + 1) {
+                if let Err(restore_err) = reconfigure(j, previous) {
+                    eprintln!(
+                        "[audio] restauração da sessão {j} para {} falhou: {restore_err}",
+                        previous.label()
+                    );
+                    match reconfigure(j, &AudioMode::Off) {
+                        Ok(()) => {
+                            eprintln!(
+                                "[audio] fallback fail-closed AudioMode::Off aplicado na sessão {j}"
+                            );
+                            rollback_errors.push(format!(
+                                "restauração da sessão {j} para {} falhou ({restore_err}); fallback AudioMode::Off aplicado",
+                                previous.label()
+                            ));
+                        }
+                        Err(off_err) => {
+                            eprintln!(
+                                "[audio] fallback fail-closed AudioMode::Off na sessão {j} falhou: {off_err}"
+                            );
+                            rollback_errors.push(format!(
+                                "restauração da sessão {j} para {} falhou ({restore_err}); fallback AudioMode::Off falhou ({off_err})",
+                                previous.label()
+                            ));
+                        }
+                    }
                 }
             }
-            return Err(e);
+            if rollback_errors.is_empty() {
+                return Err(e);
+            }
+            return Err(format!(
+                "{e}; rollback incompleto: {}",
+                rollback_errors.join("; ")
+            ));
         }
     }
     Ok(())
@@ -1504,12 +1535,15 @@ impl App {
 
     fn apply_audio_change(&mut self, snapshot: AudioRuleSnapshot) {
         let sessions = &mut self.sessions;
-        let session_count = sessions.len();
+        let session_modes = sessions
+            .iter()
+            .map(|session| session.audio_mode().clone())
+            .collect();
         let result = apply_audio_rule_transaction(
             &mut self.cfg,
             &mut self.audio_included_apps,
             snapshot,
-            session_count,
+            session_modes,
             |i, mode| {
                 sessions[i]
                     .reconfigure_audio(mode.clone())
@@ -2933,7 +2967,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_live_audio_reconfigure_rolls_back_snapshot_and_sessions() {
+    fn failed_live_audio_reconfigure_rolls_back_each_session_previous_mode() {
         use crate::audio::AudioMode;
         use crate::config::{AppConfig, AudioAppMode, AudioChoice};
 
@@ -2953,17 +2987,25 @@ mod tests {
         cfg.audio_excluded_apps = vec!["zoom".into()];
         included = vec!["game.exe".into()];
 
-        let previous = AudioMode::ExcludeApps(vec!["discord".into()]);
+        // Cada sessão tem seu próprio modo efetivo, divergente do modo global
+        // resolvido pela config anterior (ExcludeApps(["discord"])).
+        let game_only = AudioMode::Apps(vec![(42, "game.exe".into())]);
+        let other_mode = AudioMode::ExcludeApps(vec!["zoom".into()]);
         let mut calls = Vec::new();
-        let result =
-            super::apply_audio_rule_transaction(&mut cfg, &mut included, snapshot, 2, |i, mode| {
+        let result = super::apply_audio_rule_transaction(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            vec![game_only.clone(), other_mode.clone()],
+            |i, mode| {
                 calls.push((i, mode.clone()));
-                if i == 1 {
+                if i == 1 && mode == &AudioMode::Off {
                     Err("captura ocupada".into())
                 } else {
                     Ok(())
                 }
-            });
+            },
+        );
         assert_eq!(result, Err("captura ocupada".into()));
         assert_eq!(cfg.audio, AudioChoice::System, "rollback de cfg.audio");
         assert_eq!(
@@ -2986,14 +3028,18 @@ mod tests {
             vec![
                 (0, AudioMode::Off),
                 (1, AudioMode::Off),
-                (0, previous.clone()),
-                (1, previous.clone()),
+                (0, game_only),
+                (1, other_mode),
             ],
-            "sessões já tentadas voltam ao modo anterior"
+            "cada sessão volta ao seu próprio modo anterior, não ao global"
         );
+    }
 
-        // Falha ao restaurar uma sessão não impede restaurar as outras nem
-        // muda o erro original exibido para o usuário.
+    #[test]
+    fn failed_rollback_restore_falls_back_to_off_and_reports_error() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
         let mut cfg = AppConfig {
             audio: AudioChoice::System,
             audio_app_mode: AudioAppMode::Exclude,
@@ -3004,30 +3050,52 @@ mod tests {
         let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
         cfg.audio = AudioChoice::Auto;
         cfg.audio_excluded_apps = vec!["zoom".into()];
-        let mut restore_calls = Vec::new();
-        let result =
-            super::apply_audio_rule_transaction(&mut cfg, &mut included, snapshot, 2, |i, mode| {
-                restore_calls.push((i, mode.clone()));
-                if mode == &AudioMode::ExcludeApps(vec!["zoom".into()]) && i == 1 {
+        let desired = AudioMode::ExcludeApps(vec!["zoom".into()]);
+        let game_only = AudioMode::Apps(vec![(7, "game.exe".into())]);
+        let other_mode = AudioMode::System;
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_transaction(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            vec![game_only.clone(), other_mode.clone()],
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                if i == 1 && mode == &desired {
                     Err("falha desejada".into())
-                } else if mode == &previous && i == 0 {
+                } else if i == 0 && mode == &game_only {
                     Err("rollback falhou".into())
                 } else {
                     Ok(())
                 }
-            });
-        assert_eq!(result, Err("falha desejada".into()));
+            },
+        );
+        let err = result.expect_err("deve reportar a falha original com o rollback");
+        assert!(err.contains("falha desejada"), "erro original: {err}");
+        assert!(
+            err.contains("sessão 0"),
+            "sessão com restauração falha: {err}"
+        );
+        assert!(
+            err.contains("rollback falhou"),
+            "detalhe da restauração: {err}"
+        );
+        assert!(
+            err.contains("AudioMode::Off"),
+            "fallback fail-closed: {err}"
+        );
         assert_eq!(cfg.audio, AudioChoice::System);
         assert_eq!(cfg.audio_excluded_apps, vec!["discord".to_string()]);
         assert_eq!(
-            restore_calls,
+            calls,
             vec![
-                (0, AudioMode::ExcludeApps(vec!["zoom".into()])),
-                (1, AudioMode::ExcludeApps(vec!["zoom".into()])),
-                (0, previous.clone()),
-                (1, previous),
+                (0, desired.clone()),
+                (1, desired),
+                (0, game_only),
+                (0, AudioMode::Off),
+                (1, other_mode),
             ],
-            "tenta restaurar todas as sessões mesmo se uma restauração falhar"
+            "falha na restauração força Off fail-closed e ainda restaura as demais"
         );
     }
 

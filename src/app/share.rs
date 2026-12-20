@@ -335,7 +335,14 @@ impl App {
             &self.audio_included_apps,
             &self.active_audio_sessions,
         );
-        for (exe, label) in warnings {
+        let warning_labels: Vec<String> = warnings
+            .iter()
+            .map(|(exe, label)| {
+                let shared_group = warnings.iter().filter(|(_, other)| other == label).count() > 1;
+                audio_warning_display_label(label, exe, shared_group)
+            })
+            .collect();
+        for ((exe, _), label) in warnings.into_iter().zip(warning_labels) {
             ui.add_space(4.0);
             let mut exclude = false;
             egui::Frame::new()
@@ -1297,6 +1304,22 @@ impl App {
     }
 }
 
+/// Warning label for one active call app. When several executables of the
+/// same group are warned at once (e.g. Discord and DiscordPTB), include the
+/// executable basename so each "Excluir" button identifies its exact target.
+fn audio_warning_display_label(label: &str, exe: &str, shared_group: bool) -> String {
+    if !shared_group {
+        return label.to_string();
+    }
+    let exe = exe.trim();
+    let base = exe.rsplit(['/', '\\']).next().unwrap_or(exe).trim();
+    if base.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} ({base})")
+    }
+}
+
 fn audio_legacy_warning(ui: &mut egui::Ui) {
     egui::Frame::new()
         .fill(s2())
@@ -1658,6 +1681,60 @@ mod tests {
         ));
         assert!(app.audio_app_is_listed("Discord.exe"));
         assert!(!app.audio_app_is_listed("DiscordPTB.exe"));
+    }
+
+    #[test]
+    fn simultaneous_same_group_warnings_show_distinct_executables() {
+        let mut app = App::test_fixture();
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = vec!["zoom".into()];
+        app.active_audio_sessions =
+            vec![("Discord.exe".into(), 0.9), ("DiscordPTB.exe".into(), 0.7)];
+
+        let warnings = crate::app::audio_calls_to_warn(
+            AudioAppMode::Exclude,
+            &app.cfg.audio_excluded_apps,
+            &app.audio_included_apps,
+            &app.active_audio_sessions,
+        );
+        assert_eq!(
+            warnings.len(),
+            2,
+            "dois avisos do grupo Discord: {warnings:?}"
+        );
+        let texts = render_audio_picker(&mut app);
+        assert!(
+            texts
+                .iter()
+                .any(|t| { t == "O Discord (Discord.exe) vai aparecer na transmissão" }),
+            "rótulo com Discord.exe: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| { t == "O Discord (DiscordPTB.exe) vai aparecer na transmissão" }),
+            "rótulo com DiscordPTB.exe: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "O Discord vai aparecer na transmissão"),
+            "sem rótulo ambíguo: {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|t| *t == "Excluir").count(),
+            2,
+            "um botão Excluir por executável: {texts:?}"
+        );
+        assert_eq!(
+            super::audio_warning_display_label("Discord", r"C:\Apps\Discord.exe", true),
+            "Discord (Discord.exe)"
+        );
+        assert_eq!(
+            super::audio_warning_display_label("Discord", "Discord.exe", false),
+            "Discord"
+        );
     }
 
     #[test]
