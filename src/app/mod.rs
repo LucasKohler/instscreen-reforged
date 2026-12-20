@@ -326,14 +326,15 @@ fn audio_custom_rule_apps(
 }
 
 fn is_audio_app_process(n: &str) -> bool {
-    if is_instscreen(n) || n.trim().is_empty() || n.starts_with('[') {
-        return false;
-    }
+    let basic_ok = !is_instscreen(n) && !n.trim().is_empty() && !n.starts_with('[');
     #[cfg(windows)]
-    if !is_app_process(n) {
-        return false;
+    {
+        basic_ok && is_app_process(n)
     }
-    true
+    #[cfg(not(windows))]
+    {
+        basic_ok
+    }
 }
 
 fn audio_add_candidates(procs: &[(u32, u32, String)], playing: &[String]) -> Vec<String> {
