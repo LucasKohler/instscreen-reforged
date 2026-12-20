@@ -2354,6 +2354,20 @@ impl App {
         requested: &Source,
         stream: &crate::portal::PortalStream,
     ) -> Source {
+        self.source_returned_by_portal_with_hypr(
+            requested,
+            stream,
+            &crate::capture::cached_monitors(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn source_returned_by_portal_with_hypr(
+        &self,
+        requested: &Source,
+        stream: &crate::portal::PortalStream,
+        hypr_monitors: &[crate::capture::HyprMonitor],
+    ) -> Source {
         use crate::portal::PortalKind;
         let kind = stream.kind.unwrap_or(match requested {
             Source::Window { .. } => PortalKind::Window,
@@ -2377,6 +2391,17 @@ impl App {
             })
         {
             return source.clone();
+        }
+        if let Some(monitor) =
+            crate::capture::match_monitor(stream.position, stream.size, hypr_monitors)
+        {
+            let actual_key = crate::capture::monitor_key(&monitor.name);
+            if let Some(source) = self.monitors.iter().find(|source| match source {
+                Source::Monitor { name, .. } => crate::capture::monitor_key(name) == actual_key,
+                _ => false,
+            }) {
+                return source.clone();
+            }
         }
         if let Some((sw, sh)) = stream.size {
             let matches_size = |source: &Source| match source {
@@ -4673,6 +4698,98 @@ mod tests {
         assert_eq!(app.tela(), Tela::Config);
         app.voltar();
         assert_eq!(app.tela(), Tela::Aguardando);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn portal_stream_with(
+        position: Option<(i32, i32)>,
+        size: Option<(u32, u32)>,
+        restore_token: Option<&str>,
+    ) -> crate::portal::PortalStream {
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        crate::portal::PortalStream {
+            session_id: u64::MAX,
+            fd,
+            node_id: 0,
+            size,
+            position,
+            kind: Some(crate::portal::PortalKind::Monitor),
+            restore_token: restore_token.map(str::to_string),
+            closed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hypr_monitor(id: i64, name: &str, x: i32, y: i32) -> crate::capture::HyprMonitor {
+        crate::capture::HyprMonitor {
+            id,
+            name: name.into(),
+            description: String::new(),
+            width: 1920,
+            height: 1080,
+            x,
+            y,
+            scale: 1.0,
+            focused: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r2_area1_portal_returned_monitor_disambiguates_identical_monitors_by_position() {
+        use super::App;
+        use crate::capture::Source;
+
+        let mut app = App::test_fixture();
+        let dp1 = Source::Monitor {
+            index: 0,
+            name: "DP-1".into(),
+            w: 1920,
+            h: 1080,
+        };
+        let dp2 = Source::Monitor {
+            index: 1,
+            name: "DP-2".into(),
+            w: 1920,
+            h: 1080,
+        };
+        app.monitors = vec![dp1.clone(), dp2.clone()];
+        let hypr = [
+            hypr_monitor(0, "DP-1", 0, 0),
+            hypr_monitor(1, "DP-2", 1920, 0),
+        ];
+        let stream = portal_stream_with(Some((1920, 0)), Some((1920, 1080)), None);
+        let actual = app.source_returned_by_portal_with_hypr(&dp1, &stream, &hypr);
+        assert_eq!(actual, dp2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r2_area1_portal_returned_monitor_disambiguates_by_position_without_size() {
+        use super::App;
+        use crate::capture::Source;
+
+        let mut app = App::test_fixture();
+        let dp1 = Source::Monitor {
+            index: 0,
+            name: "DP-1".into(),
+            w: 1920,
+            h: 1080,
+        };
+        let dp2 = Source::Monitor {
+            index: 1,
+            name: "DP-2".into(),
+            w: 1920,
+            h: 1080,
+        };
+        app.monitors = vec![dp1.clone(), dp2.clone()];
+        let hypr = [
+            hypr_monitor(0, "DP-1", 0, 0),
+            hypr_monitor(1, "DP-2", 1920, 0),
+        ];
+        let stream = portal_stream_with(Some((1920, 0)), None, None);
+        let actual = app.source_returned_by_portal_with_hypr(&dp1, &stream, &hypr);
+        assert_eq!(actual, dp2);
     }
 
     #[cfg(target_os = "linux")]
