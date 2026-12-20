@@ -52,6 +52,37 @@ impl AudioMode {
     }
 }
 
+/// Default list of call apps excluded from broadcast audio (case-insensitive names).
+#[allow(dead_code)]
+pub fn default_call_apps() -> Vec<String> {
+    Vec::new()
+}
+
+/// Normalizes an executable name for case-insensitive comparison (stub for task 1.1).
+#[allow(dead_code)]
+pub fn normalize_exe_name(_name: &str) -> String {
+    String::new()
+}
+
+/// Whether two executable names refer to the same app (stub for task 1.1).
+#[allow(dead_code)]
+pub fn exe_matches(_a: &str, _b: &str) -> bool {
+    false
+}
+
+/// Resolves which active audio-session PIDs the per-app rule includes (stub for task 1.1).
+#[allow(dead_code)]
+pub fn resolve_included_pids(
+    _ps: &[(u32, u32, String)],
+    _birth: impl Fn(u32) -> Option<u64>,
+    _own_pid: u32,
+    _exclude_mode: bool,
+    _app_names: &[String],
+    _session_pids: &[u32],
+) -> Vec<u32> {
+    Vec::new()
+}
+
 pub(crate) const RATE: u32 = 48_000;
 
 #[cfg(any(windows, test))] // only the Windows backend (and tests) use this on this OS
@@ -150,5 +181,201 @@ pub fn set_devices(out: &str) {
     if *o != out {
         *o = out.to_string();
         OUT_GEN.fetch_add(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(pid: u32, parent: u32, exe: &str) -> (u32, u32, String) {
+        (pid, parent, exe.to_string())
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn default_call_apps_covers_call_clients_and_variants() {
+        let apps = default_call_apps();
+        assert!(!apps.is_empty(), "default call app list must not be empty");
+        let normalized: Vec<String> = apps
+            .iter()
+            .map(|n| {
+                let base = n.rsplit(['/', '\\']).next().unwrap_or(n).trim();
+                let lower = base.to_lowercase();
+                lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+            })
+            .collect();
+        for expected in [
+            "discord",
+            "discordptb",
+            "discordcanary",
+            "vesktop",
+            "equibop",
+            "legcord",
+            "teamspeak",
+            "mumble",
+            "zoom",
+            "teams",
+            "slack",
+            "whatsapp",
+            "telegram",
+            "skype",
+            "guilded",
+        ] {
+            assert!(
+                normalized.iter().any(|n| n == expected),
+                "default_call_apps must include {expected}: {apps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exe_matches_ignores_case_paths_and_exe_suffix() {
+        assert!(exe_matches("DISCORD.EXE", "discord"));
+        assert!(exe_matches("discord", "DISCORD.EXE"));
+        assert!(exe_matches("C:\\Apps\\DiscordPTB.exe", "discordptb"));
+        assert!(exe_matches("/usr/bin/Vesktop", "vesktop"));
+        assert!(!exe_matches("DiscordPTB", "Discord"));
+        assert!(!exe_matches("", "discord"));
+        assert!(!exe_matches("discord", ""));
+        assert_eq!(normalize_exe_name("C:\\Apps\\DiscordPTB.exe"), "discordptb");
+        assert_eq!(normalize_exe_name("/usr/bin/Vesktop"), "vesktop");
+        assert_eq!(normalize_exe_name("Teams.EXE"), "teams");
+    }
+
+    #[test]
+    fn exclude_mode_keeps_game_and_excludes_call_apps_and_children() {
+        let ps = vec![
+            proc(10, 0, "game.exe"),
+            proc(20, 0, "DiscordPTB.exe"),
+            proc(21, 20, "Discord Helper.exe"),
+            proc(30, 0, "Zoom.exe"),
+        ];
+        let birth = |pid: u32| -> Option<u64> {
+            match pid {
+                10 => Some(100),
+                20 => Some(100),
+                21 => Some(200),
+                30 => Some(100),
+                _ => None,
+            }
+        };
+        let app_names = names(&["discordptb", "Zoom"]);
+        let session_pids = [10, 20, 21, 30];
+        let included = resolve_included_pids(&ps, birth, 999, true, &app_names, &session_pids);
+        assert!(
+            included.contains(&10),
+            "jogo deve ser incluído: {included:?}"
+        );
+        for excluded in [20, 21, 30] {
+            assert!(
+                !included.contains(&excluded),
+                "app de chamada/processo filho {excluded} não pode entrar: {included:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adopted_process_is_not_excluded_as_child_of_excluded_app() {
+        let ps = vec![proc(40, 0, "DiscordPTB.exe"), proc(41, 40, "game.exe")];
+        let birth = |pid: u32| -> Option<u64> {
+            match pid {
+                40 => Some(500),
+                41 => Some(100),
+                _ => None,
+            }
+        };
+        let app_names = names(&["DiscordPTB"]);
+        let session_pids = [40, 41];
+        let included = resolve_included_pids(&ps, birth, 999, true, &app_names, &session_pids);
+        assert!(
+            included.contains(&41),
+            "processo adotado (nascido antes do pai registrado) não pode ser excluído: {included:?}"
+        );
+        assert!(!included.contains(&40), "DiscordPTB excluído: {included:?}");
+    }
+
+    #[test]
+    fn own_pid_and_direct_children_are_never_included() {
+        let ps = vec![
+            proc(500, 0, "instscreen.exe"),
+            proc(501, 500, "instscreen.exe"),
+            proc(600, 0, "game.exe"),
+        ];
+        let birth = |pid: u32| -> Option<u64> {
+            match pid {
+                500 => Some(100),
+                501 => Some(200),
+                600 => Some(100),
+                _ => None,
+            }
+        };
+        let session_pids = [500, 501, 600];
+
+        let excluded_mode = resolve_included_pids(&ps, birth, 500, true, &[], &session_pids);
+        assert!(
+            excluded_mode.contains(&600),
+            "outro app deve entrar em modo Exclude: {excluded_mode:?}"
+        );
+        for own in [500, 501] {
+            assert!(
+                !excluded_mode.contains(&own),
+                "próprio app/filho direto nunca entram (Exclude): {excluded_mode:?}"
+            );
+        }
+
+        let own_names = names(&["instscreen", "game.exe"]);
+        let include_mode = resolve_included_pids(&ps, birth, 500, false, &own_names, &session_pids);
+        assert!(
+            include_mode.contains(&600),
+            "app listado deve entrar em modo Include: {include_mode:?}"
+        );
+        for own in [500, 501] {
+            assert!(
+                !include_mode.contains(&own),
+                "próprio app/filho direto nunca entram mesmo se listados (Include): {include_mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn include_mode_keeps_listed_apps_and_non_adopted_children_only() {
+        let ps = vec![
+            proc(500, 0, "instscreen.exe"),
+            proc(600, 0, "game.exe"),
+            proc(601, 600, "game_helper.exe"),
+            proc(602, 600, "old_child.exe"),
+            proc(700, 0, "spotify.exe"),
+            proc(701, 700, "spotify_helper.exe"),
+        ];
+        let birth = |pid: u32| -> Option<u64> {
+            match pid {
+                500 => Some(100),
+                600 => Some(500),
+                601 => Some(700),
+                602 => Some(100),
+                700 => Some(500),
+                701 => Some(700),
+                _ => None,
+            }
+        };
+        let app_names = names(&["GAME.EXE"]);
+        let session_pids = [500, 600, 601, 602, 700, 701];
+        let included = resolve_included_pids(&ps, birth, 500, false, &app_names, &session_pids);
+        for expected in [600, 601] {
+            assert!(
+                included.contains(&expected),
+                "app listado e filho não adotado {expected} devem entrar: {included:?}"
+            );
+        }
+        for excluded in [500, 602, 700, 701] {
+            assert!(
+                !included.contains(&excluded),
+                "não listado/adotado/próprio {excluded} não pode entrar: {included:?}"
+            );
+        }
     }
 }

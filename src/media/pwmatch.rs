@@ -561,4 +561,58 @@ mod tests {
             prop_assert_eq!(lower, sorted);
         }
     }
+
+    #[test]
+    fn exclude_multiple_call_apps_and_linux_variants() {
+        let mut names = crate::media::audio::default_call_apps();
+        names.extend(["Zoom.exe".to_string(), "teams".to_string()]);
+        let sel = Selector::Exclude {
+            names,
+            pids: vec![],
+            discord: false,
+        };
+        for blocked in [
+            props("DISCORD.EXE", "", "", None),
+            props("DiscordPTB", "Discord PTB", "", None),
+            props("C:\\Apps\\vesktop.exe", "", "", Some(3)),
+            props("Equibop", "", "", None),
+            props("legcord.EXE", "", "", None),
+            props("zoom", "Zoom", "", None),
+            props("TEAMS.EXE", "", "", None),
+        ] {
+            assert!(!node_matches(&blocked, &sel, 7), "{blocked:?}");
+        }
+        let game = props("game.exe", "Game", "", Some(99));
+        assert!(node_matches(&game, &sel, 7));
+    }
+
+    #[test]
+    fn own_pid_never_matches_exclude_or_include_selector() {
+        let me = props("instscreen.exe", "instScreen", "", Some(4242));
+        for sel in [
+            Selector::Exclude {
+                names: vec![],
+                pids: vec![],
+                discord: false,
+            },
+            Selector::Exclude {
+                names: vec!["instscreen".to_string()],
+                pids: vec![4242],
+                discord: true,
+            },
+            Selector::Include {
+                names: vec!["instscreen".to_string()],
+                pids: vec![4242],
+            },
+            Selector::Include {
+                names: vec!["INSTSCREEN.EXE".to_string()],
+                pids: vec![],
+            },
+        ] {
+            assert!(
+                !node_matches(&me, &sel, 4242),
+                "own_pid never matches: {sel:?}"
+            );
+        }
+    }
 }
