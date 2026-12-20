@@ -279,12 +279,31 @@ fn name_matches(p: &NodeProps, wanted: &str) -> bool {
         .is_some_and(|last| !last.is_empty() && normalize_name(last) == w)
 }
 
-/// Generic Chromium/Electron binaries do not identify a specific client; a real binary or a
-/// portal application id does.
+const GENERIC_BROWSER_TOKENS: [&str; 8] = [
+    "chrome", "chromium", "firefox", "brave", "msedge", "edge", "opera", "vivaldi",
+];
+
+/// Browser/Electron binaries can host a web call (`WEBRTC VoiceEngine`) without identifying the
+/// call app itself.
+fn is_generic_browser_binary(binary: &str) -> bool {
+    let b = normalize_name(binary);
+    b.is_empty()
+        || b == "electron"
+        || b.split(['-', '_', '.', ' '])
+            .any(|part| GENERIC_BROWSER_TOKENS.contains(&part))
+}
+
+fn is_generic_browser_portal(portal: &str) -> bool {
+    let lower = portal.trim().to_lowercase();
+    lower.is_empty() || GENERIC_BROWSER_TOKENS.iter().any(|t| lower.contains(t))
+}
+
+/// Generic browser/Electron identities do not identify a specific client; a real app binary or
+/// a non-browser portal application id does.
 fn has_explicit_client_identity(p: &NodeProps) -> bool {
-    let binary = normalize_name(&p.binary);
-    let explicit_binary = !binary.is_empty() && binary != "electron" && binary != "chromium";
-    explicit_binary || !p.portal_app_id.trim().is_empty()
+    let explicit_binary = !is_generic_browser_binary(&p.binary);
+    let explicit_portal = !is_generic_browser_portal(&p.portal_app_id);
+    explicit_binary || explicit_portal
 }
 
 /// Should this app stream be linked into the capture? Our own process tree never is, in any
@@ -1017,6 +1036,66 @@ mod tests {
                 "generic WEBRTC VoiceEngine stream must be blocked: {generic:?}"
             );
         }
+    }
+
+    #[test]
+    fn exclude_discord_blocks_generic_voice_with_browser_client_binary() {
+        let discord_sel =
+            Selector::from_mode(&AudioMode::ExcludeApps(vec!["Discord".into()])).unwrap();
+        for binary in [
+            "chrome",
+            "/usr/bin/google-chrome",
+            "chromium",
+            "firefox",
+            "brave-browser",
+            "msedge",
+        ] {
+            let mut voice = props("", "WEBRTC VoiceEngine", "", Some(5));
+            let client = ClientProps {
+                binary: binary.into(),
+                app_name: "Browser".into(),
+                portal_app_id: String::new(),
+                pid: Some(5),
+            };
+            merge_client_props(&mut voice, Some(&client));
+            assert!(
+                !node_matches(&voice, &discord_sel, 7),
+                "generic WEBRTC VoiceEngine inheriting {binary} from its Client must stay excluded: {voice:?}"
+            );
+        }
+
+        let system_except = Selector::from_mode(&AudioMode::SystemExcept {
+            pid: 5,
+            name: "Discord".into(),
+        })
+        .unwrap();
+        let mut voice = props("", "WEBRTC VoiceEngine", "", Some(5));
+        let chrome = ClientProps {
+            binary: "chrome".into(),
+            app_name: "Chrome".into(),
+            portal_app_id: String::new(),
+            pid: Some(5),
+        };
+        merge_client_props(&mut voice, Some(&chrome));
+        assert!(!node_matches(&voice, &system_except, 7));
+
+        // Preserve explicit stable Discord identity when only Vesktop is excluded.
+        let vesktop_sel =
+            Selector::from_mode(&AudioMode::ExcludeApps(vec!["vesktop".into()])).unwrap();
+        let mut stable = props("", "WEBRTC VoiceEngine", "", Some(4));
+        merge_client_props(
+            &mut stable,
+            Some(&ClientProps {
+                binary: "Discord".into(),
+                app_name: "Discord".into(),
+                portal_app_id: String::new(),
+                pid: Some(4),
+            }),
+        );
+        assert!(
+            node_matches(&stable, &vesktop_sel, 7),
+            "explicit Discord identity must not be blocked by excluding Vesktop"
+        );
     }
 
     #[test]

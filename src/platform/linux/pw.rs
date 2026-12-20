@@ -47,7 +47,10 @@ use spa::utils::dict::DictRef;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU8, AtomicU32, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed},
+};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread::JoinHandle;
@@ -216,6 +219,7 @@ where
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NodeInfo {
     pub id: u32,
+    pub serial: Option<u64>,
     pub class: String,
     pub name: String,
     pub description: String,
@@ -261,6 +265,7 @@ pub(crate) fn parse_global(g: &GlobalObject<&DictRef>) -> Option<Global> {
     match g.type_ {
         ObjectType::Node => Some(Global::Node(NodeInfo {
             id: g.id,
+            serial: props.get("object.serial").and_then(|s| s.parse().ok()),
             class: get(props, "media.class"),
             name: get(props, "node.name"),
             description: get(props, "node.description"),
@@ -470,7 +475,56 @@ struct CapCtx {
     dropped: Arc<AtomicU64>,
 }
 
-type SelectorMsg = (Option<Selector>, SyncSender<Result<()>>);
+const SELECTOR_PENDING: u8 = 0;
+const SELECTOR_APPLIED: u8 = 1;
+const SELECTOR_CANCELLED: u8 = 2;
+
+struct SelectorMsg {
+    selector: Option<Selector>,
+    state: Arc<AtomicU8>,
+    done: SyncSender<Result<()>>,
+}
+
+/// Loop side: claim a pending command before applying it; a command cancelled by the caller
+/// after its timeout is ignored.
+fn apply_selector_command(
+    state: &AtomicU8,
+    selector: Option<Selector>,
+    apply: impl FnOnce(Option<Selector>) -> Result<()>,
+) -> Option<Result<()>> {
+    if state
+        .compare_exchange(SELECTOR_PENDING, SELECTOR_APPLIED, AcqRel, Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    Some(apply(selector))
+}
+
+/// Caller side: waits for the loop; on timeout attempts to cancel a still-pending command, or
+/// waits for the real result if the loop already claimed it.
+fn await_selector_result(
+    done_rx: &Receiver<Result<()>>,
+    state: &AtomicU8,
+    timeout: Duration,
+) -> Result<()> {
+    match done_rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            if state
+                .compare_exchange(SELECTOR_PENDING, SELECTOR_CANCELLED, AcqRel, Acquire)
+                .is_ok()
+            {
+                bail!("o PipeWire não respondeu a tempo")
+            }
+            match done_rx.recv() {
+                Ok(result) => result,
+                Err(_) => bail!("captura PipeWire encerrada"),
+            }
+        }
+        Err(RecvTimeoutError::Disconnected) => bail!("captura PipeWire encerrada"),
+    }
+}
 
 /// Thread-safe sender for live selector changes on a capture loop.
 #[derive(Clone)]
@@ -487,13 +541,14 @@ impl SelectorHandle {
             .lock()
             .map_err(|_| anyhow!("canal do seletor encerrado"))?;
         let (done_tx, done_rx) = sync_channel::<Result<()>>(1);
-        tx.send((selector, done_tx))
-            .map_err(|_| anyhow!("captura PipeWire encerrada"))?;
-        match done_rx.recv_timeout(SELECTOR_TIMEOUT) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => bail!("o PipeWire não respondeu a tempo"),
-            Err(RecvTimeoutError::Disconnected) => bail!("captura PipeWire encerrada"),
-        }
+        let state = Arc::new(AtomicU8::new(SELECTOR_PENDING));
+        tx.send(SelectorMsg {
+            selector,
+            state: state.clone(),
+            done: done_tx,
+        })
+        .map_err(|_| anyhow!("captura PipeWire encerrada"))?;
+        await_selector_result(&done_rx, &state, SELECTOR_TIMEOUT)
     }
 }
 
@@ -627,15 +682,24 @@ pub(crate) fn start_capture(spec: CaptureSpec) -> Result<CaptureTap> {
             None => None,
         };
         let state = _links.as_ref().map(LinkManager::handle);
-        let _sel_cmd = sel_rx.attach(mainloop.loop_(), move |(selector, done)| {
-            let result = match &state {
-                Some(state) => {
-                    state.borrow_mut().set_selector(selector);
-                    Ok(())
-                }
-                None => Err(anyhow!("captura sem gerenciador de seleção")),
+        let _sel_cmd = sel_rx.attach(mainloop.loop_(), move |msg: SelectorMsg| {
+            let SelectorMsg {
+                selector,
+                state: cmd_state,
+                done,
+            } = msg;
+            let Some(outcome) =
+                apply_selector_command(&cmd_state, selector, |selector| match &state {
+                    Some(state) => {
+                        state.borrow_mut().set_selector(selector);
+                        Ok(())
+                    }
+                    None => Err(anyhow!("captura sem gerenciador de seleção")),
+                })
+            else {
+                return;
             };
-            let _ = done.send(result);
+            let _ = done.send(outcome);
         });
         runner.run();
         Ok(())
@@ -926,13 +990,64 @@ impl LinkManager {
 // Per-app peak meter: short background sampling windows, manual links, cached readout
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PeakIdentity {
+    Serial(u64),
+    Props {
+        name: String,
+        description: String,
+        app_name: String,
+        binary: String,
+        portal_app_id: String,
+        pid: Option<u32>,
+    },
+}
+
+/// Composite cache key: the global node id alone can be reused by a new stream.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PeakKey {
+    id: u32,
+    identity: PeakIdentity,
+}
+
+fn peak_key(node: &NodeInfo) -> PeakKey {
+    let identity = match node.serial {
+        Some(serial) => PeakIdentity::Serial(serial),
+        None => PeakIdentity::Props {
+            name: node.name.clone(),
+            description: node.description.clone(),
+            app_name: node.props.app_name.clone(),
+            binary: node.props.binary.clone(),
+            portal_app_id: node.props.portal_app_id.clone(),
+            pid: node.props.pid,
+        },
+    };
+    PeakKey {
+        id: node.id,
+        identity,
+    }
+}
+
+/// Maps cached peaks to current snapshot node ids only when the composite identity matches.
+fn peaks_for_snapshot(peaks: &HashMap<PeakKey, f32>, snap: &Snapshot) -> HashMap<u32, f32> {
+    let mut out = HashMap::new();
+    for node in snap.nodes.iter().filter(|n| n.class == CLASS_APP_OUT) {
+        if let Some(peak) = peaks.get(&peak_key(node)) {
+            out.insert(node.id, *peak);
+        }
+    }
+    out
+}
+
 struct PeakTarget {
     node: u32,
+    key: PeakKey,
     outputs: Vec<(u32, Chan)>,
 }
 
 struct PeakEntry {
     target: u32,
+    key: PeakKey,
     stream_name: String,
     outputs: Vec<(u32, Chan)>,
     peak: Rc<Cell<f32>>,
@@ -1114,24 +1229,68 @@ fn meter_process(stream: &Stream, ctx: &mut PeakCtx) {
 }
 
 static METER_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Extra time after the sampling window for the meter loop thread to finish cleanly.
+const METER_EXIT_GRACE: Duration = Duration::from_secs(1);
 
-fn sample_peaks_sync(targets: Vec<PeakTarget>, window: Duration) -> HashMap<u32, f32> {
+/// Arms the sampling timer; on failure quits the loop immediately and reports the error so the
+/// meter thread cannot wait forever for a timer that will never fire.
+fn arm_meter_timer<E: std::fmt::Display>(
+    window: Duration,
+    update: impl FnOnce(Option<Duration>, Option<Duration>) -> std::result::Result<(), E>,
+    quit: impl FnOnce(),
+) -> Result<()> {
+    if let Err(e) = update(Some(window), None) {
+        quit();
+        return Err(anyhow!("armar o temporizador de medição: {e}"));
+    }
+    Ok(())
+}
+
+/// Waits for the meter loop thread up to `timeout`; past the deadline asks it to quit and
+/// detaches instead of blocking the meter forever on a wedged PipeWire loop.
+fn wait_for_meter_exit(
+    thread: JoinHandle<()>,
+    quit: pw::channel::Sender<Cmd>,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if thread.is_finished() {
+            let _ = thread.join();
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = quit.send(Cmd::Quit);
+            return false;
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(5)),
+        );
+    }
+}
+
+fn sample_peaks_sync(targets: Vec<PeakTarget>, window: Duration) -> HashMap<PeakKey, f32> {
     if targets.is_empty() {
         return HashMap::new();
     }
-    let peaks_out: Arc<Mutex<HashMap<u32, f32>>> = Arc::new(Mutex::new(HashMap::new()));
+    let peaks_out: Arc<Mutex<HashMap<PeakKey, f32>>> = Arc::new(Mutex::new(HashMap::new()));
     let result_sink = peaks_out.clone();
     let spawned = spawn_raw("instscreen-meter", move |mainloop, core, runner| {
         let seq = METER_SEQ.fetch_add(1, Relaxed);
         let mut entries = Vec::with_capacity(targets.len());
         let mut specs: Vec<(String, Rc<Cell<f32>>)> = Vec::with_capacity(targets.len());
         for (idx, target) in targets.into_iter().enumerate() {
+            let PeakTarget { node, key, outputs } = target;
             let stream_name = format!("instscreen-meter-{seq}-{idx}");
             let peak = Rc::new(Cell::new(0.0f32));
             entries.push(PeakEntry {
-                target: target.node,
+                target: node,
+                key,
                 stream_name: stream_name.clone(),
-                outputs: target.outputs,
+                outputs,
                 peak: peak.clone(),
                 node: None,
                 inputs: Vec::new(),
@@ -1181,7 +1340,12 @@ fn sample_peaks_sync(targets: Vec<PeakTarget>, window: Duration) -> HashMap<u32,
 
         let ml = mainloop.clone();
         let timer = mainloop.loop_().add_timer(move |_| ml.quit());
-        let _ = timer.update_timer(Some(window), None);
+        let quit_on_fail = mainloop.clone();
+        arm_meter_timer(
+            window,
+            |timeout, interval| timer.update_timer(timeout, interval).into_result(),
+            || quit_on_fail.quit(),
+        )?;
 
         runner.run();
 
@@ -1189,15 +1353,16 @@ fn sample_peaks_sync(targets: Vec<PeakTarget>, window: Duration) -> HashMap<u32,
             let entries = state.borrow();
             out.clear();
             for entry in &entries.entries {
-                out.insert(entry.target, entry.peak.get().clamp(0.0, 1.0));
+                out.insert(entry.key.clone(), entry.peak.get().clamp(0.0, 1.0));
             }
         }
         Ok(())
     });
     match spawned {
         Ok((thread, quit)) => {
-            let _ = thread.join();
-            drop(quit);
+            if !wait_for_meter_exit(thread, quit, window.saturating_add(METER_EXIT_GRACE)) {
+                return HashMap::new();
+            }
             peaks_out
                 .lock()
                 .map(|peaks| peaks.clone())
@@ -1209,15 +1374,49 @@ fn sample_peaks_sync(targets: Vec<PeakTarget>, window: Duration) -> HashMap<u32,
 
 #[derive(Default)]
 struct PeakCache {
-    peaks: HashMap<u32, f32>,
+    peaks: HashMap<PeakKey, f32>,
     in_flight: bool,
     last_start: Option<Instant>,
 }
 
 static PEAK_CACHE: OnceLock<Mutex<PeakCache>> = OnceLock::new();
 
-/// Peaks measured during the last background window, keyed by app node id. Never blocks the
-/// caller: stale values are returned while at most one short sampling loop is in flight.
+/// Clears `in_flight` when the background measurement ends, fails, or panics.
+struct InFlightGuard<'a> {
+    cache: &'a Mutex<PeakCache>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.in_flight = false;
+    }
+}
+
+/// Runs one sampling window while `in_flight` is set, stores its peaks, and always clears the
+/// flag on exit (including failure or panic).
+fn measure_and_store<F>(
+    cache: &Mutex<PeakCache>,
+    targets: Vec<PeakTarget>,
+    window: Duration,
+    sample: F,
+) where
+    F: FnOnce(Vec<PeakTarget>, Duration) -> HashMap<PeakKey, f32>,
+{
+    let _guard = InFlightGuard { cache };
+    let peaks = sample(targets, window);
+    let mut state = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.peaks = peaks;
+}
+
+/// Peaks measured during the last background window, keyed by app node id and stream identity.
+/// Never blocks the caller: stale values are returned while at most one short sampling loop is
+/// in flight.
 pub(crate) fn cached_audio_peaks(snap: &Snapshot) -> HashMap<u32, f32> {
     let mut targets = Vec::new();
     for node in snap.nodes.iter().filter(|n| n.class == CLASS_APP_OUT) {
@@ -1230,6 +1429,7 @@ pub(crate) fn cached_audio_peaks(snap: &Snapshot) -> HashMap<u32, f32> {
         if !outputs.is_empty() {
             targets.push(PeakTarget {
                 node: node.id,
+                key: peak_key(node),
                 outputs,
             });
         }
@@ -1238,7 +1438,7 @@ pub(crate) fn cached_audio_peaks(snap: &Snapshot) -> HashMap<u32, f32> {
     let Ok(mut cache) = mutex.lock() else {
         return HashMap::new();
     };
-    let out = cache.peaks.clone();
+    let out = peaks_for_snapshot(&cache.peaks, snap);
     let now = Instant::now();
     let due = cache
         .last_start
@@ -1250,17 +1450,12 @@ pub(crate) fn cached_audio_peaks(snap: &Snapshot) -> HashMap<u32, f32> {
         let spawned = std::thread::Builder::new()
             .name("instscreen-meter".into())
             .spawn(move || {
-                let peaks = sample_peaks_sync(targets, PEAK_WINDOW);
-                if let Some(mutex) = PEAK_CACHE.get()
-                    && let Ok(mut cache) = mutex.lock()
-                {
-                    cache.peaks = peaks;
-                    cache.in_flight = false;
-                }
+                measure_and_store(mutex, targets, PEAK_WINDOW, sample_peaks_sync);
             });
-        if spawned.is_err()
-            && let Ok(mut cache) = mutex.lock()
-        {
+        if spawned.is_err() {
+            let mut cache = mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             cache.in_flight = false;
         }
     }
@@ -1309,6 +1504,175 @@ mod tests {
         assert!(Pod::from_bytes(&format_pod(&positions(1)).unwrap()).is_some());
         assert!(Pod::from_bytes(&format_pod(&positions(2)).unwrap()).is_some());
         assert!(format_pod(&[]).is_err());
+    }
+
+    #[test]
+    fn timed_out_selector_command_is_cancelled_and_ignored_by_loop() {
+        let (done_tx, done_rx) = sync_channel::<Result<()>>(1);
+        let state = AtomicU8::new(SELECTOR_PENDING);
+        let result = await_selector_result(&done_rx, &state, Duration::from_millis(5));
+        assert!(result.is_err(), "caller must see the timeout");
+        assert!(
+            result.unwrap_err().to_string().contains("não respondeu"),
+            "timeout error must explain the PipeWire timeout"
+        );
+        let applied = AtomicU8::new(0);
+        let outcome = apply_selector_command(&state, None, |selector| {
+            assert!(selector.is_none());
+            applied.store(1, Relaxed);
+            Ok(())
+        });
+        assert!(
+            outcome.is_none(),
+            "the loop must discard a command cancelled after the timeout"
+        );
+        assert_eq!(
+            applied.load(Relaxed),
+            0,
+            "the cancelled selector must never be applied"
+        );
+    }
+
+    #[test]
+    fn selector_timeout_returns_real_result_when_loop_already_claimed() {
+        let (done_tx, done_rx) = sync_channel::<Result<()>>(1);
+        let state = Arc::new(AtomicU8::new(SELECTOR_PENDING));
+        let (claimed_tx, claimed_rx) = sync_channel::<()>(1);
+        let loop_state = state.clone();
+        let loop_thread = std::thread::spawn(move || {
+            assert!(
+                loop_state
+                    .compare_exchange(SELECTOR_PENDING, SELECTOR_APPLIED, AcqRel, Acquire)
+                    .is_ok()
+            );
+            let _ = claimed_tx.send(());
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = done_tx.send(Ok(()));
+        });
+        claimed_rx.recv().expect("loop claimed the command");
+        let started = Instant::now();
+        let result = await_selector_result(&done_rx, &state, Duration::from_millis(10));
+        assert!(
+            result.is_ok(),
+            "caller must receive the real result once the loop claimed the command"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(30),
+            "caller must wait for the real result instead of returning a false timeout"
+        );
+        loop_thread.join().unwrap();
+    }
+
+    #[test]
+    fn timer_arm_failure_quits_loop_and_clears_in_flight() {
+        let cache = Mutex::new(PeakCache {
+            in_flight: true,
+            ..PeakCache::default()
+        });
+        let mut quit_called = false;
+        measure_and_store(&cache, Vec::new(), PEAK_WINDOW, |_targets, window| {
+            let result = arm_meter_timer(
+                window,
+                |_timeout, _interval| -> std::result::Result<(), &str> { Err("timer não armou") },
+                || quit_called = true,
+            );
+            assert!(result.is_err(), "timer arming failure must be reported");
+            HashMap::new()
+        });
+        assert!(quit_called, "timer arming failure must quit the main loop");
+        assert!(
+            !cache.lock().unwrap().in_flight,
+            "in_flight must be cleared after the failed meter run"
+        );
+    }
+
+    #[test]
+    fn meter_panic_still_clears_in_flight() {
+        let cache = Mutex::new(PeakCache {
+            in_flight: true,
+            ..PeakCache::default()
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            measure_and_store(&cache, Vec::new(), PEAK_WINDOW, |_, _| {
+                panic!("falha simulada na medição")
+            });
+        }));
+        assert!(result.is_err(), "simulated panic must unwind");
+        assert!(
+            !cache.lock().unwrap().in_flight,
+            "in_flight must be cleared by the guard even on panic"
+        );
+    }
+
+    fn app_node(id: u32, serial: Option<u64>, app: &str, name: &str) -> NodeInfo {
+        NodeInfo {
+            id,
+            serial,
+            class: CLASS_APP_OUT.into(),
+            name: name.into(),
+            props: NodeProps {
+                app_name: app.into(),
+                node_name: name.into(),
+                ..NodeProps::default()
+            },
+            ..NodeInfo::default()
+        }
+    }
+
+    #[test]
+    fn peak_cache_does_not_reuse_peak_for_reused_id_with_new_serial() {
+        let old = app_node(42, Some(1), "Firefox", "firefox-stream");
+        let peaks = HashMap::from([(peak_key(&old), 0.85)]);
+        let old_snap = Snapshot {
+            nodes: vec![old],
+            ports: Vec::new(),
+        };
+        assert_eq!(
+            peaks_for_snapshot(&peaks, &old_snap).get(&42).copied(),
+            Some(0.85)
+        );
+
+        let new = app_node(42, Some(2), "Chrome", "chrome-stream");
+        let new_snap = Snapshot {
+            nodes: vec![new],
+            ports: Vec::new(),
+        };
+        assert_eq!(
+            peaks_for_snapshot(&peaks, &new_snap)
+                .get(&42)
+                .copied()
+                .unwrap_or(0.0),
+            0.0,
+            "the reused id must not inherit the old stream's peak"
+        );
+    }
+
+    #[test]
+    fn peak_cache_falls_back_to_identity_when_serial_is_absent() {
+        let old = app_node(7, None, "Spotify", "spotify-stream");
+        let peaks = HashMap::from([(peak_key(&old), 0.9)]);
+        let old_snap = Snapshot {
+            nodes: vec![old],
+            ports: Vec::new(),
+        };
+        assert_eq!(
+            peaks_for_snapshot(&peaks, &old_snap).get(&7).copied(),
+            Some(0.9)
+        );
+
+        let new = app_node(7, None, "Spotify", "other-stream");
+        let new_snap = Snapshot {
+            nodes: vec![new],
+            ports: Vec::new(),
+        };
+        assert_eq!(
+            peaks_for_snapshot(&peaks, &new_snap)
+                .get(&7)
+                .copied()
+                .unwrap_or(0.0),
+            0.0,
+            "without serial, a different stream identity must not inherit the old peak"
+        );
     }
 
     /// Live smoke (needs a PipeWire daemon): `cargo test pw_smoke -- --ignored --nocapture`.
