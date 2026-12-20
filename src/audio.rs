@@ -176,23 +176,21 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
 }
 
 /// Transitional single-tree target for `ExcludeApps`: the full multi-session WASAPI path lands
-/// in task 1.3. Prefer the first listed app that is running, else a running Discord client when
-/// the list names one, else our own process so an empty list still self-excludes.
+/// in task 1.3. Try only the names explicitly listed (plus their `.exe` spelling on Windows),
+/// and fall back to our own process so an empty or non-running list still self-excludes.
 fn exclude_apps_target_pid(names: &[String]) -> u32 {
-    if let Some(pid) = names.iter().find_map(|name| root_pid(name)) {
-        return pid;
-    }
-    const DISCORD_TOKENS: [&str; 7] = [
-        "discord", "vesktop", "equibop", "armcord", "legcord", "dorion", "webcord",
-    ];
-    let lists_discord = names.iter().any(|name| {
-        let n = normalize_exe_name(name);
-        DISCORD_TOKENS.iter().any(|token| n.contains(token))
-    });
-    if lists_discord && let Some(pid) = discord_pid() {
-        return pid;
-    }
-    std::process::id()
+    names
+        .iter()
+        .find_map(|name| {
+            root_pid(name).or_else(|| {
+                if name.to_ascii_lowercase().ends_with(".exe") {
+                    None
+                } else {
+                    root_pid(&format!("{name}.exe"))
+                }
+            })
+        })
+        .unwrap_or_else(std::process::id)
 }
 
 fn open_client(mode: &AudioMode) -> Result<(IAudioClient, Event)> {
