@@ -37,7 +37,7 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 
 ## 8. Várias transmissões · 2.4–2.6
 
-- [ ] 8.1 [worker] ALVOS — `src/app/watch.rs`, `src/viewer.rs`, `src/playback.rs`, `src/platform/linux/playback.rs`. DEPENDE DE — 7.1. Montar foco/PiP, miniaturas, webcams, TRANSMITIR TAMBÉM, webcam ampliada e painel de som/qualidade. Exercitar troca <1 s no ensaio, retorno à tela, volume por origem e dados de qualidade reais. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
+- [x] 8.1 [worker] ALVOS — `src/app/watch.rs`, `src/viewer.rs`, `src/playback.rs`, `src/platform/linux/playback.rs`. DEPENDE DE — 7.1. Montar foco/PiP, miniaturas, webcams, TRANSMITIR TAMBÉM, webcam ampliada e painel de som/qualidade. Exercitar troca <1 s no ensaio, retorno à tela, volume por origem e dados de qualidade reais. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
 
 ## 9. Degradação · 3.2
 
