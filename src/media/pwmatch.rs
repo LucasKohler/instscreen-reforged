@@ -69,7 +69,12 @@ pub(crate) fn is_discord(p: &NodeProps) -> bool {
     [&p.binary, &p.app_name, &p.portal_app_id]
         .into_iter()
         .any(|f| mentions_discord(&f.to_lowercase()))
-        || p.app_name.trim().eq_ignore_ascii_case("WEBRTC VoiceEngine")
+        || is_discord_voice(p)
+}
+
+/// Chromium's shared voice stream, used by Discord and its clients for calls.
+fn is_discord_voice(p: &NodeProps) -> bool {
+    p.app_name.trim().eq_ignore_ascii_case("WEBRTC VoiceEngine")
 }
 
 /// Which node streams to capture: only these apps, or everything except these.
@@ -111,7 +116,7 @@ impl Selector {
             AudioMode::ExcludeApps(names) => Some(Self::Exclude {
                 names: names.clone(),
                 pids: vec![],
-                discord: names.iter().any(|n| mentions_discord(&normalize_name(n))),
+                discord: false,
             }),
         }
     }
@@ -149,9 +154,11 @@ pub(crate) fn node_matches(p: &NodeProps, sel: &Selector, own_pid: u32) -> bool 
             pids,
             discord,
         } => {
+            let listed_discord = names.iter().any(|n| mentions_discord(&normalize_name(n)));
             !(by_pid(pids)
                 || names.iter().any(|n| name_matches(p, n))
-                || (*discord && is_discord(p)))
+                || (*discord && is_discord(p))
+                || (listed_discord && is_discord_voice(p)))
         }
     }
 }
@@ -591,6 +598,43 @@ mod tests {
         }
         let game = props("game.exe", "Game", "", Some(99));
         assert!(node_matches(&game, &sel, 7));
+    }
+
+    #[test]
+    fn exclude_vesktop_does_not_block_stable_discord() {
+        let vesktop_sel =
+            Selector::from_mode(&AudioMode::ExcludeApps(vec!["vesktop".into()])).unwrap();
+        assert!(
+            matches!(vesktop_sel, Selector::Exclude { discord: false, .. }),
+            "ExcludeApps keeps discord false and matches the named client only"
+        );
+        let vesktop = props("vesktop", "Vesktop", "", Some(3));
+        let discord = props("Discord", "Discord", "com.discordapp.Discord", Some(4));
+        let voice = props("electron", "WEBRTC VoiceEngine", "", Some(5));
+        assert!(!node_matches(&vesktop, &vesktop_sel, 7));
+        assert!(
+            node_matches(&discord, &vesktop_sel, 7),
+            "excluding Vesktop must not block stable Discord"
+        );
+        assert!(
+            !node_matches(&voice, &vesktop_sel, 7),
+            "WEBRTC VoiceEngine is blocked when a Discord client is excluded"
+        );
+
+        let discord_sel =
+            Selector::from_mode(&AudioMode::ExcludeApps(vec!["Discord.exe".into()])).unwrap();
+        assert!(!node_matches(&discord, &discord_sel, 7));
+        assert!(
+            node_matches(&vesktop, &discord_sel, 7),
+            "excluding Discord must not block Vesktop's own stream"
+        );
+        assert!(!node_matches(&voice, &discord_sel, 7));
+
+        let game_sel = Selector::from_mode(&AudioMode::ExcludeApps(vec!["game".into()])).unwrap();
+        assert!(
+            node_matches(&voice, &game_sel, 7),
+            "WEBRTC VoiceEngine passes when no Discord client is listed"
+        );
     }
 
     #[test]

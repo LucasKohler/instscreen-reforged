@@ -204,12 +204,9 @@ pub(crate) fn trim_capture_queue(pcm: &mut Vec<f32>, need: usize) {
 /// Root process of a multi-process app: the instance of `exe` whose parent isn't also `exe`.
 pub fn root_pid(exe: &str) -> Option<u32> {
     let ps = processes();
-    let is = |pid: u32| {
-        ps.iter()
-            .any(|(p, _, n)| *p == pid && n.eq_ignore_ascii_case(exe))
-    };
+    let is = |pid: u32| ps.iter().any(|(p, _, n)| *p == pid && exe_matches(n, exe));
     ps.iter()
-        .find(|(_, parent, n)| n.eq_ignore_ascii_case(exe) && !is(*parent))
+        .find(|(_, parent, n)| exe_matches(n, exe) && !is(*parent))
         .map(|(p, _, _)| *p)
 }
 

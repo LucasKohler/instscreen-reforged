@@ -83,29 +83,44 @@ fn fixed_room_in_use<'a>(fixed: Option<&Room>, mut rooms: impl Iterator<Item = &
     fixed.is_some_and(|fixed| rooms.any(|room| room == fixed))
 }
 
-/// Resolves the configured audio choice into the capture mode. `Off` always wins; otherwise the
-/// per-app rule decides, and `Exclude` always carries the rule (even when empty) so capture
-/// excludes our own process regardless of any other setting.
+/// Resolves the configured audio choice into the capture mode. `Off` always wins; an explicit
+/// single-app/apps choice becomes `Include` so the current UI (`share.rs`) still works before
+/// task 2.1 switches it to `audio_app_mode`; otherwise the per-app rule decides, and `Exclude`
+/// always carries the rule (even when empty) so capture excludes our own process regardless of
+/// any other setting.
 fn resolve_audio_from(cfg: &AppConfig) -> Result<AudioMode, String> {
+    resolve_audio_with(cfg, app_audio)
+}
+
+fn resolve_audio_with(
+    cfg: &AppConfig,
+    mut resolve_app: impl FnMut(&str) -> Result<(u32, String), String>,
+) -> Result<AudioMode, String> {
     if cfg.audio == AudioChoice::Off {
         return Ok(AudioMode::Off);
     }
+    let explicit = match &cfg.audio {
+        AudioChoice::App(exe) => Some(vec![exe.clone()]),
+        AudioChoice::Apps(exes) if !exes.is_empty() => Some(exes.clone()),
+        _ => None,
+    };
+    if let Some(exes) = explicit {
+        let own = std::process::id();
+        let apps = exes
+            .iter()
+            .map(|exe| resolve_app(exe))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|(pid, _)| *pid != own)
+            .collect::<Vec<_>>();
+        if apps.is_empty() {
+            return Err("Escolha pelo menos um app para o áudio.".into());
+        }
+        return Ok(AudioMode::Apps(apps));
+    }
     match cfg.audio_app_mode {
         AudioAppMode::Exclude => Ok(AudioMode::ExcludeApps(cfg.audio_excluded_apps.clone())),
-        AudioAppMode::Include => match &cfg.audio {
-            AudioChoice::App(exe) => Ok(AudioMode::Apps(vec![app_audio(exe)?])),
-            AudioChoice::Apps(exes) if exes.is_empty() => {
-                Err("Escolha pelo menos um app para o áudio.".into())
-            }
-            AudioChoice::Apps(exes) => Ok(AudioMode::Apps(
-                exes.iter()
-                    .map(|e| app_audio(e))
-                    .collect::<Result<_, _>>()?,
-            )),
-            AudioChoice::Auto | AudioChoice::System | AudioChoice::Off => {
-                Err("Escolha pelo menos um app para o áudio.".into())
-            }
-        },
+        AudioAppMode::Include => Err("Escolha pelo menos um app para o áudio.".into()),
     }
 }
 
@@ -2241,6 +2256,102 @@ mod tests {
         assert_eq!(signal_level(true, Some(10), Some(8.0)), 1);
         assert_eq!(signal_level(true, Some(150), Some(0.0)), 2);
         assert_eq!(signal_level(true, Some(20), Some(0.2)), 3);
+    }
+
+    #[test]
+    fn explicit_audio_choice_overrides_exclude_mode_for_current_ui() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        fn fake_app(exe: &str) -> Result<(u32, String), String> {
+            Ok((123, exe.trim_end_matches(".exe").to_string()))
+        }
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Apps(vec!["game.exe".into()]),
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::resolve_audio_with(&cfg, fake_app),
+            Ok(AudioMode::Apps(vec![(123, "game".into())])),
+            "share.rs still writes only cfg.audio, so an explicit list must win over Exclude"
+        );
+
+        cfg.audio = AudioChoice::App("game.exe".into());
+        assert_eq!(
+            super::resolve_audio_with(&cfg, fake_app),
+            Ok(AudioMode::Apps(vec![(123, "game".into())]))
+        );
+
+        cfg.audio = AudioChoice::Off;
+        assert_eq!(
+            super::resolve_audio_with(&cfg, fake_app),
+            Ok(AudioMode::Off),
+            "Off always wins"
+        );
+
+        cfg.audio = AudioChoice::Auto;
+        assert_eq!(
+            super::resolve_audio_with(&cfg, fake_app),
+            Ok(AudioMode::ExcludeApps(vec!["discord".into()]))
+        );
+        cfg.audio = AudioChoice::System;
+        assert_eq!(
+            super::resolve_audio_with(&cfg, fake_app),
+            Ok(AudioMode::ExcludeApps(vec!["discord".into()]))
+        );
+        cfg.audio = AudioChoice::Apps(Vec::new());
+        assert_eq!(
+            super::resolve_audio_with(&cfg, fake_app),
+            Ok(AudioMode::ExcludeApps(vec!["discord".into()]))
+        );
+
+        cfg.audio_app_mode = AudioAppMode::Include;
+        for audio in [
+            AudioChoice::Auto,
+            AudioChoice::System,
+            AudioChoice::Apps(Vec::new()),
+        ] {
+            cfg.audio = audio;
+            assert_eq!(
+                super::resolve_audio_with(&cfg, fake_app),
+                Err("Escolha pelo menos um app para o áudio.".into())
+            );
+        }
+    }
+
+    #[test]
+    fn include_mode_never_resolves_own_pid() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let own = std::process::id();
+        let resolve = |exe: &str| {
+            if exe == "self.exe" {
+                Ok((own, "instscreen".to_string()))
+            } else {
+                Ok((456, exe.trim_end_matches(".exe").to_string()))
+            }
+        };
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Apps(vec!["self.exe".into(), "game.exe".into()]),
+            audio_app_mode: AudioAppMode::Include,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::resolve_audio_with(&cfg, resolve),
+            Ok(AudioMode::Apps(vec![(456, "game".into())])),
+            "the own PID must be filtered out of Include mode"
+        );
+
+        cfg.audio = AudioChoice::Apps(vec!["self.exe".into()]);
+        assert_eq!(
+            super::resolve_audio_with(&cfg, resolve),
+            Err("Escolha pelo menos um app para o áudio.".into()),
+            "an Include list containing only our own PID cannot capture anything"
+        );
     }
 
     // ---- Publicador proprietário da GUI (objetivo 1.3, testes primeiro) ----

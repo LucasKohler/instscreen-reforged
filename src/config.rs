@@ -676,11 +676,20 @@ impl AppConfig {
     fn load_from(p: &std::path::Path) -> Self {
         match std::fs::read_to_string(p) {
             Ok(s) => match Self::parse_with_migration(&s) {
-                Some((c, migrated)) => {
-                    if migrated {
-                        c.save_to(p);
+                Some((c, false)) => c,
+                Some((c, true)) => {
+                    let Ok(_lock) = Self::acquire_write_lock(p) else {
+                        return c;
+                    };
+                    match Self::read_disk_locked(p) {
+                        Ok(Some((c, migrated))) => {
+                            if migrated {
+                                let _ = c.write_atomic_locked(p);
+                            }
+                            c
+                        }
+                        Ok(None) | Err(_) => c,
                     }
-                    c
                 }
                 None => {
                     // Unreadable JSON: keep it aside so a subsequent save never silently
