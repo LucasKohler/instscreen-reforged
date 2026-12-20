@@ -14,8 +14,6 @@ const SAVE_FEEDBACK_MS: u64 = 1_500;
 const SAVE_AT_KEY: &str = "instscreen-settings-saved-at";
 const SAVE_FAILED_KEY: &str = "instscreen-settings-save-failed";
 const SAVE_ERROR_PREFIX: &str = "Não foi possível salvar as configurações:";
-const LAST_SAVED_NAME_KEY: &str = "instscreen-settings-last-saved-name";
-const PREVIOUS_PC_AUDIO_KEY: &str = "instscreen-settings-previous-pc-audio";
 const PENDING_LINK_KEY: &str = "instscreen-settings-pending-new-link";
 #[cfg(test)]
 const TEST_SAVE_PATH_KEY: &str = "instscreen-settings-test-save-path";
@@ -184,6 +182,11 @@ fn settings_persisted(cfg: &crate::config::AppConfig, path: &std::path::Path) ->
     };
     cfg.viewer_name == saved.viewer_name
         && audio_matches_saved(&cfg.audio, &saved.audio)
+        && match (&cfg.audio_before_off, &saved.audio_before_off) {
+            (None, None) => true,
+            (Some(a), Some(b)) => audio_matches_saved(a, b),
+            _ => false,
+        }
         && cfg.preset == saved.preset
         && cfg.quality_auto == saved.quality_auto
         && cfg.open_with_windows == saved.open_with_windows
@@ -460,11 +463,6 @@ impl App {
     }
 
     fn saved_viewer_name(&self, ctx: &egui::Context) -> String {
-        if let Some(name) =
-            ctx.data(|d| d.get_temp::<String>(egui::Id::unique(LAST_SAVED_NAME_KEY)))
-        {
-            return name;
-        }
         settings_save_path(ctx)
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| crate::config::AppConfig::parse_with_migration(&text))
@@ -484,11 +482,7 @@ impl App {
         let valid = !cleaned.is_empty() && sanitize_viewer_name(&cleaned) == cleaned;
         let dirty_valid = valid && cleaned != self.saved_viewer_name(ctx);
         if changed || finished || dirty_valid {
-            if self.save_settings(ctx) {
-                ctx.data_mut(|d| {
-                    d.insert_temp(egui::Id::unique(LAST_SAVED_NAME_KEY), cleaned);
-                });
-            }
+            self.save_settings(ctx);
             true
         } else {
             false
@@ -517,17 +511,24 @@ impl App {
             return false;
         }
         if enabled {
-            let restored = ctx
-                .data(|d| d.get_temp::<AudioChoice>(egui::Id::unique(PREVIOUS_PC_AUDIO_KEY)))
+            let restored = self
+                .cfg
+                .audio_before_off
+                .clone()
                 .filter(|choice| !matches!(choice, AudioChoice::Off))
                 .unwrap_or(AudioChoice::Auto);
+            if let AudioChoice::Apps(list) = &restored {
+                self.audio_included_apps = list.clone();
+            }
             self.cfg.audio = restored;
+            self.cfg.audio_before_off = None;
         } else {
             let previous = self.cfg.audio.clone();
             if !matches!(previous, AudioChoice::Off) {
-                ctx.data_mut(|d| {
-                    d.insert_temp(egui::Id::unique(PREVIOUS_PC_AUDIO_KEY), previous);
-                });
+                self.cfg.audio_before_off = Some(previous);
+            }
+            if let AudioChoice::Apps(list) = &self.cfg.audio {
+                self.audio_included_apps = list.clone();
             }
             self.cfg.audio = AudioChoice::Off;
         }
@@ -535,19 +536,29 @@ impl App {
         true
     }
 
-    fn toggle_open_with_windows(&mut self, ctx: &egui::Context) -> bool {
-        if !open_with_windows_supported() {
+    fn toggle_open_with_windows_with(
+        &mut self,
+        ctx: &egui::Context,
+        mut sync: impl FnMut(bool) -> Result<(), String>,
+    ) -> bool {
+        let previous = self.cfg.open_with_windows;
+        let next = !previous;
+        self.cfg.open_with_windows = next;
+        if !self.save_settings(ctx) {
+            self.cfg.open_with_windows = previous;
+            ctx.request_repaint();
             return false;
         }
-        let next = !self.cfg.open_with_windows;
-        match sync_open_with_windows(next) {
+        match sync(next) {
             Ok(()) => {
-                self.cfg.open_with_windows = next;
                 self.error = None;
-                self.save_settings(ctx);
+                mark_saved(ctx);
                 true
             }
             Err(e) => {
+                let _ = sync(previous);
+                self.cfg.open_with_windows = previous;
+                let _ = self.save_settings(ctx);
                 self.error = Some(format!(
                     "Não foi possível alterar a abertura com o Windows: {e}."
                 ));
@@ -555,6 +566,13 @@ impl App {
                 false
             }
         }
+    }
+
+    fn toggle_open_with_windows(&mut self, ctx: &egui::Context) -> bool {
+        if !open_with_windows_supported() {
+            return false;
+        }
+        self.toggle_open_with_windows_with(ctx, sync_open_with_windows)
     }
 
     fn copy_settings_link(&mut self, ctx: &egui::Context) -> Option<String> {
@@ -1291,6 +1309,103 @@ mod tests {
         assert!(app.set_pc_audio_capture(true, &ctx));
         assert_eq!(app.cfg.audio, AudioChoice::System);
         assert_eq!(disk(&path).audio, AudioChoice::System);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_area1_name_dirty_compares_real_config_not_stale_cache() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, path) = temp_profile("name-stale-cache", &ctx);
+
+        app.cfg.viewer_name = "Ana".into();
+        assert!(app.apply_name_edit(&ctx, true));
+        assert_eq!(disk(&path).viewer_name, "Ana");
+
+        // Another flow (LAN reception) updates the real persisted config.
+        app.cfg.viewer_name = "Bia".into();
+        app.cfg.save_to(&path);
+
+        // User returns to Config, types Ana and leaves without blurring.
+        app.cfg.viewer_name = "Ana".into();
+        assert!(
+            app.apply_name_edit(&ctx, false),
+            "salvar quando o nome sanitizado difere da configuração real"
+        );
+        assert_eq!(disk(&path).viewer_name, "Ana");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_area1_pc_audio_rule_survives_restart_while_off() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, path) = temp_profile("audio-restart", &ctx);
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.cfg.audio = AudioChoice::Apps(vec!["game.exe".into()]);
+        app.audio_included_apps = vec!["game.exe".into()];
+        app.cfg.save_to(&path);
+
+        assert!(app.set_pc_audio_capture(false, &ctx));
+        assert_eq!(disk(&path).audio, AudioChoice::Off);
+
+        // Restart: fresh app and fresh egui temp memory, loading the disk config.
+        let ctx2 = egui::Context::default();
+        remember_test_save_path(&ctx2, &path);
+        let mut restarted = App::test_fixture();
+        restarted.cfg =
+            AppConfig::parse(&std::fs::read_to_string(&path).unwrap()).expect("config válido");
+        restarted.audio_included_apps.clear();
+        assert_eq!(restarted.cfg.audio, AudioChoice::Off);
+
+        assert!(restarted.set_pc_audio_capture(true, &ctx2));
+        assert_eq!(
+            restarted.cfg.audio,
+            AudioChoice::Apps(vec!["game.exe".into()]),
+            "o reinício deve preservar a regra Include, não voltar para Auto"
+        );
+        assert_eq!(restarted.cfg.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(restarted.audio_included_apps, vec!["game.exe".to_string()]);
+        let saved = disk(&path);
+        assert_eq!(saved.audio, AudioChoice::Apps(vec!["game.exe".into()]));
+        assert_eq!(saved.audio_app_mode, AudioAppMode::Include);
+
+        drop(restarted);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_area1_open_with_windows_save_failure_leaves_registry_untouched() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, _path) = temp_profile("windows-startup-fail", &ctx);
+        let blocker = dir.join("sem-escrita");
+        std::fs::create_dir_all(&blocker).unwrap();
+        remember_test_save_path(&ctx, &blocker);
+
+        let registry_changed = std::cell::Cell::new(false);
+        let calls = std::cell::Cell::new(0);
+        let changed = app.toggle_open_with_windows_with(&ctx, |enabled| {
+            calls.set(calls.get() + 1);
+            registry_changed.set(enabled);
+            Ok(())
+        });
+
+        assert!(!changed, "falha ao salvar não pode confirmar a alteração");
+        assert_eq!(
+            calls.get(),
+            0,
+            "registro do Windows não pode ser alterado antes de salvar a config"
+        );
+        assert!(
+            !registry_changed.get(),
+            "entrada de inicialização não pode ficar alterada se a config não salvou"
+        );
+        assert!(!app.cfg.open_with_windows);
+        let error = app.error.as_deref().expect("erro visível");
+        assert!(error.to_lowercase().contains("salvar"), "erro: {error}");
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

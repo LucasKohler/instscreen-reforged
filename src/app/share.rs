@@ -1078,8 +1078,26 @@ impl App {
         })
     }
 
+    /// Without an invite, a start with a live local share already on the fixed
+    /// room will open an ephemeral room (the fixed lease/owner is in use). In
+    /// that case the fixed room's occupancy must not block the new share.
+    fn inicio_sem_convite_abre_sala_efemera(&self) -> bool {
+        if self.sala_convite_destino().is_some() {
+            return false;
+        }
+        let fixed = self
+            .owner
+            .as_ref()
+            .map(|owner| owner.room())
+            .or(self.cfg.room.as_ref());
+        fixed.is_some_and(|fixed| self.sessions.iter().any(|session| &session.room == fixed))
+    }
+
     fn transmissores_ativos(&self) -> usize {
         let destino = self.sala_convite_destino();
+        if destino.is_none() && self.inicio_sem_convite_abre_sala_efemera() {
+            return 0;
+        }
         self.transmissores_ativos_na_sala(destino.as_ref())
     }
 
@@ -3402,6 +3420,117 @@ mod tests {
             app.motivo_bloqueio_inicio(),
             Some(BloqueioInicio::SalaCheia),
             "convite da própria sala fixa cheia continua bloqueado"
+        );
+
+        drop(clients);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r2_area1_adding_share_ignores_full_fixed_room_and_uses_ephemeral() {
+        use crate::app::RoomIntent;
+
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-share-add-ephemeral-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broker = SimulatedBroker::start();
+        let mut cfg = AppConfig::default();
+        cfg.brokers = vec![broker.url()];
+        cfg.http_port = 0;
+        let owner = OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+        .expect("fixed room owner");
+        let fixed_room = owner.room().clone();
+        let owner_link = owner.invite_link(&fixed_room).expect("owner invite");
+        let (_, anchor) = crate::relay::parse_join_link(&owner_link).expect("signed invite");
+
+        let mut app = App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg = cfg;
+        app.cfg.audio = AudioChoice::Off;
+        app.owner = Some(owner);
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![webcam("Cam")];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.start_source_now(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            RoomIntent::Resolve,
+        );
+        assert!(
+            app.error.is_none(),
+            "transmissão local na sala fixa: {:?}",
+            app.error
+        );
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].room, fixed_room);
+
+        // Three guests join the local owner's capture: four transmitters in
+        // the fixed room.
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let client =
+                crate::relay::TransmitterClient::start(crate::relay::TransmitterClientConfig {
+                    brokers: vec![broker.url()],
+                    room: fixed_room.clone(),
+                    owner_pubhex: anchor.clone(),
+                    identity_key: std::sync::Arc::new(crate::relay::new_signing_key()),
+                    sources: vec![crate::relay::TransmitterSource::Screen],
+                    on_granted: std::sync::Arc::new(|| {}),
+                    on_lost: std::sync::Arc::new(|| {}),
+                    request_retry: Duration::from_millis(250),
+                });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !matches!(client.state(), crate::relay::TransmitterState::Granted(_)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "admissão do convidado na sala fixa"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            clients.push(client);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.owner.as_ref().and_then(|o| o.occupied_slots()) != Some(4) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sala fixa com quatro transmissores"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // "Adicionar tela" sem convite abre uma sala efêmera: a lotação da
+        // sala fixa não pode bloquear o quinto transmissor.
+        app.adding_share = true;
+        assert_eq!(
+            app.motivo_bloqueio_inicio(),
+            None,
+            "início em sala efêmera não consulta a sala fixa cheia"
+        );
+        assert!(app.pode_iniciar());
+        app.start_source_now(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            RoomIntent::Resolve,
+        );
+        assert!(app.error.is_none(), "segunda transmissão: {:?}", app.error);
+        assert_eq!(app.sessions.len(), 2);
+        assert_ne!(
+            app.sessions[1].room, fixed_room,
+            "a tela adicionada inicia em sala efêmera, não na fixa cheia"
         );
 
         drop(clients);

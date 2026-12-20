@@ -214,6 +214,7 @@ fn resolve_audio_choice(
 
 struct AudioRuleSnapshot {
     audio: AudioChoice,
+    audio_before_off: Option<AudioChoice>,
     audio_app_mode: AudioAppMode,
     audio_excluded_apps: Vec<String>,
     audio_included_apps: Vec<String>,
@@ -223,6 +224,7 @@ impl AudioRuleSnapshot {
     fn capture(cfg: &AppConfig, included: &[String]) -> Self {
         Self {
             audio: cfg.audio.clone(),
+            audio_before_off: cfg.audio_before_off.clone(),
             audio_app_mode: cfg.audio_app_mode,
             audio_excluded_apps: cfg.audio_excluded_apps.clone(),
             audio_included_apps: included.to_vec(),
@@ -231,6 +233,7 @@ impl AudioRuleSnapshot {
 
     fn restore(self, cfg: &mut AppConfig, included: &mut Vec<String>) {
         cfg.audio = self.audio;
+        cfg.audio_before_off = self.audio_before_off;
         cfg.audio_app_mode = self.audio_app_mode;
         cfg.audio_excluded_apps = self.audio_excluded_apps;
         *included = self.audio_included_apps;
@@ -786,6 +789,15 @@ impl OwnerPresence {
         &self.acquisition.room
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn occupied_slots(&self) -> Option<usize> {
+        let now = crate::platform::clock::now_secs();
+        self.relay
+            .as_ref()
+            .and_then(|relay| relay.admission())
+            .map(|admission| admission.occupied(now))
+    }
+
     #[allow(dead_code)]
     pub(super) fn is_fixed(&self) -> bool {
         self.acquisition.is_fixed()
@@ -1065,6 +1077,10 @@ pub struct App {
     /// Draft invite in the share screen's "transmitir para outra sala"
     /// field: consumed by the next share start as a joiner seat.
     pub(super) join_link_draft: String,
+    /// Invite captured at click time for the current start (outer `Some` =
+    /// snapshot taken, inner `Some` = invite present then). Keeps a Linux
+    /// portal wait from reading edits made to `join_link_draft` meanwhile.
+    captured_join_link: Option<Option<String>>,
     pub(super) fullscreen: bool,
     pub(super) pip: bool,
     pub(super) show_stats: bool,
@@ -1260,7 +1276,11 @@ impl App {
         let audio_included_apps = match &cfg.audio {
             AudioChoice::Apps(list) => list.clone(),
             AudioChoice::App(exe) => vec![exe.clone()],
-            _ => Vec::new(),
+            _ => match &cfg.audio_before_off {
+                Some(AudioChoice::Apps(list)) => list.clone(),
+                Some(AudioChoice::App(exe)) => vec![exe.clone()],
+                _ => Vec::new(),
+            },
         };
         let mut app = Self {
             #[cfg(target_os = "linux")]
@@ -1327,6 +1347,7 @@ impl App {
             add_error: None,
             watch_link: watch_link.clone().unwrap_or_default(),
             join_link_draft: String::new(),
+            captured_join_link: None,
             fullscreen: false,
             pip: false,
             show_stats: false,
@@ -1447,6 +1468,7 @@ impl App {
             add_error: None,
             watch_link: String::new(),
             join_link_draft: String::new(),
+            captured_join_link: None,
             fullscreen: false,
             pip: false,
             show_stats: false,
@@ -1720,10 +1742,22 @@ impl App {
         if on {
             if matches!(self.cfg.audio, AudioChoice::Off) {
                 let snapshot = self.audio_rule_snapshot();
-                self.cfg.audio = match self.cfg.audio_app_mode {
-                    AudioAppMode::Exclude => AudioChoice::Auto,
-                    AudioAppMode::Include => AudioChoice::Apps(self.audio_included_apps.clone()),
-                };
+                let restored = self
+                    .cfg
+                    .audio_before_off
+                    .clone()
+                    .filter(|choice| !matches!(choice, AudioChoice::Off))
+                    .unwrap_or_else(|| match self.cfg.audio_app_mode {
+                        AudioAppMode::Exclude => AudioChoice::Auto,
+                        AudioAppMode::Include => {
+                            AudioChoice::Apps(self.audio_included_apps.clone())
+                        }
+                    });
+                if let AudioChoice::Apps(list) = &restored {
+                    self.audio_included_apps = list.clone();
+                }
+                self.cfg.audio = restored;
+                self.cfg.audio_before_off = None;
                 self.apply_audio_change(snapshot);
             }
         } else if !matches!(self.cfg.audio, AudioChoice::Off) {
@@ -1731,6 +1765,7 @@ impl App {
             if let AudioChoice::Apps(list) = &self.cfg.audio {
                 self.audio_included_apps = list.clone();
             }
+            self.cfg.audio_before_off = Some(self.cfg.audio.clone());
             self.cfg.audio = AudioChoice::Off;
             self.apply_audio_change(snapshot);
         }
@@ -1940,6 +1975,18 @@ impl App {
         intent: RoomIntent,
         audio_override: Option<AudioChoice>,
     ) {
+        #[cfg(target_os = "linux")]
+        let can_capture_click = self.pending_share.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let can_capture_click = true;
+        if can_capture_click {
+            self.captured_join_link = if matches!(intent, RoomIntent::Resolve) {
+                let link = self.join_link_draft.trim();
+                Some((!link.is_empty()).then(|| link.to_string()))
+            } else {
+                None
+            };
+        }
         // On Linux the portal may take over the start (the intent — including
         // a transferred fixed-room possession — then waits inside the pending
         // share) or hand it straight back for a synchronous start. A
@@ -1980,8 +2027,7 @@ impl App {
     /// Builds the joiner acquisition for the share screen's draft invite:
     /// the linked room, its owner-key anchor and this installation's
     /// transmitter identity key (ensured in the local config).
-    fn join_acquisition(&mut self) -> Result<RoomAcquisition, String> {
-        let link = self.join_link_draft.trim().to_string();
+    fn join_acquisition_for_link(&mut self, link: String) -> Result<RoomAcquisition, String> {
         let (room, anchor) = crate::relay::parse_join_link(&link).map_err(|e| format!("{e:#}"))?;
         let Some(config_path) = self.config_path() else {
             return Err(
@@ -1997,13 +2043,65 @@ impl App {
                     "Não foi possível salvar a identidade deste transmissor. A transmissão não começou. ({e:#})"
                 )
             })?;
-        self.join_link_draft.clear();
         Ok(RoomAcquisition::joining(
             room,
             anchor,
             identity_key_hex,
             link,
         ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn source_returned_by_portal(
+        &self,
+        requested: &Source,
+        stream: &crate::portal::PortalStream,
+    ) -> Source {
+        use crate::portal::PortalKind;
+        let kind = stream.kind.unwrap_or(match requested {
+            Source::Window { .. } => PortalKind::Window,
+            _ => PortalKind::Monitor,
+        });
+        if kind == PortalKind::Window {
+            return match requested {
+                Source::Window { .. } => requested.clone(),
+                _ => crate::capture::portal_window_source(),
+            };
+        }
+        if let Some(token) = stream.restore_token.as_deref().filter(|t| !t.is_empty())
+            && let Some(actual_key) = self
+                .cfg
+                .screencast_tokens
+                .iter()
+                .find_map(|(key, value)| (value.as_str() == token).then_some(key.as_str()))
+            && let Some(source) = self.monitors.iter().find(|source| match source {
+                Source::Monitor { name, .. } => crate::capture::monitor_key(name) == actual_key,
+                _ => false,
+            })
+        {
+            return source.clone();
+        }
+        if let Some((sw, sh)) = stream.size {
+            let matches_size = |source: &Source| match source {
+                Source::Monitor { w, h, .. } => {
+                    let near = |a: u32, b: u32| a.abs_diff(b) <= 1;
+                    (near(*w, sw) && near(*h, sh)) || (near(*w, sh) && near(*h, sw))
+                }
+                _ => false,
+            };
+            let candidates: Vec<&Source> =
+                self.monitors.iter().filter(|s| matches_size(s)).collect();
+            if candidates.len() == 1 {
+                return candidates[0].clone();
+            }
+            if matches!(requested, Source::Monitor { .. }) && matches_size(requested) {
+                return requested.clone();
+            }
+            if let Some(first) = candidates.first() {
+                return (*first).clone();
+            }
+        }
+        requested.clone()
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -2024,13 +2122,39 @@ impl App {
         audio_override: Option<AudioChoice>,
     ) {
         self.error = None;
+        #[allow(unused_mut)]
+        let mut screen = screen;
+        #[cfg(target_os = "linux")]
+        if let Some(stream) = crate::capture::take_portal_stream() {
+            if let Some(requested) = screen.as_ref() {
+                let actual = self.source_returned_by_portal(requested, &stream);
+                screen = Some(actual);
+            }
+            crate::capture::stash_portal_stream(stream);
+        }
         // A draft invite in the share screen turns this start into a
         // joiner start: no fixed-room lease is taken and no media flows
-        // until the room owner's signed grant arrives.
-        if matches!(intent, RoomIntent::Resolve) && !self.join_link_draft.trim().is_empty() {
-            match self.join_acquisition() {
-                Ok(acquisition) => intent = RoomIntent::Exact(acquisition),
-                Err(e) => return self.error = Some(e),
+        // until the room owner's signed grant arrives. Use the invite
+        // captured when start was clicked, not edits made during a portal
+        // picker wait; direct callers without a snapshot still read the draft.
+        if matches!(intent, RoomIntent::Resolve) {
+            let link = match self.captured_join_link.take() {
+                Some(captured) => captured,
+                None => {
+                    let draft = self.join_link_draft.trim().to_string();
+                    (!draft.is_empty()).then_some(draft)
+                }
+            };
+            if let Some(link) = link {
+                match self.join_acquisition_for_link(link.clone()) {
+                    Ok(acquisition) => {
+                        if self.join_link_draft.trim() == link {
+                            self.join_link_draft.clear();
+                        }
+                        intent = RoomIntent::Exact(acquisition);
+                    }
+                    Err(e) => return self.error = Some(e),
+                }
             }
         }
         if self.gpu.is_none() {
@@ -4202,18 +4326,26 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn answered_portal_stream() -> crate::portal::PortalStream {
+    fn answered_portal_stream_sized(
+        size: Option<(u32, u32)>,
+        kind: Option<crate::portal::PortalKind>,
+    ) -> crate::portal::PortalStream {
         let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
         crate::portal::PortalStream {
             session_id: u64::MAX,
             fd,
             node_id: 0,
-            size: Some((320, 180)),
+            size,
             position: None,
-            kind: Some(crate::portal::PortalKind::Monitor),
+            kind,
             restore_token: None,
             closed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn answered_portal_stream() -> crate::portal::PortalStream {
+        answered_portal_stream_sized(Some((320, 180)), Some(crate::portal::PortalKind::Monitor))
     }
 
     #[cfg(target_os = "linux")]
@@ -4330,6 +4462,110 @@ mod tests {
             app.tela(),
             super::Tela::Aguardando,
             "a sala deve continuar em Assistir/Aguardando, não em Transmitindo"
+        );
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r2_area1_linux_portal_start_keeps_invite_captured_at_click() {
+        use crate::config::{AudioChoice, SourceChoice};
+
+        let (mut app, dir, _path, broker) = portal_owner_app("portal-join-click");
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.monitors = vec![crate::capture::test_source::source(320, 180)];
+
+        let key = crate::relay::new_signing_key();
+        let room_a = crate::session::Room::generate();
+        let room_b = crate::session::Room::generate();
+        let link_a =
+            RelayConfig::default().link_with_pubkey(&room_a, &crate::relay::pubkey_hex(&key));
+        let link_b =
+            RelayConfig::default().link_with_pubkey(&room_b, &crate::relay::pubkey_hex(&key));
+        app.join_link_draft = link_a;
+
+        app.start_with_room_intent(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            super::RoomIntent::Resolve,
+        );
+        assert!(
+            app.pending_share.is_some(),
+            "clique em iniciar abre o portal"
+        );
+        // Replace the pending portal answer with an immediately answered one.
+        app.pending_share = Some(answered_pending_share(0, AudioChoice::Off, false));
+
+        // User changes the invite draft while the portal picker is open.
+        app.join_link_draft = link_b;
+        let ctx = eframe::egui::Context::default();
+        app.poll_pending_share(&ctx);
+
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert_eq!(app.sessions.len(), 1, "transmissão de convite inicia");
+        assert_eq!(
+            app.sessions[0].room, room_a,
+            "deve pedir vaga na sala A capturada no clique, não na sala B do rascunho"
+        );
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r2_area1_linux_portal_completion_records_returned_monitor_in_hud() {
+        use crate::capture::Source;
+        use crate::config::{AudioChoice, SourceChoice};
+
+        let (mut app, dir, _path, broker) = portal_owner_app("portal-actual-monitor");
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.source = SourceChoice::Monitor(0);
+        let requested = Source::Monitor {
+            index: 0,
+            name: crate::capture::test_source::TEST_SOURCE_NAME.into(),
+            w: 320,
+            h: 180,
+        };
+        let actual = Source::Monitor {
+            index: 1,
+            name: crate::capture::test_source::TEST_SOURCE_NAME.into(),
+            w: 640,
+            h: 360,
+        };
+        app.monitors = vec![requested.clone(), actual.clone()];
+
+        let (tx, rx) = std::sync::mpsc::channel::<
+            Result<crate::portal::PortalStream, crate::portal::ScreencastError>,
+        >();
+        tx.send(Ok(answered_portal_stream_sized(
+            Some((640, 360)),
+            Some(crate::portal::PortalKind::Monitor),
+        )))
+        .unwrap();
+        app.pending_share = Some(super::linux_ipc::PendingShare::for_test(
+            rx,
+            requested,
+            None,
+            super::RoomIntent::Resolve,
+            0,
+            AudioChoice::Off,
+            false,
+        ));
+
+        let ctx = eframe::egui::Context::default();
+        app.poll_pending_share(&ctx);
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert_eq!(app.sessions.len(), 1, "seleção do portal inicia");
+        assert_eq!(
+            app.session_sources[0].0,
+            Some(actual),
+            "o HUD deve registrar o monitor devolvido pelo portal, não o pedido"
         );
 
         drop(app);

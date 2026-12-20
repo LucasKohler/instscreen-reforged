@@ -41,6 +41,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub webcam: Option<String>,
     pub audio: AudioChoice,
+    /// PC-audio choice saved while `audio` is `Off`, so toggling audio back on
+    /// after a restart restores the previous per-app rule instead of Auto.
+    #[serde(default)]
+    pub audio_before_off: Option<AudioChoice>,
     /// Per-app audio rule: `Exclude` captures everything except
     /// `audio_excluded_apps`; `Include` captures only `AudioChoice::Apps`.
     #[serde(default)]
@@ -265,6 +269,7 @@ impl Default for AppConfig {
             source: SourceChoice::Monitor(0),
             webcam: None,
             audio: AudioChoice::Auto,
+            audio_before_off: None,
             audio_app_mode: AudioAppMode::Exclude,
             audio_excluded_apps: crate::media::audio::default_call_apps(),
             preset: 2, // 1080p60
@@ -810,6 +815,13 @@ impl AppConfig {
         }
         if let AudioChoice::App(a) = &c.audio {
             c.audio = AudioChoice::Apps(vec![a.clone()]);
+        }
+        if let Some(previous) = c.audio_before_off.clone() {
+            c.audio_before_off = match previous {
+                AudioChoice::Off => None,
+                AudioChoice::App(a) => Some(AudioChoice::Apps(vec![a])),
+                other => Some(other),
+            };
         }
         // Admission keys are only ever written by the generators below:
         // anything else (mistyped, malformed, off-curve) is dropped like a
