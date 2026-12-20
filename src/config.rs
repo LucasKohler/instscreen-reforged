@@ -21,6 +21,13 @@ pub enum AudioChoice {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AudioAppMode {
+    #[default]
+    Exclude,
+    Include,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -34,6 +41,12 @@ pub struct AppConfig {
     #[serde(default)]
     pub webcam: Option<String>,
     pub audio: AudioChoice,
+    /// Per-app audio rule: `Exclude` captures everything except
+    /// `audio_excluded_apps`; `Include` captures only `AudioChoice::Apps`.
+    #[serde(default)]
+    pub audio_app_mode: AudioAppMode,
+    /// Executable names excluded in `AudioAppMode::Exclude` (case-insensitive).
+    pub audio_excluded_apps: Vec<String>,
     pub preset: usize,
     /// 0 = unknown (BWE only).
     pub upload_mbps: f32,
@@ -244,6 +257,8 @@ impl Default for AppConfig {
             source: SourceChoice::Monitor(0),
             webcam: None,
             audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: crate::media::audio::default_call_apps(),
             preset: 2, // 1080p60
             upload_mbps: 0.0,
             max_viewers: 5,
@@ -661,11 +676,20 @@ impl AppConfig {
     fn load_from(p: &std::path::Path) -> Self {
         match std::fs::read_to_string(p) {
             Ok(s) => match Self::parse_with_migration(&s) {
-                Some((c, migrated)) => {
-                    if migrated {
-                        c.save_to(p);
+                Some((c, false)) => c,
+                Some((c, true)) => {
+                    let Ok(_lock) = Self::acquire_write_lock(p) else {
+                        return c;
+                    };
+                    match Self::read_disk_locked(p) {
+                        Ok(Some((c, migrated))) => {
+                            if migrated {
+                                let _ = c.write_atomic_locked(p);
+                            }
+                            c
+                        }
+                        Ok(None) | Err(_) => c,
                     }
-                    c
                 }
                 None => {
                     // Unreadable JSON: keep it aside so a subsequent save never silently
@@ -696,6 +720,19 @@ impl AppConfig {
         }
     }
 
+    /// Parses config JSON and applies the audio-app migration.
+    #[allow(dead_code)]
+    pub fn parse_config_str(raw: &str) -> Result<Self, serde_json::Error> {
+        Self::parse_config_result(raw).map(|(c, _)| c)
+    }
+
+    /// Restores the default call-app exclusion list.
+    #[allow(dead_code)]
+    pub fn restore_default_excluded_apps(&mut self) {
+        self.audio_app_mode = AudioAppMode::Exclude;
+        self.audio_excluded_apps = crate::media::audio::default_call_apps();
+    }
+
     /// Settings from JSON (a UTF-8 BOM, as old Notepad writes, is fine), values kept in range.
     /// Unknown legacy keys (e.g. the removed `viewer_url`) are ignored by serde.
     #[cfg(test)]
@@ -704,7 +741,18 @@ impl AppConfig {
     }
 
     pub(crate) fn parse_with_migration(s: &str) -> Option<(Self, bool)> {
-        let mut c: AppConfig = serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()?;
+        Self::parse_config_result(s).ok()
+    }
+
+    fn parse_config_result(s: &str) -> Result<(Self, bool), serde_json::Error> {
+        let raw = s.trim_start_matches('\u{feff}');
+        let value: serde_json::Value = serde_json::from_str(raw)?;
+        // A legacy file is one that has an explicit `audio` choice but none of the new
+        // per-app fields; new files always serialize both fields (even when empty).
+        let legacy_audio = value.get("audio").is_some()
+            && value.get("audio_app_mode").is_none()
+            && value.get("audio_excluded_apps").is_none();
+        let mut c: AppConfig = serde_json::from_value(value)?;
         c.preset = c.preset.min(crate::pipeline::Preset::ALL.len() - 1);
         c.max_viewers = c.max_viewers.clamp(1, 10);
         c.stream_volume = if c.stream_volume.is_finite() {
@@ -730,6 +778,26 @@ impl AppConfig {
                 .map(|s| s.to_string())
                 .collect();
         }
+        let mut migrated = false;
+        if legacy_audio {
+            match c.audio.clone() {
+                AudioChoice::Auto => {
+                    c.audio_app_mode = AudioAppMode::Exclude;
+                    c.audio_excluded_apps = crate::media::audio::default_call_apps();
+                }
+                AudioChoice::System => {
+                    c.audio_app_mode = AudioAppMode::Exclude;
+                    c.audio_excluded_apps = Vec::new();
+                }
+                AudioChoice::App(a) => {
+                    c.audio_app_mode = AudioAppMode::Include;
+                    c.audio = AudioChoice::Apps(vec![a]);
+                }
+                AudioChoice::Apps(_) => c.audio_app_mode = AudioAppMode::Include,
+                AudioChoice::Off => {}
+            }
+            migrated = true;
+        }
         if let AudioChoice::App(a) = &c.audio {
             c.audio = AudioChoice::Apps(vec![a.clone()]);
         }
@@ -748,7 +816,7 @@ impl AppConfig {
         {
             c.transmitter_signing_key = None;
         }
-        Some((c, false))
+        Ok((c, migrated))
     }
 
     pub fn save(&self) {
@@ -2571,5 +2639,107 @@ mod tests {
             "snapshot vazio vinculado estabelecido para a sala nova"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_auto_audio_migrates_to_exclude_with_default_call_apps() {
+        let cfg = AppConfig::parse_config_str(r#"{"audio":"Auto"}"#).unwrap();
+        let defaults = crate::media::audio::default_call_apps();
+        assert!(
+            !defaults.is_empty(),
+            "a lista padrão de apps de chamada não pode ser vazia"
+        );
+        assert_eq!(cfg.audio_app_mode, AudioAppMode::Exclude);
+        assert_eq!(cfg.audio_excluded_apps, defaults);
+        assert_ne!(cfg.audio, AudioChoice::Off, "áudio permanece ativo");
+    }
+
+    #[test]
+    fn legacy_app_audio_migrates_to_include_with_single_app() {
+        let cfg = AppConfig::parse_config_str(r#"{"audio":{"App":"game.exe"}}"#).unwrap();
+        assert_eq!(cfg.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(cfg.audio, AudioChoice::Apps(vec!["game.exe".to_string()]));
+    }
+
+    #[test]
+    fn legacy_system_audio_migrates_to_exclude_with_empty_list() {
+        let cfg = AppConfig::parse_config_str(r#"{"audio":"System"}"#).unwrap();
+        assert_eq!(cfg.audio_app_mode, AudioAppMode::Exclude);
+        assert!(cfg.audio_excluded_apps.is_empty());
+        assert_eq!(cfg.audio, AudioChoice::System);
+        assert_ne!(cfg.audio, AudioChoice::Off, "áudio permanece ativo");
+    }
+
+    #[test]
+    fn legacy_apps_audio_migrates_to_include_preserving_list() {
+        let cfg = AppConfig::parse_config_str(r#"{"audio":{"Apps":["game.exe","spotify.exe"]}}"#)
+            .unwrap();
+        assert_eq!(cfg.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(
+            cfg.audio,
+            AudioChoice::Apps(vec!["game.exe".to_string(), "spotify.exe".to_string()])
+        );
+    }
+
+    #[test]
+    fn legacy_off_audio_preserves_configured_mode_and_excluded_apps() {
+        let cfg = AppConfig::parse_config_str(
+            r#"{"audio":"Off","audio_app_mode":"Include","audio_excluded_apps":["custom.exe","other.exe"]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.audio, AudioChoice::Off);
+        assert_eq!(cfg.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(
+            cfg.audio_excluded_apps,
+            vec!["custom.exe".to_string(), "other.exe".to_string()]
+        );
+    }
+
+    #[test]
+    fn explicit_empty_excluded_list_is_not_refilled_on_reload() {
+        let dir = temp_config_dir("audio-apps-idempotent");
+        let p = dir.join("config.json");
+        let cfg = AppConfig {
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: Vec::new(),
+            preset: 1,
+            viewer_name: "sala-nova".into(),
+            ..Default::default()
+        };
+        cfg.save_to(&p);
+        let raw = std::fs::read_to_string(&p).unwrap();
+        let loaded = AppConfig::parse_config_str(&raw).unwrap();
+        assert_eq!(loaded.audio_app_mode, AudioAppMode::Exclude);
+        assert!(
+            loaded.audio_excluded_apps.is_empty(),
+            "lista vazia explícita não pode voltar ao padrão"
+        );
+        assert_eq!(loaded.preset, 1);
+        assert_eq!(loaded.viewer_name, "sala-nova");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_default_excluded_apps_restores_call_apps_after_customization_or_clear() {
+        let defaults = crate::media::audio::default_call_apps();
+        assert!(
+            !defaults.is_empty(),
+            "a lista padrão de apps de chamada não pode ser vazia"
+        );
+        let mut cfg = AppConfig {
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["custom.exe".to_string()],
+            ..Default::default()
+        };
+        cfg.restore_default_excluded_apps();
+        assert_eq!(cfg.audio_app_mode, AudioAppMode::Exclude);
+        assert_eq!(cfg.audio_excluded_apps, defaults);
+
+        cfg.audio_excluded_apps.clear();
+        cfg.restore_default_excluded_apps();
+        assert_eq!(
+            cfg.audio_excluded_apps, defaults,
+            "restaurar depois de limpar volta à lista padrão"
+        );
     }
 }
