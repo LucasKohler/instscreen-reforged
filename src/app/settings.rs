@@ -12,6 +12,10 @@ use crate::config::AudioChoice;
 
 const SAVE_FEEDBACK_MS: u64 = 1_500;
 const SAVE_AT_KEY: &str = "instscreen-settings-saved-at";
+const SAVE_FAILED_KEY: &str = "instscreen-settings-save-failed";
+const SAVE_ERROR_PREFIX: &str = "Não foi possível salvar as configurações:";
+const LAST_SAVED_NAME_KEY: &str = "instscreen-settings-last-saved-name";
+const PREVIOUS_PC_AUDIO_KEY: &str = "instscreen-settings-previous-pc-audio";
 const PENDING_LINK_KEY: &str = "instscreen-settings-pending-new-link";
 #[cfg(test)]
 const TEST_SAVE_PATH_KEY: &str = "instscreen-settings-test-save-path";
@@ -19,30 +23,40 @@ const TEST_SAVE_PATH_KEY: &str = "instscreen-settings-test-save-path";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QualityChoice {
     Auto,
+    P1440_60,
     P1080_60,
+    P720_60,
     P720_30,
 }
 
-const QUALITY_OPTIONS: [(&str, QualityChoice); 3] = [
+const QUALITY_OPTIONS: [(&str, QualityChoice); 5] = [
     ("AUTO", QualityChoice::Auto),
     ("1080p60", QualityChoice::P1080_60),
     ("720p30", QualityChoice::P720_30),
+    ("720p60", QualityChoice::P720_60),
+    ("1440p60", QualityChoice::P1440_60),
 ];
 
 fn quality_choice(cfg: &crate::config::AppConfig) -> QualityChoice {
-    if cfg.quality_auto && cfg.preset >= 2 {
+    if cfg.quality_auto && cfg.preset == 2 {
         QualityChoice::Auto
-    } else if cfg.preset == 0 {
-        QualityChoice::P720_30
     } else {
-        QualityChoice::P1080_60
+        match cfg.preset {
+            0 => QualityChoice::P720_30,
+            1 => QualityChoice::P720_60,
+            2 => QualityChoice::P1080_60,
+            3 => QualityChoice::P1440_60,
+            _ => QualityChoice::P1080_60,
+        }
     }
 }
 
 fn quality_hint(choice: QualityChoice) -> &'static str {
     match choice {
         QualityChoice::Auto => "No AUTO, cada amigo recebe o que o PC e a internet dele aguentam.",
+        QualityChoice::P1440_60 => "1440p a 60 fps; exige mais do PC e da internet.",
         QualityChoice::P1080_60 => "1080p a 60 fps; a taxa se adapta à internet de cada amigo.",
+        QualityChoice::P720_60 => "720p a 60 fps; mais leve que 1080p60 e mais fluido que 720p30.",
         QualityChoice::P720_30 => "720p a 30 fps; mais leve para internet lenta ou PC modesto.",
     }
 }
@@ -125,8 +139,54 @@ fn save_feedback_visible(elapsed: Duration) -> bool {
 }
 
 fn mark_saved(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SAVE_AT_KEY), Instant::now()));
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique(SAVE_AT_KEY), Instant::now());
+        d.insert_temp(egui::Id::unique(SAVE_FAILED_KEY), false);
+    });
     ctx.request_repaint_after(Duration::from_millis(SAVE_FEEDBACK_MS));
+}
+
+fn clear_saved_feedback(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SAVE_FAILED_KEY), true));
+    ctx.request_repaint();
+}
+
+fn settings_save_path(_ctx: &egui::Context) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(path) =
+            _ctx.data(|d| d.get_temp::<std::path::PathBuf>(egui::Id::unique(TEST_SAVE_PATH_KEY)))
+        {
+            return Some(path);
+        }
+    }
+    crate::config::path()
+}
+
+fn audio_matches_saved(expected: &AudioChoice, saved: &AudioChoice) -> bool {
+    expected == saved
+        || matches!(
+            (expected, saved),
+            (AudioChoice::App(app), AudioChoice::Apps(list))
+                if list.len() == 1 && list[0] == *app
+        )
+}
+
+/// Verifies the settings just written actually reached the disk. `save_to`
+/// swallows the I/O error, so the read-back is the only way to know whether
+/// the UI may show SALVO.
+fn settings_persisted(cfg: &crate::config::AppConfig, path: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Some((saved, _)) = crate::config::AppConfig::parse_with_migration(&text) else {
+        return false;
+    };
+    cfg.viewer_name == saved.viewer_name
+        && audio_matches_saved(&cfg.audio, &saved.audio)
+        && cfg.preset == saved.preset
+        && cfg.quality_auto == saved.quality_auto
+        && cfg.open_with_windows == saved.open_with_windows
 }
 
 fn pending_link_id() -> egui::Id {
@@ -355,36 +415,80 @@ fn link_action_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 impl App {
-    fn save_settings(&mut self, ctx: &egui::Context) {
-        #[cfg(test)]
-        {
-            if let Some(path) =
-                ctx.data(|d| d.get_temp::<std::path::PathBuf>(egui::Id::unique(TEST_SAVE_PATH_KEY)))
-            {
+    fn save_settings(&mut self, ctx: &egui::Context) -> bool {
+        let result = match settings_save_path(ctx) {
+            Some(path) => {
                 self.cfg.save_to(&path);
+                if settings_persisted(&self.cfg, &path) {
+                    Ok(())
+                } else {
+                    Err("não foi possível gravar a configuração em disco".to_string())
+                }
+            }
+            None => Err("caminho da configuração indisponível".to_string()),
+        };
+        match result {
+            Ok(()) => {
+                if self
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with(SAVE_ERROR_PREFIX))
+                {
+                    self.error = None;
+                }
                 mark_saved(ctx);
-                return;
+                ctx.request_repaint();
+                true
+            }
+            Err(e) => {
+                self.error = Some(format!("{SAVE_ERROR_PREFIX} {e}."));
+                clear_saved_feedback(ctx);
+                false
             }
         }
-        self.cfg.save();
-        mark_saved(ctx);
     }
 
     fn saved_recently(&self, ctx: &egui::Context) -> bool {
+        if ctx
+            .data(|d| d.get_temp::<bool>(egui::Id::unique(SAVE_FAILED_KEY)))
+            .unwrap_or(false)
+        {
+            return false;
+        }
         ctx.data(|d| d.get_temp::<Instant>(egui::Id::unique(SAVE_AT_KEY)))
             .is_some_and(|at| save_feedback_visible(at.elapsed()))
     }
 
+    fn saved_viewer_name(&self, ctx: &egui::Context) -> String {
+        if let Some(name) =
+            ctx.data(|d| d.get_temp::<String>(egui::Id::unique(LAST_SAVED_NAME_KEY)))
+        {
+            return name;
+        }
+        settings_save_path(ctx)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| crate::config::AppConfig::parse_with_migration(&text))
+            .map(|(cfg, _)| cfg.viewer_name)
+            .unwrap_or_default()
+    }
+
     fn apply_name_edit(&mut self, ctx: &egui::Context, finished: bool) -> bool {
+        let raw = self.cfg.viewer_name.clone();
         let cleaned = if finished {
-            sanitize_viewer_name(&self.cfg.viewer_name)
+            sanitize_viewer_name(&raw)
         } else {
-            sanitize_viewer_name_live(&self.cfg.viewer_name)
+            sanitize_viewer_name_live(&raw)
         };
-        let changed = cleaned != self.cfg.viewer_name;
-        self.cfg.viewer_name = cleaned;
-        if changed || finished {
-            self.save_settings(ctx);
+        let changed = cleaned != raw;
+        self.cfg.viewer_name = cleaned.clone();
+        let valid = !cleaned.is_empty() && sanitize_viewer_name(&cleaned) == cleaned;
+        let dirty_valid = valid && cleaned != self.saved_viewer_name(ctx);
+        if changed || finished || dirty_valid {
+            if self.save_settings(ctx) {
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::unique(LAST_SAVED_NAME_KEY), cleaned);
+                });
+            }
             true
         } else {
             false
@@ -394,7 +498,9 @@ impl App {
     fn apply_quality(&mut self, choice: QualityChoice, ctx: &egui::Context) -> bool {
         let (quality_auto, preset) = match choice {
             QualityChoice::Auto => (true, 2),
+            QualityChoice::P1440_60 => (false, 3),
             QualityChoice::P1080_60 => (false, 2),
+            QualityChoice::P720_60 => (false, 1),
             QualityChoice::P720_30 => (false, 0),
         };
         let changed = self.cfg.quality_auto != quality_auto || self.cfg.preset != preset;
@@ -410,11 +516,21 @@ impl App {
         if pc_audio_enabled(&self.cfg) == enabled {
             return false;
         }
-        self.cfg.audio = if enabled {
-            AudioChoice::Auto
+        if enabled {
+            let restored = ctx
+                .data(|d| d.get_temp::<AudioChoice>(egui::Id::unique(PREVIOUS_PC_AUDIO_KEY)))
+                .filter(|choice| !matches!(choice, AudioChoice::Off))
+                .unwrap_or(AudioChoice::Auto);
+            self.cfg.audio = restored;
         } else {
-            AudioChoice::Off
-        };
+            let previous = self.cfg.audio.clone();
+            if !matches!(previous, AudioChoice::Off) {
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::unique(PREVIOUS_PC_AUDIO_KEY), previous);
+                });
+            }
+            self.cfg.audio = AudioChoice::Off;
+        }
         self.save_settings(ctx);
         true
     }
@@ -496,9 +612,20 @@ impl App {
                 mark_saved(ctx);
             }
             Err(e) => {
-                self.error = Some(format!(
-                    "Não foi possível salvar o novo link. O convite atual continua valendo. ({e:#})"
-                ));
+                let saved_new_room = self
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.room() != &target);
+                if saved_new_room {
+                    mark_saved(ctx);
+                    self.error = Some(format!(
+                        "O novo link foi salvo em disco, mas o publicador falhou ao reiniciar. O link anterior foi revogado; tente novamente. ({e:#})"
+                    ));
+                } else {
+                    self.error = Some(format!(
+                        "Não foi possível salvar o novo link. O convite atual continua valendo. ({e:#})"
+                    ));
+                }
             }
         }
         ctx.request_repaint();
@@ -604,7 +731,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let gap = 20.0;
-                let width = ((ui.available_width() - gap) / 3.0).max(84.0);
+                let count = QUALITY_OPTIONS.len() as f32;
+                let width = ((ui.available_width() - gap * (count - 1.0)) / count).max(84.0);
                 for (label, choice) in QUALITY_OPTIONS {
                     if quality_option(ui, label, current == choice, width).clicked() {
                         picked = Some(choice);
@@ -860,6 +988,147 @@ mod tests {
         assert!(app.set_pc_audio_capture(true, &ctx));
         assert!(matches!(app.cfg.audio, AudioChoice::Auto));
         assert!(matches!(disk(&path).audio, AudioChoice::Auto));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_name_edit_saves_immediately_without_blur() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, path) = temp_profile("name-live", &ctx);
+
+        app.cfg.viewer_name = "Beatriz".into();
+        assert!(app.apply_name_edit(&ctx, false));
+        assert_eq!(disk(&path).viewer_name, "Beatriz");
+        assert!(app.saved_recently(&ctx));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_reports_error_and_does_not_show_saved_feedback() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, path) = temp_profile("save-fail", &ctx);
+
+        app.cfg.viewer_name = "Ana".into();
+        assert!(app.apply_name_edit(&ctx, true));
+        assert_eq!(disk(&path).viewer_name, "Ana");
+        assert!(app.saved_recently(&ctx));
+
+        let blocker = dir.join("sem-escrita");
+        std::fs::create_dir_all(&blocker).unwrap();
+        remember_test_save_path(&ctx, &blocker);
+        app.cfg.viewer_name = "Bia".into();
+        app.apply_name_edit(&ctx, true);
+
+        assert_eq!(disk(&path).viewer_name, "Ana");
+        assert!(!app.saved_recently(&ctx), "falha não pode exibir SALVO");
+        let error = app.error.as_deref().expect("erro de salvamento visível");
+        assert!(error.to_lowercase().contains("salvar"), "erro: {error}");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pc_audio_toggle_restores_previous_app_selection() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, path) = temp_profile("audio-apps", &ctx);
+        let apps = vec!["Spotify".to_string(), "Discord".to_string()];
+        app.cfg.audio = AudioChoice::Apps(apps.clone());
+        app.cfg.save_to(&path);
+
+        assert!(app.set_pc_audio_capture(false, &ctx));
+        assert_eq!(app.cfg.audio, AudioChoice::Off);
+        assert_eq!(disk(&path).audio, AudioChoice::Off);
+
+        assert!(app.set_pc_audio_capture(true, &ctx));
+        assert_eq!(app.cfg.audio, AudioChoice::Apps(apps.clone()));
+        assert_eq!(disk(&path).audio, AudioChoice::Apps(apps));
+
+        app.cfg.audio = AudioChoice::System;
+        app.cfg.save_to(&path);
+        assert!(app.set_pc_audio_capture(false, &ctx));
+        assert!(app.set_pc_audio_capture(true, &ctx));
+        assert_eq!(app.cfg.audio, AudioChoice::System);
+        assert_eq!(disk(&path).audio, AudioChoice::System);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_preset_one_displays_capture_preset_720p60() {
+        let legacy = AppConfig::parse(r#"{"preset":1}"#).unwrap();
+        let mut app = App::test_fixture();
+        app.cfg = legacy;
+        let capture = app.preset();
+        assert_eq!((capture.height, capture.fps), (720, 60));
+
+        let choice = quality_choice(&app.cfg);
+        let label = QUALITY_OPTIONS
+            .iter()
+            .find(|(_, option)| *option == choice)
+            .map(|(label, _)| *label);
+        assert_eq!(label, Some("720p60"));
+    }
+
+    #[test]
+    fn link_rotation_pre_save_failure_keeps_old_link_and_says_so() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, path) = temp_profile("rotate-pre-fail", &ctx);
+        let _broker = with_owner(&mut app, &path);
+        let old_room = app.owner.as_ref().unwrap().room().clone();
+        let old_link = app.fixed_invite().expect("convite antigo");
+
+        let write_lock = path.with_extension("write.lock");
+        let _ = std::fs::remove_file(&write_lock);
+        std::fs::create_dir_all(&write_lock).unwrap();
+
+        app.confirm_link_rotation(&ctx);
+
+        assert_eq!(app.owner.as_ref().unwrap().room(), &old_room);
+        assert_eq!(app.cfg.room.as_ref(), Some(&old_room));
+        assert_eq!(disk(&path).room.as_ref(), Some(&old_room));
+        assert_eq!(app.fixed_invite().as_deref(), Some(old_link.as_str()));
+        let error = app.error.as_deref().expect("mensagem de falha");
+        assert!(
+            error.contains("Não foi possível salvar o novo link"),
+            "erro: {error}"
+        );
+        assert!(error.contains("continua valendo"), "erro: {error}");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_rotation_post_save_publisher_failure_reports_saved_new_link() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, path) = temp_profile("rotate-post-fail", &ctx);
+        let _broker = with_owner(&mut app, &path);
+        let old_room = app.owner.as_ref().unwrap().room().clone();
+
+        app.cfg.brokers.clear();
+        app.confirm_link_rotation(&ctx);
+
+        let new_room = app.owner.as_ref().unwrap().room().clone();
+        assert_ne!(new_room, old_room);
+        assert_eq!(app.cfg.room.as_ref(), Some(&new_room));
+        assert_eq!(disk(&path).room.as_ref(), Some(&new_room));
+        let error = app.error.as_deref().expect("mensagem de falha");
+        assert!(
+            error.contains("novo link") && error.contains("salvo"),
+            "erro: {error}"
+        );
+        assert!(error.contains("publicador"), "erro: {error}");
+        assert!(
+            error.contains("reiniciar") || error.contains("iniciar"),
+            "erro: {error}"
+        );
+        assert!(!error.contains("continua valendo"), "erro: {error}");
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
