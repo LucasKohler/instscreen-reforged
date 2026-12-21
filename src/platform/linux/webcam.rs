@@ -495,7 +495,7 @@ fn candidates() -> Vec<Candidate> {
         .iter()
         .map(|d| {
             let props = d.properties();
-            let path = props.as_ref().and_then(device_link);
+            let path = props.as_deref().and_then(device_link);
             let usable = d.caps().is_some_and(|c| {
                 c.iter()
                     .any(|s| matches!(s.name().as_str(), "video/x-raw" | "image/jpeg"))
