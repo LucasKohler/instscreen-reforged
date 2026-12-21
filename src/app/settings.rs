@@ -31,7 +31,6 @@ enum QualityChoice {
     P720_30,
 }
 
-#[cfg(test)]
 const QUALITY_OPTIONS: [(&str, QualityChoice); 5] = [
     ("AUTO", QualityChoice::Auto),
     ("1080p60", QualityChoice::P1080_60),
@@ -40,11 +39,12 @@ const QUALITY_OPTIONS: [(&str, QualityChoice); 5] = [
     ("1440p60", QualityChoice::P1440_60),
 ];
 
-const QUALITY_VISIBLE_OPTIONS: [(&str, QualityChoice); 3] = [
-    ("AUTO", QualityChoice::Auto),
-    ("1080p60", QualityChoice::P1080_60),
-    ("720p30", QualityChoice::P720_30),
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveBadgeState {
+    Idle,
+    Saved,
+    Failed,
+}
 
 fn quality_choice(cfg: &crate::config::AppConfig) -> QualityChoice {
     if cfg.quality_auto && cfg.preset == 2 {
@@ -217,6 +217,15 @@ fn tint(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
+fn save_failed(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(SAVE_FAILED_KEY)))
+        .unwrap_or(false)
+}
+
+fn switch_accessible_label(base: &str, on: bool) -> String {
+    format!("{base}: {}", if on { "ligado" } else { "desligado" })
+}
+
 fn field_label(ui: &mut egui::Ui, text: &str) {
     field_label_colored(ui, text, muted_fg());
 }
@@ -270,7 +279,7 @@ fn settings_text_input(ui: &mut egui::Ui, value: &mut String) -> egui::Response 
 fn settings_header(
     ui: &mut egui::Ui,
     rect: egui::Rect,
-    saved_active: bool,
+    badge: SaveBadgeState,
     back_clicked: &mut bool,
 ) {
     let painter = ui.painter();
@@ -307,7 +316,7 @@ fn settings_header(
             .max_rect(inner)
             .layout(Layout::right_to_left(Align::Center)),
         |ui| {
-            saved_badge(ui, saved_active);
+            saved_badge(ui, badge);
         },
     );
 }
@@ -368,17 +377,25 @@ fn header_back_button(ui: &mut egui::Ui) -> egui::Response {
     }
 }
 
-fn saved_badge(ui: &mut egui::Ui, active: bool) -> egui::Response {
+fn saved_badge(ui: &mut egui::Ui, state: SaveBadgeState) -> egui::Response {
+    let failed = state == SaveBadgeState::Failed;
+    let color = if failed { warn() } else { accent() };
+    let text = if failed {
+        "! ERRO AO SALVAR"
+    } else {
+        "✓ SALVO"
+    };
+    let accessible = if failed { "ERRO AO SALVAR" } else { "SALVO" };
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let response = ui.add(
-        egui::Button::new(rich("✓ SALVO", 11.0, accent()))
+        egui::Button::new(rich(text, 11.0, color))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
             .min_size(vec2(0.0, 30.0)),
     );
     let rect = response.rect;
     let mut shapes = Vec::new();
-    if active {
+    if state == SaveBadgeState::Saved {
         shapes.push(egui::Shape::convex_polygon(
             chamfer_polygon(rect.expand(3.0), 9.0),
             tint(accent(), 30),
@@ -388,10 +405,10 @@ fn saved_badge(ui: &mut egui::Ui, active: bool) -> egui::Response {
     shapes.push(egui::Shape::convex_polygon(
         chamfer_polygon(rect, 6.0),
         surface_2(),
-        Stroke::new(1.0, tint(accent(), 102)),
+        Stroke::new(1.0, tint(color, 102)),
     ));
     ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "SALVO"));
+    response.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Label, true, accessible));
     response
 }
 
@@ -549,10 +566,7 @@ impl App {
     }
 
     fn saved_recently(&self, ctx: &egui::Context) -> bool {
-        if ctx
-            .data(|d| d.get_temp::<bool>(egui::Id::unique(SAVE_FAILED_KEY)))
-            .unwrap_or(false)
-        {
+        if save_failed(ctx) {
             return false;
         }
         ctx.data(|d| d.get_temp::<Instant>(egui::Id::unique(SAVE_AT_KEY)))
@@ -726,7 +740,13 @@ impl App {
         );
 
         let ctx = ui.ctx().clone();
-        let saved_active = self.saved_recently(&ctx);
+        let badge = if save_failed(&ctx) {
+            SaveBadgeState::Failed
+        } else if self.saved_recently(&ctx) {
+            SaveBadgeState::Saved
+        } else {
+            SaveBadgeState::Idle
+        };
         let full = ui.available_rect_before_wrap();
         ui.painter().rect_filled(full, 0.0, bg());
         paint_tactical_grid(ui.painter(), full);
@@ -744,7 +764,7 @@ impl App {
         );
 
         let mut back_clicked = false;
-        settings_header(ui, header_rect, saved_active, &mut back_clicked);
+        settings_header(ui, header_rect, badge, &mut back_clicked);
         if back_clicked {
             self.voltar();
         }
@@ -822,10 +842,10 @@ impl App {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let count = QUALITY_VISIBLE_OPTIONS.len() as f32;
+                        let count = QUALITY_OPTIONS.len() as f32;
                         let width =
                             ((ui.available_width() - 4.0 * (count - 1.0)) / count).max(84.0);
-                        for (label, choice) in QUALITY_VISIBLE_OPTIONS {
+                        for (label, choice) in QUALITY_OPTIONS {
                             if quality_option(ui, label, current == choice, width).clicked() {
                                 picked = Some(choice);
                             }
@@ -850,7 +870,16 @@ impl App {
                     ui.label(sb("Capturar som do sistema", 15.5).color(tx()));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let _ = tactile_switch(ui, &mut next, accent(), true);
+                    let response = tactile_switch(ui, &mut next, accent(), true);
+                    let accessible = switch_accessible_label("Áudio do PC", next);
+                    response.widget_info(move || {
+                        egui::WidgetInfo::selected(
+                            egui::Role::CheckBox,
+                            true,
+                            next,
+                            accessible.clone(),
+                        )
+                    });
                 });
             });
             ui.add_space(2.0);
@@ -1108,7 +1137,16 @@ impl App {
                     ui.label(muted("Sua sala fica online assim que o PC liga", 13.0));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let _ = tactile_switch(ui, &mut next, accent(), true);
+                    let response = tactile_switch(ui, &mut next, accent(), true);
+                    let accessible = switch_accessible_label("Abrir com o Windows", next);
+                    response.widget_info(move || {
+                        egui::WidgetInfo::selected(
+                            egui::Role::CheckBox,
+                            true,
+                            next,
+                            accessible.clone(),
+                        )
+                    });
                 });
             });
         });
@@ -2058,12 +2096,55 @@ mod tests {
             "autosave deve acender o glow do badge SALVO"
         );
 
+        let blocker = dir.join("sem-escrita");
+        std::fs::create_dir_all(&blocker).unwrap();
+        remember_test_save_path(&ctx, &blocker);
+        app.cfg.viewer_name = "Bia".into();
+        app.apply_name_edit(&ctx, true);
+        assert_eq!(disk(&path).viewer_name, "Lucas");
+        assert!(!app.saved_recently(&ctx));
+        let failed = render_settings_page(&ctx, &mut app, Vec::new(), egui::vec2(1100.0, 2600.0));
+        let failed_colors = rendered_settings_text_colors(&failed);
+        assert!(
+            !failed_colors
+                .iter()
+                .any(|(t, _)| t.to_uppercase().contains("SALVO")),
+            "falha após autosave não pode manter o badge SALVO: {failed_colors:?}"
+        );
+        assert!(
+            failed_colors
+                .iter()
+                .any(|(t, c)| t.contains("ERRO AO SALVAR") && *c == warn()),
+            "falha deve mostrar badge de erro coerente: {failed_colors:?}"
+        );
+        assert!(
+            !has_rendered_color(&failed, tint(accent(), 30)),
+            "falha não pode manter o glow lima do badge SALVO"
+        );
+
+        remember_test_save_path(&ctx, &path);
+        app.cfg.viewer_name = "Ana".into();
+        app.apply_name_edit(&ctx, true);
+        let recovered =
+            render_settings_page(&ctx, &mut app, Vec::new(), egui::vec2(1100.0, 2600.0));
+        let recovered_colors = rendered_settings_text_colors(&recovered);
+        assert!(
+            recovered_colors
+                .iter()
+                .any(|(t, c)| t.contains("SALVO") && *c == accent()),
+            "autosave seguinte deve restaurar o badge SALVO: {recovered_colors:?}"
+        );
+        assert!(
+            has_rendered_color(&recovered, tint(accent(), 30)),
+            "autosave seguinte deve reacender o glow do badge"
+        );
+
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn tela04_quality_segmented_has_three_options_and_persists_click() {
+    fn tela04_quality_segmented_has_all_options_and_persists_each_preset() {
         let ctx = egui::Context::default();
         fonts(&ctx);
         style(&ctx);
@@ -2071,15 +2152,16 @@ mod tests {
         let size = egui::vec2(1100.0, 2600.0);
         let output = render_settings_page(&ctx, &mut app, Vec::new(), size);
         let texts = rendered_settings_texts(&output);
-        for expected in ["AUTO", "1080P60", "720P30"] {
+        for expected in ["AUTO", "1080P60", "720P30", "720P60", "1440P60"] {
             assert!(
                 texts.iter().any(|t| t == expected),
                 "opção {expected:?} ausente: {texts:?}"
             );
         }
+        let colors = rendered_settings_text_colors(&output);
         assert!(
-            !texts.iter().any(|t| t == "1440P60" || t == "720P60"),
-            "controle deve ter só AUTO, 1080P60 e 720P30: {texts:?}"
+            colors.iter().any(|(t, c)| t == "AUTO" && *c == ink()),
+            "AUTO deve iniciar marcado: {colors:?}"
         );
         assert!(
             texts
@@ -2088,14 +2170,91 @@ mod tests {
                     .contains("No AUTO, cada amigo recebe o que o PC e a internet dele aguentam.")),
             "texto de ajuda do AUTO ausente: {texts:?}"
         );
-        let center = rendered_text_center(&output, "720P30").expect("botão 720P30");
-        click_settings_position(&ctx, &mut app, center, size);
-        assert!(!app.cfg.quality_auto);
-        assert_eq!(app.cfg.preset, 0);
-        let saved = disk(&path);
-        assert!(!saved.quality_auto);
-        assert_eq!(saved.preset, 0);
-        assert!(app.saved_recently(&ctx));
+
+        let steps = [
+            ("1080P60", false, 2),
+            ("720P30", false, 0),
+            ("720P60", false, 1),
+            ("1440P60", false, 3),
+            ("AUTO", true, 2),
+        ];
+        for (label, quality_auto, preset) in steps {
+            let output = render_settings_page(&ctx, &mut app, Vec::new(), size);
+            let center = rendered_text_center(&output, label).expect("opção de qualidade");
+            click_settings_position(&ctx, &mut app, center, size);
+            assert_eq!(app.cfg.quality_auto, quality_auto, "opção {label}");
+            assert_eq!(app.cfg.preset, preset, "opção {label}");
+            let saved = disk(&path);
+            assert_eq!(saved.quality_auto, quality_auto, "disco: {label}");
+            assert_eq!(saved.preset, preset, "disco: {label}");
+            assert!(app.saved_recently(&ctx), "autosave: {label}");
+            let output = render_settings_page(&ctx, &mut app, Vec::new(), size);
+            let colors = rendered_settings_text_colors(&output);
+            assert!(
+                colors.iter().any(|(t, c)| t == label && *c == ink()),
+                "{label} deve ficar marcado após o clique: {colors:?}"
+            );
+        }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tela04_quality_legacy_720p60_and_1440p60_profiles_are_marked() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let (mut app, dir, path) = temp_profile("tela04-quality-legacy", &ctx);
+        let size = egui::vec2(1100.0, 2600.0);
+        for (preset, label, expected) in [
+            (1, "720P60", QualityChoice::P720_60),
+            (3, "1440P60", QualityChoice::P1440_60),
+        ] {
+            app.cfg.quality_auto = false;
+            app.cfg.preset = preset;
+            app.cfg.save_to(&path);
+            assert_eq!(quality_choice(&app.cfg), expected);
+            assert_eq!(quality_choice(&disk(&path)), expected);
+
+            let output = render_settings_page(&ctx, &mut app, Vec::new(), size);
+            let colors = rendered_settings_text_colors(&output);
+            assert!(
+                colors.iter().any(|(t, c)| t == label && *c == ink()),
+                "perfil legado {label} deve renderizar marcado: {colors:?}"
+            );
+            let center = rendered_text_center(&output, "AUTO").expect("opção AUTO");
+            click_settings_position(&ctx, &mut app, center, size);
+            assert!(
+                app.cfg.quality_auto,
+                "recuperar perfil legado {label} via AUTO"
+            );
+            assert!(disk(&path).quality_auto);
+        }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tela04_switches_expose_descriptive_accessible_names() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        ctx.enable_accesskit();
+        let (mut app, dir, _path) = temp_profile("tela04-a11y-switches", &ctx);
+        let output = render_settings_page(&ctx, &mut app, Vec::new(), egui::vec2(1100.0, 2600.0));
+        let tree = format!("{:?}", output.platform_output.accesskit_update);
+        assert!(
+            tree.contains("Áudio do PC: ligado"),
+            "switch de áudio precisa de nome acessível descritivo: {tree}"
+        );
+        if cfg!(target_os = "windows") {
+            assert!(
+                tree.contains("Abrir com o Windows: desligado"),
+                "switch de abertura com o Windows precisa de nome acessível descritivo: {tree}"
+            );
+        }
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
