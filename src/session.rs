@@ -2088,3 +2088,134 @@ mod room_rotation_tests {
         assert_eq!(fifth, AdmissionDecision::RoomFull);
     }
 }
+
+#[cfg(test)]
+mod webcam_preview_contract_tests {
+    use super::*;
+    use crate::media::webcam::WebcamPreviewSlot;
+    use std::sync::Arc;
+
+    #[test]
+    fn webcam_toggle_keeps_fixed_room_and_screen_intact() {
+        let fixed_room = Room::generate();
+        let expected_id = fixed_room.id.clone();
+        let expected_token = fixed_room.token.clone();
+        let screen = Source::Monitor {
+            index: 0,
+            name: "Tela principal".into(),
+            w: 1920,
+            h: 1080,
+        };
+        let camera = Source::Webcam {
+            name: "Câmera de teste".into(),
+            link: "test://webcam-0".into(),
+        };
+        let mut cfg = SessionConfig {
+            screen: Some(screen.clone()),
+            webcam: Some(camera.clone()),
+            preset: Preset {
+                height: 1080,
+                fps: 60,
+                kbps: 9_000,
+            },
+            audio: crate::audio::AudioMode::Off,
+            upload_kbps: 20_000,
+            max_peers: 2,
+            http_port: 0,
+            relay: None,
+            stats_csv: None,
+            cursor: false,
+            room: fixed_room.clone(),
+            room_acquisition: None,
+        };
+        assert_eq!(cfg.tracks(), (true, true));
+        assert_eq!(cfg.room, fixed_room);
+        assert!(cfg.room.has_generated_shape());
+
+        cfg.webcam = None;
+        assert_eq!(
+            cfg.tracks(),
+            (true, false),
+            "webcam desligada mantém a tela"
+        );
+        assert_eq!(cfg.room.id, expected_id, "sala fixa preservada ao desligar");
+        assert_eq!(
+            cfg.room.token, expected_token,
+            "token fixo preservado ao desligar"
+        );
+        assert_eq!(cfg.screen, Some(screen.clone()));
+
+        cfg.webcam = Some(camera.clone());
+        assert_eq!(cfg.tracks(), (true, true), "webcam religada ao vivo");
+        assert_eq!(cfg.room.id, expected_id, "sala fixa preservada ao religar");
+        assert_eq!(
+            cfg.room.token, expected_token,
+            "token fixo preservado ao religar"
+        );
+        assert_eq!(cfg.screen, Some(screen));
+        assert_eq!(cfg.webcam, Some(camera));
+    }
+
+    #[test]
+    fn shared_webcam_preview_buffer_tracks_latest_frame() {
+        let slot = WebcamPreviewSlot::new();
+        let shared = slot.frame_slot();
+        assert!(shared.lock().unwrap().is_none());
+
+        let first: Arc<[u8]> = vec![10; 2 * 4].into();
+        let published = slot.publish(2, 1, first.clone()).expect("quadro válido");
+        assert_eq!((published.width, published.height), (2, 1));
+
+        let seen = shared
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("quadro no buffer compartilhado");
+        assert_eq!((seen.width, seen.height, seen.seq), (2, 1, 1));
+        assert_eq!(&*seen.rgba, &*first);
+
+        let second: Arc<[u8]> = vec![20; 3 * 4].into();
+        let published = slot.publish(1, 3, second.clone()).expect("quadro válido");
+        assert_eq!(published.seq, 2);
+
+        let seen = shared.lock().unwrap().clone().expect("quadro mais recente");
+        assert_eq!((seen.width, seen.height, seen.seq), (1, 3, 2));
+        assert_eq!(&*seen.rgba, &*second);
+    }
+
+    #[test]
+    fn webcam_preview_clears_deterministically_on_disable_and_exit() {
+        let slot = WebcamPreviewSlot::new();
+        let shared = slot.frame_slot();
+        let rgba: Arc<[u8]> = vec![30; 2 * 2 * 4].into();
+        let weak = Arc::downgrade(&rgba);
+        slot.publish(2, 2, rgba).expect("quadro válido");
+        assert!(shared.lock().unwrap().is_some());
+
+        slot.clear();
+        assert!(!slot.is_active(), "webcam desligada sem frame ativo");
+        assert!(
+            shared.lock().unwrap().is_none(),
+            "buffer compartilhado limpo ao desligar"
+        );
+        assert!(
+            weak.upgrade().is_none(),
+            "bytes do preview liberados ao desligar"
+        );
+
+        let next = slot.publish(1, 1, vec![1, 2, 3, 4]).expect("quadro válido");
+        assert!(next.seq > 1, "religar a webcam retoma a sequência");
+        let next_weak = Arc::downgrade(&next.rgba);
+        drop(next);
+        assert!(
+            next_weak.upgrade().is_some(),
+            "novo quadro ativo após religar"
+        );
+        drop(shared);
+        drop(slot);
+        assert!(
+            next_weak.upgrade().is_none(),
+            "buffer e frame liberados ao sair"
+        );
+    }
+}
