@@ -1339,6 +1339,19 @@ pub struct App {
     pub(super) decode_budget: std::sync::Arc<crate::stats::SharedDecodeBudget>,
     /// Our own stream, on the live page.
     pub(super) self_view: VideoView,
+    /// Local camera preview on Tela 02; dropped deterministically when the
+    /// webcam is toggled off, the device changes, the picker closes or a
+    /// transmission starts.
+    pub(super) webcam_preview: Option<crate::webcam::WebcamPreview>,
+    /// Camera link the current picker preview was started for.
+    pub(super) webcam_preview_link: Option<String>,
+    /// Error from the picker preview worker (or an invalid camera path).
+    pub(super) webcam_preview_error: Option<String>,
+    /// Error from the last live WEBCAM ON tap.
+    pub(super) live_webcam_error: Option<String>,
+    /// Preview textures for the picker preview and the live PiP.
+    pub(super) webcam_picker_tex: Option<(u64, egui::TextureHandle)>,
+    pub(super) webcam_live_tex: Option<(u64, egui::TextureHandle)>,
     /// Modal dialog over the live player to add another screen by link.
     pub(super) adding: bool,
     pub(super) adding_focus: bool,
@@ -1616,6 +1629,12 @@ impl App {
             spare_views: vec![],
             decode_budget: std::sync::Arc::new(crate::stats::SharedDecodeBudget::default()),
             self_view: VideoView::default(),
+            webcam_preview: None,
+            webcam_preview_link: None,
+            webcam_preview_error: None,
+            live_webcam_error: None,
+            webcam_picker_tex: None,
+            webcam_live_tex: None,
             adding: false,
             adding_focus: false,
             add_error: None,
@@ -1741,6 +1760,12 @@ impl App {
             spare_views: vec![],
             decode_budget: Arc::new(crate::stats::SharedDecodeBudget::default()),
             self_view: VideoView::default(),
+            webcam_preview: None,
+            webcam_preview_link: None,
+            webcam_preview_error: None,
+            live_webcam_error: None,
+            webcam_picker_tex: None,
+            webcam_live_tex: None,
             adding: false,
             adding_focus: false,
             add_error: None,

@@ -1,6 +1,8 @@
 //! "Transmitir" tab: ready view (source, audio, quality, capture) and live control room.
 
-use eframe::egui::{self, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, vec2};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, pos2, vec2,
+};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Duration;
@@ -53,6 +55,281 @@ fn indicador_cam_ui(ui: &mut egui::Ui, sender_tracks: (bool, bool)) {
 /// Empty-screen placeholder: no screen chosen while the webcam is off.
 fn sem_tela() -> SourceChoice {
     SourceChoice::Window(String::new())
+}
+
+fn espelho_uv() -> Rect {
+    Rect::from_min_max(egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0))
+}
+
+fn preview_texture_id(
+    ctx: &egui::Context,
+    cache: &mut Option<(u64, egui::TextureHandle)>,
+    nome: &str,
+    frame: &crate::webcam::PreviewFrame,
+) -> egui::TextureId {
+    if let Some((seq, tex)) = cache.as_ref()
+        && *seq == frame.seq
+    {
+        return tex.id();
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [frame.width as usize, frame.height as usize],
+        &frame.rgba,
+    );
+    let tex = ctx.load_texture(
+        format!("{nome}-{}", frame.seq),
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    let id = tex.id();
+    *cache = Some((frame.seq, tex));
+    id
+}
+
+fn pintar_quadro_espelhado(
+    ui: &egui::Ui,
+    tex: egui::TextureId,
+    rect: Rect,
+    frame: &crate::webcam::PreviewFrame,
+) {
+    let fit = crate::video::fit(rect, frame.width, frame.height);
+    ui.painter().image(tex, fit, espelho_uv(), Color32::WHITE);
+}
+
+fn paint_tactical_bg(ui: &egui::Ui, center: egui::Vec2, color: Color32, intensity: f32) {
+    let rect = ui.max_rect();
+    paint_tactical_grid(ui.painter(), rect);
+    paint_ambient_pool(ui.painter(), rect, center, color, intensity);
+}
+
+/// Glassmorphic HUD pill with a dot and a single exact text Shape.
+fn glass_pill(ui: &egui::Ui, left_top: egui::Pos2, label: &str, dot: Color32) -> Rect {
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(label.to_string(), FontId::new(10.0, mono()), text());
+    let size = vec2(
+        10.0 + 6.0 + 6.0 + galley.size().x + 10.0,
+        galley.size().y.max(11.0) + 10.0,
+    );
+    let rect = Rect::from_min_size(left_top, size);
+    painter.rect_filled(rect, CORNER_RADIUS, glass_hud_fill());
+    painter.rect_stroke(
+        rect,
+        CORNER_RADIUS,
+        Stroke::new(1.0, border()),
+        egui::StrokeKind::Inside,
+    );
+    painter.circle_filled(pos2(rect.left() + 13.0, rect.center().y), 3.0, dot);
+    painter.galley(
+        pos2(rect.left() + 22.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        text(),
+    );
+    rect
+}
+
+fn glass_text(ui: &egui::Ui, left_top: egui::Pos2, text: &str, color: Color32) -> Rect {
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::new(9.5, mono()), color);
+    let rect = Rect::from_min_size(left_top, galley.size() + vec2(16.0, 10.0));
+    painter.rect_filled(rect, CORNER_RADIUS, glass_hud_fill());
+    painter.rect_stroke(
+        rect,
+        CORNER_RADIUS,
+        Stroke::new(1.0, border()),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + vec2(8.0, 5.0), galley, color);
+    rect
+}
+
+#[allow(dead_code)]
+fn corner_badge(
+    ui: &egui::Ui,
+    left_top: egui::Pos2,
+    text: &str,
+    fill: Color32,
+    color: Color32,
+) -> Rect {
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::new(10.0, display()), color);
+    let rect = Rect::from_min_size(left_top, galley.size() + vec2(12.0, 6.0));
+    painter.rect_filled(rect, 3.0, fill);
+    painter.galley(rect.min + vec2(6.0, 3.0), galley, color);
+    rect
+}
+
+fn chamfer_avatar(ui: &mut egui::Ui, name: &str, size: f32) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let color = avatar_color(name);
+    chamfer_panel(
+        ui.painter(),
+        rect,
+        (size * 0.22).clamp(4.0, CHAMFER_SM),
+        color.gamma_multiply(0.18),
+        Stroke::new(1.0, color.gamma_multiply(0.65)),
+        false,
+        None,
+    );
+    let initials: String = name
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initials,
+        FontId::new(size * 0.34, display()),
+        color,
+    );
+    rect
+}
+
+/// Cyan action button with an icon + exact label Shape (Stitch invite/copy).
+fn cyan_button(
+    ui: &mut egui::Ui,
+    glyph: Option<&'static str>,
+    label: &str,
+    height: f32,
+    full_width: bool,
+) -> egui::Response {
+    let label_galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), FontId::new(11.5, mono()), ink());
+    let glyph_galley = glyph.map(|g| {
+        ui.painter().layout_no_wrap(
+            gl(g).to_string(),
+            FontId::new(height * 0.36, icons()),
+            ink(),
+        )
+    });
+    let gap = if glyph_galley.is_some() { 8.0 } else { 0.0 };
+    let content_w = glyph_galley.as_ref().map_or(0.0, |g| g.size().x) + gap + label_galley.size().x;
+    let width = if full_width {
+        ui.available_width().max(120.0)
+    } else {
+        (content_w + 34.0).max(132.0)
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let hot = resp.hovered() || resp.is_pointer_button_down_on();
+    let fill = if hot {
+        Color32::from_rgb(0x57, 0xE9, 0xFF)
+    } else {
+        info()
+    };
+    chamfer_panel(
+        ui.painter(),
+        rect,
+        CHAMFER_SM,
+        fill,
+        Stroke::new(1.0, info()),
+        true,
+        None,
+    );
+    let mut x = rect.center().x - content_w / 2.0;
+    if let Some(g) = glyph_galley {
+        let y = rect.center().y - g.size().y / 2.0;
+        ui.painter().galley(pos2(x, y), g, ink());
+        x += content_w - label_galley.size().x;
+    }
+    let y = rect.center().y - label_galley.size().y / 2.0;
+    ui.painter().galley(pos2(x, y), label_galley, ink());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn transmitir_cta(ui: &mut egui::Ui) -> egui::Response {
+    let label =
+        ui.painter()
+            .layout_no_wrap("TRANSMITIR".into(), FontId::new(24.0, display()), ink());
+    let hint = ui
+        .painter()
+        .layout_no_wrap("[ENTER]".into(), FontId::new(10.5, mono()), ink());
+    let glyph = ui.painter().layout_no_wrap(
+        gl("\u{E93E}").to_string(),
+        FontId::new(22.0, icons()),
+        ink(),
+    );
+    let content_w = glyph.size().x + 10.0 + label.size().x + 14.0 + hint.size().x;
+    let width = (content_w + 54.0).max(330.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 64.0), Sense::click());
+    let hot = resp.hovered() || resp.is_pointer_button_down_on();
+    chamfer_panel(
+        ui.painter(),
+        rect,
+        CHAMFER_LG,
+        if hot { accent_hi() } else { accent() },
+        Stroke::new(1.0, accent_hi()),
+        true,
+        None,
+    );
+    let glyph_w = glyph.size().x;
+    let label_w = label.size().x;
+    let mut x = rect.center().x - content_w / 2.0;
+    let cy = rect.center().y;
+    ui.painter()
+        .galley(pos2(x, cy - glyph.size().y / 2.0), glyph, ink());
+    x += glyph_w + 10.0;
+    ui.painter()
+        .galley(pos2(x, cy - label.size().y / 2.0), label, ink());
+    x += label_w + 14.0;
+    let pill = Rect::from_min_size(
+        pos2(x, cy - hint.size().y / 2.0 - 4.0),
+        hint.size() + vec2(12.0, 8.0),
+    );
+    ui.painter()
+        .rect_filled(pill, 3.0, Color32::from_rgba_unmultiplied(10, 10, 16, 42));
+    ui.painter().rect_stroke(
+        pill,
+        3.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(10, 10, 16, 90)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(pill.left() + 6.0, cy - hint.size().y / 2.0),
+        hint,
+        ink(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "TRANSMITIR [ENTER]"));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn grade_fontes(ui: &mut egui::Ui, cards: &[CartaoFonte], max_cols: usize) -> Option<SourceChoice> {
+    let gap = 14.0;
+    let w = ui.available_width().max(200.0);
+    let cols = if max_cols >= 3 && w >= 620.0 {
+        3
+    } else if w >= 420.0 {
+        2.min(max_cols)
+    } else {
+        1
+    };
+    let card_w = ((w - gap * (cols - 1) as f32) / cols as f32).max(160.0);
+    let mut pick = None;
+    for (row_idx, row) in cards.chunks(cols).enumerate() {
+        if row_idx > 0 {
+            ui.add_space(gap);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for card in row {
+                if cartao_fonte_widget(ui, card, card_w).clicked() {
+                    pick = Some(card.choice.clone());
+                }
+            }
+        });
+    }
+    pick
+}
+
+fn simulcast_telemetria(preset: Preset) -> String {
+    let alta = format!("{}P{}", preset.height, preset.fps);
+    if preset.height > 720 || preset.fps > 30 {
+        format!("{alta} · SIMULCAST 720P30")
+    } else {
+        format!("{alta} · SEM SIMULCAST")
+    }
 }
 
 fn tela_selecionada(choice: &SourceChoice) -> Option<&SourceChoice> {
@@ -591,6 +868,72 @@ fn peer_row(
     ui.add_space(8.0);
 }
 
+fn peer_row_refinado(
+    ui: &mut egui::Ui,
+    p: &PeerInfo,
+    encoder: &EncoderState,
+    target_kbps: u32,
+    kick_id: &mut Option<u64>,
+) {
+    let linha = peer_linha(p, encoder, target_kbps);
+    let cor = match linha.camada_tipo {
+        Some(CamadaPeer::Alta) => accent(),
+        Some(CamadaPeer::Baixa) => info(),
+        Some(CamadaPeer::Desconhecida) => warn(),
+        None => muted_fg(),
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        chamfer_avatar(ui, &p.name, 34.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(egui::Label::new(sb(&linha.nome, 13.5)).truncate());
+            let sub = if !linha.conectado {
+                format!("Conectando · {}", linha.rtt)
+            } else if linha.fraca {
+                format!("PC mais fraco · {}", linha.rtt)
+            } else {
+                format!("PC · {}", linha.rtt)
+            };
+            ui.add(egui::Label::new(muted(sub, 10.5)).truncate());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if ui
+                .add(
+                    egui::Button::new(icon("\u{E711}", 12.0, mut_()))
+                        .frame(false)
+                        .min_size(vec2(26.0, 26.0)),
+                )
+                .on_hover_text(format!("Expulsar {}", p.name))
+                .clicked()
+            {
+                *kick_id = Some(p.id);
+            }
+            signal_bars(ui, signal_level(p.connected, p.rtt_ms, p.loss_pct)).on_hover_text(
+                format!(
+                    "RTT {} · perda {}",
+                    linha.rtt,
+                    p.loss_pct.map(|l| format!("{l:.1}%")).unwrap_or("–".into())
+                ),
+            );
+            egui::Frame::new()
+                .fill(s2())
+                .stroke(Stroke::new(1.0, cor))
+                .corner_radius(3.0)
+                .inner_margin(Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(&linha.camada)
+                            .font(FontId::new(10.5, mono()))
+                            .color(cor),
+                    );
+                });
+        });
+    });
+    ui.add_space(8.0);
+}
+
 fn hud_cards(ui: &mut egui::Ui, hud: &HudValores) {
     let gap = 10.0;
     let w = ((ui.available_width() - gap * 3.0) / 4.0).max(88.0);
@@ -746,10 +1089,292 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// 1.2 Webcam section: on/off selector, device picker and live
+    fn cam_link_por_nome(&self, nome: &str) -> Option<String> {
+        self.webcams.iter().find_map(|c| match c {
+            Source::Webcam { name, link } if name == nome => Some(link.clone()),
+            _ => None,
+        })
+    }
+
+    /// Stops and drops the Tela 02 local preview immediately (toggle off,
+    /// device change, leaving the picker, or going live).
+    pub(super) fn parar_preview_webcam(&mut self) {
+        self.webcam_preview = None;
+        self.webcam_preview_link = None;
+        self.webcam_preview_error = None;
+        self.webcam_picker_tex = None;
+    }
+
+    /// Keeps the Tela 02 preview tied to the active camera while on, dropping
+    /// the old worker before starting another camera and surfacing failures
+    /// without touching the selected screen/window.
+    fn sincronizar_preview_webcam(&mut self, device: &str) {
+        if self.cam_ativa_nome().is_none() {
+            if self.webcam_preview.is_some()
+                || self.webcam_preview_link.is_some()
+                || self.webcam_preview_error.is_some()
+                || self.webcam_picker_tex.is_some()
+            {
+                self.parar_preview_webcam();
+            }
+            return;
+        }
+        let Some(link) = self.cam_link_por_nome(device) else {
+            if self.webcam_preview.is_some()
+                || self.webcam_preview_link.is_some()
+                || self.webcam_picker_tex.is_some()
+            {
+                self.parar_preview_webcam();
+            }
+            return;
+        };
+        if self.webcam_preview_link.as_deref() != Some(link.as_str()) {
+            self.parar_preview_webcam();
+            self.webcam_preview_link = Some(link.clone());
+            match crate::webcam::WebcamPreview::start(&link) {
+                Ok(preview) => self.webcam_preview = Some(preview),
+                Err(e) => {
+                    self.webcam_preview_error = Some(format!(
+                        "Prévia da webcam indisponível: {e:#}. A transmissão só de tela continua disponível."
+                    ));
+                }
+            }
+            return;
+        }
+        if self.webcam_preview_error.is_some() {
+            return;
+        }
+        if let Some(err) = self.webcam_preview.as_ref().and_then(|p| p.error()) {
+            self.webcam_preview = None;
+            self.webcam_picker_tex = None;
+            self.webcam_preview_error = Some(format!(
+                "Prévia da webcam indisponível: {err}. A transmissão só de tela continua disponível."
+            ));
+        }
+    }
+
+    /// 1.2 Webcam panel: tactile switch, mirrored 16:9 local preview with
+    /// lime HUD brackets + glass pill, device picker and non-blocking error.
+    fn webcam_card(&mut self, ui: &mut egui::Ui, id: &str) {
+        let tem_cameras = !self.webcams.is_empty();
+        let cam_on = self.cam_ativa_nome().is_some();
+        let mut device = self.cam_dispositivo_escolhido(ui);
+        self.sincronizar_preview_webcam(&device);
+        let enabled = tem_cameras || cam_on;
+        let mut toggle_clicked = false;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(icon(I_WEBCAM, 20.0, if cam_on { accent() } else { mut_() }));
+            ui.label(dt("WEBCAM", 18.0).color(text()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let status = if cam_on { "ON" } else { "OFF" };
+                let status_resp = ui.add(
+                    egui::Button::new(
+                        RichText::new(status)
+                            .font(FontId::new(10.5, mono()))
+                            .color(if cam_on { accent() } else { muted_fg() }),
+                    )
+                    .frame(false)
+                    .fill(Color32::TRANSPARENT),
+                );
+                if status_resp.clicked() {
+                    toggle_clicked = true;
+                }
+                let mut st = cam_on;
+                if tactile_switch(ui, &mut st, accent(), enabled).changed() && st != cam_on {
+                    toggle_clicked = true;
+                }
+            });
+        });
+        let rotulo = if !tem_cameras && !cam_on {
+            "SEM WEBCAM"
+        } else if cam_on {
+            "WEBCAM LIGADA"
+        } else {
+            "LIGAR WEBCAM"
+        };
+        let rotulo_resp = ui.add_enabled(
+            enabled,
+            egui::Button::new(sb(rotulo, 12.5))
+                .frame(false)
+                .fill(Color32::TRANSPARENT),
+        );
+        if rotulo_resp.clicked() {
+            toggle_clicked = true;
+        }
+
+        if toggle_clicked {
+            if cam_on {
+                if matches!(self.cfg.source, SourceChoice::Webcam(_)) {
+                    self.cfg.source = sem_tela();
+                }
+                self.cfg.webcam = None;
+                self.parar_preview_webcam();
+            } else if !device.is_empty() {
+                if tela_selecionada(&self.cfg.source).is_some() {
+                    self.cfg.webcam = Some(device.clone());
+                } else {
+                    self.cfg.source = SourceChoice::Webcam(device.clone());
+                    self.cfg.webcam = None;
+                }
+                let d = self.cam_dispositivo_escolhido(ui);
+                self.sincronizar_preview_webcam(&d);
+            }
+        }
+        let cam_on_agora = self.cam_ativa_nome().is_some();
+        device = self.cam_dispositivo_escolhido(ui);
+
+        let w = ui.available_width().max(120.0);
+        let ph = (w * 9.0 / 16.0).max(72.0);
+        let (preview_rect, _) = ui.allocate_exact_size(vec2(w, ph), Sense::hover());
+        chamfer_panel(
+            ui.painter(),
+            preview_rect,
+            CHAMFER_SM,
+            bg(),
+            Stroke::new(
+                if cam_on_agora { 1.5 } else { 1.0 },
+                if cam_on_agora { accent() } else { line() },
+            ),
+            false,
+            None,
+        );
+        if cam_on_agora {
+            let frame = self.webcam_preview.as_ref().and_then(|p| p.latest());
+            if let Some(frame) = frame {
+                let tex = preview_texture_id(
+                    ui.ctx(),
+                    &mut self.webcam_picker_tex,
+                    "webcam-picker",
+                    &frame,
+                );
+                pintar_quadro_espelhado(ui, tex, preview_rect.shrink(2.0), &frame);
+            } else {
+                ui.painter().text(
+                    preview_rect.center() - vec2(0.0, 8.0),
+                    Align2::CENTER_CENTER,
+                    gl(I_WEBCAM),
+                    FontId::new(28.0, icons()),
+                    accent(),
+                );
+                ui.painter().text(
+                    preview_rect.center() + vec2(0.0, 22.0),
+                    Align2::CENTER_CENTER,
+                    "CÂMERA PRONTA",
+                    FontId::new(10.5, mono()),
+                    accent(),
+                );
+            }
+            paint_hud_brackets(ui.painter(), preview_rect.shrink(10.0), 16.0, 2.0, accent());
+            glass_pill(
+                ui,
+                preview_rect.min + vec2(10.0, 10.0),
+                "PREVIEW · ESPELHADO",
+                accent(),
+            );
+            let galley = ui.painter().layout_no_wrap(
+                "CAM ON".into(),
+                FontId::new(10.0, display()),
+                Color32::WHITE,
+            );
+            let tag = Rect::from_min_size(
+                egui::pos2(
+                    preview_rect.right() - 10.0 - galley.size().x - 12.0,
+                    preview_rect.top() + 10.0,
+                ),
+                galley.size() + vec2(12.0, 6.0),
+            );
+            ui.painter().rect_filled(tag, 3.0, live());
+            ui.painter()
+                .galley(tag.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+            if !device.is_empty() {
+                ui.painter().text(
+                    egui::pos2(preview_rect.left() + 12.0, preview_rect.bottom() - 10.0),
+                    Align2::LEFT_BOTTOM,
+                    device.to_uppercase(),
+                    FontId::new(9.5, mono()),
+                    muted_fg(),
+                );
+            }
+        } else {
+            ui.painter().text(
+                preview_rect.center() - vec2(0.0, 8.0),
+                Align2::CENTER_CENTER,
+                gl(I_WEBCAM),
+                FontId::new(28.0, icons()),
+                dim(),
+            );
+            ui.painter().text(
+                preview_rect.center() + vec2(0.0, 20.0),
+                Align2::CENTER_CENTER,
+                "CÂMERA DESLIGADA",
+                FontId::new(10.5, mono()),
+                muted_fg(),
+            );
+        }
+        if let Some(erro) = self.webcam_preview_error.clone() {
+            ui.add_space(4.0);
+            banner_aviso(ui, &erro);
+        }
+        ui.label(
+            RichText::new("DISPOSITIVO DE VÍDEO")
+                .font(FontId::new(10.5, mono()))
+                .color(muted_fg()),
+        );
+        if tem_cameras {
+            if self.webcams.len() > 1 {
+                let before = device.clone();
+                let mut novo = device.clone();
+                egui::ComboBox::from_id_salt((id, "cam-device"))
+                    .width(ui.available_width())
+                    .selected_text(device.clone())
+                    .show_ui(ui, |ui| {
+                        for c in &self.webcams {
+                            let label = c.label();
+                            ui.selectable_value(&mut novo, label.clone(), label);
+                        }
+                    });
+                if novo != before {
+                    if matches!(self.cfg.source, SourceChoice::Webcam(_)) {
+                        self.cfg.source = SourceChoice::Webcam(novo.clone());
+                    } else if self.cfg.webcam.is_some() {
+                        self.cfg.webcam = Some(novo.clone());
+                    } else {
+                        salvar_cam_dispositivo(ui, &novo);
+                    }
+                    self.parar_preview_webcam();
+                    if self.cam_ativa_nome().is_some() {
+                        self.sincronizar_preview_webcam(&novo);
+                    }
+                }
+            } else {
+                ui.add(egui::Label::new(sb(&device, 13.0)).truncate());
+            }
+        } else {
+            ui.label(muted(
+                "Nenhuma webcam encontrada. A transmissão só de tela continua disponível.",
+                12.5,
+            ));
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.0, info());
+            ui.label(
+                RichText::new("ATÉ 1080P · CAMADA BAIXA 360P30")
+                    .font(FontId::new(10.5, mono()))
+                    .color(info()),
+            );
+        });
+    }
+
+    /// 1.2 Webcam section legado: on/off selector, device picker and live
     /// preview card. Off leaves screen-only untouched; on adds the
     /// camera track next to the screen or makes it the sole source.
-    fn webcam_card(&mut self, ui: &mut egui::Ui, id: &str) {
+    #[allow(dead_code)]
+    fn webcam_card_legacy(&mut self, ui: &mut egui::Ui, id: &str) {
         let tem_cameras = !self.webcams.is_empty();
         let cam_on = self.cam_ativa_nome().is_some();
         let mut device = self.cam_dispositivo_escolhido(ui);
@@ -1124,11 +1749,13 @@ impl App {
         if !self.pode_iniciar() {
             return false;
         }
+        self.parar_preview_webcam();
         self.start();
         true
     }
 
     fn sair_escolher(&mut self) {
+        self.parar_preview_webcam();
         self.adding_share = false;
         self.voltar();
     }
@@ -1445,16 +2072,16 @@ impl App {
     }
 
     /// Primary copy action of 1.1: copies the fixed invite and shows
-    /// "COPIADO" for the existing ~2 s feedback window (with a scheduled
+    /// "COPIADO!" for the existing ~2 s feedback window (with a scheduled
     /// repaint so an idle window still reverts the label).
     fn invite_copy_button(&mut self, ui: &mut egui::Ui, link: &str) -> egui::Response {
         let copied = self.was_copied(link);
-        let label = if copied {
-            "\u{E73E}  COPIADO"
+        let (glyph, label) = if copied {
+            ("\u{E73E}", "COPIADO!")
         } else {
-            "\u{E8C8}  COPIAR LINK"
+            ("\u{E8C8}", "COPIAR LINK")
         };
-        let resp = primary(ui, label);
+        let resp = cyan_button(ui, Some(glyph), label, 46.0, false);
         if resp.clicked() {
             self.copy(ui, link);
             ui.ctx().request_repaint_after(Duration::from_secs(2));
@@ -1468,27 +2095,80 @@ impl App {
         resp
     }
 
-    /// 1.1 invite card: the persisted fixed room invite with the link box,
-    /// primary COPIAR LINK action and the permanent-link note.
+    /// 1.1 invite card: the persisted fixed room invite with cyan HUD brackets,
+    /// chamfered link box, cyan COPIAR LINK action and permanent-link note.
     fn fixed_invite_card(&mut self, ui: &mut egui::Ui, link: &str) -> egui::Response {
         let mut button = None;
-        ChamferFrame::new(surface())
-            .margin(Margin::symmetric(22, 20))
+        let card = ChamferFrame::new(surface())
+            .cut(CHAMFER_LG)
+            .stroke(Stroke::new(1.0, line()))
+            .margin(Margin::symmetric(22, 18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 10.0;
-                ui.label(dt("LINK DA SALA", 12.5).color(muted_fg()));
-                let mut shown = link;
-                ui.add(
-                    egui::TextEdit::singleline(&mut shown)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::TextStyle::Monospace)
-                        .margin(vec2(12.0, 11.0)),
-                );
-                button = Some(self.invite_copy_button(ui, link));
-                ui.label(muted("O link é fixo — vale para sempre.", 12.5));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("LINK FIXO DA SALA")
+                            .font(FontId::new(10.5, mono()))
+                            .color(muted_fg()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::Frame::new()
+                            .fill(s2())
+                            .stroke(Stroke::new(1.0, line()))
+                            .corner_radius(3.0)
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("O link é fixo — vale para sempre.")
+                                        .font(FontId::new(9.5, mono()))
+                                        .color(muted_fg()),
+                                );
+                            });
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let link_w = (ui.available_width() - 174.0).max(140.0);
+                    let (field, field_resp) =
+                        ui.allocate_exact_size(vec2(link_w, 46.0), Sense::click());
+                    chamfer_panel(
+                        ui.painter(),
+                        field,
+                        CHAMFER_SM,
+                        bg(),
+                        Stroke::new(1.0, line()),
+                        false,
+                        None,
+                    );
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        link.to_string(),
+                        FontId::new(13.0, mono()),
+                        text(),
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(
+                        (field.width() - 24.0).max(40.0),
+                    );
+                    let galley = ui.painter().layout_job(job);
+                    ui.painter().galley(
+                        pos2(
+                            field.left() + 12.0,
+                            field.center().y - galley.size().y / 2.0,
+                        ),
+                        galley,
+                        text(),
+                    );
+                    field_resp
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, link));
+                    button = Some(self.invite_copy_button(ui, link));
+                });
+                ui.label(muted(
+                    "Mande o link no grupo. Quem clicar entra direto.",
+                    12.0,
+                ));
             });
-        button.expect("invite copy button")
+        paint_hud_brackets(ui.painter(), card.response.rect, 12.0, 2.0, info());
+        button.unwrap_or_else(|| ui.allocate_response(vec2(1.0, 1.0), Sense::hover()))
     }
 
     /// Real signaling connectivity: live sessions' broker status, else the
@@ -1502,9 +2182,186 @@ impl App {
         Some((guard.iter().filter(|ok| **ok).count(), guard.len()))
     }
 
-    /// 1.1 Início: fixed invite ready before any transmission; COPIAR LINK is
-    /// the primary action, TRANSMITIR only advances to the source picker.
+    /// 1.1 Início: HUD console with lime tactical grid + ambient pool,
+    /// fixed invite with cyan HUD brackets and copy feedback, giant
+    /// chamfered TRANSMITIR CTA ([ENTER]) and real telemetry footer.
     fn inicio(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let link = self.fixed_invite();
+        let online = link.is_some();
+        let rede = EstadoRede::da_sinalizacao(self.sinalizacao_status());
+        let mut transmitir = None;
+        let mut abrir_config = false;
+        let mut sobre = false;
+        paint_tactical_bg(ui, vec2(0.5, 0.42), accent(), 0.85);
+        egui::Panel::top("inicio-header")
+            .resizable(false)
+            .exact_size(58.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(bg())
+                    .stroke(Stroke::new(1.0, line()))
+                    .inner_margin(Margin::symmetric(22, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (bar, _) = ui.allocate_exact_size(vec2(6.0, 24.0), Sense::hover());
+                    ui.painter().rect_filled(bar, 1.0, accent());
+                    ui.label(dt("INSTSCREEN", 18.0).color(text()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ghost(ui, "\u{E8B8}  Configurações", 34.0).clicked() {
+                            abrir_config = true;
+                        }
+                        status_badge(
+                            ui,
+                            if online {
+                                BadgeState::Online
+                            } else {
+                                rede.badge(false)
+                            },
+                        );
+                        sobre = true;
+                    });
+                });
+            });
+        let mut rodape = format!(
+            "{} ASSISTINDO · {}",
+            self.sessions
+                .iter()
+                .map(|s| s.hub.peers().iter().filter(|p| p.connected).count())
+                .sum::<usize>(),
+            rede.rotulo()
+        );
+        let peers: Vec<PeerInfo> = self
+            .sessions
+            .iter()
+            .flat_map(|s| s.hub.peers())
+            .filter(|p| p.connected)
+            .collect();
+        if !peers.is_empty() {
+            let extra = if peers
+                .iter()
+                .all(|p| p.route.to_lowercase().contains("local"))
+            {
+                "REDE LOCAL"
+            } else if peers.iter().any(|p| !p.route.trim().is_empty()) {
+                "P2P DIRETO"
+            } else {
+                "INDISPONÍVEL"
+            };
+            rodape.push_str(" · ");
+            rodape.push_str(extra);
+        }
+        egui::Panel::bottom("inicio-footer")
+            .resizable(false)
+            .exact_size(42.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(surface())
+                    .stroke(Stroke::new(1.0, line()))
+                    .inner_margin(Margin::symmetric(22, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.0, info());
+                    ui.label(
+                        RichText::new(&rodape)
+                            .font(FontId::new(10.5, mono()))
+                            .color(muted_fg()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .font(FontId::new(10.5, mono()))
+                                .color(muted_fg()),
+                        );
+                    });
+                });
+            });
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(24, 18))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("share-inicio")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        let avail = ui.available_width();
+                        let side = ((avail - 760.0) * 0.5).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(side);
+                            ui.vertical_centered(|ui| {
+                                ui.set_width((avail - side * 2.0).clamp(260.0, 760.0));
+                                ui.spacing_mut().item_spacing.y = 10.0;
+                                ui.label(
+                                    muted(
+                                        if online {
+                                            "SALA FIXA · CONVITE PRONTO"
+                                        } else {
+                                            "SALA FIXA · SEM CONVITE"
+                                        },
+                                        11.0,
+                                    ),
+                                );
+                                ui.label(dt("SUA SALA ESTÁ PRONTA", 38.0).color(text()));
+                                ui.label(muted(
+                                    "Mande o link no grupo. Quem clicar entra direto.",
+                                    15.0,
+                                ));
+                                ui.add_space(8.0);
+                                if let Some(link) = &link {
+                                    let _ = self.fixed_invite_card(ui, link);
+                                } else {
+                                    ChamferFrame::new(surface())
+                                        .cut(CHAMFER_LG)
+                                        .stroke(Stroke::new(1.0, line()))
+                                        .margin(Margin::symmetric(22, 18))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                dt("SALA FIXA INDISPONÍVEL", 13.0)
+                                                    .color(muted_fg()),
+                                            );
+                                            ui.label(muted(
+                                                "Não foi possível preparar o convite fixo nesta janela. Você ainda pode transmitir por um link novo.",
+                                                13.0,
+                                            ));
+                                        });
+                                }
+                                ui.add_space(8.0);
+                                let cta = transmitir_cta(ui);
+                                if cta.clicked() {
+                                    self.escolher();
+                                }
+                                transmitir = Some(cta);
+                                ui.label(muted("Você escolhe a tela no próximo passo.", 12.0));
+                                if ghost(ui, "\u{E7FC}  Jogo em foco", 30.0)
+                                    .on_hover_text(
+                                        "Ctrl + Shift + G: detecta a janela/jogo em foco + áudio do processo e copia o link na hora",
+                                    )
+                                    .clicked()
+                                {
+                                    let ctx = ui.ctx().clone();
+                                    self.start_smart_game(&ctx);
+                                }
+                                sobre = true;
+                            });
+                        });
+                    });
+            });
+        if abrir_config {
+            self.open_settings(super::SettingsTab::ShortcutsNet);
+        }
+        if sobre && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.escolher();
+        }
+        transmitir.unwrap_or_else(|| ui.allocate_response(vec2(1.0, 1.0), Sense::hover()))
+    }
+
+    /// 1.1 Início legado mantido apenas como referência morta.
+    #[allow(dead_code)]
+    fn inicio_legacy(&mut self, ui: &mut egui::Ui) -> egui::Response {
         let link = self.fixed_invite();
         let online = link.is_some();
         let rede = EstadoRede::da_sinalizacao(self.sinalizacao_status());
@@ -1614,7 +2471,419 @@ impl App {
 
     /// 1.2 Escolher tela + webcam: source cards on the left, transmission
     /// configuration and the guarded ENTRAR AO VIVO on the right.
+    /// 2.0 Escolher o que transmitir: Stitch picker with PASSO 2/2,
+    /// TELAS/JANELAS segmented grid, WEBCAM panel (mirrored preview,
+    /// deterministic cleanup), per-app audio section, bottom dock with
+    /// ÁUDIO DO PC toggle, simulcast telemetry and ENTRAR AO VIVO → CTA.
     fn escolher_tela(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let mut start_clicked = false;
+        let mut start_resp = None;
+        let mut do_voltar = false;
+        let mut dock_audio_toggle = false;
+        let mut pick: Option<SourceChoice> = None;
+        let mut refresh_now = false;
+        #[allow(unused_mut)]
+        let mut forget_saved = false;
+        let mut convite_click = false;
+        let bloqueio = self.motivo_bloqueio_inicio();
+        let pending = self.share_pending();
+        let pode = bloqueio.is_none() && !pending;
+        let pc_on = self.audio_app_controls_enabled();
+        let preset = self.preset();
+        let simulcast = simulcast_telemetria(preset);
+        let aviso_soft =
+            aviso_software_previsao(self.sessions.iter().find_map(|s| s.encoder_warning()));
+        let aba_inicial = match self.cfg.source {
+            SourceChoice::Window(_) => FonteAba::Janelas,
+            SourceChoice::Webcam(_) => FonteAba::Webcam,
+            SourceChoice::Monitor(_) => FonteAba::Telas,
+        };
+        let ctx_clone = ui.ctx().clone();
+        paint_tactical_bg(ui, vec2(0.36, 0.38), accent(), 0.9);
+
+        egui::Panel::bottom("picker-dock")
+            .resizable(false)
+            .exact_size(78.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(surface())
+                    .stroke(Stroke::new(1.0, line()))
+                    .inner_margin(Margin::symmetric(24, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let mut st = pc_on;
+                    let sw = tactile_switch(ui, &mut st, accent(), true);
+                    if sw.changed() && st != pc_on {
+                        dock_audio_toggle = true;
+                    }
+                    let lit = st;
+                    let audio_label = format!("ÁUDIO DO PC · {}", if lit { "ON" } else { "OFF" });
+                    let audio_resp = ui.add(
+                        egui::Button::new(
+                            RichText::new(&audio_label)
+                                .font(FontId::new(11.0, mono()))
+                                .color(if lit { accent() } else { muted_fg() }),
+                        )
+                        .fill(s2())
+                        .stroke(Stroke::new(1.0, if lit { accent() } else { line() })),
+                    );
+                    if audio_resp.clicked() {
+                        dock_audio_toggle = true;
+                    }
+                    ui.label(muted(
+                        if lit {
+                            "Seus amigos ouvem o som do jogo"
+                        } else {
+                            "Só vídeo, sem som."
+                        },
+                        12.0,
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        let cta = ui.add_enabled_ui(pode, |ui| {
+                            let resp = ui.add_sized(vec2(214.0, 46.0), |ui: &mut egui::Ui| {
+                                primary(ui, "ENTRAR AO VIVO →")
+                            });
+                            if resp.clicked() {
+                                start_clicked = true;
+                            }
+                            resp
+                        });
+                        start_resp = Some(cta.inner);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new(&simulcast)
+                                    .font(FontId::new(10.5, mono()))
+                                    .color(info()),
+                            );
+                            ui.label(muted(
+                                "Outras pessoas da sala também podem transmitir ao mesmo tempo.",
+                                11.5,
+                            ));
+                        });
+                    });
+                });
+            });
+
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(24, 14))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("picker-main")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ghost(ui, "←  VOLTAR", 32.0).clicked() {
+                                do_voltar = true;
+                            }
+                            let (bar, _) =
+                                ui.allocate_exact_size(vec2(6.0, 22.0), Sense::hover());
+                            ui.painter().rect_filled(bar, 1.0, accent());
+                            ui.label(dt("INSTSCREEN", 17.0).color(text()));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    let rede = EstadoRede::da_sinalizacao(
+                                        self.sinalizacao_status(),
+                                    );
+                                    status_badge(ui, rede.badge(pode));
+                                    egui::Frame::new()
+                                        .fill(s2())
+                                        .stroke(Stroke::new(1.0, line()))
+                                        .corner_radius(3.0)
+                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("PASSO 2/2")
+                                                    .font(FontId::new(10.0, mono()))
+                                                    .color(muted_fg()),
+                                            );
+                                        });
+                                },
+                            );
+                        });
+                        ui.add_space(10.0);
+                        let mut aba = aba_salva(ui).unwrap_or(aba_inicial);
+                        ui.horizontal(|ui| {
+                            ui.label(dt("O QUE VOCÊ VAI MOSTRAR?", 28.0).color(text()));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let mut idx = if aba == FonteAba::Janelas {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    ui.allocate_ui_with_layout(
+                                        vec2(228.0, 34.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            segmented(
+                                                ui,
+                                                &["TELAS", "JANELAS"],
+                                                &mut idx,
+                                            );
+                                        },
+                                    );
+                                    let nova = if idx == 1 {
+                                        FonteAba::Janelas
+                                    } else {
+                                        FonteAba::Telas
+                                    };
+                                    if nova != aba {
+                                        aba = nova;
+                                        salvar_aba(ui, aba);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+                        if let Some(b) = bloqueio {
+                            banner_aviso(ui, b.mensagem());
+                            ui.add_space(6.0);
+                        }
+                        if pending {
+                            ui.label(muted(
+                                "Escolha a tela no seletor do sistema…",
+                                12.5,
+                            ));
+                            ui.add_space(6.0);
+                        }
+                        let gap = 18.0;
+                        let avail = ui.available_width().max(320.0);
+                        let left_w = ((avail - gap) * 8.0 / 12.0).max(280.0);
+                        let right_w = (avail - gap - left_w).max(250.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(left_w);
+                                ui.spacing_mut().item_spacing.y = 10.0;
+                                let telas = self.cartoes_fonte(FonteAba::Telas);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "TELAS DETECTADAS · {}",
+                                        telas.len()
+                                    ))
+                                    .font(FontId::new(10.5, mono()))
+                                    .color(muted_fg()),
+                                );
+                                if telas.is_empty() {
+                                    egui::Frame::new()
+                                        .fill(surface())
+                                        .stroke(Stroke::new(1.0, border()))
+                                        .corner_radius(4.0)
+                                        .inner_margin(Margin::symmetric(18, 18))
+                                        .show(ui, |ui| {
+                                            ui.label(muted(
+                                                "Nenhuma tela encontrada. Abra uma janela ou escolha a aba Janelas.",
+                                                13.0,
+                                            ));
+                                        });
+                                } else if let Some(c) = grade_fontes(ui, &telas, 2) {
+                                    pick = Some(c);
+                                }
+                                ui.add_space(6.0);
+                                let janelas = self.cartoes_fonte(FonteAba::Janelas);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "JANELAS ABERTAS · {} DETECTADAS",
+                                        janelas.len()
+                                    ))
+                                    .font(FontId::new(10.5, mono()))
+                                    .color(muted_fg()),
+                                );
+                                if janelas.is_empty() {
+                                    egui::Frame::new()
+                                        .fill(surface())
+                                        .stroke(Stroke::new(1.0, border()))
+                                        .corner_radius(4.0)
+                                        .inner_margin(Margin::symmetric(18, 18))
+                                        .show(ui, |ui| {
+                                            ui.label(muted(
+                                                "Nenhuma janela aberta. Abra o jogo ou app e toque em Atualizar fontes.",
+                                                13.0,
+                                            ));
+                                        });
+                                } else if let Some(c) =
+                                    grade_fontes(ui, &janelas, 3)
+                                {
+                                    pick = Some(c);
+                                }
+                                ui.add_space(6.0);
+                                ChamferFrame::new(surface())
+                                    .cut(CHAMFER_MD)
+                                    .stroke(Stroke::new(1.0, line()))
+                                    .margin(Margin::symmetric(16, 14))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        section(
+                                            ui,
+                                            "ÁUDIO DO PC",
+                                            "o que seus amigos ouvem",
+                                            |ui| self.audio_picker(ui),
+                                        );
+                                    });
+                                ui.add_space(6.0);
+                                ChamferFrame::new(surface())
+                                    .cut(CHAMFER_MD)
+                                    .stroke(Stroke::new(1.0, line()))
+                                    .margin(Margin::symmetric(16, 14))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        section(
+                                            ui,
+                                            "QUALIDADE",
+                                            "cai sozinha se a rede de alguém não aguentar",
+                                            |ui| self.quality(ui),
+                                        );
+                                        ui.add_space(4.0);
+                                        section(ui, "CAPTURA", "", |ui| {
+                                            self.capture_options(ui)
+                                        });
+                                    });
+                                if let Some(aviso) = &aviso_soft {
+                                    banner_aviso(ui, aviso);
+                                }
+                                ChamferFrame::new(surface())
+                                    .cut(CHAMFER_MD)
+                                    .stroke(Stroke::new(1.0, line()))
+                                    .margin(Margin::symmetric(16, 14))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        section(
+                                            ui,
+                                            "TRANSMITIR PARA OUTRA SALA",
+                                            "com o link do dono",
+                                            |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.join_link_draft,
+                                                    )
+                                                    .hint_text(
+                                                        "instscreen://sala/…#t=…&k=…",
+                                                    )
+                                                    .desired_width(f32::INFINITY)
+                                                    .font(egui::TextStyle::Monospace)
+                                                    .margin(vec2(12.0, 11.0)),
+                                                );
+                                                ui.add_space(6.0);
+                                                let pode_convite = self.pode_iniciar();
+                                                let convite = ui
+                                                    .add_enabled_ui(pode_convite, |ui| {
+                                                        ghost(
+                                                            ui,
+                                                            "Entrar como transmissor",
+                                                            36.0,
+                                                        )
+                                                    })
+                                                    .inner;
+                                                if convite.clicked()
+                                                    && pode_convite
+                                                    && !self
+                                                        .join_link_draft
+                                                        .trim()
+                                                        .is_empty()
+                                                {
+                                                    convite_click = true;
+                                                }
+                                                ui.label(muted(
+                                                    "Você pede uma vaga ao dono da sala; nada é enviado enquanto ela não for concedida.",
+                                                    12.5,
+                                                ));
+                                            },
+                                        );
+                                    });
+                                #[cfg(target_os = "linux")]
+                                {
+                                    let saved = !self.cfg.screencast_tokens.is_empty()
+                                        || self
+                                            .cfg
+                                            .screencast_window_token
+                                            .is_some();
+                                    if saved {
+                                        ui.add_space(4.0);
+                                        if ghost(
+                                            ui,
+                                            "Esquecer seleções salvas",
+                                            30.0,
+                                        )
+                                        .on_hover_text(
+                                            "O seletor do sistema volta a perguntar a tela na próxima vez",
+                                        )
+                                        .clicked()
+                                        {
+                                            forget_saved = true;
+                                        }
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ghost(
+                                        ui,
+                                        "\u{E72C}  Atualizar fontes",
+                                        30.0,
+                                    )
+                                    .on_hover_text(
+                                        "Procura de novo monitores, janelas e câmeras",
+                                    )
+                                    .clicked()
+                                    {
+                                        refresh_now = true;
+                                    }
+                                    ui.label(muted(
+                                        "Outras pessoas da sala também podem transmitir ao mesmo tempo.",
+                                        12.5,
+                                    ));
+                                });
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(right_w);
+                                ChamferFrame::new(surface())
+                                    .cut(CHAMFER_LG)
+                                    .stroke(Stroke::new(1.0, line()))
+                                    .margin(Margin::symmetric(16, 16))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        self.webcam_card(ui, "picker");
+                                    });
+                            });
+                        });
+                    });
+            });
+
+        if let Some(choice) = pick {
+            self.selecionar(choice);
+        }
+        if dock_audio_toggle {
+            self.set_audio_pc_enabled(!pc_on);
+        }
+        if refresh_now {
+            self.refresh_sources(&ctx_clone);
+        }
+        if forget_saved {
+            self.cfg.screencast_tokens.clear();
+            self.cfg.screencast_window_token = None;
+            self.cfg.save();
+        }
+        if convite_click {
+            self.iniciar_transmissao();
+        }
+        if do_voltar {
+            self.sair_escolher();
+        }
+        if start_clicked {
+            self.iniciar_transmissao();
+        }
+        start_resp.unwrap_or_else(|| ui.allocate_response(vec2(1.0, 1.0), Sense::hover()))
+    }
+
+    /// Escolher tela legado mantido apenas como referência morta.
+    #[allow(dead_code)]
+    fn escolher_tela_legacy(&mut self, ui: &mut egui::Ui) -> egui::Response {
         let mut start_clicked = false;
         let mut start_resp = None;
         let mut do_voltar = false;
@@ -1878,7 +3147,8 @@ impl App {
                                     )
                                     .clicked()
                                 {
-                                    crate::capture::forget_selections(&mut self.cfg);
+                                    self.cfg.screencast_tokens.clear();
+                                    self.cfg.screencast_window_token = None;
                                     self.cfg.save();
                                 }
                             }
@@ -1972,7 +3242,747 @@ impl App {
         r
     }
 
+    fn webcam_source_para_sessao(&self) -> Option<Source> {
+        let nome = match &self.cfg.source {
+            SourceChoice::Webcam(n) if !n.is_empty() => Some(n.as_str()),
+            _ => self.cfg.webcam.as_deref().filter(|n| !n.is_empty()),
+        };
+        if let Some(nome) = nome
+            && let Some(src) = self
+                .webcams
+                .iter()
+                .find(|c| matches!(c, Source::Webcam { name, .. } if name == nome))
+        {
+            return Some(src.clone());
+        }
+        self.webcams
+            .iter()
+            .find(|c| matches!(c, Source::Webcam { .. }))
+            .cloned()
+    }
+
+    /// 3.0 Transmitindo ao vivo: magenta-tinted tactical cockpit with LIVE
+    /// badge, timer, 16:9 preview overlays and mirrored chamfered webcam PiP,
+    /// 4 real telemetry cards, chamfered viewer list + cyan copy-link, and
+    /// functional TROCAR TELA / ÁUDIO / WEBCAM / PARAR TRANSMISSÃO dock.
     pub(super) fn live(&mut self, ui: &mut egui::Ui) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        if self.cur >= self.sessions.len() {
+            self.cur = self.sessions.len() - 1;
+        }
+        let legacy_audio = self.note_session_legacy_audio_fallback(self.cur);
+        let mut do_stop = false;
+        let mut do_new_link = false;
+        let mut do_retry = false;
+        let mut do_pick: Option<usize> = None;
+        let mut do_add_screen = false;
+        let mut do_trocar = false;
+        let mut do_webcam_toggle = false;
+        let mut do_audio_toggle = false;
+        let mut do_settings = false;
+        let mut kick_id: Option<u64> = None;
+        let mut do_copy: Option<String> = None;
+
+        let (
+            link,
+            target_room,
+            lan,
+            peers,
+            snap,
+            relay,
+            admission,
+            private,
+            started,
+            size,
+            enc,
+            enc_state,
+            qual,
+            warning,
+            preview,
+            on,
+            audio_on,
+            cam_on,
+            live_frame,
+            preview_err,
+            sender_tracks,
+        ) = {
+            let Some(s) = self.sessions.get(self.cur) else {
+                return;
+            };
+            let enc_state = s.encoder_state();
+            let qual = qualidade_do_encoder(&enc_state);
+            let warning = enc_state.warning();
+            let cam_on = s.webcam_enabled();
+            (
+                s.internet_link.clone(),
+                s.room.clone(),
+                s.lan_links.first().cloned(),
+                s.hub.peers(),
+                s.last.lock().unwrap().clone(),
+                s.relay_status(),
+                s.admission_state(),
+                s.hub.private.load(std::sync::atomic::Ordering::Relaxed),
+                s.started,
+                s.out_size(),
+                s.encoder_label(),
+                enc_state,
+                qual,
+                warning,
+                s.preview.clone(),
+                s.preview_on(),
+                s.audio_mode() != &crate::audio::AudioMode::Off,
+                cam_on,
+                if cam_on {
+                    s.webcam_preview_frame()
+                } else {
+                    None
+                },
+                if cam_on {
+                    s.webcam_preview_error()
+                } else {
+                    None
+                },
+                s.hub.sender_tracks(),
+            )
+        };
+        let preview_result = self.sessions.get(self.cur).and_then(|s| {
+            s.set_webcam_preview(if cam_on { Some("live") } else { None })
+                .err()
+        });
+        if let Some(e) = preview_result {
+            self.live_webcam_error = Some(format!("Prévia da webcam indisponível: {e:#}"));
+        }
+        if !cam_on {
+            self.webcam_live_tex = None;
+        }
+        let link_sala = link.clone().or_else(|| lan.clone());
+        let hud = hud_valores(&snap, &peers);
+        let fps_series: Vec<f32> = self.hist.iter().map(|s| s.fps).collect();
+        let sent_series: Vec<f32> = self.hist.iter().map(|s| s.sent_mbps).collect();
+        let p99_series: Vec<f32> = self.hist.iter().map(|s| s.p99).collect();
+        let rede_bars: Vec<f32> = self.hist.iter().map(|s| s.sent_mbps).collect();
+        let enc_label = enc.clone();
+        paint_tactical_bg(ui, vec2(0.5, 0.34), live(), 0.85);
+
+        egui::Panel::bottom("live-dock")
+            .resizable(false)
+            .exact_size(78.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(bg())
+                    .stroke(Stroke::new(1.0, line()))
+                    .inner_margin(Margin::symmetric(24, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if ghost(ui, "\u{E7F4}  TROCAR TELA", 40.0).clicked() {
+                        do_trocar = true;
+                    }
+                    let audio_label = if audio_on { "ÁUDIO ON" } else { "ÁUDIO OFF" };
+                    let audio_resp = ui.add(
+                        egui::Button::new(
+                            RichText::new(audio_label)
+                                .font(FontId::new(11.0, mono()))
+                                .color(if audio_on { accent() } else { muted_fg() }),
+                        )
+                        .fill(s2())
+                        .stroke(Stroke::new(1.0, if audio_on { accent() } else { line() }))
+                        .min_size(vec2(124.0, 40.0)),
+                    );
+                    if audio_resp.clicked() {
+                        do_audio_toggle = true;
+                    }
+                    let cam_label = if cam_on { "WEBCAM ON" } else { "WEBCAM OFF" };
+                    let cam_resp = ui.add(
+                        egui::Button::new(
+                            RichText::new(cam_label)
+                                .font(FontId::new(11.0, mono()))
+                                .color(if cam_on { accent() } else { muted_fg() }),
+                        )
+                        .fill(s2())
+                        .stroke(Stroke::new(1.0, if cam_on { accent() } else { line() }))
+                        .min_size(vec2(140.0, 40.0)),
+                    );
+                    if cam_resp.clicked() {
+                        do_webcam_toggle = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if danger(ui, "PARAR TRANSMISSÃO", 44.0).clicked() {
+                            do_stop = true;
+                        }
+                    });
+                });
+            });
+
+        egui::Panel::top("live-header")
+            .resizable(false)
+            .exact_size(58.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(bg())
+                    .stroke(Stroke::new(1.0, line()))
+                    .inner_margin(Margin::symmetric(24, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (bar, _) = ui.allocate_exact_size(vec2(6.0, 24.0), Sense::hover());
+                    ui.painter().rect_filled(bar, 1.0, live());
+                    ui.label(dt("INSTSCREEN", 17.0).color(text()));
+                    status_badge(ui, BadgeState::Live);
+                    ui.label(
+                        RichText::new(hms(started.elapsed()))
+                            .font(FontId::new(18.0, mono()))
+                            .color(text()),
+                    );
+                    if cam_on {
+                        indicador_cam_ui(ui, sender_tracks);
+                    }
+                    if self.sessions.len() > 1 {
+                        let tabs: Vec<(usize, String)> = self
+                            .sessions
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| {
+                                let n = s.hub.peers().iter().filter(|p| p.connected).count();
+                                (i, format!("Tela {} · {n}", i + 1))
+                            })
+                            .collect();
+                        for (i, label) in tabs {
+                            if toggle(ui, i == self.cur, &label, 26.0).clicked() {
+                                do_pick = Some(i);
+                            }
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ghost(ui, "\u{E8B8}  Configurações", 30.0).clicked() {
+                            do_settings = true;
+                        }
+                        if ghost(ui, "\u{E710}  Adicionar tela", 30.0)
+                            .on_hover_text(
+                                "Transmitir mais um monitor, janela ou câmera ao mesmo tempo",
+                            )
+                            .clicked()
+                        {
+                            do_add_screen = true;
+                        }
+                    });
+                });
+            });
+
+        egui::Panel::right("live-rack")
+            .resizable(false)
+            .exact_size(if ui.available_width() > 900.0 {
+                380.0
+            } else {
+                330.0
+            })
+            .frame(
+                egui::Frame::new()
+                    .fill(surface())
+                    .stroke(Stroke::new(1.0, line())),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("live-rack")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(14.0);
+                            ui.vertical(|ui| {
+                                ui.set_width((ui.available_width() - 14.0).max(120.0));
+                                ChamferFrame::new(s2())
+                                    .cut(CHAMFER_MD)
+                                    .stroke(Stroke::new(1.0, line()))
+                                    .margin(Margin::symmetric(14, 14))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(dt(assistindo_titulo(&peers), 20.0).color(text()));
+                                        ui.label(muted(assistindo_nota(private, &peers), 11.0));
+                                        ui.add_space(8.0);
+                                        if peers.is_empty() {
+                                            ui.label(muted(
+                                                "Ninguém ainda. Mande o link para os amigos.",
+                                                13.0,
+                                            ));
+                                            ui.add_space(4.0);
+                                        }
+                                        for p in peers.iter().filter(|p| p.connected) {
+                                            peer_row_refinado(
+                                                ui,
+                                                p,
+                                                &enc_state,
+                                                snap.target_kbps,
+                                                &mut kick_id,
+                                            );
+                                        }
+                                        let pendentes = pendentes_contagem(&peers);
+                                        if pendentes > 0 {
+                                            ui.label(muted(
+                                                format!("CONECTANDO ({pendentes})"),
+                                                11.0,
+                                            ));
+                                            ui.add_space(4.0);
+                                            for p in peers.iter().filter(|p| !p.connected) {
+                                                peer_row_refinado(
+                                                    ui,
+                                                    p,
+                                                    &enc_state,
+                                                    snap.target_kbps,
+                                                    &mut kick_id,
+                                                );
+                                            }
+                                        }
+                                        if let Some(link) = &link_sala {
+                                            ui.add_space(6.0);
+                                            let copied = self.was_copied(link);
+                                            let label = if copied {
+                                                "LINK COPIADO!"
+                                            } else {
+                                                "COPIAR LINK DA SALA"
+                                            };
+                                            let glyph = if copied {
+                                                "\u{E73E}"
+                                            } else {
+                                                "\u{E8C8}"
+                                            };
+                                            if cyan_button(ui, Some(glyph), label, 40.0, true)
+                                                .clicked()
+                                            {
+                                                do_copy = Some(link.clone());
+                                            }
+                                            if copied
+                                                && let Some((_, at)) = &self.copied
+                                            {
+                                                let left = Duration::from_secs(2)
+                                                    .saturating_sub(at.elapsed());
+                                                if !left.is_zero() {
+                                                    ui.ctx().request_repaint_after(left);
+                                                }
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(link)
+                                                        .font(FontId::new(10.0, mono()))
+                                                        .color(dim()),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(link);
+                                            if ghost(ui, "Novo link", 28.0)
+                                                .on_hover_text(
+                                                    "Gera um link novo e desconecta quem está com o antigo",
+                                                )
+                                                .clicked()
+                                            {
+                                                do_new_link = true;
+                                            }
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let (txt, c) = match relay {
+                                                Some((c, n)) if c > 0 => (
+                                                    format!(
+                                                        "Sinalização pela internet: ok ({c}/{n})"
+                                                    ),
+                                                    ok(),
+                                                ),
+                                                Some((_, n)) => (
+                                                    format!(
+                                                        "Sinalização: conectando (0/{n})"
+                                                    ),
+                                                    warn(),
+                                                ),
+                                                None => (
+                                                    "Sinalização pela internet desativada"
+                                                        .to_string(),
+                                                    warn(),
+                                                ),
+                                            };
+                                            let (r, _) = ui.allocate_exact_size(
+                                                vec2(8.0, 16.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(r.center(), 3.5, c);
+                                            ui.label(muted(txt, 11.5));
+                                            if let Some(lan) = &lan {
+                                                let t = if self.was_copied(lan) {
+                                                    "copiado!"
+                                                } else {
+                                                    "copiar link da rede local"
+                                                };
+                                                if ui
+                                                    .link(RichText::new(t).size(11.5))
+                                                    .clicked()
+                                                {
+                                                    do_copy = Some(lan.clone());
+                                                }
+                                            }
+                                        });
+                                        if let Some(state) = &admission {
+                                            match state {
+                                                crate::relay::TransmitterState::Waiting => {
+                                                    ui.label(muted(
+                                                        "Aguardando o dono admitir esta tela — nada está sendo enviado.",
+                                                        11.5,
+                                                    ));
+                                                }
+                                                crate::relay::TransmitterState::RoomFull => {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "A sala está cheia (4 transmissores). Esta tela não está sendo enviada.",
+                                                        )
+                                                        .size(11.5)
+                                                        .color(warn()),
+                                                    );
+                                                    if ghost(ui, "Tentar de novo", 30.0)
+                                                        .clicked()
+                                                    {
+                                                        do_retry = true;
+                                                    }
+                                                }
+                                                crate::relay::TransmitterState::Granted(_) => {
+                                                    ui.label(muted(
+                                                        "Admitido como transmissor desta sala.",
+                                                        11.5,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    });
+                                if legacy_audio {
+                                    audio_legacy_warning(ui);
+                                    ui.add_space(4.0);
+                                }
+                                ChamferFrame::new(s2())
+                                    .cut(CHAMFER_MD)
+                                    .stroke(Stroke::new(1.0, line()))
+                                    .margin(Margin::symmetric(14, 12))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        section(ui, "QUEM PODE ENTRAR", "", |ui| {
+                                            self.access(ui)
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            });
+                        });
+                    });
+            });
+
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(24, 14))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("live-main")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        let avail_w = ui.available_width().max(280.0);
+                        let max_h =
+                            (ui.available_height() - 56.0 - HUD_TELEMETRY_HEIGHT - 26.0).max(150.0);
+                        let ph = (avail_w * 9.0 / 16.0).min(max_h).max(140.0);
+                        let pw = (ph * 16.0 / 9.0).min(avail_w).max(200.0);
+                        let side = ((avail_w - pw) * 0.5).max(0.0);
+                        let r = ui
+                            .horizontal(|ui| {
+                                ui.add_space(side);
+                                let (rect, _) =
+                                    ui.allocate_exact_size(vec2(pw, ph), Sense::hover());
+                                rect
+                            })
+                            .inner;
+                        chamfer_panel(
+                            ui.painter(),
+                            r,
+                            CHAMFER_MD,
+                            bg(),
+                            Stroke::new(1.5, live()),
+                            true,
+                            None,
+                        );
+                        if on {
+                            self.self_view.paint(
+                                ui,
+                                crate::video::fit(r.shrink(3.0), size.0, size.1),
+                                preview,
+                            );
+                        } else {
+                            ui.painter().text(
+                                r.center() - vec2(0.0, 12.0),
+                                Align2::CENTER_CENTER,
+                                gl("\u{E890}"),
+                                FontId::new(30.0, icons()),
+                                dim(),
+                            );
+                            ui.painter().text(
+                                r.center() + vec2(0.0, 22.0),
+                                Align2::CENTER_CENTER,
+                                "Prévia desligada: \"Mostrar prévia\" exibe o que os amigos veem",
+                                FontId::proportional(13.0),
+                                dim(),
+                            );
+                        }
+                        glass_pill(ui, r.min + vec2(12.0, 12.0), "AO VIVO", live());
+                        glass_text(
+                            ui,
+                            pos2(r.left() + 12.0, r.bottom() - 32.0),
+                            &format!("{} · {}", qual.to_uppercase(), enc_label.to_uppercase()),
+                            info(),
+                        );
+                        if cam_on {
+                            let pip_w = (r.width() * 0.26).clamp(190.0, 240.0);
+                            let pip_h = pip_w * 9.0 / 16.0;
+                            let pip = Rect::from_min_size(
+                                pos2(r.right() - pip_w - 14.0, r.bottom() - pip_h - 14.0),
+                                vec2(pip_w, pip_h),
+                            );
+                            chamfer_panel(
+                                ui.painter(),
+                                pip,
+                                CHAMFER_SM,
+                                Color32::from_rgb(10, 10, 16),
+                                Stroke::new(1.5, info()),
+                                true,
+                                None,
+                            );
+                            let inner = pip.shrink(2.0);
+                            if let Some(frame) = &live_frame {
+                                let tex = preview_texture_id(
+                                    ui.ctx(),
+                                    &mut self.webcam_live_tex,
+                                    "webcam-live",
+                                    frame,
+                                );
+                                pintar_quadro_espelhado(ui, tex, inner, frame);
+                            } else {
+                                ui.painter().text(
+                                    inner.center(),
+                                    Align2::CENTER_CENTER,
+                                    gl(I_WEBCAM),
+                                    FontId::new(26.0, icons()),
+                                    accent(),
+                                );
+                            }
+                            paint_hud_brackets(ui.painter(), pip.shrink(8.0), 12.0, 2.0, info());
+                            let caption = match &live_frame {
+                                Some(f) => format!("VOCÊ · CAM · {}P30", f.height),
+                                None => "VOCÊ · CAM".to_string(),
+                            };
+                            glass_pill(ui, pip.min + vec2(8.0, 8.0), &caption, info());
+                        }
+                        ui.add_space(4.0);
+                        let legenda = self.legenda_hud_sessao();
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&legenda)
+                                            .font(FontId::new(11.5, mono()))
+                                            .color(muted_fg()),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new(qual.to_uppercase())
+                                            .font(FontId::new(11.5, mono()))
+                                            .color(info()),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(muted(format!("· {enc_label}"), 10.5))
+                                            .truncate(),
+                                    );
+                                });
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let cur_on = self.cfg.cursor;
+                                    if toggle(ui, cur_on, "Cursor", 28.0)
+                                        .on_hover_text(
+                                            "Mostrar ou ocultar o cursor do mouse ao vivo",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.cfg.cursor = !cur_on;
+                                        self.cfg.save();
+                                        if let Some(s) = self.sessions.get(self.cur) {
+                                            s.set_cursor(self.cfg.cursor);
+                                        }
+                                    }
+                                    let t = if on {
+                                        "\u{ED1A}  Ocultar prévia"
+                                    } else {
+                                        "\u{E890}  Mostrar prévia"
+                                    };
+                                    if ghost(ui, t, 28.0).clicked()
+                                        && let Some(s) = self.sessions.get(self.cur)
+                                    {
+                                        let c = ui.ctx().clone();
+                                        s.set_preview_repaint(
+                                            !on,
+                                            Arc::new(move || c.request_repaint()),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                        if let Some(w) = warning {
+                            banner_aviso(ui, &aviso_software_live(w, &qual));
+                        }
+                        if let Some(err) = self.live_webcam_error.clone() {
+                            banner_aviso(ui, &err);
+                        } else if let Some(err) = &preview_err {
+                            banner_aviso(ui, err);
+                        }
+                        let gap = 10.0;
+                        let card_w = ((ui.available_width() - gap * 3.0) / 4.0).max(120.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.allocate_ui_with_layout(
+                                vec2(card_w, HUD_TELEMETRY_HEIGHT),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(card_w);
+                                    hud_telemetry_card(
+                                        ui,
+                                        "TAXA",
+                                        &hud.taxa,
+                                        accent(),
+                                        TelemetryGraph::Sparkline(&fps_series),
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                vec2(card_w, HUD_TELEMETRY_HEIGHT),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(card_w);
+                                    hud_telemetry_card(
+                                        ui,
+                                        "BITRATE",
+                                        &hud.bitrate,
+                                        text(),
+                                        TelemetryGraph::Sparkline(&sent_series),
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                vec2(card_w, HUD_TELEMETRY_HEIGHT),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(card_w);
+                                    hud_telemetry_card(
+                                        ui,
+                                        "LATÊNCIA",
+                                        &hud.encode_p99,
+                                        info(),
+                                        TelemetryGraph::Sparkline(&p99_series),
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                vec2(card_w, HUD_TELEMETRY_HEIGHT),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(card_w);
+                                    hud_telemetry_card(
+                                        ui,
+                                        "REDE",
+                                        &hud.rede,
+                                        info(),
+                                        TelemetryGraph::Bars(&rede_bars),
+                                    );
+                                },
+                            );
+                        });
+                    });
+            });
+
+        if let Some(text) = do_copy {
+            self.copy(ui, &text);
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
+        }
+        if let Some(id) = kick_id
+            && let Some(cur) = self.sessions.get(self.cur)
+        {
+            cur.hub.kick(id);
+        }
+        if do_retry && let Some(s) = self.sessions.get(self.cur) {
+            s.admission_retry();
+        }
+        if let Some(i) = do_pick {
+            self.show_share(i);
+        }
+        if do_settings {
+            self.open_settings(super::SettingsTab::ShortcutsNet);
+        }
+        if do_trocar {
+            if let Some(s) = self.sessions.get(self.cur) {
+                let _ = s.set_webcam_preview(None);
+            }
+            self.webcam_live_tex = None;
+            self.adding_share = true;
+            self.escolher();
+            ui.ctx().request_repaint();
+        } else if do_add_screen {
+            self.adding_share = true;
+            self.escolher();
+        } else if do_stop {
+            self.stop();
+            ui.ctx().request_repaint();
+        } else {
+            if do_webcam_toggle {
+                let source = self.webcam_source_para_sessao();
+                let res = self.sessions.get_mut(self.cur).map(|s| {
+                    let want = !s.webcam_enabled();
+                    if want && let Some(src) = source {
+                        s.set_webcam_source(Some(src));
+                    }
+                    s.set_webcam_enabled(want)
+                });
+                match res {
+                    Some(Ok(())) => {
+                        self.live_webcam_error = None;
+                        let still_on = self
+                            .sessions
+                            .get(self.cur)
+                            .is_some_and(|s| s.webcam_enabled());
+                        if !still_on {
+                            self.webcam_live_tex = None;
+                            if let Some(s) = self.sessions.get(self.cur) {
+                                let _ = s.set_webcam_preview(None);
+                            }
+                        }
+                    }
+                    Some(Err(e)) => {
+                        self.live_webcam_error = Some(format!("Webcam indisponível: {e:#}"));
+                    }
+                    None => {}
+                }
+            }
+            if do_audio_toggle {
+                self.set_audio_pc_enabled(!audio_on);
+            }
+            if do_new_link {
+                self.pending_new_link = Some(target_room);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    /// Live legado mantido apenas como referência morta.
+    #[allow(dead_code)]
+    pub(super) fn live_legacy(&mut self, ui: &mut egui::Ui) {
         // Defer session mutations (stop / restart) to the end of the frame so we never
         // index an emptied `self.sessions` mid-frame.
         if self.sessions.is_empty() {
@@ -2939,11 +4949,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn run_live_ui(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
+        run_live_ui_events(ctx, app, Vec::new())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_live_ui_events(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
                 vec2(1280.0, 900.0),
             )),
+            events,
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ctx| {
@@ -4511,5 +6531,510 @@ mod tests {
             ),
             "SÓ: GAME, SPOTIFY"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn click_live_text(ctx: &egui::Context, app: &mut App, needle: &str) {
+        let out = run_live_ui(ctx, app);
+        let pos = find_text_rect(&out, needle)
+            .unwrap_or_else(|| {
+                panic!(
+                    "texto {needle:?} não renderizou no ao vivo: {:?}",
+                    rendered_texts(&out)
+                )
+            })
+            .center();
+        run_live_ui_events(
+            ctx,
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        run_live_ui_events(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+    }
+
+    fn has_mirrored_texture_uv(out: &egui::FullOutput) -> bool {
+        fn walk(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.uv.min.x > b.uv.max.x),
+                egui::Shape::Mesh(m) => {
+                    let minx = m
+                        .vertices
+                        .iter()
+                        .map(|v| v.pos.x)
+                        .fold(f32::INFINITY, f32::min);
+                    let maxx = m
+                        .vertices
+                        .iter()
+                        .map(|v| v.pos.x)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    m.vertices
+                        .iter()
+                        .filter(|v| (v.pos.x - minx).abs() < 0.5)
+                        .all(|v| v.uv.x > 0.99)
+                        && m.vertices
+                            .iter()
+                            .filter(|v| (v.pos.x - maxx).abs() < 0.5)
+                            .all(|v| v.uv.x < 0.01)
+                }
+                egui::Shape::Vec(v) => v.iter().any(walk),
+                _ => false,
+            }
+        }
+        out.shapes.iter().any(|c| walk(&c.shape))
+    }
+
+    #[test]
+    fn tela01_refinada_copia_com_feedback_e_enter_ou_clique_abre_escolher() {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-share-inicio-refined-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broker = SimulatedBroker::start();
+        let mut cfg = AppConfig::default();
+        let owner = OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+        .expect("fixed room owner");
+        let link = fixed_invite_link(Some(&owner)).expect("fixed invite");
+        let mut app = App::test_fixture();
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.monitors = vec![monitor(0)];
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(has_text(&out, "SUA SALA ESTÁ PRONTA"));
+        assert!(has_text(&out, "COPIAR LINK"));
+        assert!(has_text(&out, "[ENTER]"));
+        assert!(has_text(&out, "TRANSMITIR"));
+        assert!(has_text(&out, "ONLINE"));
+
+        click_picker_text(&ctx, &mut app, "COPIAR LINK");
+        assert!(app.was_copied(&link), "copiou o link fixo");
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(
+            has_text(&out, "COPIADO!"),
+            "feedback temporário COPIADO!: {:?}",
+            rendered_texts(&out)
+        );
+
+        click_picker_text(&ctx, &mut app, "TRANSMITIR");
+        assert_eq!(app.tela(), Tela::Escolher, "clique em TRANSMITIR abre 02");
+
+        app.voltar();
+        assert_eq!(app.tela(), Tela::Inicio);
+        let out = run_picker_ui(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            has_text(&out, "SUA SALA ESTÁ PRONTA"),
+            "primeiro frame ainda desenha o Início"
+        );
+        assert_eq!(app.tela(), Tela::Escolher, "Enter em Início abre 02");
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tela02_preview_webcam_espelhado_e_limpeza_deterministica() {
+        let cam_ok = Source::Webcam {
+            name: "Cam A".into(),
+            link: "test://webcam-ok".into(),
+        };
+        let cam_fail = Source::Webcam {
+            name: "Cam B".into(),
+            link: "test://webcam-fail".into(),
+        };
+        let mut app = App::test_fixture();
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![cam_ok, cam_fail];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = None;
+        app.escolher();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+
+        // Ligar: abre WebcamPreview e desenha o pill + preview espelhado.
+        click_picker_text(&ctx, &mut app, "LIGAR WEBCAM");
+        assert_eq!(app.cfg.webcam.as_deref(), Some("Cam A"));
+        std::thread::sleep(Duration::from_millis(120));
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(
+            has_text(&out, "PREVIEW · ESPELHADO"),
+            "pill glassmórfico da prévia: {:?}",
+            rendered_texts(&out)
+        );
+        assert!(has_text(&out, "CAM ON"));
+        assert!(
+            has_mirrored_texture_uv(&out),
+            "prévia da webcam precisa usar UV espelhado horizontalmente"
+        );
+        let preview = app
+            .webcam_preview
+            .as_ref()
+            .expect("WebcamPreview viva na Tela 02");
+        let frame = preview.latest().expect("quadro da webcam de teste");
+        let weak_off = Arc::downgrade(&frame.rgba);
+        drop(frame);
+
+        // Desligar libera imediatamente o preview e os bytes do quadro.
+        click_picker_text(&ctx, &mut app, "WEBCAM LIGADA");
+        assert_eq!(app.cfg.webcam, None);
+        assert!(app.webcam_preview.is_none(), "preview dropado ao desligar");
+        assert!(
+            weak_off.upgrade().is_none(),
+            "bytes do quadro liberados ao desligar a webcam"
+        );
+
+        // Religar e trocar de dispositivo: o preview antigo não sobrevive.
+        click_picker_text(&ctx, &mut app, "LIGAR WEBCAM");
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = run_picker_ui(&ctx, &mut app, vec![]);
+        let old = app
+            .webcam_preview
+            .as_ref()
+            .expect("preview religado")
+            .latest()
+            .expect("quadro religado");
+        let weak_device = Arc::downgrade(&old.rgba);
+        drop(old);
+        app.cfg.webcam = Some("Cam B".into());
+        let _ = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(
+            weak_device.upgrade().is_none(),
+            "trocar de câmera libera o preview anterior"
+        );
+        std::thread::sleep(Duration::from_millis(140));
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        let texts = rendered_texts(&out);
+        assert!(
+            has_text(&out, "Prévia da webcam indisponível")
+                && has_text(&out, "A webcam foi desconectada."),
+            "falha da câmera aparece em pt-BR no painel: {texts:?}"
+        );
+        assert!(
+            has_text(&out, "só de tela continua disponível"),
+            "erro da webcam não bloqueia transmissão só de tela: {texts:?}"
+        );
+        assert_eq!(app.cfg.source, SourceChoice::Monitor(0));
+        assert!(
+            app.pode_iniciar(),
+            "tela válida continua podendo entrar ao vivo"
+        );
+        assert!(app.webcam_preview_error.is_some());
+
+        // Voltar da Tela 02 dropa o preview (mesmo ligado).
+        app.cfg.webcam = Some("Cam A".into());
+        let _ = run_picker_ui(&ctx, &mut app, vec![]);
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = run_picker_ui(&ctx, &mut app, vec![]);
+        let frame = app
+            .webcam_preview
+            .as_ref()
+            .expect("preview ok antes de sair")
+            .latest()
+            .expect("quadro ok");
+        let weak_leave = Arc::downgrade(&frame.rgba);
+        drop(frame);
+        click_picker_text(&ctx, &mut app, "VOLTAR");
+        assert_eq!(app.tela(), Tela::Inicio);
+        assert!(
+            app.webcam_preview.is_none(),
+            "preview dropado ao sair da 02"
+        );
+        assert!(weak_leave.upgrade().is_none());
+
+        // CTA: o preview é dropado antes de iniciar a transmissão.
+        app.escolher();
+        app.cfg.webcam = Some("Cam A".into());
+        let _ = run_picker_ui(&ctx, &mut app, vec![]);
+        std::thread::sleep(Duration::from_millis(120));
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(
+            has_text(&out, "ENTRAR AO VIVO →"),
+            "CTA com seta Stitch: {:?}",
+            rendered_texts(&out)
+        );
+        let frame = app
+            .webcam_preview
+            .as_ref()
+            .expect("preview ok antes do CTA")
+            .latest()
+            .expect("quadro antes do CTA");
+        let weak_cta = Arc::downgrade(&frame.rgba);
+        drop(frame);
+        click_picker_text(&ctx, &mut app, "ENTRAR AO VIVO →");
+        assert!(
+            app.webcam_preview.is_none(),
+            "CTA dropa o preview antes de criar a sessão"
+        );
+        assert!(weak_cta.upgrade().is_none());
+    }
+
+    #[test]
+    fn tela02_webcam_ausente_ou_com_falha_nao_bloqueia_tela() {
+        let mut app = App::test_fixture();
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![Source::Webcam {
+            name: "Cam Falha".into(),
+            link: "test://webcam-fail".into(),
+        }];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = None;
+        app.escolher();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        click_picker_text(&ctx, &mut app, "LIGAR WEBCAM");
+        std::thread::sleep(Duration::from_millis(140));
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(has_text(&out, "A webcam foi desconectada."));
+        assert!(app.pode_iniciar());
+
+        // Sem câmera nenhuma: mensagem clara e tela ainda selecionável.
+        app.cfg.webcam = None;
+        app.webcams.clear();
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(has_text(&out, "Nenhuma webcam encontrada"));
+        assert!(has_text(&out, "CÂMERA DESLIGADA"));
+        assert_eq!(app.cfg.source, SourceChoice::Monitor(0));
+        assert!(app.pode_iniciar());
+        assert!(app.webcam_preview.is_none());
+    }
+
+    #[test]
+    fn tela02_dock_audio_preserva_por_app_e_cta_bloqueia_sem_fonte() {
+        let mut app = App::test_fixture();
+        app.monitors = vec![monitor(0)];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = None;
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = vec!["discord.exe".into(), "ZOOM".into()];
+        app.audio_included_apps = vec!["game.exe".into()];
+        app.escolher();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(
+            has_text(&out, "ÁUDIO DO PC · ON"),
+            "toggle do dock: {:?}",
+            rendered_texts(&out)
+        );
+        assert!(has_text(&out, "SIMULCAST"), "telemetria de simulcast");
+        assert!(has_text(&out, "ENTRAR AO VIVO →"));
+
+        click_picker_text(&ctx, &mut app, "ÁUDIO DO PC · ON");
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(has_text(&out, "ÁUDIO DO PC · OFF"));
+        assert_eq!(
+            app.cfg.audio_excluded_apps,
+            vec!["discord.exe", "ZOOM"],
+            "exclusões por app preservadas ao desligar"
+        );
+        assert_eq!(app.audio_included_apps, vec!["game.exe"]);
+
+        click_picker_text(&ctx, &mut app, "ÁUDIO DO PC · OFF");
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(has_text(&out, "ÁUDIO DO PC · ON"));
+        assert_eq!(app.cfg.audio_excluded_apps, vec!["discord.exe", "ZOOM"]);
+        assert_eq!(app.audio_included_apps, vec!["game.exe"]);
+
+        // Sem fonte válida o CTA não inicia sessão nem portal.
+        app.cfg.source = SourceChoice::Window(String::new());
+        app.cfg.webcam = None;
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(has_text(&out, "ENTRAR AO VIVO →"));
+        click_picker_text(&ctx, &mut app, "ENTRAR AO VIVO →");
+        assert_eq!(app.tela(), Tela::Escolher);
+        assert!(app.sessions.is_empty());
+        #[cfg(target_os = "linux")]
+        assert!(app.pending_share.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tela03_pip_espelhado_telemetria_e_toggles_preservam_sala() {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-share-live-refined-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broker = SimulatedBroker::start();
+        let mut cfg = AppConfig {
+            brokers: vec![broker.url()],
+            http_port: 0,
+            ..Default::default()
+        };
+        let owner = OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+        .expect("fixed room owner");
+        let mut app = App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![Source::Webcam {
+            name: "Cam".into(),
+            link: "test://webcam-track-ui-live".into(),
+        }];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = Some("Cam".into());
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.preset = 0;
+        app.start_source_now(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            super::super::RoomIntent::Resolve,
+        );
+        assert_eq!(app.sessions.len(), 1, "sessão ao vivo: {:?}", app.error);
+        assert!(
+            app.sessions[0].webcam_enabled(),
+            "webcam de teste liga na sessão"
+        );
+        let room_before = app.sessions[0].room.clone();
+        let lan_before = app.sessions[0].lan_links.clone();
+        let frame = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(f) = app.sessions[0].webcam_preview_frame() {
+                    break f;
+                }
+                if std::time::Instant::now() >= deadline {
+                    panic!("prévia da webcam não publicou quadro na sessão");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert!(frame.width > 0 && frame.height > 0);
+        {
+            let mut last = app.sessions[0].last.lock().unwrap();
+            last.fps_encoded = 61.0;
+            last.kbps = 8200;
+            last.encode_p99 = 17.5;
+            last.target_kbps = 9000;
+        }
+
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let out = run_live_ui(&ctx, &mut app);
+        let texts = rendered_texts(&out);
+        for needle in [
+            "AO VIVO",
+            "TAXA",
+            "BITRATE",
+            "LATÊNCIA",
+            "REDE",
+            "ASSISTINDO (0)",
+            "COPIAR LINK DA SALA",
+            "TROCAR TELA",
+            "PARAR TRANSMISSÃO",
+            "WEBCAM ON",
+            "ÁUDIO ON",
+            "VOCÊ · CAM",
+            "61 FPS",
+            "8.2 Mbps",
+            "17.5 ms",
+        ] {
+            assert!(has_text(&out, needle), "faltou {needle:?}: {texts:?}");
+        }
+        assert!(
+            has_mirrored_texture_uv(&out),
+            "PiP da webcam no ao vivo precisa ser espelhado horizontalmente"
+        );
+
+        // WEBCAM ON -> OFF mantém sala, servidor e tela; some o PiP.
+        click_live_text(&ctx, &mut app, "WEBCAM ON");
+        assert!(!app.sessions[0].webcam_enabled());
+        assert_eq!(app.sessions[0].room.id, room_before.id);
+        assert_eq!(app.sessions[0].room.token, room_before.token);
+        assert_eq!(app.sessions[0].lan_links, lan_before);
+        assert!(app.sessions[0].webcam_preview_frame().is_none());
+        let out = run_live_ui(&ctx, &mut app);
+        assert!(has_text(&out, "WEBCAM OFF"));
+        assert!(
+            !has_text(&out, "VOCÊ · CAM"),
+            "PiP some quando webcam desliga: {:?}",
+            rendered_texts(&out)
+        );
+
+        // WEBCAM OFF -> ON religa sem trocar a sala.
+        click_live_text(&ctx, &mut app, "WEBCAM OFF");
+        assert!(app.sessions[0].webcam_enabled());
+        assert_eq!(app.sessions[0].room.id, room_before.id);
+        assert_eq!(app.sessions[0].room.token, room_before.token);
+        assert_eq!(app.sessions[0].lan_links, lan_before);
+
+        // ÁUDIO ON -> OFF -> ON sem invalidar a sala.
+        assert_ne!(app.sessions[0].audio_mode(), &crate::audio::AudioMode::Off);
+        click_live_text(&ctx, &mut app, "ÁUDIO ON");
+        assert_eq!(app.sessions[0].audio_mode(), &crate::audio::AudioMode::Off);
+        assert_eq!(app.sessions[0].room.id, room_before.id);
+        let out = run_live_ui(&ctx, &mut app);
+        assert!(has_text(&out, "ÁUDIO OFF"));
+        click_live_text(&ctx, &mut app, "ÁUDIO OFF");
+        assert_ne!(app.sessions[0].audio_mode(), &crate::audio::AudioMode::Off);
+        assert_eq!(app.sessions[0].room.id, room_before.id);
+        assert_eq!(app.sessions[0].room.token, room_before.token);
+
+        // Sair pelo TROCAR TELA dropa a prévia da sessão ao sair do ao vivo.
+        click_live_text(&ctx, &mut app, "TROCAR TELA");
+        assert_eq!(app.tela(), Tela::Escolher);
+        assert!(
+            app.sessions[0].webcam_preview_frame().is_none(),
+            "prévia da webcam desligada ao sair da Tela 03"
+        );
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
