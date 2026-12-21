@@ -180,3 +180,14 @@
 2026-12-21 | 1.1 | rejeitada | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | Session::set_webcam_preview reabria a camera via WebcamPreview causando lock exclusivo na Tela 03 (viola design.md §3) | 1 | pi ctx_4935bf4a604c | antigravity
 2026-12-21 | revisão 0.1 R2: 3 achados, 0 corrigidos, 3 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_0f0cf72b8b3e | antigravity
 2026-12-21 | 1.1 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_54a91b196afa | antigravity
+2026-12-21 | 1.1 (fix CI linux mut session) | assumida | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | correção pequena | 1 | - | antigravity
+2026-12-21 | 1.3 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_9995c6d75826 | antigravity
+2026-12-21 | revisão webcam+session R1: 6 achados, 0 corrigidos, 1 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_e2e06e88b02c | antigravity
+2026-12-21 | 1.2 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d0a6a9d3cd2d | antigravity
+2026-12-21 | 1.4 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_fe899a0e569c | antigravity
+2026-12-21 | revisão watch 05-07 R1: 3 achados, 0 corrigidos, 1 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_51d1336c7d45 | antigravity
+2026-12-21 | revisão settings Tela 04 R1: 3 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_6a3809792c07 | antigravity
+2026-12-21 | revisão icone+build.rs R1: 2 achados, 0 corrigidos, 2 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_27ce03b8e5cd | antigravity
+2026-12-21 | 1.2 (correcao R1) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_bee3482c5e55 | antigravity
+2026-12-21 | 1.3 (correcao R1) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_55525c21f6b2 | antigravity
+2026-12-21 | 1.1 (correcao R1) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_a40e00098bd4 | antigravity
