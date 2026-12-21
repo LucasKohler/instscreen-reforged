@@ -1,7 +1,7 @@
-//! Linux webcam capture: V4L2 devices through GStreamer (`v4l2src`), delivering the same NV12
-//! frames as the screen capture. Enumeration uses `gst::DeviceMonitor` (the V4L2 and PipeWire
-//! providers both report cameras, deduplicated by device path); the mode picker is the shared
-//! `crate::media::webcam::pick_best_mode`.
+//! Linux webcam capture: V4L2 devices (`v4l2src`) and PipeWire camera nodes (`pipewiresrc`),
+//! delivering the same NV12 frames as the screen capture. Enumeration uses `gst::DeviceMonitor`
+//! (the V4L2 and PipeWire providers both report cameras, deduplicated by canonical device link);
+//! the mode picker is the shared `crate::media::webcam::pick_best_mode`.
 //!
 //! There is deliberately no `/sys/class/video4linux` fallback: its `index == 0` nodes include
 //! hardware codec (M2M) devices that are not cameras, which would show up as phantom webcams.
@@ -41,7 +41,8 @@ pub(crate) struct Candidate {
     pub usable: bool,
 }
 
-/// A V4L2 path is safe to put in a launch string: absolute under `/dev`, plain characters.
+/// A canonical link is safe to put in a launch string: absolute under `/dev`, plain characters.
+/// PipeWire nodes use the reserved `/dev/pipewire/<node-id>` pseudo-link.
 pub(crate) fn valid_path(path: &str) -> bool {
     path.len() > 5
         && path.len() <= 64
@@ -52,31 +53,89 @@ pub(crate) fn valid_path(path: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
 }
 
+fn pipewire_id(path: &str) -> Option<u32> {
+    let rest = path.strip_prefix("/dev/pipewire/")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u32>().ok().filter(|id| *id > 0)
+}
+
+fn normalize_node_id(id: u32) -> Option<String> {
+    if id == 0 {
+        return None;
+    }
+    let path = format!("/dev/pipewire/{id}");
+    valid_path(&path).then_some(path)
+}
+
+/// Normalizes a DeviceMonitor path/property into the canonical link: existing `/dev/...` paths
+/// stay as-is; PipeWire provider paths (`pipewire://42`, `pipewire:42`, `pipewire-42`, or a raw
+/// node-id string) become `/dev/pipewire/42`.
+fn normalize_device_path(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if valid_path(raw) {
+        if raw.starts_with("/dev/pipewire/") && pipewire_id(raw).is_none() {
+            return None;
+        }
+        return Some(raw.to_string());
+    }
+    let id = raw
+        .strip_prefix("pipewire://")
+        .or_else(|| raw.strip_prefix("pipewire:"))
+        .or_else(|| raw.strip_prefix("pipewire-"))
+        .unwrap_or(raw);
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    normalize_node_id(id.parse::<u32>().ok()?)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DeviceSource {
+    V4l2(String),
+    PipeWire(u32),
+}
+
+fn parse_device(path: &str) -> Result<DeviceSource> {
+    if path.starts_with("/dev/pipewire/") {
+        let id = pipewire_id(path).ok_or_else(|| anyhow!("caminho de webcam inválido"))?;
+        return Ok(DeviceSource::PipeWire(id));
+    }
+    if !valid_path(path) {
+        bail!("caminho de webcam inválido");
+    }
+    Ok(DeviceSource::V4l2(path.to_string()))
+}
+
+/// The source element shared by normal capture, probing and local preview.
+fn source_element(path: &str) -> Result<String> {
+    match parse_device(path)? {
+        DeviceSource::V4l2(path) => Ok(format!("v4l2src device={path}")),
+        DeviceSource::PipeWire(id) => Ok(format!(
+            "pipewiresrc target-object={id} do-timestamp=true keepalive-time=500"
+        )),
+    }
+}
+
 /// "Elgato Facecam (V4L2)" -> "Elgato Facecam".
 pub(crate) fn clean_name(name: &str) -> String {
     let n = name.trim();
     n.strip_suffix("(V4L2)").unwrap_or(n).trim().to_string()
 }
 
-/// Keeps usable devices with a valid V4L2 path, one per path (first wins), as `(name, path)`.
+/// Keeps usable devices with a valid canonical link, one per link (first wins), as `(name, path)`.
 pub(crate) fn pick_devices(cands: &[Candidate]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for c in cands {
-        let Some(path) = c.path.as_deref().filter(|p| valid_path(p)) else {
+        let Some(path) = c.path.as_deref().and_then(normalize_device_path) else {
             continue;
         };
-        if !c.usable || out.iter().any(|(_, p)| p == path) {
+        if !c.usable || out.iter().any(|(_, p)| p == &path) {
             continue;
         }
         let name = clean_name(&c.name);
-        out.push((
-            if name.is_empty() {
-                path.to_string()
-            } else {
-                name
-            },
-            path.to_string(),
-        ));
+        out.push((if name.is_empty() { path.clone() } else { name }, path));
     }
     out
 }
@@ -194,9 +253,7 @@ pub(crate) fn cam_launch(
             mode.w, mode.h, mode.fps
         ));
     }
-    if !valid_path(path) {
-        bail!("caminho de webcam inválido");
-    }
+    let src = source_element(path)?;
     let (w, h) = (target.out_w, target.out_h);
     let input = match mode.codec {
         Codec::Raw => {
@@ -219,7 +276,7 @@ pub(crate) fn cam_launch(
         String::new()
     };
     Ok(format!(
-        "v4l2src device={path} ! {input} ! videoconvertscale add-borders=true ! \
+        "{src} ! {input} ! videoconvertscale add-borders=true ! \
          video/x-raw,format=NV12,width={w},height={h}{upload} ! \
          appsink name=sink sync=false max-buffers=2 drop=true"
     ))
@@ -355,14 +412,16 @@ pub(crate) fn probe_modes(path: &str) -> Result<Vec<Mode>> {
     if is_test_track(path) {
         return Ok(vec![test_track_mode()]);
     }
-    if !valid_path(path) {
-        bail!("caminho de webcam inválido");
-    }
+    let dev = parse_device(path)?;
     gst_init()?;
-    let src = gst::ElementFactory::make("v4l2src")
-        .property("device", path)
-        .build()
-        .map_err(|_| anyhow!("GStreamer sem v4l2src (instale gst-plugins-good)"))?;
+    let spec = match dev {
+        DeviceSource::V4l2(p) => format!("v4l2src device={p}"),
+        DeviceSource::PipeWire(id) => {
+            format!("pipewiresrc target-object={id} do-timestamp=true keepalive-time=500")
+        }
+    };
+    let src = gst::parse::launch(&spec)
+        .map_err(|_| anyhow!("GStreamer sem a fonte de webcam necessária (v4l2src/pipewiresrc)"))?;
     let result = (|| {
         src.set_state(gst::State::Ready)
             .map_err(|_| anyhow!("A webcam não pôde ser aberta (ocupada ou desconectada)."))?;
@@ -392,9 +451,20 @@ fn candidates() -> Vec<Candidate> {
         .map(|d| {
             let props = d.properties();
             let path = props.as_ref().and_then(|p| {
-                ["api.v4l2.path", "device.path"]
+                let declared = ["api.v4l2.path", "device.path"]
                     .iter()
-                    .find_map(|&k| p.get::<&str>(k).ok().map(str::to_string))
+                    .find_map(|&k| p.get::<&str>(k).ok().and_then(normalize_device_path));
+                declared.or_else(|| {
+                    ["object.id", "node.id", "pipewire.node", "device.id"]
+                        .iter()
+                        .find_map(|&k| {
+                            p.get::<i32>(k)
+                                .ok()
+                                .and_then(|v| u32::try_from(v).ok())
+                                .or_else(|| p.get::<u32>(k).ok())
+                                .and_then(normalize_node_id)
+                        })
+                })
             });
             let usable = d.caps().is_some_and(|c| {
                 c.iter()
@@ -707,13 +777,11 @@ impl Drop for Cam {
     }
 }
 
-/// Launch string for the local RGBA preview: same V4L2 input selection as streaming,
+/// Launch string for the local RGBA preview: same PipeWire/V4L2 source selection as streaming,
 /// converted to tightly packed RGBA frames for the preview slot.
 #[allow(dead_code)] // used by WebcamPreview::start_with_slot and Linux builds
 pub(crate) fn preview_launch(path: &str, mode: &Mode) -> Result<String> {
-    if !valid_path(path) {
-        bail!("caminho de webcam inválido");
-    }
+    let src = source_element(path)?;
     if mode.w == 0 || mode.h == 0 {
         bail!("modo de webcam inválido");
     }
@@ -733,7 +801,7 @@ pub(crate) fn preview_launch(path: &str, mode: &Mode) -> Result<String> {
         ),
     };
     Ok(format!(
-        "v4l2src device={path} ! {input} ! videoconvertscale add-borders=true ! \
+        "{src} ! {input} ! videoconvertscale add-borders=true ! \
          video/x-raw,format=RGBA,width={},height={} ! \
          appsink name=sink sync=false max-buffers=2 drop=true",
         mode.w, mode.h
@@ -792,7 +860,8 @@ impl WebcamPreview {
         if let Some(result) = test_preview(link, slot.clone()) {
             return result;
         }
-        if !valid_path(link) {
+        if !valid_path(link) || (link.starts_with("/dev/pipewire/") && pipewire_id(link).is_none())
+        {
             bail!("caminho de webcam inválido");
         }
         gst_init()?;
@@ -1035,6 +1104,53 @@ mod tests {
         assert!(cam_launch("/dev/video0 ! fakesink", &raw, &target(), false).is_err());
         let weird = mode(Codec::Raw, "GRAY8 ! x", 1, 1, 1);
         assert!(cam_launch("/dev/video0", &weird, &target(), false).is_err());
+    }
+
+    #[test]
+    fn pipewire_launch_uses_pipewiresrc_with_same_mode_selection() {
+        let m = mode(Codec::Raw, "NV12", 320, 180, 30);
+        let preview = preview_launch("/dev/pipewire/42", &m).unwrap();
+        assert!(
+            preview.starts_with("pipewiresrc target-object=42 "),
+            "prévia PipeWire precisa usar pipewiresrc: {preview}"
+        );
+        assert!(
+            preview.contains("video/x-raw,format=NV12,width=320,height=180,framerate=30/1"),
+            "mesma seleção de modo/caps da captura normal: {preview}"
+        );
+        assert!(
+            preview.contains("video/x-raw,format=RGBA,width=320,height=180"),
+            "saída RGBA da prévia: {preview}"
+        );
+        let cam = cam_launch("/dev/pipewire/42", &m, &target(), false).unwrap();
+        assert!(
+            cam.starts_with("pipewiresrc target-object=42 "),
+            "captura normal e prévia compartilham a seleção PipeWire: {cam}"
+        );
+        assert!(
+            preview_launch("/dev/pipewire/nao-e-node", &m).is_err(),
+            "pseudo-link PipeWire inválido"
+        );
+        assert_eq!(
+            normalize_device_path("pipewire://57"),
+            Some("/dev/pipewire/57".to_string())
+        );
+        assert_eq!(
+            normalize_device_path("58"),
+            Some("/dev/pipewire/58".to_string())
+        );
+        assert_eq!(normalize_device_path("pipewire://0"), None);
+        assert_eq!(
+            pick_devices(&[
+                cand("Cam V4L2", Some("/dev/video0"), true),
+                cand("Cam PipeWire", Some("pipewire://42"), true),
+                cand("Cam PipeWire dup", Some("/dev/pipewire/42"), true),
+            ]),
+            vec![
+                ("Cam V4L2".to_string(), "/dev/video0".to_string()),
+                ("Cam PipeWire".to_string(), "/dev/pipewire/42".to_string()),
+            ]
+        );
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Portable webcam mode selection and local preview contracts.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -149,11 +152,16 @@ pub(crate) fn nv12_to_rgba(frame: &crate::decoder::Nv12) -> Option<Vec<u8>> {
 /// records the first runtime failure in `error`. Dropping the handle signals
 /// the worker to stop, joins it, and clears the published frame so pixels and
 /// the capture device are released deterministically.
+type PreviewCancel = Box<dyn FnOnce() + Send>;
+type PreviewCancelSlot = Arc<Mutex<Option<PreviewCancel>>>;
+
 #[allow(dead_code)] // public pre-live API used by tests and Tela 02
 pub struct WebcamPreview {
     slot: WebcamPreviewSlot,
     error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
+    publish_gate: Arc<Mutex<()>>,
+    cancel: PreviewCancelSlot,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -174,10 +182,14 @@ impl WebcamPreview {
     ) -> anyhow::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
+        let publish_gate = Arc::new(Mutex::new(()));
+        let cancel: PreviewCancelSlot = Arc::new(Mutex::new(None));
         let ctx = PreviewCtx {
             slot: slot.clone(),
             error: error.clone(),
             stop: stop.clone(),
+            publish_gate: publish_gate.clone(),
+            cancel: cancel.clone(),
         };
         let thread = std::thread::Builder::new()
             .name(thread_name.into())
@@ -186,6 +198,8 @@ impl WebcamPreview {
             slot,
             error,
             stop,
+            publish_gate,
+            cancel,
             thread: Some(thread),
         })
     }
@@ -194,10 +208,42 @@ impl WebcamPreview {
 impl Drop for WebcamPreview {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        {
+            // Serialize the final publish/clear edge: no frame can land
+            // after the deterministic clear below.
+            let _gate = self.publish_gate.lock().unwrap();
+            self.slot.clear();
         }
-        self.slot.clear();
+        let cancel = self.cancel.lock().unwrap().take();
+        let thread = self.thread.take();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = done.clone();
+        let waiter = std::thread::Builder::new()
+            .name("instscreen-webcam-preview-drop".into())
+            .spawn(move || {
+                if let Some(cancel) = cancel {
+                    cancel();
+                }
+                if let Some(thread) = thread {
+                    let _ = thread.join();
+                }
+                done_worker.store(true, Release);
+            });
+        if waiter.is_err() {
+            return;
+        }
+        // Bounded UI wait: a backend cancellation/join that hangs (e.g. a
+        // USB camera that stopped delivering samples) must not freeze the
+        // caller forever. Normal workers finish in milliseconds.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !done.load(Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if done.load(Acquire)
+            && let Ok(waiter) = waiter
+        {
+            let _ = waiter.join();
+        }
     }
 }
 
@@ -208,6 +254,8 @@ pub(crate) struct PreviewCtx {
     slot: WebcamPreviewSlot,
     error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
+    publish_gate: Arc<Mutex<()>>,
+    cancel: PreviewCancelSlot,
 }
 
 #[allow(dead_code)] // methods consumed by each platform backend
@@ -218,10 +266,27 @@ impl PreviewCtx {
         height: u32,
         rgba: impl Into<Arc<[u8]>>,
     ) -> Option<PreviewFrame> {
+        let _gate = self.publish_gate.lock().unwrap();
         if self.stop.load(Relaxed) {
             return None;
         }
         self.slot.publish(width, height, rgba)
+    }
+
+    /// Registers the backend cancellation (e.g. media source shutdown)
+    /// invoked once by `WebcamPreview::drop` to unblock a pending read.
+    pub(crate) fn set_cancel(&self, cancel: impl FnOnce() + Send + 'static) {
+        let mut slot = self.cancel.lock().unwrap();
+        if self.stop.load(Relaxed) {
+            drop(slot);
+            cancel();
+            return;
+        }
+        *slot = Some(Box::new(cancel));
+    }
+
+    pub(crate) fn clear_cancel(&self) {
+        self.cancel.lock().unwrap().take();
     }
 
     pub(crate) fn fail(&self, message: impl Into<String>) {
@@ -539,5 +604,49 @@ mod preview_api_tests {
             .expect("erro assíncrono da prévia");
         assert!(!err.is_empty());
         assert!(preview.latest().is_none());
+    }
+
+    #[test]
+    fn webcam_preview_drop_is_bounded_when_worker_is_stuck() {
+        let slot = WebcamPreviewSlot::new();
+        let preview = WebcamPreview::spawn(slot, "test-stuck-preview", |_ctx| {
+            std::thread::sleep(Duration::from_secs(5));
+        })
+        .expect("prévia sintética");
+        let started = Instant::now();
+        drop(preview);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Drop da prévia bloqueou a UI por {:?} com worker preso",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn webcam_preview_drop_cancels_blocked_worker_before_join() {
+        let slot = WebcamPreviewSlot::new();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_done_in = worker_done.clone();
+        let preview = WebcamPreview::spawn(slot, "test-cancel-preview", move |ctx| {
+            ctx.set_cancel(move || {
+                let _ = unblock_tx.send(());
+            });
+            let _ = unblock_rx.recv_timeout(Duration::from_secs(5));
+            worker_done_in.store(true, Release);
+        })
+        .expect("prévia sintética");
+        std::thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        drop(preview);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancelamento precisa desbloquear o worker e encerrar o Drop rapidamente ({:?})",
+            started.elapsed()
+        );
+        assert!(
+            worker_done.load(Acquire),
+            "worker bloqueado só saiu depois do cancelamento do backend"
+        );
     }
 }

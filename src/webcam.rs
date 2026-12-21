@@ -73,11 +73,30 @@ pub fn list() -> Vec<Source> {
 /// Some cameras drop off the device list for 1-3 s after being closed, so stop -> start
 /// (or the size probe right before streaming) retries instead of failing.
 fn open(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
+    open_until(link, || false).map(|(r, _src, w, h, stride)| (r, w, h, stride))
+}
+
+/// Opens the camera with a cancellable retry loop. The source is returned
+/// alongside the reader so preview shutdown can call `Shutdown` to unblock a
+/// pending synchronous `ReadSample`.
+fn open_until(
+    link: &str,
+    stop: impl Fn() -> bool,
+) -> Result<(IMFSourceReader, IMFMediaSource, u32, u32, isize)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
+        if stop() {
+            bail!("prévia da webcam cancelada");
+        }
         match open_once(link) {
             Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(250))
+                let nap_until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while std::time::Instant::now() < nap_until {
+                    if stop() {
+                        bail!("prévia da webcam cancelada");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
             }
             r => return r,
         }
@@ -85,7 +104,7 @@ fn open(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
 }
 
 /// Opens the camera at its largest mode up to 1080p (then highest fps), delivering RGB32.
-fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
+fn open_once(link: &str) -> Result<(IMFSourceReader, IMFMediaSource, u32, u32, isize)> {
     let act = devices_in_mf()?
         .into_iter()
         .find(|a| {
@@ -135,7 +154,7 @@ fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
         r.SetCurrentMediaType(VIDEO, None, &t)
             .context("formato da webcam não suportado")?;
         let (w, h, stride) = current_format(&r)?;
-        Ok((r, w, h, stride))
+        Ok((r, src, w, h, stride))
     }
 }
 
@@ -454,27 +473,35 @@ impl WebcamPreview {
             bail!("caminho de webcam inválido");
         }
         let link = link.to_string();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let preview = WebcamPreview::spawn(slot, "instscreen-webcam-preview", move |ctx| {
             crate::prio::below_normal("Capture");
             let _com = ComGuard::init();
             let _mf = match MfGuard::init() {
                 Ok(g) => g,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(format!("{e:#}")));
+                    ctx.fail(format!("{e:#}"));
                     return;
                 }
             };
-            let (r, mut w, mut h, mut stride) = match open(&link) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("{e:#}")));
-                    return;
-                }
-            };
-            if ready_tx.send(Ok(())).is_err() {
+            let (r, src, mut w, mut h, mut stride) =
+                match open_until(&link, || ctx.stop_requested()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !ctx.stop_requested() {
+                            ctx.fail(format!("{e:#}"));
+                        }
+                        return;
+                    }
+                };
+            if ctx.stop_requested() {
                 return;
             }
+            let source = SendCom(src);
+            let cancel_source = SendCom(source.0.clone());
+            ctx.set_cancel(move || unsafe {
+                let src = cancel_source;
+                let _ = src.0.Shutdown();
+            });
             while !ctx.stop_requested() {
                 let (mut flags, mut s) = (0u32, None);
                 let ok =
@@ -506,23 +533,49 @@ impl WebcamPreview {
                     ctx.publish(w, h, rgba);
                 }
             }
+            ctx.clear_cancel();
+            drop(source);
         })?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(preview),
-            Ok(Err(message)) => {
-                drop(preview);
-                bail!("{message}");
-            }
-            Err(_) => {
-                drop(preview);
-                Err(anyhow!("webcam: thread da prévia morreu"))
-            }
-        }
+        Ok(preview)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn webcam_preview_start_is_non_blocking_and_publishes_open_failure() {
+        let started = std::time::Instant::now();
+        let preview = super::WebcamPreview::start("instscreen-no-such-camera")
+            .expect("prévia inicia em background sem esperar retries/abertura");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(300),
+            "start bloqueou a UI por {:?} durante a abertura",
+            started.elapsed()
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
+        let error = loop {
+            if let Some(e) = preview.error() {
+                break e;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "falha de abertura não foi publicada em last_error"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(
+            error.to_ascii_lowercase().contains("desconectada"),
+            "erro inesperado: {error}"
+        );
+        let dropped = std::time::Instant::now();
+        drop(preview);
+        assert!(
+            dropped.elapsed() < std::time::Duration::from_secs(2),
+            "Drop da prévia bloqueou por {:?}",
+            dropped.elapsed()
+        );
+    }
+
     /// Needs a camera: `cargo test webcam -- --ignored`.
     #[test]
     #[ignore]
