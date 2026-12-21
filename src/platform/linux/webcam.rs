@@ -15,6 +15,8 @@ use anyhow::{Result, anyhow, bail};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
+use gstreamer_video::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -96,6 +98,35 @@ pub(crate) struct Mode {
     pub fps: u32,
 }
 
+#[cfg(test)]
+static TEST_TRACK_OPENS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn is_test_track(path: &str) -> bool {
+    path.starts_with("test://webcam-track")
+}
+
+#[cfg(test)]
+fn test_track_mode() -> Mode {
+    Mode {
+        codec: Codec::Raw,
+        format: "NV12".into(),
+        w: 320,
+        h: 180,
+        fps: 30,
+    }
+}
+
+/// Number of real capture starts for a synthetic track link (tests assert the
+/// live preview never opens a second camera).
+#[cfg(test)]
+pub(crate) fn test_track_open_count(link: &str) -> usize {
+    match TEST_TRACK_OPENS.lock() {
+        Ok(opens) => opens.iter().filter(|l| l.as_str() == link).count(),
+        Err(_) => 0,
+    }
+}
+
 /// Lower is better. `None`: not a raw format we convert.
 fn raw_rank(format: &str) -> Option<u8> {
     const ORDER: [&str; 11] = [
@@ -143,6 +174,26 @@ pub(crate) fn cam_launch(
     target: &CaptureTarget,
     va: bool,
 ) -> Result<String> {
+    #[cfg(test)]
+    if is_test_track(path) {
+        let (w, h) = (target.out_w, target.out_h);
+        if mode.w == 0 || mode.h == 0 || w < 2 || h < 2 {
+            bail!("modo de webcam inválido");
+        }
+        let upload = if va {
+            format!(" ! vapostproc ! video/x-raw(memory:VAMemory),format=NV12,width={w},height={h}")
+        } else {
+            String::new()
+        };
+        return Ok(format!(
+            "videotestsrc is-live=true pattern=ball ! \
+             video/x-raw,format=NV12,width={},height={},framerate={}/1 ! \
+             videoconvertscale add-borders=true ! \
+             video/x-raw,format=NV12,width={w},height={h}{upload} ! \
+             appsink name=sink sync=false max-buffers=2 drop=true",
+            mode.w, mode.h, mode.fps
+        ));
+    }
     if !valid_path(path) {
         bail!("caminho de webcam inválido");
     }
@@ -300,6 +351,10 @@ pub(crate) fn modes_from_caps(caps: &gst::CapsRef) -> Vec<Mode> {
 
 /// Opens the device to READY and reads the modes it offers. Never leaves it open.
 pub(crate) fn probe_modes(path: &str) -> Result<Vec<Mode>> {
+    #[cfg(test)]
+    if is_test_track(path) {
+        return Ok(vec![test_track_mode()]);
+    }
     if !valid_path(path) {
         bail!("caminho de webcam inválido");
     }
@@ -575,6 +630,12 @@ impl Cam {
         closed: Arc<AtomicBool>,
     ) -> Result<Self> {
         gst_init()?;
+        #[cfg(test)]
+        if is_test_track(link)
+            && let Ok(mut opens) = TEST_TRACK_OPENS.lock()
+        {
+            opens.push(link.to_string());
+        }
         let modes = probe_modes(link)?;
         let mode = choose_mode(&modes, fps)
             .ok_or_else(|| anyhow!("Não foi possível ler os modos da webcam."))?;
@@ -642,6 +703,217 @@ impl Drop for Cam {
         let live = self.shared.live.lock().ok().and_then(|mut l| l.take());
         if let Some(live) = live {
             live.shutdown();
+        }
+    }
+}
+
+/// Launch string for the local RGBA preview: same V4L2 input selection as streaming,
+/// converted to tightly packed RGBA frames for the preview slot.
+#[allow(dead_code)] // used by WebcamPreview::start_with_slot and Linux builds
+pub(crate) fn preview_launch(path: &str, mode: &Mode) -> Result<String> {
+    if !valid_path(path) {
+        bail!("caminho de webcam inválido");
+    }
+    if mode.w == 0 || mode.h == 0 {
+        bail!("modo de webcam inválido");
+    }
+    let input = match mode.codec {
+        Codec::Raw => {
+            if raw_rank(&mode.format).is_none() {
+                bail!("formato de webcam não suportado ({})", mode.format);
+            }
+            format!(
+                "video/x-raw,format={},width={},height={},framerate={}/1",
+                mode.format, mode.w, mode.h, mode.fps
+            )
+        }
+        Codec::Jpeg => format!(
+            "image/jpeg,width={},height={},framerate={}/1 ! jpegdec",
+            mode.w, mode.h, mode.fps
+        ),
+    };
+    Ok(format!(
+        "v4l2src device={path} ! {input} ! videoconvertscale add-borders=true ! \
+         video/x-raw,format=RGBA,width={},height={} ! \
+         appsink name=sink sync=false max-buffers=2 drop=true",
+        mode.w, mode.h
+    ))
+}
+
+#[allow(dead_code)] // used by WebcamPreview::start_with_slot
+fn sample_to_rgba(sample: &gst::Sample) -> Result<(u32, u32, Vec<u8>)> {
+    let buffer = sample
+        .buffer()
+        .ok_or_else(|| anyhow!("quadro sem buffer"))?;
+    let caps = sample.caps().ok_or_else(|| anyhow!("quadro sem caps"))?;
+    let info = gst_video::VideoInfo::from_caps(caps)
+        .map_err(|e| anyhow!("caps inválidas na prévia: {e}"))?;
+    if info.format() != gst_video::VideoFormat::Rgba {
+        bail!("formato da prévia não é RGBA");
+    }
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
+        .map_err(|e| anyhow!("quadro de prévia ilegível: {e}"))?;
+    let (w, h) = (info.width() as usize, info.height() as usize);
+    let stride = usize::try_from(frame.plane_stride()[0])
+        .map_err(|_| anyhow!("stride inválido na prévia"))?;
+    let row = w
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("largura inválida na prévia"))?;
+    if w == 0 || h == 0 || stride < row {
+        bail!("quadro de prévia inválido");
+    }
+    let need = (h - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(row))
+        .ok_or_else(|| anyhow!("tamanho inválido na prévia"))?;
+    let data = frame
+        .plane_data(0)
+        .map_err(|e| anyhow!("plano da prévia ilegível: {e}"))?;
+    if data.len() < need {
+        bail!("quadro de prévia curto");
+    }
+    let mut rgba = vec![0u8; row * h];
+    for y in 0..h {
+        let src = &data[y * stride..y * stride + row];
+        rgba[y * row..(y + 1) * row].copy_from_slice(src);
+    }
+    Ok((w as u32, h as u32, rgba))
+}
+
+#[allow(dead_code)] // public pre-live preview API for Tela 02 and contract tests
+impl WebcamPreview {
+    /// Starts a local RGBA preview for `link` (a `/dev/videoN` path).
+    pub fn start(link: &str) -> Result<Self> {
+        Self::start_with_slot(link, WebcamPreviewSlot::new())
+    }
+
+    fn start_with_slot(link: &str, slot: WebcamPreviewSlot) -> Result<Self> {
+        #[cfg(test)]
+        if let Some(result) = test_preview(link, slot.clone()) {
+            return result;
+        }
+        if !valid_path(link) {
+            bail!("caminho de webcam inválido");
+        }
+        gst_init()?;
+        let modes = probe_modes(link)?;
+        let mode = choose_mode(&modes, 30)
+            .ok_or_else(|| anyhow!("Não foi possível ler os modos da webcam."))?;
+        let desc = preview_launch(link, &mode)?;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let preview = WebcamPreview::spawn(slot, "instscreen-webcam-preview", move |ctx| {
+            let pipeline = match gst::parse::launch(&desc) {
+                Ok(element) => match element.downcast::<gst::Pipeline>() {
+                    Ok(pipeline) => pipeline,
+                    Err(_) => {
+                        let _ = ready_tx.send(Err("descrição da prévia não é um pipeline".into()));
+                        return;
+                    }
+                },
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("pipeline da prévia: {e}")));
+                    return;
+                }
+            };
+            let Some(sink) = pipeline
+                .by_name("sink")
+                .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+            else {
+                let _ = ready_tx.send(Err("sink da prévia ausente".into()));
+                return;
+            };
+            let callback_ctx = ctx.clone();
+            sink.set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |sink| {
+                        if callback_ctx.stop_requested() {
+                            return Ok(gst::FlowSuccess::Ok);
+                        }
+                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        if callback_ctx.stop_requested() {
+                            return Ok(gst::FlowSuccess::Ok);
+                        }
+                        match sample_to_rgba(&sample) {
+                            Ok((w, h, rgba)) => {
+                                callback_ctx.publish(w, h, rgba);
+                                Ok(gst::FlowSuccess::Ok)
+                            }
+                            Err(e) => {
+                                callback_ctx.fail(format!("Falha na prévia da webcam: {e}"));
+                                Err(gst::FlowError::Error)
+                            }
+                        }
+                    })
+                    .build(),
+            );
+            let started = pipeline.set_state(gst::State::Playing).map(|_| ());
+            let settled = match started {
+                Ok(()) => pipeline.state(START_TIMEOUT).0.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if settled.is_err() {
+                let detail = pipeline
+                    .bus()
+                    .and_then(|b| b.pop_filtered(&[gst::MessageType::Error]))
+                    .map(|m| match m.view() {
+                        gst::MessageView::Error(e) => {
+                            format!("{} {}", e.error(), e.debug().unwrap_or_default())
+                        }
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default();
+                sink.set_callbacks(gst_app::AppSinkCallbacks::builder().build());
+                let _ = pipeline.set_state(gst::State::Null);
+                let _ = pipeline.state(gst::ClockTime::from_seconds(2));
+                let _ = ready_tx.send(Err(open_error(&detail)));
+                return;
+            }
+            if ready_tx.send(Ok(())).is_err() {
+                sink.set_callbacks(gst_app::AppSinkCallbacks::builder().build());
+                let _ = pipeline.set_state(gst::State::Null);
+                let _ = pipeline.state(gst::ClockTime::from_seconds(2));
+                return;
+            }
+            let bus = pipeline.bus();
+            while !ctx.stop_requested() {
+                let msg = bus.as_ref().and_then(|b| {
+                    b.timed_pop_filtered(
+                        gst::ClockTime::from_mseconds(50),
+                        &[gst::MessageType::Error, gst::MessageType::Eos],
+                    )
+                });
+                if ctx.stop_requested() {
+                    break;
+                }
+                if let Some(m) = msg {
+                    match m.view() {
+                        gst::MessageView::Error(e) => {
+                            let detail = format!("{} {}", e.error(), e.debug().unwrap_or_default());
+                            ctx.fail(open_error(&detail));
+                            break;
+                        }
+                        gst::MessageView::Eos(_) => {
+                            ctx.fail("A webcam foi desconectada.");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            sink.set_callbacks(gst_app::AppSinkCallbacks::builder().build());
+            let _ = pipeline.set_state(gst::State::Null);
+            let _ = pipeline.state(gst::ClockTime::from_seconds(2));
+        })?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(preview),
+            Ok(Err(message)) => {
+                drop(preview);
+                bail!("{message}");
+            }
+            Err(_) => {
+                drop(preview);
+                bail!("thread da prévia da webcam encerrou antes de iniciar");
+            }
         }
     }
 }

@@ -3,7 +3,7 @@
 
 pub(crate) use crate::media::webcam::*;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -365,6 +365,160 @@ unsafe fn upload_sample(
         }
     }
     Ok(())
+}
+
+/// Converts one MF RGB32 sample (BGRA/BGRX memory layout, possibly bottom-up) into
+/// tightly packed top-down RGBA pixels.
+#[allow(dead_code)]
+unsafe fn sample_to_rgba(s: &IMFSample, w: u32, h: u32, default_stride: isize) -> Result<Vec<u8>> {
+    let row = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("largura inválida"))?;
+    if w == 0 || h == 0 || default_stride.unsigned_abs() < row {
+        bail!("frame inválido");
+    }
+    let len = row
+        .checked_mul(h as usize)
+        .ok_or_else(|| anyhow!("tamanho inválido"))?;
+    unsafe {
+        let buf = s.ConvertToContiguousBuffer()?;
+        let (p, pitch, b2) = match windows::core::Interface::cast::<IMF2DBuffer>(&buf) {
+            Ok(b2) => {
+                let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
+                b2.Lock2D(&mut p, &mut pitch)?;
+                if p.is_null() || pitch.unsigned_abs() < w * 4 {
+                    let _ = b2.Unlock2D();
+                    return Err(anyhow!("frame inválido"));
+                }
+                (p, pitch as isize, Some(b2))
+            }
+            Err(_) => {
+                let (mut p, mut len_buf) = (std::ptr::null_mut(), 0u32);
+                buf.Lock(&mut p, None, Some(&mut len_buf))?;
+                let abs_stride = default_stride.unsigned_abs().max(row);
+                if p.is_null() || (len_buf as usize) < abs_stride * h as usize {
+                    let _ = buf.Unlock();
+                    return Err(anyhow!("frame curto"));
+                }
+                let start = if default_stride < 0 {
+                    p.add(abs_stride * (h as usize - 1))
+                } else {
+                    p
+                };
+                (
+                    start,
+                    if default_stride < 0 {
+                        -(abs_stride as isize)
+                    } else {
+                        abs_stride as isize
+                    },
+                    None,
+                )
+            }
+        };
+        let mut out = vec![0u8; len];
+        for y in 0..h as usize {
+            let src = std::slice::from_raw_parts(p.offset(y as isize * pitch), row);
+            let dst = &mut out[y * row..(y + 1) * row];
+            let (src_px, _) = src.as_chunks::<4>();
+            let (dst_px, _) = dst.as_chunks_mut::<4>();
+            for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        }
+        let unlock = match b2 {
+            Some(b2) => b2.Unlock2D().map_err(anyhow::Error::from),
+            None => buf.Unlock().map_err(anyhow::Error::from),
+        };
+        unlock?;
+        Ok(out)
+    }
+}
+
+#[allow(dead_code)] // public pre-live preview API for Tela 02 and contract tests
+impl WebcamPreview {
+    /// Starts a local RGBA preview for `link` (a Device Source symbolic link).
+    pub fn start(link: &str) -> Result<Self> {
+        Self::start_with_slot(link, WebcamPreviewSlot::new())
+    }
+
+    fn start_with_slot(link: &str, slot: WebcamPreviewSlot) -> Result<Self> {
+        #[cfg(test)]
+        if let Some(result) = test_preview(link, slot.clone()) {
+            return result;
+        }
+        if link.trim().is_empty() {
+            bail!("caminho de webcam inválido");
+        }
+        let link = link.to_string();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let preview = WebcamPreview::spawn(slot, "instscreen-webcam-preview", move |ctx| {
+            crate::prio::below_normal("Capture");
+            let _com = ComGuard::init();
+            let _mf = match MfGuard::init() {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("{e:#}")));
+                    return;
+                }
+            };
+            let (r, mut w, mut h, mut stride) = match open(&link) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("{e:#}")));
+                    return;
+                }
+            };
+            if ready_tx.send(Ok(())).is_err() {
+                return;
+            }
+            while !ctx.stop_requested() {
+                let (mut flags, mut s) = (0u32, None);
+                let ok =
+                    unsafe { r.ReadSample(VIDEO, 0, None, Some(&mut flags), None, Some(&mut s)) };
+                if ctx.stop_requested() {
+                    break;
+                }
+                if ok.is_err()
+                    || flags
+                        & (MF_SOURCE_READERF_ERROR.0 as u32
+                            | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)
+                        != 0
+                {
+                    ctx.fail("A webcam foi desconectada.");
+                    break;
+                }
+                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0
+                    && let Ok((nw, nh, ns)) = unsafe { current_format(&r) }
+                    && nw > 0
+                    && nh > 0
+                {
+                    (w, h, stride) = (nw, nh, ns);
+                }
+                let Some(s) = s else { continue };
+                if ctx.stop_requested() {
+                    break;
+                }
+                if let Ok(rgba) = unsafe { sample_to_rgba(&s, w, h, stride) } {
+                    ctx.publish(w, h, rgba);
+                }
+            }
+        })?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(preview),
+            Ok(Err(message)) => {
+                drop(preview);
+                bail!("{message}");
+            }
+            Err(_) => {
+                drop(preview);
+                Err(anyhow!("webcam: thread da prévia morreu"))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
