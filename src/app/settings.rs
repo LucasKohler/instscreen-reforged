@@ -15,6 +15,10 @@ const SAVE_AT_KEY: &str = "instscreen-settings-saved-at";
 const SAVE_FAILED_KEY: &str = "instscreen-settings-save-failed";
 pub(super) const SAVE_ERROR_PREFIX: &str = "Não foi possível salvar as configurações:";
 const PENDING_LINK_KEY: &str = "instscreen-settings-pending-new-link";
+const CARD_CHAMFER: f32 = 10.0;
+const CARD_WIDTH: f32 = 768.0;
+const HEADER_HEIGHT: f32 = 60.0;
+const FOOTER_HEIGHT: f32 = 40.0;
 #[cfg(test)]
 const TEST_SAVE_PATH_KEY: &str = "instscreen-settings-test-save-path";
 
@@ -27,12 +31,19 @@ enum QualityChoice {
     P720_30,
 }
 
+#[cfg(test)]
 const QUALITY_OPTIONS: [(&str, QualityChoice); 5] = [
     ("AUTO", QualityChoice::Auto),
     ("1080p60", QualityChoice::P1080_60),
     ("720p30", QualityChoice::P720_30),
     ("720p60", QualityChoice::P720_60),
     ("1440p60", QualityChoice::P1440_60),
+];
+
+const QUALITY_VISIBLE_OPTIONS: [(&str, QualityChoice); 3] = [
+    ("AUTO", QualityChoice::Auto),
+    ("1080p60", QualityChoice::P1080_60),
+    ("720p30", QualityChoice::P720_30),
 ];
 
 fn quality_choice(cfg: &crate::config::AppConfig) -> QualityChoice {
@@ -69,10 +80,12 @@ fn sanitize_viewer_name(name: &str) -> String {
 
 /// Pure visibility policy: the "Abrir com o Windows" card exists only on
 /// Windows; on Linux the field is completely hidden.
+#[cfg(any(windows, test))]
 fn open_with_windows_visible(windows: bool) -> bool {
     windows
 }
 
+#[cfg(any(windows, test))]
 fn open_with_windows_supported() -> bool {
     open_with_windows_visible(cfg!(windows))
 }
@@ -121,11 +134,6 @@ fn sync_open_with_windows(enabled: bool) -> Result<(), String> {
         return Err("o Windows recusou remover a inicialização automática".into());
     }
     Ok(())
-}
-
-#[cfg(not(windows))]
-fn sync_open_with_windows(_enabled: bool) -> Result<(), String> {
-    Err("Disponível apenas no Windows.".into())
 }
 
 fn save_feedback_visible(elapsed: Duration) -> bool {
@@ -205,100 +213,236 @@ fn remember_test_save_path(ctx: &egui::Context, path: &std::path::Path) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(TEST_SAVE_PATH_KEY), path.to_path_buf()));
 }
 
+fn tint(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
 fn field_label(ui: &mut egui::Ui, text: &str) {
+    field_label_colored(ui, text, muted_fg());
+}
+
+fn field_label_colored(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.label(
         RichText::new(text)
             .font(FontId::new(11.5, mono()))
-            .color(muted_fg()),
+            .color(color),
     );
 }
 
 fn settings_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ChamferFrame::new(surface())
+    let response = ChamferFrame::new(surface())
         .stroke(Stroke::new(1.0, border()))
-        .cut(14.0)
-        .margin(Margin::symmetric(22, 20))
+        .cut(CARD_CHAMFER)
+        .margin(Margin::symmetric(24, 20))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             add(ui)
-        })
-        .inner
-}
-
-fn saved_badge(ui: &mut egui::Ui, active: bool) {
-    let fill = if active {
-        Color32::from_rgba_unmultiplied(accent().r(), accent().g(), accent().b(), 30)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if active {
-        Stroke::new(1.0, accent())
-    } else {
-        Stroke::new(1.0, border())
-    };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(4)
-        .inner_margin(Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("✓ SALVO")
-                    .font(FontId::new(11.5, mono()))
-                    .color(if active { accent() } else { dim() }),
-            );
         });
+    paint_card_specular(ui.painter(), response.response.rect);
+    response.inner
 }
 
-fn quality_option(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) -> egui::Response {
+fn settings_text_input(ui: &mut egui::Ui, value: &mut String) -> egui::Response {
+    let id = ui.make_persistent_id("settings-viewer-name");
+    let focused = ui.memory(|m| m.has_focus(id));
+    let response = ChamferFrame::new(bg())
+        .stroke(Stroke::new(1.0, if focused { accent() } else { border() }))
+        .cut(CHAMFER_SM)
+        .margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .hint_text("Amigo")
+                    .char_limit(24)
+                    .desired_width(f32::INFINITY)
+                    .font(FontId::new(17.0, body())),
+            )
+        })
+        .inner;
+    if response.has_focus() != focused {
+        ui.ctx().request_repaint();
+    }
+    response
+}
+
+fn settings_header(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    saved_active: bool,
+    back_clicked: &mut bool,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        0.0,
+        Color32::from_rgba_unmultiplied(0x0A, 0x0A, 0x10, 217),
+    );
+    painter.hline(
+        rect.x_range(),
+        rect.bottom(),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x2A, 0x2A, 0x3D, 179)),
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "CONFIGURAÇÕES",
+        FontId::new(20.0, display()),
+        tx(),
+    );
+    let inner = rect.shrink2(vec2(24.0, 0.0));
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            if header_back_button(ui).clicked() {
+                *back_clicked = true;
+            }
+        },
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            saved_badge(ui, saved_active);
+        },
+    );
+}
+
+fn settings_footer(ui: &egui::Ui, rect: egui::Rect) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, tint(surface(), 230));
+    painter.hline(
+        rect.x_range(),
+        rect.top(),
+        Stroke::new(1.0, tint(border(), 204)),
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("v{} · P2P DIRETO · SEM SERVIDOR", env!("CARGO_PKG_VERSION")),
+        FontId::new(11.0, mono()),
+        dim(),
+    );
+}
+
+fn header_back_button(ui: &mut egui::Ui) -> egui::Response {
     let enabled = ui.is_enabled();
-    let job = rich(label, 13.0, if selected { ink() } else { tx() });
+    let job = rich("VOLTAR", 11.5, tx());
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let response = ui.add(
         egui::Button::new(job)
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
-            .min_size(vec2(width, 46.0)),
+            .min_size(vec2(92.0, 34.0)),
     );
     let hovered = enabled && response.hovered();
     let rect = response.rect;
-    let mut shapes = Vec::new();
-    if selected {
-        let glow = rect.expand(4.0);
-        shapes.push(egui::Shape::convex_polygon(
-            chamfer_polygon(glow, 13.0),
-            Color32::from_rgba_unmultiplied(accent().r(), accent().g(), accent().b(), 30),
-            Stroke::NONE,
-        ));
-    }
-    let fill = if selected {
-        accent()
-    } else if hovered {
-        s3()
-    } else {
-        input()
-    };
-    let stroke = if selected {
-        Stroke::new(1.0, accent_hi())
-    } else if hovered {
-        Stroke::new(1.0, accent())
+    let fill = if hovered { s3() } else { surface_2() };
+    let stroke = if hovered || response.has_focus() {
+        Stroke::new(1.0, tint(accent(), 128))
     } else {
         Stroke::new(1.0, border())
     };
-    shapes.push(egui::Shape::convex_polygon(
-        chamfer_polygon(rect, 10.0),
+    let mut shapes = vec![egui::Shape::convex_polygon(
+        chamfer_polygon(rect, CHAMFER_SM),
         fill,
         stroke,
-    ));
+    )];
     if response.has_focus() {
         shapes.push(egui::Shape::convex_polygon(
-            chamfer_polygon(rect.expand(2.0), 11.0),
+            chamfer_polygon(rect.expand(2.0), CHAMFER_SM + 1.0),
             Color32::TRANSPARENT,
             Stroke::new(1.5, accent_hi()),
         ));
     }
     ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
-    let accessible = label.to_string();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "VOLTAR"));
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+fn saved_badge(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let response = ui.add(
+        egui::Button::new(rich("✓ SALVO", 11.0, accent()))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .min_size(vec2(0.0, 30.0)),
+    );
+    let rect = response.rect;
+    let mut shapes = Vec::new();
+    if active {
+        shapes.push(egui::Shape::convex_polygon(
+            chamfer_polygon(rect.expand(3.0), 9.0),
+            tint(accent(), 30),
+            Stroke::NONE,
+        ));
+    }
+    shapes.push(egui::Shape::convex_polygon(
+        chamfer_polygon(rect, 6.0),
+        surface_2(),
+        Stroke::new(1.0, tint(accent(), 102)),
+    ));
+    ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "SALVO"));
+    response
+}
+
+fn quality_option(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let shown = label.to_uppercase();
+    let color = if selected {
+        ink()
+    } else if enabled {
+        tx()
+    } else {
+        mut_()
+    };
+    let job = rich(&shown, 13.0, color);
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let response = ui.add(
+        egui::Button::new(job)
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .min_size(vec2(width, 42.0)),
+    );
+    let hovered = enabled && response.hovered();
+    let rect = response.rect;
+    let fill = if selected {
+        accent()
+    } else if hovered {
+        surface_2()
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0, accent_hi())
+    } else if hovered {
+        Stroke::new(1.0, border())
+    } else {
+        Stroke::NONE
+    };
+    let mut shapes = vec![egui::Shape::convex_polygon(
+        chamfer_polygon(rect, CHAMFER_SM),
+        fill,
+        stroke,
+    )];
+    if response.has_focus() {
+        shapes.push(egui::Shape::convex_polygon(
+            chamfer_polygon(rect.expand(2.0), CHAMFER_SM + 1.0),
+            Color32::TRANSPARENT,
+            Stroke::new(1.5, accent_hi()),
+        ));
+    }
+    ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+    let accessible = shown;
     response.widget_info(move || {
         egui::WidgetInfo::selected(
             egui::Role::RadioButton,
@@ -314,51 +458,15 @@ fn quality_option(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) ->
     }
 }
 
-fn settings_switch(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
+fn link_regen_button(ui: &mut egui::Ui) -> egui::Response {
     let enabled = ui.is_enabled();
     let response = ui.add(
-        egui::Button::new("")
+        egui::Button::new(rich("GERAR NOVO LINK", 11.5, magenta()))
             .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .min_size(vec2(64.0, 36.0)),
+            .stroke(Stroke::NONE),
     );
-    let rect = response.rect;
-    let p = ui.painter();
-    p.rect_filled(rect, 4, input());
-    if on {
-        p.rect_filled(
-            rect,
-            4,
-            Color32::from_rgba_unmultiplied(accent().r(), accent().g(), accent().b(), 40),
-        );
-    }
-    let border = if on {
-        accent()
-    } else if response.hovered() {
-        accent_hi()
-    } else {
-        border()
-    };
-    p.rect_stroke(rect, 4, Stroke::new(1.0, border), egui::StrokeKind::Inside);
-    let knob_x = if on {
-        rect.right() - 18.0
-    } else {
-        rect.left() + 18.0
-    };
-    let knob = egui::Rect::from_center_size(egui::pos2(knob_x, rect.center().y), vec2(24.0, 24.0));
-    p.rect_filled(knob, 2, if on { accent() } else { dim() });
-    if response.has_focus() {
-        p.rect_stroke(
-            rect.expand(2.0),
-            5,
-            Stroke::new(1.5, accent_hi()),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let accessible = label.to_string();
-    response.widget_info(move || {
-        egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, accessible.clone())
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "GERAR NOVO LINK"));
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -368,44 +476,34 @@ fn settings_switch(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
 
 fn link_action_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let enabled = ui.is_enabled();
-    let job = rich(label, 12.5, bg());
+    let shown = label.to_uppercase();
+    let job = rich(&shown, 12.5, bg());
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let response = ui.add(
         egui::Button::new(job)
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
-            .min_size(vec2(112.0, 44.0)),
+            .min_size(vec2(112.0, 42.0)),
     );
     let hovered = enabled && response.hovered();
     let rect = response.rect;
-    let mut shapes = vec![egui::Shape::convex_polygon(
-        chamfer_polygon(rect.expand(4.0), 13.0),
-        Color32::from_rgba_unmultiplied(info().r(), info().g(), info().b(), 34),
-        Stroke::NONE,
-    )];
-    let fill = if hovered {
-        Color32::from_rgb(
-            info().r().saturating_add(18),
-            info().g().saturating_add(10),
-            info().b(),
-        )
+    let fill = if !enabled {
+        info().gamma_multiply(0.4)
+    } else if hovered {
+        Color32::from_rgb(info().r().saturating_add(20), info().g(), info().b())
     } else {
         info()
     };
-    shapes.push(egui::Shape::convex_polygon(
-        chamfer_polygon(rect, 10.0),
-        fill,
-        Stroke::new(1.0, if hovered { tx() } else { info() }),
-    ));
-    if response.has_focus() {
-        shapes.push(egui::Shape::convex_polygon(
-            chamfer_polygon(rect.expand(2.0), 11.0),
-            Color32::TRANSPARENT,
-            Stroke::new(1.5, tx()),
-        ));
-    }
-    ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
-    let accessible = label.to_string();
+    let stroke = if response.has_focus() {
+        Stroke::new(1.5, tx())
+    } else {
+        Stroke::new(1.0, info())
+    };
+    ui.painter().set(
+        bg_idx,
+        egui::Shape::convex_polygon(chamfer_polygon(rect, CHAMFER_SM), fill, stroke),
+    );
+    let accessible = shown;
     response.widget_info(move || {
         egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible.clone())
     });
@@ -509,6 +607,7 @@ impl App {
         self.set_audio_pc_enabled_with(enabled, Some(ctx))
     }
 
+    #[cfg(any(windows, test))]
     fn toggle_open_with_windows_with(
         &mut self,
         ctx: &egui::Context,
@@ -539,13 +638,6 @@ impl App {
                 false
             }
         }
-    }
-
-    fn toggle_open_with_windows(&mut self, ctx: &egui::Context) -> bool {
-        if !open_with_windows_supported() {
-            return false;
-        }
-        self.toggle_open_with_windows_with(ctx, sync_open_with_windows)
     }
 
     fn copy_settings_link(&mut self, ctx: &egui::Context) -> Option<String> {
@@ -635,51 +727,57 @@ impl App {
 
         let ctx = ui.ctx().clone();
         let saved_active = self.saved_recently(&ctx);
+        let full = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(full, 0.0, bg());
+        paint_tactical_grid(ui.painter(), full);
+        paint_ambient_pool(ui.painter(), full, vec2(0.15, 0.08), info(), 1.0);
+        paint_ambient_pool(ui.painter(), full, vec2(0.85, 0.92), accent(), 1.0);
+
+        let header_rect = egui::Rect::from_min_size(full.min, vec2(full.width(), HEADER_HEIGHT));
+        let footer_rect = egui::Rect::from_min_size(
+            egui::pos2(full.left(), full.bottom() - FOOTER_HEIGHT),
+            vec2(full.width(), FOOTER_HEIGHT),
+        );
+        let content_rect = egui::Rect::from_min_max(
+            egui::pos2(full.left(), header_rect.bottom()),
+            egui::pos2(full.right(), footer_rect.top()),
+        );
+
+        let mut back_clicked = false;
+        settings_header(ui, header_rect, saved_active, &mut back_clicked);
+        if back_clicked {
+            self.voltar();
+        }
+        settings_footer(ui, footer_rect);
+
         let mut copy_clicked = false;
         let mut regen_clicked = false;
-
-        egui::ScrollArea::vertical()
-            .id_salt("settings-body")
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                let avail = ui.available_width();
-                let col = avail.min(672.0);
-                let side = ((avail - col) * 0.5).max(0.0);
-                ui.horizontal_top(|ui| {
-                    ui.add_space(side);
-                    ui.vertical(|ui| {
-                        ui.set_width(col);
-                        ui.spacing_mut().item_spacing.y = 20.0;
-
-                        ui.horizontal(|ui| {
-                            ui.label(dt("CONFIGURAÇÕES", 20.0));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                saved_badge(ui, saved_active);
-                            });
-                        });
-                        self.name_card(ui);
-                        self.quality_card(ui);
-                        self.audio_card(ui);
-                        self.audio_apps_card(ui);
-                        if open_with_windows_supported() {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("settings-body")
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    let avail = ui.available_width();
+                    let col = avail.min(CARD_WIDTH);
+                    let side = ((avail - col) * 0.5).max(0.0);
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(side);
+                        ui.vertical(|ui| {
+                            ui.set_width(col);
+                            ui.spacing_mut().item_spacing.y = 18.0;
+                            ui.add_space(26.0);
+                            self.name_card(ui);
+                            self.quality_card(ui);
+                            self.audio_card(ui);
+                            self.audio_apps_card(ui);
+                            #[cfg(target_os = "windows")]
                             self.windows_card(ui);
-                        }
-                        self.link_card(ui, &mut copy_clicked, &mut regen_clicked);
-                        ui.add_space(2.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "v{} · P2P · SEM SERVIDOR",
-                                    env!("CARGO_PKG_VERSION")
-                                ))
-                                .font(FontId::new(11.0, mono()))
-                                .color(dim()),
-                            );
+                            self.link_card(ui, &mut copy_clicked, &mut regen_clicked);
+                            ui.add_space(14.0);
                         });
-                        ui.add_space(6.0);
                     });
                 });
-            });
+        });
 
         if copy_clicked {
             self.copy_settings_link(&ctx);
@@ -696,16 +794,13 @@ impl App {
         let mut edited = false;
         let mut finished = false;
         settings_card(ui, |ui| {
-            field_label(ui, "SEU NOME");
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.cfg.viewer_name)
-                    .hint_text("Amigo")
-                    .char_limit(24)
-                    .desired_width(f32::INFINITY)
-                    .font(FontId::new(17.0, body()))
-                    .margin(vec2(14.0, 12.0)),
-            );
-            ui.label(muted("Aparece para quem assiste", 13.0));
+            ui.horizontal(|ui| {
+                field_label_colored(ui, "SEU NOME", accent());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(muted("Aparece para quem assiste", 13.0));
+                });
+            });
+            let response = settings_text_input(ui, &mut self.cfg.viewer_name);
             edited = response.changed();
             finished = response.lost_focus();
         });
@@ -719,18 +814,24 @@ impl App {
         let current = quality_choice(&self.cfg);
         let mut picked = None;
         settings_card(ui, |ui| {
-            field_label(ui, "QUALIDADE");
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let gap = 20.0;
-                let count = QUALITY_OPTIONS.len() as f32;
-                let width = ((ui.available_width() - gap * (count - 1.0)) / count).max(84.0);
-                for (label, choice) in QUALITY_OPTIONS {
-                    if quality_option(ui, label, current == choice, width).clicked() {
-                        picked = Some(choice);
-                    }
-                }
-            });
+            field_label_colored(ui, "QUALIDADE", info());
+            ChamferFrame::new(bg())
+                .stroke(Stroke::new(1.0, border()))
+                .cut(CHAMFER_SM)
+                .margin(Margin::same(4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let count = QUALITY_VISIBLE_OPTIONS.len() as f32;
+                        let width =
+                            ((ui.available_width() - 4.0 * (count - 1.0)) / count).max(84.0);
+                        for (label, choice) in QUALITY_VISIBLE_OPTIONS {
+                            if quality_option(ui, label, current == choice, width).clicked() {
+                                picked = Some(choice);
+                            }
+                        }
+                    });
+                });
             ui.label(muted(quality_hint(current), 13.0));
         });
         if let Some(choice) = picked {
@@ -741,17 +842,15 @@ impl App {
 
     fn audio_card(&mut self, ui: &mut egui::Ui) {
         let on = self.audio_app_controls_enabled();
-        let mut clicked = false;
+        let mut next = on;
         settings_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    field_label(ui, "ÁUDIO DO PC");
+                    field_label_colored(ui, "ÁUDIO DO PC", accent());
                     ui.label(sb("Capturar som do sistema", 15.5).color(tx()));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if settings_switch(ui, on, "Áudio do PC").clicked() {
-                        clicked = true;
-                    }
+                    let _ = tactile_switch(ui, &mut next, accent(), true);
                 });
             });
             ui.add_space(2.0);
@@ -759,9 +858,9 @@ impl App {
             ui.add_space(2.0);
             self.device_picker(ui);
         });
-        if clicked {
+        if next != on {
             let ctx = ui.ctx().clone();
-            self.set_pc_audio_capture(!on, &ctx);
+            self.set_pc_audio_capture(next, &ctx);
         }
     }
 
@@ -997,25 +1096,25 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "windows")]
     fn windows_card(&mut self, ui: &mut egui::Ui) {
+        debug_assert!(open_with_windows_supported());
         let on = self.cfg.open_with_windows;
-        let mut clicked = false;
+        let mut next = on;
         settings_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    field_label(ui, "ABRIR COM O WINDOWS");
+                    field_label_colored(ui, "ABRIR COM O WINDOWS", accent());
                     ui.label(muted("Sua sala fica online assim que o PC liga", 13.0));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if settings_switch(ui, on, "Abrir com o Windows").clicked() {
-                        clicked = true;
-                    }
+                    let _ = tactile_switch(ui, &mut next, accent(), true);
                 });
             });
         });
-        if clicked {
+        if next != on {
             let ctx = ui.ctx().clone();
-            self.toggle_open_with_windows(&ctx);
+            self.toggle_open_with_windows_with(&ctx, sync_open_with_windows);
         }
     }
 
@@ -1023,14 +1122,23 @@ impl App {
         let link = self.fixed_invite();
         let copied = link.as_ref().is_some_and(|value| self.was_copied(value));
         settings_card(ui, |ui| {
-            field_label(ui, "LINK DA SALA");
+            ui.horizontal(|ui| {
+                field_label_colored(ui, "LINK DA SALA", info());
+                if link.is_some() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if link_regen_button(ui).clicked() {
+                            *regen_clicked = true;
+                        }
+                    });
+                }
+            });
             if let Some(link) = link.as_deref() {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 10.0;
                     let copy_w = 112.0;
-                    let field_w = (ui.available_width() - copy_w - 8.0).max(120.0);
+                    let field_w = (ui.available_width() - copy_w - 10.0).max(120.0);
                     egui::Frame::new()
-                        .fill(input())
+                        .fill(bg())
                         .stroke(Stroke::new(1.0, border()))
                         .corner_radius(4)
                         .inner_margin(Margin::symmetric(12, 12))
@@ -1051,21 +1159,6 @@ impl App {
                         *copy_clicked = true;
                     }
                 });
-                ui.add_space(2.0);
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("GERAR NOVO LINK")
-                                .font(FontId::new(11.5, mono()))
-                                .color(magenta_tx()),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    *regen_clicked = true;
-                }
             } else {
                 ui.label(muted(
                     "Disponível quando este app é o dono da sala fixa.",
@@ -1117,6 +1210,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::theme::{fonts, style};
     use crate::config::{AppConfig, AudioChoice};
     use crate::relay::RelayConfig;
     use crate::relay::simulated_broker::SimulatedBroker;
@@ -1657,6 +1751,493 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn collect_rendered_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_rendered_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_rendered_text_colors(shape: &egui::epaint::Shape, out: &mut Vec<(String, Color32)>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                let color = t
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|section| section.format.color)
+                    .unwrap_or(t.fallback_color);
+                out.push((t.galley.text().to_string(), color));
+            }
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_rendered_text_colors(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_rendered_text_center(shape: &egui::epaint::Shape, target: &str) -> Option<egui::Pos2> {
+        let wanted = target.to_lowercase();
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                if t.galley.text().to_lowercase() == wanted {
+                    let size = t.galley.size();
+                    Some(egui::pos2(t.pos.x + size.x / 2.0, t.pos.y + size.y / 2.0))
+                } else {
+                    None
+                }
+            }
+            egui::epaint::Shape::Vec(v) => {
+                v.iter().find_map(|s| find_rendered_text_center(s, &wanted))
+            }
+            _ => None,
+        }
+    }
+
+    fn find_rendered_path_center(
+        shape: &egui::epaint::Shape,
+        width: f32,
+        height: f32,
+    ) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Path(path) if path.closed && !path.points.is_empty() => {
+                let min_x = path
+                    .points
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f32::INFINITY, f32::min);
+                let max_x = path
+                    .points
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let min_y = path
+                    .points
+                    .iter()
+                    .map(|p| p.y)
+                    .fold(f32::INFINITY, f32::min);
+                let max_y = path
+                    .points
+                    .iter()
+                    .map(|p| p.y)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let w = max_x - min_x;
+                let h = max_y - min_y;
+                if (w - width).abs() <= 0.75 && (h - height).abs() <= 0.75 {
+                    Some(egui::pos2((min_x + max_x) * 0.5, (min_y + max_y) * 0.5))
+                } else {
+                    None
+                }
+            }
+            egui::epaint::Shape::Vec(v) => v
+                .iter()
+                .find_map(|s| find_rendered_path_center(s, width, height)),
+            _ => None,
+        }
+    }
+
+    fn render_settings_page(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        app.devices = Some(Vec::new());
+        app.active_audio_at = Some(Instant::now());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.settings_page(ui));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn rendered_settings_texts(output: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_rendered_texts(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn rendered_settings_text_colors(output: &egui::FullOutput) -> Vec<(String, Color32)> {
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_rendered_text_colors(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn rendered_text_center(output: &egui::FullOutput, target: &str) -> Option<egui::Pos2> {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find_rendered_text_center(&clipped.shape, target))
+    }
+
+    fn rendered_path_center(
+        output: &egui::FullOutput,
+        width: f32,
+        height: f32,
+    ) -> Option<egui::Pos2> {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find_rendered_path_center(&clipped.shape, width, height))
+    }
+
+    fn click_settings_position(
+        ctx: &egui::Context,
+        app: &mut App,
+        pos: egui::Pos2,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        render_settings_page(
+            ctx,
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            size,
+        );
+        render_settings_page(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            size,
+        )
+    }
+
+    fn has_rendered_color(output: &egui::FullOutput, color: Color32) -> bool {
+        fn scan(shape: &egui::epaint::Shape, color: Color32) -> bool {
+            match shape {
+                egui::epaint::Shape::Rect(r) => r.fill == color || r.stroke.color == color,
+                egui::epaint::Shape::Path(p) => p.fill == color,
+                egui::epaint::Shape::LineSegment { stroke, .. } => stroke.color == color,
+                egui::epaint::Shape::Circle(c) => c.fill == color || c.stroke.color == color,
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| scan(s, color)),
+                _ => false,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .any(|clipped| scan(&clipped.shape, color))
+    }
+
+    fn has_rendered_circle_rgb(output: &egui::FullOutput, color: Color32) -> bool {
+        fn scan(shape: &egui::epaint::Shape, color: Color32) -> bool {
+            match shape {
+                egui::epaint::Shape::Circle(circle) => {
+                    let alpha = circle.fill.a();
+                    alpha > 0
+                        && circle.fill
+                            == Color32::from_rgba_unmultiplied(
+                                color.r(),
+                                color.g(),
+                                color.b(),
+                                alpha,
+                            )
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| scan(s, color)),
+                _ => false,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .any(|clipped| scan(&clipped.shape, color))
+    }
+
+    #[test]
+    fn tela04_chrome_renders_grid_ambient_header_and_footer() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let (mut app, dir, _path) = temp_profile("tela04-chrome", &ctx);
+        let output = render_settings_page(&ctx, &mut app, Vec::new(), egui::vec2(1100.0, 2600.0));
+        let texts = rendered_settings_texts(&output);
+        for expected in [
+            "VOLTAR",
+            "CONFIGURAÇÕES",
+            "SEU NOME",
+            "QUALIDADE",
+            "ÁUDIO DO PC",
+            "LINK DA SALA",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "faltou {expected:?}: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|t| t.contains("SALVO")),
+            "badge SALVO: {texts:?}"
+        );
+        let footer = format!("v{} · P2P DIRETO · SEM SERVIDOR", env!("CARGO_PKG_VERSION"));
+        assert!(
+            texts.iter().any(|t| t == &footer),
+            "rodapé ausente: {texts:?}"
+        );
+        assert!(
+            has_rendered_color(&output, Color32::from_rgba_unmultiplied(42, 42, 61, 61)),
+            "grade tática 32px ausente"
+        );
+        assert!(
+            has_rendered_circle_rgb(&output, info()),
+            "pool ambiente ciano ausente"
+        );
+        assert!(
+            has_rendered_circle_rgb(&output, accent()),
+            "pool ambiente lima ausente"
+        );
+        assert!(
+            has_rendered_color(&output, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
+            "specular dos cards ausente"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tela04_autosave_updates_salvo_indicator() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let (mut app, dir, path) = temp_profile("tela04-autosave", &ctx);
+        let first = render_settings_page(&ctx, &mut app, Vec::new(), egui::vec2(1100.0, 2600.0));
+        assert!(
+            rendered_settings_texts(&first)
+                .iter()
+                .any(|t| t.contains("SALVO"))
+        );
+        assert!(
+            !has_rendered_color(&first, tint(accent(), 30)),
+            "badge SALVO não deve acender sem autosave recente"
+        );
+        assert!(!app.saved_recently(&ctx));
+
+        app.cfg.viewer_name = "Lucas".into();
+        assert!(app.apply_name_edit(&ctx, false));
+        assert_eq!(disk(&path).viewer_name, "Lucas");
+        assert!(app.saved_recently(&ctx));
+        let second = render_settings_page(&ctx, &mut app, Vec::new(), egui::vec2(1100.0, 2600.0));
+        assert!(
+            rendered_settings_texts(&second)
+                .iter()
+                .any(|t| t.contains("SALVO")),
+            "indicador deve continuar visível após autosave"
+        );
+        assert!(
+            has_rendered_color(&second, tint(accent(), 30)),
+            "autosave deve acender o glow do badge SALVO"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tela04_quality_segmented_has_three_options_and_persists_click() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let (mut app, dir, path) = temp_profile("tela04-quality", &ctx);
+        let size = egui::vec2(1100.0, 2600.0);
+        let output = render_settings_page(&ctx, &mut app, Vec::new(), size);
+        let texts = rendered_settings_texts(&output);
+        for expected in ["AUTO", "1080P60", "720P30"] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "opção {expected:?} ausente: {texts:?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|t| t == "1440P60" || t == "720P60"),
+            "controle deve ter só AUTO, 1080P60 e 720P30: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t
+                    .contains("No AUTO, cada amigo recebe o que o PC e a internet dele aguentam.")),
+            "texto de ajuda do AUTO ausente: {texts:?}"
+        );
+        let center = rendered_text_center(&output, "720P30").expect("botão 720P30");
+        click_settings_position(&ctx, &mut app, center, size);
+        assert!(!app.cfg.quality_auto);
+        assert_eq!(app.cfg.preset, 0);
+        let saved = disk(&path);
+        assert!(!saved.quality_auto);
+        assert_eq!(saved.preset, 0);
+        assert!(app.saved_recently(&ctx));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tela04_pc_audio_switch_is_tactile_and_preserves_app_selection() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let (mut app, dir, path) = temp_profile("tela04-audio-switch", &ctx);
+        let apps = vec!["Spotify".to_string(), "Discord".to_string()];
+        app.cfg.audio = AudioChoice::Apps(apps.clone());
+        app.cfg.save_to(&path);
+        let size = egui::vec2(1100.0, 2600.0);
+        let output = render_settings_page(&ctx, &mut app, Vec::new(), size);
+        let texts = rendered_settings_texts(&output);
+        assert!(
+            texts.iter().any(|t| t.contains("ÁUDIO DE APLICATIVOS")),
+            "seção de áudio por aplicativo preservada: {texts:?}"
+        );
+        let switch =
+            rendered_path_center(&output, 52.0, 34.0).expect("switch táctil v2 do áudio do PC");
+        click_settings_position(&ctx, &mut app, switch, size);
+        assert!(matches!(app.cfg.audio, AudioChoice::Off));
+        assert!(matches!(disk(&path).audio, AudioChoice::Off));
+        assert!(app.saved_recently(&ctx));
+
+        let output = render_settings_page(&ctx, &mut app, Vec::new(), size);
+        let texts = rendered_settings_texts(&output);
+        assert!(texts.iter().any(|t| t.contains("ÁUDIO DE APLICATIVOS")));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.to_lowercase().contains("áudio do pc está desligado")),
+            "aviso de áudio desligado: {texts:?}"
+        );
+        let switch = rendered_path_center(&output, 52.0, 34.0).expect("switch para religar");
+        click_settings_position(&ctx, &mut app, switch, size);
+        assert_eq!(app.cfg.audio, AudioChoice::Apps(apps.clone()));
+        assert_eq!(disk(&path).audio, AudioChoice::Apps(apps));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tela04_open_with_windows_card_is_hidden_outside_windows() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let (mut app, dir, _path) = temp_profile("tela04-windows-card", &ctx);
+        let output = render_settings_page(&ctx, &mut app, Vec::new(), egui::vec2(1100.0, 2600.0));
+        let texts = rendered_settings_texts(&output);
+        let shown = texts
+            .iter()
+            .any(|t| t.to_uppercase().contains("ABRIR COM O WINDOWS"));
+        if cfg!(target_os = "windows") {
+            assert!(shown, "card deve aparecer no Windows: {texts:?}");
+        } else {
+            assert!(!shown, "card deve ficar oculto fora do Windows: {texts:?}");
+        }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tela04_link_action_requires_confirmation_and_copy_feedback() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let (mut app, dir, path) = temp_profile("tela04-link", &ctx);
+        let _broker = with_owner(&mut app, &path);
+        let old_link = app.fixed_invite().expect("convite fixo");
+        let old_room = app.cfg.room.clone().expect("sala persistida");
+        let size = egui::vec2(1100.0, 2600.0);
+        let output = render_settings_page(&ctx, &mut app, Vec::new(), size);
+        let colors = rendered_settings_text_colors(&output);
+        assert!(
+            colors
+                .iter()
+                .any(|(t, c)| t == "GERAR NOVO LINK" && *c == magenta()),
+            "ação GERAR NOVO LINK deve ser magenta #FF2E88: {colors:?}"
+        );
+        let regen = rendered_text_center(&output, "GERAR NOVO LINK").expect("ação de novo link");
+        click_settings_position(&ctx, &mut app, regen, size);
+        assert!(
+            app.pending_link_change(&ctx),
+            "pedir novo link exige confirmação"
+        );
+        assert_eq!(app.fixed_invite().as_deref(), Some(old_link.as_str()));
+        assert_eq!(app.cfg.room.as_ref(), Some(&old_room));
+        assert_eq!(disk(&path).room.as_ref(), Some(&old_room));
+
+        let output = render_settings_page(&ctx, &mut app, Vec::new(), size);
+        let texts = rendered_settings_texts(&output);
+        assert!(
+            texts.iter().any(|t| t.contains("Gerar novo link?")),
+            "diálogo de confirmação ausente: {texts:?}"
+        );
+        render_settings_page(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            size,
+        );
+        assert!(!app.pending_link_change(&ctx));
+        assert_eq!(app.fixed_invite().as_deref(), Some(old_link.as_str()));
+        assert_eq!(app.cfg.room.as_ref(), Some(&old_room));
+
+        let output = render_settings_page(&ctx, &mut app, Vec::new(), size);
+        let copy = rendered_text_center(&output, "COPIAR").expect("botão COPIAR");
+        let clicked = click_settings_position(&ctx, &mut app, copy, size);
+        let copied: Vec<&str> = clicked
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied, vec![old_link.as_str()]);
+        assert!(app.was_copied(&old_link));
+        let output = render_settings_page(&ctx, &mut app, Vec::new(), size);
+        assert!(
+            rendered_settings_texts(&output)
+                .iter()
+                .any(|t| t == "COPIADO!"),
+            "feedback temporário do botão copiar"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn audio_list_row(ui: &mut egui::Ui, label: &str, tooltip: &str, listed: bool) -> bool {
@@ -1773,36 +2354,56 @@ mod audio_tests {
         output
     }
 
-    fn find_rects_of_size(
+    fn find_rendered_paths_of_size(
         shape: &egui::epaint::Shape,
         width: f32,
         height: f32,
         out: &mut Vec<egui::Rect>,
     ) {
         match shape {
-            egui::epaint::Shape::Rect(rect_shape)
-                if (rect_shape.rect.width() - width).abs() < 0.5
-                    && (rect_shape.rect.height() - height).abs() < 0.5 =>
-            {
-                out.push(rect_shape.rect);
+            egui::epaint::Shape::Path(path) if path.closed && !path.points.is_empty() => {
+                let min_x = path
+                    .points
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f32::INFINITY, f32::min);
+                let max_x = path
+                    .points
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let min_y = path
+                    .points
+                    .iter()
+                    .map(|p| p.y)
+                    .fold(f32::INFINITY, f32::min);
+                let max_y = path
+                    .points
+                    .iter()
+                    .map(|p| p.y)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let w = max_x - min_x;
+                let h = max_y - min_y;
+                if (w - width).abs() <= 0.75 && (h - height).abs() <= 0.75 {
+                    out.push(egui::Rect::from_min_max(
+                        egui::pos2(min_x, min_y),
+                        egui::pos2(max_x, max_y),
+                    ));
+                }
             }
             egui::epaint::Shape::Vec(v) => {
                 for s in v {
-                    find_rects_of_size(s, width, height, out);
+                    find_rendered_paths_of_size(s, width, height, out);
                 }
             }
             _ => {}
         }
     }
 
-    fn find_rendered_rects_of_size(
-        out: &egui::FullOutput,
-        width: f32,
-        height: f32,
-    ) -> Vec<egui::Rect> {
+    fn find_rendered_paths(out: &egui::FullOutput, width: f32, height: f32) -> Vec<egui::Rect> {
         let mut rects = Vec::new();
         for clipped in &out.shapes {
-            find_rects_of_size(&clipped.shape, width, height, &mut rects);
+            find_rendered_paths_of_size(&clipped.shape, width, height, &mut rects);
         }
         rects
     }
@@ -1819,11 +2420,11 @@ mod audio_tests {
         fonts(&ctx);
         style(&ctx);
         let out = run_audio_card_frame(&ctx, &mut app, Vec::new());
-        let switch = find_rendered_rects_of_size(&out, 64.0, 36.0)
+        let switch = find_rendered_paths(&out, 52.0, 34.0)
             .into_iter()
             .next()
             .expect("switch do Áudio do PC renderizado");
-        let knob = find_rendered_rects_of_size(&out, 24.0, 24.0)
+        let knob = find_rendered_paths(&out, 24.0, 24.0)
             .into_iter()
             .find(|r| {
                 r.center().x >= switch.left()
