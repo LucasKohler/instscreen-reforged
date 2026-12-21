@@ -192,16 +192,369 @@ fn chip(
     resp
 }
 
-fn room_chip(ui: &mut egui::Ui, room: &str) {
-    let _ = chip(
-        ui,
-        &[
-            ("SALA:", FontId::new(11.0, mono()), mut_()),
-            (room, FontId::new(11.0, mono()), tx()),
-        ],
-        surface_2(),
-        line(),
+const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const WATCH_HEADER_H: f32 = 52.0;
+
+fn watch_backdrop(ui: &egui::Ui, area: Rect, pool_color: Color32, pool_center: Vec2) {
+    let p = ui.painter();
+    p.rect_filled(area, 0.0, bg());
+    paint_tactical_grid(p, area);
+    paint_ambient_pool(p, area, pool_center, pool_color, 1.0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchHeaderState {
+    Waiting,
+    Connecting,
+    Error,
+}
+
+fn watch_header_status_text(state: WatchHeaderState) -> &'static str {
+    match state {
+        WatchHeaderState::Waiting => "AGUARDANDO",
+        WatchHeaderState::Connecting => "CONECTANDO",
+        WatchHeaderState::Error => "✕ SEM CONEXÃO",
+    }
+}
+
+fn watch_header(ui: &egui::Ui, area: Rect, room: &str, state: WatchHeaderState) -> Rect {
+    let p = ui.painter();
+    let rect = Rect::from_min_max(area.min, pos2(area.right(), area.top() + WATCH_HEADER_H));
+    p.rect_filled(
+        rect,
+        0.0,
+        Color32::from_rgba_unmultiplied(0x0A, 0x0A, 0x10, 217),
     );
+    p.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x2A, 0x2A, 0x3D, 178)),
+    );
+
+    let bar = Rect::from_min_size(
+        pos2(rect.left() + 24.0, rect.center().y - 11.0),
+        vec2(4.0, 22.0),
+    );
+    p.rect_filled(bar, 1.0, accent());
+    let mut x = bar.right() + 10.0;
+    let brand = p.layout_no_wrap("INSTSCREEN".into(), FontId::new(20.0, display()), tx());
+    let brand_w = brand.size().x;
+    let brand_h = brand.size().y;
+    p.galley(pos2(x, rect.center().y - brand_h * 0.5), brand, tx());
+    x += brand_w + 16.0;
+
+    let room_label = p.layout_no_wrap("SALA:".into(), FontId::new(11.0, mono()), mut_());
+    let room_value = p.layout_no_wrap(room.to_string(), FontId::new(11.0, mono()), tx());
+    let room_label_w = room_label.size().x;
+    let room_label_h = room_label.size().y;
+    let room_value_w = room_value.size().x;
+    let room_value_h = room_value.size().y;
+    let room_gap = 6.0;
+    let room_rect = Rect::from_min_size(
+        pos2(x, rect.center().y - 14.0),
+        vec2(room_label_w + room_gap + room_value_w + 24.0, 28.0),
+    );
+    chamfer_panel(
+        p,
+        room_rect,
+        CHAMFER_SM,
+        surface_2(),
+        Stroke::new(BORDER_WIDTH, line()),
+        false,
+        None,
+    );
+    p.galley(
+        pos2(
+            room_rect.left() + 12.0,
+            room_rect.center().y - room_label_h * 0.5,
+        ),
+        room_label,
+        mut_(),
+    );
+    p.galley(
+        pos2(
+            room_rect.left() + 12.0 + room_label_w + room_gap,
+            room_rect.center().y - room_value_h * 0.5,
+        ),
+        room_value,
+        tx(),
+    );
+
+    let status_text = watch_header_status_text(state);
+    let status_color = match state {
+        WatchHeaderState::Error => ink(),
+        WatchHeaderState::Waiting | WatchHeaderState::Connecting => info(),
+    };
+    let status_galley = p.layout_no_wrap(
+        status_text.to_string(),
+        FontId::new(11.5, mono()),
+        status_color,
+    );
+    let has_dot = state != WatchHeaderState::Error;
+    let padding_x = 12.0;
+    let dot_w = if has_dot { 10.0 } else { 0.0 };
+    let dot_gap = if has_dot { 6.0 } else { 0.0 };
+    let status_w = padding_x * 2.0 + dot_w + dot_gap + status_galley.size().x;
+    let status_rect = Rect::from_min_size(
+        pos2(rect.right() - 24.0 - status_w, rect.center().y - 14.0),
+        vec2(status_w, 28.0),
+    );
+    let (status_fill, status_stroke) = match state {
+        WatchHeaderState::Error => (magenta(), Stroke::NONE),
+        WatchHeaderState::Waiting | WatchHeaderState::Connecting => (
+            Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 26),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 140)),
+        ),
+    };
+    chamfer_panel(
+        p,
+        status_rect,
+        CHAMFER_SM,
+        status_fill,
+        status_stroke,
+        false,
+        None,
+    );
+    if has_dot {
+        let t = ui.input(|i| i.time) as f32;
+        let pulse = 0.5 + 0.5 * (t * 2.6).sin();
+        let alpha = (110.0 + 135.0 * pulse) as u8;
+        let dot_c = pos2(status_rect.left() + padding_x + 5.0, status_rect.center().y);
+        let dot_color = Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, alpha);
+        match state {
+            WatchHeaderState::Waiting => {
+                p.circle_stroke(dot_c, 4.0, Stroke::new(1.4, dot_color));
+                p.circle_filled(dot_c, 1.6, info());
+            }
+            WatchHeaderState::Connecting => {
+                p.circle_filled(dot_c, 2.4 + 0.9 * pulse, dot_color);
+            }
+            WatchHeaderState::Error => {}
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(80));
+    }
+    p.galley(
+        pos2(
+            status_rect.left() + padding_x + dot_w + dot_gap,
+            status_rect.center().y - status_galley.size().y * 0.5,
+        ),
+        status_galley,
+        status_color,
+    );
+    rect
+}
+
+fn hud_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    text_color: Color32,
+    fill: Color32,
+    border: Color32,
+) -> egui::Response {
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::new(11.0, mono()), text_color);
+    let gw = g.size().x;
+    let gh = g.size().y;
+    let (rect, resp) = ui.allocate_exact_size(vec2(gw + 28.0, 26.0), Sense::hover());
+    chamfer_panel(
+        ui.painter(),
+        rect,
+        CHAMFER_SM,
+        fill,
+        Stroke::new(BORDER_WIDTH, border),
+        false,
+        None,
+    );
+    ui.painter().galley(
+        pos2(rect.center().x - gw * 0.5, rect.center().y - gh * 0.5),
+        g,
+        text_color,
+    );
+    let info = text.to_string();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, info.clone()));
+    resp
+}
+
+fn live_badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let rendered = text.to_uppercase();
+    let g = ui
+        .painter()
+        .layout_no_wrap(rendered.clone(), FontId::new(12.0, mono()), ink());
+    let gw = g.size().x;
+    let gh = g.size().y;
+    let (rect, resp) = ui.allocate_exact_size(vec2(gw + 30.0, 28.0), Sense::hover());
+    chamfer_panel(
+        ui.painter(),
+        rect,
+        CHAMFER_SM,
+        accent(),
+        Stroke::new(BORDER_WIDTH, accent()),
+        false,
+        None,
+    );
+    ui.painter().galley(
+        pos2(rect.center().x - gw * 0.5, rect.center().y - gh * 0.5),
+        g,
+        ink(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, rendered.clone()));
+    resp
+}
+
+fn hud_card<R>(
+    ui: &mut egui::Ui,
+    fill: Color32,
+    stroke: Stroke,
+    cut: f32,
+    margin: Margin,
+    bracket_color: Color32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let resp = ChamferFrame::new(fill)
+        .stroke(stroke)
+        .cut(cut)
+        .margin(margin)
+        .show(ui, add);
+    let rect = resp.response.rect;
+    paint_hud_brackets(ui.painter(), rect, 15.0, 1.5, bracket_color);
+    paint_card_specular(ui.painter(), rect);
+    resp
+}
+
+fn info_outline_button(ui: &mut egui::Ui, text: &str, h: f32) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let rendered = text.to_uppercase();
+    let job = egui::text::LayoutJob::simple_singleline(rendered, FontId::new(13.0, mono()), info());
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let response = ui.add(
+        egui::Button::new(job)
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .min_size(vec2(0.0, h)),
+    );
+    let hovered = enabled && response.hovered();
+    let active = enabled && response.is_pointer_button_down_on();
+    let focused = enabled && response.has_focus();
+    let rect = response.rect;
+    let cut = (rect.height() * 0.28).clamp(6.0, CHAMFER_MD);
+    let fill = if !enabled {
+        surface_2().gamma_multiply(0.6)
+    } else if active {
+        Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 54)
+    } else if hovered {
+        Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 32)
+    } else {
+        surface_2()
+    };
+    let stroke = if !enabled {
+        Stroke::new(BORDER_WIDTH, border())
+    } else if focused || hovered || active {
+        Stroke::new(BORDER_WIDTH, info())
+    } else {
+        Stroke::new(
+            BORDER_WIDTH,
+            Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 150),
+        )
+    };
+    let mut shapes = vec![
+        egui::Shape::convex_polygon(chamfer_polygon(rect, cut), fill, Stroke::NONE),
+        egui::Shape::convex_polygon(
+            chamfer_polygon(
+                rect.shrink(stroke.width * 0.5),
+                (cut - stroke.width * 0.5).max(0.0),
+            ),
+            Color32::TRANSPARENT,
+            stroke,
+        ),
+    ];
+    if focused {
+        shapes.push(egui::Shape::convex_polygon(
+            chamfer_polygon(rect.expand(2.0), cut + 1.0),
+            Color32::TRANSPARENT,
+            Stroke::new(1.5, info()),
+        ));
+    }
+    ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+    let accessible = text.to_string();
+    response.widget_info(move || {
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible.clone())
+    });
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+fn stepper_job(
+    marker: &str,
+    label: &str,
+    marker_color: Color32,
+    label_color: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &format!("{marker}\n"),
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::new(14.0, mono()),
+            color: marker_color,
+            valign: egui::Align::Center,
+            ..Default::default()
+        },
+    );
+    job.append(
+        label,
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::new(10.5, mono()),
+            color: label_color,
+            valign: egui::Align::Center,
+            ..Default::default()
+        },
+    );
+    job
+}
+
+fn p2p_stepper(ui: &mut egui::Ui, checklist: ConnectChecklist) {
+    let t = ui.input(|i| i.time) as f32;
+    let pulse = 0.5 + 0.5 * (t * 2.4).sin();
+    let active_color =
+        Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, (150.0 + 105.0 * pulse) as u8);
+    let rows = [
+        ("SALA ENCONTRADA", checklist.signaling),
+        ("CONEXÃO SEGURA", checklist.secure),
+        ("RECEBENDO VÍDEO", checklist.video),
+    ];
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(180.0), 58.0), Sense::hover());
+    let col_w = rect.width() / 3.0;
+    for (idx, (label, state)) in rows.into_iter().enumerate() {
+        let (marker, marker_color, label_color) = match state {
+            StepState::Done => ("✓", accent(), accent()),
+            StepState::Active => ("▸", active_color, active_color),
+            StepState::Waiting => ("·", dim(), muted_fg()),
+        };
+        let galley = ui
+            .painter()
+            .layout_job(stepper_job(marker, label, marker_color, label_color));
+        let cx = rect.left() + col_w * (idx as f32 + 0.5);
+        let pos = pos2(
+            cx - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(pos, galley, label_color);
+    }
+    for idx in 1..3 {
+        let x = rect.left() + col_w * idx as f32;
+        ui.painter().vline(
+            x,
+            (rect.top() + 4.0)..=(rect.bottom() - 4.0),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x2A, 0x2A, 0x3D, 160)),
+        );
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(80));
 }
 
 fn live_chip(ui: &mut egui::Ui, name: &str) {
@@ -230,64 +583,51 @@ fn hud_chip(ui: &mut egui::Ui, text: &str) {
 fn draw_radar(ui: &egui::Ui, rect: Rect) {
     let p = ui.painter();
     let c = rect.center();
-    let r = rect.width() * 0.5;
-    p.circle_filled(c, r, Color32::from_black_alpha(80));
-    p.circle_stroke(c, r, Stroke::new(1.0, line()));
-    for k in [0.33, 0.66] {
-        p.circle_stroke(c, r * k, Stroke::new(1.0, line().gamma_multiply(0.65)));
-    }
-    p.line_segment(
-        [pos2(c.x - r, c.y), pos2(c.x + r, c.y)],
-        Stroke::new(1.0, line().gamma_multiply(0.5)),
-    );
-    p.line_segment(
-        [pos2(c.x, c.y - r), pos2(c.x, c.y + r)],
-        Stroke::new(1.0, line().gamma_multiply(0.5)),
-    );
-    let t = ui.input(|i| i.time) as f32;
-    let a = t * 1.6;
-    let dir = vec2(a.cos(), a.sin());
-    p.line_segment([c, c + dir * r * 0.92], Stroke::new(2.0, info()));
-    p.circle_filled(c, 4.0, info());
-    let pulse = (t * 0.6).fract();
-    let alpha = ((1.0 - pulse) * 170.0) as u8;
-    p.circle_stroke(
-        c,
-        r * (0.25 + 0.7 * pulse),
-        Stroke::new(
-            1.2,
-            Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, alpha),
-        ),
-    );
-    ui.ctx().request_repaint_after(Duration::from_millis(50));
-}
-
-fn checklist_row(ui: &mut egui::Ui, text: &str, state: StepState) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let (marker, color) = match state {
-            StepState::Done => ("✓", acc()),
-            StepState::Active => ("▸", info()),
-            StepState::Waiting => ("·", dim()),
-        };
-        ui.label(
-            RichText::new(marker)
-                .font(FontId::new(13.0, mono()))
-                .color(color),
+    let r = rect.width().min(rect.height()) * 0.5;
+    let outer_r = r * 0.92;
+    let faint = Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 90);
+    let mid = Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 130);
+    let dashes = 36usize;
+    let step = std::f32::consts::TAU / dashes as f32;
+    let dash = step * 0.55;
+    for i in 0..dashes {
+        let a0 = i as f32 * step;
+        let a1 = a0 + dash;
+        p.line_segment(
+            [
+                pos2(c.x + outer_r * a0.cos(), c.y + outer_r * a0.sin()),
+                pos2(c.x + outer_r * a1.cos(), c.y + outer_r * a1.sin()),
+            ],
+            Stroke::new(1.25, faint),
         );
-        let label = match state {
-            StepState::Done => RichText::new(text)
-                .font(FontId::new(12.0, mono()))
-                .color(tx()),
-            StepState::Active => RichText::new(text)
-                .font(FontId::new(12.0, mono()))
-                .color(info()),
-            StepState::Waiting => RichText::new(text)
-                .font(FontId::new(12.0, mono()))
-                .color(dim()),
-        };
-        ui.label(label);
-    });
+    }
+    p.circle_stroke(c, outer_r * 0.62, Stroke::new(1.0, mid));
+    for (dx, dy) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+        let dir = vec2(dx, dy);
+        p.line_segment(
+            [c + dir * (outer_r * 0.86), c + dir * (outer_r * 1.10)],
+            Stroke::new(1.5, info()),
+        );
+    }
+    let t = ui.input(|i| i.time) as f32;
+    let pulse = 0.5 + 0.5 * (t * 2.2).sin();
+    let glow_alpha = (30.0 + 45.0 * pulse) as u8;
+    let center = Rect::from_center_size(c, vec2(18.0, 18.0));
+    p.add(egui::Shape::convex_polygon(
+        chamfer_polygon(center.expand(4.0 + 2.0 * pulse), CHAMFER_SM),
+        Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, glow_alpha),
+        Stroke::NONE,
+    ));
+    chamfer_panel(
+        p,
+        center,
+        CHAMFER_SM,
+        info(),
+        Stroke::new(1.0, info()),
+        false,
+        None,
+    );
+    ui.ctx().request_repaint_after(Duration::from_millis(80));
 }
 
 /// UI copy for a connecting cell that either has a pending retry or is
@@ -1989,56 +2329,105 @@ impl App {
             let origins = disc.registry.lock().unwrap().origins(now);
             last_live_from_origins(&origins, now)
         });
-        let status_line = waiting_status_line(now, last);
         let owner = self.owner_display(&link);
         let mut leave = false;
-        let area = ui.available_rect_before_wrap().shrink(24.0);
-        let top_rect = Rect::from_min_size(area.min, vec2(area.width(), 28.0));
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(top_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                status_badge(ui, BadgeState::Waiting);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    room_chip(ui, &room);
-                });
-            },
+        let area = ui.available_rect_before_wrap();
+        watch_backdrop(ui, area, info(), vec2(0.5, 0.42));
+        let header = watch_header(ui, area, &room, WatchHeaderState::Waiting);
+        let footer_rect = Rect::from_min_max(
+            pos2(area.left() + 24.0, area.bottom() - 46.0),
+            pos2(area.right() - 24.0, area.bottom() - 10.0),
         );
-        let radar_rect = Rect::from_center_size(
-            pos2(area.center().x, area.top() + 28.0 + 64.0),
-            vec2(96.0, 96.0),
+        let body = Rect::from_min_max(
+            pos2(area.left() + 24.0, header.bottom() + 8.0),
+            pos2(area.right() - 24.0, footer_rect.top() - 6.0),
         );
-        draw_radar(ui, radar_rect);
-        let body_top = radar_rect.bottom() + 18.0;
-        let body_w = (area.width() - 32.0).clamp(240.0, 560.0);
-        let body_rect = Rect::from_min_size(
-            pos2(area.center().x - body_w * 0.5, body_top),
-            vec2(body_w, (area.bottom() - body_top).max(120.0)),
+        let col_w = (body.width() - 32.0).clamp(280.0, 620.0);
+        let col_rect = Rect::from_min_size(
+            pos2(body.center().x - col_w * 0.5, body.top()),
+            vec2(col_w, body.height().max(120.0)),
         );
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(body_rect)
+                .max_rect(col_rect)
                 .layout(egui::Layout::top_down(egui::Align::Center)),
             |ui| {
-                ui.spacing_mut().item_spacing.y = 10.0;
+                let top_pad = ((body.height() - 370.0) * 0.42).clamp(8.0, 96.0);
+                ui.add_space(top_pad);
+                let radar_side = (body.height() * 0.26).clamp(108.0, 148.0);
+                let (radar_rect, _) =
+                    ui.allocate_exact_size(vec2(radar_side, radar_side), Sense::hover());
+                draw_radar(ui, radar_rect);
+                ui.add_space(16.0);
+                let title_size = if col_w < 480.0 { 26.0 } else { 34.0 };
                 ui.add(
-                    egui::Label::new(dt(format!("{owner} AINDA NÃO ESTÁ AO VIVO"), 26.0)).wrap(),
+                    egui::Label::new(
+                        dt(format!("{owner} AINDA NÃO ESTÁ AO VIVO"), title_size).color(tx()),
+                    )
+                    .wrap(),
                 );
-                ui.label(muted(
-                    "Pode deixar aberto — você entra sozinho quando a transmissão começar.",
-                    14.0,
-                ));
-                ui.label(
-                    RichText::new(status_line)
-                        .font(FontId::new(11.5, mono()))
-                        .color(mut_()),
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(muted(
+                        "Pode deixar aberto — você entra sozinho quando começar.",
+                        15.0,
+                    ))
+                    .wrap(),
                 );
-                ui.add_space(4.0);
-                if ghost(ui, "SAIR", 36.0).clicked() {
-                    leave = true;
-                }
+                ui.add_space(18.0);
+                let card = hud_card(
+                    ui,
+                    surface(),
+                    Stroke::new(BORDER_WIDTH, line()),
+                    CHAMFER_LG,
+                    Margin::symmetric(22, 16),
+                    info(),
+                    |ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (dot_rect, _) =
+                                    ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+                                let t = ui.input(|i| i.time) as f32;
+                                let pulse = 0.5 + 0.5 * (t * 2.6).sin();
+                                let alpha = (90.0 + 150.0 * pulse) as u8;
+                                ui.painter().circle_filled(
+                                    dot_rect.center(),
+                                    2.8 + pulse,
+                                    Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, alpha),
+                                );
+                                ui.label(rich("VERIFICANDO SALA AUTOMATICAMENTE", 12.0, tx()));
+                            });
+                            ui.add(
+                                egui::Label::new(rich(
+                                    &format!(
+                                        "ÚLTIMA VEZ AO VIVO: {} · P2P DIRETO",
+                                        format_last_live(now, last)
+                                    ),
+                                    11.5,
+                                    mut_(),
+                                ))
+                                .wrap(),
+                            );
+                        });
+                    },
+                );
+                let _ = card.response.on_hover_text(waiting_status_line(now, last));
+                ui.ctx().request_repaint_after(Duration::from_millis(80));
+            },
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(footer_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.label(rich(&format!("STANDBY P2P · {APP_VERSION}"), 11.0, dim()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost(ui, "SAIR", 30.0).clicked() {
+                        leave = true;
+                    }
+                });
             },
         );
         if leave {
@@ -2076,91 +2465,65 @@ impl App {
         let percent = checklist.percent;
         let mut cancel = false;
         let mut retry = false;
-        let area = ui.available_rect_before_wrap().shrink(24.0);
-        let top_rect = Rect::from_min_size(area.min, vec2(area.width(), 28.0));
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(top_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                status_badge(ui, BadgeState::Connecting);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    room_chip(ui, &room);
-                });
-            },
+        let area = ui.available_rect_before_wrap();
+        watch_backdrop(ui, area, info(), vec2(0.5, 0.42));
+        let header = watch_header(ui, area, &room, WatchHeaderState::Connecting);
+        let footer_rect = Rect::from_min_max(
+            pos2(area.left() + 24.0, area.bottom() - 78.0),
+            pos2(area.right() - 24.0, area.bottom() - 8.0),
         );
-        let col_top = area.top() + 44.0;
-        let col_w = (area.width() - 16.0).clamp(280.0, 660.0);
+        let body = Rect::from_min_max(
+            pos2(area.left() + 24.0, header.bottom() + 8.0),
+            pos2(area.right() - 24.0, footer_rect.top() - 6.0),
+        );
+        let col_w = (body.width() - 32.0).clamp(280.0, 640.0);
         let col_rect = Rect::from_min_size(
-            pos2(area.center().x - col_w * 0.5, col_top),
-            vec2(col_w, (area.bottom() - col_top).max(200.0)),
+            pos2(body.center().x - col_w * 0.5, body.top()),
+            vec2(col_w, body.height().max(200.0)),
         );
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(col_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
+                .layout(egui::Layout::top_down(egui::Align::Center)),
             |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("ASSISTIR · CONECTANDO")
-                            .font(FontId::new(11.0, mono()))
-                            .color(mut_()),
-                    );
-                    ui.add_space(2.0);
-                    ui.add(egui::Label::new(dt(format!("{owner} ESTÁ AO VIVO"), 28.0)).wrap());
-                    ui.label(muted(
-                        "Preparando a conexão direta com quem transmite.",
-                        13.5,
-                    ));
-                });
-                ui.add_space(8.0);
-                let _ = ChamferFrame::new(surface())
-                    .stroke(Stroke::new(1.0, line()))
-                    .cut(10.0)
-                    .margin(Margin::symmetric(22, 18))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 8.0;
-                        let (bar_rect, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width().max(40.0), 30.0),
-                            Sense::hover(),
-                        );
-                        ChamferFrame::new(screen_bg())
-                            .stroke(Stroke::new(1.0, line()))
-                            .cut(6.0)
-                            .paint(ui, bar_rect);
-                        let inner = bar_rect.shrink2(vec2(6.0, 6.0));
-                        let n = 10usize;
-                        let gap = 4.0f32;
-                        let seg_w = (inner.width() - (n - 1) as f32 * gap) / n as f32;
-                        let filled = ((percent as f32) / 10.0).round() as usize;
-                        for idx in 0..n {
-                            let r = Rect::from_min_size(
-                                pos2(inner.left() + idx as f32 * (seg_w + gap), inner.top()),
-                                vec2(seg_w.max(1.0), inner.height()),
-                            );
-                            let color = if idx < filled { acc() } else { s3() };
-                            ui.painter().rect_filled(r, 2, color);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(rich("SINCRONIZANDO STREAM", 12.0, tx()));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(rich(&format!("{percent}%"), 12.0, acc()));
-                                },
-                            );
+                let top_pad = ((body.height() - 400.0) * 0.34).clamp(8.0, 64.0);
+                ui.add_space(top_pad);
+                let _ = live_badge(ui, &format!("{owner} ESTÁ AO VIVO"));
+                ui.add_space(10.0);
+                let title_size = if col_w < 480.0 { 28.0 } else { 36.0 };
+                ui.add(egui::Label::new(dt("ENTRANDO NA SALA", title_size).color(tx())).wrap());
+                ui.add_space(16.0);
+                let card = hud_card(
+                    ui,
+                    surface(),
+                    Stroke::new(BORDER_WIDTH, line()),
+                    CHAMFER_LG,
+                    Margin::symmetric(24, 20),
+                    info(),
+                    |ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            ui.horizontal(|ui| {
+                                ui.label(rich("SINCRONIZANDO STREAM", 12.0, mut_()));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(rich(&format!("{percent}%"), 13.0, info()));
+                                    },
+                                );
+                            });
+                            chamfer_progress_bar(ui, percent as f32 / 100.0, info(), 14.0);
+                            ui.add_space(2.0);
+                            p2p_stepper(ui, checklist);
                         });
-                        ui.add_space(2.0);
-                        checklist_row(ui, "SALA ENCONTRADA", checklist.signaling);
-                        checklist_row(ui, "CONEXÃO SEGURA", checklist.secure);
-                        checklist_row(ui, "RECEBENDO VÍDEO", checklist.video);
-                    });
+                    },
+                );
+                let _ = card.response;
                 if let Some(notice) = &notice {
+                    ui.add_space(10.0);
                     let _ = ChamferFrame::new(surface_2())
                         .stroke(Stroke::new(1.0, warn()))
-                        .cut(8.0)
+                        .cut(CHAMFER_SM)
                         .margin(Margin::symmetric(16, 12))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
@@ -2177,18 +2540,24 @@ impl App {
                             }
                         });
                 }
-                ui.add_space(4.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(rich(
-                        &format!("{I_LOCK}  P2P DIRETO · CRIPTOGRAFADO"),
-                        11.5,
-                        mut_(),
-                    ));
-                    ui.add_space(6.0);
-                    if ghost(ui, "CANCELAR", 36.0).clicked() {
-                        cancel = true;
-                    }
-                });
+            },
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(footer_rect)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let _ = hud_pill(
+                    ui,
+                    &format!("{I_LOCK}  P2P DIRETO · CRIPTOGRAFADO (DTLS-SRTP)"),
+                    mut_(),
+                    Color32::from_rgba_unmultiplied(0x12, 0x12, 0x1E, 200),
+                    line(),
+                );
+                if ghost(ui, "CANCELAR", 30.0).clicked() {
+                    cancel = true;
+                }
             },
         );
         if cancel {
@@ -2226,74 +2595,268 @@ impl App {
         let reason = notice
             .as_ref()
             .and_then(|n| n.reason.clone())
-            .unwrap_or_else(|| text.clone());
+            .filter(|r| !r.is_empty())
+            .or_else(|| (!text.is_empty()).then(|| text.clone()))
+            .unwrap_or_else(|| "Tempo esgotado na conexão direta".to_string());
         let mut retry = false;
-        let mut leave = false;
-        let area = ui.available_rect_before_wrap().shrink(24.0);
-        let top_rect = Rect::from_min_size(area.min, vec2(area.width(), 28.0));
+        let area = ui.available_rect_before_wrap();
+        watch_backdrop(ui, area, magenta(), vec2(0.5, 0.40));
+        let header = watch_header(ui, area, &room, WatchHeaderState::Error);
+        let footer_rect = Rect::from_min_max(
+            pos2(area.left() + 24.0, area.bottom() - 36.0),
+            pos2(area.right() - 24.0, area.bottom() - 8.0),
+        );
+        let body = Rect::from_min_max(
+            pos2(area.left() + 24.0, header.bottom() + 8.0),
+            pos2(area.right() - 24.0, footer_rect.top() - 6.0),
+        );
+        let col_w = (body.width() - 32.0).clamp(300.0, 620.0);
+        let col_rect = Rect::from_min_size(
+            pos2(body.center().x - col_w * 0.5, body.top()),
+            vec2(col_w, body.height().max(220.0)),
+        );
+        let help_id = egui::Id::unique(("watch-erro-como-resolver", room.as_str()));
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(top_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                .max_rect(col_rect)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
             |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                status_badge_with_text(ui, BadgeState::Error, "✕ SEM CONEXÃO");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    room_chip(ui, &room);
-                });
+                let top_pad = ((body.height() - 470.0) * 0.32).clamp(4.0, 48.0);
+                ui.add_space(top_pad);
+                let card = hud_card(
+                    ui,
+                    surface(),
+                    Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(0xFF, 0x2E, 0x88, 153),
+                    ),
+                    CHAMFER_LG,
+                    Margin::symmetric(24, 20),
+                    magenta(),
+                    |ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            let (icon_frame, _) = ui.allocate_exact_size(
+                                vec2(60.0, 60.0),
+                                Sense::hover(),
+                            );
+                            chamfer_panel(
+                                ui.painter(),
+                                icon_frame,
+                                CHAMFER_MD,
+                                Color32::from_rgba_unmultiplied(0xFF, 0x2E, 0x88, 36),
+                                Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(0xFF, 0x2E, 0x88, 185),
+                                ),
+                                false,
+                                None,
+                            );
+                            ui.painter().text(
+                                icon_frame.center(),
+                                Align2::CENTER_CENTER,
+                                gl("\u{E71B}").into_owned(),
+                                FontId::new(28.0, icons()),
+                                magenta(),
+                            );
+                            let slash = icon_frame.shrink(16.0);
+                            ui.painter().line_segment(
+                                [pos2(slash.left(), slash.bottom()), pos2(slash.right(), slash.top())],
+                                Stroke::new(2.0, magenta()),
+                            );
+                            let title_size = if col_w < 480.0 { 24.0 } else { 30.0 };
+                            ui.add(
+                                egui::Label::new(
+                                    dt("NÃO DEU PARA CONECTAR", title_size).color(tx()),
+                                )
+                                .wrap(),
+                            );
+                            if !title.is_empty()
+                                && title != "Não deu para conectar"
+                                && title != "Conexão encerrada"
+                            {
+                                ui.add(
+                                    egui::Label::new(sb(&title, 13.5).color(tx())).wrap(),
+                                );
+                            }
+                            ui.add(
+                                egui::Label::new(muted(
+                                    "A rede de vocês dois não deixou a conexão direta passar. Na maioria das vezes, uma nova tentativa resolve.",
+                                    13.5,
+                                ))
+                                .wrap(),
+                            );
+                            ui.add_space(2.0);
+                            let _ = ChamferFrame::new(bg())
+                                .stroke(Stroke::new(BORDER_WIDTH, line()))
+                                .cut(CHAMFER_SM)
+                                .margin(Margin::symmetric(16, 12))
+                                .show(ui, |ui| {
+                                    ui.with_layout(
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.y = 8.0;
+                                            ui.label(rich(&code_line, 11.0, magenta()));
+                                            let col_gap = 12.0;
+                                            let avail = ui.available_width().max(180.0);
+                                            let usable = (avail - col_gap * 2.0).max(140.0);
+                                            let widths = [
+                                                usable * 0.27,
+                                                usable * 0.45,
+                                                usable * 0.28,
+                                            ];
+                                            let columns = [
+                                                ("PROTOCOLO", "WebRTC P2P (ICE)".to_string(), tx()),
+                                                ("FALHA", reason.clone(), magenta_tx()),
+                                                ("SALA", room.clone(), info()),
+                                            ];
+                                            let mut col_rects = Vec::new();
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = col_gap;
+                                                for ((label, value, color), width) in
+                                                    columns.into_iter().zip(widths)
+                                                {
+                                                    let col = ui
+                                                        .allocate_ui_with_layout(
+                                                            vec2(width, 84.0),
+                                                            egui::Layout::top_down(
+                                                                egui::Align::Min,
+                                                            ),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.y = 4.0;
+                                                                ui.label(
+                                                                    RichText::new(label)
+                                                                        .font(FontId::new(
+                                                                            10.0,
+                                                                            mono(),
+                                                                        ))
+                                                                        .color(mut_()),
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(value)
+                                                                            .size(11.5)
+                                                                            .family(super::theme::body())
+                                                                            .color(color),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                            },
+                                                        )
+                                                        .response
+                                                        .rect;
+                                                    col_rects.push(col);
+                                                }
+                                            });
+                                            for pair in col_rects.windows(2) {
+                                                let x = (pair[0].right() + pair[1].left()) * 0.5;
+                                                ui.painter().vline(
+                                                    x,
+                                                    pair[0].top()..=pair[0].bottom(),
+                                                    Stroke::new(
+                                                        1.0,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            0x2A, 0x2A, 0x3D, 160,
+                                                        ),
+                                                    ),
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                let slot_primary = 214.0;
+                                let slot_info = 188.0;
+                                let total = slot_primary + 12.0 + slot_info;
+                                ui.add_space(
+                                    ((ui.available_width() - total) * 0.5).max(0.0),
+                                );
+                                let primary_rect = ui
+                                    .allocate_ui_with_layout(
+                                        vec2(slot_primary, 44.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let resp = primary(ui, retry_action_label(false))
+                                                .on_hover_text(RETRY_TOOLTIP);
+                                            resp.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::Role::Button,
+                                                    true,
+                                                    retry_action_accessible_label(),
+                                                )
+                                            });
+                                            if resp.clicked() {
+                                                retry = true;
+                                            }
+                                        },
+                                    )
+                                    .response
+                                    .rect;
+                                let _ = primary_rect;
+                                let _ = ui.allocate_ui_with_layout(
+                                    vec2(slot_info, 44.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        if info_outline_button(ui, "COMO RESOLVER", 44.0)
+                                            .clicked()
+                                        {
+                                            let now_open = ui.ctx().data(|d| {
+                                                d.get_temp::<bool>(help_id).unwrap_or(false)
+                                            });
+                                            ui.ctx()
+                                                .data_mut(|d| d.insert_temp(help_id, !now_open));
+                                        }
+                                    },
+                                );
+                            });
+                            let help_open = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<bool>(help_id).unwrap_or(false));
+                            if help_open {
+                                let _ = ChamferFrame::new(surface_2())
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 110),
+                                    ))
+                                    .cut(CHAMFER_SM)
+                                    .margin(Margin::symmetric(14, 10))
+                                    .show(ui, |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.y = 4.0;
+                                                ui.label(rich("COMO RESOLVER", 10.5, info()));
+                                                for line in [
+                                                    "Desative VPN e firewall que bloqueiem UDP.",
+                                                    "Peça para quem transmite tentar outra rede (4G/5G ou outro Wi-Fi).",
+                                                    "Tente de novo: a conexão é direta entre os dois PCs.",
+                                                ] {
+                                                    ui.add(
+                                                        egui::Label::new(muted(line, 12.0))
+                                                            .wrap(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                            }
+                        });
+                    },
+                );
+                let _ = card.response;
             },
         );
-        let card_w = (area.width() - 16.0).clamp(280.0, 560.0);
-        let card_h = (area.height() - 52.0).clamp(220.0, 360.0);
-        let card_rect = Rect::from_min_size(
-            pos2(
-                area.center().x - card_w * 0.5,
-                (area.top() + 40.0 + ((area.height() - 40.0 - card_h) * 0.5).max(0.0))
-                    .min(area.bottom() - card_h),
-            ),
-            vec2(card_w, card_h),
-        );
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(card_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
+                .max_rect(footer_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                let _ = ChamferFrame::new(surface())
-                    .stroke(Stroke::new(1.0, line()))
-                    .cut(12.0)
-                    .margin(Margin::symmetric(24, 20))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 10.0;
-                        ui.vertical_centered(|ui| {
-                            ui.label(icon("\u{E71B}", 34.0, magenta()));
-                            ui.add(egui::Label::new(dt(title, 25.0)).wrap());
-                            ui.label(rich(&code_line, 12.0, magenta_tx()));
-                            if !reason.is_empty() {
-                                ui.add(egui::Label::new(muted(reason, 13.0)).wrap());
-                            }
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            let total_w = 248.0;
-                            ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
-                            let resp =
-                                primary(ui, retry_action_label(false)).on_hover_text(RETRY_TOOLTIP);
-                            resp.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::Role::Button,
-                                    true,
-                                    retry_action_accessible_label(),
-                                )
-                            });
-                            if resp.clicked() {
-                                retry = true;
-                            }
-                            if ghost(ui, "SAIR", 36.0).clicked() {
-                                leave = true;
-                            }
-                        });
-                    });
+                ui.label(rich("DIAGNÓSTICO P2P · SEM SERVIDOR", 10.5, dim()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(rich(APP_VERSION, 10.5, dim()));
+                });
             },
         );
         if retry {
@@ -2318,8 +2881,6 @@ impl App {
                     self.reconnect_stream(ui.ctx(), self.focus);
                 }
             }
-        } else if leave {
-            self.leave_watching(ui.ctx());
         }
     }
 
@@ -5081,6 +5642,187 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn aguardando_v2_shows_tactical_staging_chrome_and_leaves() {
+        use crate::relay::simulated_broker::SimulatedBroker;
+        let broker = SimulatedBroker::start();
+        let mut app = App::test_fixture();
+        app.cfg.brokers = vec![broker.url()];
+        app.nav = Intencao::Assistir;
+        let link = "instscreen://sala/sala-aguardando#t=TokenAguardando123";
+        app.watch_link = link.to_string();
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| app.watch_aguardando(ui));
+        let joined = rendered_texts(&out).join("\n");
+        for needle in [
+            "INSTSCREEN",
+            "SALA:",
+            "sala-aguardando",
+            "AGUARDANDO",
+            "QUEM TRANSMITE AINDA NÃO ESTÁ AO VIVO",
+            "Pode deixar aberto",
+            "VERIFICANDO SALA AUTOMATICAMENTE",
+            "ÚLTIMA VEZ AO VIVO: — · P2P DIRETO",
+            "STANDBY P2P · v1.0.0",
+            "SAIR",
+        ] {
+            assert!(joined.contains(needle), "faltou {needle:?} em:\n{joined}");
+        }
+
+        click_text(&ctx, |ui| app.watch_aguardando(ui), "SAIR");
+        assert_eq!(app.nav, Intencao::Inicio);
+        assert!(app.watch_link.is_empty());
+    }
+
+    #[test]
+    fn conectando_v2_stepper_follows_real_connection_events() {
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let link = "instscreen://sala/sala-conectando#t=TokenConectando123";
+        let stream = inert_stream(&mut app, link, Phase::Connecting("Preparando…".into()));
+        app.watches.push(stream);
+        app.focus = 0;
+        let ctx = fresh_ctx();
+        let render = |app: &mut App, ctx: &eframe::egui::Context| {
+            let out = run_ui(ctx, vec![], |ui| app.watch_conectando(ui));
+            rendered_texts(&out).join("\n")
+        };
+
+        let joined = render(&mut app, &ctx);
+        for needle in [
+            "INSTSCREEN",
+            "SALA:",
+            "sala-conectando",
+            "CONECTANDO",
+            "QUEM TRANSMITE ESTÁ AO VIVO",
+            "ENTRANDO NA SALA",
+            "SINCRONIZANDO STREAM",
+            "0%",
+            "SALA ENCONTRADA",
+            "CONEXÃO SEGURA",
+            "RECEBENDO VÍDEO",
+            "P2P DIRETO · CRIPTOGRAFADO (DTLS-SRTP)",
+            "CANCELAR",
+        ] {
+            assert!(joined.contains(needle), "faltou {needle:?} em:\n{joined}");
+        }
+        assert!(
+            joined.contains("▸\nSALA ENCONTRADA"),
+            "primeiro passo ativo: {joined}"
+        );
+        assert!(
+            joined.contains("·\nCONEXÃO SEGURA") && joined.contains("·\nRECEBENDO VÍDEO"),
+            "passos seguintes pendentes: {joined}"
+        );
+
+        app.watches[0].watch.test_set_progress(true, false, false);
+        let joined = render(&mut app, &ctx);
+        assert!(joined.contains("35%"), "sinalização 35%: {joined}");
+        assert!(
+            joined.contains("✓\nSALA ENCONTRADA")
+                && joined.contains("▸\nCONEXÃO SEGURA")
+                && joined.contains("·\nRECEBENDO VÍDEO"),
+            "sinalização concluída avança o stepper: {joined}"
+        );
+
+        app.watches[0].watch.test_set_progress(true, true, false);
+        let joined = render(&mut app, &ctx);
+        assert!(joined.contains("70%"), "DTLS 70%: {joined}");
+        assert!(
+            joined.contains("✓\nSALA ENCONTRADA")
+                && joined.contains("✓\nCONEXÃO SEGURA")
+                && joined.contains("▸\nRECEBENDO VÍDEO"),
+            "DTLS concluído ativa o recebimento: {joined}"
+        );
+
+        app.watches[0].watch.test_set_progress(true, true, true);
+        let joined = render(&mut app, &ctx);
+        assert!(joined.contains("100%"), "primeiro quadro 100%: {joined}");
+        assert!(
+            joined.contains("✓\nSALA ENCONTRADA")
+                && joined.contains("✓\nCONEXÃO SEGURA")
+                && joined.contains("✓\nRECEBENDO VÍDEO"),
+            "primeiro quadro conclui o stepper: {joined}"
+        );
+
+        click_text(&ctx, |ui| app.watch_conectando(ui), "CANCELAR");
+        assert!(app.watches.is_empty());
+        assert_eq!(app.nav, Intencao::Inicio);
+    }
+
+    #[test]
+    fn erro_v2_shows_ice_diagnostic_columns_and_actions() {
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let link = "instscreen://sala/sala-erro-v2#t=TokenErroV2123";
+        let stream = inert_stream(
+            &mut app,
+            link,
+            Phase::Ended {
+                title: "Não deu para conectar".into(),
+                text: "Nenhum dos dois lados tem IPv6; NAT restritivo ou firewall bloqueou a conexão direta (CGNAT).".into(),
+            },
+        );
+        stream.watch.test_initial_ice_failure();
+        app.watches.push(stream);
+        app.focus = 0;
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let joined = rendered_texts(&out).join("\n");
+        for needle in [
+            "INSTSCREEN",
+            "SALA:",
+            "sala-erro-v2",
+            "SEM CONEXÃO",
+            "NÃO DEU PARA CONECTAR",
+            "CÓDIGO: ICE-TIMEOUT · 1 TENTATIVA",
+            "PROTOCOLO",
+            "WebRTC P2P (ICE)",
+            "FALHA",
+            "Nenhum dos dois lados tem IPv6",
+            "SALA",
+            "TENTAR DE NOVO",
+            "COMO RESOLVER",
+            "DIAGNÓSTICO P2P · SEM SERVIDOR",
+            "v1.0.0",
+        ] {
+            assert!(joined.contains(needle), "faltou {needle:?} em:\n{joined}");
+        }
+        let protocolo = find_text_rect(&out, "PROTOCOLO").expect("coluna PROTOCOLO");
+        let falha = find_text_rect(&out, "FALHA").expect("coluna FALHA");
+        let sala = find_text_rect(&out, "SALA").expect("coluna SALA");
+        assert!(
+            protocolo.left() < falha.left() && falha.left() < sala.left(),
+            "diagnóstico em 3 colunas: {protocolo:?} {falha:?} {sala:?}"
+        );
+        assert!(
+            (protocolo.center().y - falha.center().y).abs() < 4.0
+                && (falha.center().y - sala.center().y).abs() < 4.0,
+            "cabeçalhos das colunas alinhados: {protocolo:?} {falha:?} {sala:?}"
+        );
+        assert!(
+            !joined.contains("Desative VPN"),
+            "orientações começam recolhidas: {joined}"
+        );
+
+        click_text(&ctx, |ui| app.watch_erro(ui), "Como resolver");
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let opened = rendered_texts(&out).join("\n");
+        assert!(
+            opened.contains("Desative VPN"),
+            "COMO RESOLVER exibe orientações de resolução: {opened}"
+        );
+
+        click_text(&ctx, |ui| app.watch_erro(ui), "Tentar de novo");
+        assert_eq!(
+            app.watches[0].watch.connection_status().state,
+            ConnectionState::Trying { attempt: 2 }
+        );
+        assert_eq!(app.tela(), Tela::Conectando);
     }
 
     #[test]
