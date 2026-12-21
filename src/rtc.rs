@@ -3272,96 +3272,116 @@ impl Hub {
             return Err("Admissão sem reserva orçamentária recusada.".into());
         };
         let reserved = reservations.remove(pos);
-        // Revalidated under the peers+reservations locks, atomically
-        // with the conversion: a grant lost (gate closed) or a
-        // `close_all` that cleared reservations while STUN/SDP was in
-        // flight can never leave this peer registered afterwards.
-        if !self.media_open() {
-            return Err("A transmissão não está admitida no momento.".into());
-        }
-        // Revalidate against CURRENT rates for exactly the tracks
-        // this reservation negotiated (etapa 3, 2.1): the combined
-        // choice prices screen+webcam against the one budget.
-        let s_rates = Self::rates_from_slice(&self.layers.lock().unwrap());
-        let s_nominal = Self::rates_from_slice(&self.nominal_layers.lock().unwrap());
-        let w_rates = Self::rates_from_slice(&self.webcam_layers.lock().unwrap());
-        let w_nominal = Self::rates_from_slice(&self.webcam_nominal_layers.lock().unwrap());
-        let upload = *self.upload_kbps.lock().unwrap();
-        let max = *self.max_peers.lock().unwrap();
-        if peers.len() >= max {
-            return Err(format!("A sala está cheia ({max} viewers)."));
-        }
-        let used = accounted_total(&peers, &reservations);
-        let has_webcam_res = reserved.webcam.is_some() && peer.has_webcam_mid;
-        // A screen+webcam offer reserved while the camera was OFF was
-        // priced for screen only. If the camera became live during
-        // STUN/SDP and this peer negotiated a webcam MID, reconcile
-        // its webcam selector/accounting at admission completion,
-        // within the same combined upload budget.
-        let reconcile_webcam = !has_webcam_res && peer.has_webcam_mid && !w_rates.is_empty();
-        let screen_choice = reserved.has_screen.then_some((s_rates, s_nominal));
-        let webcam_choice = (has_webcam_res || reconcile_webcam).then_some((w_rates, w_nominal));
-        let chosen = match choose_tracks(upload, used, screen_choice, webcam_choice) {
-            Some(choice) => Some(choice),
-            None if reconcile_webcam => choose_tracks(upload, used, screen_choice, None),
-            None => None,
-        };
-        let Some((chosen_s, chosen_w)) = chosen else {
-            return Err("O upload de quem transmite não comporta mais um viewer.".into());
-        };
-        let chosen_kbps = chosen_s.and_then(|l| s_rates.kbps(l)).unwrap_or(0);
-        let retarget = if let Some(chosen) = chosen_s {
-            let mut sel = peer.layer_sel.lock().unwrap();
-            let before = sel.effective();
-            sel.set_initial_layer(s_rates, chosen);
-            peer.info.lock().unwrap().layer = Some(chosen.name().into());
-            // The thread has not run yet, so its initial IDR will be
-            // coalesced (and fired) in the FINAL layer's cohort:
-            // migrate the reservation-time registration now, under
-            // the same selector guard that just retargeted the
-            // selector (peers -> reservations -> layer_sel ->
-            // initial_idr), so no reader can observe the selector on
-            // the new layer with the registration still on the old.
-            // No IDR is requested here -- a pre-ICE ask would spend
-            // the encoder gate's 1 s window before this peer can
-            // receive anything.
-            self.initial_idr.lock().unwrap().retargeted(id, chosen);
-            (chosen != reserved.layer || before != chosen).then_some(chosen)
-        } else {
-            peer.layer_sel
-                .lock()
-                .unwrap()
-                .set_rates(LayerRates::default());
-            peer.info.lock().unwrap().layer = None;
-            None
-        };
-        if let Some(chosen) = chosen_w {
-            // Webcam twin of the screen block above (its own selector
-            // and coalescer; the peer loop's eligible initial ask
-            // fires the final layer's cohort IDR). The caller reads
-            // the effective layer back for its retarget IDR ask.
-            if !has_webcam_res {
-                // Reconciled at insertion: the offer had not joined
-                // the webcam cohort while the camera was off.
-                self.initial_admitted_webcam(id, chosen);
+        let outcome = (|| -> Result<(Option<Layer>, u32), String> {
+            // Revalidated under the peers+reservations locks, atomically
+            // with the conversion: a grant lost (gate closed) or a
+            // `close_all` that cleared reservations while STUN/SDP was in
+            // flight can never leave this peer registered afterwards.
+            if !self.media_open() {
+                return Err("A transmissão não está admitida no momento.".into());
             }
-            let mut sel = peer.webcam_sel.lock().unwrap();
-            sel.set_initial_layer(w_rates, chosen);
-            peer.info.lock().unwrap().webcam_layer = Some(chosen.name().into());
-            self.webcam_initial_idr
-                .lock()
-                .unwrap()
-                .retargeted(id, chosen);
-        } else {
-            peer.webcam_sel
-                .lock()
-                .unwrap()
-                .set_rates(LayerRates::default());
-            peer.info.lock().unwrap().webcam_layer = None;
+            // Revalidate against CURRENT rates for exactly the tracks
+            // this reservation negotiated (etapa 3, 2.1): the combined
+            // choice prices screen+webcam against the one budget.
+            let s_rates = Self::rates_from_slice(&self.layers.lock().unwrap());
+            let s_nominal = Self::rates_from_slice(&self.nominal_layers.lock().unwrap());
+            let w_rates = Self::rates_from_slice(&self.webcam_layers.lock().unwrap());
+            let w_nominal = Self::rates_from_slice(&self.webcam_nominal_layers.lock().unwrap());
+            let upload = *self.upload_kbps.lock().unwrap();
+            let max = *self.max_peers.lock().unwrap();
+            if peers.len() >= max {
+                return Err(format!("A sala está cheia ({max} viewers)."));
+            }
+            let used = accounted_total(&peers, &reservations);
+            let has_webcam_res = reserved.webcam.is_some() && peer.has_webcam_mid;
+            // A screen+webcam offer reserved while the camera was OFF was
+            // priced for screen only. If the camera became live during
+            // STUN/SDP and this peer negotiated a webcam MID, reconcile
+            // its webcam selector/accounting at admission completion,
+            // within the same combined upload budget.
+            let reconcile_webcam = !has_webcam_res && peer.has_webcam_mid && !w_rates.is_empty();
+            let screen_choice = reserved.has_screen.then_some((s_rates, s_nominal));
+            let webcam_choice =
+                (has_webcam_res || reconcile_webcam).then_some((w_rates, w_nominal));
+            let chosen = match choose_tracks(upload, used, screen_choice, webcam_choice) {
+                Some(choice) => Some(choice),
+                None if reconcile_webcam => choose_tracks(upload, used, screen_choice, None),
+                None => None,
+            };
+            let Some((chosen_s, chosen_w)) = chosen else {
+                return Err("O upload de quem transmite não comporta mais um viewer.".into());
+            };
+            let chosen_kbps = chosen_s.and_then(|l| s_rates.kbps(l)).unwrap_or(0);
+            let retarget = if let Some(chosen) = chosen_s {
+                let mut sel = peer.layer_sel.lock().unwrap();
+                let before = sel.effective();
+                sel.set_initial_layer(s_rates, chosen);
+                peer.info.lock().unwrap().layer = Some(chosen.name().into());
+                // The thread has not run yet, so its initial IDR will be
+                // coalesced (and fired) in the FINAL layer's cohort:
+                // migrate the reservation-time registration now, under
+                // the same selector guard that just retargeted the
+                // selector (peers -> reservations -> layer_sel ->
+                // initial_idr), so no reader can observe the selector on
+                // the new layer with the registration still on the old.
+                // No IDR is requested here -- a pre-ICE ask would spend
+                // the encoder gate's 1 s window before this peer can
+                // receive anything.
+                self.initial_idr.lock().unwrap().retargeted(id, chosen);
+                (chosen != reserved.layer || before != chosen).then_some(chosen)
+            } else {
+                peer.layer_sel
+                    .lock()
+                    .unwrap()
+                    .set_rates(LayerRates::default());
+                peer.info.lock().unwrap().layer = None;
+                None
+            };
+            if let Some(chosen) = chosen_w {
+                // Webcam twin of the screen block above (its own selector
+                // and coalescer; the peer loop's eligible initial ask
+                // fires the final layer's cohort IDR). The caller reads
+                // the effective layer back for its retarget IDR ask.
+                if !has_webcam_res {
+                    // Reconciled at insertion: the offer had not joined
+                    // the webcam cohort while the camera was off.
+                    self.initial_admitted_webcam(id, chosen);
+                }
+                let mut sel = peer.webcam_sel.lock().unwrap();
+                sel.set_initial_layer(w_rates, chosen);
+                peer.info.lock().unwrap().webcam_layer = Some(chosen.name().into());
+                self.webcam_initial_idr
+                    .lock()
+                    .unwrap()
+                    .retargeted(id, chosen);
+            } else {
+                peer.webcam_sel
+                    .lock()
+                    .unwrap()
+                    .set_rates(LayerRates::default());
+                peer.info.lock().unwrap().webcam_layer = None;
+            }
+            peers.push(peer);
+            self.peer_count.store(peers.len(), Relaxed);
+            Ok((retarget, chosen_kbps))
+        })();
+        match outcome {
+            Ok(ok) => Ok(ok),
+            Err(reason) => {
+                // The reservation already left the accounting: the freed
+                // budget may now fit a webcam skipped for registered peers,
+                // even though this admission failed.
+                let targets = self.reconsider_webcam_with_reservations(&peers, &mut reservations);
+                drop(reservations);
+                drop(peers);
+                if !targets.is_empty() {
+                    for target in targets {
+                        self.request_track_keyframe(Track::Webcam, target);
+                    }
+                }
+                Err(reason)
+            }
         }
-        peers.push(peer);
-        self.peer_count.store(peers.len(), Relaxed);
-        Ok((retarget, chosen_kbps))
     }
 
     /// Authorize a TWCC-proven promotion (`promotion_ready`) against
@@ -4357,6 +4377,7 @@ impl Hub {
         let decodable = crate::media::encoder::is_decodable_start(keyframe, &data);
         let mut peers = self.peers.lock().unwrap();
         let mut removed = false;
+        let mut budget_freed = false;
         peers.retain(|p| {
             if p.closed.load(Relaxed) {
                 removed = true;
@@ -4407,12 +4428,16 @@ impl Hub {
                 // loop reads elapsed ms from) -- the only domain
                 // `set_decode_pressure`/`tick` timestamps can be
                 // compared against without skew.
+                let before_accounted = sel.accounted_kbps();
                 if let Some(done) = sel.commit_admit(
                     layer,
                     producer,
                     decodable,
                     p.started.elapsed().as_millis() as u64,
                 ) {
+                    if sel.accounted_kbps() < before_accounted {
+                        budget_freed = true;
+                    }
                     match track {
                         Track::Screen => p.info.lock().unwrap().layer = Some(done.name().into()),
                         Track::Webcam => {
@@ -4424,7 +4449,7 @@ impl Hub {
             }
         });
         self.peer_count.store(peers.len(), Relaxed);
-        let targets = if removed {
+        let targets = if removed || budget_freed {
             self.reconsider_webcam_after_budget_freed(&peers)
         } else {
             Vec::new()
@@ -15590,6 +15615,131 @@ mod tests {
             assert_eq!(cam.accounted_kbps(), 2_500);
             assert_eq!(p.info.lock().unwrap().webcam_layer.as_deref(), Some("alta"));
         }
+    }
+
+    /// R4: quando o AU decodificável da baixa confirma o downgrade de
+    /// uma tela na alta via `send_video` (`commit_admit`), o orçamento
+    /// liberado precisa reavaliar na hora a webcam que ficara de fora
+    /// -- sem remover peer nem mexer nas taxas.
+    #[test]
+    fn screen_downgrade_commit_reconsiders_webcam_budget() {
+        let hub = Hub::new(9_000, 16_572, 5, Arc::new(|| {})); // orçamento 11_600
+        let webcam_kfs = Arc::new(Mutex::new(Vec::new()));
+        {
+            let seen = webcam_kfs.clone();
+            hub.set_on_keyframe_webcam_layer(Arc::new(move |layer: Layer| {
+                seen.lock().unwrap().push(layer)
+            }));
+        }
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let (_rx_hi, _q_hi, _kf_hi, _info_hi) =
+            fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let (_rx_lo, _q_lo, _kf_lo, _info_lo) =
+            fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+        assert_eq!(
+            hub.budget_snapshot(),
+            (11_600, 11_500),
+            "duas telas ocupam 9_000 + 2_500 e a webcam de 600 fica de fora"
+        );
+        {
+            let peers = hub.peers.lock().unwrap();
+            for (idx, p) in peers.iter().enumerate() {
+                assert_eq!(
+                    p.webcam_sel.lock().unwrap().accounted_kbps(),
+                    0,
+                    "webcam do peer {} ainda fora do orçamento",
+                    idx + 1
+                );
+            }
+        }
+        // A tela da alta inicia o downgrade para a baixa; o AU
+        // decodificável da baixa confirma a troca no commit_admit.
+        let sel_hi = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        assert_eq!(
+            sel_hi.lock().unwrap().set_decode_pressure(true, 0),
+            Some(Layer::Low)
+        );
+        hub.send_video_layer(au_bytes(1, true), 100, true, Layer::Low, 0);
+        assert_eq!(
+            hub.budget_snapshot(),
+            (11_600, 6_200),
+            "telas caem para 2_500 + 2_500 e as webcams de 600 entram sem remover peer"
+        );
+        {
+            let peers = hub.peers.lock().unwrap();
+            for (idx, p) in peers.iter().enumerate() {
+                let cam = p.webcam_sel.lock().unwrap();
+                assert_eq!(cam.effective(), Layer::Low, "webcam do peer {}", idx + 1);
+                assert_eq!(cam.accounted_kbps(), 600, "webcam do peer {}", idx + 1);
+            }
+        }
+        assert_eq!(
+            *webcam_kfs.lock().unwrap(),
+            vec![Layer::Low],
+            "IDR da webcam reavaliada pedido ao encoder"
+        );
+    }
+
+    /// R4: uma admissão recusada por orçamento depois de já remover a
+    /// reserva deixa o saldo livre; a webcam que estava de fora nos
+    /// peers existentes precisa ser reavaliada imediatamente, no
+    /// próprio caminho de recusa.
+    #[test]
+    fn refused_insertion_after_reservation_removal_reconsiders_webcam_budget() {
+        let hub = Hub::new(9_000, 11_000, 5, Arc::new(|| {})); // orçamento 7_700
+        let webcam_kfs = Arc::new(Mutex::new(Vec::new()));
+        {
+            let seen = webcam_kfs.clone();
+            hub.set_on_keyframe_webcam_layer(Arc::new(move |layer: Layer| {
+                seen.lock().unwrap().push(layer)
+            }));
+        }
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let _ = fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 3,
+            layer: Layer::Low,
+            kbps: 2_500,
+            webcam: None,
+            has_screen: true,
+        });
+        hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+        assert_eq!(
+            hub.budget_snapshot(),
+            (7_700, 7_500),
+            "duas telas (5_000) + reserva (2_500) não deixam caber a webcam de 600"
+        );
+        // O upload medido cai durante o STUN/SDP: orçamento 6_300.
+        *hub.upload_kbps.lock().unwrap() = 9_000;
+        let (mut peer, _rx, _info) = bare_peer(3, selector_on(Layer::Low, both_rates()));
+        peer.has_webcam_mid = false;
+        let err = hub.insert_peer_reserved(peer, 3).unwrap_err();
+        assert!(err.contains("não comporta"), "{err}");
+        assert_eq!(hub.peers().len(), 2, "terceira tela recusada não registra");
+        assert!(
+            hub.reservations.lock().unwrap().is_empty(),
+            "reserva removida na recusa"
+        );
+        assert_eq!(
+            hub.budget_snapshot(),
+            (6_300, 6_200),
+            "após remover a reserva sobram 1_300; as webcams de 600 dos peers entram"
+        );
+        {
+            let peers = hub.peers.lock().unwrap();
+            for (idx, p) in peers.iter().enumerate() {
+                let cam = p.webcam_sel.lock().unwrap();
+                assert_eq!(cam.effective(), Layer::Low, "webcam do peer {}", idx + 1);
+                assert_eq!(cam.accounted_kbps(), 600, "webcam do peer {}", idx + 1);
+            }
+        }
+        assert_eq!(
+            *webcam_kfs.lock().unwrap(),
+            vec![Layer::Low],
+            "IDR da webcam reavaliada pedido ao encoder"
+        );
     }
 
     /// R4: a evidência de orçamento atravessa SCTP real de loopback
