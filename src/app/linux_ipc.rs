@@ -188,12 +188,36 @@ pub(super) struct PendingShare {
     room_intent: RoomIntent,
     /// True until the call that created it registered its post-start action.
     fresh: bool,
-    /// Preset / audio / cursor as the caller had set them (Smart Game Share overrides them
-    /// temporarily around `start_with_source`).
-    preset: usize,
-    audio: AudioChoice,
-    cursor: bool,
+    /// Audio override only for this pending share (Smart Game Share captures
+    /// the game's app audio without replacing the user's saved preference).
+    /// Normal starts leave it `None` and read the current preferences when the
+    /// portal answers, never an old request snapshot.
+    audio_override: Option<AudioChoice>,
     posts: Vec<PostStart>,
+}
+
+#[cfg(test)]
+impl PendingShare {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn for_test(
+        rx: Receiver<Result<PortalStream, ScreencastError>>,
+        source: Source,
+        webcam: Option<Source>,
+        room_intent: RoomIntent,
+        _preset: usize,
+        _audio: AudioChoice,
+        _cursor: bool,
+    ) -> Self {
+        Self {
+            rx,
+            source,
+            webcam,
+            room_intent,
+            fresh: false,
+            audio_override: None,
+            posts: vec![],
+        }
+    }
 }
 
 impl App {
@@ -209,6 +233,7 @@ impl App {
         source: &Source,
         intent: RoomIntent,
         webcam: Option<Source>,
+        audio_override: Option<AudioChoice>,
     ) -> Option<RoomIntent> {
         if self.pending_share.is_some() {
             return None;
@@ -226,9 +251,7 @@ impl App {
             webcam,
             room_intent: intent,
             fresh: true,
-            preset: self.cfg.preset,
-            audio: self.cfg.audio.clone(),
-            cursor: self.cfg.cursor,
+            audio_override,
             posts: vec![],
         });
         None
@@ -282,22 +305,15 @@ impl App {
         };
         capture::absorb_stream(&mut self.cfg, &p.source, &stream);
         capture::stash_portal_stream(stream);
-        let current = (
-            self.cfg.preset,
-            std::mem::replace(&mut self.cfg.audio, p.audio),
-            self.cfg.cursor,
-        );
-        self.cfg.preset = p.preset;
-        self.cfg.cursor = p.cursor;
         let before = self.sessions.len();
+        // Current app preferences stay in effect (only an explicit Smart Game
+        // audio override travels with the pending request), so completing the
+        // picker never overwrites Config changes made while it was open.
         // Moves the intent (and any transferred possession) into the start:
         // on success it lives in the new session, on failure it drops there.
-        self.start_source_now(Some(p.source), p.webcam, p.room_intent);
+        self.start_source_now_with_audio(Some(p.source), p.webcam, p.room_intent, p.audio_override);
         // A start that failed before reaching the pipeline must not leave a stale stream behind.
         capture::clear_portal_stream();
-        self.cfg.preset = current.0;
-        self.cfg.audio = current.1;
-        self.cfg.cursor = current.2;
         let started = self.sessions.len() > before;
         for post in p.posts {
             match post {

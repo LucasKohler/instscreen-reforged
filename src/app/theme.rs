@@ -1,40 +1,44 @@
-//! Design tokens ("Sala de Controle"), typography, icons, egui theme, and tray/window icons.
+//! Neon Arena design tokens, embedded OFL typography, icons, egui theme and tray/window icons.
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, RichText, Stroke, Vec2};
 use std::sync::Arc;
 
-// ---------- design tokens: "Sala de Controle" (graphite + amber tally) ----------
+// ---------- design tokens: "Neon Arena" (near-black + acid lime) ----------
 
-/// Every color the UI draws with. `CLASSIC` is the "Sala de Controle" look.
+/// Shared shape tokens from `docs/plano-implementacao-ui.md` §2.
+pub(super) const CORNER_RADIUS: u8 = 4;
+pub(super) const BORDER_WIDTH: f32 = 1.0;
+pub(super) const CHAMFER_CUT: f32 = 12.0;
+
+/// Every color the UI draws with. `CLASSIC` is the "Neon Arena" look.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Palette {
     pub(super) bg: Color32,
     /// Panels: top bar, rack, channel list, transport bars.
-    pub(super) s1: Color32,
-    pub(super) s2: Color32,
-    pub(super) s3: Color32,
+    pub(super) surface: Color32,
+    pub(super) surface_2: Color32,
+    pub(super) surface_3: Color32,
     /// Text fields and the unselected segments: a step darker than the panels.
     pub(super) input: Color32,
     /// The empty "monitor" frames (preview, watch).
     pub(super) screen_bg: Color32,
-    pub(super) line: Color32,
-    /// Stronger border of a hovered widget.
-    pub(super) line_hi: Color32,
-    pub(super) tx: Color32,
-    pub(super) mut_: Color32,
+    pub(super) border: Color32,
+    pub(super) text: Color32,
+    pub(super) muted: Color32,
     pub(super) dim: Color32,
-    pub(super) acc: Color32,
-    pub(super) acc_hi: Color32,
+    pub(super) primary: Color32,
+    pub(super) primary_hi: Color32,
     /// Text selection background.
-    pub(super) sel: Color32,
+    pub(super) selection: Color32,
     /// Text on the accent.
     pub(super) ink: Color32,
-    pub(super) live: Color32,
-    pub(super) live_bg: Color32,
-    pub(super) live_line: Color32,
-    pub(super) live_tx: Color32,
+    pub(super) danger: Color32,
+    pub(super) danger_bg: Color32,
+    pub(super) danger_line: Color32,
+    pub(super) danger_tx: Color32,
     pub(super) ok: Color32,
     pub(super) warn: Color32,
+    pub(super) info: Color32,
     pub(super) avatars: [Color32; 6],
     /// Dark base visuals (`false` = light base, only produced by light Omarchy themes).
     #[cfg(target_os = "linux")]
@@ -42,34 +46,34 @@ pub(super) struct Palette {
 }
 
 pub(super) const CLASSIC: Palette = Palette {
-    bg: Color32::from_rgb(0x14, 0x16, 0x19),
-    s1: Color32::from_rgb(0x1B, 0x1E, 0x22),
-    s2: Color32::from_rgb(0x24, 0x28, 0x2E),
-    s3: Color32::from_rgb(0x30, 0x35, 0x3C),
-    input: Color32::from_rgb(0x11, 0x13, 0x16),
-    screen_bg: Color32::from_rgb(0x0E, 0x10, 0x12),
-    line: Color32::from_rgb(0x2E, 0x32, 0x38),
-    line_hi: Color32::from_rgb(0x46, 0x4C, 0x55),
-    tx: Color32::from_rgb(0xEE, 0xEB, 0xE4),
-    mut_: Color32::from_rgb(0xA3, 0xA0, 0x9A),
-    dim: Color32::from_rgb(0x6E, 0x6C, 0x68),
-    acc: Color32::from_rgb(0xF5, 0xB2, 0x3D),
-    acc_hi: Color32::from_rgb(0xFF, 0xD2, 0x7A),
-    sel: Color32::from_rgb(0x5C, 0x45, 0x1C),
-    ink: Color32::from_rgb(0x1C, 0x14, 0x06),
-    live: Color32::from_rgb(0xFF, 0x4B, 0x3E),
-    live_bg: Color32::from_rgb(0x3B, 0x24, 0x26),
-    live_line: Color32::from_rgb(0x82, 0x32, 0x2F),
-    live_tx: Color32::from_rgb(0xFF, 0x8F, 0x86),
-    ok: Color32::from_rgb(0x4F, 0xD6, 0x9C),
+    bg: Color32::from_rgb(0x0A, 0x0A, 0x10),
+    surface: Color32::from_rgb(0x12, 0x12, 0x1C),
+    surface_2: Color32::from_rgb(0x1A, 0x1A, 0x28),
+    surface_3: Color32::from_rgb(0x25, 0x25, 0x2E),
+    input: Color32::from_rgb(0x0E, 0x0E, 0x14),
+    screen_bg: Color32::from_rgb(0x06, 0x06, 0x0B),
+    border: Color32::from_rgb(0x2A, 0x2A, 0x3D),
+    text: Color32::from_rgb(0xF2, 0xF2, 0xF7),
+    muted: Color32::from_rgb(0x8A, 0x8A, 0xA3),
+    dim: Color32::from_rgb(0x5A, 0x5A, 0x72),
+    primary: Color32::from_rgb(0xC6, 0xFF, 0x1A),
+    primary_hi: Color32::from_rgb(0xD9, 0xFF, 0x5C),
+    selection: Color32::from_rgb(0x36, 0x46, 0x0F),
+    ink: Color32::from_rgb(0x0A, 0x0A, 0x10),
+    danger: Color32::from_rgb(0xFF, 0x2E, 0x88),
+    danger_bg: Color32::from_rgb(0x3A, 0x0F, 0x2A),
+    danger_line: Color32::from_rgb(0x9A, 0x1F, 0x58),
+    danger_tx: Color32::from_rgb(0xFF, 0x6A, 0x9D),
+    ok: Color32::from_rgb(0xC6, 0xFF, 0x1A),
     warn: Color32::from_rgb(0xFF, 0xB5, 0x47),
+    info: Color32::from_rgb(0x22, 0xE1, 0xFF),
     avatars: [
-        Color32::from_rgb(0xF5, 0xB2, 0x3D),
-        Color32::from_rgb(0x4F, 0xD6, 0x9C),
-        Color32::from_rgb(0x7F, 0xB4, 0xFF),
-        Color32::from_rgb(0xFF, 0x8A, 0x7A),
+        Color32::from_rgb(0xC6, 0xFF, 0x1A),
+        Color32::from_rgb(0x22, 0xE1, 0xFF),
+        Color32::from_rgb(0xFF, 0x6A, 0x9D),
+        Color32::from_rgb(0xFF, 0xB5, 0x47),
         Color32::from_rgb(0xC9, 0xA3, 0xFF),
-        Color32::from_rgb(0x5F, 0xD3, 0xD9),
+        Color32::from_rgb(0x62, 0xE5, 0xFF),
     ],
     #[cfg(target_os = "linux")]
     dark: true,
@@ -92,26 +96,26 @@ mod live {
     const fn words(p: &Palette) -> [u32; N] {
         [
             pack(p.bg),
-            pack(p.s1),
-            pack(p.s2),
-            pack(p.s3),
+            pack(p.surface),
+            pack(p.surface_2),
+            pack(p.surface_3),
             pack(p.input),
             pack(p.screen_bg),
-            pack(p.line),
-            pack(p.line_hi),
-            pack(p.tx),
-            pack(p.mut_),
+            pack(p.border),
+            pack(p.text),
+            pack(p.muted),
             pack(p.dim),
-            pack(p.acc),
-            pack(p.acc_hi),
-            pack(p.sel),
+            pack(p.primary),
+            pack(p.primary_hi),
+            pack(p.selection),
             pack(p.ink),
-            pack(p.live),
-            pack(p.live_bg),
-            pack(p.live_line),
-            pack(p.live_tx),
+            pack(p.danger),
+            pack(p.danger_bg),
+            pack(p.danger_line),
+            pack(p.danger_tx),
             pack(p.ok),
             pack(p.warn),
+            pack(p.info),
             pack(p.avatars[0]),
             pack(p.avatars[1]),
             pack(p.avatars[2]),
@@ -145,11 +149,11 @@ mod live {
 /// Palette accessors. Windows: `const fn`s over [`CLASSIC`] (inlined to the same literal
 /// colors as the former constants, zero runtime cost). Linux: relaxed atomic loads.
 macro_rules! accessors {
-    ($($name:ident = $idx:literal;)*) => {$(
+    ($($name:ident = $field:ident @ $idx:literal;)*) => {$(
         #[cfg(windows)]
         #[inline(always)]
         pub(super) const fn $name() -> Color32 {
-            CLASSIC.$name
+            CLASSIC.$field
         }
         #[cfg(target_os = "linux")]
         #[inline]
@@ -159,9 +163,41 @@ macro_rules! accessors {
     )*};
 }
 accessors! {
-    bg = 0; s1 = 1; s2 = 2; s3 = 3; input = 4; screen_bg = 5; line = 6; line_hi = 7; tx = 8;
-    mut_ = 9; dim = 10; acc = 11; acc_hi = 12; sel = 13; ink = 14; live = 15; live_bg = 16;
-    live_line = 17; live_tx = 18; ok = 19; warn = 20;
+    // Canonical §2 tokens (names avoid colliding with widget helpers under glob imports).
+    bg = bg @ 0;
+    surface = surface @ 1;
+    surface_2 = surface_2 @ 2;
+    border = border @ 6;
+    text = text @ 7;
+    muted_fg = muted @ 8;
+    accent = primary @ 10;
+    accent_hi = primary_hi @ 11;
+    selection = selection @ 12;
+    magenta = danger @ 14;
+    magenta_bg = danger_bg @ 15;
+    magenta_line = danger_line @ 16;
+    magenta_tx = danger_tx @ 17;
+    info = info @ 20;
+    // Compatibility accessors kept for the existing screens.
+    s1 = surface @ 1;
+    s2 = surface_2 @ 2;
+    s3 = surface_3 @ 3;
+    input = input @ 4;
+    screen_bg = screen_bg @ 5;
+    line = border @ 6;
+    line_hi = primary @ 10;
+    tx = text @ 7;
+    mut_ = muted @ 8;
+    dim = dim @ 9;
+    acc = primary @ 10;
+    acc_hi = primary_hi @ 11;
+    ink = ink @ 13;
+    live = danger @ 14;
+    live_bg = danger_bg @ 15;
+    live_line = danger_line @ 16;
+    live_tx = danger_tx @ 17;
+    ok = ok @ 18;
+    warn = warn @ 19;
 }
 
 /// The six avatar fill colors.
@@ -232,18 +268,18 @@ pub(super) fn gl(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Is `c` in the private-use area where the Segoe icon code points live?
-fn is_icon_pua(c: char) -> bool {
+pub(super) fn is_icon_pua(c: char) -> bool {
     ('\u{E000}'..='\u{F8FF}').contains(&c)
 }
 
 /// One Segoe code point -> its Linux stand-in (identity on Windows).
 #[cfg(windows)]
-fn icon_glyph(c: char) -> char {
+pub(super) fn icon_glyph(c: char) -> char {
     c
 }
 
 #[cfg(target_os = "linux")]
-fn icon_glyph(c: char) -> char {
+pub(super) fn icon_glyph(c: char) -> char {
     if HAS_NERD_FONT.load(std::sync::atomic::Ordering::Relaxed) {
         return match c {
             '\u{E93E}' => '\u{F09E}', // broadcast waves (nf-fa-rss)
@@ -409,16 +445,16 @@ fn icon_rgba(color: [u8; 3], dot: bool) -> Vec<u8> {
 
 pub(super) fn tray_icon(live: bool) -> tray_icon::Icon {
     let c = if live {
-        [0xFF, 0x4B, 0x3E]
+        [0xFF, 0x2E, 0x88]
     } else {
-        [0xA3, 0xA0, 0x9A]
+        [0x8A, 0x8A, 0xA3]
     };
     tray_icon::Icon::from_rgba(icon_rgba(c, live), 32, 32).expect("icon")
 }
 
 pub fn window_icon() -> egui::IconData {
     egui::IconData {
-        rgba: icon_rgba([0xF5, 0xB2, 0x3D], false),
+        rgba: icon_rgba([0xC6, 0xFF, 0x1A], false),
         width: 32,
         height: 32,
     }
@@ -438,7 +474,7 @@ fn system_fonts(f: &mut egui::FontDefinitions) -> (bool, bool) {
         }
         Err(_) => false,
     };
-    let mono = load("mono", "consola.ttf");
+    let mono = load("sysmono", "consola.ttf");
     let icon = load("icons", "SegoeIcons.ttf") || load("icons", "segmdl2.ttf");
     (mono, icon)
 }
@@ -493,7 +529,7 @@ fn system_fonts(f: &mut egui::FontDefinitions) -> (bool, bool) {
             if is_nerd {
                 mono_bytes_if_nerd = Some(data.clone());
             }
-            f.font_data.insert("mono".into(), data);
+            f.font_data.insert("sysmono".into(), data);
             mono_loaded = true;
             break;
         }
@@ -521,42 +557,40 @@ fn system_fonts(f: &mut egui::FontDefinitions) -> (bool, bool) {
     (mono_loaded, icon_loaded)
 }
 
-/// Archivo (bundled, OFL) for text, its SemiExpanded Bold for titles and numbers; Consolas and
-/// the Segoe icon font come from the Windows fonts folder. egui's fonts stay as fallbacks.
+/// Embedded OFL faces: Anybody ExtraBold (titles), Space Grotesk Regular (body) and JetBrains
+/// Mono Regular (labels/stats). Segoe/Consolas (Windows) or system mono + Nerd Font (Linux)
+/// stay as fallbacks and keep the existing per-OS icon strategy; egui fonts remain last resort.
 pub(super) fn fonts(ctx: &egui::Context) {
+    const BODY: &[u8] = include_bytes!("../../assets/fonts/SpaceGrotesk-Regular.ttf");
+    const DISPLAY: &[u8] = include_bytes!("../../assets/fonts/Anybody-ExtraBold.ttf");
+    const MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+
     let mut f = egui::FontDefinitions::default();
     for (key, bytes) in [
-        (
-            "ui",
-            &include_bytes!("../../assets/fonts/Archivo-Regular.ttf")[..],
-        ),
-        (
-            "sb",
-            &include_bytes!("../../assets/fonts/Archivo-SemiBold.ttf")[..],
-        ),
-        (
-            "disp",
-            &include_bytes!("../../assets/fonts/ArchivoSemiExpanded-Bold.ttf")[..],
-        ),
+        ("ui", BODY),
+        ("sb", BODY),
+        ("disp", DISPLAY),
+        ("mono", MONO),
     ] {
         f.font_data
             .insert(key.into(), Arc::new(egui::FontData::from_static(bytes)));
     }
-    let (mono, icon) = system_fonts(&mut f);
+    let (sys_mono, icon) = system_fonts(&mut f);
     let base = f.families[&FontFamily::Proportional].clone();
     f.families
         .get_mut(&FontFamily::Proportional)
         .unwrap()
         .insert(0, "ui".into());
-    if mono {
-        f.families
-            .get_mut(&FontFamily::Monospace)
-            .unwrap()
-            .insert(0, "mono".into());
+    if let Some(mon) = f.families.get_mut(&FontFamily::Monospace) {
+        mon.insert(0, "mono".into());
+        if sys_mono {
+            mon.insert(1, "sysmono".into());
+        }
     }
     for (name, first) in [("sb", "sb"), ("disp", "disp")] {
         let mut fam = base.clone();
         fam.insert(0, first.into());
+        fam.insert(1, "ui".into());
         f.families.insert(FontFamily::Name(name.into()), fam);
     }
     let mut ic = base.clone();
@@ -582,20 +616,31 @@ pub(super) fn icons() -> FontFamily {
     FontFamily::Name("icons".into())
 }
 
+/// Space Grotesk Regular body family (same face as `ui`, exposed for new widgets).
+pub(super) fn body() -> FontFamily {
+    FontFamily::Proportional
+}
+
+/// JetBrains Mono Regular for labels, stats, room links and HUD numbers.
+pub(super) fn mono() -> FontFamily {
+    FontFamily::Monospace
+}
+
 pub(super) fn semibold() -> FontFamily {
     FontFamily::Name("sb".into())
 }
 
-/// Titles, the clocks and the meter values.
+/// Titles, clocks and display headings: Anybody ExtraBold.
 pub(super) fn display() -> FontFamily {
     FontFamily::Name("disp".into())
 }
 
-/// Button text where Private Use Area chars (icons) use the icon font and the rest is semibold.
+/// Button/label text where Private Use Area chars (icons) use the icon font and the rest uses
+/// the HUD label face (JetBrains Mono Regular).
 pub(super) fn rich(text: &str, size: f32, color: Color32) -> egui::text::LayoutJob {
     let mut j = egui::text::LayoutJob::default();
     for c in text.chars() {
-        let family = if is_icon_pua(c) { icons() } else { semibold() };
+        let family = if is_icon_pua(c) { icons() } else { mono() };
         j.append(
             &icon_glyph(c).to_string(),
             0.0,
@@ -634,27 +679,27 @@ pub(super) fn icon(glyph: &str, size: f32, color: Color32) -> RichText {
 pub(super) fn style(ctx: &egui::Context) {
     let mut v = base_visuals();
     v.panel_fill = bg();
-    v.window_fill = s1();
-    v.window_stroke = Stroke::new(1.0, line());
+    v.window_fill = surface();
+    v.window_stroke = Stroke::new(BORDER_WIDTH, border());
     v.extreme_bg_color = input();
-    v.faint_bg_color = s2();
-    v.override_text_color = Some(tx());
-    v.selection.bg_fill = sel();
-    v.selection.stroke = Stroke::new(1.0, acc());
+    v.faint_bg_color = surface_2();
+    v.override_text_color = Some(text());
+    v.selection.bg_fill = selection();
+    v.selection.stroke = Stroke::new(BORDER_WIDTH, accent());
     v.slider_trailing_fill = true;
-    v.widgets.inactive.bg_fill = s2();
-    v.widgets.inactive.weak_bg_fill = s2();
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, line());
+    v.widgets.inactive.bg_fill = surface_2();
+    v.widgets.inactive.weak_bg_fill = surface_2();
+    v.widgets.inactive.bg_stroke = Stroke::new(BORDER_WIDTH, border());
     v.widgets.hovered.bg_fill = s3();
     v.widgets.hovered.weak_bg_fill = s3();
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, line_hi());
+    v.widgets.hovered.bg_stroke = Stroke::new(BORDER_WIDTH, line_hi());
     v.widgets.active.bg_fill = s3();
     v.widgets.active.weak_bg_fill = s3();
-    v.widgets.active.bg_stroke = Stroke::new(1.0, acc());
-    v.widgets.open.bg_fill = s2();
-    v.widgets.open.weak_bg_fill = s2();
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, line());
-    v.hyperlink_color = acc();
+    v.widgets.active.bg_stroke = Stroke::new(BORDER_WIDTH, accent());
+    v.widgets.open.bg_fill = surface_2();
+    v.widgets.open.weak_bg_fill = surface_2();
+    v.widgets.noninteractive.bg_stroke = Stroke::new(BORDER_WIDTH, border());
+    v.hyperlink_color = info();
     for w in [
         &mut v.widgets.inactive,
         &mut v.widgets.hovered,
@@ -662,10 +707,10 @@ pub(super) fn style(ctx: &egui::Context) {
         &mut v.widgets.open,
         &mut v.widgets.noninteractive,
     ] {
-        w.corner_radius = CornerRadius::same(4);
+        w.corner_radius = CornerRadius::same(CORNER_RADIUS);
     }
-    v.menu_corner_radius = CornerRadius::same(6);
-    v.window_corner_radius = CornerRadius::same(6);
+    v.menu_corner_radius = CornerRadius::same(CORNER_RADIUS);
+    v.window_corner_radius = CornerRadius::same(CORNER_RADIUS);
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.set_visuals_of(egui::Theme::Dark, v);
     ctx.style_mut_of(egui::Theme::Dark, |s| {
@@ -675,11 +720,11 @@ pub(super) fn style(ctx: &egui::Context) {
         s.spacing.interact_size.y = 34.0;
         s.spacing.slider_width = 140.0;
         s.text_styles = [
-            (Small, FontId::proportional(12.0)),
-            (Body, FontId::proportional(14.0)),
-            (Button, FontId::new(13.5, semibold())),
+            (Small, FontId::new(12.0, body())),
+            (Body, FontId::new(14.0, body())),
+            (Button, FontId::new(13.0, mono())),
             (Heading, FontId::new(26.0, display())),
-            (Monospace, FontId::monospace(13.0)),
+            (Monospace, FontId::new(13.0, mono())),
         ]
         .into();
     });

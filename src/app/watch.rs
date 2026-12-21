@@ -10,20 +10,284 @@ use std::time::{Duration, Instant};
 
 use super::theme::*;
 use super::widgets::*;
-use super::{App, Stream, Tab};
+use super::{App, Intencao, Stream};
 use crate::conexao::{Diagnostic, State as ConnectionState};
-use crate::viewer::{ConnectionStatus, OriginTarget, Phase, TrackKind, Watch};
+use crate::stats::ModoLeveStep;
+use crate::viewer::{
+    ConnectionProgress, ConnectionStatus, Link, OriginTarget, Phase, TrackKind, Watch,
+};
 
 /// Canonical `instscreen://sala/<room>#t=<token>` form of a pasted
 /// Internet link (the link discovered-origin watches reconnect
 /// through); `None` for LAN links and unparseable input.
 fn canonical_room_link(link: &str) -> Option<String> {
     match crate::viewer::parse_link(link) {
-        Ok(crate::viewer::Link::Internet { room, token }) => {
-            Some(format!("instscreen://sala/{room}#t={token}"))
-        }
+        Ok(Link::Internet { room, token }) => Some(format!("instscreen://sala/{room}#t={token}")),
         _ => None,
     }
+}
+
+/// Overlay/chrome idle timeout on the watching screen (2.3): after 3 s without
+/// pointer/keyboard activity the chip and transport controls disappear.
+const OVERLAY_IDLE: Duration = Duration::from_secs(3);
+
+fn overlay_visible(elapsed: Duration) -> bool {
+    elapsed < OVERLAY_IDLE
+}
+
+fn canonical_room_id(link: &str) -> String {
+    match crate::viewer::parse_link(link) {
+        Ok(Link::Internet { room, .. }) => room,
+        Ok(Link::Lan { .. }) => "LAN".to_string(),
+        Err(_) => "—".to_string(),
+    }
+}
+
+fn format_last_live(now: u64, last: Option<u64>) -> String {
+    let Some(last) = last else {
+        return "—".to_string();
+    };
+    let age = now.saturating_sub(last);
+    if age < 60 {
+        "AGORA".to_string()
+    } else if age < 3600 {
+        format!("HÁ {} MIN", age / 60)
+    } else if age < 86_400 {
+        format!("HÁ {} H", age / 3600)
+    } else {
+        format!("HÁ {} DIAS", age / 86_400)
+    }
+}
+
+fn waiting_status_line(now: u64, last: Option<u64>) -> String {
+    format!(
+        "VERIFICANDO SALA · ÚLTIMA VEZ AO VIVO: {}",
+        format_last_live(now, last)
+    )
+}
+
+/// Start instant of the most recent proven Live episode in the room. Online
+/// presence is discovery only and never proves that anyone was transmitting.
+fn last_live_from_origins(origins: &[crate::relay::DiscoveredOrigin], now: u64) -> Option<u64> {
+    origins
+        .iter()
+        .filter(|o| o.live && o.expires_at >= now)
+        .filter_map(|o| o.expires_at.checked_sub(crate::relay::PRESENCE_TTL_SECS))
+        .max()
+}
+
+/// Checklist step state derived from real connection events only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepState {
+    Waiting,
+    Active,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConnectChecklist {
+    percent: u8,
+    signaling: StepState,
+    secure: StepState,
+    video: StepState,
+}
+
+fn connection_checklist(progress: ConnectionProgress) -> ConnectChecklist {
+    if progress.first_frame {
+        ConnectChecklist {
+            percent: 100,
+            signaling: StepState::Done,
+            secure: StepState::Done,
+            video: StepState::Done,
+        }
+    } else if progress.dtls {
+        ConnectChecklist {
+            percent: 70,
+            signaling: StepState::Done,
+            secure: StepState::Done,
+            video: StepState::Active,
+        }
+    } else if progress.signaling {
+        ConnectChecklist {
+            percent: 35,
+            signaling: StepState::Done,
+            secure: StepState::Active,
+            video: StepState::Waiting,
+        }
+    } else {
+        ConnectChecklist {
+            percent: 0,
+            signaling: StepState::Active,
+            secure: StepState::Waiting,
+            video: StepState::Waiting,
+        }
+    }
+}
+
+/// A transient loss keeps the last decoded picture on screen under the
+/// RECONECTANDO overlay instead of dropping back to a black connecting page.
+fn keeps_last_frame(phase: &Phase, frame_w: u32) -> bool {
+    matches!(phase, Phase::Connecting(_)) && frame_w > 0
+}
+
+fn error_code_text(status: &ConnectionStatus) -> Option<String> {
+    let diag = status.diagnostic.as_ref()?;
+    let attempts = if diag.attempt == 1 {
+        "1 TENTATIVA".to_string()
+    } else {
+        format!("{} TENTATIVAS", diag.attempt)
+    };
+    Some(format!("CÓDIGO: {} · {}", diag.code.as_str(), attempts))
+}
+
+fn failure_can_retry(status: &ConnectionStatus) -> bool {
+    matches!(status.state, ConnectionState::Retrying(_))
+}
+
+/// Chamfered mono chip used for room, live and HUD labels.
+fn chip(
+    ui: &mut egui::Ui,
+    parts: &[(&str, FontId, Color32)],
+    fill: Color32,
+    border: Color32,
+) -> egui::Response {
+    let galleys: Vec<(Arc<egui::Galley>, Color32)> = {
+        let p = ui.painter();
+        parts
+            .iter()
+            .map(|(text, font, color)| {
+                (
+                    p.layout_no_wrap((*text).to_string(), font.clone(), *color),
+                    *color,
+                )
+            })
+            .collect()
+    };
+    let gap = 6.0;
+    let text_w: f32 = galleys.iter().map(|(g, _)| g.size().x).sum::<f32>()
+        + gap * galleys.len().saturating_sub(1) as f32;
+    let text_h = galleys
+        .iter()
+        .map(|(g, _)| g.size().y)
+        .fold(0.0f32, f32::max);
+    let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 20.0, text_h + 14.0), Sense::hover());
+    ChamferFrame::new(fill)
+        .stroke(Stroke::new(1.0, border))
+        .cut(6.0)
+        .paint(ui, rect);
+    let p = ui.painter();
+    let mut x = rect.left() + 10.0;
+    for (g, color) in galleys {
+        let y = rect.center().y - g.size().y * 0.5;
+        let w = g.size().x;
+        p.galley(pos2(x, y), g, color);
+        x += w + gap;
+    }
+    let info = parts
+        .iter()
+        .map(|(text, _, _)| *text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, info.clone()));
+    resp
+}
+
+fn room_chip(ui: &mut egui::Ui, room: &str) {
+    let _ = chip(
+        ui,
+        &[
+            ("SALA:", FontId::new(11.0, mono()), mut_()),
+            (room, FontId::new(11.0, mono()), tx()),
+        ],
+        surface_2(),
+        line(),
+    );
+}
+
+fn live_chip(ui: &mut egui::Ui, name: &str) {
+    let _ = chip(
+        ui,
+        &[
+            ("●", FontId::new(11.0, mono()), live()),
+            ("AO VIVO", FontId::new(11.0, mono()), live()),
+            ("·", FontId::new(11.0, mono()), dim()),
+            (name, FontId::new(11.0, mono()), tx()),
+        ],
+        Color32::from_rgba_unmultiplied(0x12, 0x0A, 0x12, 220),
+        live_line(),
+    );
+}
+
+fn hud_chip(ui: &mut egui::Ui, text: &str) {
+    let _ = chip(
+        ui,
+        &[(text, FontId::new(11.0, mono()), tx())],
+        Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 190),
+        line(),
+    );
+}
+
+fn draw_radar(ui: &egui::Ui, rect: Rect) {
+    let p = ui.painter();
+    let c = rect.center();
+    let r = rect.width() * 0.5;
+    p.circle_filled(c, r, Color32::from_black_alpha(80));
+    p.circle_stroke(c, r, Stroke::new(1.0, line()));
+    for k in [0.33, 0.66] {
+        p.circle_stroke(c, r * k, Stroke::new(1.0, line().gamma_multiply(0.65)));
+    }
+    p.line_segment(
+        [pos2(c.x - r, c.y), pos2(c.x + r, c.y)],
+        Stroke::new(1.0, line().gamma_multiply(0.5)),
+    );
+    p.line_segment(
+        [pos2(c.x, c.y - r), pos2(c.x, c.y + r)],
+        Stroke::new(1.0, line().gamma_multiply(0.5)),
+    );
+    let t = ui.input(|i| i.time) as f32;
+    let a = t * 1.6;
+    let dir = vec2(a.cos(), a.sin());
+    p.line_segment([c, c + dir * r * 0.92], Stroke::new(2.0, info()));
+    p.circle_filled(c, 4.0, info());
+    let pulse = (t * 0.6).fract();
+    let alpha = ((1.0 - pulse) * 170.0) as u8;
+    p.circle_stroke(
+        c,
+        r * (0.25 + 0.7 * pulse),
+        Stroke::new(
+            1.2,
+            Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, alpha),
+        ),
+    );
+    ui.ctx().request_repaint_after(Duration::from_millis(50));
+}
+
+fn checklist_row(ui: &mut egui::Ui, text: &str, state: StepState) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (marker, color) = match state {
+            StepState::Done => ("✓", acc()),
+            StepState::Active => ("▸", info()),
+            StepState::Waiting => ("·", dim()),
+        };
+        ui.label(
+            RichText::new(marker)
+                .font(FontId::new(13.0, mono()))
+                .color(color),
+        );
+        let label = match state {
+            StepState::Done => RichText::new(text)
+                .font(FontId::new(12.0, mono()))
+                .color(tx()),
+            StepState::Active => RichText::new(text)
+                .font(FontId::new(12.0, mono()))
+                .color(info()),
+            StepState::Waiting => RichText::new(text)
+                .font(FontId::new(12.0, mono()))
+                .color(dim()),
+        };
+        ui.label(label);
+    });
 }
 
 /// UI copy for a connecting cell that either has a pending retry or is
@@ -449,6 +713,145 @@ fn pip_rect_over(main: Rect) -> Rect {
     )
 }
 
+/// PiP + "VOLTAR PARA A TELA" button rects for an enlarged webcam
+/// (2.5): the PiP sits directly above the return button so both stay
+/// clear of the transport bar.
+fn focus_pip_return_rects(main: Rect) -> (Rect, Rect) {
+    let pip_w = (main.width() * 0.22).clamp(180.0, 288.0);
+    let pip_h = pip_w * 9.0 / 16.0;
+    let right = main.right() - 12.0;
+    let bottom = main.bottom() - 72.0;
+    let btn_h = 36.0;
+    let btn_w = pip_w.max(200.0);
+    let btn = Rect::from_min_size(pos2(right - btn_w, bottom - btn_h), vec2(btn_w, btn_h));
+    let pip = Rect::from_min_size(
+        pos2(right - pip_w, btn.top() - 8.0 - pip_h),
+        vec2(pip_w, pip_h),
+    );
+    (pip, btn)
+}
+
+fn quality_res_label(st: &crate::viewer::WatchStats) -> String {
+    if st.w == 0 || st.h == 0 {
+        "—".to_string()
+    } else {
+        format!("{}P{:.0}", st.h, st.fps.max(0.0))
+    }
+}
+
+fn effective_layer_label(layer: Option<crate::media::encoder::Layer>) -> &'static str {
+    use crate::media::encoder::Layer;
+    match layer {
+        Some(Layer::High) => "CAMADA ALTA",
+        Some(Layer::Low) => "CAMADA BAIXA",
+        None => "CAMADA —",
+    }
+}
+
+fn format_kbps(kbps: u32) -> String {
+    if kbps == 0 {
+        "—".to_string()
+    } else {
+        format!("{:.1} Mbps", kbps as f32 / 1000.0)
+    }
+}
+
+fn paint_focus_hint(ui: &egui::Ui, main: Rect) {
+    ui.painter().text(
+        pos2(main.left() + 16.0, main.bottom() - 74.0),
+        Align2::LEFT_BOTTOM,
+        "CLIQUE NUMA MINIATURA PARA TROCAR O FOCO",
+        FontId::new(10.5, mono()),
+        mut_(),
+    );
+}
+
+/// True only when the focused track is the screen and the decoded AU was
+/// actually delivered/proven in the low layer (height <= 360 and cadence
+/// <= 30 fps). Resolution/FPS alone cannot prove the switch: an overloaded
+/// PC can decode a 360p high layer at 27 fps. Prior high-layer stats cannot
+/// confirm 3.2: while the low keyframe has not arrived the stats still
+/// describe the old layer.
+fn focused_screen_reduction_confirmed(
+    kind: TrackKind,
+    st: &crate::viewer::WatchStats,
+    delivered_layer: Option<crate::media::encoder::Layer>,
+) -> bool {
+    use crate::media::encoder::Layer;
+    kind == TrackKind::Screen
+        && delivered_layer == Some(Layer::Low)
+        && st.w > 0
+        && st.h > 0
+        && st.h <= 360
+        && st.fps > 0.0
+        && st.fps <= 30.0
+}
+
+/// 3.2 Modo Leve card: shown only on the last budget rung, when the
+/// focused screen itself is confirmed decoded at the reduced layer. The
+/// action lifts the automatic restriction immediately and suspends it until
+/// the user leaves the watch screen.
+fn modo_leve_card(ui: &mut egui::Ui, full: Rect, actions: &mut Vec<StreamAction>) {
+    let card_w = (full.width() - 32.0).clamp(280.0, 460.0);
+    let card = Rect::from_min_size(
+        pos2(full.center().x - card_w * 0.5, full.top() + 16.0),
+        vec2(card_w, 136.0),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(card)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            let _ = ChamferFrame::new(Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 244))
+                .stroke(Stroke::new(1.0, info()))
+                .cut(10.0)
+                .margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(rich("MODO LEVE ATIVADO", 12.0, info()));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Seu PC estava sofrendo, então caímos para 360p30 para não travar.",
+                            )
+                            .size(13.5)
+                            .color(tx()),
+                        )
+                        .wrap(),
+                    );
+                    if chamfer_button(ui, "VOLTAR PARA 1080p60", ChamferButtonTone::Primary, 32.0)
+                        .clicked()
+                    {
+                        actions.push(StreamAction::ManualOverride1080);
+                    }
+                });
+        },
+    );
+}
+
+fn focus_return_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    actions: &mut Vec<StreamAction>,
+    origin: usize,
+) {
+    let clicked = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+            |ui| {
+                ui.add_space(1.0);
+                chamfer_button(ui, "VOLTAR PARA A TELA", ChamferButtonTone::Primary, 34.0).clicked()
+            },
+        )
+        .inner;
+    if clicked {
+        actions.push(StreamAction::FocusTrack(origin, TrackKind::Screen));
+    }
+}
+
 /// Whether entering webcam-only focus (`cur_pair` just became
 /// the focused pair, `prev_pair` was focused before it) mutes the
 /// other origins by default: exactly the entry edge — re-clicking
@@ -467,12 +870,61 @@ fn webcam_only_mutes_others(
     cur_pair.1 == TrackKind::Webcam && screen_absent && prev_pair != Some(cur_pair)
 }
 
+/// Webcam strip presentation on 2.3, derived from real reception state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebcamStripPlan {
+    /// No webcam track in this reception.
+    None,
+    /// Screen + webcam: webcam thumbnail inset over the main screen.
+    Inset,
+    /// Webcam-only: webcam fills the player, with CAM chrome.
+    Fullscreen,
+}
+
+fn webcam_strip_plan(screen_absent: bool, webcam_present: bool) -> WebcamStripPlan {
+    if !webcam_present {
+        WebcamStripPlan::None
+    } else if screen_absent {
+        WebcamStripPlan::Fullscreen
+    } else {
+        WebcamStripPlan::Inset
+    }
+}
+
+/// Extra CAM chrome is part of the overlay and follows its 3 s idle rule.
+fn webcam_strip_chrome_visible(show_ui: bool, hovered: bool) -> bool {
+    show_ui || hovered
+}
+
+/// Neon Arena CAM seal for a transmitted webcam track.
+fn cam_chip(ui: &mut egui::Ui) {
+    egui::Frame::new()
+        .fill(info())
+        .corner_radius(3)
+        .inner_margin(Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.label(rich("CAM", 11.0, Color32::from_rgb(0x0A, 0x0A, 0x10)));
+        });
+}
+
+/// Compact CAM tag for a webcam strip thumbnail.
+fn strip_cam_tag(ui: &mut egui::Ui, rect: Rect) {
+    let ink = Color32::from_rgb(0x0A, 0x0A, 0x10);
+    let g = ui
+        .painter()
+        .layout_no_wrap("CAM".into(), FontId::new(9.5, mono()), ink);
+    let tag = Rect::from_min_size(rect.min + vec2(6.0, 6.0), g.size() + vec2(10.0, 4.0));
+    ui.painter().rect_filled(tag, 3, info());
+    ui.painter().galley(tag.min + vec2(5.0, 2.0), g, ink);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CellMode {
     Single,
     Grid,
     FocusMain,
     Strip,
+    Pip,
 }
 
 /// Interaction id of one cell (R1): the origin's link PLUS the
@@ -520,6 +972,7 @@ enum StreamAction {
     UnmuteAll,
     Reconnect(usize),
     ManualRetry(usize),
+    ManualOverride1080,
     Close(usize),
 }
 
@@ -530,6 +983,371 @@ impl App {
         } else {
             (volume * self.cfg.stream_volume).clamp(0.0, 1.0)
         }
+    }
+
+    /// Transmitters currently occupying the room: local sessions plus
+    /// live discovered origins plus open watches. Used only to gate the
+    /// "TRANSMITIR TAMBÉM" entry against the same 4-slot room limit that
+    /// the transmission admission enforces.
+    fn room_transmitter_count(&self) -> usize {
+        let now = crate::platform::clock::now_secs();
+        let discovered = self
+            .discovery
+            .as_ref()
+            .map(|d| d.registry.lock().unwrap().live_origins(now).len())
+            .unwrap_or(0);
+        let watched = self
+            .watches
+            .iter()
+            .filter(|s| !matches!(s.watch.phase(), Phase::Ended { .. }))
+            .count();
+        self.sessions.len().max(discovered).max(watched)
+    }
+
+    /// 2.6 "SOM E QUALIDADE" floating HUD panel: per-origin volume/mute
+    /// controls (feeding the same StreamAction gains as the mix) and the
+    /// real quality data read from each track's WatchStats / effective
+    /// layer / focus tracker.
+    fn sound_quality_panel(
+        &self,
+        ui: &mut egui::Ui,
+        full: Rect,
+        actions: &mut Vec<StreamAction>,
+        close: &mut bool,
+    ) {
+        let bar_top = full.bottom() - 60.0;
+        let w = (full.width() * 0.34).clamp(320.0, 400.0);
+        let rect = Rect::from_min_size(
+            pos2(full.right() - w - 12.0, full.top() + 12.0),
+            vec2(w, (bar_top - full.top() - 24.0).max(220.0)),
+        );
+        let count = self.watches.len();
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                let _ = ChamferFrame::new(Color32::from_rgba_unmultiplied(0x12, 0x12, 0x1C, 246))
+                    .stroke(Stroke::new(1.0, line()))
+                    .cut(10.0)
+                    .margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.horizontal(|ui| {
+                            ui.label(dt("SOM E QUALIDADE", 18.0).color(tx()));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(rich("×", 18.0, mut_()))
+                                                .frame(false)
+                                                .min_size(vec2(28.0, 28.0)),
+                                        )
+                                        .on_hover_text("Fechar painel")
+                                        .clicked()
+                                    {
+                                        *close = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(muted("VOLUME POR STREAMER", 11.0));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(muted(format!("{count} CANAIS"), 11.0).color(info()));
+                                },
+                            );
+                        });
+                        for (i, s) in self.watches.iter().enumerate() {
+                            let is_focus = i == self.focus;
+                            egui::Frame::new()
+                                .fill(s2())
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if is_focus {
+                                        acc().gamma_multiply(0.65)
+                                    } else {
+                                        line()
+                                    },
+                                ))
+                                .corner_radius(4)
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            dt(self.stream_label(&s.link, i).to_uppercase(), 13.0)
+                                                .color(if s.muted { mut_() } else { tx() }),
+                                        );
+                                        if is_focus {
+                                            ui.label(
+                                                muted(
+                                                    if s.muted {
+                                                        "EM FOCO · MUDO"
+                                                    } else {
+                                                        "EM FOCO · TOCANDO"
+                                                    },
+                                                    9.5,
+                                                )
+                                                .color(if s.muted { mut_() } else { acc() }),
+                                            );
+                                        } else if s.muted {
+                                            ui.label(muted("MUDO", 9.5));
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let text = if s.muted {
+                                                    "0% · MUDO".to_string()
+                                                } else {
+                                                    format!("{:.0}%", s.volume * 100.0)
+                                                };
+                                                ui.label(muted(text, 11.0).color(if s.muted {
+                                                    mut_()
+                                                } else if is_focus {
+                                                    acc()
+                                                } else {
+                                                    tx()
+                                                }));
+                                            },
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let glyph = if s.muted { "\u{E74F}" } else { "\u{E767}" };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(icon(
+                                                    glyph,
+                                                    15.0,
+                                                    if s.muted { live_tx() } else { mut_() },
+                                                ))
+                                                .frame(false)
+                                                .min_size(vec2(24.0, 24.0)),
+                                            )
+                                            .on_hover_text(if s.muted {
+                                                "Ativar som"
+                                            } else {
+                                                "Mutar"
+                                            })
+                                            .clicked()
+                                        {
+                                            actions.push(StreamAction::ToggleMute(i));
+                                        }
+                                        let mut v = if s.muted { 0.0 } else { s.volume * 100.0 };
+                                        ui.spacing_mut().slider_width =
+                                            (ui.available_width() - 12.0).max(80.0);
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut v, 0.0..=100.0)
+                                                    .show_value(false),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Volume de {}",
+                                                self.stream_label(&s.link, i)
+                                            ))
+                                            .changed()
+                                        {
+                                            actions.push(StreamAction::SetVolume(i, v / 100.0));
+                                        }
+                                    });
+                                });
+                        }
+
+                        ui.separator();
+                        ui.label(muted("QUALIDADE", 11.0));
+                        let focus_i = self.focus.min(count.saturating_sub(1));
+                        let focus_watch = self.watches.get(focus_i);
+                        let focus_kind = focus_watch
+                            .map(|s| s.focus_kind)
+                            .unwrap_or(TrackKind::Screen);
+                        let focus_st = focus_watch
+                            .map(|s| s.watch.track(focus_kind).stats.lock().unwrap().clone())
+                            .unwrap_or_default();
+                        let agg = focus_watch
+                            .map(|s| s.watch.stats.lock().unwrap().clone())
+                            .unwrap_or_default();
+                        let focus_quality = format!(
+                            "{} · {}",
+                            quality_res_label(&focus_st),
+                            effective_layer_label(
+                                focus_watch.and_then(|s| s.watch.effective_layer(focus_kind))
+                            )
+                        );
+                        let miniatura_label = self
+                            .watches
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != focus_i)
+                            .find_map(|(_, s)| {
+                                let st = s
+                                    .watch
+                                    .track(TrackKind::Screen)
+                                    .stats
+                                    .lock()
+                                    .unwrap()
+                                    .clone();
+                                (st.w > 0).then(|| quality_res_label(&st))
+                            })
+                            .unwrap_or_else(|| "—".to_string());
+                        let webcam_label = self
+                            .watches
+                            .iter()
+                            .find_map(|s| {
+                                if !s.watch.track_present(TrackKind::Webcam) {
+                                    return None;
+                                }
+                                let st = s
+                                    .watch
+                                    .track(TrackKind::Webcam)
+                                    .stats
+                                    .lock()
+                                    .unwrap()
+                                    .clone();
+                                (st.w > 0).then(|| quality_res_label(&st))
+                            })
+                            .unwrap_or_else(|| "—".to_string());
+                        let rtt = agg
+                            .rtt_ms
+                            .map(|r| format!("{r} ms"))
+                            .unwrap_or_else(|| "— ms".to_string());
+                        let bitrate = format_kbps(focus_st.kbps);
+                        let dec = if focus_st.decoder_backend.is_empty() {
+                            "—".to_string()
+                        } else {
+                            format!(
+                                "{} · {}",
+                                focus_st.decoder_backend.to_uppercase(),
+                                if focus_st.decoder_accelerated {
+                                    "GPU"
+                                } else {
+                                    "CPU"
+                                }
+                            )
+                        };
+                        egui::Frame::new()
+                            .fill(s2())
+                            .stroke(Stroke::new(1.0, line()))
+                            .corner_radius(4)
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                let row =
+                                    |ui: &mut egui::Ui,
+                                     label: &str,
+                                     value: &str,
+                                     color: Color32| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(muted(label, 10.0));
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(dt(value, 11.0).color(color));
+                                                },
+                                            );
+                                        });
+                                    };
+                                row(ui, "TELA EM FOCO", &focus_quality, tx());
+                                row(ui, "MINIATURAS", &miniatura_label, mut_());
+                                row(ui, "WEBCAMS", &webcam_label, mut_());
+                                row(ui, "BITRATE", &bitrate, mut_());
+                                row(ui, "LATÊNCIA", &rtt, mut_());
+                                row(
+                                    ui,
+                                    "DECODIFICAÇÃO",
+                                    &dec,
+                                    if focus_st.decoder_accelerated {
+                                        acc()
+                                    } else {
+                                        mut_()
+                                    },
+                                );
+                                let step = self.decode_budget.modo_leve_step();
+                                let budget_label = if step != ModoLeveStep::Normal {
+                                    match step {
+                                        ModoLeveStep::Thumbnails360
+                                            if miniatura_label == "—"
+                                                || miniatura_label.is_empty() =>
+                                        {
+                                            "miniaturas em qualidade reduzida".to_uppercase()
+                                        }
+                                        ModoLeveStep::Thumbnails360 => {
+                                            format!("miniaturas em {miniatura_label}")
+                                                .to_uppercase()
+                                        }
+                                        other => other.label().to_uppercase(),
+                                    }
+                                } else {
+                                    agg.decode_budget_level.to_uppercase()
+                                };
+                                if !budget_label.is_empty() {
+                                    row(ui, "ORÇAMENTO", &budget_label, warn());
+                                }
+                            });
+                        let step = self.decode_budget.modo_leve_step();
+                        if matches!(
+                            step,
+                            ModoLeveStep::Thumbnails360
+                                | ModoLeveStep::ThumbnailsWebcamsPaused
+                        ) {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 235))
+                                .stroke(Stroke::new(1.0, info()))
+                                .corner_radius(4)
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    let mut notice = egui::text::LayoutJob::default();
+                                    notice.append(
+                                        "PC NO LIMITE",
+                                        0.0,
+                                        egui::text::TextFormat {
+                                            font_id: FontId::new(10.5, mono()),
+                                            color: warn(),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    notice.append(
+                                        " — MINIATURAS EM QUALIDADE MENOR PARA MANTER O FOCO EM 1080P60",
+                                        0.0,
+                                        egui::text::TextFormat {
+                                            font_id: FontId::new(11.0, semibold()),
+                                            color: tx(),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    ui.add(egui::Label::new(notice).wrap());
+                                    let detail = match step {
+                                        ModoLeveStep::Thumbnails360
+                                            if miniatura_label == "—"
+                                                || miniatura_label.is_empty() =>
+                                        {
+                                            "MINIATURAS DE TELA EM QUALIDADE REDUZIDA".to_string()
+                                        }
+                                        ModoLeveStep::Thumbnails360 => {
+                                            format!("MINIATURAS DE TELA EM {miniatura_label}")
+                                        }
+                                        _ => "WEBCAMS DAS MINIATURAS PAUSADAS".to_string(),
+                                    };
+                                    ui.label(muted(detail.as_str(), 10.0).color(info()));
+                                });
+                        }
+                    });
+            },
+        );
+    }
+
+    fn persist_config(&self) {
+        #[cfg(not(test))]
+        self.cfg.save();
     }
 
     pub(super) fn sync_watch_volumes(&self) {
@@ -564,6 +1382,14 @@ impl App {
         }
     }
 
+    /// Visible name of who transmits: own share label when watching ourselves,
+    /// otherwise the generic owner label (presence carries no display name).
+    fn owner_display(&self, link: &str) -> String {
+        self.stream_name(link)
+            .map(|n| n.to_uppercase())
+            .unwrap_or_else(|| "QUEM TRANSMITE".to_string())
+    }
+
     /// Opens a link delivered by OS activation or local IPC in the existing
     /// Watch flow. Keeps the configured viewer name flow: with a name it starts
     /// watching right away, without one it prefills the link field and waits.
@@ -578,7 +1404,7 @@ impl App {
                 return false;
             }
         };
-        self.tab = Tab::Watch;
+        self.nav = Intencao::Assistir;
         let has_name = !self.cfg.viewer_name.trim().is_empty();
         if !has_name && !self.watches.is_empty() {
             // Reuse the existing "Mais uma tela" flow when a watch is
@@ -596,6 +1422,7 @@ impl App {
     }
 
     pub(super) fn start_watch(&mut self, ctx: &egui::Context) -> bool {
+        self.decode_budget.enable_modo_leve_ladder();
         let link = self.watch_link.trim().to_string();
         let room_link = canonical_room_link(&link);
         let existing = self.watches.iter().position(|s| {
@@ -616,8 +1443,21 @@ impl App {
             self.error = None;
             return true;
         }
+        // Internet invite: 2.1 opens directly and waits for the live presence
+        // event. No signaling attempt starts while the room is offline;
+        // `watch_aguardando` runs discovery and `sync_discovered` opens the
+        // watch (2.2) once an origin announces Live. LAN has no presence and
+        // still connects directly.
+        if let Some(room_link) = room_link {
+            self.reset_reception_for_new_room(ctx, &room_link);
+            self.ensure_discovery(Some(room_link));
+            self.adding = false;
+            self.add_error = None;
+            self.error = None;
+            return true;
+        }
         let name = self.viewer_display_name();
-        self.cfg.save();
+        self.persist_config();
         let c = ctx.clone();
         let initial_vol = self.effective_stream_vol(1.0, false);
         match Watch::start_with_budget(
@@ -664,21 +1504,40 @@ impl App {
         }
     }
 
-    /// Starts room presence discovery once (2.2) for the room of a
-    /// pasted Internet link: live origins found there open as
-    /// watches by `sync_discovered`. A LAN link has no room to
-    /// discover, and a second link keeps the first discovery (the
-    /// room the user is watching).
+    /// Drops the previous room's reception when a new Internet invite names a
+    /// different room: old watches close and their retained Live presence can
+    /// never be offered for the new invite.
+    fn reset_reception_for_new_room(&mut self, ctx: &egui::Context, link: &str) {
+        let stale_watch = self.watches.iter().any(|s| {
+            s.room_link != link && canonical_room_link(&s.room_link).as_deref() != Some(link)
+        });
+        let stale_discovery = self
+            .discovery_link
+            .as_deref()
+            .is_some_and(|old| old != link);
+        if stale_watch || stale_discovery {
+            self.stop_all_watches(ctx);
+        }
+    }
+
+    /// Makes sure room presence discovery (2.2) is running for the Internet
+    /// link's room: live origins found there open as watches by
+    /// `sync_discovered`. A different invite replaces the discovery instead of
+    /// being ignored; a LAN link has no room to discover.
     fn ensure_discovery(&mut self, room_link: Option<String>) {
-        if self.discovery.is_some() {
+        let Some(link) = room_link else { return };
+        if self.discovery.is_some() && self.discovery_link.as_deref() == Some(link.as_str()) {
             return;
         }
-        let Some(link) = room_link else { return };
         let Some(crate::viewer::Link::Internet { token, .. }) =
             crate::viewer::parse_link(&link).ok()
         else {
             return;
         };
+        if let Some(disc) = self.discovery.take() {
+            disc.stop();
+        }
+        self.discovery_link = None;
         self.discovery = Some(crate::relay::OriginDiscovery::start(
             &self.cfg.brokers,
             &token,
@@ -695,6 +1554,7 @@ impl App {
     /// grants no media: each watch is a direct offer the origin
     /// may still refuse.
     fn sync_discovered(&mut self, ctx: &egui::Context) {
+        self.decode_budget.enable_modo_leve_ladder();
         let Some(disc) = &self.discovery else { return };
         ctx.request_repaint_after(Duration::from_secs(2));
         let now = crate::platform::clock::now_secs();
@@ -772,6 +1632,7 @@ impl App {
 
     /// Reconnects stream `i` in place, keeping its grid position and per-stream audio settings.
     fn reconnect_stream(&mut self, ctx: &egui::Context, i: usize) {
+        self.decode_budget.enable_modo_leve_ladder();
         let Some((link, target, vol, muted)) = self
             .watches
             .get(i)
@@ -876,6 +1737,7 @@ impl App {
         let Some(_) = self.watches.get(self.focus) else {
             return;
         };
+        self.decode_budget.enable_modo_leve_ladder();
         // R1: correct an emphasized-but-absent screen to the webcam
         // BEFORE planning the asks, on every sync path (initial
         // focus, inherited emphasis on reconnect, focus moving by
@@ -1026,6 +1888,7 @@ impl App {
         if self.watches.is_empty() {
             self.adding = false;
             self.add_error = None;
+            self.decode_budget.clear_manual_override();
             if self.fullscreen {
                 self.fullscreen = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -1043,8 +1906,18 @@ impl App {
         }
     }
 
+    /// Leaves the reception entirely (SAIR/CANCELAR): closes every watch,
+    /// stops room discovery, clears the prefilled link and returns home.
+    pub(super) fn leave_watching(&mut self, ctx: &egui::Context) {
+        self.stop_all_watches(ctx);
+        self.watch_link.clear();
+        self.watch_link.shrink_to_fit();
+        self.nav = Intencao::Inicio;
+    }
+
     /// Leaves EVERY watched stream (used when hiding to tray, quitting, or "Parar todas").
     pub(super) fn stop_all_watches(&mut self, ctx: &egui::Context) {
+        self.decode_budget.clear_manual_override();
         if let Some(disc) = self.discovery.take() {
             disc.stop();
         }
@@ -1087,6 +1960,371 @@ impl App {
     pub(super) fn stream_label(&self, link: &str, idx: usize) -> String {
         self.stream_name(link)
             .unwrap_or_else(|| format!("Tela {}", idx + 1))
+    }
+
+    /// 2.1 AGUARDANDO: direct invite opened while nobody is live. Presence
+    /// discovery runs here; a live event opens the watch and moves to 2.2.
+    pub(super) fn watch_aguardando(&mut self, ui: &mut egui::Ui) {
+        let Some(link) = canonical_room_link(&self.watch_link).or_else(|| {
+            self.focused()
+                .and_then(|s| canonical_room_link(&s.room_link))
+        }) else {
+            // No Internet invite yet: keep the link entry form fallback.
+            self.watch_page(ui);
+            return;
+        };
+        self.reset_reception_for_new_room(ui.ctx(), &link);
+        self.ensure_discovery(Some(link.clone()));
+        let before = self.watches.len();
+        self.sync_discovered(ui.ctx());
+        self.reconcile_webcam_only_focus();
+        if self.watches.len() > before {
+            // Presence just opened the first watch: render its 2.2 state now.
+            self.watch_conectando(ui);
+            return;
+        }
+        let room = canonical_room_id(&link);
+        let now = crate::platform::clock::now_secs();
+        let last = self.discovery.as_ref().and_then(|disc| {
+            let origins = disc.registry.lock().unwrap().origins(now);
+            last_live_from_origins(&origins, now)
+        });
+        let status_line = waiting_status_line(now, last);
+        let owner = self.owner_display(&link);
+        let mut leave = false;
+        let area = ui.available_rect_before_wrap().shrink(24.0);
+        let top_rect = Rect::from_min_size(area.min, vec2(area.width(), 28.0));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(top_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                status_badge(ui, BadgeState::Waiting);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    room_chip(ui, &room);
+                });
+            },
+        );
+        let radar_rect = Rect::from_center_size(
+            pos2(area.center().x, area.top() + 28.0 + 64.0),
+            vec2(96.0, 96.0),
+        );
+        draw_radar(ui, radar_rect);
+        let body_top = radar_rect.bottom() + 18.0;
+        let body_w = (area.width() - 32.0).clamp(240.0, 560.0);
+        let body_rect = Rect::from_min_size(
+            pos2(area.center().x - body_w * 0.5, body_top),
+            vec2(body_w, (area.bottom() - body_top).max(120.0)),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.add(
+                    egui::Label::new(dt(format!("{owner} AINDA NÃO ESTÁ AO VIVO"), 26.0)).wrap(),
+                );
+                ui.label(muted(
+                    "Pode deixar aberto — você entra sozinho quando a transmissão começar.",
+                    14.0,
+                ));
+                ui.label(
+                    RichText::new(status_line)
+                        .font(FontId::new(11.5, mono()))
+                        .color(mut_()),
+                );
+                ui.add_space(4.0);
+                if ghost(ui, "SAIR", 36.0).clicked() {
+                    leave = true;
+                }
+            },
+        );
+        if leave {
+            self.leave_watching(ui.ctx());
+        }
+    }
+
+    /// 2.2 CONECTANDO: real progress from signaling, ICE/DTLS and first frame.
+    pub(super) fn watch_conectando(&mut self, ui: &mut egui::Ui) {
+        self.sync_discovered(ui.ctx());
+        self.reconcile_webcam_only_focus();
+        if self.watches.len() >= 2 {
+            self.player(ui);
+            return;
+        }
+        let Some(s) = self.focused() else {
+            self.watch_page(ui);
+            return;
+        };
+        let phase = s.watch.phase();
+        if matches!(phase, Phase::Live) {
+            self.player(ui);
+            return;
+        }
+        if matches!(phase, Phase::Ended { .. }) {
+            self.watch_erro(ui);
+            return;
+        }
+        let progress = s.watch.connection_progress();
+        let status = s.watch.connection_status();
+        let notice = connecting_notice(&status);
+        let room = canonical_room_id(&s.room_link);
+        let owner = self.owner_display(&s.room_link);
+        let checklist = connection_checklist(progress);
+        let percent = checklist.percent;
+        let mut cancel = false;
+        let mut retry = false;
+        let area = ui.available_rect_before_wrap().shrink(24.0);
+        let top_rect = Rect::from_min_size(area.min, vec2(area.width(), 28.0));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(top_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                status_badge(ui, BadgeState::Connecting);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    room_chip(ui, &room);
+                });
+            },
+        );
+        let col_top = area.top() + 44.0;
+        let col_w = (area.width() - 16.0).clamp(280.0, 660.0);
+        let col_rect = Rect::from_min_size(
+            pos2(area.center().x - col_w * 0.5, col_top),
+            vec2(col_w, (area.bottom() - col_top).max(200.0)),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(col_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("ASSISTIR · CONECTANDO")
+                            .font(FontId::new(11.0, mono()))
+                            .color(mut_()),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(dt(format!("{owner} ESTÁ AO VIVO"), 28.0)).wrap());
+                    ui.label(muted(
+                        "Preparando a conexão direta com quem transmite.",
+                        13.5,
+                    ));
+                });
+                ui.add_space(8.0);
+                let _ = ChamferFrame::new(surface())
+                    .stroke(Stroke::new(1.0, line()))
+                    .cut(10.0)
+                    .margin(Margin::symmetric(22, 18))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        let (bar_rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width().max(40.0), 30.0),
+                            Sense::hover(),
+                        );
+                        ChamferFrame::new(screen_bg())
+                            .stroke(Stroke::new(1.0, line()))
+                            .cut(6.0)
+                            .paint(ui, bar_rect);
+                        let inner = bar_rect.shrink2(vec2(6.0, 6.0));
+                        let n = 10usize;
+                        let gap = 4.0f32;
+                        let seg_w = (inner.width() - (n - 1) as f32 * gap) / n as f32;
+                        let filled = ((percent as f32) / 10.0).round() as usize;
+                        for idx in 0..n {
+                            let r = Rect::from_min_size(
+                                pos2(inner.left() + idx as f32 * (seg_w + gap), inner.top()),
+                                vec2(seg_w.max(1.0), inner.height()),
+                            );
+                            let color = if idx < filled { acc() } else { s3() };
+                            ui.painter().rect_filled(r, 2, color);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(rich("SINCRONIZANDO STREAM", 12.0, tx()));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(rich(&format!("{percent}%"), 12.0, acc()));
+                                },
+                            );
+                        });
+                        ui.add_space(2.0);
+                        checklist_row(ui, "SALA ENCONTRADA", checklist.signaling);
+                        checklist_row(ui, "CONEXÃO SEGURA", checklist.secure);
+                        checklist_row(ui, "RECEBENDO VÍDEO", checklist.video);
+                    });
+                if let Some(notice) = &notice {
+                    let _ = ChamferFrame::new(surface_2())
+                        .stroke(Stroke::new(1.0, warn()))
+                        .cut(8.0)
+                        .margin(Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(rich(&notice.full_summary, 12.0, warn()));
+                            if let Some(reason) = &notice.reason {
+                                ui.add(egui::Label::new(muted(reason, 12.0)).wrap());
+                            }
+                            if notice.can_retry {
+                                let resp = ghost(ui, retry_action_label(false), 32.0)
+                                    .on_hover_text(RETRY_TOOLTIP);
+                                if resp.clicked() {
+                                    retry = true;
+                                }
+                            }
+                        });
+                }
+                ui.add_space(4.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(rich(
+                        &format!("{I_LOCK}  P2P DIRETO · CRIPTOGRAFADO"),
+                        11.5,
+                        mut_(),
+                    ));
+                    ui.add_space(6.0);
+                    if ghost(ui, "CANCELAR", 36.0).clicked() {
+                        cancel = true;
+                    }
+                });
+            },
+        );
+        if cancel {
+            self.leave_watching(ui.ctx());
+        } else if retry {
+            if let Some(s) = self.focused() {
+                s.watch.retry_now();
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// 3.1 ERRO DE CONEXÃO: real diagnostic code, reason and manual retry.
+    pub(super) fn watch_erro(&mut self, ui: &mut egui::Ui) {
+        self.sync_discovered(ui.ctx());
+        self.reconcile_webcam_only_focus();
+        let Some(s) = self.focused() else {
+            self.watch_page(ui);
+            return;
+        };
+        let phase = s.watch.phase();
+        let status = s.watch.connection_status();
+        let notice = connecting_notice(&status);
+        let room = canonical_room_id(&s.room_link);
+        let (title, text) = match &phase {
+            Phase::Ended { title, text } => (title.clone(), text.clone()),
+            _ => ("Conexão encerrada".to_string(), String::new()),
+        };
+        let code_line = error_code_text(&status)
+            .or_else(|| {
+                crate::viewer::signal_failure_code_for_text(&text)
+                    .map(|code| format!("CÓDIGO: {code}"))
+            })
+            .unwrap_or_else(|| "CÓDIGO: FALHA DE CONEXÃO".to_string());
+        let reason = notice
+            .as_ref()
+            .and_then(|n| n.reason.clone())
+            .unwrap_or_else(|| text.clone());
+        let mut retry = false;
+        let mut leave = false;
+        let area = ui.available_rect_before_wrap().shrink(24.0);
+        let top_rect = Rect::from_min_size(area.min, vec2(area.width(), 28.0));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(top_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                status_badge_with_text(ui, BadgeState::Error, "✕ SEM CONEXÃO");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    room_chip(ui, &room);
+                });
+            },
+        );
+        let card_w = (area.width() - 16.0).clamp(280.0, 560.0);
+        let card_h = (area.height() - 52.0).clamp(220.0, 360.0);
+        let card_rect = Rect::from_min_size(
+            pos2(
+                area.center().x - card_w * 0.5,
+                (area.top() + 40.0 + ((area.height() - 40.0 - card_h) * 0.5).max(0.0))
+                    .min(area.bottom() - card_h),
+            ),
+            vec2(card_w, card_h),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(card_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                let _ = ChamferFrame::new(surface())
+                    .stroke(Stroke::new(1.0, line()))
+                    .cut(12.0)
+                    .margin(Margin::symmetric(24, 20))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.vertical_centered(|ui| {
+                            ui.label(icon("\u{E71B}", 34.0, magenta()));
+                            ui.add(egui::Label::new(dt(title, 25.0)).wrap());
+                            ui.label(rich(&code_line, 12.0, magenta_tx()));
+                            if !reason.is_empty() {
+                                ui.add(egui::Label::new(muted(reason, 13.0)).wrap());
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let total_w = 248.0;
+                            ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
+                            let resp =
+                                primary(ui, retry_action_label(false)).on_hover_text(RETRY_TOOLTIP);
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    retry_action_accessible_label(),
+                                )
+                            });
+                            if resp.clicked() {
+                                retry = true;
+                            }
+                            if ghost(ui, "SAIR", 36.0).clicked() {
+                                leave = true;
+                            }
+                        });
+                    });
+            },
+        );
+        if retry {
+            // The click can race an automatic attempt that just started
+            // (connection already Trying while the phase snapshot was still
+            // Ended). Re-read the current state before deciding: an active
+            // attempt must never be replaced by a fresh reconnect.
+            let current = self
+                .focused()
+                .map(|s| (s.watch.phase(), s.watch.connection_status()));
+            if let Some((phase, status)) = current {
+                if !matches!(phase, Phase::Ended { .. }) {
+                    ui.ctx().request_repaint();
+                } else if failure_can_retry(&status) {
+                    if let Some(s) = self.focused() {
+                        s.watch.retry_now();
+                    }
+                    ui.ctx().request_repaint();
+                } else if matches!(status.state, ConnectionState::Trying { .. }) {
+                    ui.ctx().request_repaint();
+                } else {
+                    self.reconnect_stream(ui.ctx(), self.focus);
+                }
+            }
+        } else if leave {
+            self.leave_watching(ui.ctx());
+        }
+    }
+
+    pub(super) fn watch_assistindo(&mut self, ui: &mut egui::Ui) {
+        self.player(ui);
     }
 
     pub(super) fn watch_page(&mut self, ui: &mut egui::Ui) {
@@ -1275,51 +2513,91 @@ impl App {
         // the origin demonstrably has no screen track — plus a
         // webcam cell for every origin actually producing one. A
         // legacy/screen-only origin contributes just its screen.
-        let cells: Vec<(usize, TrackKind)> = self
-            .watches
-            .iter()
-            .enumerate()
-            .flat_map(|(i, s)| {
-                let mut v = Vec::new();
-                if !s.watch.screen_absent() {
-                    v.push((i, TrackKind::Screen));
+        let cells: Vec<(usize, TrackKind)> = if self.watches.len() == 1 {
+            let s = &self.watches[0];
+            match webcam_strip_plan(
+                s.watch.screen_absent(),
+                s.watch.track_present(TrackKind::Webcam),
+            ) {
+                WebcamStripPlan::Inset => vec![(0, TrackKind::Screen), (0, TrackKind::Webcam)],
+                WebcamStripPlan::Fullscreen => vec![(0, TrackKind::Webcam)],
+                WebcamStripPlan::None => {
+                    if s.watch.screen_absent() {
+                        vec![(0, s.focus_kind)]
+                    } else {
+                        vec![(0, TrackKind::Screen)]
+                    }
                 }
-                if s.watch.track_present(TrackKind::Webcam) {
-                    v.push((i, TrackKind::Webcam));
-                }
-                if v.is_empty() {
-                    v.push((i, s.focus_kind));
-                }
-                v
-            })
-            .collect();
+            }
+        } else {
+            self.watches
+                .iter()
+                .enumerate()
+                .flat_map(|(i, s)| {
+                    let mut v = Vec::new();
+                    if !s.watch.screen_absent() {
+                        v.push((i, TrackKind::Screen));
+                    }
+                    if s.watch.track_present(TrackKind::Webcam) {
+                        v.push((i, TrackKind::Webcam));
+                    }
+                    if v.is_empty() {
+                        v.push((i, s.focus_kind));
+                    }
+                    v
+                })
+                .collect()
+        };
         let cell_count = cells.len();
         if self.focus >= count {
             self.focus = count - 1;
         }
         let full = ui.max_rect();
         let bar_rect = Rect::from_min_max(pos2(full.left(), full.bottom() - 60.0), full.max);
+        let webcam_res = self
+            .watches
+            .iter()
+            .find_map(|s| {
+                if !s.watch.track_present(TrackKind::Webcam) {
+                    return None;
+                }
+                let st = s
+                    .watch
+                    .track(TrackKind::Webcam)
+                    .stats
+                    .lock()
+                    .unwrap()
+                    .clone();
+                (st.w > 0).then(|| quality_res_label(&st))
+            })
+            .unwrap_or_else(|| "—".to_string());
+        let room_full = self.room_transmitter_count() >= crate::relay::MAX_TRANSMITTER_SLOTS;
+        #[allow(deprecated)]
+        let panel_id = egui::Id::new("watch-sound-quality-panel");
+        let mut sound_quality_open = count >= 2
+            && ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(panel_id).unwrap_or(false));
+        let mut transmit_also = false;
 
-        let (moved, f11, esc, over_bar) = ui.input(|i| {
-            let over = i
-                .pointer
-                .interact_pos()
-                .is_some_and(|p| bar_rect.contains(p));
+        let (moved, f11, esc) = ui.input(|i| {
             (
                 i.pointer.delta() != Vec2::ZERO
                     || i.pointer.any_pressed()
                     || i.smooth_scroll_delta != Vec2::ZERO,
                 i.key_pressed(egui::Key::F11),
                 i.key_pressed(egui::Key::Escape),
-                over,
             )
         });
-        if moved || over_bar || self.adding {
+        if moved || self.adding {
             self.last_move = Instant::now();
         }
-        let show_ui = self.last_move.elapsed() < Duration::from_millis(2500) || self.adding;
+        let idle = self.last_move.elapsed();
+        let show_ui = overlay_visible(idle) || self.adding;
         if show_ui {
-            ui.ctx().request_repaint_after(Duration::from_millis(2600));
+            let remaining = OVERLAY_IDLE.saturating_sub(idle) + Duration::from_millis(60);
+            ui.ctx()
+                .request_repaint_after(remaining.max(Duration::from_millis(16)));
         }
         if !show_ui && self.fullscreen && !self.adding {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
@@ -1347,27 +2625,44 @@ impl App {
                 .find(|&&(i, k)| i == 0 && k != main_kind)
                 .map(|&(_, k)| k)
                 .unwrap_or(main_kind);
+            let webcam_enlarged = main_kind == TrackKind::Webcam;
             self.stream_cell(
                 ui,
                 0,
                 main_kind,
                 full,
                 show_ui,
-                CellMode::Single,
+                if webcam_enlarged {
+                    CellMode::FocusMain
+                } else {
+                    CellMode::Single
+                },
                 &mut actions,
                 &mut dbl_fs,
             );
-            let pip_rect = pip_rect_over(full);
+            let (pip_rect, return_rect) = if webcam_enlarged {
+                let (p, r) = focus_pip_return_rects(full);
+                (p, Some(r))
+            } else {
+                (pip_rect_over(full), None)
+            };
             self.stream_cell(
                 ui,
                 0,
                 pip_kind,
                 pip_rect,
                 show_ui,
-                CellMode::Strip,
+                if webcam_enlarged {
+                    CellMode::Pip
+                } else {
+                    CellMode::Strip
+                },
                 &mut actions,
                 &mut dbl_fs,
             );
+            if let Some(r) = return_rect {
+                focus_return_button(ui, r, &mut actions, 0);
+            }
         } else if cell_count == 1 {
             let (i, kind) = cells[0];
             self.stream_cell(
@@ -1465,17 +2760,36 @@ impl App {
                     &mut actions,
                     &mut dbl_fs,
                 );
+                let webcam_main = main_cell.1 == TrackKind::Webcam;
                 if let Some((pi, pk)) = layout.pip {
-                    self.stream_cell(
-                        ui,
-                        pi,
-                        pk,
-                        pip_rect_over(main_rect),
-                        show_ui,
-                        CellMode::Strip,
-                        &mut actions,
-                        &mut dbl_fs,
-                    );
+                    if webcam_main {
+                        let (pip_rect, ret_rect) = focus_pip_return_rects(main_rect);
+                        self.stream_cell(
+                            ui,
+                            pi,
+                            pk,
+                            pip_rect,
+                            show_ui,
+                            CellMode::Pip,
+                            &mut actions,
+                            &mut dbl_fs,
+                        );
+                        focus_return_button(ui, ret_rect, &mut actions, pi);
+                    } else {
+                        self.stream_cell(
+                            ui,
+                            pi,
+                            pk,
+                            pip_rect_over(main_rect),
+                            show_ui,
+                            CellMode::Strip,
+                            &mut actions,
+                            &mut dbl_fs,
+                        );
+                    }
+                }
+                if show_ui && count >= 2 {
+                    paint_focus_hint(ui, main_rect);
                 }
                 ui.painter().rect_filled(strip_rect, 0, bg());
                 ui.painter().vline(
@@ -1491,8 +2805,21 @@ impl App {
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
                             let tw = ui.available_width().max(120.0);
+                            let screen_cells: Vec<_> = layout
+                                .strip
+                                .iter()
+                                .copied()
+                                .filter(|(_, k)| *k == TrackKind::Screen)
+                                .collect();
+                            let webcam_cells: Vec<_> = layout
+                                .strip
+                                .iter()
+                                .copied()
+                                .filter(|(_, k)| *k == TrackKind::Webcam)
+                                .collect();
+                            ui.label(muted(format!("TRANSMISSÕES · {count} ATIVAS"), 10.0));
                             let th = (tw * 9.0 / 16.0).max(76.0);
-                            for &(i, kind) in &layout.strip {
+                            for &(i, kind) in &screen_cells {
                                 let (tile_rect, _) =
                                     ui.allocate_exact_size(vec2(tw, th), Sense::hover());
                                 self.stream_cell(
@@ -1505,6 +2832,40 @@ impl App {
                                     &mut actions,
                                     &mut dbl_fs,
                                 );
+                            }
+                            if !webcam_cells.is_empty() {
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(muted("WEBCAMS", 10.0));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(muted(&webcam_res, 10.0).color(info()));
+                                        },
+                                    );
+                                });
+                                let gap = 6.0;
+                                let w2 = ((tw - gap) * 0.5).max(64.0);
+                                let h2 = (w2 * 0.75).max(48.0);
+                                for chunk in webcam_cells.chunks(2) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for &(i, kind) in chunk {
+                                            let (tile_rect, _) = ui
+                                                .allocate_exact_size(vec2(w2, h2), Sense::hover());
+                                            self.stream_cell(
+                                                ui,
+                                                i,
+                                                kind,
+                                                tile_rect,
+                                                show_ui,
+                                                CellMode::Strip,
+                                                &mut actions,
+                                                &mut dbl_fs,
+                                            );
+                                        }
+                                    });
+                                }
                             }
                             ui.add_space(60.0);
                         });
@@ -1558,17 +2919,36 @@ impl App {
                     &mut actions,
                     &mut dbl_fs,
                 );
+                let webcam_main = main_cell.1 == TrackKind::Webcam;
                 if let Some((pi, pk)) = layout.pip {
-                    self.stream_cell(
-                        ui,
-                        pi,
-                        pk,
-                        pip_rect_over(main_rect),
-                        show_ui,
-                        CellMode::Strip,
-                        &mut actions,
-                        &mut dbl_fs,
-                    );
+                    if webcam_main {
+                        let (pip_rect, ret_rect) = focus_pip_return_rects(main_rect);
+                        self.stream_cell(
+                            ui,
+                            pi,
+                            pk,
+                            pip_rect,
+                            show_ui,
+                            CellMode::Pip,
+                            &mut actions,
+                            &mut dbl_fs,
+                        );
+                        focus_return_button(ui, ret_rect, &mut actions, pi);
+                    } else {
+                        self.stream_cell(
+                            ui,
+                            pi,
+                            pk,
+                            pip_rect_over(main_rect),
+                            show_ui,
+                            CellMode::Strip,
+                            &mut actions,
+                            &mut dbl_fs,
+                        );
+                    }
+                }
+                if show_ui && count >= 2 {
+                    paint_focus_hint(ui, main_rect);
                 }
             }
         }
@@ -1591,22 +2971,25 @@ impl App {
             );
             b.spacing_mut().item_spacing.x = 8.0;
             let all_muted = self.cfg.stream_volume == 0.0 || self.watches.iter().all(|s| s.muted);
+            let spk_color = if all_muted { live_tx() } else { tx() };
+            let spk_text: egui::WidgetText = if count > 1 {
+                rich("\u{E767}  SOM", 12.5, spk_color).into()
+            } else {
+                icon(
+                    if all_muted { "\u{E74F}" } else { "\u{E767}" },
+                    16.0,
+                    spk_color,
+                )
+                .into()
+            };
             let spk = b
                 .add(
-                    egui::Button::new(icon(
-                        if all_muted { "\u{E74F}" } else { "\u{E767}" },
-                        16.0,
-                        if all_muted { live_tx() } else { tx() },
-                    ))
-                    .frame(false)
-                    .min_size(vec2(26.0, 26.0)),
+                    egui::Button::new(spk_text)
+                        .frame(false)
+                        .min_size(vec2(if count > 1 { 76.0 } else { 26.0 }, 26.0)),
                 )
                 .on_hover_text(if count > 1 {
-                    if all_muted {
-                        "Ativar som de todas as telas"
-                    } else {
-                        "Mutar todas as telas"
-                    }
+                    "Abrir som e qualidade"
                 } else if all_muted {
                     "Ativar som"
                 } else {
@@ -1614,10 +2997,12 @@ impl App {
                 })
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if spk.clicked() {
-                if all_muted {
+                if count > 1 {
+                    sound_quality_open = !sound_quality_open;
+                } else if all_muted {
                     if self.cfg.stream_volume == 0.0 {
                         self.cfg.stream_volume = 0.8;
-                        self.cfg.save();
+                        self.persist_config();
                     }
                     self.unmute_all_streams();
                 } else {
@@ -1643,7 +3028,7 @@ impl App {
                 self.sync_watch_volumes();
             }
             if vr.drag_stopped() {
-                self.cfg.save();
+                self.persist_config();
             }
             if !narrow {
                 if count == 1 {
@@ -1673,7 +3058,7 @@ impl App {
                     {
                         leave_one = true;
                     }
-                } else if danger(ui, if narrow { "\u{E711}" } else { "Sair de todas" }, 36.0)
+                } else if danger(ui, if narrow { "\u{E711}" } else { "SAIR" }, 36.0)
                     .on_hover_text("Parar de assistir todas as telas")
                     .clicked()
                 {
@@ -1694,6 +3079,23 @@ impl App {
                     self.fullscreen = !self.fullscreen;
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                }
+                if count >= 2 {
+                    let tip = if room_full {
+                        "Sala cheia: 4 pessoas já estão transmitindo"
+                    } else {
+                        "Abrir a escolha de tela para transmitir também"
+                    };
+                    let btn = ui
+                        .add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 36.0))
+                        .inner
+                        .on_hover_text(tip);
+                    if btn.clicked() && !room_full {
+                        transmit_also = true;
+                    }
+                    if room_full {
+                        ui.label(muted("SALA CHEIA", 10.0).color(warn()));
+                    }
                 }
                 if toggle(
                     ui,
@@ -1733,7 +3135,7 @@ impl App {
                         };
                     }
                 }
-                if (self.tab == Tab::Watch || self.fullscreen)
+                if (self.nav == Intencao::Assistir || self.fullscreen)
                     && ghost(
                         ui,
                         if narrow {
@@ -1766,7 +3168,32 @@ impl App {
             });
         }
 
+        if count >= 2 && sound_quality_open {
+            let mut close = false;
+            self.sound_quality_panel(ui, full, &mut actions, &mut close);
+            if close {
+                sound_quality_open = false;
+            }
+        }
+        let confirmed_screen_reduction = self.focused().is_some_and(|s| {
+            let kind = s.focus_kind;
+            let st = s.watch.track(kind).stats.lock().unwrap().clone();
+            let delivered_layer = s.watch.delivered_layer(kind);
+            focused_screen_reduction_confirmed(kind, &st, delivered_layer)
+        });
+        if self.decode_budget.modo_leve_step() == ModoLeveStep::FocusReduced
+            && !self.decode_budget.manual_override_active()
+            && confirmed_screen_reduction
+        {
+            modo_leve_card(ui, full, &mut actions);
+        }
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(panel_id, sound_quality_open));
+
         self.apply_stream_actions(ui.ctx(), actions);
+        if transmit_also {
+            self.escolher();
+        }
 
         if esc && self.adding {
             self.adding = false;
@@ -1780,11 +3207,15 @@ impl App {
                 .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
         }
         if leave_all {
-            self.cfg.save();
-            self.stop_all_watches(ui.ctx());
+            self.persist_config();
+            self.leave_watching(ui.ctx());
         } else if leave_one {
-            self.cfg.save();
-            self.stop_watch(ui.ctx());
+            self.persist_config();
+            if count == 1 {
+                self.leave_watching(ui.ctx());
+            } else {
+                self.stop_watch(ui.ctx());
+            }
         }
     }
 
@@ -1859,6 +3290,12 @@ impl App {
                 }
                 StreamAction::Solo(i) => self.solo_stream(i),
                 StreamAction::UnmuteAll => self.unmute_all_streams(),
+                StreamAction::ManualOverride1080 => {
+                    self.decode_budget.engage_manual_override();
+                    if let Some(s) = self.watches.get(self.focus) {
+                        s.watch.focus_track(s.focus_kind);
+                    }
+                }
                 StreamAction::Reconnect(i) => reconnect_idx = Some(i),
                 StreamAction::ManualRetry(i) => {
                     if let Some(s) = self.watches.get(i) {
@@ -1930,7 +3367,7 @@ impl App {
         let frame_slot = s.watch.track(kind).frame.clone();
         let any_muted = self.watches.iter().any(|w| w.muted);
 
-        let framed = matches!(mode, CellMode::Grid | CellMode::Strip);
+        let framed = matches!(mode, CellMode::Grid | CellMode::Strip | CellMode::Pip);
         let rounding = if framed { 6 } else { 0 };
         ui.painter().rect_filled(
             rect,
@@ -1947,20 +3384,83 @@ impl App {
         );
         let hovered = ui.rect_contains_pointer(rect);
 
-        if phase == Phase::Live || (matches!(phase, Phase::Connecting(_)) && st.w > 0) {
+        if phase == Phase::Live || keeps_last_frame(&phase, st.w) {
             let inner = if framed { rect.shrink(1.0) } else { rect };
             view.paint(ui, crate::video::fit(inner, st.w, st.h), frame_slot);
             if phase != Phase::Live {
                 ui.painter()
-                    .rect_filled(inner, rounding, Color32::from_black_alpha(110));
+                    .rect_filled(inner, rounding, Color32::from_black_alpha(90));
             }
         }
 
         // State overlays (connecting, ended, waiting for first frame, GL error).
         match &phase {
             Phase::Connecting(msg) => {
-                let compact = mode == CellMode::Strip || rect.height() < 160.0;
-                if compact {
+                let compact =
+                    matches!(mode, CellMode::Strip | CellMode::Pip) || rect.height() < 160.0;
+                if keeps_last_frame(&phase, st.w)
+                    && !compact
+                    && rect.width() >= 420.0
+                    && rect.height() >= 240.0
+                {
+                    // Transient loss after a delivered frame: keep the last
+                    // picture visible and float the reconnect state beside it.
+                    let has_retry = connecting_notice.as_ref().is_some_and(|n| n.can_retry);
+                    let card_w = 300.0f32.min(rect.width() - 32.0);
+                    let card_h = if has_retry { 214.0 } else { 166.0 };
+                    let card = Rect::from_min_size(
+                        pos2(rect.right() - card_w - 24.0, rect.center().y - card_h * 0.5),
+                        vec2(card_w, card_h),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(card)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                        |ui| {
+                            let _ = ChamferFrame::new(surface())
+                                .stroke(Stroke::new(1.0, warn()))
+                                .cut(10.0)
+                                .margin(Margin::symmetric(16, 14))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    status_badge(ui, BadgeState::Reconnecting);
+                                    ui.label(
+                                        RichText::new("TENTANDO DE NOVO SOZINHO")
+                                            .font(FontId::new(10.5, mono()))
+                                            .color(mut_()),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(RichText::new(msg).size(12.5).color(tx()))
+                                            .wrap(),
+                                    );
+                                    if let Some(notice) = &connecting_notice {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&notice.full_summary)
+                                                    .size(11.0)
+                                                    .color(mut_()),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if notice.can_retry {
+                                            let retry = ghost(ui, retry_action_label(false), 32.0)
+                                                .on_hover_text(RETRY_TOOLTIP);
+                                            retry.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::Role::Button,
+                                                    true,
+                                                    retry_action_accessible_label(),
+                                                )
+                                            });
+                                            if retry.clicked() {
+                                                actions.push(StreamAction::ManualRetry(i));
+                                            }
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                } else if compact {
                     let has_notice = connecting_notice.is_some();
                     let can_retry = connecting_notice.as_ref().is_some_and(|n| n.can_retry);
                     let layout = compact_connecting_layout(rect, has_notice, can_retry);
@@ -2050,7 +3550,8 @@ impl App {
                 }
             }
             Phase::Ended { title, text } => {
-                let compact = mode == CellMode::Strip || rect.height() < 165.0;
+                let compact =
+                    matches!(mode, CellMode::Strip | CellMode::Pip) || rect.height() < 165.0;
                 let inner = rect.shrink(if compact { 8.0 } else { 18.0 });
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.vertical_centered(|ui| {
@@ -2111,7 +3612,11 @@ impl App {
                         rect.center(),
                         Align2::CENTER_CENTER,
                         "Esperando o primeiro quadro…",
-                        FontId::proportional(if mode == CellMode::Strip { 11.5 } else { 14.0 }),
+                        FontId::proportional(if matches!(mode, CellMode::Strip | CellMode::Pip) {
+                            11.5
+                        } else {
+                            14.0
+                        }),
                         mut_(),
                     );
                 }
@@ -2127,10 +3632,23 @@ impl App {
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
                 if show_ui || self.show_stats || is_muted {
+                    let owner = self.owner_display(&s.link);
                     top.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
+                        let base_label = self.stream_label(&s.link, i);
                         if phase == Phase::Live {
-                            live_pill(ui, "AO VIVO");
+                            if mode == CellMode::FocusMain && kind == TrackKind::Webcam {
+                                cam_chip(ui);
+                            } else {
+                                if mode == CellMode::Single {
+                                    live_chip(ui, &owner);
+                                } else {
+                                    live_pill(ui, "AO VIVO");
+                                }
+                                if kind == TrackKind::Webcam {
+                                    cam_chip(ui);
+                                }
+                            }
                         }
                         if mode == CellMode::FocusMain {
                             egui::Frame::new()
@@ -2138,7 +3656,11 @@ impl App {
                                 .corner_radius(3)
                                 .inner_margin(Margin::symmetric(8, 3))
                                 .show(ui, |ui| {
-                                    ui.label(sb(&label, 12.5).color(tx()));
+                                    if kind == TrackKind::Webcam {
+                                        ui.label(dt(base_label.to_uppercase(), 12.5).color(tx()));
+                                    } else {
+                                        ui.label(sb(&label, 12.5).color(tx()));
+                                    }
                                 });
                         }
                         if is_muted {
@@ -2188,7 +3710,76 @@ impl App {
                                 actions.push(StreamAction::Close(i));
                             }
                         }
+                        if mode == CellMode::Single && show_ui && st.w > 0 {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let rtt = st
+                                        .rtt_ms
+                                        .map(|r| format!("{r} ms"))
+                                        .unwrap_or_else(|| "— ms".to_string());
+                                    hud_chip(ui, &format!("{}p{:.0} · {}", st.h, st.fps, rtt));
+                                },
+                            );
+                        }
+                        if mode == CellMode::FocusMain && show_ui && phase == Phase::Live {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if kind == TrackKind::Webcam {
+                                        let layer =
+                                            effective_layer_label(s.watch.effective_layer(kind));
+                                        hud_chip(
+                                            ui,
+                                            &format!("{} · {}", quality_res_label(&st), layer),
+                                        );
+                                    } else {
+                                        let rtt = st
+                                            .rtt_ms
+                                            .map(|r| format!("{r} ms"))
+                                            .unwrap_or_else(|| "— ms".to_string());
+                                        hud_chip(
+                                            ui,
+                                            &format!("{} · {}", quality_res_label(&st), rtt),
+                                        );
+                                    }
+                                },
+                            );
+                        }
                     });
+                }
+                if mode == CellMode::FocusMain
+                    && kind == TrackKind::Webcam
+                    && s.watch.focus_pending_wait(kind).is_some()
+                {
+                    let g = ui.painter().layout_no_wrap(
+                        "● TROCANDO QUALIDADE…".to_string(),
+                        FontId::new(11.0, mono()),
+                        info(),
+                    );
+                    let toast_rect = Rect::from_center_size(
+                        pos2(rect.center().x, rect.top() + 32.0),
+                        g.size() + vec2(24.0, 12.0),
+                    );
+                    ui.painter().rect_filled(
+                        toast_rect,
+                        4,
+                        Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 235),
+                    );
+                    ui.painter().rect_stroke(
+                        toast_rect,
+                        4,
+                        Stroke::new(1.0, info()),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        pos2(
+                            toast_rect.left() + 12.0,
+                            toast_rect.center().y - g.size().y * 0.5,
+                        ),
+                        g,
+                        info(),
+                    );
                 }
                 if self.show_stats && phase == Phase::Live {
                     egui::Frame::new()
@@ -2385,6 +3976,26 @@ impl App {
             }
             CellMode::Strip => {
                 // Compact name bar at bottom + hover mute/close buttons at top-right.
+                if kind == TrackKind::Screen && count >= 2 {
+                    let btn_rect = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(64.0, 22.0));
+                    let clicked = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(btn_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ghost(ui, "FOCAR", 22.0).clicked()
+                            },
+                        )
+                        .inner;
+                    if clicked {
+                        actions.push(StreamAction::FocusTrack(i, kind));
+                    }
+                }
+                if kind == TrackKind::Webcam && webcam_strip_chrome_visible(show_ui, hovered) {
+                    strip_cam_tag(ui, rect);
+                }
                 let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 22.0), rect.max);
                 ui.painter().rect_filled(
                     bar,
@@ -2412,19 +4023,41 @@ impl App {
                 } else {
                     text
                 };
+                let qual_galley = (kind == TrackKind::Screen && st.w > 0).then(|| {
+                    ui.painter().layout_no_wrap(
+                        quality_res_label(&st),
+                        FontId::new(10.0, mono()),
+                        info(),
+                    )
+                });
+                let qual_w = qual_galley
+                    .as_ref()
+                    .map(|g| g.size().x + 8.0)
+                    .unwrap_or(0.0);
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     text,
                     FontId::proportional(11.5),
                     if is_muted { mut_() } else { tx() },
                 );
-                job.wrap =
-                    egui::text::TextWrapping::truncate_at_width((bar.width() - 14.0).max(20.0));
+                job.wrap = egui::text::TextWrapping::truncate_at_width(
+                    (bar.width() - 14.0 - qual_w).max(20.0),
+                );
                 let g = ui.painter().layout_job(job);
                 ui.painter().galley(
                     pos2(bar.left() + 7.0, bar.center().y - g.size().y * 0.5),
                     g,
                     tx(),
                 );
+                if let Some(gq) = qual_galley {
+                    ui.painter().galley(
+                        pos2(
+                            bar.right() - gq.size().x - 6.0,
+                            bar.center().y - gq.size().y * 0.5,
+                        ),
+                        gq,
+                        info(),
+                    );
+                }
                 if hovered || is_muted {
                     let top_r = Rect::from_min_size(
                         pos2(rect.right() - 56.0, rect.top() + 4.0),
@@ -2467,12 +4100,35 @@ impl App {
                     }
                 }
             }
+            CellMode::Pip => {
+                let base = self.stream_label(&s.link, i).to_uppercase();
+                let tag = format!("TELA · {base}");
+                let g = ui
+                    .painter()
+                    .layout_no_wrap(tag, FontId::new(10.0, mono()), tx());
+                let tag_rect =
+                    Rect::from_min_size(rect.min + vec2(8.0, 8.0), g.size() + vec2(12.0, 6.0));
+                ui.painter().rect_filled(
+                    tag_rect,
+                    3,
+                    Color32::from_rgba_unmultiplied(0x0A, 0x0A, 0x10, 210),
+                );
+                ui.painter().rect_stroke(
+                    tag_rect,
+                    3,
+                    Stroke::new(1.0, line()),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().galley(tag_rect.min + vec2(6.0, 3.0), g, tx());
+            }
         }
 
         // Crisp cell border painted on top.
         if framed {
-            let stroke = if hovered {
+            let stroke = if hovered || mode == CellMode::Pip {
                 Stroke::new(1.5, acc())
+            } else if kind == TrackKind::Webcam {
+                Stroke::new(1.0, live())
             } else if mode == CellMode::Grid && i == self.focus && show_ui {
                 Stroke::new(1.0, acc().gamma_multiply(0.55))
             } else {
@@ -2524,7 +4180,7 @@ impl App {
                             ui.close();
                         }
                     }
-                    CellMode::Single => {}
+                    CellMode::Single | CellMode::Pip => {}
                 }
             }
             // Track emphasis within this origin (2.2): the webcam
@@ -2635,7 +4291,7 @@ impl App {
                     }
                 }
             }
-            CellMode::Strip => {
+            CellMode::Strip | CellMode::Pip => {
                 if resp.clicked() {
                     actions.push(StreamAction::FocusTrack(i, kind));
                 }
@@ -2721,18 +4377,23 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{App, Intencao, Stream, Tela};
     use super::{
-        BudgetFocusPublish, CellMode, SenderFocusAsk, budget_focus_publish, cell_interaction_id,
-        compact_connecting_layout, compact_retry_button, compute_grid, connecting_notice,
-        connecting_tooltip, focus_layout_plan, grid_cell_rect, retry_action_accessible_label,
-        retry_action_label, sender_focus_plan, webcam_only_focus_correction,
-        webcam_only_mutes_others,
+        BudgetFocusPublish, CellMode, OVERLAY_IDLE, SenderFocusAsk, StepState, StreamAction,
+        WebcamStripPlan, budget_focus_publish, cell_interaction_id, compact_connecting_layout,
+        compact_retry_button, compute_grid, connecting_notice, connecting_tooltip,
+        connection_checklist, error_code_text, failure_can_retry, focus_layout_plan,
+        format_last_live, grid_cell_rect, keeps_last_frame, overlay_visible,
+        retry_action_accessible_label, retry_action_label, sender_focus_plan, waiting_status_line,
+        webcam_only_focus_correction, webcam_only_mutes_others, webcam_strip_chrome_visible,
+        webcam_strip_plan,
     };
     use crate::conexao::{
         Diagnostic, FailureKind, IceCode, ScheduledRetry, State as ConnectionState,
     };
     use crate::media::encoder::Layer;
-    use crate::viewer::{ConnectionStatus, TrackKind};
+    use crate::video::VideoView;
+    use crate::viewer::{ConnectionProgress, ConnectionStatus, Phase, TrackKind, Watch};
     use eframe::egui::{Rect, pos2, vec2};
     use std::time::{Duration, Instant};
 
@@ -3269,5 +4930,1855 @@ mod tests {
             &origin1_webcam,
             true
         ));
+    }
+
+    #[test]
+    fn overlay_disappears_after_three_seconds_without_input() {
+        assert_eq!(OVERLAY_IDLE, Duration::from_secs(3));
+        assert!(overlay_visible(Duration::ZERO));
+        assert!(overlay_visible(Duration::from_millis(2999)));
+        assert!(!overlay_visible(Duration::from_millis(3000)));
+        assert!(!overlay_visible(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn webcam_strip_plan_shows_webcam_for_screen_with_webcam_and_webcam_only() {
+        assert_eq!(webcam_strip_plan(false, false), WebcamStripPlan::None);
+        assert_eq!(webcam_strip_plan(true, false), WebcamStripPlan::None);
+        assert_eq!(
+            webcam_strip_plan(false, true),
+            WebcamStripPlan::Inset,
+            "screen + webcam shows the webcam thumbnail over the screen"
+        );
+        assert_eq!(
+            webcam_strip_plan(true, true),
+            WebcamStripPlan::Fullscreen,
+            "webcam-only shows the webcam track as the full player"
+        );
+    }
+
+    #[test]
+    fn webcam_strip_chrome_respects_three_second_overlay_idle() {
+        let shown = overlay_visible(Duration::from_millis(2999));
+        let hidden = overlay_visible(Duration::from_secs(3));
+        assert!(webcam_strip_chrome_visible(shown, false));
+        assert!(
+            !webcam_strip_chrome_visible(hidden, false),
+            "CAM chrome must hide with the 3 s overlay"
+        );
+        assert!(webcam_strip_chrome_visible(hidden, true));
+        assert!(!webcam_strip_chrome_visible(false, false));
+    }
+
+    #[test]
+    fn connection_checklist_uses_real_signaling_dtls_and_frame_stages() {
+        let initial = connection_checklist(ConnectionProgress::default());
+        assert_eq!(
+            (
+                initial.percent,
+                initial.signaling,
+                initial.secure,
+                initial.video
+            ),
+            (0, StepState::Active, StepState::Waiting, StepState::Waiting)
+        );
+
+        let signaling = connection_checklist(ConnectionProgress {
+            signaling: true,
+            dtls: false,
+            first_frame: false,
+        });
+        assert_eq!(
+            (
+                signaling.percent,
+                signaling.signaling,
+                signaling.secure,
+                signaling.video
+            ),
+            (35, StepState::Done, StepState::Active, StepState::Waiting)
+        );
+
+        let secure = connection_checklist(ConnectionProgress {
+            signaling: true,
+            dtls: true,
+            first_frame: false,
+        });
+        assert_eq!(
+            (
+                secure.percent,
+                secure.signaling,
+                secure.secure,
+                secure.video
+            ),
+            (70, StepState::Done, StepState::Done, StepState::Active)
+        );
+
+        let frame = connection_checklist(ConnectionProgress {
+            signaling: true,
+            dtls: true,
+            first_frame: true,
+        });
+        assert_eq!(
+            (frame.percent, frame.signaling, frame.secure, frame.video),
+            (100, StepState::Done, StepState::Done, StepState::Done)
+        );
+    }
+
+    #[test]
+    fn transient_loss_keeps_last_frame_under_reconnecting_overlay() {
+        let connecting = crate::viewer::Phase::Connecting("Reconectando…".into());
+        assert!(keeps_last_frame(&connecting, 1280));
+        assert!(!keeps_last_frame(&connecting, 0));
+        assert!(!keeps_last_frame(&crate::viewer::Phase::Live, 1280));
+        assert!(!keeps_last_frame(
+            &crate::viewer::Phase::Ended {
+                title: "Falhou".into(),
+                text: String::new(),
+            },
+            1280
+        ));
+    }
+
+    #[test]
+    fn initial_failure_shows_diagnostic_code_and_retry_action() {
+        let diag = diagnostic_1_4(2);
+        let retrying = ConnectionStatus {
+            state: ConnectionState::Retrying(ScheduledRetry {
+                diagnostic: diag.clone(),
+                delay: Duration::from_secs(4),
+                next_at: Instant::now() + Duration::from_secs(4),
+            }),
+            diagnostic: Some(diag.clone()),
+        };
+        assert_eq!(
+            error_code_text(&retrying).as_deref(),
+            Some("CÓDIGO: ICE-TIMEOUT · 2 TENTATIVAS")
+        );
+        assert!(failure_can_retry(&retrying));
+        let notice = connecting_notice(&retrying).expect("retry notice");
+        assert!(notice.can_retry);
+
+        let trying = ConnectionStatus {
+            state: ConnectionState::Trying { attempt: 3 },
+            diagnostic: Some(diag),
+        };
+        assert_eq!(
+            error_code_text(&trying).as_deref(),
+            Some("CÓDIGO: ICE-TIMEOUT · 2 TENTATIVAS")
+        );
+        assert!(!failure_can_retry(&trying));
+        assert_eq!(connecting_notice(&trying).map(|n| n.can_retry), Some(false));
+
+        let clean = ConnectionStatus {
+            state: ConnectionState::Established,
+            diagnostic: None,
+        };
+        assert_eq!(error_code_text(&clean), None);
+        assert_eq!(
+            error_code_text(&ConnectionStatus {
+                state: ConnectionState::NoTransmitter,
+                diagnostic: None,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn waiting_status_line_reports_last_live_when_known() {
+        assert_eq!(format_last_live(1_000, None), "—");
+        assert_eq!(format_last_live(1_000, Some(970)), "AGORA");
+        assert_eq!(format_last_live(4_000, Some(1_000)), "HÁ 50 MIN");
+        assert_eq!(format_last_live(10_000, Some(1_000)), "HÁ 2 H");
+        assert_eq!(format_last_live(200_000, Some(1_000)), "HÁ 2 DIAS");
+        assert_eq!(
+            waiting_status_line(1_000, None),
+            "VERIFICANDO SALA · ÚLTIMA VEZ AO VIVO: —"
+        );
+    }
+
+    fn inert_stream(app: &mut App, link: &str, phase: Phase) -> Stream {
+        let watch = Watch::test_watch("w-teste:", app.decode_budget.clone());
+        *watch.phase.lock().unwrap() = phase;
+        Stream {
+            link: link.to_string(),
+            room_link: link.to_string(),
+            target: None,
+            watch,
+            views: [VideoView::default(), VideoView::default()],
+            volume: 1.0,
+            muted: false,
+            focus_kind: TrackKind::Screen,
+            prev_kind: TrackKind::Screen,
+        }
+    }
+
+    fn run_ui(
+        ctx: &eframe::egui::Context,
+        events: Vec<eframe::egui::Event>,
+        mut draw: impl FnMut(&mut eframe::egui::Ui),
+    ) -> eframe::egui::FullOutput {
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| draw(ui));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn walk_shapes(shape: &eframe::egui::Shape, visit: &mut impl FnMut(&str, Rect)) {
+        match shape {
+            eframe::egui::Shape::Text(t) => {
+                let rect = t.galley.rect.translate(t.pos.to_vec2());
+                visit(t.galley.text(), rect);
+            }
+            eframe::egui::Shape::Vec(v) => {
+                for s in v {
+                    walk_shapes(s, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_texts(output: &eframe::egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk_shapes(&clipped.shape, &mut |text, _| texts.push(text.to_string()));
+        }
+        texts
+    }
+
+    fn find_text_rect(output: &eframe::egui::FullOutput, needle: &str) -> Option<Rect> {
+        let needle_lower = needle.to_lowercase();
+        let mut exact = None;
+        let mut partial = None;
+        for clipped in &output.shapes {
+            walk_shapes(&clipped.shape, &mut |text, rect| {
+                let lower = text.to_lowercase();
+                if exact.is_none() && lower.trim() == needle_lower {
+                    exact = Some(rect);
+                } else if partial.is_none() && lower.contains(&needle_lower) {
+                    partial = Some(rect);
+                }
+            });
+        }
+        exact.or(partial)
+    }
+
+    fn click_text(
+        ctx: &eframe::egui::Context,
+        mut draw: impl FnMut(&mut eframe::egui::Ui),
+        needle: &str,
+    ) {
+        let out = run_ui(ctx, vec![], &mut draw);
+        let pos = find_text_rect(&out, needle)
+            .unwrap_or_else(|| panic!("texto {needle:?} não renderizou"))
+            .center();
+        run_ui(
+            ctx,
+            vec![
+                eframe::egui::Event::PointerMoved(pos),
+                eframe::egui::Event::PointerButton {
+                    pos,
+                    button: eframe::egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+            &mut draw,
+        );
+        run_ui(
+            ctx,
+            vec![eframe::egui::Event::PointerButton {
+                pos,
+                button: eframe::egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            &mut draw,
+        );
+    }
+
+    #[test]
+    fn second_internet_invite_restarts_discovery_and_reception() {
+        use crate::relay::simulated_broker::SimulatedBroker;
+        use crate::relay::{
+            PRESENCE_TTL_SECS, PresenceKind, PresenceNotice, new_presence_instance,
+        };
+        const FIRST: &str = "instscreen://sala/sala-segunda-um#t=TokenSegundaUm123";
+        const SECOND: &str = "instscreen://sala/sala-segunda-dois#t=TokenSegundaDois123";
+        let broker = SimulatedBroker::start();
+        let mut app = App::test_fixture();
+        app.cfg.brokers = vec![broker.url()];
+        app.nav = Intencao::Assistir;
+        app.watch_link = FIRST.to_string();
+        app.ensure_discovery(Some(FIRST.to_string()));
+        let now = crate::platform::clock::now_secs();
+        let live_first = PresenceNotice {
+            instance: new_presence_instance(),
+            connection: 1,
+            revision: 1,
+            kind: PresenceKind::Live,
+            expires_at: now + PRESENCE_TTL_SECS,
+        };
+        app.discovery
+            .as_ref()
+            .expect("discovery da primeira sala")
+            .registry
+            .lock()
+            .unwrap()
+            .note(true, &live_first, now);
+        let first_watch = inert_stream(&mut app, FIRST, Phase::Connecting("Falando…".into()));
+        app.watches.push(first_watch);
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Conectando);
+
+        app.watch_link = SECOND.to_string();
+        let ctx = eframe::egui::Context::default();
+        assert!(app.start_watch(&ctx));
+        assert!(app.watches.is_empty(), "recepção da sala anterior fecha");
+        assert_eq!(app.discovery_link.as_deref(), Some(SECOND));
+        assert!(
+            app.discovery
+                .as_ref()
+                .expect("discovery da segunda sala")
+                .registry
+                .lock()
+                .unwrap()
+                .origins(now)
+                .is_empty(),
+            "presença Live da sala anterior não pode ser reaproveitada"
+        );
+        assert_eq!(app.tela(), Tela::Aguardando);
+
+        let live_second = PresenceNotice {
+            instance: new_presence_instance(),
+            connection: 1,
+            revision: 1,
+            kind: PresenceKind::Live,
+            expires_at: now + PRESENCE_TTL_SECS,
+        };
+        app.discovery
+            .as_ref()
+            .expect("discovery da segunda sala")
+            .registry
+            .lock()
+            .unwrap()
+            .note(true, &live_second, now);
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        let _ = run_ui(&ctx, vec![], |ui| app.watch_aguardando(ui));
+        assert_eq!(app.watches.len(), 1, "Live da segunda sala abre 2.2");
+        assert_eq!(app.watches[0].room_link, SECOND);
+        assert_eq!(app.tela(), Tela::Conectando);
+    }
+
+    #[test]
+    fn online_presence_is_not_last_live_and_live_event_opens_connecting() {
+        use crate::relay::simulated_broker::SimulatedBroker;
+        use crate::relay::{
+            PRESENCE_TTL_SECS, PresenceKind, PresenceNotice, new_presence_instance,
+        };
+        let broker = SimulatedBroker::start();
+        let mut app = App::test_fixture();
+        app.cfg.brokers = vec![broker.url()];
+        app.nav = Intencao::Assistir;
+        let link = "instscreen://sala/sala-online-presenca#t=TokenOnline123";
+        app.watch_link = link.to_string();
+        app.ensure_discovery(Some(link.to_string()));
+        let now = crate::platform::clock::now_secs();
+        let instance = new_presence_instance();
+        let online = PresenceNotice {
+            instance: instance.clone(),
+            connection: 1,
+            revision: 1,
+            kind: PresenceKind::Online,
+            expires_at: now + PRESENCE_TTL_SECS,
+        };
+        app.discovery
+            .as_ref()
+            .expect("discovery")
+            .registry
+            .lock()
+            .unwrap()
+            .note(true, &online, now);
+        let ctx = eframe::egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        let out = run_ui(&ctx, vec![], |ui| app.watch_aguardando(ui));
+        let texts = rendered_texts(&out);
+        assert!(
+            texts.iter().any(|t| t.contains("ÚLTIMA VEZ AO VIVO: —")),
+            "Online não é episódio Live: {texts:?}"
+        );
+        assert!(app.watches.is_empty(), "Online não abre 2.2");
+        assert_eq!(app.tela(), Tela::Aguardando);
+
+        let live = PresenceNotice {
+            instance,
+            connection: 1,
+            revision: 2,
+            kind: PresenceKind::Live,
+            expires_at: now + PRESENCE_TTL_SECS,
+        };
+        app.discovery
+            .as_ref()
+            .expect("discovery")
+            .registry
+            .lock()
+            .unwrap()
+            .note(true, &live, now);
+        let _ = run_ui(&ctx, vec![], |ui| app.watch_aguardando(ui));
+        assert_eq!(app.watches.len(), 1, "transição para Live abre 2.2");
+        assert_eq!(app.tela(), Tela::Conectando);
+    }
+
+    #[test]
+    fn overlay_hides_after_three_seconds_even_with_pointer_stationary_on_bar() {
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-overlay#t=TokenOverlay123",
+            Phase::Live,
+        );
+        app.watches.push(stream);
+        app.focus = 0;
+        let ctx = eframe::egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        let bar_pos = pos2(640.0, 690.0);
+        let out = run_ui(
+            &ctx,
+            vec![eframe::egui::Event::PointerMoved(bar_pos)],
+            |ui| app.watch_assistindo(ui),
+        );
+        assert!(
+            rendered_texts(&out)
+                .iter()
+                .any(|t| t.to_lowercase().contains("tela cheia")),
+            "overlay appears with activity"
+        );
+        app.last_move = Instant::now() - Duration::from_secs(4);
+        let stale = app.last_move;
+        // Same pointer position, no delta: stationary over the bar.
+        let out = run_ui(
+            &ctx,
+            vec![eframe::egui::Event::PointerMoved(bar_pos)],
+            |ui| app.watch_assistindo(ui),
+        );
+        let texts = rendered_texts(&out);
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.to_lowercase().contains("tela cheia")),
+            "overlay must hide after 3s with pointer stationary over bar: {texts:?}"
+        );
+        assert_eq!(
+            app.last_move, stale,
+            "stationary pointer over the bar must not refresh the idle timer"
+        );
+        let out = run_ui(
+            &ctx,
+            vec![eframe::egui::Event::PointerMoved(pos2(640.0, 640.0))],
+            |ui| app.watch_assistindo(ui),
+        );
+        assert!(app.last_move > stale);
+        assert!(
+            rendered_texts(&out)
+                .iter()
+                .any(|t| t.to_lowercase().contains("tela cheia")),
+            "moving the pointer shows the overlay again"
+        );
+    }
+
+    #[test]
+    fn watching_overlay_controls_volume_fullscreen_and_leave_work() {
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.cfg.stream_volume = 0.8;
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-controles#t=TokenControles123",
+            Phase::Live,
+        );
+        app.watches.push(stream);
+        app.focus = 0;
+        app.sync_watch_volumes();
+        let ctx = eframe::egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        // Linux maps Segoe PUA icons through `gl()`/`icon_glyph()`; click the glyph actually rendered.
+        let volume_glyph = crate::app::theme::gl("\u{E767}").into_owned();
+        let muted_glyph = crate::app::theme::gl("\u{E74F}").into_owned();
+        let vol = |app: &App| {
+            f32::from_bits(
+                app.watches[0]
+                    .watch
+                    .volume
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        assert!((vol(&app) - 0.8).abs() < 0.01);
+
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            &volume_glyph,
+        );
+        assert!(app.watches[0].muted, "mute control mutes the stream");
+        assert_eq!(vol(&app), 0.0, "muted stream volume reaches the watch");
+
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            &muted_glyph,
+        );
+        assert!(!app.watches[0].muted, "unmute control restores audio");
+        assert!((vol(&app) - 0.8).abs() < 0.01);
+
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "Tela cheia",
+        );
+        assert!(app.fullscreen, "fullscreen control toggles fullscreen on");
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "Sair da tela cheia",
+        );
+        assert!(!app.fullscreen, "fullscreen control toggles fullscreen off");
+
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "Sair",
+        );
+        assert!(app.watches.is_empty(), "leave control closes the watch");
+        assert_eq!(app.nav, Intencao::Inicio);
+        assert_eq!(app.tela(), Tela::Inicio);
+    }
+
+    #[test]
+    fn initial_failure_screen_shows_real_code_and_retry_restarts_clean_attempt() {
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-erro-retry#t=TokenErro123",
+            Phase::Ended {
+                title: "Não deu para conectar".into(),
+                text: "Nenhum dos dois lados tem IPv6; NAT restritivo ou firewall bloqueou a conexão direta (CGNAT).".into(),
+            },
+        );
+        stream.watch.test_initial_ice_failure();
+        app.watches.push(stream);
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Erro);
+        let ctx = eframe::egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let rendered = rendered_texts(&out).join("\n");
+        assert!(
+            rendered.contains("CÓDIGO: ICE-TIMEOUT · 1 TENTATIVA"),
+            "3.1 shows the real diagnostic code: {rendered}"
+        );
+        assert!(
+            rendered.to_lowercase().contains("tentar de novo"),
+            "3.1 shows the retry action: {rendered}"
+        );
+
+        click_text(&ctx, |ui| app.watch_erro(ui), "Tentar de novo");
+        assert_eq!(
+            app.watches[0].watch.connection_status().state,
+            ConnectionState::Trying { attempt: 2 }
+        );
+        assert!(
+            matches!(app.watches[0].watch.phase(), Phase::Connecting(_)),
+            "retry leaves the error screen immediately for 2.2"
+        );
+        assert_eq!(app.tela(), Tela::Conectando);
+    }
+
+    #[test]
+    fn retry_button_does_not_replace_auto_attempt_already_trying() {
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-auto-race#t=TokenRace123",
+            Phase::Ended {
+                title: "Não deu para conectar".into(),
+                text: "falha inicial".into(),
+            },
+        );
+        stream.watch.test_initial_ice_failure();
+        assert_eq!(
+            stream.watch.manual_retry(),
+            crate::conexao::RetryAction::Start { attempt: 2 }
+        );
+        app.watches.push(stream);
+        app.focus = 0;
+        assert_eq!(
+            app.watches[0].watch.connection_status().state,
+            ConnectionState::Trying { attempt: 2 }
+        );
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let rendered = rendered_texts(&out).join("\n");
+        assert!(
+            rendered.to_lowercase().contains("tentar de novo"),
+            "3.1 still renders the retry action: {rendered}"
+        );
+        click_text(&ctx, |ui| app.watch_erro(ui), "Tentar de novo");
+        let status = app.watches[0].watch.connection_status();
+        assert_eq!(
+            status.state,
+            ConnectionState::Trying { attempt: 2 },
+            "the active automatic attempt 2 must not be replaced by reconnect_stream"
+        );
+        assert!(
+            status.diagnostic.is_some(),
+            "preserved failed-attempt diagnostic proves the watch was not replaced"
+        );
+        assert!(
+            matches!(app.watches[0].watch.phase(), Phase::Ended { .. }),
+            "no fresh watch was spawned while the auto attempt is active"
+        );
+    }
+
+    #[test]
+    fn live_origin_initial_signal_failure_reaches_error_screen_with_retry() {
+        use crate::relay::RoomDecision;
+        use crate::viewer::{
+            AttemptMeta, End, InternetRecovery, InternetRetryState, Link, end_phase,
+            recover_internet_attempt_with_decision,
+        };
+        let mut connection = crate::conexao::Connection::new();
+        let mut retry_state = InternetRetryState::default();
+        let recovery = recover_internet_attempt_with_decision(
+            &mut connection,
+            Err((End::Signal("tempo esgotado".into()), false)),
+            AttemptMeta::default(),
+            Some(RoomDecision::Live),
+            &mut retry_state,
+            Instant::now(),
+        );
+        let InternetRecovery::Terminal(end) = recovery else {
+            panic!("expected terminal error for live origin pre-SDP failure, got {recovery:?}");
+        };
+        let phase = end_phase(
+            end,
+            &Link::Internet {
+                room: "sala".into(),
+                token: "t".into(),
+            },
+        );
+        assert!(matches!(phase, Phase::Ended { .. }));
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-live-erro#t=TokenLiveErro123",
+            phase,
+        );
+        stream.watch.test_before_sdp();
+        app.watches.push(stream);
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Erro);
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let rendered = rendered_texts(&out).join("\n");
+        assert!(
+            rendered.contains("CÓDIGO:"),
+            "3.1 shows the diagnostic code line: {rendered}"
+        );
+        assert!(
+            rendered.to_lowercase().contains("tentar de novo"),
+            "3.1 offers TENTAR DE NOVO: {rendered}"
+        );
+        assert!(
+            rendered.contains("Não foi possível falar com quem transmite"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn terminal_failure_without_retry_schedule_still_offers_retry_action() {
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-terminal#t=TokenTerminal123",
+            Phase::Ended {
+                title: "Não foi possível falar com quem transmite".into(),
+                text: "O serviço de sinalização não respondeu.".into(),
+            },
+        );
+        app.watches.push(stream);
+        app.focus = 0;
+        let ctx = eframe::egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let rendered = rendered_texts(&out).join("\n");
+        assert!(
+            rendered.to_lowercase().contains("tentar de novo"),
+            "3.1 must always offer TENTAR DE NOVO, even for terminal failures: {rendered}"
+        );
+    }
+
+    #[test]
+    fn presence_live_event_moves_waiting_screen_to_connecting() {
+        use crate::relay::PresenceKind;
+        use crate::relay::simulated_broker::SimulatedBroker;
+
+        let broker = SimulatedBroker::start();
+        let mut app = App::test_fixture();
+        app.cfg.brokers = vec![broker.url()];
+        app.nav = Intencao::Assistir;
+        let link = "instscreen://sala/sala-presenca#t=TokenPresenca123456";
+        app.watch_link = link.to_string();
+        assert_eq!(app.tela(), Tela::Aguardando);
+        app.ensure_discovery(Some(link.to_string()));
+        let now = crate::platform::clock::now_secs();
+        let notice = crate::relay::PresenceNotice {
+            instance: crate::relay::new_presence_instance(),
+            connection: 1,
+            revision: 1,
+            kind: PresenceKind::Live,
+            expires_at: now + crate::relay::PRESENCE_TTL_SECS,
+        };
+        app.discovery
+            .as_ref()
+            .expect("discovery")
+            .registry
+            .lock()
+            .unwrap()
+            .note(true, &notice, now);
+
+        let ctx = eframe::egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                app.watch_aguardando(ui);
+            });
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(app.watches.len(), 1, "live presence opens the watch");
+        assert_eq!(app.tela(), Tela::Conectando);
+        assert!(matches!(
+            app.focused().expect("watch").watch.phase(),
+            crate::viewer::Phase::Connecting(_)
+        ));
+    }
+
+    fn seed_stats(
+        watch: &Watch,
+        kind: TrackKind,
+        w: u32,
+        h: u32,
+        fps: f32,
+        kbps: u32,
+        rtt: Option<u32>,
+    ) {
+        let st = crate::viewer::WatchStats {
+            w,
+            h,
+            fps,
+            kbps,
+            rtt_ms: rtt,
+            ..Default::default()
+        };
+        *watch.track(kind).stats.lock().unwrap() = st.clone();
+        if kind == TrackKind::Screen {
+            *watch.stats.lock().unwrap() = st;
+        }
+    }
+
+    fn fresh_ctx() -> eframe::egui::Context {
+        let ctx = eframe::egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        ctx
+    }
+
+    fn live_room(app: &mut App, n: usize, webcam: bool) {
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        for i in 0..n {
+            let s = inert_stream(
+                app,
+                &format!("instscreen://sala/sala-multi-{i}#t=Token{i}"),
+                Phase::Live,
+            );
+            if webcam {
+                s.watch.test_set_track_present(TrackKind::Webcam, true);
+                seed_stats(&s.watch, TrackKind::Webcam, 640, 360, 30.0, 900, Some(30));
+            }
+            app.watches.push(s);
+        }
+        app.focus = 0;
+        app.sync_sender_focus();
+    }
+
+    #[test]
+    fn focus_layout_shows_thumbnails_webcams_pip_hint_and_real_quality() {
+        let mut app = App::test_fixture();
+        live_room(&mut app, 4, true);
+        for (i, s) in app.watches.iter().enumerate() {
+            let (w, h, fps, kbps, rtt) = if i == 0 {
+                (1920, 1080, 60.0, 5000, Some(42))
+            } else {
+                (1280, 720, 30.0, 3000, Some(38))
+            };
+            seed_stats(&s.watch, TrackKind::Screen, w, h, fps, kbps, rtt);
+        }
+        app.watch_layout = super::WatchLayout::Focus;
+        app.sync_sender_focus();
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        });
+        let texts = rendered_texts(&out);
+        let joined = texts.join("\n");
+        assert!(
+            texts.iter().any(|t| t == "FOCAR"),
+            "FOCAR em cada miniatura: {texts:?}"
+        );
+        assert!(joined.contains("WEBCAMS"), "{joined}");
+        assert!(
+            joined.contains("CLIQUE NUMA MINIATURA PARA TROCAR O FOCO"),
+            "{joined}"
+        );
+        assert!(joined.contains("TRANSMITIR TAMBÉM"), "{joined}");
+        assert!(joined.contains("1080P60"), "{joined}");
+        assert!(joined.contains("42 ms"), "{joined}");
+        assert!(
+            joined.contains("720P30"),
+            "miniatura com qualidade real: {joined}"
+        );
+        assert!(
+            joined.contains("360P30"),
+            "webcams com qualidade real: {joined}"
+        );
+
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "FOCAR",
+        );
+        assert_eq!(app.focus, 1);
+        assert_eq!(app.watch_layout, super::WatchLayout::Focus);
+        assert_eq!(
+            app.watches[1].watch.desired_layer(TrackKind::Screen),
+            Some(Layer::High)
+        );
+        assert_eq!(
+            app.watches[0].watch.desired_layer(TrackKind::Screen),
+            Some(Layer::Low)
+        );
+    }
+
+    #[test]
+    fn transmit_also_opens_picker_while_there_is_room_and_blocks_at_four() {
+        let mut app = App::test_fixture();
+        live_room(&mut app, 3, false);
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        });
+        assert!(
+            rendered_texts(&out)
+                .iter()
+                .any(|t| t.contains("TRANSMITIR TAMBÉM"))
+        );
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "TRANSMITIR TAMBÉM",
+        );
+        assert_eq!(app.nav, Intencao::Escolher);
+        assert_eq!(app.tela(), Tela::Escolher);
+
+        app.nav = Intencao::Assistir;
+        let fourth = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-multi-3#t=Token3",
+            Phase::Live,
+        );
+        app.watches.push(fourth);
+        app.focus = 0;
+        app.sync_sender_focus();
+        let out = run_ui(&ctx, vec![], |ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        });
+        let joined = rendered_texts(&out).join("\n");
+        assert!(joined.contains("SALA CHEIA"), "{joined}");
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "TRANSMITIR TAMBÉM",
+        );
+        assert_eq!(app.nav, Intencao::Assistir);
+        assert_eq!(app.tela(), Tela::Assistindo);
+        assert_eq!(app.watches.len(), 4);
+    }
+
+    #[test]
+    fn focus_switch_between_three_origins_measures_under_one_second() {
+        let mut app = App::test_fixture();
+        live_room(&mut app, 3, false);
+        app.watch_layout = super::WatchLayout::Focus;
+        app.sync_sender_focus();
+        let ctx = fresh_ctx();
+        let started = Instant::now();
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "FOCAR",
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "troca de estado do foco em <1 s: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(app.focus, 1);
+        assert_eq!(
+            app.watches[1].watch.desired_layer(TrackKind::Screen),
+            Some(Layer::High)
+        );
+        assert_eq!(
+            app.watches[1].watch.desired_layer(TrackKind::Webcam),
+            Some(Layer::Low)
+        );
+        assert_eq!(
+            app.watches[0].watch.desired_layer(TrackKind::Screen),
+            Some(Layer::Low)
+        );
+        assert_eq!(
+            app.watches[2].watch.desired_layer(TrackKind::Screen),
+            Some(Layer::Low)
+        );
+        app.watches[1].watch.test_complete_pending_focus_switch(
+            TrackKind::Screen,
+            crate::stats::FocusWait::Immediate,
+        );
+        let (immediate, limited) = app.watches[1].watch.focus_latencies(TrackKind::Screen);
+        let measured = immediate.expect("medido");
+        assert!(measured < Duration::from_secs(1), "meta <1 s: {measured:?}");
+        assert!(
+            measured <= started.elapsed(),
+            "a latência medida precisa caber no tempo real desde o clique, sem valor injetado"
+        );
+        assert_eq!(limited, None);
+        assert_eq!(
+            app.watches[1].watch.focus_pending_wait(TrackKind::Screen),
+            None,
+            "a medição pendente foi concluída pelo contrato real do tracker"
+        );
+    }
+
+    #[test]
+    fn enlarged_webcam_keeps_screen_pip_and_returns_preserving_focus() {
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        for s in &app.watches {
+            seed_stats(
+                &s.watch,
+                TrackKind::Screen,
+                1920,
+                1080,
+                60.0,
+                5000,
+                Some(42),
+            );
+            seed_stats(
+                &s.watch,
+                TrackKind::Webcam,
+                1920,
+                1080,
+                30.0,
+                2500,
+                Some(40),
+            );
+        }
+        app.watch_layout = super::WatchLayout::Grid;
+        app.sync_sender_focus();
+        let ctx = fresh_ctx();
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "Tela 1 · webcam",
+        );
+        assert_eq!(app.focus, 0);
+        assert_eq!(app.watches[0].focus_kind, TrackKind::Webcam);
+        assert_eq!(app.watch_layout, super::WatchLayout::Focus);
+        let out = run_ui(&ctx, vec![], |ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        });
+        let joined = rendered_texts(&out).join("\n");
+        assert!(joined.contains("CAM"), "{joined}");
+        assert!(joined.contains("TROCANDO QUALIDADE…"), "{joined}");
+        assert!(joined.contains("1080P30 · CAMADA ALTA"), "{joined}");
+        assert!(joined.contains("TELA · TELA 1"), "PiP da tela: {joined}");
+        assert!(joined.contains("VOLTAR PARA A TELA"), "{joined}");
+
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "VOLTAR PARA A TELA",
+        );
+        assert_eq!(app.focus, 0);
+        assert_eq!(app.watches[0].focus_kind, TrackKind::Screen);
+        assert_eq!(app.watch_layout, super::WatchLayout::Focus);
+        assert_eq!(
+            app.watches[0].watch.desired_layer(TrackKind::Screen),
+            Some(Layer::High)
+        );
+        assert_eq!(
+            app.watches[0].watch.desired_layer(TrackKind::Webcam),
+            Some(Layer::Low)
+        );
+        let out = run_ui(&ctx, vec![], |ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        });
+        assert!(
+            !rendered_texts(&out)
+                .iter()
+                .any(|t| t.contains("VOLTAR PARA A TELA")),
+            "botão de retorno some ao voltar para a tela"
+        );
+    }
+
+    #[test]
+    fn sound_quality_panel_shows_real_quality_and_per_origin_volume() {
+        let mut app = App::test_fixture();
+        live_room(&mut app, 3, true);
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            1920,
+            1080,
+            60.0,
+            5000,
+            Some(42),
+        );
+        seed_stats(
+            &app.watches[1].watch,
+            TrackKind::Screen,
+            1280,
+            720,
+            30.0,
+            3000,
+            Some(35),
+        );
+        seed_stats(
+            &app.watches[2].watch,
+            TrackKind::Screen,
+            1280,
+            720,
+            30.0,
+            3000,
+            Some(38),
+        );
+        app.watch_layout = super::WatchLayout::Focus;
+        app.watches[1].volume = 0.6;
+        app.watches[2].muted = true;
+        app.cfg.stream_volume = 1.0;
+        app.sync_watch_volumes();
+        app.sync_sender_focus();
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, Layer::High);
+        let ctx = fresh_ctx();
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "SOM",
+        );
+        let out = run_ui(&ctx, vec![], |ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        });
+        let joined = rendered_texts(&out).join("\n");
+        for needle in [
+            "SOM E QUALIDADE",
+            "VOLUME POR STREAMER",
+            "3 CANAIS",
+            "TELA 1",
+            "EM FOCO · TOCANDO",
+            "100%",
+            "60%",
+            "0% · MUDO",
+            "QUALIDADE",
+            "TELA EM FOCO",
+            "1080P60 · CAMADA ALTA",
+            "MINIATURAS",
+            "720P30",
+            "WEBCAMS",
+            "360P30",
+            "5.0 Mbps",
+            "42 ms",
+            "DECODIFICAÇÃO",
+        ] {
+            assert!(joined.contains(needle), "faltou {needle:?} em:\n{joined}");
+        }
+
+        // Valores mudam com os dados reais (nada chumbado).
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            1920,
+            1080,
+            50.0,
+            1500,
+            Some(77),
+        );
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, Layer::Low);
+        let out = run_ui(&ctx, vec![], |ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        });
+        let joined = rendered_texts(&out).join("\n");
+        assert!(joined.contains("1080P50 · CAMADA BAIXA"), "{joined}");
+        assert!(joined.contains("1.5 Mbps"), "{joined}");
+        assert!(joined.contains("77 ms"), "{joined}");
+        assert!(!joined.contains("CAMADA ALTA"), "{joined}");
+
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "×",
+        );
+        let out = run_ui(&ctx, vec![], |ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        });
+        assert!(
+            !rendered_texts(&out)
+                .iter()
+                .any(|t| t.contains("VOLUME POR STREAMER")),
+            "painel fecha no ×"
+        );
+    }
+
+    #[test]
+    fn per_origin_volume_and_mute_reach_each_watch_playback_gain() {
+        let mut app = App::test_fixture();
+        live_room(&mut app, 3, false);
+        app.cfg.stream_volume = 1.0;
+        app.sync_watch_volumes();
+        let ctx = fresh_ctx();
+        let gain = |app: &App, i: usize| {
+            f32::from_bits(
+                app.watches[i]
+                    .watch
+                    .volume
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        app.apply_stream_actions(
+            &ctx,
+            vec![
+                StreamAction::SetVolume(1, 0.6),
+                StreamAction::SetVolume(2, 0.35),
+                StreamAction::ToggleMute(2),
+            ],
+        );
+        assert!((gain(&app, 0) - 1.0).abs() < 1e-6);
+        assert!((gain(&app, 1) - 0.6).abs() < 1e-6);
+        assert_eq!(gain(&app, 2), 0.0);
+        assert!(app.watches[2].muted);
+
+        app.cfg.stream_volume = 0.5;
+        app.sync_watch_volumes();
+        assert!((gain(&app, 0) - 0.5).abs() < 1e-6);
+        assert!((gain(&app, 1) - 0.3).abs() < 1e-6);
+        assert_eq!(gain(&app, 2), 0.0);
+
+        app.apply_stream_actions(&ctx, vec![StreamAction::SetVolume(2, 0.4)]);
+        assert!(!app.watches[2].muted);
+        assert!((gain(&app, 2) - 0.2).abs() < 1e-6);
+        assert!((gain(&app, 0) - 0.5).abs() < 1e-6);
+        assert!((gain(&app, 1) - 0.3).abs() < 1e-6);
+    }
+
+    fn hot_room_costs(owner: &str) -> Vec<crate::stats::TrackCost> {
+        vec![
+            crate::stats::TrackCost {
+                key: format!("{owner}tela"),
+                is_focus: false,
+                decode_ms: 240.0 / 60.0,
+                fps: 60.0,
+                proven: None,
+            },
+            crate::stats::TrackCost {
+                key: format!("{owner}webcam"),
+                is_focus: false,
+                decode_ms: 360.0 / 60.0,
+                fps: 60.0,
+                proven: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn modo_leve_notice_in_26_first_steps_and_32_card_only_last() {
+        use crate::stats::ModoLeveStep;
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        // Miniatura real já na camada baixa 360p30 para o aviso ser fiel.
+        seed_stats(
+            &app.watches[1].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            30.0,
+            1200,
+            Some(35),
+        );
+        let budget = app.decode_budget.clone();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w-teste:");
+        budget.set_focus_key(Some("w-teste:tela".to_string()));
+        let ctx = fresh_ctx();
+        let costs = hot_room_costs("w-teste:");
+        let render = |app: &mut App, ctx: &eframe::egui::Context| {
+            let out = run_ui(ctx, vec![], |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            });
+            rendered_texts(&out).join("\n")
+        };
+
+        let first = budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        assert_eq!(first.level, crate::stats::DecodeLevel::ThumbnailsPaused);
+        click_text(
+            &ctx,
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+            "SOM",
+        );
+        let joined = render(&mut app, &ctx);
+        assert!(
+            joined.contains(
+                "PC NO LIMITE — MINIATURAS EM QUALIDADE MENOR PARA MANTER O FOCO EM 1080P60"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("MINIATURAS DE TELA EM 360P30"), "{joined}");
+        assert!(!joined.contains("MODO LEVE ATIVADO"), "{joined}");
+        assert!(
+            !joined.to_uppercase().contains("VOLTAR PARA 1080P60"),
+            "{joined}"
+        );
+
+        let second = budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+        assert_eq!(
+            budget.modo_leve_step(),
+            ModoLeveStep::ThumbnailsWebcamsPaused
+        );
+        assert_eq!(second.paused_keys, vec!["w-teste:webcam"]);
+        let joined = render(&mut app, &ctx);
+        assert!(joined.contains("PC NO LIMITE"), "{joined}");
+        assert!(
+            joined.contains("WEBCAMS DAS MINIATURAS PAUSADAS"),
+            "{joined}"
+        );
+        assert!(!joined.contains("MODO LEVE ATIVADO"), "{joined}");
+        assert!(
+            !joined.to_uppercase().contains("VOLTAR PARA 1080P60"),
+            "{joined}"
+        );
+
+        let last = budget.publish_at("w-teste:", session, costs, Instant::now());
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
+        assert!(last.reduce_focus);
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            30.0,
+            2500,
+            Some(42),
+        );
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, crate::media::encoder::Layer::Low);
+        let joined = render(&mut app, &ctx);
+        assert!(joined.contains("MODO LEVE ATIVADO"), "{joined}");
+        assert!(
+            joined.contains("Seu PC estava sofrendo, então caímos para 360p30 para não travar."),
+            "{joined}"
+        );
+        assert!(!joined.contains("720p30"), "{joined}");
+        assert!(
+            joined.to_uppercase().contains("VOLTAR PARA 1080P60"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("PC NO LIMITE"),
+            "3.2 substitui o aviso da 2.6: {joined}"
+        );
+    }
+
+    #[test]
+    fn modo_leve_card_requires_focused_screen_confirmed_reduction() {
+        use crate::stats::ModoLeveStep;
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            1920,
+            1080,
+            60.0,
+            5000,
+            Some(42),
+        );
+        let budget = app.decode_budget.clone();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w-teste:");
+        budget.set_focus_key(Some("w-teste:tela".to_string()));
+        let costs = hot_room_costs("w-teste:");
+        for _ in 0..3 {
+            budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+        }
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
+        let ctx = fresh_ctx();
+        let render = |app: &mut App, ctx: &eframe::egui::Context| {
+            let out = run_ui(ctx, vec![], |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            });
+            rendered_texts(&out).join("\n")
+        };
+
+        let joined = render(&mut app, &ctx);
+        assert!(
+            !joined.contains("MODO LEVE ATIVADO"),
+            "focus still decoding 1080p60 while awaiting the low keyframe: {joined}"
+        );
+        assert!(!joined.contains("caímos para 360p30"), "{joined}");
+
+        app.watches[0].focus_kind = TrackKind::Webcam;
+        let joined = render(&mut app, &ctx);
+        assert!(
+            !joined.contains("MODO LEVE ATIVADO"),
+            "webcam focus has a 360p30 low layer, not the screen card: {joined}"
+        );
+        assert!(
+            !joined.contains("360p30") && !joined.contains("720p30"),
+            "must never announce a reduced screen card for a webcam: {joined}"
+        );
+
+        app.watches[0].focus_kind = TrackKind::Screen;
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, crate::media::encoder::Layer::Low);
+        // 720p30 ainda não é a baixa 360p30 final: não pode confirmar 3.2.
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            1280,
+            720,
+            30.0,
+            2500,
+            Some(42),
+        );
+        let joined = render(&mut app, &ctx);
+        assert!(
+            !joined.contains("MODO LEVE ATIVADO"),
+            "720p30 não confirma a camada baixa 360p30 do último degrau: {joined}"
+        );
+        // 360p60 tampouco: a baixa real entrega 30 fps.
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            60.0,
+            2500,
+            Some(42),
+        );
+        let joined = render(&mut app, &ctx);
+        assert!(
+            !joined.contains("MODO LEVE ATIVADO"),
+            "360p60 não é a cadência da camada baixa 360p30: {joined}"
+        );
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            30.0,
+            2500,
+            Some(42),
+        );
+        let joined = render(&mut app, &ctx);
+        assert!(
+            joined.contains("MODO LEVE ATIVADO"),
+            "focused screen confirmed real 360p30 low layer frames: {joined}"
+        );
+        assert!(joined.contains("caímos para 360p30"), "{joined}");
+        assert!(!joined.contains("720p30"), "{joined}");
+    }
+
+    #[test]
+    fn modo_leve_voltar_1080p60_suspends_until_leaving_watch() {
+        use crate::stats::{DecodeLevel, ModoLeveStep};
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        let budget = app.decode_budget.clone();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w-teste:");
+        budget.set_focus_key(Some("w-teste:tela".to_string()));
+        let ctx = fresh_ctx();
+        let costs = hot_room_costs("w-teste:");
+        for _ in 0..3 {
+            budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+        }
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            30.0,
+            2500,
+            Some(42),
+        );
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, crate::media::encoder::Layer::Low);
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        };
+        click_text(&ctx, |ui| draw(&mut app, ui), "VOLTAR PARA 1080p60");
+        assert!(budget.manual_override_active());
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Normal);
+
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(!joined.contains("MODO LEVE ATIVADO"), "{joined}");
+        assert!(
+            !joined.to_uppercase().contains("VOLTAR PARA 1080P60"),
+            "{joined}"
+        );
+
+        // Enquanto assiste, o automático fica suspenso mesmo sob sobrecarga.
+        for _ in 0..3 {
+            let plan = budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+            assert_eq!(plan.level, DecodeLevel::Normal);
+            assert!(plan.paused_keys.is_empty());
+            assert!(!plan.reduce_focus);
+        }
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Normal);
+
+        // Sair da tela de assistir encerra o override e a próxima sessão degrada.
+        app.leave_watching(&ctx);
+        assert!(app.watches.is_empty());
+        assert!(!budget.manual_override_active());
+        let next = budget.begin_owner_session("w-nova:");
+        budget.set_focus_key(Some("w-nova:tela".to_string()));
+        let fresh = budget.publish_at(
+            "w-nova:",
+            next,
+            vec![crate::stats::TrackCost {
+                key: "w-nova:tela".to_string(),
+                is_focus: false,
+                decode_ms: 600.0 / 60.0,
+                fps: 60.0,
+                proven: None,
+            }],
+            Instant::now(),
+        );
+        assert_eq!(fresh.level, DecodeLevel::ThumbnailsPaused);
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+    }
+
+    #[test]
+    fn software_720p30_thumbnail_does_not_announce_360p30_under_modo_leve() {
+        use crate::stats::ModoLeveStep;
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        let budget = app.decode_budget.clone();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w-teste:");
+        budget.set_focus_key(Some("w-teste:tela".into()));
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            1920,
+            1080,
+            60.0,
+            5000,
+            Some(42),
+        );
+        // Remetente sem GPU: a única camada baixa fica no teto 720p30.
+        seed_stats(
+            &app.watches[1].watch,
+            TrackKind::Screen,
+            1280,
+            720,
+            30.0,
+            2500,
+            Some(35),
+        );
+        let costs = hot_room_costs("w-teste:");
+        budget.publish_at("w-teste:", session, costs, Instant::now());
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        let ctx = fresh_ctx();
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        };
+        click_text(&ctx, |ui| draw(&mut app, ui), "SOM");
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(joined.contains("PC NO LIMITE"), "{joined}");
+        assert!(
+            !joined.contains("MINIATURAS DE TELA EM 360P30")
+                && !joined.contains("MINIATURAS EM 360P30"),
+            "miniatura 720p30 real não pode anunciar 360p30: {joined}"
+        );
+        assert!(
+            joined.contains("MINIATURAS DE TELA EM 720P30"),
+            "o aviso reflete a resolução real entregue: {joined}"
+        );
+        seed_stats(
+            &app.watches[1].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            30.0,
+            1200,
+            Some(35),
+        );
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(
+            joined.contains("MINIATURAS DE TELA EM 360P30"),
+            "com miniatura real 360p30 o aviso anuncia 360p30: {joined}"
+        );
+    }
+
+    #[test]
+    fn initial_failure_with_live_shows_distinct_signal_codes_on_31() {
+        use crate::relay::RoomDecision;
+        use crate::viewer::{
+            AttemptMeta, End, InternetRecovery, InternetRetryState, Link, end_phase,
+            recover_internet_attempt_with_decision,
+        };
+        let render = |detail: &str| {
+            let mut connection = crate::conexao::Connection::new();
+            let mut retry_state = InternetRetryState::default();
+            let recovery = recover_internet_attempt_with_decision(
+                &mut connection,
+                Err((End::Signal(detail.into()), false)),
+                AttemptMeta::default(),
+                Some(RoomDecision::Live),
+                &mut retry_state,
+                Instant::now(),
+            );
+            let InternetRecovery::Terminal(end) = recovery else {
+                panic!("expected terminal error for live origin, got {recovery:?}");
+            };
+            let phase = end_phase(
+                end,
+                &Link::Internet {
+                    room: "sala".into(),
+                    token: "t".into(),
+                },
+            );
+            let mut app = App::test_fixture();
+            app.cfg.brokers.clear();
+            app.nav = Intencao::Assistir;
+            let stream = inert_stream(
+                &mut app,
+                "instscreen://sala/sala-cause#t=TokenCause123",
+                phase,
+            );
+            stream.watch.test_before_sdp();
+            app.watches.push(stream);
+            app.focus = 0;
+            assert_eq!(app.tela(), Tela::Erro);
+            let ctx = fresh_ctx();
+            let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+            rendered_texts(&out).join("\n")
+        };
+        let timeout = render("sem resposta do host");
+        let rejected = render("SDP: oferta inválida");
+        assert!(
+            timeout.contains("CÓDIGO: SIGNAL-TIMEOUT"),
+            "host timeout tem código próprio: {timeout}"
+        );
+        assert!(
+            timeout.to_lowercase().contains("tempo limite"),
+            "host timeout explica a causa: {timeout}"
+        );
+        assert!(
+            rejected.contains("CÓDIGO: SDP-REJECTED"),
+            "rejeição SDP tem código próprio: {rejected}"
+        );
+        assert!(
+            rejected.to_lowercase().contains("sdp"),
+            "rejeição SDP explica a causa: {rejected}"
+        );
+        assert_ne!(timeout, rejected, "3.1 não pode achatar as duas causas");
+    }
+
+    #[test]
+    fn modo_leve_card_32_uses_delivered_low_layer_not_stats_heuristic() {
+        use crate::media::encoder::Layer;
+        use crate::stats::ModoLeveStep;
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        let budget = app.decode_budget.clone();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w-teste:");
+        budget.set_focus_key(Some("w-teste:tela".to_string()));
+        let costs = hot_room_costs("w-teste:");
+        for _ in 0..3 {
+            budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+        }
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
+        // Fonte de 360p que ainda está decodificando a camada alta a 27 fps
+        // num PC sobrecarregado: só a estatística não prova a camada baixa.
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            640,
+            360,
+            27.0,
+            2500,
+            Some(42),
+        );
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, Layer::High);
+        let ctx = fresh_ctx();
+        let render = |app: &mut App, ctx: &eframe::egui::Context| {
+            let out = run_ui(ctx, vec![], |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            });
+            rendered_texts(&out).join("\n")
+        };
+        let high = render(&mut app, &ctx);
+        assert!(
+            !high.contains("MODO LEVE ATIVADO"),
+            "camada alta entregue não pode confirmar a troca para 360p30: {high}"
+        );
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, Layer::Low);
+        let low = render(&mut app, &ctx);
+        assert!(
+            low.contains("MODO LEVE ATIVADO"),
+            "camada baixa realmente entregue confirma o card 3.2: {low}"
+        );
+        assert!(low.contains("caímos para 360p30"), "{low}");
+    }
+
+    #[test]
+    fn live_discovered_secondary_timeout_reaches_31_with_signal_timeout_code() {
+        use crate::relay::RoomDecision;
+        use crate::viewer::{
+            AttemptMeta, End, InternetRecovery, InternetRetryState, Link, OriginTarget, end_phase,
+            presence_decision_for_attempt, recover_internet_attempt_with_decision,
+        };
+        let target = Some(OriginTarget {
+            identity: "tx-secundario".into(),
+            owner: false,
+        });
+        let res: Result<(), (End, bool)> =
+            Err((End::SignalTimeout("sem resposta do host".into()), false));
+        // Joiner direto não assina presença do dono: o gate fica no estado
+        // bruto Waiting, sem evidência própria; a tentativa publicou a oferta.
+        let decision =
+            presence_decision_for_attempt(&target, &res, Some(RoomDecision::Waiting), false);
+        assert_eq!(
+            decision,
+            Some(RoomDecision::Attempt),
+            "timeout tipado de transmissor secundário ao vivo não pode voltar ao loop pré-SDP"
+        );
+        let mut connection = crate::conexao::Connection::new();
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt_with_decision(
+            &mut connection,
+            res,
+            AttemptMeta::default(),
+            decision,
+            &mut state,
+            Instant::now(),
+        );
+        let InternetRecovery::Terminal(end) = recovery else {
+            panic!("expected terminal 3.1 error, got {recovery:?}");
+        };
+        assert!(matches!(end, End::SignalTimeout(_)), "{end:?}");
+        let phase = end_phase(
+            end,
+            &Link::Internet {
+                room: "sala".into(),
+                token: "t".into(),
+            },
+        );
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-secundario#t=TokenSecundario123",
+            phase,
+        );
+        stream.watch.test_before_sdp();
+        app.watches.push(stream);
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Erro);
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let rendered = rendered_texts(&out).join("\n");
+        assert!(
+            rendered.contains("CÓDIGO: SIGNAL-TIMEOUT"),
+            "3.1 preserves the typed transmitter timeout: {rendered}"
+        );
+        assert!(
+            rendered.to_lowercase().contains("tempo limite"),
+            "3.1 explains the transmitter response timeout: {rendered}"
+        );
+    }
+
+    #[test]
+    fn broker_suback_timeout_is_not_reported_as_transmitter_signal_timeout() {
+        use crate::relay::RoomDecision;
+        use crate::viewer::{
+            AttemptMeta, End, InternetRecovery, InternetRetryState, Link, end_phase,
+            recover_internet_attempt_with_decision,
+        };
+        let mut connection = crate::conexao::Connection::new();
+        let mut state = InternetRetryState::default();
+        let recovery = recover_internet_attempt_with_decision(
+            &mut connection,
+            Err((
+                End::Signal("tempo esgotado aguardando SUBACK".into()),
+                false,
+            )),
+            AttemptMeta::default(),
+            Some(RoomDecision::Attempt),
+            &mut state,
+            Instant::now(),
+        );
+        let InternetRecovery::Terminal(end) = recovery else {
+            panic!("expected terminal 3.1 error, got {recovery:?}");
+        };
+        let phase = end_phase(
+            end,
+            &Link::Internet {
+                room: "sala".into(),
+                token: "t".into(),
+            },
+        );
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-broker#t=TokenBroker123",
+            phase,
+        );
+        stream.watch.test_before_sdp();
+        app.watches.push(stream);
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Erro);
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let rendered = rendered_texts(&out).join("\n");
+        assert!(
+            !rendered.contains("SIGNAL-TIMEOUT"),
+            "broker SUBACK timeout must not blame the transmitter: {rendered}"
+        );
+        assert!(
+            rendered.contains("serviço de sinalização"),
+            "3.1 explains that the signaling service did not respond: {rendered}"
+        );
+        assert!(
+            rendered.contains("SUBACK"),
+            "the real broker timeout detail is preserved: {rendered}"
+        );
+        assert!(
+            rendered.to_lowercase().contains("tentar de novo"),
+            "3.1 still offers manual retry: {rendered}"
+        );
     }
 }

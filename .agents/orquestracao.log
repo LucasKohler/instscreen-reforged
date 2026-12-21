@@ -108,6 +108,28 @@
 2026-12-16 | R1 segundo convite | aceita | ok (just verify) | - | 2 | pi ctx_a89a37ccea55 | Codex
 2026-12-16 | revisão etapa 5 R1: 3 achados, 3 corrigidos, 0 justificados | revisão | ok (just verify) | - | 1 | antigravity ctx_1e0a87da87d0 | Codex
 2026-12-16 | revisão etapa 5 R2: 0 achados, 0 corrigidos, 0 justificados | revisão | ok (just verify) | - | 2 | antigravity ctx_d248d5648723 | Codex
+2026-12-16 | 2.1 | rejeitada | não rodou (rejeição na leitura do diff) | Rota calculada antes da barra de navegação e espera derivada de texto de apresentação | 1 | pi ctx_76d9b33bba4d | codex
+2026-12-16 | 2.1 | aceita | ok (just verify e just clippy-windows) | - | 2 | pi ctx_5f14ac678b4d | codex
+2026-12-16 | 1.1 | rejeitada | não rodou (rejeição na leitura do diff) | Amostra sem entrada gráfica e glow abaixo do intervalo previsto no design | 1 | pi ctx_a0fb8f2fba4f | codex
+2026-12-16 | 1.1 | aceita | ok (just verify em Windows e Arch; just clippy-windows) | - | 2 | pi ctx_b430e0a9057e | codex
+2026-12-16 | 1.1-ajustes-visuais | assumida | ok (just verify em Windows e Arch; just clippy-windows) | correção pequena | 1 | - | codex
+2026-12-16 | 3.1 | rejeitada | não rodou (rejeitada no gate de diff) | HUD exibia bitrate solicitado como medido e fixava resoluções sem dados reais | 1 | pi ctx_0a10d1a05bd5 | codex
+2026-12-16 | 4.1 | rejeitada | não rodou (rejeitada no gate de diff) | Segundo convite Internet podia ser ignorado quando discovery já existia. Falha terminal inicial sem retentativa, overlay persistente com cursor parado na barra, presença Online usada como última transmissão e progresso com latch de quadro anterior. | 1 | pi ctx_463a48ede0fc | codex
+2026-12-16 | 3.1 | aceita | ok (just verify em Windows e Arch; just clippy-windows) | - | 2 | pi ctx_28420898a350 | codex
+2026-12-16 | 3.1-rotulo-bitrate | assumida | ok (just verify em Windows e Arch; just clippy-windows) | correção pequena | 1 | - | codex
+2026-12-20 | 4.1 | aceita | ok (just verify; just clippy-windows) | - | 2 | pi ctx_9737090bbe24 | agy
+2026-12-20 | 5.1 | aceita | ok (just verify; just clippy-windows) | - | 1 | pi ctx_750ee271bdb1 | agy
+2026-12-20 | 7.1 | aceita | ok (just verify; just clippy-windows) | - | 1 | pi ctx_cae65dd29bf7 | agy
+2026-12-20 | 8.1 | aceita | ok (just verify; just clippy-windows) | - | 1 | pi ctx_221c73313d5e | agy
+2026-12-20 | 9.1 | aceita | ok (just verify; just clippy-windows) | - | 1 | pi ctx_ed60e6d3242d | agy
+2026-12-20 | R1-C settings | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_0f957034550b | agy
+2026-12-20 | R1-A stats-pipeline | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_2d96bf83665e | agy
+2026-12-20 | R1-B watch-viewer | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d5ce8e0445c6 | agy
+2026-12-20 | R1-D mod-share | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_ef2d1b3fb44f | agy
+2026-12-20 | revisão area-1 R1: 12 achados, 10 corrigidos, 2 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_360488158e94 | agy
+2026-12-20 | revisão area-2 R1: 8 achados, 8 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_18dcc9e34243 | agy
+2026-12-20 | revisão area-1 R2: 8 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_4abceca64fab | agy
+2026-12-20 | revisão area-2 R2: 7 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_935c86e4433d | agy
 2026-12-20 | 1.1 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked; 694 ok, 13 novos falhando antes da 1.2) | - | 1 | pi ctx_591bd752fd87 | agy
 2026-12-20 | 1.2 | rejeitada | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | AppConfig::default() deixou audio_excluded_apps vazio em vez de default_call_apps(); parse_with_migration faz parse duplo; Selector::from_mode(ExcludeApps) colocou discord:false ignorando WEBRTC VoiceEngine quando discord/vesktop está na lista | 1 | pi ctx_ec46e9d72939 | agy
 2026-12-20 | 1.2 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_2d02a4033249 | agy
@@ -129,3 +151,26 @@
 2026-12-20 | 2.1 correção R1 (5 achados) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_962fd803bd6f | agy
 2026-12-20 | revisão 2.1 R2: 3 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_1cd99e83a837 | agy
 2026-12-20 | 2.1 correção final R2 (3 achados) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_1c496d114677 | agy
+2026-12-20 | 6.1 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_4276fbe7f5b2 | agy
+2026-12-20 | R2-watch-stats | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_9cea3f30dbe4 | agy
+2026-12-20 | R2-settings-share-mod | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_71e5a01ff6d1 | agy
+2026-12-20 | CI-linux clippy field_reassign_with_default em share.rs e mod.rs | assumida | ok (cargo fmt --check && cargo clippy --all-targets -- -D warnings) | correção pequena | 1 | - | agy
+2026-12-20 | CI-linux-tests | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_b56167226e27 | agy
+2026-12-20 | CI-linux-live-excluir | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_20c09389158c | agy
+2026-12-20 | revisão area1-6.1-R2 R1: 7 achados, 5 corrigindo, 1 justificado, 1 fila | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_bb1f621695da | agy
+2026-12-20 | revisão area2-R2 R1: 5 achados, 5 corrigindo, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_3eadd7c95c4f | agy
+2026-12-20 | rev-area2-budget-viewer | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d953f6221b1e | agy
+2026-12-20 | rev-area1-audio-hud | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_0a44b4b0bbf6 | agy
+2026-12-20 | R1-mod-monitor-position | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_cb069cfa8e3c | agy
+2026-12-20 | revisão R2: 7 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_c70134a80a99 | agy
+2026-12-20 | R2-fix-stats-viewer | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_c0c349806537 | agy
+2026-12-20 | R2-fix-audio-mod | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_27f689861735 | agy
+2026-12-20 | revisão R2-fix: 5 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_76234c89a028 | agy
+2026-12-20 | R2-fix-audio-edge-cases | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_7c1f4322fede | agy
+2026-12-20 | revisão R2-final: 5 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_43d09c2e8c2a | agy
+2026-12-21 | fix-audio-4-bordas-r3 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_372bd488c6a8 | agy (gemini-4-neon, medium)
+2026-12-21 | revisao-codex-9612f4f-f7eccc6 | revisão | ok (CI #50720193060) | - | 1 | codex ctx_abd5aade04aa | agy (gemini-4-neon, medium)
+2026-12-21 | fix-audio-2-medios-r4 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_4cebc24f2b96 | agy (gemini-4-neon, medium)
+2026-12-21 | revisao-codex-f7eccc6-5ad1a92 | revisão | ok (CI #50721881075) | - | 1 | codex ctx_947b98820fa7 | agy (gemini-4-neon, medium)
+2026-12-21 | fix-audio-restoring-from-silent-r5 | assumida | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | correção pequena | 1 | - | agy (gemini-4-neon, medium)
+2026-12-21 | revisao-codex-5ad1a92-06a5405 | revisão | ok (CI #50722764622) | - | 1 | codex ctx_e5b192c8e8b1 | agy (gemini-4-neon, medium)

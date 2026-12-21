@@ -54,11 +54,86 @@ enum Cmd {
     Watch(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Tab {
-    Share,
-    Watch,
-    Settings,
+/// Concrete screen selected by the router. Derived from the navigation
+/// intent plus the live session, selection, presence and watch state; it is
+/// never a second copy of media state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tela {
+    Inicio,
+    Escolher,
+    Transmitindo,
+    Aguardando,
+    Conectando,
+    Assistindo,
+    Erro,
+    Config,
+}
+
+/// Top-level navigation intent. The share/watch sub-screens are derived from
+/// this intent and the state already owned by sessions, selection, presence
+/// and `Watch` (Phase + delivered frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Intencao {
+    Inicio,
+    Escolher,
+    Assistir,
+    Config,
+}
+
+/// Assistir data needed by the router, captured from the existing watch
+/// state so no media state is duplicated here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EstadoAssistir {
+    pub origens: usize,
+    pub ao_vivo: bool,
+    pub encerrado: bool,
+    pub quadro_entregue: bool,
+    pub espera_dono: bool,
+}
+
+/// Pure route derivation, shared by the real dispatch and the router tests.
+pub(super) fn derivar_tela(
+    intencao: Intencao,
+    tem_sessao: bool,
+    escolhendo: bool,
+    assistir: EstadoAssistir,
+) -> Tela {
+    match intencao {
+        Intencao::Config => Tela::Config,
+        Intencao::Escolher => Tela::Escolher,
+        Intencao::Inicio => {
+            if escolhendo {
+                Tela::Escolher
+            } else if tem_sessao {
+                Tela::Transmitindo
+            } else {
+                Tela::Inicio
+            }
+        }
+        Intencao::Assistir => {
+            // The multi-origin player owns the whole area once 2+ origins
+            // are open, even if the focused one is still connecting/ended.
+            if assistir.origens >= 2 {
+                return Tela::Assistindo;
+            }
+            if assistir.origens == 0 {
+                return Tela::Aguardando;
+            }
+            if assistir.ao_vivo {
+                Tela::Assistindo
+            } else if assistir.encerrado {
+                Tela::Erro
+            } else if assistir.quadro_entregue {
+                // Reconnecting over the last delivered picture keeps the
+                // player up instead of going back to connecting/waiting.
+                Tela::Assistindo
+            } else if assistir.espera_dono {
+                Tela::Aguardando
+            } else {
+                Tela::Conectando
+            }
+        }
+    }
 }
 
 /// How a new session gets its room. `Resolve` carries no snapshot: possession
@@ -96,6 +171,10 @@ fn resolve_audio_with(
     resolve_app: impl FnMut(&str) -> Result<(u32, String), String>,
 ) -> Result<AudioMode, String> {
     resolve_audio_choice(&cfg.audio, &cfg.audio_excluded_apps, resolve_app)
+}
+
+fn resolve_audio_override(choice: &AudioChoice, excluded: &[String]) -> Result<AudioMode, String> {
+    resolve_audio_choice(choice, excluded, app_audio)
 }
 
 fn resolve_audio_choice(
@@ -137,8 +216,58 @@ fn resolve_audio_choice(
     Ok(AudioMode::Apps(apps))
 }
 
+struct StartAudioPlan {
+    mode: AudioMode,
+    session_override: Option<AudioChoice>,
+}
+
+fn audio_choice_is_silent(choice: &AudioChoice) -> bool {
+    matches!(choice, AudioChoice::Off)
+        || matches!(choice, AudioChoice::Apps(list) if list.is_empty())
+}
+
+fn plan_start_audio(
+    cfg: &AppConfig,
+    has_screen: bool,
+    audio_override: Option<&AudioChoice>,
+    resolve_app: impl FnMut(&str) -> Result<(u32, String), String>,
+) -> Result<StartAudioPlan, String> {
+    if !has_screen {
+        return Ok(StartAudioPlan {
+            mode: AudioMode::Off,
+            session_override: None,
+        });
+    }
+    let legacy_silent = audio_choice_is_silent(&cfg.audio);
+    if let Some(choice) = audio_override {
+        let smart = resolve_audio_choice(choice, &cfg.audio_excluded_apps, resolve_app)?;
+        let mode = if legacy_silent {
+            AudioMode::Off
+        } else {
+            smart.clone()
+        };
+        return Ok(StartAudioPlan {
+            mode,
+            session_override: Some(choice.clone()),
+        });
+    }
+    if legacy_silent {
+        return Ok(StartAudioPlan {
+            mode: AudioMode::Off,
+            session_override: None,
+        });
+    }
+    resolve_audio_choice(&cfg.audio, &cfg.audio_excluded_apps, resolve_app).map(|mode| {
+        StartAudioPlan {
+            mode,
+            session_override: None,
+        }
+    })
+}
+
 struct AudioRuleSnapshot {
     audio: AudioChoice,
+    audio_before_off: Option<AudioChoice>,
     audio_app_mode: AudioAppMode,
     audio_excluded_apps: Vec<String>,
     audio_included_apps: Vec<String>,
@@ -148,6 +277,7 @@ impl AudioRuleSnapshot {
     fn capture(cfg: &AppConfig, included: &[String]) -> Self {
         Self {
             audio: cfg.audio.clone(),
+            audio_before_off: cfg.audio_before_off.clone(),
             audio_app_mode: cfg.audio_app_mode,
             audio_excluded_apps: cfg.audio_excluded_apps.clone(),
             audio_included_apps: included.to_vec(),
@@ -156,6 +286,7 @@ impl AudioRuleSnapshot {
 
     fn restore(self, cfg: &mut AppConfig, included: &mut Vec<String>) {
         cfg.audio = self.audio;
+        cfg.audio_before_off = self.audio_before_off;
         cfg.audio_app_mode = self.audio_app_mode;
         cfg.audio_excluded_apps = self.audio_excluded_apps;
         *included = self.audio_included_apps;
@@ -167,75 +298,280 @@ fn legacy_audio_warning_state(seen: &mut bool, active_legacy: bool) -> bool {
     *seen
 }
 
-/// Applies the already-mutated audio rule to live sessions first. On any
-/// failure the pre-mutation snapshot is restored and every session already
-/// attempted is asked back to its OWN previous mode (snapshotted before any
-/// reconfigure, so a Smart Game Share session never inherits the global rule).
-/// If restoring a session fails, force `AudioMode::Off` on it as fail-closed
-/// and include that failure in the error shown to the user.
-fn apply_audio_rule_transaction(
+/// Maps a session's effective capture mode back to the HUD audio choice, so
+/// hot reconfigurations are reflected without restarting the session.
+pub(super) fn audio_choice_from_mode(mode: &AudioMode) -> AudioChoice {
+    match mode {
+        AudioMode::Off => AudioChoice::Off,
+        AudioMode::System | AudioMode::SystemExcept { .. } | AudioMode::ExcludeApps(_) => {
+            AudioChoice::Auto
+        }
+        AudioMode::App { name, .. } => AudioChoice::App(name.clone()),
+        AudioMode::Apps(apps) => {
+            AudioChoice::Apps(apps.iter().map(|(_, name)| name.clone()).collect())
+        }
+    }
+}
+
+fn audio_session_target(
+    override_choice: Option<&AudioChoice>,
+    desired: &AudioMode,
+    master_off: bool,
+    restoring_from_off: bool,
+    excluded: &[String],
+    resolve_override: &mut impl FnMut(&AudioChoice, &[String]) -> Result<AudioMode, String>,
+) -> Result<Option<AudioMode>, String> {
+    if master_off {
+        return Ok(Some(AudioMode::Off));
+    }
+    if restoring_from_off && let Some(smart) = override_choice {
+        return resolve_override(smart, excluded).map(Some);
+    }
+    Ok(override_choice.is_none().then(|| desired.clone()))
+}
+
+fn persist_audio_rule(cfg: &AppConfig, path: &std::path::Path) -> Result<(), String> {
+    cfg.save_to_result(path).map_err(|e| {
+        format!(
+            "{} não foi possível gravar a regra de áudio em disco ({e:#}).",
+            settings::SAVE_ERROR_PREFIX
+        )
+    })
+}
+
+const AUDIO_APPLY_ERROR_PREFIX: &str = "Não foi possível aplicar a regra de áudio.";
+
+struct AudioRuleApply {
+    session_modes: Vec<AudioMode>,
+    session_override_modes: Vec<Option<AudioChoice>>,
+    restoring_from_off: bool,
+    sync_audio: bool,
+    empty_include_falls_back_off: bool,
+}
+
+fn finish_audio_rollback(
     cfg: &mut AppConfig,
     included: &mut Vec<String>,
     snapshot: AudioRuleSnapshot,
-    session_modes: Vec<AudioMode>,
+    session_modes: &[AudioMode],
+    touched: &[usize],
+    reconfigure: &mut impl FnMut(usize, &AudioMode) -> Result<(), String>,
+    original: String,
+) -> String {
+    snapshot.restore(cfg, included);
+    let mut rollback_errors = Vec::new();
+    for &j in touched {
+        let Some(previous) = session_modes.get(j) else {
+            continue;
+        };
+        if let Err(restore_err) = reconfigure(j, previous) {
+            eprintln!(
+                "[audio] restauração da sessão {j} para {} falhou: {restore_err}",
+                previous.label()
+            );
+            match reconfigure(j, &AudioMode::Off) {
+                Ok(()) => {
+                    eprintln!("[audio] fallback fail-closed AudioMode::Off aplicado na sessão {j}");
+                    rollback_errors.push(format!(
+                        "restauração da sessão {j} para {} falhou ({restore_err}); fallback AudioMode::Off aplicado",
+                        previous.label()
+                    ));
+                }
+                Err(off_err) => {
+                    eprintln!(
+                        "[audio] fallback fail-closed AudioMode::Off na sessão {j} falhou: {off_err}"
+                    );
+                    rollback_errors.push(format!(
+                        "restauração da sessão {j} para {} falhou ({restore_err}); fallback AudioMode::Off falhou ({off_err})",
+                        previous.label()
+                    ));
+                }
+            }
+        }
+    }
+    if rollback_errors.is_empty() {
+        original
+    } else {
+        format!(
+            "{original}; rollback incompleto: {}",
+            rollback_errors.join("; ")
+        )
+    }
+}
+
+/// Applies the already-mutated audio rule to eligible live sessions first,
+/// then persists the configuration. On any failure the pre-mutation snapshot
+/// is restored and every attempted session is asked back to its OWN previous
+/// mode. Non-Off rules skip Smart Game Share sessions forward and rollback
+/// alike; turning PC audio Off silences every live session (Smart Game Share
+/// included), and rollback still restores each touched session's own mode.
+/// If restoring a session fails, force `AudioMode::Off` on it as fail-closed
+/// and include that failure in the error shown to the user.
+fn apply_audio_rule_apply(
+    cfg: &mut AppConfig,
+    included: &mut Vec<String>,
+    snapshot: AudioRuleSnapshot,
+    apply: AudioRuleApply,
+    persist: impl FnOnce(&AppConfig) -> Result<(), String>,
+    reconfigure: impl FnMut(usize, &AudioMode) -> Result<(), String>,
+) -> Result<(), String> {
+    apply_audio_rule_apply_with(
+        cfg,
+        included,
+        snapshot,
+        apply,
+        resolve_audio_from,
+        persist,
+        reconfigure,
+    )
+}
+
+fn apply_audio_rule_apply_with(
+    cfg: &mut AppConfig,
+    included: &mut Vec<String>,
+    snapshot: AudioRuleSnapshot,
+    apply: AudioRuleApply,
+    resolve: impl FnOnce(&AppConfig) -> Result<AudioMode, String>,
+    persist: impl FnOnce(&AppConfig) -> Result<(), String>,
+    reconfigure: impl FnMut(usize, &AudioMode) -> Result<(), String>,
+) -> Result<(), String> {
+    apply_audio_rule_apply_with_resolvers(
+        cfg,
+        included,
+        snapshot,
+        apply,
+        resolve,
+        resolve_audio_override,
+        persist,
+        reconfigure,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_audio_rule_apply_with_resolvers(
+    cfg: &mut AppConfig,
+    included: &mut Vec<String>,
+    snapshot: AudioRuleSnapshot,
+    apply: AudioRuleApply,
+    resolve: impl FnOnce(&AppConfig) -> Result<AudioMode, String>,
+    mut resolve_override: impl FnMut(&AudioChoice, &[String]) -> Result<AudioMode, String>,
+    persist: impl FnOnce(&AppConfig) -> Result<(), String>,
     mut reconfigure: impl FnMut(usize, &AudioMode) -> Result<(), String>,
 ) -> Result<(), String> {
-    let session_count = session_modes.len();
-    if !matches!(cfg.audio, AudioChoice::Off) {
+    let AudioRuleApply {
+        session_modes,
+        session_override_modes,
+        restoring_from_off,
+        sync_audio,
+        empty_include_falls_back_off,
+    } = apply;
+    if sync_audio && !matches!(cfg.audio, AudioChoice::Off) {
         cfg.audio = match cfg.audio_app_mode {
             AudioAppMode::Exclude => AudioChoice::Auto,
             AudioAppMode::Include => AudioChoice::Apps(included.clone()),
         };
     }
-    let desired = match resolve_audio_from(cfg) {
-        Ok(mode) => mode,
-        Err(e) => {
-            eprintln!("[audio] regra não resolve agora: {e}");
-            AudioMode::Off
-        }
-    };
-    for i in 0..session_count {
-        if let Err(e) = reconfigure(i, &desired) {
-            snapshot.restore(cfg, included);
-            let mut rollback_errors = Vec::new();
-            for (j, previous) in session_modes.iter().enumerate().take(i + 1) {
-                if let Err(restore_err) = reconfigure(j, previous) {
-                    eprintln!(
-                        "[audio] restauração da sessão {j} para {} falhou: {restore_err}",
-                        previous.label()
-                    );
-                    match reconfigure(j, &AudioMode::Off) {
-                        Ok(()) => {
-                            eprintln!(
-                                "[audio] fallback fail-closed AudioMode::Off aplicado na sessão {j}"
-                            );
-                            rollback_errors.push(format!(
-                                "restauração da sessão {j} para {} falhou ({restore_err}); fallback AudioMode::Off aplicado",
-                                previous.label()
-                            ));
-                        }
-                        Err(off_err) => {
-                            eprintln!(
-                                "[audio] fallback fail-closed AudioMode::Off na sessão {j} falhou: {off_err}"
-                            );
-                            rollback_errors.push(format!(
-                                "restauração da sessão {j} para {} falhou ({restore_err}); fallback AudioMode::Off falhou ({off_err})",
-                                previous.label()
-                            ));
-                        }
-                    }
-                }
-            }
-            if rollback_errors.is_empty() {
+    if (sync_audio || empty_include_falls_back_off)
+        && cfg.audio_app_mode == AudioAppMode::Include
+        && matches!(&cfg.audio, AudioChoice::Apps(list) if list.is_empty())
+    {
+        eprintln!("[audio] regra Include vazia vira Off após excluir o último app");
+        cfg.audio = AudioChoice::Off;
+    }
+    // Any live session means the global rule must still resolve, even if all
+    // of them are Smart Game Share sessions that opt out of following it:
+    // saving an unresolvable rule would block the next share from starting.
+    let has_live_sessions = !session_modes.is_empty();
+    let desired = if has_live_sessions {
+        match resolve(cfg) {
+            Ok(mode) => Some(mode),
+            Err(e) => {
+                snapshot.restore(cfg, included);
                 return Err(e);
             }
-            return Err(format!(
-                "{e}; rollback incompleto: {}",
-                rollback_errors.join("; ")
-            ));
+        }
+    } else {
+        None
+    };
+    let master_off = matches!(cfg.audio, AudioChoice::Off);
+    let restoring_from_off = restoring_from_off
+        || (audio_choice_is_silent(&snapshot.audio) && !audio_choice_is_silent(&cfg.audio));
+    let mut targets: Vec<(usize, AudioMode)> = Vec::new();
+    if let Some(desired) = desired.as_ref() {
+        for i in 0..session_modes.len() {
+            let override_choice = session_override_modes.get(i).and_then(|mode| mode.as_ref());
+            let target = match audio_session_target(
+                override_choice,
+                desired,
+                master_off,
+                restoring_from_off,
+                &cfg.audio_excluded_apps,
+                &mut resolve_override,
+            ) {
+                Ok(Some(target)) => target,
+                Ok(None) => continue,
+                Err(e) => {
+                    snapshot.restore(cfg, included);
+                    return Err(e);
+                }
+            };
+            targets.push((i, target));
         }
     }
+    let mut touched: Vec<usize> = Vec::new();
+    for (i, target) in targets {
+        touched.push(i);
+        if let Err(e) = reconfigure(i, &target) {
+            let error = finish_audio_rollback(
+                cfg,
+                included,
+                snapshot,
+                &session_modes,
+                &touched,
+                &mut reconfigure,
+                e,
+            );
+            return Err(error);
+        }
+    }
+    if let Err(e) = persist(cfg) {
+        let error = finish_audio_rollback(
+            cfg,
+            included,
+            snapshot,
+            &session_modes,
+            &touched,
+            &mut reconfigure,
+            e,
+        );
+        return Err(error);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+fn apply_audio_rule_transaction(
+    cfg: &mut AppConfig,
+    included: &mut Vec<String>,
+    snapshot: AudioRuleSnapshot,
+    session_modes: Vec<AudioMode>,
+    reconfigure: impl FnMut(usize, &AudioMode) -> Result<(), String>,
+) -> Result<(), String> {
+    let session_override_modes = vec![None; session_modes.len()];
+    apply_audio_rule_apply(
+        cfg,
+        included,
+        snapshot,
+        AudioRuleApply {
+            session_modes,
+            session_override_modes,
+            restoring_from_off: false,
+            sync_audio: false,
+            empty_include_falls_back_off: false,
+        },
+        |_| Ok(()),
+        reconfigure,
+    )
 }
 
 /// Call-app groups shown even when closed. Toggling any executable of a group
@@ -567,14 +903,13 @@ impl Stream {
     }
 }
 
-/// Keeps the player (and fullscreen) up: while Live, and also while an
-/// Internet watch that already delivered a frame sits in Connecting over
-/// its last picture waiting/reconnecting. Pre-video and LAN Connecting
-/// keep the legacy routing to the watch page.
+/// Keeps the player (and fullscreen) up: while Live, and also while a watch
+/// that already delivered a frame sits in Connecting over its last picture
+/// waiting/reconnecting.
 fn watch_in_player(watch: &Watch) -> bool {
     match watch.phase() {
         Phase::Live => true,
-        Phase::Connecting(_) => watch.is_internet() && watch.has_delivered_frame(),
+        Phase::Connecting(_) => watch.has_delivered_frame(),
         Phase::Ended { .. } => false,
     }
 }
@@ -710,6 +1045,15 @@ impl OwnerPresence {
 
     pub(super) fn room(&self) -> &Room {
         &self.acquisition.room
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn occupied_slots(&self) -> Option<usize> {
+        let now = crate::platform::clock::now_secs();
+        self.relay
+            .as_ref()
+            .and_then(|relay| relay.admission())
+            .map(|admission| admission.occupied(now))
     }
 
     #[allow(dead_code)]
@@ -906,6 +1250,22 @@ pub struct App {
     /// `(screen, webcam)` per live session (etapa 3, 2.1), parallel
     /// to `sessions`: what a rotation restart must reproduce.
     pub(super) session_sources: Vec<(Option<Source>, Option<Source>)>,
+    /// Audio choice each live session was actually started with (parallel to
+    /// `sessions`), so the HUD of tab i reflects that session's audio rather
+    /// than the current global draft.
+    pub(super) session_audios: Vec<AudioChoice>,
+    /// Smart Game Share filter spec of each live session that has one
+    /// (parallel to `sessions`), so global edits can skip it while Audio do PC
+    /// Off/On re-resolves it to the current PID instead of freezing the
+    /// session silent or reusing a stale PID.
+    pub(super) session_audio_overrides: Vec<Option<AudioChoice>>,
+    /// Test-only profile path so start flows never touch the real config.
+    #[cfg(test)]
+    pub(super) test_config_path: Option<std::path::PathBuf>,
+    /// Test-only marker for audio-rule flows that need an active share
+    /// without provisioning a real capture pipeline (GPU/PipeWire).
+    #[cfg(test)]
+    pub(super) test_live_sessions: bool,
     pub(super) cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     pub(super) adding_share: bool,
@@ -927,6 +1287,9 @@ pub struct App {
     pub(super) custom_audio_app_draft: String,
     /// Lista Include fica em sincronia com `AudioChoice::Apps`.
     pub(super) audio_included_apps: Vec<String>,
+    /// Include vazio aguardando o primeiro app: `cfg.audio` fica `Off` (sem
+    /// captura), mas os controles por app continuam destravados para a escolha.
+    pub(super) audio_include_pending_selection: bool,
     /// Aviso de Windows legado já visto nesta execução: permanece na 1.2
     /// mesmo depois de a sessão que o reportou ser encerrada.
     pub(super) audio_legacy_fallback_seen: bool,
@@ -945,7 +1308,12 @@ pub struct App {
     hidden: bool,
     /// Hidden in the tray and not streaming: a helper thread hands our RAM back to Windows (M5.4).
     idle_hidden: Arc<std::sync::atomic::AtomicBool>,
-    pub(super) tab: Tab,
+    /// Navigation intent (top-level area / source selection), from which
+    /// [`App::tela`] derives the concrete [`Tela`].
+    pub(super) nav: Intencao,
+    /// Contextual return destination for Config (the last non-Config
+    /// intent), so closing Config returns to the screen it was opened from.
+    retorno_config: Intencao,
     pub(super) settings_tab: SettingsTab,
     pub(super) hist: VecDeque<Sample>,
     hist_at: Instant,
@@ -979,6 +1347,10 @@ pub struct App {
     /// Draft invite in the share screen's "transmitir para outra sala"
     /// field: consumed by the next share start as a joiner seat.
     pub(super) join_link_draft: String,
+    /// Invite captured at click time for the current start (outer `Some` =
+    /// snapshot taken, inner `Some` = invite present then). Keeps a Linux
+    /// portal wait from reading edits made to `join_link_draft` meanwhile.
+    captured_join_link: Option<Option<String>>,
     pub(super) fullscreen: bool,
     pub(super) pip: bool,
     pub(super) show_stats: bool,
@@ -1166,10 +1538,19 @@ impl App {
         };
         let net_brokers_draft = cfg.brokers.join("\n");
         let net_stun_draft = cfg.stun_servers.join("\n");
+        let nav = if watch_link.is_some() {
+            Intencao::Assistir
+        } else {
+            Intencao::Inicio
+        };
         let audio_included_apps = match &cfg.audio {
             AudioChoice::Apps(list) => list.clone(),
             AudioChoice::App(exe) => vec![exe.clone()],
-            _ => Vec::new(),
+            _ => match &cfg.audio_before_off {
+                Some(AudioChoice::Apps(list)) => list.clone(),
+                Some(AudioChoice::App(exe)) => vec![exe.clone()],
+                _ => Vec::new(),
+            },
         };
         let mut app = Self {
             #[cfg(target_os = "linux")]
@@ -1185,6 +1566,12 @@ impl App {
             owner,
             sessions: vec![],
             session_sources: vec![],
+            session_audios: vec![],
+            session_audio_overrides: vec![],
+            #[cfg(test)]
+            test_config_path: None,
+            #[cfg(test)]
+            test_live_sessions: false,
             cur: 0,
             adding_share: false,
             pending_new_link: None,
@@ -1201,6 +1588,7 @@ impl App {
             adding_audio_app: false,
             custom_audio_app_draft: String::new(),
             audio_included_apps,
+            audio_include_pending_selection: false,
             audio_legacy_fallback_seen: false,
             cmd_rx,
             tray,
@@ -1215,11 +1603,8 @@ impl App {
             copied: None,
             hidden: false,
             idle_hidden: Arc::default(),
-            tab: if watch_link.is_some() {
-                Tab::Watch
-            } else {
-                Tab::Share
-            },
+            nav,
+            retorno_config: nav,
             settings_tab: SettingsTab::Profile,
             hist: VecDeque::with_capacity(60),
             hist_at: Instant::now(),
@@ -1236,6 +1621,7 @@ impl App {
             add_error: None,
             watch_link: watch_link.clone().unwrap_or_default(),
             join_link_draft: String::new(),
+            captured_join_link: None,
             fullscreen: false,
             pip: false,
             show_stats: false,
@@ -1305,6 +1691,12 @@ impl App {
             owner: None,
             sessions: vec![],
             session_sources: vec![],
+            session_audios: vec![],
+            session_audio_overrides: vec![],
+            #[cfg(test)]
+            test_config_path: None,
+            #[cfg(test)]
+            test_live_sessions: false,
             cur: 0,
             adding_share: false,
             pending_new_link: None,
@@ -1321,6 +1713,7 @@ impl App {
             adding_audio_app: false,
             custom_audio_app_draft: String::new(),
             audio_included_apps: Vec::new(),
+            audio_include_pending_selection: false,
             audio_legacy_fallback_seen: false,
             cmd_rx,
             tray: None,
@@ -1335,7 +1728,8 @@ impl App {
             copied: None,
             hidden: false,
             idle_hidden: Arc::default(),
-            tab: Tab::Share,
+            nav: Intencao::Inicio,
+            retorno_config: Intencao::Inicio,
             settings_tab: SettingsTab::Profile,
             hist: VecDeque::with_capacity(60),
             hist_at: Instant::now(),
@@ -1352,6 +1746,7 @@ impl App {
             add_error: None,
             watch_link: String::new(),
             join_link_draft: String::new(),
+            captured_join_link: None,
             fullscreen: false,
             pip: false,
             show_stats: false,
@@ -1367,8 +1762,116 @@ impl App {
         }
     }
 
+    /// Derives the active [`Tela`] from the navigation intent and the
+    /// existing session/selection/presence/Phase/frame data. Reception state
+    /// (and its locks) is consulted only when the intent is Assistir.
+    pub(super) fn tela(&self) -> Tela {
+        let tem_sessao = !self.sessions.is_empty();
+        let escolhendo = self.adding_share;
+        let estado = match self.nav {
+            Intencao::Assistir => self.estado_assistir(),
+            _ => EstadoAssistir::default(),
+        };
+        derivar_tela(self.nav, tem_sessao, escolhendo, estado)
+    }
+
+    /// Snapshot of the focused watch used by the router (no media state is
+    /// copied or cached: Phase and delivered frame are read from `Watch`).
+    fn estado_assistir(&self) -> EstadoAssistir {
+        let origens = self.watches.len();
+        let Some(s) = self.focused() else {
+            return EstadoAssistir {
+                origens,
+                ..Default::default()
+            };
+        };
+        // Phase only distinguishes Live / Ended / reconnecting-with-frame;
+        // the displayed message text never drives the route.
+        let (ao_vivo, encerrado) = match s.watch.phase() {
+            Phase::Live => (true, false),
+            Phase::Connecting(_) => (false, false),
+            Phase::Ended { .. } => (false, true),
+        };
+        let quadro_entregue = s.watch.has_delivered_frame();
+        let espera_dono = !ao_vivo && !encerrado && !quadro_entregue && self.espera_dono(s);
+        EstadoAssistir {
+            origens,
+            ao_vivo,
+            encerrado,
+            quadro_entregue,
+            espera_dono,
+        }
+    }
+
+    /// True while this watch is waiting for the room owner to go live: the
+    /// typed connection state says no transmitter, the presence decision says
+    /// waiting, or the room discovery only has non-Live presence for the
+    /// expected owner when no decision is available yet.
+    fn espera_dono(&self, s: &Stream) -> bool {
+        use crate::conexao::State as ConnectionState;
+        use crate::relay::RoomDecision;
+        // An attempt already in progress is fresher than a stale waiting
+        // decision from the previous wait: Trying/Retrying (and Established)
+        // take precedence over RoomDecision and discovery presence.
+        match s.watch.connection_status().state {
+            ConnectionState::Trying { .. }
+            | ConnectionState::Retrying(_)
+            | ConnectionState::Established => return false,
+            ConnectionState::NoTransmitter => return true,
+            ConnectionState::BeforeSdp => {}
+        }
+        match s.watch.presence_decision() {
+            Some(RoomDecision::Waiting) => return true,
+            Some(RoomDecision::Attempt | RoomDecision::Live) => return false,
+            None => {}
+        }
+        if let (Some(disc), Some(link)) = (&self.discovery, &self.discovery_link)
+            && s.watch.is_internet()
+            && s.room_link == *link
+        {
+            let now = crate::platform::clock::now_secs();
+            let mut reg = disc.registry.lock().unwrap();
+            let origins = reg.origins(now);
+            let live = match s.watch.target() {
+                Some(t) if !t.owner => origins
+                    .iter()
+                    .any(|o| !o.owner && o.identity == t.identity && o.live),
+                _ => origins.iter().any(|o| o.owner && o.live),
+            };
+            return !live;
+        }
+        false
+    }
+
+    /// True while the player owns the whole window (multi-origin priority or
+    /// the live / last-frame reconnecting watch).
+    #[cfg(test)]
+    fn em_player(&self) -> bool {
+        self.tela() == Tela::Assistindo
+    }
+
+    /// Hook for the share-flow task (3.1): explicit navigation to the source
+    /// picker without adding any media/selection state here.
+    #[allow(dead_code)]
+    pub(super) fn escolher(&mut self) {
+        self.nav = Intencao::Escolher;
+    }
+
+    /// Contextual back: closes Config to the destination it was opened from
+    /// (or steps the source picker back to Inicio).
+    pub(super) fn voltar(&mut self) {
+        match self.nav {
+            Intencao::Config => self.nav = self.retorno_config,
+            Intencao::Escolher => self.nav = Intencao::Inicio,
+            Intencao::Inicio | Intencao::Assistir => {}
+        }
+    }
+
     pub(super) fn open_settings(&mut self, sub: SettingsTab) {
-        self.tab = Tab::Settings;
+        if self.nav != Intencao::Config {
+            self.retorno_config = self.nav;
+        }
+        self.nav = Intencao::Config;
         self.settings_tab = sub;
         if sub == SettingsTab::Audio && self.devices.is_none() {
             self.refresh_audio_devices();
@@ -1384,7 +1887,7 @@ impl App {
     }
 
     pub(super) fn audio_app_controls_enabled(&self) -> bool {
-        !matches!(self.cfg.audio, AudioChoice::Off)
+        !matches!(self.cfg.audio, AudioChoice::Off) || self.audio_include_pending_selection
     }
 
     pub(super) fn refresh_active_audio_if_due(&mut self, ctx: &egui::Context) {
@@ -1421,6 +1924,26 @@ impl App {
         AudioRuleSnapshot::capture(&self.cfg, &self.audio_included_apps)
     }
 
+    fn apply_audio_rule_list_change_with(
+        &mut self,
+        snapshot: AudioRuleSnapshot,
+        ctx: Option<&egui::Context>,
+    ) -> bool {
+        let include_mode = self.cfg.audio_app_mode == AudioAppMode::Include;
+        if include_mode
+            && self.audio_include_pending_selection
+            && matches!(self.cfg.audio, AudioChoice::Off)
+            && !self.audio_included_apps.is_empty()
+        {
+            self.cfg.audio = AudioChoice::Apps(self.audio_included_apps.clone());
+        }
+        let ok = self.apply_audio_change_with(snapshot, ctx, true, true);
+        if ok && include_mode {
+            self.audio_include_pending_selection = self.audio_included_apps.is_empty();
+        }
+        ok
+    }
+
     /// Literal membership of one executable in the active rule list: this is
     /// what capture actually filters, so active rows and warnings use it.
     pub(super) fn audio_app_is_listed(&self, exe: &str) -> bool {
@@ -1433,9 +1956,19 @@ impl App {
         audio_rule_all_contain(self.audio_rule_list(), exes)
     }
 
+    #[cfg(test)]
     pub(super) fn set_audio_app_listed(&mut self, exe: &str, listed: bool) {
+        let _ = self.set_audio_app_listed_with(exe, listed, None);
+    }
+
+    pub(super) fn set_audio_app_listed_with(
+        &mut self,
+        exe: &str,
+        listed: bool,
+        ctx: Option<&egui::Context>,
+    ) -> bool {
         if is_instscreen(exe) {
-            return;
+            return false;
         }
         let snapshot = self.audio_rule_snapshot();
         {
@@ -1446,12 +1979,22 @@ impl App {
                 audio_rule_remove_literal(list, exe);
             }
         }
-        self.apply_audio_change(snapshot);
+        self.apply_audio_rule_list_change_with(snapshot, ctx)
     }
 
+    #[cfg(test)]
     pub(super) fn set_audio_app_group_listed(&mut self, exes: &[&str], listed: bool) {
+        let _ = self.set_audio_app_group_listed_with(exes, listed, None);
+    }
+
+    pub(super) fn set_audio_app_group_listed_with(
+        &mut self,
+        exes: &[&str],
+        listed: bool,
+        ctx: Option<&egui::Context>,
+    ) -> bool {
         if exes.is_empty() {
-            return;
+            return false;
         }
         let snapshot = self.audio_rule_snapshot();
         {
@@ -1462,44 +2005,91 @@ impl App {
                 audio_rule_remove_group(list, exes);
             }
         }
-        self.apply_audio_change(snapshot);
+        self.apply_audio_rule_list_change_with(snapshot, ctx)
     }
 
+    #[cfg(test)]
     pub(super) fn set_audio_app_mode(&mut self, mode: AudioAppMode) {
+        let _ = self.set_audio_app_mode_with(mode, None);
+    }
+
+    pub(super) fn set_audio_app_mode_with(
+        &mut self,
+        mode: AudioAppMode,
+        ctx: Option<&egui::Context>,
+    ) -> bool {
         if self.cfg.audio_app_mode == mode {
-            return;
+            return false;
         }
         let snapshot = self.audio_rule_snapshot();
-        if mode == AudioAppMode::Exclude
-            && let AudioChoice::Apps(list) = &self.cfg.audio
-        {
-            self.audio_included_apps = list.clone();
+        if mode == AudioAppMode::Exclude {
+            if self.audio_include_pending_selection {
+                self.cfg.audio = AudioChoice::Auto;
+                self.cfg.audio_before_off = None;
+            } else if let AudioChoice::Apps(list) = &self.cfg.audio {
+                self.audio_included_apps = list.clone();
+            }
         }
         self.cfg.audio_app_mode = mode;
-        self.apply_audio_change(snapshot);
+        let ok = self.apply_audio_change_with(snapshot, ctx, true, true);
+        if ok {
+            self.audio_include_pending_selection =
+                mode == AudioAppMode::Include && self.audio_included_apps.is_empty();
+        }
+        ok
     }
 
+    #[cfg(test)]
     pub(super) fn restore_default_audio_apps(&mut self) {
+        let _ = self.restore_default_audio_apps_with(None);
+    }
+
+    pub(super) fn restore_default_audio_apps_with(&mut self, ctx: Option<&egui::Context>) -> bool {
         let snapshot = self.audio_rule_snapshot();
         self.cfg.restore_default_excluded_apps();
         self.audio_included_apps.clear();
-        self.apply_audio_change(snapshot);
+        if self.audio_include_pending_selection {
+            self.cfg.audio = AudioChoice::Auto;
+            self.cfg.audio_before_off = None;
+        }
+        let ok = self.apply_audio_change_with(snapshot, ctx, true, true);
+        if ok {
+            self.audio_include_pending_selection = false;
+        }
+        ok
     }
 
+    #[cfg(test)]
     pub(super) fn add_custom_audio_app(&mut self, name: &str) {
+        let _ = self.add_custom_audio_app_with(name, None);
+    }
+
+    pub(super) fn add_custom_audio_app_with(
+        &mut self,
+        name: &str,
+        ctx: Option<&egui::Context>,
+    ) -> bool {
         let name = name.trim();
         if name.is_empty() || is_instscreen(name) {
-            return;
+            return false;
         }
         let snapshot = self.audio_rule_snapshot();
         audio_rule_add_literal(self.audio_rule_list_mut(), name);
         self.custom_audio_app_draft.clear();
-        self.apply_audio_change(snapshot);
+        self.apply_audio_rule_list_change_with(snapshot, ctx)
     }
 
     pub(super) fn exclude_warned_audio_app(&mut self, exe: &str) {
+        let _ = self.exclude_warned_audio_app_with(exe, None);
+    }
+
+    pub(super) fn exclude_warned_audio_app_with(
+        &mut self,
+        exe: &str,
+        ctx: Option<&egui::Context>,
+    ) -> bool {
         if is_instscreen(exe) {
-            return;
+            return false;
         }
         let snapshot = self.audio_rule_snapshot();
         let mode = self.cfg.audio_app_mode;
@@ -1510,40 +2100,138 @@ impl App {
                 AudioAppMode::Include => audio_rule_remove_literal(list, exe),
             }
         }
-        self.apply_audio_change(snapshot);
+        self.apply_audio_rule_list_change_with(snapshot, ctx)
     }
 
     pub(super) fn set_audio_pc_enabled(&mut self, on: bool) {
+        let _ = self.set_audio_pc_enabled_with(on, None);
+    }
+
+    pub(super) fn set_audio_pc_enabled_with(
+        &mut self,
+        on: bool,
+        ctx: Option<&egui::Context>,
+    ) -> bool {
         if on {
             if matches!(self.cfg.audio, AudioChoice::Off) {
                 let snapshot = self.audio_rule_snapshot();
-                self.cfg.audio = match self.cfg.audio_app_mode {
-                    AudioAppMode::Exclude => AudioChoice::Auto,
-                    AudioAppMode::Include => AudioChoice::Apps(self.audio_included_apps.clone()),
-                };
-                self.apply_audio_change(snapshot);
+                let restored = self
+                    .cfg
+                    .audio_before_off
+                    .clone()
+                    .filter(|choice| !matches!(choice, AudioChoice::Off))
+                    .unwrap_or_else(|| match self.cfg.audio_app_mode {
+                        AudioAppMode::Exclude => AudioChoice::Auto,
+                        AudioAppMode::Include => {
+                            AudioChoice::Apps(self.audio_included_apps.clone())
+                        }
+                    });
+                if self.cfg.audio_app_mode == AudioAppMode::Include
+                    && matches!(&restored, AudioChoice::Apps(list) if list.is_empty())
+                {
+                    self.cfg.audio_before_off = None;
+                    self.audio_include_pending_selection = true;
+                    self.error = None;
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                    return true;
+                }
+                if let AudioChoice::Apps(list) = &restored {
+                    self.audio_included_apps = list.clone();
+                }
+                self.cfg.audio = restored;
+                self.cfg.audio_before_off = None;
+                let ok = self.apply_audio_change_with(snapshot, ctx, false, false);
+                if ok {
+                    self.audio_include_pending_selection = false;
+                }
+                ok
+            } else {
+                false
             }
         } else if !matches!(self.cfg.audio, AudioChoice::Off) {
             let snapshot = self.audio_rule_snapshot();
             if let AudioChoice::Apps(list) = &self.cfg.audio {
                 self.audio_included_apps = list.clone();
             }
+            self.cfg.audio_before_off = Some(self.cfg.audio.clone());
             self.cfg.audio = AudioChoice::Off;
-            self.apply_audio_change(snapshot);
+            let ok = self.apply_audio_change_with(snapshot, ctx, false, false);
+            if ok {
+                self.audio_include_pending_selection = false;
+            }
+            ok
+        } else if self.audio_include_pending_selection {
+            self.audio_include_pending_selection = false;
+            true
+        } else {
+            false
         }
     }
 
-    fn apply_audio_change(&mut self, snapshot: AudioRuleSnapshot) {
-        let sessions = &mut self.sessions;
-        let session_modes = sessions
+    fn audio_save_path(
+        &self,
+        ctx: Option<&egui::Context>,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        #[cfg(test)]
+        {
+            if let Some(ctx) = ctx
+                && let Some(path) = settings::test_save_path(ctx)
+            {
+                return Ok(Some(path));
+            }
+            Ok(self.test_config_path.clone())
+        }
+        #[cfg(not(test))]
+        {
+            if let Some(ctx) = ctx {
+                settings::settings_save_path(ctx)
+                    .map(Some)
+                    .ok_or_else(|| "caminho da configuração indisponível".to_string())
+            } else {
+                self.config_path()
+                    .map(Some)
+                    .ok_or_else(|| "caminho da configuração indisponível".to_string())
+            }
+        }
+    }
+
+    fn apply_audio_change_with(
+        &mut self,
+        snapshot: AudioRuleSnapshot,
+        ctx: Option<&egui::Context>,
+        sync_audio: bool,
+        empty_include_falls_back_off: bool,
+    ) -> bool {
+        let save_path = self.audio_save_path(ctx);
+        let session_modes: Vec<AudioMode> = self
+            .sessions
             .iter()
             .map(|session| session.audio_mode().clone())
             .collect();
-        let result = apply_audio_rule_transaction(
+        let snapshot_was_silent = audio_choice_is_silent(&snapshot.audio);
+        let restoring_from_off = snapshot_was_silent && !audio_choice_is_silent(&self.cfg.audio);
+        let session_override_modes: Vec<Option<AudioChoice>> = (0..self.sessions.len())
+            .map(|i| self.session_audio_overrides.get(i).cloned().flatten())
+            .collect();
+        let sessions = &mut self.sessions;
+        let result = apply_audio_rule_apply(
             &mut self.cfg,
             &mut self.audio_included_apps,
             snapshot,
-            session_modes,
+            AudioRuleApply {
+                session_modes,
+                session_override_modes: session_override_modes.clone(),
+                restoring_from_off,
+                sync_audio,
+                empty_include_falls_back_off,
+            },
+            |cfg| match &save_path {
+                Ok(Some(path)) => persist_audio_rule(cfg, path),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e.clone()),
+            },
             |i, mode| {
                 sessions[i]
                     .reconfigure_audio(mode.clone())
@@ -1552,17 +2240,57 @@ impl App {
         );
         match result {
             Ok(()) => {
-                if !cfg!(test) {
-                    self.cfg.save();
+                let master_off = matches!(self.cfg.audio, AudioChoice::Off);
+                let restored_from_silent = restoring_from_off
+                    || (snapshot_was_silent && !audio_choice_is_silent(&self.cfg.audio));
+                let desired = if self.sessions.is_empty() {
+                    None
+                } else {
+                    resolve_audio_from(&self.cfg).ok()
+                };
+                let updated: Vec<(usize, AudioChoice)> = self
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, session)| {
+                        let _ = desired.as_ref()?;
+                        let override_choice =
+                            session_override_modes.get(i).and_then(|mode| mode.as_ref());
+                        let applies =
+                            master_off || restored_from_silent || override_choice.is_none();
+                        applies.then(|| (i, audio_choice_from_mode(session.audio_mode())))
+                    })
+                    .collect();
+                for (i, choice) in updated {
+                    if let Some(slot) = self.session_audios.get_mut(i) {
+                        *slot = choice;
+                    }
                 }
+                if let Some(ctx) = ctx {
+                    if self.error.as_deref().is_some_and(|e| {
+                        e.starts_with(settings::SAVE_ERROR_PREFIX)
+                            || e.starts_with(AUDIO_APPLY_ERROR_PREFIX)
+                    }) {
+                        self.error = None;
+                    }
+                    settings::mark_saved(ctx);
+                    ctx.request_repaint();
+                }
+                true
             }
             Err(e) => {
-                let msg = format!(
-                    "Não foi possível aplicar a regra de áudio. A regra anterior continua valendo. ({e})"
-                );
+                let msg = if e.starts_with(settings::SAVE_ERROR_PREFIX) {
+                    format!("{e} A regra anterior continua valendo.")
+                } else {
+                    format!("{AUDIO_APPLY_ERROR_PREFIX} A regra anterior continua valendo. ({e})")
+                };
                 eprintln!("[audio] reconfiguração ao vivo falhou: {msg}");
                 self.error = Some(msg.clone());
                 self.toasts.push((msg, Instant::now()));
+                if let Some(ctx) = ctx {
+                    settings::clear_saved_feedback(ctx);
+                }
+                false
             }
         }
     }
@@ -1652,11 +2380,13 @@ impl App {
     }
 
     pub(super) fn resolve_start_audio(&self, has_screen: bool) -> Result<AudioMode, String> {
-        if has_screen {
-            self.resolve_audio()
-        } else {
-            Ok(AudioMode::Off)
+        if !has_screen {
+            return Ok(AudioMode::Off);
         }
+        if matches!(&self.cfg.audio, AudioChoice::Apps(list) if list.is_empty()) {
+            return Ok(AudioMode::Off);
+        }
+        self.resolve_audio()
     }
 
     /// The quality to stream at: a preset, or its resolution with our own bitrate.
@@ -1710,11 +2440,15 @@ impl App {
 
     /// Windows: starts right away. Linux: asks the portal first (without blocking the UI) and
     /// finishes in `poll_pending_share` once the user picked a screen.
-    pub(super) fn start_with_source(&mut self, source: Source) {
+    pub(super) fn start_with_source_audio(
+        &mut self,
+        source: Source,
+        audio_override: Option<AudioChoice>,
+    ) {
         // No room decision here: `Resolve` decides in `start_source_now`, when
         // the share really starts (on Linux, after the portal answers).
         let (screen, webcam) = self.split_tracks(source);
-        self.start_with_room_intent(screen, webcam, RoomIntent::Resolve);
+        self.start_with_room_intent_with_audio(screen, webcam, RoomIntent::Resolve, audio_override);
     }
 
     pub(super) fn start_with_room_intent(
@@ -1723,6 +2457,28 @@ impl App {
         webcam: Option<Source>,
         intent: RoomIntent,
     ) {
+        self.start_with_room_intent_with_audio(screen, webcam, intent, None);
+    }
+
+    fn start_with_room_intent_with_audio(
+        &mut self,
+        screen: Option<Source>,
+        webcam: Option<Source>,
+        intent: RoomIntent,
+        audio_override: Option<AudioChoice>,
+    ) {
+        #[cfg(target_os = "linux")]
+        let can_capture_click = self.pending_share.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let can_capture_click = true;
+        if can_capture_click {
+            self.captured_join_link = if matches!(intent, RoomIntent::Resolve) {
+                let link = self.join_link_draft.trim();
+                Some((!link.is_empty()).then(|| link.to_string()))
+            } else {
+                None
+            };
+        }
         // On Linux the portal may take over the start (the intent — including
         // a transferred fixed-room possession — then waits inside the pending
         // share) or hand it straight back for a synchronous start. A
@@ -1732,23 +2488,40 @@ impl App {
         #[cfg(target_os = "linux")]
         match &screen {
             Some(source) => {
-                if let Some(intent) = self.begin_portal_share(source, intent, webcam.clone()) {
-                    self.start_source_now(screen, webcam, intent);
+                if let Some(intent) =
+                    self.begin_portal_share(source, intent, webcam.clone(), audio_override.clone())
+                {
+                    self.start_source_now_with_audio(screen, webcam, intent, audio_override);
                 }
             }
-            None => self.start_source_now(screen, webcam, intent),
+            None => self.start_source_now_with_audio(screen, webcam, intent, audio_override),
         }
         #[cfg(not(target_os = "linux"))]
-        self.start_source_now(screen, webcam, intent);
+        self.start_source_now_with_audio(screen, webcam, intent, audio_override);
+    }
+
+    fn config_path(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(p) = &self.test_config_path {
+            return Some(p.clone());
+        }
+        crate::config::path()
+    }
+
+    fn save_config(&self) {
+        if let Some(p) = self.config_path() {
+            self.cfg.save_to(&p);
+        } else {
+            self.cfg.save();
+        }
     }
 
     /// Builds the joiner acquisition for the share screen's draft invite:
     /// the linked room, its owner-key anchor and this installation's
     /// transmitter identity key (ensured in the local config).
-    fn join_acquisition(&mut self) -> Result<RoomAcquisition, String> {
-        let link = self.join_link_draft.trim().to_string();
+    fn join_acquisition_for_link(&mut self, link: String) -> Result<RoomAcquisition, String> {
         let (room, anchor) = crate::relay::parse_join_link(&link).map_err(|e| format!("{e:#}"))?;
-        let Some(config_path) = crate::config::path() else {
+        let Some(config_path) = self.config_path() else {
             return Err(
                 "Não foi possível salvar a identidade deste transmissor. A transmissão não começou."
                     .to_string(),
@@ -1762,7 +2535,6 @@ impl App {
                     "Não foi possível salvar a identidade deste transmissor. A transmissão não começou. ({e:#})"
                 )
             })?;
-        self.join_link_draft.clear();
         Ok(RoomAcquisition::joining(
             room,
             anchor,
@@ -1771,20 +2543,135 @@ impl App {
         ))
     }
 
+    #[cfg(target_os = "linux")]
+    fn source_returned_by_portal(
+        &self,
+        requested: &Source,
+        stream: &crate::portal::PortalStream,
+    ) -> Source {
+        self.source_returned_by_portal_with_hypr(
+            requested,
+            stream,
+            &crate::capture::cached_monitors(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn source_returned_by_portal_with_hypr(
+        &self,
+        requested: &Source,
+        stream: &crate::portal::PortalStream,
+        hypr_monitors: &[crate::capture::HyprMonitor],
+    ) -> Source {
+        use crate::portal::PortalKind;
+        let kind = stream.kind.unwrap_or(match requested {
+            Source::Window { .. } => PortalKind::Window,
+            _ => PortalKind::Monitor,
+        });
+        if kind == PortalKind::Window {
+            return match requested {
+                Source::Window { .. } => requested.clone(),
+                _ => crate::capture::portal_window_source(),
+            };
+        }
+        if let Some(token) = stream.restore_token.as_deref().filter(|t| !t.is_empty())
+            && let Some(actual_key) = self
+                .cfg
+                .screencast_tokens
+                .iter()
+                .find_map(|(key, value)| (value.as_str() == token).then_some(key.as_str()))
+            && let Some(source) = self.monitors.iter().find(|source| match source {
+                Source::Monitor { name, .. } => crate::capture::monitor_key(name) == actual_key,
+                _ => false,
+            })
+        {
+            return source.clone();
+        }
+        if let Some(monitor) =
+            crate::capture::match_monitor(stream.position, stream.size, hypr_monitors)
+        {
+            let actual_key = crate::capture::monitor_key(&monitor.name);
+            if let Some(source) = self.monitors.iter().find(|source| match source {
+                Source::Monitor { name, .. } => crate::capture::monitor_key(name) == actual_key,
+                _ => false,
+            }) {
+                return source.clone();
+            }
+        }
+        if let Some((sw, sh)) = stream.size {
+            let matches_size = |source: &Source| match source {
+                Source::Monitor { w, h, .. } => {
+                    let near = |a: u32, b: u32| a.abs_diff(b) <= 1;
+                    (near(*w, sw) && near(*h, sh)) || (near(*w, sh) && near(*h, sw))
+                }
+                _ => false,
+            };
+            let candidates: Vec<&Source> =
+                self.monitors.iter().filter(|s| matches_size(s)).collect();
+            if candidates.len() == 1 {
+                return candidates[0].clone();
+            }
+            if matches!(requested, Source::Monitor { .. }) && matches_size(requested) {
+                return requested.clone();
+            }
+            if let Some(first) = candidates.first() {
+                return (*first).clone();
+            }
+        }
+        requested.clone()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn start_source_now(
         &mut self,
         screen: Option<Source>,
         webcam: Option<Source>,
+        intent: RoomIntent,
+    ) {
+        self.start_source_now_with_audio(screen, webcam, intent, None);
+    }
+
+    pub(super) fn start_source_now_with_audio(
+        &mut self,
+        screen: Option<Source>,
+        webcam: Option<Source>,
         mut intent: RoomIntent,
+        audio_override: Option<AudioChoice>,
     ) {
         self.error = None;
+        #[allow(unused_mut)]
+        let mut screen = screen;
+        #[cfg(target_os = "linux")]
+        if let Some(stream) = crate::capture::take_portal_stream() {
+            if let Some(requested) = screen.as_ref() {
+                let actual = self.source_returned_by_portal(requested, &stream);
+                screen = Some(actual);
+            }
+            crate::capture::stash_portal_stream(stream);
+        }
         // A draft invite in the share screen turns this start into a
         // joiner start: no fixed-room lease is taken and no media flows
-        // until the room owner's signed grant arrives.
-        if matches!(intent, RoomIntent::Resolve) && !self.join_link_draft.trim().is_empty() {
-            match self.join_acquisition() {
-                Ok(acquisition) => intent = RoomIntent::Exact(acquisition),
-                Err(e) => return self.error = Some(e),
+        // until the room owner's signed grant arrives. Use the invite
+        // captured when start was clicked, not edits made during a portal
+        // picker wait; direct callers without a snapshot still read the draft.
+        if matches!(intent, RoomIntent::Resolve) {
+            let link = match self.captured_join_link.take() {
+                Some(captured) => captured,
+                None => {
+                    let draft = self.join_link_draft.trim().to_string();
+                    (!draft.is_empty()).then_some(draft)
+                }
+            };
+            if let Some(link) = link {
+                match self.join_acquisition_for_link(link.clone()) {
+                    Ok(acquisition) => {
+                        if self.join_link_draft.trim() == link {
+                            self.join_link_draft.clear();
+                        }
+                        intent = RoomIntent::Exact(acquisition);
+                    }
+                    Err(e) => return self.error = Some(e),
+                }
             }
         }
         if self.gpu.is_none() {
@@ -1796,9 +2683,28 @@ impl App {
             }
         }
         let gpu = self.gpu.clone().unwrap();
-        let audio = match self.resolve_start_audio(screen.is_some()) {
-            Ok(a) => a,
+        let audio_choice = audio_override
+            .clone()
+            .unwrap_or_else(|| self.cfg.audio.clone());
+        let plan = match audio_override.as_ref() {
+            Some(choice) => plan_start_audio(&self.cfg, screen.is_some(), Some(choice), app_audio),
+            None => self
+                .resolve_start_audio(screen.is_some())
+                .map(|mode| StartAudioPlan {
+                    mode,
+                    session_override: None,
+                }),
+        };
+        let plan = match plan {
+            Ok(plan) => plan,
             Err(e) => return self.error = Some(e),
+        };
+        let audio = plan.mode;
+        let session_override_mode = plan.session_override;
+        let session_audio_choice = if audio_override.is_some() && matches!(audio, AudioMode::Off) {
+            AudioChoice::Off
+        } else {
+            audio_choice.clone()
         };
         // The acquisition is decided now, at the moment the share really
         // starts (on Linux, after the portal answers): `Resolve` takes the
@@ -1817,7 +2723,7 @@ impl App {
         // keeps announcing `Online` after the share stops.
         if matches!(intent, RoomIntent::Resolve)
             && self.owner.is_none()
-            && let Some(config_path) = crate::config::path()
+            && let Some(config_path) = self.config_path()
         {
             let brokers = self.cfg.brokers.clone();
             match OwnerPresence::enter(&mut self.cfg, &config_path, RelayConfig { brokers }, false)
@@ -1844,13 +2750,16 @@ impl App {
         };
         let (acquisition, room, via_owner) = match (intent, owner_room) {
             (_, Some(room)) => (None, room, true),
-            (RoomIntent::Resolve, None) => match self.cfg.acquire_room_for_share() {
+            (RoomIntent::Resolve, None) => match match self.config_path() {
+                Some(p) => self.cfg.acquire_room_for_share_at(&p),
+                None => self.cfg.acquire_room_for_share(),
+            } {
                 Ok(mut acquisition) => {
                     // Fixed lease holder without an owner publisher: ensure
                     // the persisted owner key so this session's own relay
                     // arbitrates and signs the room.
                     if acquisition.is_fixed()
-                        && let Some(p) = crate::config::path()
+                        && let Some(p) = self.config_path()
                     {
                         match self.cfg.ensure_owner_signing_key_at(&p) {
                             Ok(_) => {
@@ -1934,7 +2843,7 @@ impl App {
             room,
             room_acquisition: acquisition,
         };
-        self.cfg.save();
+        self.save_config();
         // A fixed-pair session of the owner starts no relay of its own: only
         // after it comes up do we install its handler on the owner's
         // publisher (which flips the announcement to `Live`).
@@ -1977,10 +2886,14 @@ impl App {
                 self.hist.clear();
                 self.sessions.push(s);
                 self.session_sources.push((screen, webcam));
+                self.session_audios.push(session_audio_choice);
+                self.session_audio_overrides.push(session_override_mode);
                 self.show_share(self.sessions.len() - 1);
                 self.split_upload();
                 self.adding_share = false;
-                self.tab = Tab::Share;
+                if self.nav != Intencao::Assistir {
+                    self.nav = Intencao::Inicio;
+                }
                 if let (Some(owner), Some(handler)) = (&self.owner, handler) {
                     let hub = self
                         .sessions
@@ -2156,12 +3069,8 @@ impl App {
             return;
         };
         let label = src.label();
-        let prev_audio = self.cfg.audio.clone();
-        if let Some(exe_name) = exe {
-            self.cfg.audio = AudioChoice::Apps(vec![exe_name]);
-        }
-        self.start_with_source(src);
-        self.cfg.audio = prev_audio;
+        let audio_override = exe.map(|exe_name| AudioChoice::Apps(vec![exe_name]));
+        self.start_with_source_audio(src, audio_override);
         #[cfg(target_os = "linux")]
         if self
             .defer_post(linux_ipc::PostStart::CopyLink {
@@ -2233,6 +3142,12 @@ impl App {
         if i < self.session_sources.len() {
             self.session_sources.remove(i);
         }
+        if i < self.session_audios.len() {
+            self.session_audios.remove(i);
+        }
+        if i < self.session_audio_overrides.len() {
+            self.session_audio_overrides.remove(i);
+        }
         self.self_view.clear();
         // Keep the current share's sparkline unless we stopped it (or nothing is left).
         if clear_hist {
@@ -2250,6 +3165,8 @@ impl App {
         }
         self.sessions.clear();
         self.session_sources.clear();
+        self.session_audios.clear();
+        self.session_audio_overrides.clear();
         self.cur = 0;
         self.hist.clear();
         self.self_view.clear();
@@ -2443,24 +3360,33 @@ impl App {
         }
     }
 
-    /// Logo, the four tabs, and on the right the update button and the tally light.
+    /// Logo, the navigation tabs, and on the right the update button and the tally light.
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             logo(ui);
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.x = 0.0;
+            let tela = self.tela();
             let live = (!self.sessions.is_empty()).then_some(live());
-            if tab(ui, self.tab == Tab::Share, "Transmitir", live).clicked() {
-                self.tab = Tab::Share;
+            let na_transmissao = matches!(tela, Tela::Inicio | Tela::Escolher | Tela::Transmitindo);
+            if tab(ui, na_transmissao, "Transmitir", live).clicked() {
+                self.nav = Intencao::Inicio;
             }
             let watching = (!self.watches.is_empty()).then_some(ok());
-            if tab(ui, self.tab == Tab::Watch, "Assistir", watching).clicked() {
-                self.tab = Tab::Watch;
+            let na_assistida = matches!(
+                tela,
+                Tela::Aguardando | Tela::Conectando | Tela::Assistindo | Tela::Erro
+            );
+            if tab(ui, na_assistida, "Assistir", watching).clicked() {
+                self.nav = Intencao::Assistir;
             }
-            if tab(ui, self.tab == Tab::Settings, "Configurações", None).clicked() {
+            if tab(ui, tela == Tela::Config, "Configurações", None).clicked() {
                 let cur = self.settings_tab;
                 self.open_settings(cur);
+            }
+            if tela == Tela::Config && ghost(ui, "Voltar", 28.0).clicked() {
+                self.voltar();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
@@ -2639,7 +3565,7 @@ impl eframe::App for App {
                 self.split_upload();
             }
         }
-        if self.tab != Tab::Share {
+        if !matches!(self.nav, Intencao::Inicio | Intencao::Escolher) {
             for s in &self.sessions {
                 if s.preview_on() {
                     s.set_preview(false);
@@ -2678,8 +3604,10 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let any_player = self.watches.iter().any(|s| watch_in_player(&s.watch));
-        if !(any_player && self.fullscreen) {
+        // Only the previous route decides whether the top bar stays hidden in
+        // fullscreen; clicking a tab in top_bar may change navigation.
+        let anterior = self.tela();
+        if !(anterior == Tela::Assistindo && self.fullscreen) {
             egui::Panel::top("top")
                 .resizable(false)
                 .exact_size(54.0)
@@ -2696,10 +3624,13 @@ impl eframe::App for App {
                 )
                 .show(ui, |ui| self.top_bar(ui));
         }
-        // In Assistir: keep the player open whenever 2+ screens are open (even if one is
-        // connecting/ended), 1 screen is live, or 1 Internet screen delivered a frame and
-        // is reconnecting. In Servidor: full screen shows only the player.
-        let in_player = self.tab == Tab::Watch && (self.watches.len() >= 2 || any_player);
+        // Recompute after top_bar so the same route drives both the panel
+        // background/player priority and the single dispatch match below.
+        // Player priority: 2+ origins keep the player open (even if one is
+        // connecting/ended); 1 origin uses the player while Live or while
+        // reconnecting over its last delivered frame.
+        let tela = self.tela();
+        let in_player = tela == Tela::Assistindo;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -2707,10 +3638,7 @@ impl eframe::App for App {
                     .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
-                if in_player {
-                    return self.player(ui);
-                }
-                if let Some(e) = self.error.clone() {
+                if !in_player && let Some(e) = self.error.clone() {
                     egui::Panel::top("error")
                         .resizable(false)
                         .frame(egui::Frame::new().inner_margin(Margin {
@@ -2748,11 +3676,16 @@ impl eframe::App for App {
                                 });
                         });
                 }
-                match self.tab {
-                    Tab::Share if !self.sessions.is_empty() && !self.adding_share => self.live(ui),
-                    Tab::Share => self.ready(ui),
-                    Tab::Watch => self.watch_page(ui),
-                    Tab::Settings => self.settings_page(ui),
+                // Existing renderers are the hooks for 3.1 (share flow) and
+                // 4.1 (watch flow). The router only selects the derived Tela.
+                match tela {
+                    Tela::Inicio | Tela::Escolher => self.ready(ui),
+                    Tela::Transmitindo => self.live(ui),
+                    Tela::Aguardando => self.watch_aguardando(ui),
+                    Tela::Conectando => self.watch_conectando(ui),
+                    Tela::Assistindo => self.watch_assistindo(ui),
+                    Tela::Erro => self.watch_erro(ui),
+                    Tela::Config => self.settings_page(ui),
                 }
             });
         self.add_watch_window(ui.ctx());
@@ -2762,6 +3695,10 @@ impl eframe::App for App {
 }
 
 pub fn run(watch_link: Option<String>) -> Result<()> {
+    #[cfg(debug_assertions)]
+    if std::env::var("INSTSCREEN_DEBUG_NEON_SAMPLE").as_deref() == Ok("1") {
+        return widgets::run_debug_neon_sample();
+    }
     let watch_link = watch_link
         .map(|raw| crate::platform::activation_link(&raw).map_err(|e| anyhow::anyhow!(e)))
         .transpose()?;
@@ -2960,9 +3897,268 @@ mod tests {
             "webcam-only não pode depender de resolve_audio nem bloquear com Include vazio"
         );
         assert_eq!(
-            app.resolve_start_audio(true),
+            app.resolve_audio(),
             Err("Escolha pelo menos um app para o áudio.".into()),
-            "com tela, Include vazio continua sendo erro de resolução"
+            "resolve_audio ainda rejeita Include vazio"
+        );
+        assert_eq!(
+            app.resolve_start_audio(true),
+            Ok(AudioMode::Off),
+            "config legada com Include vazio inicia silenciosa em vez de bloquear"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn smart_share_restore_from_off_re_resolves_current_pid() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let cfg_off = AppConfig {
+            audio: AudioChoice::Off,
+            audio_app_mode: AudioAppMode::Exclude,
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg_off, &included);
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            ..Default::default()
+        };
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![AudioMode::Off],
+                session_override_modes: vec![Some(AudioChoice::Apps(vec!["game.exe".into()]))],
+                restoring_from_off: true,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |_| Ok(()),
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        let (pid, name) = super::widgets::app_audio("game.exe").expect("resolução atual de game");
+        assert_eq!(result, Ok(()));
+        assert_ne!(
+            calls,
+            vec![(0, AudioMode::Apps(vec![(7, "game".into())]))],
+            "não pode reaplicar o PID antigo"
+        );
+        assert_eq!(
+            calls,
+            vec![(0, AudioMode::Apps(vec![(pid, name)]))],
+            "restaurar do Off re-resolve o app para o PID atual"
+        );
+    }
+
+    #[test]
+    fn smart_share_restore_from_off_resolution_failure_rolls_back() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let cfg_off = AppConfig {
+            audio: AudioChoice::Off,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg_off, &included);
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["zoom".into()],
+            ..Default::default()
+        };
+        let unresolved = AudioChoice::Apps(Vec::new());
+        let mut calls = Vec::new();
+        let mut persisted = false;
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![
+                    AudioMode::ExcludeApps(vec!["discord".into()]),
+                    AudioMode::Off,
+                ],
+                session_override_modes: vec![None, Some(unresolved)],
+                restoring_from_off: true,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |_| {
+                persisted = true;
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(
+            result,
+            Err("Escolha pelo menos um app para o áudio.".into()),
+            "falha ao re-resolver o override deve propagar erro"
+        );
+        assert!(
+            !persisted,
+            "não pode persistir depois de falhar a resolução"
+        );
+        assert!(
+            calls.is_empty(),
+            "nenhuma sessão pode ser reconfigurada quando a pré-resolução falha"
+        );
+        assert_eq!(cfg.audio, AudioChoice::Off, "rollback de cfg.audio");
+        assert_eq!(
+            cfg.audio_excluded_apps,
+            vec!["discord".to_string()],
+            "rollback das exclusões"
+        );
+    }
+
+    #[test]
+    fn smart_share_restore_from_off_app_closed_reports_error_rolls_back_and_never_uses_stale_pid() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let cfg_off = AppConfig {
+            audio: AudioChoice::Off,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg_off, &included);
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["zoom".into()],
+            ..Default::default()
+        };
+        let desired = AudioMode::ExcludeApps(vec!["zoom".into()]);
+        let mut calls = Vec::new();
+        let mut persisted = false;
+        let result = super::apply_audio_rule_apply_with_resolvers(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![
+                    AudioMode::ExcludeApps(vec!["discord".into()]),
+                    AudioMode::Off,
+                ],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
+                restoring_from_off: true,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |_| Ok(desired.clone()),
+            |choice, _| match choice {
+                AudioChoice::Apps(apps) if apps.iter().any(|exe| exe == "game.exe") => {
+                    Err("game.exe não está aberto.".into())
+                }
+                _ => Ok(AudioMode::Off),
+            },
+            |_| {
+                persisted = true;
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Err("game.exe não está aberto.".into()));
+        assert!(!persisted, "falha do app fechado não pode persistir");
+        assert!(
+            calls.is_empty(),
+            "nenhuma sessão reconfigurada na falha de resolução e nunca aplica o PID antigo"
+        );
+        assert!(!calls.iter().any(|(_, mode)| {
+            matches!(mode, AudioMode::Apps(apps) if apps.iter().any(|(pid, _)| *pid == 7))
+        }));
+        assert_eq!(cfg.audio, AudioChoice::Off);
+        assert_eq!(cfg.audio_excluded_apps, vec!["discord".to_string()]);
+    }
+
+    #[test]
+    fn smart_share_restore_from_off_resolution_failure_skips_all_reconfigure() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Off,
+            audio_app_mode: AudioAppMode::Include,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = vec!["old.exe".to_string()];
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio = AudioChoice::Auto;
+        cfg.audio_excluded_apps = vec!["zoom".into()];
+        included = vec!["new.exe".to_string()];
+        let previous = AudioMode::ExcludeApps(vec!["discord".into()]);
+        let desired = AudioMode::ExcludeApps(vec!["zoom".into()]);
+        let mut calls = Vec::new();
+        let mut persisted = false;
+        let result = super::apply_audio_rule_apply_with_resolvers(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![previous, AudioMode::Off],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["closed.exe".into()])),
+                ],
+                restoring_from_off: true,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |_| Ok(desired.clone()),
+            // Mock de resolução: executável fechado é uma falha difícil de provocar aqui.
+            |choice, _| match choice {
+                AudioChoice::Apps(apps) if apps.iter().any(|exe| exe == "closed.exe") => {
+                    Err("closed.exe não está aberto.".into())
+                }
+                _ => Ok(AudioMode::Off),
+            },
+            |_| {
+                persisted = true;
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Err("closed.exe não está aberto.".into()));
+        assert!(!persisted, "falha de resolução não pode persistir");
+        assert!(
+            calls.is_empty(),
+            "sessão normal não pode reconfigurar antes de todas resolverem: {calls:?}"
+        );
+        assert_eq!(cfg.audio, AudioChoice::Off, "snapshot restaura cfg.audio");
+        assert_eq!(cfg.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(cfg.audio_excluded_apps, vec!["discord".to_string()]);
+        assert_eq!(
+            included,
+            vec!["old.exe".to_string()],
+            "snapshot restaura included"
         );
     }
 
@@ -3036,6 +4232,53 @@ mod tests {
     }
 
     #[test]
+    fn live_audio_rule_resolution_failure_reports_error_and_rolls_back() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = vec!["old.exe".to_string()];
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+
+        // Regra Include sem nenhum app: a mesma que o início rejeita.
+        cfg.audio = AudioChoice::Apps(Vec::new());
+        cfg.audio_app_mode = AudioAppMode::Include;
+        cfg.audio_before_off = None;
+        included.clear();
+
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_transaction(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            vec![AudioMode::ExcludeApps(vec!["zoom".into()])],
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(
+            result,
+            Err("Escolha pelo menos um app para o áudio.".into()),
+            "falha de resolução deve ser reportada, não virar Off"
+        );
+        assert!(
+            calls.is_empty(),
+            "sessão não pode ser reconfigurada para Off quando a regra não resolve: {calls:?}"
+        );
+        assert_eq!(cfg.audio, AudioChoice::Auto, "rollback de cfg.audio");
+        assert_eq!(cfg.audio_app_mode, AudioAppMode::Exclude);
+        assert_eq!(cfg.audio_excluded_apps, vec!["discord".to_string()]);
+        assert_eq!(included, vec!["old.exe".to_string()]);
+    }
+
+    #[test]
     fn failed_rollback_restore_falls_back_to_off_and_reports_error() {
         use crate::audio::AudioMode;
         use crate::config::{AppConfig, AudioAppMode, AudioChoice};
@@ -3097,6 +4340,1104 @@ mod tests {
             ],
             "falha na restauração força Off fail-closed e ainda restaura as demais"
         );
+    }
+
+    fn audio_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-app-audio-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn pc_audio_off_silences_smart_share_sessions_too() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Off,
+            audio_app_mode: AudioAppMode::Include,
+            ..Default::default()
+        };
+        let mut included = vec!["game.exe".to_string()];
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        let normal = AudioMode::ExcludeApps(vec!["discord".into()]);
+        let smart = AudioMode::Apps(vec![(0, "game".into())]);
+        let mut calls = Vec::new();
+        let mut persisted = false;
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![normal, smart.clone()],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
+                restoring_from_off: false,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |cfg| {
+                persisted = true;
+                assert_eq!(cfg.audio, AudioChoice::Off);
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert!(persisted);
+        assert_eq!(
+            calls,
+            vec![(0, AudioMode::Off), (1, AudioMode::Off)],
+            "desligar Áudio do PC silencia também a sessão Smart Share"
+        );
+    }
+
+    #[test]
+    fn pc_audio_off_rollback_restores_smart_share_own_mode() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio_before_off = Some(cfg.audio.clone());
+        cfg.audio = AudioChoice::Off;
+        let normal = AudioMode::ExcludeApps(vec!["discord".into()]);
+        let smart = AudioMode::Apps(vec![(42, "game.exe".into())]);
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![normal.clone(), smart.clone()],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
+                restoring_from_off: false,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |_| Err("disco cheio".into()),
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Err("disco cheio".into()));
+        assert_eq!(
+            calls,
+            vec![
+                (0, AudioMode::Off),
+                (1, AudioMode::Off),
+                (0, normal),
+                (1, smart),
+            ],
+            "rollback devolve cada sessão tocada, inclusive Smart Share, ao próprio modo"
+        );
+        assert_eq!(cfg.audio, AudioChoice::Auto, "rollback de cfg.audio");
+    }
+
+    #[test]
+    fn non_off_rule_change_still_skips_smart_share_session() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio_excluded_apps.push("zoom".into());
+        let normal = AudioMode::ExcludeApps(vec!["discord".into(), "zoom".into()]);
+        let smart = AudioMode::Apps(vec![(0, "game".into())]);
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![normal.clone(), smart.clone()],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
+                restoring_from_off: false,
+                sync_audio: true,
+                empty_include_falls_back_off: false,
+            },
+            |_| Ok(()),
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            calls,
+            vec![(0, normal)],
+            "mudança de lista/modo com áudio ligado continua pulando a sessão Smart Share"
+        );
+        assert_eq!(cfg.audio, AudioChoice::Auto);
+    }
+
+    #[test]
+    fn excluding_last_included_app_by_warning_persists_off_and_allows_new_start() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let dir = audio_test_dir("last-include-warning");
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg.audio = AudioChoice::Apps(vec!["Teams.exe".into()]);
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.audio_included_apps = vec!["Teams.exe".into()];
+        app.active_audio_sessions = vec![("Teams.exe".into(), 0.8)];
+
+        app.exclude_warned_audio_app("Teams.exe");
+
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Off,
+            "excluir o último app Include pelo aviso vira Off"
+        );
+        assert!(app.audio_included_apps.is_empty());
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(
+            disk.audio,
+            AudioChoice::Off,
+            "o disco não pode guardar AudioChoice::Apps([])"
+        );
+        assert_eq!(
+            app.resolve_start_audio(true),
+            Ok(AudioMode::Off),
+            "um novo compartilhamento resolve sem falhar"
+        );
+        let mut restarted = super::App::test_fixture();
+        restarted.test_config_path = Some(path.clone());
+        restarted.cfg = disk;
+        assert_eq!(restarted.resolve_start_audio(true), Ok(AudioMode::Off));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excluding_last_included_app_with_live_session_persists_off() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Apps(vec!["Teams.exe".into()]),
+            audio_app_mode: AudioAppMode::Include,
+            ..Default::default()
+        };
+        let mut included = vec!["Teams.exe".to_string()];
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        included.clear();
+        let mut persisted_audio = None;
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![AudioMode::ExcludeApps(vec!["zoom".into()])],
+                session_override_modes: vec![None],
+                restoring_from_off: false,
+                sync_audio: true,
+                empty_include_falls_back_off: true,
+            },
+            |cfg| {
+                persisted_audio = Some(cfg.audio.clone());
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            persisted_audio,
+            Some(AudioChoice::Off),
+            "persistir deve receber Off, nunca Apps([])"
+        );
+        assert_eq!(cfg.audio, AudioChoice::Off);
+        assert_eq!(calls, vec![(0, AudioMode::Off)]);
+    }
+
+    #[test]
+    fn include_mode_switch_with_live_share_and_no_included_apps_waits_for_first_app() {
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let dir = audio_test_dir("include-live-switch");
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = vec!["zoom".into()];
+        app.audio_included_apps.clear();
+        // Capacidade de sessão ao vivo sem pipeline real de captura.
+        app.test_live_sessions = true;
+        assert!(app.test_live_sessions);
+
+        assert!(app.set_audio_app_mode_with(AudioAppMode::Include, None));
+        assert_eq!(
+            app.cfg.audio_app_mode,
+            AudioAppMode::Include,
+            "trocar Exclude -> Include com transmissão ativa fica em Include"
+        );
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Off,
+            "Include vazio silencia a captura em vez de manter a regra antiga"
+        );
+        assert!(
+            app.audio_app_controls_enabled(),
+            "controles precisam continuar abertos para escolher o primeiro app"
+        );
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+
+        assert!(app.set_audio_app_listed_with("game.exe", true, None));
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(app.cfg.audio, AudioChoice::Apps(vec!["game.exe".into()]));
+        assert!(app.error.is_none(), "erro: {:?}", app.error);
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(disk.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(disk.audio, AudioChoice::Apps(vec!["game.exe".into()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_rule_fix_empty_include_switch_persists_off_and_first_app_starts_include() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let dir = audio_test_dir("fix-empty-include-switch");
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg.audio = AudioChoice::Auto;
+        app.cfg.audio_app_mode = AudioAppMode::Exclude;
+        app.cfg.audio_excluded_apps = vec!["zoom".into()];
+        app.audio_included_apps.clear();
+        app.test_live_sessions = true;
+
+        assert!(app.set_audio_app_mode_with(AudioAppMode::Include, None));
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Off,
+            "Include vazio durante transmissão silencia a captura em vez de manter a regra antiga"
+        );
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert!(
+            app.audio_app_controls_enabled(),
+            "controles precisam continuar abertos para escolher o primeiro app"
+        );
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(disk.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(
+            disk.audio,
+            AudioChoice::Off,
+            "disco guarda Off, nunca Apps([])"
+        );
+
+        assert!(app.set_audio_app_listed_with("game.exe", true, None));
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(app.cfg.audio, AudioChoice::Apps(vec!["game.exe".into()]));
+        assert!(
+            app.error.is_none(),
+            "erro ao adicionar app: {:?}",
+            app.error
+        );
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(disk.audio, AudioChoice::Apps(vec!["game.exe".into()]));
+
+        // Sessão ativa: trocar Exclude -> Include vazio silencia a captura.
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["zoom".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio_app_mode = AudioAppMode::Include;
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply_with(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![AudioMode::ExcludeApps(vec!["zoom".into()])],
+                session_override_modes: vec![None],
+                restoring_from_off: false,
+                sync_audio: true,
+                empty_include_falls_back_off: false,
+            },
+            |_| Ok(AudioMode::Off),
+            |cfg| {
+                assert_eq!(cfg.audio, AudioChoice::Off);
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, vec![(0, AudioMode::Off)]);
+
+        // Adicionar o primeiro app liga a captura Include.
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Apps(vec!["game.exe".into()]),
+            audio_app_mode: AudioAppMode::Include,
+            ..Default::default()
+        };
+        let mut included = vec!["game.exe".to_string()];
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        let smart = AudioMode::Apps(vec![(7, "game".into())]);
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply_with(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![AudioMode::Off],
+                session_override_modes: vec![None],
+                restoring_from_off: false,
+                sync_audio: true,
+                empty_include_falls_back_off: true,
+            },
+            |cfg| match &cfg.audio {
+                AudioChoice::Apps(list) if list.is_empty() => {
+                    Err("Escolha pelo menos um app para o áudio.".into())
+                }
+                _ => Ok(smart.clone()),
+            },
+            |_| Ok(()),
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, vec![(0, smart)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_include_to_exclude_restores_auto_clears_pending_and_persists() {
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let dir = audio_test_dir("pending-include-to-exclude");
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.cfg.audio_excluded_apps = vec!["zoom".into()];
+        app.audio_included_apps.clear();
+        app.audio_include_pending_selection = true;
+        app.cfg.save_to(&path);
+
+        assert!(
+            app.set_audio_app_mode_with(AudioAppMode::Exclude, None),
+            "trocar Include pendente -> Exclude deve aplicar"
+        );
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Auto,
+            "pendência Include -> Exclude religa o áudio do PC em Auto"
+        );
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Exclude);
+        assert!(!app.audio_include_pending_selection);
+        assert_eq!(app.cfg.audio_excluded_apps, vec!["zoom".to_string()]);
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(disk.audio, AudioChoice::Auto);
+        assert_eq!(disk.audio_app_mode, AudioAppMode::Exclude);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_include_restore_default_restores_auto_clears_pending_and_persists() {
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let dir = audio_test_dir("pending-include-restore-default");
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.cfg.audio_excluded_apps = vec!["custom.exe".into()];
+        app.audio_included_apps.clear();
+        app.audio_include_pending_selection = true;
+        app.cfg.save_to(&path);
+
+        assert!(
+            app.restore_default_audio_apps_with(None),
+            "Restaurar padrão durante Include pendente deve aplicar"
+        );
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Auto,
+            "Restaurar padrão durante pendência religa o áudio do PC em Auto"
+        );
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Exclude);
+        assert!(!app.audio_include_pending_selection);
+        assert_eq!(
+            app.cfg.audio_excluded_apps,
+            crate::audio::default_call_apps()
+        );
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(disk.audio, AudioChoice::Auto);
+        assert_eq!(disk.audio_app_mode, AudioAppMode::Exclude);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_pc_audio_off_stays_off_when_switching_to_exclude_or_restoring_defaults() {
+        use crate::config::{AudioAppMode, AudioChoice};
+
+        let mut app = super::App::test_fixture();
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.audio_included_apps = vec!["game.exe".into()];
+        app.audio_include_pending_selection = false;
+        app.cfg.audio_excluded_apps = vec!["custom.exe".into()];
+
+        assert!(app.set_audio_app_mode_with(AudioAppMode::Exclude, None));
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Off,
+            "Off explícito não pode ser religado ao trocar para Exclude"
+        );
+        assert!(!app.audio_include_pending_selection);
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Exclude);
+
+        assert!(app.restore_default_audio_apps_with(None));
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Off,
+            "Off explícito não pode ser religado por Restaurar padrão"
+        );
+        assert!(!app.audio_include_pending_selection);
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Exclude);
+    }
+
+    #[test]
+    fn include_empty_transitions_exercise_real_reconfigure_callback() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        fn apply_step(
+            cfg: &mut AppConfig,
+            included: &mut Vec<String>,
+            snapshot: super::AudioRuleSnapshot,
+            live: &mut AudioMode,
+            calls: &mut Vec<AudioMode>,
+            restoring_from_off: bool,
+        ) -> Result<(), String> {
+            super::apply_audio_rule_apply_with(
+                cfg,
+                included,
+                snapshot,
+                super::AudioRuleApply {
+                    session_modes: vec![live.clone()],
+                    session_override_modes: vec![None],
+                    restoring_from_off,
+                    sync_audio: true,
+                    empty_include_falls_back_off: true,
+                },
+                |cfg| match &cfg.audio {
+                    AudioChoice::Off => Ok(AudioMode::Off),
+                    AudioChoice::Auto | AudioChoice::System => {
+                        Ok(AudioMode::ExcludeApps(cfg.audio_excluded_apps.clone()))
+                    }
+                    AudioChoice::Apps(list) if list.is_empty() => {
+                        Err("Escolha pelo menos um app para o áudio.".into())
+                    }
+                    AudioChoice::Apps(list) => Ok(AudioMode::Apps(
+                        list.iter()
+                            .map(|exe| (0, exe.trim_end_matches(".exe").to_string()))
+                            .collect(),
+                    )),
+                    AudioChoice::App(exe) => Ok(AudioMode::Apps(vec![(
+                        0,
+                        exe.trim_end_matches(".exe").to_string(),
+                    )])),
+                },
+                |_| Ok(()),
+                |_i, mode| {
+                    calls.push(mode.clone());
+                    *live = mode.clone();
+                    Ok(())
+                },
+            )
+        }
+
+        // Fluxo 1: Exclude -> Include vazio (Off) -> Include com app.
+        let mut calls = Vec::new();
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["zoom".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let mut live = AudioMode::ExcludeApps(vec!["zoom".into()]);
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio_app_mode = AudioAppMode::Include;
+        apply_step(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            &mut live,
+            &mut calls,
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.audio, AudioChoice::Off);
+        assert_eq!(live, AudioMode::Off, "callback real silencia a sessão");
+        assert_eq!(calls, vec![AudioMode::Off]);
+
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        included.push("game.exe".into());
+        cfg.audio = AudioChoice::Apps(included.clone());
+        apply_step(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            &mut live,
+            &mut calls,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg.audio, AudioChoice::Apps(vec!["game.exe".into()]));
+        assert_eq!(
+            live,
+            AudioMode::Apps(vec![(0, "game".into())]),
+            "callback real liga Include com o app escolhido"
+        );
+        assert_eq!(
+            calls,
+            vec![AudioMode::Off, AudioMode::Apps(vec![(0, "game".into())])]
+        );
+
+        // Fluxo 2: Exclude -> Include vazio -> Exclude (pendência restaura Auto).
+        calls.clear();
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let mut live = AudioMode::ExcludeApps(vec!["discord".into()]);
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio_app_mode = AudioAppMode::Include;
+        apply_step(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            &mut live,
+            &mut calls,
+            false,
+        )
+        .unwrap();
+        assert_eq!(live, AudioMode::Off);
+
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio = AudioChoice::Auto;
+        cfg.audio_app_mode = AudioAppMode::Exclude;
+        apply_step(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            &mut live,
+            &mut calls,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg.audio, AudioChoice::Auto);
+        assert_eq!(
+            live,
+            AudioMode::ExcludeApps(vec!["discord".into()]),
+            "callback real reaplica ExcludeApps ao sair da pendência"
+        );
+        assert_eq!(
+            calls,
+            vec![
+                AudioMode::Off,
+                AudioMode::ExcludeApps(vec!["discord".into()])
+            ]
+        );
+    }
+
+    #[test]
+    fn audio_rule_fix_smart_share_with_pc_audio_off_starts_silent() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioChoice};
+
+        let fake = |exe: &str| Ok((123, exe.trim_end_matches(".exe").to_string()));
+        let cfg = AppConfig {
+            audio: AudioChoice::Off,
+            ..Default::default()
+        };
+        let plan = super::plan_start_audio(
+            &cfg,
+            true,
+            Some(&AudioChoice::Apps(vec!["game.exe".into()])),
+            fake,
+        )
+        .expect("Smart Share resolve mesmo com Áudio do PC Off");
+        let smart = AudioMode::Apps(vec![(123, "game".into())]);
+        assert_eq!(
+            plan.mode,
+            AudioMode::Off,
+            "Smart Share com Áudio do PC Off não pode abrir captura de áudio"
+        );
+        assert_eq!(
+            plan.session_override,
+            Some(AudioChoice::Apps(vec!["game.exe".into()])),
+            "o spec do Smart Share precisa ficar guardado para religar depois"
+        );
+
+        let cfg_on = AppConfig {
+            audio: AudioChoice::Auto,
+            ..Default::default()
+        };
+        let plan_on = super::plan_start_audio(
+            &cfg_on,
+            true,
+            Some(&AudioChoice::Apps(vec!["game.exe".into()])),
+            fake,
+        )
+        .expect("Smart Share resolve com Áudio do PC ligado");
+        assert_eq!(plan_on.mode, smart);
+        assert_eq!(
+            plan_on.session_override,
+            Some(AudioChoice::Apps(vec!["game.exe".into()]))
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let (mut app, dir, _path, broker) = portal_owner_app("fix-smart-off");
+            app.cfg.audio = AudioChoice::Off;
+            app.start_source_now_with_audio(
+                Some(crate::capture::test_source::source(320, 180)),
+                None,
+                super::RoomIntent::Resolve,
+                Some(AudioChoice::Apps(vec!["game.exe".into()])),
+            );
+            assert_eq!(
+                app.sessions.len(),
+                1,
+                "transmissão Smart iniciou: {:?}",
+                app.error
+            );
+            assert_eq!(
+                app.sessions[0].audio_mode(),
+                &AudioMode::Off,
+                "Smart Share com Áudio do PC Off não pode abrir captura de áudio"
+            );
+            assert_eq!(
+                app.session_audios,
+                vec![AudioChoice::Off],
+                "HUD da sessão Smart iniciada em Off reflete o áudio real"
+            );
+            assert_eq!(
+                app.session_audio_overrides,
+                vec![Some(AudioChoice::Apps(vec!["game.exe".into()]))],
+                "sessão guarda o spec Smart para religar o Áudio do PC depois"
+            );
+            drop(app);
+            drop(broker);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn legacy_empty_apps_profile_starts_smart_share_silent() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let fake = |exe: &str| Ok((123, exe.trim_end_matches(".exe").to_string()));
+        let cfg = AppConfig {
+            audio: AudioChoice::Apps(Vec::new()),
+            ..Default::default()
+        };
+        let plan = super::plan_start_audio(
+            &cfg,
+            true,
+            Some(&AudioChoice::Apps(vec!["game.exe".into()])),
+            fake,
+        )
+        .expect("Smart Share resolve com perfil legado vazio");
+        assert_eq!(
+            plan.mode,
+            AudioMode::Off,
+            "perfil legado Include vazio não pode vazar áudio do jogo"
+        );
+        assert_eq!(
+            plan.session_override,
+            Some(AudioChoice::Apps(vec!["game.exe".into()])),
+            "o spec do Smart Share precisa ficar guardado para religar depois"
+        );
+
+        let plan_none =
+            super::plan_start_audio(&cfg, true, None, fake).expect("perfil legado vazio inicia");
+        assert_eq!(plan_none.mode, AudioMode::Off);
+        assert_eq!(plan_none.session_override, None);
+
+        // Adicionar o 1o app em Include a partir de Apps([]) legado deve reativar a sessão Smart Share.
+        let mut live_cfg = AppConfig {
+            audio: AudioChoice::Apps(Vec::new()),
+            audio_app_mode: AudioAppMode::Include,
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&live_cfg, &included);
+        included.push("music.exe".into());
+        let mut calls = Vec::new();
+        let res = super::apply_audio_rule_apply_with_resolvers(
+            &mut live_cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![AudioMode::Off],
+                session_override_modes: vec![Some(AudioChoice::Apps(vec!["game.exe".into()]))],
+                restoring_from_off: false,
+                sync_audio: true,
+                empty_include_falls_back_off: true,
+            },
+            |_| Ok(AudioMode::Apps(vec![(456, "music".into())])),
+            |_, _| Ok(AudioMode::Apps(vec![(789, "game".into())])),
+            |_| Ok(()),
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            calls,
+            vec![(0, AudioMode::Apps(vec![(789, "game".into())]))]
+        );
+    }
+
+    #[test]
+    fn audio_rule_fix_power_off_and_on_restores_active_smart_share_audio() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let smart = AudioMode::Apps(vec![(7, "game".into())]);
+        let normal = AudioMode::ExcludeApps(vec!["zoom".into()]);
+
+        // Desligar Áudio do PC silencia também a sessão Smart Share.
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["zoom".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio_before_off = Some(cfg.audio.clone());
+        cfg.audio = AudioChoice::Off;
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply_with(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![normal, smart.clone()],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
+                restoring_from_off: false,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |cfg| {
+                Ok(if matches!(cfg.audio, AudioChoice::Off) {
+                    AudioMode::Off
+                } else {
+                    AudioMode::ExcludeApps(vec!["zoom".into()])
+                })
+            },
+            |_| Ok(()),
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            calls,
+            vec![(0, AudioMode::Off), (1, AudioMode::Off)],
+            "desligar o Áudio do PC silencia sessão normal e Smart Share"
+        );
+
+        // Religar restaura o filtro Smart Share e aplica a regra global na normal.
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Off,
+            audio_before_off: Some(AudioChoice::Auto),
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["zoom".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio = AudioChoice::Auto;
+        cfg.audio_before_off = None;
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply_with_resolvers(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![AudioMode::Off, AudioMode::Off],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
+                restoring_from_off: true,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |cfg| {
+                Ok(match &cfg.audio {
+                    AudioChoice::Off => AudioMode::Off,
+                    _ => AudioMode::ExcludeApps(vec!["zoom".into()]),
+                })
+            },
+            |choice, _| match choice {
+                AudioChoice::Apps(apps) if apps.iter().any(|exe| exe == "game.exe") => {
+                    Ok(AudioMode::Apps(vec![(99, "game".into())]))
+                }
+                _ => Ok(AudioMode::Off),
+            },
+            |cfg| {
+                assert_eq!(cfg.audio, AudioChoice::Auto);
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            calls,
+            vec![
+                (0, AudioMode::ExcludeApps(vec!["zoom".into()])),
+                (1, AudioMode::Apps(vec![(99, "game".into())]))
+            ],
+            "religar o Áudio do PC re-resolve o Smart Share para o PID atual"
+        );
+        assert!(!calls.iter().any(|(_, mode)| mode == &smart));
+    }
+
+    #[test]
+    fn audio_rule_fix_last_include_warning_off_then_power_on_unlocks_controls() {
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let dir = audio_test_dir("fix-warning-power-on");
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg.audio = AudioChoice::Apps(vec!["Teams.exe".into()]);
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.audio_included_apps = vec!["Teams.exe".into()];
+        app.active_audio_sessions = vec![("Teams.exe".into(), 0.8)];
+
+        app.exclude_warned_audio_app("Teams.exe");
+        assert_eq!(app.cfg.audio, AudioChoice::Off);
+        assert!(app.audio_included_apps.is_empty());
+        app.error = Some(format!(
+            "{} falha anterior",
+            super::AUDIO_APPLY_ERROR_PREFIX
+        ));
+
+        assert!(
+            app.set_audio_pc_enabled_with(true, None),
+            "Ligar após Off automático de Include vazio não pode falhar"
+        );
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Off,
+            "Ligar com Include vazio mantém Off seguro em disco até escolher o app"
+        );
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(
+            disk.audio,
+            AudioChoice::Off,
+            "disco não pode guardar Apps([])"
+        );
+        assert!(app.error.is_none(), "erro anterior limpo: {:?}", app.error);
+        assert!(
+            app.audio_app_controls_enabled(),
+            "controles precisam ficar destravados para escolher o primeiro app"
+        );
+
+        assert!(app.set_audio_app_listed_with("game.exe", true, None));
+        assert_eq!(app.cfg.audio, AudioChoice::Apps(vec!["game.exe".into()]));
+        assert!(
+            app.error.is_none(),
+            "erro ao adicionar app: {:?}",
+            app.error
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_rule_fix_unchecking_last_included_app_persists_off_without_sessions() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let dir = audio_test_dir("fix-uncheck-last-include");
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg.audio = AudioChoice::Apps(vec!["Teams.exe".into()]);
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.audio_included_apps = vec!["Teams.exe".into()];
+
+        assert!(app.set_audio_app_listed_with("Teams.exe", false, None));
+        assert!(app.audio_included_apps.is_empty());
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Off,
+            "desmarcar o último app Include grava Off, nunca Apps([])"
+        );
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(disk.audio, AudioChoice::Off, "disco nunca guarda Apps([])");
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert!(app.audio_app_controls_enabled());
+        assert_eq!(
+            app.resolve_start_audio(true),
+            Ok(AudioMode::Off),
+            "novo compartilhamento resolve sem erro"
+        );
+
+        assert!(app.set_audio_app_listed_with("obs64.exe", true, None));
+        assert_eq!(app.cfg.audio, AudioChoice::Apps(vec!["obs64.exe".into()]));
+        assert!(
+            app.error.is_none(),
+            "erro ao adicionar app: {:?}",
+            app.error
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_audio_rule_propagates_save_to_result_error() {
+        use crate::config::{AppConfig, AudioChoice};
+
+        let dir = audio_test_dir("persist-error");
+        let blocker = dir.join("sem-escrita");
+        std::fs::create_dir_all(&blocker).unwrap();
+        let cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            ..Default::default()
+        };
+        let real = cfg
+            .save_to_result(&blocker)
+            .expect_err("caminho inválido deve falhar no save_to_result");
+        let real_msg = format!("{real:#}");
+        let err = super::persist_audio_rule(&cfg, &blocker)
+            .expect_err("erro real do save_to_result deve subir");
+        assert!(
+            err.starts_with(super::settings::SAVE_ERROR_PREFIX),
+            "prefixo de erro: {err}"
+        );
+        assert!(
+            err.contains(&real_msg),
+            "mensagem real do save_to_result ({real_msg}) deve propagar: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_audio_rule_does_not_fail_when_disk_is_rewritten_concurrently() {
+        use crate::config::{AppConfig, AudioChoice};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = audio_test_dir("persist-race");
+        let path = dir.join("config.json");
+        let lock_path = path.with_extension("write.lock");
+        let expected = AppConfig {
+            audio: AudioChoice::Auto,
+            ..Default::default()
+        };
+        let competing = AppConfig {
+            audio: AudioChoice::Off,
+            viewer_name: "x".repeat(16 * 1024),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&competing).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = stop.clone();
+        let writer_path = path.clone();
+        let writer_lock = lock_path.clone();
+        let writer = std::thread::spawn(move || {
+            while !stop_writer.load(Ordering::Relaxed) {
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&writer_lock)
+                    .unwrap();
+                lock.lock().unwrap();
+                std::fs::write(&writer_path, &json).unwrap();
+            }
+        });
+        for _ in 0..500 {
+            super::persist_audio_rule(&expected, &path)
+                .expect("outro escritor não pode invalidar nosso save");
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- Publicador proprietário da GUI (objetivo 1.3, testes primeiro) ----
@@ -3630,7 +5971,7 @@ mod tests {
         // convite reusa a janela existente de adicionar transmissão: o novo
         // convite fica preenchido e focado para confirmação, a sessão atual
         // permanece intacta e nenhuma rede é iniciada.
-        use super::{App, Stream, Tab};
+        use super::{App, Stream, Tela};
         use crate::video::VideoView;
         use crate::viewer::{TrackKind, Watch};
         const FIRST: &str = "instscreen://sala/sala-ficticia-um#t=TokenFicticioUm";
@@ -3642,7 +5983,7 @@ mod tests {
 
         // Primeira abertura sem nome preserva o fluxo da tela Assistir.
         assert!(activate_link(&mut app, &ctx, FIRST));
-        assert!(matches!(app.tab, Tab::Watch));
+        assert_eq!(app.tela(), Tela::Aguardando);
         assert_eq!(app.watch_link, FIRST);
         assert!(!app.adding);
         assert!(app.watches.is_empty());
@@ -3667,7 +6008,7 @@ mod tests {
 
         // Segunda ativação: abre a janela de adicionar com o novo convite.
         assert!(activate_link(&mut app, &ctx, SECOND));
-        assert!(matches!(app.tab, Tab::Watch));
+        assert_eq!(app.tela(), Tela::Conectando);
         assert_eq!(app.watch_link, SECOND);
         assert!(app.adding, "janela de adicionar transmissão visível");
         assert!(app.adding_focus, "campo focado para confirmação");
@@ -3727,5 +6068,579 @@ mod tests {
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn inert_stream(
+        budget: std::sync::Arc<crate::stats::SharedDecodeBudget>,
+        link: &str,
+        phase: crate::viewer::Phase,
+    ) -> super::Stream {
+        use crate::video::VideoView;
+        use crate::viewer::{TrackKind, Watch};
+        let watch = Watch::test_watch("w-router:", budget);
+        *watch.phase.lock().unwrap() = phase;
+        super::Stream {
+            link: link.to_string(),
+            room_link: link.to_string(),
+            target: None,
+            watch,
+            views: [VideoView::default(), VideoView::default()],
+            volume: 1.0,
+            muted: false,
+            focus_kind: TrackKind::Screen,
+            prev_kind: TrackKind::Screen,
+        }
+    }
+
+    #[test]
+    fn router_derives_share_flow_and_stop() {
+        use super::{App, EstadoAssistir, Intencao, Tela, derivar_tela};
+        let parado = EstadoAssistir::default();
+        let mut app = App::test_fixture();
+        assert_eq!(app.tela(), Tela::Inicio);
+
+        // Escolher is an explicit intent (3.1 entry) and back returns Inicio.
+        app.escolher();
+        assert_eq!(app.tela(), Tela::Escolher);
+        app.voltar();
+        assert_eq!(app.tela(), Tela::Inicio);
+
+        // Iniciar: existing session count derives Transmitindo.
+        assert_eq!(
+            derivar_tela(Intencao::Inicio, true, false, parado),
+            Tela::Transmitindo
+        );
+        // Add another while live keeps the source selection up.
+        assert_eq!(
+            derivar_tela(Intencao::Inicio, true, true, parado),
+            Tela::Escolher
+        );
+        // Stop/exit: last session gone -> Inicio (share flow home).
+        assert_eq!(
+            derivar_tela(Intencao::Inicio, false, false, parado),
+            Tela::Inicio
+        );
+        assert_eq!(
+            derivar_tela(Intencao::Escolher, false, false, parado),
+            Tela::Escolher
+        );
+    }
+
+    #[test]
+    fn router_derives_watch_waiting_connecting_assisting_error_and_reconnect() {
+        use super::{App, EstadoAssistir, Intencao, Tela, derivar_tela};
+        use crate::viewer::Phase;
+        let mut app = App::test_fixture();
+        app.nav = Intencao::Assistir;
+
+        // Direct link with no watch yet waits for the owner (2.1).
+        assert_eq!(app.tela(), Tela::Aguardando);
+
+        let budget = app.decode_budget.clone();
+        app.watches.push(inert_stream(
+            budget,
+            "instscreen://sala/sala-router-um#t=TokenUm",
+            Phase::Connecting("Falando com quem transmite…".into()),
+        ));
+        app.focus = 0;
+        // Negotiating without a frame is 2.2 Conectando.
+        assert_eq!(app.tela(), Tela::Conectando);
+
+        // Displayed text never drives the route: the fixture's typed
+        // connection state is still an attempt in progress, so changing the
+        // Phase message (even to the old waiting wording) stays Conectando.
+        *app.watches[0].watch.phase.lock().unwrap() =
+            Phase::Connecting("Aguardando quem transmite…".into());
+        assert_eq!(app.tela(), Tela::Conectando);
+
+        *app.watches[0].watch.phase.lock().unwrap() = Phase::Live;
+        assert_eq!(app.tela(), Tela::Assistindo);
+        assert!(app.em_player());
+
+        // Fullscreen keeps the player route while live.
+        app.fullscreen = true;
+        assert_eq!(app.tela(), Tela::Assistindo);
+        assert!(app.em_player());
+
+        // Terminal initial failure -> Erro.
+        *app.watches[0].watch.phase.lock().unwrap() = Phase::Ended {
+            title: "Conexão encerrada".into(),
+            text: "falha inicial".into(),
+        };
+        assert_eq!(app.tela(), Tela::Erro);
+        assert!(!app.em_player());
+        app.fullscreen = false;
+
+        // Typed router snapshot transitions: waiting for the owner is 2.1,
+        // an active attempt without a frame is 2.2, and a delivered frame
+        // reconnecting over presence waits keeps the player (2.3).
+        let conectando = EstadoAssistir {
+            origens: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            derivar_tela(Intencao::Assistir, false, false, conectando),
+            Tela::Conectando
+        );
+        let aguardando = EstadoAssistir {
+            origens: 1,
+            espera_dono: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            derivar_tela(Intencao::Assistir, false, false, aguardando),
+            Tela::Aguardando
+        );
+        let reconectando = EstadoAssistir {
+            origens: 1,
+            quadro_entregue: true,
+            espera_dono: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            derivar_tela(Intencao::Assistir, false, false, reconectando),
+            Tela::Assistindo
+        );
+
+        // Multi-origin priority: 2+ origins keep the player even when the
+        // focused one ended/negotiates.
+        let budget = app.decode_budget.clone();
+        app.watches.push(inert_stream(
+            budget,
+            "instscreen://sala/sala-router-dois#t=TokenDois",
+            Phase::Connecting(String::new()),
+        ));
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Assistindo);
+        assert!(app.em_player());
+        app.focus = 1;
+        assert_eq!(app.tela(), Tela::Assistindo);
+    }
+
+    #[test]
+    fn router_config_back_is_contextual_and_stop_returns_to_waiting() {
+        use super::{App, Intencao, SettingsTab, Tela};
+        use crate::viewer::Phase;
+        let mut app = App::test_fixture();
+
+        // Config opened from Inicio returns to Inicio.
+        app.open_settings(SettingsTab::Profile);
+        assert_eq!(app.tela(), Tela::Config);
+        app.voltar();
+        assert_eq!(app.tela(), Tela::Inicio);
+
+        // Config opened from Escolher returns to Escolher.
+        app.escolher();
+        app.open_settings(SettingsTab::Audio);
+        assert_eq!(app.tela(), Tela::Config);
+        app.voltar();
+        assert_eq!(app.tela(), Tela::Escolher);
+
+        // Config opened while watching returns to the derived Assistir state.
+        app.nav = Intencao::Assistir;
+        let budget = app.decode_budget.clone();
+        let link = "instscreen://sala/sala-router-tres#t=TokenTres";
+        app.watches.push(inert_stream(budget, link, Phase::Live));
+        app.focus = 0;
+        assert_eq!(app.tela(), Tela::Assistindo);
+        app.open_settings(SettingsTab::Profile);
+        app.voltar();
+        assert_eq!(app.tela(), Tela::Assistindo);
+
+        // Exit/stop of the watched session returns to 2.1 waiting.
+        let ctx = eframe::egui::Context::default();
+        app.stop_watch(&ctx);
+        assert!(app.watches.is_empty());
+        assert_eq!(app.tela(), Tela::Aguardando);
+
+        // Config still returns to that same contextual destination.
+        app.open_settings(SettingsTab::ShortcutsNet);
+        assert_eq!(app.tela(), Tela::Config);
+        app.voltar();
+        assert_eq!(app.tela(), Tela::Aguardando);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn portal_stream_with(
+        position: Option<(i32, i32)>,
+        size: Option<(u32, u32)>,
+        restore_token: Option<&str>,
+    ) -> crate::portal::PortalStream {
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        crate::portal::PortalStream {
+            session_id: u64::MAX,
+            fd,
+            node_id: 0,
+            size,
+            position,
+            kind: Some(crate::portal::PortalKind::Monitor),
+            restore_token: restore_token.map(str::to_string),
+            closed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hypr_monitor(id: i64, name: &str, x: i32, y: i32) -> crate::capture::HyprMonitor {
+        crate::capture::HyprMonitor {
+            id,
+            name: name.into(),
+            description: String::new(),
+            width: 1920,
+            height: 1080,
+            x,
+            y,
+            scale: 1.0,
+            focused: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r2_area1_portal_returned_monitor_disambiguates_identical_monitors_by_position() {
+        use super::App;
+        use crate::capture::Source;
+
+        let mut app = App::test_fixture();
+        let dp1 = Source::Monitor {
+            index: 0,
+            name: "DP-1".into(),
+            w: 1920,
+            h: 1080,
+        };
+        let dp2 = Source::Monitor {
+            index: 1,
+            name: "DP-2".into(),
+            w: 1920,
+            h: 1080,
+        };
+        app.monitors = vec![dp1.clone(), dp2.clone()];
+        let hypr = [
+            hypr_monitor(0, "DP-1", 0, 0),
+            hypr_monitor(1, "DP-2", 1920, 0),
+        ];
+        let stream = portal_stream_with(Some((1920, 0)), Some((1920, 1080)), None);
+        let actual = app.source_returned_by_portal_with_hypr(&dp1, &stream, &hypr);
+        assert_eq!(actual, dp2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r2_area1_portal_returned_monitor_disambiguates_by_position_without_size() {
+        use super::App;
+        use crate::capture::Source;
+
+        let mut app = App::test_fixture();
+        let dp1 = Source::Monitor {
+            index: 0,
+            name: "DP-1".into(),
+            w: 1920,
+            h: 1080,
+        };
+        let dp2 = Source::Monitor {
+            index: 1,
+            name: "DP-2".into(),
+            w: 1920,
+            h: 1080,
+        };
+        app.monitors = vec![dp1.clone(), dp2.clone()];
+        let hypr = [
+            hypr_monitor(0, "DP-1", 0, 0),
+            hypr_monitor(1, "DP-2", 1920, 0),
+        ];
+        let stream = portal_stream_with(Some((1920, 0)), None, None);
+        let actual = app.source_returned_by_portal_with_hypr(&dp1, &stream, &hypr);
+        assert_eq!(actual, dp2);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn answered_portal_stream_sized(
+        size: Option<(u32, u32)>,
+        kind: Option<crate::portal::PortalKind>,
+    ) -> crate::portal::PortalStream {
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        crate::portal::PortalStream {
+            session_id: u64::MAX,
+            fd,
+            node_id: 0,
+            size,
+            position: None,
+            kind,
+            restore_token: None,
+            closed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn answered_portal_stream() -> crate::portal::PortalStream {
+        answered_portal_stream_sized(Some((320, 180)), Some(crate::portal::PortalKind::Monitor))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn answered_pending_share(
+        preset: usize,
+        audio: crate::config::AudioChoice,
+        cursor: bool,
+    ) -> super::linux_ipc::PendingShare {
+        let (tx, rx) = std::sync::mpsc::channel::<
+            Result<crate::portal::PortalStream, crate::portal::ScreencastError>,
+        >();
+        tx.send(Ok(answered_portal_stream())).unwrap();
+        super::linux_ipc::PendingShare::for_test(
+            rx,
+            crate::capture::test_source::source(320, 180),
+            None,
+            super::RoomIntent::Resolve,
+            preset,
+            audio,
+            cursor,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn portal_owner_app(
+        tag: &str,
+    ) -> (
+        super::App,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        SimulatedBroker,
+    ) {
+        let (dir, path) = empty_profile(tag);
+        let broker = SimulatedBroker::start();
+        let mut cfg = crate::config::AppConfig {
+            brokers: vec![broker.url()],
+            http_port: 0,
+            ..Default::default()
+        };
+        let owner = enter_owner(&mut cfg, &path, &broker).expect("dono da sala fixa");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.repaint_ctx = eframe::egui::Context::default();
+        (app, dir, path, broker)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_portal_completion_preserves_current_preferences_not_old_snapshot() {
+        use crate::config::AudioChoice;
+
+        let (mut app, dir, path, broker) = portal_owner_app("portal-prefs");
+        let old_audio = AudioChoice::Apps(vec!["Antigo".into()]);
+        app.pending_share = Some(answered_pending_share(0, old_audio.clone(), false));
+        // User changed preferences while the portal picker was open.
+        app.cfg.preset = 1;
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.cursor = true;
+
+        let ctx = eframe::egui::Context::default();
+        app.poll_pending_share(&ctx);
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert_eq!(
+            app.sessions.len(),
+            1,
+            "a seleção concluída inicia a transmissão"
+        );
+        assert_eq!(app.cfg.preset, 1);
+        assert_eq!(app.cfg.audio, AudioChoice::Off);
+        assert!(app.cfg.cursor);
+
+        let disk =
+            crate::config::AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+                .expect("config válido em disco");
+        assert_eq!(
+            disk.preset, 1,
+            "o preset atual deve persistir, não o snapshot antigo"
+        );
+        assert_eq!(
+            disk.audio,
+            AudioChoice::Off,
+            "o áudio atual deve persistir, não o snapshot antigo"
+        );
+        assert_ne!(disk.audio, old_audio);
+        assert!(disk.cursor, "o cursor atual deve persistir, não o antigo");
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_portal_completion_after_invite_activation_keeps_assistir() {
+        use crate::config::AudioChoice;
+
+        let (mut app, dir, _path, broker) = portal_owner_app("portal-assistir");
+        app.cfg.audio = AudioChoice::Off;
+        let link = super::fixed_invite_link(app.owner.as_ref()).expect("convite do dono");
+        app.pending_share = Some(answered_pending_share(0, AudioChoice::Off, false));
+        let ctx = eframe::egui::Context::default();
+        assert!(activate_link(&mut app, &ctx, &link), "ativação válida");
+        assert_eq!(app.nav, super::Intencao::Assistir);
+
+        app.poll_pending_share(&ctx);
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert_eq!(app.sessions.len(), 1, "a seleção pendente ainda inicia");
+        assert_eq!(
+            app.nav,
+            super::Intencao::Assistir,
+            "concluir o portal não pode puxar a navegação para Início"
+        );
+        assert_eq!(
+            app.tela(),
+            super::Tela::Aguardando,
+            "a sala deve continuar em Assistir/Aguardando, não em Transmitindo"
+        );
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r2_area1_linux_portal_start_keeps_invite_captured_at_click() {
+        use crate::config::{AudioChoice, SourceChoice};
+
+        let (mut app, dir, _path, broker) = portal_owner_app("portal-join-click");
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.monitors = vec![crate::capture::test_source::source(320, 180)];
+
+        let key = crate::relay::new_signing_key();
+        let room_a = crate::session::Room::generate();
+        let room_b = crate::session::Room::generate();
+        let link_a =
+            RelayConfig::default().link_with_pubkey(&room_a, &crate::relay::pubkey_hex(&key));
+        let link_b =
+            RelayConfig::default().link_with_pubkey(&room_b, &crate::relay::pubkey_hex(&key));
+        app.join_link_draft = link_a;
+
+        app.start_with_room_intent(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            super::RoomIntent::Resolve,
+        );
+        assert!(
+            app.pending_share.is_some(),
+            "clique em iniciar abre o portal"
+        );
+        // Replace the pending portal answer with an immediately answered one.
+        app.pending_share = Some(answered_pending_share(0, AudioChoice::Off, false));
+
+        // User changes the invite draft while the portal picker is open.
+        app.join_link_draft = link_b;
+        let ctx = eframe::egui::Context::default();
+        app.poll_pending_share(&ctx);
+
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert_eq!(app.sessions.len(), 1, "transmissão de convite inicia");
+        assert_eq!(
+            app.sessions[0].room, room_a,
+            "deve pedir vaga na sala A capturada no clique, não na sala B do rascunho"
+        );
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r2_area1_linux_portal_completion_records_returned_monitor_in_hud() {
+        use crate::capture::Source;
+        use crate::config::{AudioChoice, SourceChoice};
+
+        let (mut app, dir, _path, broker) = portal_owner_app("portal-actual-monitor");
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.source = SourceChoice::Monitor(0);
+        let requested = Source::Monitor {
+            index: 0,
+            name: crate::capture::test_source::TEST_SOURCE_NAME.into(),
+            w: 320,
+            h: 180,
+        };
+        let actual = Source::Monitor {
+            index: 1,
+            name: crate::capture::test_source::TEST_SOURCE_NAME.into(),
+            w: 640,
+            h: 360,
+        };
+        app.monitors = vec![requested.clone(), actual.clone()];
+
+        let (tx, rx) = std::sync::mpsc::channel::<
+            Result<crate::portal::PortalStream, crate::portal::ScreencastError>,
+        >();
+        tx.send(Ok(answered_portal_stream_sized(
+            Some((640, 360)),
+            Some(crate::portal::PortalKind::Monitor),
+        )))
+        .unwrap();
+        app.pending_share = Some(super::linux_ipc::PendingShare::for_test(
+            rx,
+            requested,
+            None,
+            super::RoomIntent::Resolve,
+            0,
+            AudioChoice::Off,
+            false,
+        ));
+
+        let ctx = eframe::egui::Context::default();
+        app.poll_pending_share(&ctx);
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        assert_eq!(app.sessions.len(), 1, "seleção do portal inicia");
+        assert_eq!(
+            app.session_sources[0].0,
+            Some(actual),
+            "o HUD deve registrar o monitor devolvido pelo portal, não o pedido"
+        );
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn router_has_only_the_eight_screens_and_no_cut_surfaces() {
+        use super::{EstadoAssistir, Intencao, Tela, derivar_tela};
+        let todas = [
+            Tela::Inicio,
+            Tela::Escolher,
+            Tela::Transmitindo,
+            Tela::Aguardando,
+            Tela::Conectando,
+            Tela::Assistindo,
+            Tela::Erro,
+            Tela::Config,
+        ];
+        assert_eq!(todas.len(), 8);
+        for tela in todas {
+            // Exhaustive match: the router has no route/variant for cut surfaces.
+            match tela {
+                Tela::Inicio
+                | Tela::Escolher
+                | Tela::Transmitindo
+                | Tela::Aguardando
+                | Tela::Conectando
+                | Tela::Assistindo
+                | Tela::Erro
+                | Tela::Config => {}
+            }
+            let nome = format!("{tela:?}").to_lowercase();
+            for cortada in ["chat", "social", "servidor", "marketplace", "loja"] {
+                assert!(!nome.contains(cortada), "rota cortada não deve existir");
+            }
+        }
+        for intencao in [
+            Intencao::Inicio,
+            Intencao::Escolher,
+            Intencao::Assistir,
+            Intencao::Config,
+        ] {
+            let tela = derivar_tela(intencao, false, false, EstadoAssistir::default());
+            assert!(todas.contains(&tela));
+        }
     }
 }

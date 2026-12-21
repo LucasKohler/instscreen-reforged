@@ -274,7 +274,7 @@ fn hypr_monitors() -> Vec<HyprMonitor> {
 }
 
 /// Monitors of the last `monitors()` call (no process spawn: safe on the UI thread).
-fn cached_monitors() -> Vec<HyprMonitor> {
+pub(crate) fn cached_monitors() -> Vec<HyprMonitor> {
     MONITOR_CACHE.lock().map(|c| c.clone()).unwrap_or_default()
 }
 

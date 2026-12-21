@@ -41,6 +41,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub webcam: Option<String>,
     pub audio: AudioChoice,
+    /// PC-audio choice saved while `audio` is `Off`, so toggling audio back on
+    /// after a restart restores the previous per-app rule instead of Auto.
+    #[serde(default)]
+    pub audio_before_off: Option<AudioChoice>,
     /// Per-app audio rule: `Exclude` captures everything except
     /// `audio_excluded_apps`; `Include` captures only `AudioChoice::Apps`.
     #[serde(default)]
@@ -48,6 +52,14 @@ pub struct AppConfig {
     /// Executable names excluded in `AudioAppMode::Exclude` (case-insensitive).
     pub audio_excluded_apps: Vec<String>,
     pub preset: usize,
+    /// Settings 3.3 quality control: true = AUTO (each viewer gets what
+    /// their PC/connection can handle, capped at the 1080p60 plan), false =
+    /// the explicit `preset` (1080p60 or 720p30). Absent in older configs.
+    pub quality_auto: bool,
+    /// Windows: launch instScreen at login so the fixed room is online as
+    /// soon as the PC boots. The field is kept on Linux (where the control
+    /// is hidden) so a shared config stays portable. Absent in older configs.
+    pub open_with_windows: bool,
     /// 0 = unknown (BWE only).
     pub upload_mbps: f32,
     pub max_viewers: usize,
@@ -257,9 +269,12 @@ impl Default for AppConfig {
             source: SourceChoice::Monitor(0),
             webcam: None,
             audio: AudioChoice::Auto,
+            audio_before_off: None,
             audio_app_mode: AudioAppMode::Exclude,
             audio_excluded_apps: crate::media::audio::default_call_apps(),
             preset: 2, // 1080p60
+            quality_auto: true,
+            open_with_windows: false,
             upload_mbps: 0.0,
             max_viewers: 5,
             brokers: crate::relay::DEFAULT_BROKERS
@@ -801,6 +816,13 @@ impl AppConfig {
         if let AudioChoice::App(a) = &c.audio {
             c.audio = AudioChoice::Apps(vec![a.clone()]);
         }
+        if let Some(previous) = c.audio_before_off.clone() {
+            c.audio_before_off = match previous {
+                AudioChoice::Off => None,
+                AudioChoice::App(a) => Some(AudioChoice::Apps(vec![a])),
+                other => Some(other),
+            };
+        }
         // Admission keys are only ever written by the generators below:
         // anything else (mistyped, malformed, off-curve) is dropped like a
         // malformed room half, keeping the readable preferences around it.
@@ -824,7 +846,7 @@ impl AppConfig {
         self.save_to(&p);
     }
 
-    fn save_to(&self, p: &std::path::Path) {
+    pub(crate) fn save_to(&self, p: &std::path::Path) {
         let _ = self.save_to_result(p);
     }
 
@@ -833,7 +855,7 @@ impl AppConfig {
     /// The whole read-modify-write runs under the short write lock, and the
     /// pair currently on disk wins: a plain save applies this instance's
     /// preferences but never resurrects a room pair an older load saw.
-    fn save_to_result(&self, p: &std::path::Path) -> anyhow::Result<()> {
+    pub(crate) fn save_to_result(&self, p: &std::path::Path) -> anyhow::Result<()> {
         let _lock = Self::acquire_write_lock(p)?;
         self.save_to_result_locked(p)
     }
@@ -1216,6 +1238,28 @@ mod tests {
         let old = AppConfig::parse(r#"{"preset":1,"cursor":false}"#).unwrap();
         assert!(old.screencast_tokens.is_empty());
         assert!(old.screencast_window_token.is_none());
+    }
+
+    #[test]
+    fn settings_33_quality_and_windows_startup_roundtrip_with_old_defaults() {
+        let old = AppConfig::parse(r#"{"preset":1}"#).unwrap();
+        assert!(old.quality_auto);
+        assert!(!old.open_with_windows);
+
+        let c = AppConfig {
+            quality_auto: false,
+            preset: 0,
+            open_with_windows: true,
+            ..Default::default()
+        };
+        let dir = temp_config_dir("settings-33");
+        let p = dir.join("config.json");
+        c.save_to(&p);
+        let loaded = AppConfig::load_from(&p);
+        assert!(!loaded.quality_auto);
+        assert_eq!(loaded.preset, 0);
+        assert!(loaded.open_with_windows);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
