@@ -2781,7 +2781,7 @@ mod live_webcam_session_tests {
 
     #[test]
     fn session_preview_does_not_open_second_camera_and_disable_clears() {
-        let session = Session::start(Arc::new(Gpu::new().expect("linux gpu")), cfg_with(None))
+        let mut session = Session::start(Arc::new(Gpu::new().expect("linux gpu")), cfg_with(None))
             .expect("sessão");
         session
             .set_webcam_preview(Some("test://webcam-ok"))
