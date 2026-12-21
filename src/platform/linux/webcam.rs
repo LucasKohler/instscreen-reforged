@@ -42,7 +42,8 @@ pub(crate) struct Candidate {
 }
 
 /// A canonical link is safe to put in a launch string: absolute under `/dev`, plain characters.
-/// PipeWire nodes use the reserved `/dev/pipewire/<node-id>` pseudo-link.
+/// PipeWire nodes use the reserved `/dev/pipewire/<object.serial>` pseudo-link: `pipewiresrc`
+/// interprets a numeric `target-object` as the node's `object.serial`, never its registry id.
 pub(crate) fn valid_path(path: &str) -> bool {
     path.len() > 5
         && path.len() <= 64
@@ -53,42 +54,43 @@ pub(crate) fn valid_path(path: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
 }
 
-fn pipewire_id(path: &str) -> Option<u32> {
+/// Parses the canonical PipeWire pseudo-link `/dev/pipewire/<object.serial>`.
+fn pipewire_serial(path: &str) -> Option<u32> {
     let rest = path.strip_prefix("/dev/pipewire/")?;
     if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    rest.parse::<u32>().ok().filter(|id| *id > 0)
+    rest.parse::<u32>().ok().filter(|serial| *serial > 0)
 }
 
-fn normalize_node_id(id: u32) -> Option<String> {
-    if id == 0 {
+fn normalize_pipewire_serial(serial: u32) -> Option<String> {
+    if serial == 0 {
         return None;
     }
-    let path = format!("/dev/pipewire/{id}");
+    let path = format!("/dev/pipewire/{serial}");
     valid_path(&path).then_some(path)
 }
 
 /// Normalizes a DeviceMonitor path/property into the canonical link: existing `/dev/...` paths
-/// stay as-is; PipeWire provider paths (`pipewire://42`, `pipewire:42`, `pipewire-42`, or a raw
-/// node-id string) become `/dev/pipewire/42`.
+/// stay as-is; PipeWire provider paths (`pipewire://107`, `pipewire:107`, `pipewire-107`, or a
+/// raw object-serial string) become `/dev/pipewire/107`.
 fn normalize_device_path(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if valid_path(raw) {
-        if raw.starts_with("/dev/pipewire/") && pipewire_id(raw).is_none() {
+        if raw.starts_with("/dev/pipewire/") && pipewire_serial(raw).is_none() {
             return None;
         }
         return Some(raw.to_string());
     }
-    let id = raw
+    let serial = raw
         .strip_prefix("pipewire://")
         .or_else(|| raw.strip_prefix("pipewire:"))
         .or_else(|| raw.strip_prefix("pipewire-"))
         .unwrap_or(raw);
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+    if serial.is_empty() || !serial.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    normalize_node_id(id.parse::<u32>().ok()?)
+    normalize_pipewire_serial(serial.parse::<u32>().ok()?)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,8 +101,8 @@ enum DeviceSource {
 
 fn parse_device(path: &str) -> Result<DeviceSource> {
     if path.starts_with("/dev/pipewire/") {
-        let id = pipewire_id(path).ok_or_else(|| anyhow!("caminho de webcam inválido"))?;
-        return Ok(DeviceSource::PipeWire(id));
+        let serial = pipewire_serial(path).ok_or_else(|| anyhow!("caminho de webcam inválido"))?;
+        return Ok(DeviceSource::PipeWire(serial));
     }
     if !valid_path(path) {
         bail!("caminho de webcam inválido");
@@ -112,8 +114,8 @@ fn parse_device(path: &str) -> Result<DeviceSource> {
 fn source_element(path: &str) -> Result<String> {
     match parse_device(path)? {
         DeviceSource::V4l2(path) => Ok(format!("v4l2src device={path}")),
-        DeviceSource::PipeWire(id) => Ok(format!(
-            "pipewiresrc target-object={id} do-timestamp=true keepalive-time=500"
+        DeviceSource::PipeWire(serial) => Ok(format!(
+            "pipewiresrc target-object={serial} do-timestamp=true keepalive-time=500"
         )),
     }
 }
@@ -175,6 +177,10 @@ fn test_track_mode() -> Mode {
         fps: 30,
     }
 }
+
+/// Synthetic preview link whose probe succeeds but whose pipeline fails when going to Playing.
+#[cfg(test)]
+const TEST_PREVIEW_PLAYING_FAIL: &str = "/dev/instscreen-preview-playing-fail";
 
 /// Number of real capture starts for a synthetic track link (tests assert the
 /// live preview never opens a second camera).
@@ -409,17 +415,11 @@ pub(crate) fn modes_from_caps(caps: &gst::CapsRef) -> Vec<Mode> {
 /// Opens the device to READY and reads the modes it offers. Never leaves it open.
 pub(crate) fn probe_modes(path: &str) -> Result<Vec<Mode>> {
     #[cfg(test)]
-    if is_test_track(path) {
+    if is_test_track(path) || path == TEST_PREVIEW_PLAYING_FAIL {
         return Ok(vec![test_track_mode()]);
     }
-    let dev = parse_device(path)?;
+    let spec = source_element(path)?;
     gst_init()?;
-    let spec = match dev {
-        DeviceSource::V4l2(p) => format!("v4l2src device={p}"),
-        DeviceSource::PipeWire(id) => {
-            format!("pipewiresrc target-object={id} do-timestamp=true keepalive-time=500")
-        }
-    };
     let src = gst::parse::launch(&spec)
         .map_err(|_| anyhow!("GStreamer sem a fonte de webcam necessária (v4l2src/pipewiresrc)"))?;
     let result = (|| {
@@ -439,6 +439,51 @@ pub(crate) fn probe_modes(path: &str) -> Result<Vec<Mode>> {
 // Enumeration
 // ---------------------------------------------------------------------------------------------
 
+/// Reads an integer property exposed either as an integer type or as decimal text.
+fn value_u32(v: &gst::glib::SendValue) -> Option<u32> {
+    if let Ok(i) = v.get::<i32>() {
+        return u32::try_from(i).ok();
+    }
+    if let Ok(u) = v.get::<u32>() {
+        return Some(u);
+    }
+    if let Ok(i) = v.get::<i64>() {
+        return u32::try_from(i).ok();
+    }
+    if let Ok(u) = v.get::<u64>() {
+        return u32::try_from(u).ok();
+    }
+    if let Ok(s) = v.get::<&str>() {
+        return s.trim().parse::<u32>().ok();
+    }
+    None
+}
+
+fn property_u32(props: &gst::StructureRef, keys: &[&str]) -> Option<u32> {
+    keys.iter()
+        .find_map(|&k| props.value(k).ok().and_then(value_u32))
+}
+
+/// Canonical device link from GStreamer device properties. The PipeWire provider exposes
+/// `object.serial` / `serial` (often as text) and node ids; `pipewiresrc` must be targeted by
+/// the node's `object.serial`, so the serial is preferred over any node-id fallback.
+fn device_link(props: &gst::StructureRef) -> Option<String> {
+    const SERIAL_KEYS: [&str; 2] = ["object.serial", "serial"];
+    const NODE_KEYS: [&str; 4] = ["object.id", "node.id", "pipewire.node", "device.id"];
+    let declared = ["api.v4l2.path", "device.path"]
+        .iter()
+        .find_map(|&k| props.get::<&str>(k).ok().and_then(normalize_device_path));
+    declared.or_else(|| {
+        let serial = SERIAL_KEYS.iter().any(|&k| props.value(k).is_ok());
+        let raw = if serial {
+            property_u32(props, &SERIAL_KEYS)
+        } else {
+            property_u32(props, &NODE_KEYS)
+        };
+        raw.and_then(normalize_pipewire_serial)
+    })
+}
+
 fn candidates() -> Vec<Candidate> {
     let monitor = gst::DeviceMonitor::new();
     monitor.add_filter(Some("Video/Source"), None);
@@ -450,22 +495,7 @@ fn candidates() -> Vec<Candidate> {
         .iter()
         .map(|d| {
             let props = d.properties();
-            let path = props.as_ref().and_then(|p| {
-                let declared = ["api.v4l2.path", "device.path"]
-                    .iter()
-                    .find_map(|&k| p.get::<&str>(k).ok().and_then(normalize_device_path));
-                declared.or_else(|| {
-                    ["object.id", "node.id", "pipewire.node", "device.id"]
-                        .iter()
-                        .find_map(|&k| {
-                            p.get::<i32>(k)
-                                .ok()
-                                .and_then(|v| u32::try_from(v).ok())
-                                .or_else(|| p.get::<u32>(k).ok())
-                                .and_then(normalize_node_id)
-                        })
-                })
-            });
+            let path = props.as_ref().and_then(device_link);
             let usable = d.caps().is_some_and(|c| {
                 c.iter()
                     .any(|s| matches!(s.name().as_str(), "video/x-raw" | "image/jpeg"))
@@ -781,6 +811,12 @@ impl Drop for Cam {
 /// converted to tightly packed RGBA frames for the preview slot.
 #[allow(dead_code)] // used by WebcamPreview::start_with_slot and Linux builds
 pub(crate) fn preview_launch(path: &str, mode: &Mode) -> Result<String> {
+    #[cfg(test)]
+    if path == TEST_PREVIEW_PLAYING_FAIL {
+        return Ok("filesrc location=/dev/instscreen-no-such-preview-file ! \
+                   appsink name=sink sync=false max-buffers=2 drop=true"
+            .to_string());
+    }
     let src = source_element(path)?;
     if mode.w == 0 || mode.h == 0 {
         bail!("modo de webcam inválido");
@@ -850,7 +886,8 @@ fn sample_to_rgba(sample: &gst::Sample) -> Result<(u32, u32, Vec<u8>)> {
 
 #[allow(dead_code)] // public pre-live preview API for Tela 02 and contract tests
 impl WebcamPreview {
-    /// Starts a local RGBA preview for `link` (a `/dev/videoN` path).
+    /// Starts a local RGBA preview for `link` (a `/dev/videoN` path). Returns immediately;
+    /// probe, open and Playing failures are published asynchronously through [`Self::error`].
     pub fn start(link: &str) -> Result<Self> {
         Self::start_with_slot(link, WebcamPreviewSlot::new())
     }
@@ -860,27 +897,65 @@ impl WebcamPreview {
         if let Some(result) = test_preview(link, slot.clone()) {
             return result;
         }
-        if !valid_path(link) || (link.starts_with("/dev/pipewire/") && pipewire_id(link).is_none())
+        if !valid_path(link)
+            || (link.starts_with("/dev/pipewire/") && pipewire_serial(link).is_none())
         {
             bail!("caminho de webcam inválido");
         }
-        gst_init()?;
-        let modes = probe_modes(link)?;
-        let mode = choose_mode(&modes, 30)
-            .ok_or_else(|| anyhow!("Não foi possível ler os modos da webcam."))?;
-        let desc = preview_launch(link, &mode)?;
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let link = link.to_string();
         let preview = WebcamPreview::spawn(slot, "instscreen-webcam-preview", move |ctx| {
+            crate::prio::below_normal("Capture");
+            if ctx.stop_requested() {
+                return;
+            }
+            if let Err(e) = gst_init() {
+                ctx.fail(format!("{e:#}"));
+                return;
+            }
+            let modes = match probe_modes(&link) {
+                Ok(modes) => modes,
+                Err(e) => {
+                    if !ctx.stop_requested() {
+                        ctx.fail(format!("{e:#}"));
+                    }
+                    return;
+                }
+            };
+            if ctx.stop_requested() {
+                return;
+            }
+            let mode = match choose_mode(&modes, 30) {
+                Some(mode) => mode,
+                None => {
+                    if !ctx.stop_requested() {
+                        ctx.fail("Não foi possível ler os modos da webcam.");
+                    }
+                    return;
+                }
+            };
+            let desc = match preview_launch(&link, &mode) {
+                Ok(desc) => desc,
+                Err(e) => {
+                    if !ctx.stop_requested() {
+                        ctx.fail(format!("{e:#}"));
+                    }
+                    return;
+                }
+            };
             let pipeline = match gst::parse::launch(&desc) {
                 Ok(element) => match element.downcast::<gst::Pipeline>() {
                     Ok(pipeline) => pipeline,
                     Err(_) => {
-                        let _ = ready_tx.send(Err("descrição da prévia não é um pipeline".into()));
+                        if !ctx.stop_requested() {
+                            ctx.fail("descrição da prévia não é um pipeline");
+                        }
                         return;
                     }
                 },
                 Err(e) => {
-                    let _ = ready_tx.send(Err(format!("pipeline da prévia: {e}")));
+                    if !ctx.stop_requested() {
+                        ctx.fail(format!("pipeline da prévia: {e}"));
+                    }
                     return;
                 }
             };
@@ -888,9 +963,15 @@ impl WebcamPreview {
                 .by_name("sink")
                 .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             else {
-                let _ = ready_tx.send(Err("sink da prévia ausente".into()));
+                if !ctx.stop_requested() {
+                    ctx.fail("sink da prévia ausente");
+                }
                 return;
             };
+            let cancel_pipeline = pipeline.clone();
+            ctx.set_cancel(move || {
+                let _ = cancel_pipeline.set_state(gst::State::Null);
+            });
             let callback_ctx = ctx.clone();
             sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
@@ -934,13 +1015,10 @@ impl WebcamPreview {
                 sink.set_callbacks(gst_app::AppSinkCallbacks::builder().build());
                 let _ = pipeline.set_state(gst::State::Null);
                 let _ = pipeline.state(gst::ClockTime::from_seconds(2));
-                let _ = ready_tx.send(Err(open_error(&detail)));
-                return;
-            }
-            if ready_tx.send(Ok(())).is_err() {
-                sink.set_callbacks(gst_app::AppSinkCallbacks::builder().build());
-                let _ = pipeline.set_state(gst::State::Null);
-                let _ = pipeline.state(gst::ClockTime::from_seconds(2));
+                ctx.clear_cancel();
+                if !ctx.stop_requested() {
+                    ctx.fail(open_error(&detail));
+                }
                 return;
             }
             let bus = pipeline.bus();
@@ -972,18 +1050,9 @@ impl WebcamPreview {
             sink.set_callbacks(gst_app::AppSinkCallbacks::builder().build());
             let _ = pipeline.set_state(gst::State::Null);
             let _ = pipeline.state(gst::ClockTime::from_seconds(2));
+            ctx.clear_cancel();
         })?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(preview),
-            Ok(Err(message)) => {
-                drop(preview);
-                bail!("{message}");
-            }
-            Err(_) => {
-                drop(preview);
-                bail!("thread da prévia da webcam encerrou antes de iniciar");
-            }
-        }
+        Ok(preview)
     }
 }
 
@@ -1178,6 +1247,174 @@ mod tests {
     fn missing_device_errors_cleanly() {
         assert!(probe_modes("/dev/instscreen-no-such-video").is_err());
         assert!(size("not a path").is_err());
+    }
+
+    #[test]
+    fn pipewire_selection_targets_object_serial_not_node_id() {
+        // Câmera escolhida: node.id 42, object.serial 107. Outra câmera tem serial 42.
+        let chosen = gst::Structure::builder("props")
+            .field("object.id", 42i32)
+            .field("object.serial", 107i32)
+            .build();
+        let other = gst::Structure::builder("props")
+            .field("object.serial", 42i32)
+            .build();
+        let list = pick_devices(&[
+            Candidate {
+                name: "Escolhida".into(),
+                path: device_link(&chosen),
+                usable: true,
+            },
+            Candidate {
+                name: "Outra".into(),
+                path: device_link(&other),
+                usable: true,
+            },
+        ]);
+        assert_eq!(
+            list,
+            vec![
+                ("Escolhida".to_string(), "/dev/pipewire/107".to_string()),
+                ("Outra".to_string(), "/dev/pipewire/42".to_string()),
+            ],
+            "o link PipeWire precisa vir do object.serial, não do node.id"
+        );
+        let m = mode(Codec::Raw, "NV12", 320, 180, 30);
+        let chosen_launch = preview_launch(&list[0].1, &m).unwrap();
+        assert!(
+            chosen_launch.starts_with("pipewiresrc target-object=107 "),
+            "a câmera escolhida (serial 107) deve ser aberta pelo serial: {chosen_launch}"
+        );
+        assert!(
+            !chosen_launch.contains("target-object=42"),
+            "node.id 42 não pode confundir com o serial da outra câmera: {chosen_launch}"
+        );
+        let other_launch = preview_launch(&list[1].1, &m).unwrap();
+        assert!(other_launch.starts_with("pipewiresrc target-object=42 "));
+    }
+
+    #[test]
+    fn pipewire_enumeration_reads_serial_and_textual_properties() {
+        let textual_serial = gst::Structure::builder("props")
+            .field("object.serial", "108")
+            .build();
+        assert_eq!(
+            device_link(&textual_serial).as_deref(),
+            Some("/dev/pipewire/108")
+        );
+
+        let bare_serial = gst::Structure::builder("props")
+            .field("serial", "109")
+            .build();
+        assert_eq!(
+            device_link(&bare_serial).as_deref(),
+            Some("/dev/pipewire/109")
+        );
+
+        let textual_node = gst::Structure::builder("props")
+            .field("object.id", "43")
+            .build();
+        assert_eq!(
+            device_link(&textual_node).as_deref(),
+            Some("/dev/pipewire/43")
+        );
+
+        let integer_node = gst::Structure::builder("props")
+            .field("node.id", 44i32)
+            .build();
+        assert_eq!(
+            device_link(&integer_node).as_deref(),
+            Some("/dev/pipewire/44")
+        );
+
+        let invalid = gst::Structure::builder("props")
+            .field("object.id", 42i32)
+            .field("object.serial", "não-é-número")
+            .build();
+        assert_eq!(
+            device_link(&invalid),
+            None,
+            "serial presente e inválido não pode cair no node.id 42"
+        );
+
+        let available = Candidate {
+            name: "Cam PipeWire".into(),
+            path: device_link(&textual_serial),
+            usable: true,
+        };
+        assert_eq!(
+            pick_devices(&[available]),
+            vec![("Cam PipeWire".to_string(), "/dev/pipewire/108".to_string())],
+            "câmera só via PipeWire, com serial textual e sem /dev, fica na lista"
+        );
+    }
+
+    fn wait_preview_error(preview: &WebcamPreview, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(error) = preview.error() {
+                return error;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "falha da prévia não foi publicada em error()"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn preview_start_is_non_blocking_and_publishes_probe_failure_async() {
+        let started = Instant::now();
+        let preview = WebcamPreview::start("/dev/instscreen-no-such-camera")
+            .expect("start retorna sem esperar a sondagem/abertura");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "start bloqueou a UI por {:?}",
+            started.elapsed()
+        );
+        let error = wait_preview_error(&preview, Duration::from_secs(7));
+        let lower = error.to_ascii_lowercase();
+        assert!(
+            lower.contains("webcam") || lower.contains("desconectada"),
+            "erro de sondagem inesperado: {error}"
+        );
+        let dropped = Instant::now();
+        drop(preview);
+        assert!(
+            dropped.elapsed() < Duration::from_secs(2),
+            "Drop da prévia bloqueou por {:?}",
+            dropped.elapsed()
+        );
+    }
+
+    #[test]
+    fn preview_start_publishes_playing_failure_async() {
+        let started = Instant::now();
+        let preview = WebcamPreview::start(TEST_PREVIEW_PLAYING_FAIL)
+            .expect("start retorna sem esperar a webcam chegar a Playing");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "start bloqueou a UI por {:?}",
+            started.elapsed()
+        );
+        let error = wait_preview_error(&preview, Duration::from_secs(8));
+        let lower = error.to_ascii_lowercase();
+        assert!(
+            lower.contains("webcam") || lower.contains("desconectada"),
+            "erro ao passar a Playing inesperado: {error}"
+        );
+        assert!(
+            preview.latest().is_none(),
+            "sem quadros após falha de abertura"
+        );
+        let dropped = Instant::now();
+        drop(preview);
+        assert!(
+            dropped.elapsed() < Duration::from_secs(2),
+            "Drop da prévia bloqueou por {:?}",
+            dropped.elapsed()
+        );
     }
 
     fn test_caps() -> gst::Caps {
