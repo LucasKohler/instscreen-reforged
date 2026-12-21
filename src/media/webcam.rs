@@ -1,9 +1,6 @@
 //! Portable webcam mode selection and local preview contracts.
 
-use std::sync::atomic::{
-    AtomicBool, AtomicU64,
-    Ordering::{Acquire, Relaxed},
-};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -153,8 +150,9 @@ pub(crate) fn nv12_to_rgba(frame: &crate::decoder::Nv12) -> Option<Vec<u8>> {
 ///
 /// The worker publishes RGBA frames into the shared [`WebcamPreviewSlot`] and
 /// records the first runtime failure in `error`. Dropping the handle signals
-/// the worker to stop, joins it, and clears the published frame so pixels and
-/// the capture device are released deterministically.
+/// the worker to stop, joins it deterministically once a backend cancellation
+/// was registered (bounded wait otherwise), and clears the published frame so
+/// pixels and the capture device are released deterministically.
 type PreviewCancel = Box<dyn FnOnce() + Send>;
 type PreviewCancelSlot = Arc<Mutex<Option<PreviewCancel>>>;
 
@@ -166,9 +164,9 @@ pub struct WebcamPreview {
     publish_gate: Arc<Mutex<()>>,
     cancel: PreviewCancelSlot,
     /// Set once the worker touches the preview contract (registers a
-    /// backend cancel, publishes, fails or polls stop). Such a worker
-    /// owns capture resources, so Drop waits deterministically for its
-    /// release instead of abandoning the still-open handle.
+    /// backend cancel, publishes, fails or polls stop). Kept for tests
+    /// and diagnostics; Drop only joins unbounded when a backend cancel
+    /// was actually registered.
     engaged: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -227,23 +225,21 @@ impl Drop for WebcamPreview {
         }
         let cancel = self.cancel.lock().unwrap_or_else(|e| e.into_inner()).take();
         let thread = self.thread.take();
-        // Once the worker registered a backend cancel or touched the
-        // preview contract it may still hold the exclusive camera. Wait
-        // for cancellation and join deterministically so the next live
-        // capture can reopen the device; swallow worker/cancel panics
-        // so Drop itself never unwinds or leaks the handle.
-        if cancel.is_some() || self.engaged.load(Acquire) {
-            if let Some(cancel) = cancel {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cancel));
-            }
+        // A registered backend cancellation owns a deterministic join:
+        // invoke it to unblock the worker and wait for release so the
+        // next live capture can reopen the camera; swallow worker/cancel
+        // panics so Drop itself never unwinds or leaks the handle.
+        if let Some(cancel) = cancel {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cancel));
             if let Some(thread) = thread {
                 let _ = thread.join();
             }
             return;
         }
-        // A synthetic worker that never touched the preview contract
-        // has no capture resource to release: keep the legacy bounded
-        // wait so a misbehaving closure cannot freeze the caller.
+        // No cancellation was registered: even an engaged worker may be
+        // stuck before `set_cancel` (e.g. Linux probe_modes opening the
+        // device). Never join unbounded in that window; keep the bounded
+        // wait so a wedged backend cannot freeze the UI.
         let Ok(waiter) = std::thread::Builder::new()
             .name("instscreen-webcam-preview-drop".into())
             .spawn(move || {
@@ -553,6 +549,7 @@ mod tests {
 #[cfg(test)]
 mod preview_api_tests {
     use super::*;
+    use std::sync::atomic::Ordering::Acquire;
     use std::time::{Duration, Instant};
 
     fn wait_until<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
@@ -670,6 +667,30 @@ mod preview_api_tests {
         assert!(
             worker_done.load(Acquire),
             "worker bloqueado só saiu depois do cancelamento do backend"
+        );
+    }
+
+    #[test]
+    fn webcam_preview_drop_is_bounded_when_engaged_without_registered_cancel() {
+        let slot = WebcamPreviewSlot::new();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let preview = WebcamPreview::spawn(slot, "test-engaged-no-cancel-preview", move |ctx| {
+            let _ = ctx.stop_requested();
+            let _ = ready_tx.send(());
+            let _ = unblock_rx.recv_timeout(Duration::from_secs(3));
+        })
+        .expect("prévia sintética");
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker engajado sem cancelamento registrado");
+        let started = Instant::now();
+        drop(preview);
+        let elapsed = started.elapsed();
+        let _ = unblock_tx.send(());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Drop da prévia bloqueou a UI por {elapsed:?} sem cancelamento registrado"
         );
     }
 

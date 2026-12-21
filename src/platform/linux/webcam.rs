@@ -55,15 +55,15 @@ pub(crate) fn valid_path(path: &str) -> bool {
 }
 
 /// Parses the canonical PipeWire pseudo-link `/dev/pipewire/<object.serial>`.
-fn pipewire_serial(path: &str) -> Option<u32> {
+fn pipewire_serial(path: &str) -> Option<u64> {
     let rest = path.strip_prefix("/dev/pipewire/")?;
     if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    rest.parse::<u32>().ok().filter(|serial| *serial > 0)
+    rest.parse::<u64>().ok().filter(|serial| *serial > 0)
 }
 
-fn normalize_pipewire_serial(serial: u32) -> Option<String> {
+fn normalize_pipewire_serial(serial: u64) -> Option<String> {
     if serial == 0 {
         return None;
     }
@@ -90,13 +90,13 @@ fn normalize_device_path(raw: &str) -> Option<String> {
     if serial.is_empty() || !serial.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    normalize_pipewire_serial(serial.parse::<u32>().ok()?)
+    normalize_pipewire_serial(serial.parse::<u64>().ok()?)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DeviceSource {
     V4l2(String),
-    PipeWire(u32),
+    PipeWire(u64),
 }
 
 fn parse_device(path: &str) -> Result<DeviceSource> {
@@ -440,48 +440,39 @@ pub(crate) fn probe_modes(path: &str) -> Result<Vec<Mode>> {
 // ---------------------------------------------------------------------------------------------
 
 /// Reads an integer property exposed either as an integer type or as decimal text.
-fn value_u32(v: &gst::glib::SendValue) -> Option<u32> {
-    if let Ok(i) = v.get::<i32>() {
-        return u32::try_from(i).ok();
-    }
-    if let Ok(u) = v.get::<u32>() {
+fn value_u64(v: &gst::glib::SendValue) -> Option<u64> {
+    if let Ok(u) = v.get::<u64>() {
         return Some(u);
     }
     if let Ok(i) = v.get::<i64>() {
-        return u32::try_from(i).ok();
+        return u64::try_from(i).ok();
     }
-    if let Ok(u) = v.get::<u64>() {
-        return u32::try_from(u).ok();
+    if let Ok(u) = v.get::<u32>() {
+        return Some(u64::from(u));
+    }
+    if let Ok(i) = v.get::<i32>() {
+        return u64::try_from(i).ok();
     }
     if let Ok(s) = v.get::<&str>() {
-        return s.trim().parse::<u32>().ok();
+        return s.trim().parse::<u64>().ok();
     }
     None
 }
 
-fn property_u32(props: &gst::StructureRef, keys: &[&str]) -> Option<u32> {
+fn property_u64(props: &gst::StructureRef, keys: &[&str]) -> Option<u64> {
     keys.iter()
-        .find_map(|&k| props.value(k).ok().and_then(value_u32))
+        .find_map(|&k| props.value(k).ok().and_then(value_u64))
 }
 
 /// Canonical device link from GStreamer device properties. The PipeWire provider exposes
-/// `object.serial` / `serial` (often as text) and node ids; `pipewiresrc` must be targeted by
-/// the node's `object.serial`, so the serial is preferred over any node-id fallback.
+/// `object.serial` / `serial` (often as text); `pipewiresrc` must be targeted by the node's
+/// `object.serial`, never by registry/node ids (which can collide with another camera's serial).
 fn device_link(props: &gst::StructureRef) -> Option<String> {
     const SERIAL_KEYS: [&str; 2] = ["object.serial", "serial"];
-    const NODE_KEYS: [&str; 4] = ["object.id", "node.id", "pipewire.node", "device.id"];
     let declared = ["api.v4l2.path", "device.path"]
         .iter()
         .find_map(|&k| props.get::<&str>(k).ok().and_then(normalize_device_path));
-    declared.or_else(|| {
-        let serial = SERIAL_KEYS.iter().any(|&k| props.value(k).is_ok());
-        let raw = if serial {
-            property_u32(props, &SERIAL_KEYS)
-        } else {
-            property_u32(props, &NODE_KEYS)
-        };
-        raw.and_then(normalize_pipewire_serial)
-    })
+    declared.or_else(|| property_u64(props, &SERIAL_KEYS).and_then(normalize_pipewire_serial))
 }
 
 fn candidates() -> Vec<Candidate> {
@@ -1315,16 +1306,18 @@ mod tests {
             .field("object.id", "43")
             .build();
         assert_eq!(
-            device_link(&textual_node).as_deref(),
-            Some("/dev/pipewire/43")
+            device_link(&textual_node),
+            None,
+            "object.id textual não pode virar target-object"
         );
 
         let integer_node = gst::Structure::builder("props")
             .field("node.id", 44i32)
             .build();
         assert_eq!(
-            device_link(&integer_node).as_deref(),
-            Some("/dev/pipewire/44")
+            device_link(&integer_node),
+            None,
+            "node.id não pode virar target-object"
         );
 
         let invalid = gst::Structure::builder("props")
@@ -1346,6 +1339,73 @@ mod tests {
             pick_devices(&[available]),
             vec![("Cam PipeWire".to_string(), "/dev/pipewire/108".to_string())],
             "câmera só via PipeWire, com serial textual e sem /dev, fica na lista"
+        );
+    }
+
+    #[test]
+    fn pipewire_node_ids_do_not_become_targets_and_u64_serial_is_preserved() {
+        let object_id = gst::Structure::builder("props")
+            .field("object.id", 42i32)
+            .build();
+        assert_eq!(
+            device_link(&object_id),
+            None,
+            "object.id sozinho não é object.serial e não pode virar target-object"
+        );
+        let node_id = gst::Structure::builder("props")
+            .field("node.id", 43i32)
+            .build();
+        assert_eq!(
+            device_link(&node_id),
+            None,
+            "node.id sozinho não pode virar target-object"
+        );
+        let pipewire_node = gst::Structure::builder("props")
+            .field("pipewire.node", 44i32)
+            .build();
+        assert_eq!(
+            device_link(&pipewire_node),
+            None,
+            "pipewire.node sozinho não pode virar target-object"
+        );
+        let device_id = gst::Structure::builder("props")
+            .field("device.id", 45i32)
+            .build();
+        assert_eq!(
+            device_link(&device_id),
+            None,
+            "device.id sozinho não pode virar target-object"
+        );
+        let textual_node = gst::Structure::builder("props")
+            .field("object.id", "46")
+            .build();
+        assert_eq!(
+            device_link(&textual_node),
+            None,
+            "object.id textual também não pode virar target-object"
+        );
+
+        let numeric = gst::Structure::builder("props")
+            .field("object.serial", 4_294_967_296u64)
+            .build();
+        assert_eq!(
+            device_link(&numeric).as_deref(),
+            Some("/dev/pipewire/4294967296"),
+            "serial 64 bits não pode ser truncado para u32"
+        );
+        let textual = gst::Structure::builder("props")
+            .field("serial", "4294967296")
+            .build();
+        assert_eq!(
+            device_link(&textual).as_deref(),
+            Some("/dev/pipewire/4294967296"),
+            "serial 64 bits textual precisa ser preservado"
+        );
+        let m = mode(Codec::Raw, "NV12", 320, 180, 30);
+        let launch = preview_launch("/dev/pipewire/4294967296", &m).unwrap();
+        assert!(
+            launch.starts_with("pipewiresrc target-object=4294967296 "),
+            "launch precisa preservar o serial 64 bits: {launch}"
         );
     }
 
