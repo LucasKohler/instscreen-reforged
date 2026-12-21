@@ -140,6 +140,111 @@ fn error_code_text(status: &ConnectionStatus) -> Option<String> {
     Some(format!("CÓDIGO: {} · {}", diag.code.as_str(), attempts))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchFailureKind {
+    Ice,
+    SdpRejected,
+    SignalTimeout,
+    Signaling,
+    EntryRefused,
+    TransmissionEnded,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WatchFailureCopy {
+    protocol: &'static str,
+    summary: &'static str,
+    guidance: [&'static str; 3],
+}
+
+fn watch_failure_kind(status: &ConnectionStatus, title: &str, text: &str) -> WatchFailureKind {
+    let signal_code = crate::viewer::signal_failure_code_for_text(text);
+    if signal_code == Some(crate::viewer::SDP_REJECTED_CODE) {
+        return WatchFailureKind::SdpRejected;
+    }
+    if signal_code == Some(crate::viewer::SIGNAL_TIMEOUT_CODE) {
+        return WatchFailureKind::SignalTimeout;
+    }
+    if title == "A transmissão terminou" || title == "Conexão encerrada" {
+        return WatchFailureKind::TransmissionEnded;
+    }
+    if title == "Não deu para entrar" {
+        return WatchFailureKind::EntryRefused;
+    }
+    if title == "Não foi possível falar com quem transmite"
+        || text.contains("serviço de sinalização")
+    {
+        return WatchFailureKind::Signaling;
+    }
+    if status.diagnostic.is_some()
+        || title == "Não foi possível conectar"
+        || text.contains("IPv6")
+        || text.contains("CGNAT")
+    {
+        return WatchFailureKind::Ice;
+    }
+    WatchFailureKind::Signaling
+}
+
+fn watch_failure_copy(kind: WatchFailureKind) -> WatchFailureCopy {
+    match kind {
+        WatchFailureKind::Ice => WatchFailureCopy {
+            protocol: "WebRTC P2P (ICE)",
+            summary: "A rede de vocês dois não deixou a conexão direta passar. Na maioria das vezes, uma nova tentativa resolve.",
+            guidance: [
+                "Desative VPN e firewall que bloqueiem UDP.",
+                "Peça para quem transmite tentar outra rede (4G/5G ou outro Wi-Fi).",
+                "Tente de novo: a conexão é direta entre os dois PCs.",
+            ],
+        },
+        WatchFailureKind::SdpRejected => WatchFailureCopy {
+            protocol: "Sinalização P2P",
+            summary: "Quem transmite recusou a oferta de conexão, normalmente porque o convite ou a versão do Instscreen está desatualizada.",
+            guidance: [
+                "Peça um convite novo para quem transmite.",
+                "Confirme se os dois lados estão na mesma versão do Instscreen.",
+                "Tente de novo depois de atualizar o aplicativo.",
+            ],
+        },
+        WatchFailureKind::SignalTimeout => WatchFailureCopy {
+            protocol: "Sinalização P2P",
+            summary: "Quem transmite não respondeu à oferta de conexão dentro do tempo limite. O Instscreen pode estar fechado ou o convite pode estar desatualizado.",
+            guidance: [
+                "Confirme se quem transmite ainda está com o Instscreen aberto.",
+                "Peça para quem transmite verificar a conexão e tentar novamente.",
+                "Se o link for antigo, peça um convite novo.",
+            ],
+        },
+        WatchFailureKind::Signaling => WatchFailureCopy {
+            protocol: "Sinalização P2P",
+            summary: "A sala não conseguiu trocar as informações de conexão pelo serviço de sinalização. A transmissão pode ter parado ou o link pode estar desatualizado.",
+            guidance: [
+                "Confirme se quem transmite ainda está com o Instscreen aberto.",
+                "Verifique a conexão com a internet e tente novamente.",
+                "Peça um convite novo se o link estiver desatualizado.",
+            ],
+        },
+        WatchFailureKind::EntryRefused => WatchFailureCopy {
+            protocol: "Sinalização P2P",
+            summary: "A entrada na sala não foi concluída antes de iniciar a conexão direta. Confira o convite ou peça um novo para quem transmite.",
+            guidance: [
+                "Confira se o link ou convite está completo e ainda é válido.",
+                "Peça um convite novo para quem transmite.",
+                "Se a sala estiver cheia, aguarde uma vaga e tente de novo.",
+            ],
+        },
+        WatchFailureKind::TransmissionEnded => WatchFailureCopy {
+            protocol: "P2P",
+            summary: "A transmissão terminou antes de a conexão ficar pronta. Quem transmite pode ter parado ou removido você da sala.",
+            guidance: [
+                "Peça para quem transmite abrir a transmissão novamente.",
+                "Confirme se você ainda faz parte da sala e tente de novo.",
+                "Se o link for antigo, peça um convite novo.",
+            ],
+        },
+    }
+}
+
 fn failure_can_retry(status: &ConnectionStatus) -> bool {
     matches!(status.state, ConnectionState::Retrying(_))
 }
@@ -2586,24 +2691,37 @@ impl App {
             Phase::Ended { title, text } => (title.clone(), text.clone()),
             _ => ("Conexão encerrada".to_string(), String::new()),
         };
-        let code_line = error_code_text(&status)
-            .or_else(|| {
-                crate::viewer::signal_failure_code_for_text(&text)
-                    .map(|code| format!("CÓDIGO: {code}"))
-            })
-            .unwrap_or_else(|| "CÓDIGO: FALHA DE CONEXÃO".to_string());
-        let reason = notice
-            .as_ref()
-            .and_then(|n| n.reason.clone())
-            .filter(|r| !r.is_empty())
-            .or_else(|| (!text.is_empty()).then(|| text.clone()))
-            .unwrap_or_else(|| "Tempo esgotado na conexão direta".to_string());
+        let failure_kind = watch_failure_kind(&status, &title, &text);
+        let failure_copy = watch_failure_copy(failure_kind);
+        let signal_code = crate::viewer::signal_failure_code_for_text(&text);
+        let code_line = if failure_kind == WatchFailureKind::Ice {
+            error_code_text(&status)
+                .or_else(|| signal_code.map(|code| format!("CÓDIGO: {code}")))
+                .unwrap_or_else(|| "CÓDIGO: FALHA DE CONEXÃO".to_string())
+        } else {
+            signal_code
+                .map(|code| format!("CÓDIGO: {code}"))
+                .unwrap_or_else(|| "CÓDIGO: FALHA DE CONEXÃO".to_string())
+        };
+        let reason = if failure_kind == WatchFailureKind::Ice {
+            notice
+                .as_ref()
+                .and_then(|n| n.reason.clone())
+                .filter(|r| !r.is_empty())
+                .or_else(|| (!text.is_empty()).then(|| text.clone()))
+                .unwrap_or_else(|| "Tempo esgotado na conexão direta".to_string())
+        } else if !text.is_empty() {
+            text.clone()
+        } else {
+            "Falha antes de iniciar a conexão direta".to_string()
+        };
         let mut retry = false;
+        let mut leave = false;
         let area = ui.available_rect_before_wrap();
         watch_backdrop(ui, area, magenta(), vec2(0.5, 0.40));
         let header = watch_header(ui, area, &room, WatchHeaderState::Error);
         let footer_rect = Rect::from_min_max(
-            pos2(area.left() + 24.0, area.bottom() - 36.0),
+            pos2(area.left() + 24.0, area.bottom() - 44.0),
             pos2(area.right() - 24.0, area.bottom() - 8.0),
         );
         let body = Rect::from_min_max(
@@ -2626,20 +2744,15 @@ impl App {
                 let card = hud_card(
                     ui,
                     surface(),
-                    Stroke::new(
-                        1.0,
-                        Color32::from_rgba_unmultiplied(0xFF, 0x2E, 0x88, 153),
-                    ),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xFF, 0x2E, 0x88, 153)),
                     CHAMFER_LG,
                     Margin::symmetric(24, 20),
                     magenta(),
                     |ui| {
                         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
-                            let (icon_frame, _) = ui.allocate_exact_size(
-                                vec2(60.0, 60.0),
-                                Sense::hover(),
-                            );
+                            let (icon_frame, _) =
+                                ui.allocate_exact_size(vec2(60.0, 60.0), Sense::hover());
                             chamfer_panel(
                                 ui.painter(),
                                 icon_frame,
@@ -2661,7 +2774,10 @@ impl App {
                             );
                             let slash = icon_frame.shrink(16.0);
                             ui.painter().line_segment(
-                                [pos2(slash.left(), slash.bottom()), pos2(slash.right(), slash.top())],
+                                [
+                                    pos2(slash.left(), slash.bottom()),
+                                    pos2(slash.right(), slash.top()),
+                                ],
                                 Stroke::new(2.0, magenta()),
                             );
                             let title_size = if col_w < 480.0 { 24.0 } else { 30.0 };
@@ -2675,17 +2791,9 @@ impl App {
                                 && title != "Não deu para conectar"
                                 && title != "Conexão encerrada"
                             {
-                                ui.add(
-                                    egui::Label::new(sb(&title, 13.5).color(tx())).wrap(),
-                                );
+                                ui.add(egui::Label::new(sb(&title, 13.5).color(tx())).wrap());
                             }
-                            ui.add(
-                                egui::Label::new(muted(
-                                    "A rede de vocês dois não deixou a conexão direta passar. Na maioria das vezes, uma nova tentativa resolve.",
-                                    13.5,
-                                ))
-                                .wrap(),
-                            );
+                            ui.add(egui::Label::new(muted(failure_copy.summary, 13.5)).wrap());
                             ui.add_space(2.0);
                             let _ = ChamferFrame::new(bg())
                                 .stroke(Stroke::new(BORDER_WIDTH, line()))
@@ -2700,13 +2808,14 @@ impl App {
                                             let col_gap = 12.0;
                                             let avail = ui.available_width().max(180.0);
                                             let usable = (avail - col_gap * 2.0).max(140.0);
-                                            let widths = [
-                                                usable * 0.27,
-                                                usable * 0.45,
-                                                usable * 0.28,
-                                            ];
+                                            let widths =
+                                                [usable * 0.27, usable * 0.45, usable * 0.28];
                                             let columns = [
-                                                ("PROTOCOLO", "WebRTC P2P (ICE)".to_string(), tx()),
+                                                (
+                                                    "PROTOCOLO",
+                                                    failure_copy.protocol.to_string(),
+                                                    tx(),
+                                                ),
                                                 ("FALHA", reason.clone(), magenta_tx()),
                                                 ("SALA", room.clone(), info()),
                                             ];
@@ -2723,7 +2832,8 @@ impl App {
                                                                 egui::Align::Min,
                                                             ),
                                                             |ui| {
-                                                                ui.spacing_mut().item_spacing.y = 4.0;
+                                                                ui.spacing_mut().item_spacing.y =
+                                                                    4.0;
                                                                 ui.label(
                                                                     RichText::new(label)
                                                                         .font(FontId::new(
@@ -2736,7 +2846,10 @@ impl App {
                                                                     egui::Label::new(
                                                                         RichText::new(value)
                                                                             .size(11.5)
-                                                                            .family(super::theme::body())
+                                                                            .family(
+                                                                                super::theme::body(
+                                                                                ),
+                                                                            )
                                                                             .color(color),
                                                                     )
                                                                     .wrap(),
@@ -2770,9 +2883,7 @@ impl App {
                                 let slot_primary = 214.0;
                                 let slot_info = 188.0;
                                 let total = slot_primary + 12.0 + slot_info;
-                                ui.add_space(
-                                    ((ui.available_width() - total) * 0.5).max(0.0),
-                                );
+                                ui.add_space(((ui.available_width() - total) * 0.5).max(0.0));
                                 let primary_rect = ui
                                     .allocate_ui_with_layout(
                                         vec2(slot_primary, 44.0),
@@ -2799,8 +2910,7 @@ impl App {
                                     vec2(slot_info, 44.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        if info_outline_button(ui, "COMO RESOLVER", 44.0)
-                                            .clicked()
+                                        if info_outline_button(ui, "COMO RESOLVER", 44.0).clicked()
                                         {
                                             let now_open = ui.ctx().data(|d| {
                                                 d.get_temp::<bool>(help_id).unwrap_or(false)
@@ -2828,14 +2938,9 @@ impl App {
                                             |ui| {
                                                 ui.spacing_mut().item_spacing.y = 4.0;
                                                 ui.label(rich("COMO RESOLVER", 10.5, info()));
-                                                for line in [
-                                                    "Desative VPN e firewall que bloqueiem UDP.",
-                                                    "Peça para quem transmite tentar outra rede (4G/5G ou outro Wi-Fi).",
-                                                    "Tente de novo: a conexão é direta entre os dois PCs.",
-                                                ] {
+                                                for line in failure_copy.guidance {
                                                     ui.add(
-                                                        egui::Label::new(muted(line, 12.0))
-                                                            .wrap(),
+                                                        egui::Label::new(muted(line, 12.0)).wrap(),
                                                     );
                                                 }
                                             },
@@ -2855,6 +2960,10 @@ impl App {
             |ui| {
                 ui.label(rich("DIAGNÓSTICO P2P · SEM SERVIDOR", 10.5, dim()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if ghost(ui, "SAIR", 30.0).clicked() {
+                        leave = true;
+                    }
                     ui.label(rich(APP_VERSION, 10.5, dim()));
                 });
             },
@@ -2881,6 +2990,8 @@ impl App {
                     self.reconnect_stream(ui.ctx(), self.focus);
                 }
             }
+        } else if leave {
+            self.leave_watching(ui.ctx());
         }
     }
 
@@ -5751,6 +5862,161 @@ mod tests {
         click_text(&ctx, |ui| app.watch_conectando(ui), "CANCELAR");
         assert!(app.watches.is_empty());
         assert_eq!(app.nav, Intencao::Inicio);
+    }
+
+    #[test]
+    fn erro_v2_footer_sair_abandons_room_and_stops_discovery() {
+        use crate::relay::simulated_broker::SimulatedBroker;
+        let broker = SimulatedBroker::start();
+        let mut app = App::test_fixture();
+        app.cfg.brokers = vec![broker.url()];
+        app.nav = Intencao::Assistir;
+        let link = "instscreen://sala/sala-erro-sair#t=TokenErroSair123";
+        let stream = inert_stream(
+            &mut app,
+            link,
+            Phase::Ended {
+                title: "Não deu para conectar".into(),
+                text: "Nenhum dos dois lados tem IPv6; NAT restritivo ou firewall bloqueou a conexão direta (CGNAT).".into(),
+            },
+        );
+        stream.watch.test_initial_ice_failure();
+        app.watches.push(stream);
+        app.focus = 0;
+        app.ensure_discovery(Some(link.to_string()));
+        assert!(app.discovery.is_some());
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(
+            joined.contains("SAIR"),
+            "Tela 07 oferece SAIR no rodapé: {joined}"
+        );
+
+        click_text(&ctx, |ui| app.watch_erro(ui), "SAIR");
+        assert!(app.watches.is_empty(), "SAIR encerra a recepção");
+        assert!(app.discovery.is_none(), "SAIR encerra a descoberta");
+        assert!(app.watch_link.is_empty(), "SAIR limpa o link");
+        assert_eq!(app.nav, Intencao::Inicio);
+        assert_eq!(app.tela(), Tela::Inicio);
+    }
+
+    #[test]
+    fn erro_v2_pre_sdp_failure_uses_signaling_copy_not_ice_network_blame() {
+        let render = |title: &str, text: &str, before_sdp: bool| {
+            let mut app = App::test_fixture();
+            app.cfg.brokers.clear();
+            app.nav = Intencao::Assistir;
+            let stream = inert_stream(
+                &mut app,
+                "instscreen://sala/sala-pre-sdp#t=TokenPreSdp123",
+                Phase::Ended {
+                    title: title.into(),
+                    text: text.into(),
+                },
+            );
+            if before_sdp {
+                stream.watch.test_before_sdp();
+            }
+            app.watches.push(stream);
+            app.focus = 0;
+            let ctx = fresh_ctx();
+            let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+            (app, ctx, rendered_texts(&out).join("\n"))
+        };
+
+        let rejected_text = format!(
+            "{} (SDP: oferta inválida)",
+            crate::viewer::SDP_REJECTED_DESCRIPTION
+        );
+        let (mut app, ctx, rejected) = render(
+            "Não foi possível falar com quem transmite",
+            &rejected_text,
+            true,
+        );
+        assert!(
+            rejected.contains("CÓDIGO: SDP-REJECTED"),
+            "código de rejeição SDP preservado: {rejected}"
+        );
+        assert!(
+            rejected.contains("Sinalização P2P"),
+            "PROTOCOLO não força ICE em falha pré-SDP: {rejected}"
+        );
+        assert!(
+            rejected.contains("convite ou a versão do Instscreen"),
+            "explicação humana coerente com recusa SDP: {rejected}"
+        );
+        for forbidden in [
+            "WebRTC P2P (ICE)",
+            "A rede de vocês dois não deixou",
+            "Desative VPN",
+        ] {
+            assert!(
+                !rejected.contains(forbidden),
+                "falha pré-SDP não pode ser atribuída a bloqueio ICE/rede ({forbidden}): {rejected}"
+            );
+        }
+        click_text(&ctx, |ui| app.watch_erro(ui), "Como resolver");
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let opened = rendered_texts(&out).join("\n");
+        assert!(opened.contains("Peça um convite novo"), "{opened}");
+        assert!(
+            !opened.contains("Desative VPN") && !opened.contains("firewall que bloqueiem UDP"),
+            "orientações de sinalização não falam em VPN/UDP: {opened}"
+        );
+
+        let (mut app, ctx, signaling) = render(
+            "Não foi possível falar com quem transmite",
+            "O serviço de sinalização não respondeu. A transmissão pode ter parado, ou o link é antigo. (tempo esgotado aguardando SUBACK)",
+            true,
+        );
+        assert!(signaling.contains("Sinalização P2P"), "{signaling}");
+        assert!(
+            signaling.contains("A sala não conseguiu trocar as informações de conexão"),
+            "explicação humana de erro de sinalização: {signaling}"
+        );
+        assert!(!signaling.contains("WebRTC P2P (ICE)"), "{signaling}");
+        assert!(
+            !signaling.contains("A rede de vocês dois não deixou"),
+            "{signaling}"
+        );
+        click_text(&ctx, |ui| app.watch_erro(ui), "Como resolver");
+        let out = run_ui(&ctx, vec![], |ui| app.watch_erro(ui));
+        let opened = rendered_texts(&out).join("\n");
+        assert!(opened.contains("Peça um convite novo"), "{opened}");
+        assert!(!opened.contains("Desative VPN"), "{opened}");
+
+        let (_, _, refused) = render("Não deu para entrar", "A sala está cheia.", false);
+        assert!(
+            refused.contains("Sinalização P2P"),
+            "recusa antes do SDP não usa rótulo ICE: {refused}"
+        );
+        assert!(
+            refused.contains("entrada na sala não foi concluída"),
+            "explicação humana de recusa na entrada: {refused}"
+        );
+        assert!(!refused.contains("WebRTC P2P (ICE)"), "{refused}");
+        assert!(
+            !refused.contains("A rede de vocês dois não deixou"),
+            "{refused}"
+        );
+
+        let (_, _, ended) = render(
+            "A transmissão terminou",
+            "Quem transmite parou, te removeu da sala, ou a conexão caiu.",
+            false,
+        );
+        assert!(
+            ended.contains("A transmissão terminou antes de a conexão"),
+            "fim de transmissão tem explicação própria: {ended}"
+        );
+        assert!(!ended.contains("WebRTC P2P (ICE)"), "{ended}");
+        assert!(ended.contains("PROTOCOLO"), "{ended}");
+        assert!(ended.contains("P2P"), "{ended}");
+        assert!(
+            !ended.contains("A rede de vocês dois não deixou"),
+            "{ended}"
+        );
     }
 
     #[test]
