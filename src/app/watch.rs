@@ -30,6 +30,20 @@ fn canonical_room_link(link: &str) -> Option<String> {
 /// Overlay/chrome idle timeout on the watching screen (2.3): after 3 s without
 /// pointer/keyboard activity the chip and transport controls disappear.
 const OVERLAY_IDLE: Duration = Duration::from_secs(3);
+#[allow(dead_code)]
+const SQ_DRAWER_MIN_W: f32 = 320.0;
+#[allow(dead_code)]
+const SQ_DRAWER_MAX_W: f32 = 400.0;
+#[allow(dead_code)]
+const SQ_DRAWER_MARGIN: f32 = 12.0;
+#[allow(dead_code)]
+const SQ_DRAWER_PAD_X: f32 = 16.0;
+#[allow(dead_code)]
+const SQ_STREAMER_PAD_X: f32 = 10.0;
+#[allow(dead_code)]
+const SQ_MUTE_W: f32 = 24.0;
+#[allow(dead_code)]
+const SQ_ROW_GAP: f32 = 8.0;
 
 fn overlay_visible(elapsed: Duration) -> bool {
     elapsed < OVERLAY_IDLE
@@ -199,7 +213,7 @@ fn watch_failure_copy(kind: WatchFailureKind) -> WatchFailureCopy {
         },
         WatchFailureKind::SdpRejected => WatchFailureCopy {
             protocol: "Sinalização P2P",
-            summary: "Quem transmite recusou a oferta de conexão, normalmente porque o convite ou a versão do Instscreen está desatualizada.",
+            summary: "A oferta de conexão foi recusada na sinalização, normalmente porque o convite ou a versão do Instscreen está desatualizada.",
             guidance: [
                 "Peça um convite novo para quem transmite.",
                 "Confirme se os dois lados estão na mesma versão do Instscreen.",
@@ -235,7 +249,7 @@ fn watch_failure_copy(kind: WatchFailureKind) -> WatchFailureCopy {
         },
         WatchFailureKind::TransmissionEnded => WatchFailureCopy {
             protocol: "P2P",
-            summary: "A transmissão terminou antes de a conexão ficar pronta. Quem transmite pode ter parado ou removido você da sala.",
+            summary: "A transmissão terminou. Quem transmite pode ter parado, removido você da sala, ou a conexão pode ter caído.",
             guidance: [
                 "Peça para quem transmite abrir a transmissão novamente.",
                 "Confirme se você ainda faz parte da sala e tente de novo.",
@@ -247,54 +261,6 @@ fn watch_failure_copy(kind: WatchFailureKind) -> WatchFailureCopy {
 
 fn failure_can_retry(status: &ConnectionStatus) -> bool {
     matches!(status.state, ConnectionState::Retrying(_))
-}
-
-/// Chamfered mono chip used for room, live and HUD labels.
-fn chip(
-    ui: &mut egui::Ui,
-    parts: &[(&str, FontId, Color32)],
-    fill: Color32,
-    border: Color32,
-) -> egui::Response {
-    let galleys: Vec<(Arc<egui::Galley>, Color32)> = {
-        let p = ui.painter();
-        parts
-            .iter()
-            .map(|(text, font, color)| {
-                (
-                    p.layout_no_wrap((*text).to_string(), font.clone(), *color),
-                    *color,
-                )
-            })
-            .collect()
-    };
-    let gap = 6.0;
-    let text_w: f32 = galleys.iter().map(|(g, _)| g.size().x).sum::<f32>()
-        + gap * galleys.len().saturating_sub(1) as f32;
-    let text_h = galleys
-        .iter()
-        .map(|(g, _)| g.size().y)
-        .fold(0.0f32, f32::max);
-    let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 20.0, text_h + 14.0), Sense::hover());
-    ChamferFrame::new(fill)
-        .stroke(Stroke::new(1.0, border))
-        .cut(6.0)
-        .paint(ui, rect);
-    let p = ui.painter();
-    let mut x = rect.left() + 10.0;
-    for (g, color) in galleys {
-        let y = rect.center().y - g.size().y * 0.5;
-        let w = g.size().x;
-        p.galley(pos2(x, y), g, color);
-        x += w + gap;
-    }
-    let info = parts
-        .iter()
-        .map(|(text, _, _)| *text)
-        .collect::<Vec<_>>()
-        .join(" ");
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, info.clone()));
-    resp
 }
 
 const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -662,27 +628,138 @@ fn p2p_stepper(ui: &mut egui::Ui, checklist: ConnectChecklist) {
     ui.ctx().request_repaint_after(Duration::from_millis(80));
 }
 
-fn live_chip(ui: &mut egui::Ui, name: &str) {
-    let _ = chip(
-        ui,
-        &[
-            ("●", FontId::new(11.0, mono()), live()),
-            ("AO VIVO", FontId::new(11.0, mono()), live()),
-            ("·", FontId::new(11.0, mono()), dim()),
-            (name, FontId::new(11.0, mono()), tx()),
-        ],
-        Color32::from_rgba_unmultiplied(0x12, 0x0A, 0x12, 220),
-        live_line(),
+/// Glassmorphic HUD pill with a single text galley and optional status dot.
+fn glass_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    text_color: Color32,
+    dot: Option<Color32>,
+    border: Color32,
+) -> egui::Response {
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::new(11.0, mono()), text_color);
+    let dot_w = if dot.is_some() { 10.0 } else { 0.0 };
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(g.size().x + 24.0 + dot_w, 26.0), Sense::hover());
+    chamfer_panel(
+        ui.painter(),
+        rect,
+        CHAMFER_SM,
+        glass_hud_fill(),
+        Stroke::new(BORDER_WIDTH, border),
+        true,
+        None,
     );
+    let mut x = rect.left() + 12.0;
+    if let Some(color) = dot {
+        ui.painter()
+            .circle_filled(pos2(x + 2.5, rect.center().y), 3.0, color);
+        x += dot_w;
+    }
+    ui.painter()
+        .galley(pos2(x, rect.center().y - g.size().y * 0.5), g, text_color);
+    let info = text.to_string();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, info.clone()));
+    resp
 }
 
-fn hud_chip(ui: &mut egui::Ui, text: &str) {
-    let _ = chip(
-        ui,
-        &[(text, FontId::new(11.0, mono()), tx())],
-        Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 190),
-        line(),
+fn paint_edge_vignette(painter: &egui::Painter, rect: Rect) {
+    let p = painter.with_clip_rect(rect);
+    for (inset, alpha) in [(24.0, 26u8), (48.0, 14), (72.0, 7)] {
+        let color = Color32::from_black_alpha(alpha);
+        p.rect_filled(
+            Rect::from_min_max(rect.min, pos2(rect.left() + inset, rect.bottom())),
+            0.0,
+            color,
+        );
+        p.rect_filled(
+            Rect::from_min_max(pos2(rect.right() - inset, rect.top()), rect.max),
+            0.0,
+            color,
+        );
+        p.rect_filled(
+            Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + inset * 0.6)),
+            0.0,
+            color,
+        );
+        p.rect_filled(
+            Rect::from_min_max(pos2(rect.left(), rect.bottom() - inset * 0.6), rect.max),
+            0.0,
+            color,
+        );
+    }
+}
+
+const PLAYER_HEADER_H: f32 = 44.0;
+
+/// Compact shared header for multiple transmissions (Telas 10/11).
+fn watch_player_header(ui: &mut egui::Ui, area: Rect) -> bool {
+    let rect = Rect::from_min_size(area.min, vec2(area.width(), PLAYER_HEADER_H));
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, glass_hud_fill());
+    p.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, line()),
     );
+    let bar = Rect::from_min_size(
+        pos2(rect.left() + 16.0, rect.center().y - 10.0),
+        vec2(4.0, 20.0),
+    );
+    p.rect_filled(bar, 1.0, accent());
+    let brand = p.layout_no_wrap("INSTSCREEN".into(), FontId::new(18.0, display()), tx());
+    let bx = bar.right() + 10.0;
+    p.galley(
+        pos2(bx, rect.center().y - brand.size().y * 0.5),
+        brand,
+        tx(),
+    );
+    let room = p.layout_no_wrap(
+        "SALA: VÁRIAS TRANSMISSÕES".into(),
+        FontId::new(11.0, mono()),
+        tx(),
+    );
+    let room_rect = Rect::from_min_size(
+        pos2(bx + 152.0, rect.center().y - 13.0),
+        room.size() + vec2(24.0, 10.0),
+    );
+    chamfer_panel(
+        p,
+        room_rect,
+        CHAMFER_SM,
+        surface_2(),
+        Stroke::new(BORDER_WIDTH, line()),
+        false,
+        None,
+    );
+    p.galley(
+        pos2(
+            room_rect.left() + 12.0,
+            room_rect.center().y - room.size().y * 0.5,
+        ),
+        room,
+        tx(),
+    );
+    let right = Rect::from_min_max(
+        pos2(rect.right() - 380.0, rect.top() + 6.0),
+        pos2(rect.right() - 16.0, rect.bottom() - 6.0),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = 8.0;
+    let mut clicked = false;
+    if ghost(&mut child, "\u{E713}  CONFIGURAÇÕES", 28.0)
+        .on_hover_text("Configurações")
+        .clicked()
+    {
+        clicked = true;
+    }
+    live_pill(&mut child, "ONLINE");
+    clicked
 }
 
 fn draw_radar(ui: &egui::Ui, rect: Rect) {
@@ -1232,26 +1309,34 @@ fn focused_screen_reduction_confirmed(
         && st.fps <= 30.0
 }
 
-/// 3.2 Modo Leve card: shown only on the last budget rung, when the
+/// 3.2 Modo Leve toast (Tela 08): shown only on the last budget rung, when the
 /// focused screen itself is confirmed decoded at the reduced layer. The
 /// action lifts the automatic restriction immediately and suspends it until
-/// the user leaves the watch screen.
-fn modo_leve_card(ui: &mut egui::Ui, full: Rect, actions: &mut Vec<StreamAction>) {
-    let card_w = (full.width() - 32.0).clamp(280.0, 460.0);
+/// the user leaves the watch screen; OK only dismisses the toast.
+fn modo_leve_card(ui: &mut egui::Ui, full: Rect, actions: &mut Vec<StreamAction>) -> bool {
+    let card_w = (full.width() - 32.0).clamp(280.0, 360.0);
+    let card_h = 150.0;
     let card = Rect::from_min_size(
-        pos2(full.center().x - card_w * 0.5, full.top() + 16.0),
-        vec2(card_w, 136.0),
+        pos2(
+            full.right() - card_w - 20.0,
+            (full.bottom() - 84.0 - card_h).max(full.top() + 12.0),
+        ),
+        vec2(card_w, card_h),
     );
+    let mut dismissed = false;
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(card)
             .layout(egui::Layout::top_down(egui::Align::Min)),
         |ui| {
-            let _ = ChamferFrame::new(Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 244))
-                .stroke(Stroke::new(1.0, info()))
-                .cut(10.0)
-                .margin(Margin::symmetric(16, 12))
-                .show(ui, |ui| {
+            let _ = hud_card(
+                ui,
+                glass_hud_fill(),
+                Stroke::new(1.0, info().gamma_multiply(0.55)),
+                CHAMFER_MD,
+                Margin::symmetric(14, 10),
+                info(),
+                |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.label(rich("MODO LEVE ATIVADO", 12.0, info()));
@@ -1260,19 +1345,32 @@ fn modo_leve_card(ui: &mut egui::Ui, full: Rect, actions: &mut Vec<StreamAction>
                             RichText::new(
                                 "Seu PC estava sofrendo, então caímos para 360p30 para não travar.",
                             )
-                            .size(13.5)
+                            .size(12.5)
                             .color(tx()),
                         )
                         .wrap(),
                     );
-                    if chamfer_button(ui, "VOLTAR PARA 1080p60", ChamferButtonTone::Primary, 32.0)
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if chamfer_button(
+                            ui,
+                            "VOLTAR PARA 1080P60",
+                            ChamferButtonTone::Primary,
+                            30.0,
+                        )
                         .clicked()
-                    {
-                        actions.push(StreamAction::ManualOverride1080);
-                    }
-                });
+                        {
+                            actions.push(StreamAction::ManualOverride1080);
+                        }
+                        if ghost(ui, "OK", 30.0).clicked() {
+                            dismissed = true;
+                        }
+                    });
+                },
+            );
         },
     );
+    dismissed
 }
 
 fn focus_return_button(
@@ -1339,17 +1437,6 @@ fn webcam_strip_plan(screen_absent: bool, webcam_present: bool) -> WebcamStripPl
 /// Extra CAM chrome is part of the overlay and follows its 3 s idle rule.
 fn webcam_strip_chrome_visible(show_ui: bool, hovered: bool) -> bool {
     show_ui || hovered
-}
-
-/// Neon Arena CAM seal for a transmitted webcam track.
-fn cam_chip(ui: &mut egui::Ui) {
-    egui::Frame::new()
-        .fill(info())
-        .corner_radius(3)
-        .inner_margin(Margin::symmetric(7, 3))
-        .show(ui, |ui| {
-            ui.label(rich("CAM", 11.0, Color32::from_rgb(0x0A, 0x0A, 0x10)));
-        });
 }
 
 /// Compact CAM tag for a webcam strip thumbnail.
@@ -1460,11 +1547,13 @@ impl App {
         actions: &mut Vec<StreamAction>,
         close: &mut bool,
     ) {
-        let bar_top = full.bottom() - 60.0;
-        let w = (full.width() * 0.34).clamp(320.0, 400.0);
+        let w = (full.width() * 0.34).clamp(SQ_DRAWER_MIN_W, SQ_DRAWER_MAX_W);
         let rect = Rect::from_min_size(
-            pos2(full.right() - w - 12.0, full.top() + 12.0),
-            vec2(w, (bar_top - full.top() - 24.0).max(220.0)),
+            pos2(
+                full.right() - w - SQ_DRAWER_MARGIN,
+                full.top() + SQ_DRAWER_MARGIN,
+            ),
+            vec2(w, (full.height() - SQ_DRAWER_MARGIN * 2.0).max(240.0)),
         );
         let count = self.watches.len();
         ui.scope_builder(
@@ -1472,13 +1561,16 @@ impl App {
                 .max_rect(rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| {
-                let _ = ChamferFrame::new(Color32::from_rgba_unmultiplied(0x12, 0x12, 0x1C, 246))
-                    .stroke(Stroke::new(1.0, line()))
-                    .cut(10.0)
-                    .margin(Margin::symmetric(16, 12))
-                    .show(ui, |ui| {
+                let _ = hud_card(
+                    ui,
+                    glass_drawer_fill(),
+                    Stroke::new(1.0, line()),
+                    CHAMFER_MD,
+                    Margin::symmetric(SQ_DRAWER_PAD_X as i8, 10),
+                    info(),
+                    |ui| {
                         ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         ui.horizontal(|ui| {
                             ui.label(dt("SOM E QUALIDADE", 18.0).color(tx()));
                             ui.with_layout(
@@ -1499,19 +1591,13 @@ impl App {
                             );
                         });
                         ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label(muted("VOLUME POR STREAMER", 11.0));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(muted(format!("{count} CANAIS"), 11.0).color(info()));
-                                },
-                            );
-                        });
+                        ui.label(
+                            muted(format!("VOLUME POR STREAMER · {count} CANAIS"), 11.0)
+                                .color(info()),
+                        );
                         for (i, s) in self.watches.iter().enumerate() {
                             let is_focus = i == self.focus;
-                            egui::Frame::new()
-                                .fill(s2())
+                            let _ = ChamferFrame::new(s2())
                                 .stroke(Stroke::new(
                                     1.0,
                                     if is_focus {
@@ -1520,8 +1606,8 @@ impl App {
                                         line()
                                     },
                                 ))
-                                .corner_radius(4)
-                                .inner_margin(Margin::symmetric(10, 8))
+                                .cut(CHAMFER_SM)
+                                .margin(Margin::symmetric(SQ_STREAMER_PAD_X as i8, 6))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 5.0;
@@ -1564,7 +1650,7 @@ impl App {
                                         );
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.spacing_mut().item_spacing.x = SQ_ROW_GAP;
                                         let glyph = if s.muted { "\u{E74F}" } else { "\u{E767}" };
                                         if ui
                                             .add(
@@ -1574,7 +1660,7 @@ impl App {
                                                     if s.muted { live_tx() } else { mut_() },
                                                 ))
                                                 .frame(false)
-                                                .min_size(vec2(24.0, 24.0)),
+                                                .min_size(vec2(SQ_MUTE_W, 24.0)),
                                             )
                                             .on_hover_text(if s.muted {
                                                 "Ativar som"
@@ -1585,28 +1671,44 @@ impl App {
                                         {
                                             actions.push(StreamAction::ToggleMute(i));
                                         }
-                                        let mut v = if s.muted { 0.0 } else { s.volume * 100.0 };
-                                        ui.spacing_mut().slider_width =
-                                            (ui.available_width() - 12.0).max(80.0);
-                                        if ui
-                                            .add(
-                                                egui::Slider::new(&mut v, 0.0..=100.0)
-                                                    .show_value(false),
+                                        let slider_w = ui.available_width();
+                                        let slider_resp = ui
+                                            .allocate_ui_with_layout(
+                                                vec2(slider_w, 28.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    let mut v = if s.muted {
+                                                        0.0
+                                                    } else {
+                                                        s.volume * 100.0
+                                                    };
+                                                    let resp = neon_slider(
+                                                        ui,
+                                                        &mut v,
+                                                        0.0..=100.0,
+                                                        if is_focus { acc() } else { info() },
+                                                        true,
+                                                    );
+                                                    if resp.changed() {
+                                                        actions.push(StreamAction::SetVolume(
+                                                            i,
+                                                            v / 100.0,
+                                                        ));
+                                                    }
+                                                    resp
+                                                },
                                             )
-                                            .on_hover_text(format!(
-                                                "Volume de {}",
-                                                self.stream_label(&s.link, i)
-                                            ))
-                                            .changed()
-                                        {
-                                            actions.push(StreamAction::SetVolume(i, v / 100.0));
-                                        }
+                                            .inner;
+                                        let _ = slider_resp.on_hover_text(format!(
+                                            "Volume de {}",
+                                            self.stream_label(&s.link, i)
+                                        ));
                                     });
                                 });
                         }
 
                         ui.separator();
-                        ui.label(muted("QUALIDADE", 11.0));
+                        ui.label(muted("QUALIDADE ADAPTATIVA", 11.0));
                         let focus_i = self.focus.min(count.saturating_sub(1));
                         let focus_watch = self.watches.get(focus_i);
                         let focus_kind = focus_watch
@@ -1638,7 +1740,15 @@ impl App {
                                     .lock()
                                     .unwrap()
                                     .clone();
-                                (st.w > 0).then(|| quality_res_label(&st))
+                                (st.w > 0).then(|| {
+                                    format!(
+                                        "{} · {}",
+                                        quality_res_label(&st),
+                                        effective_layer_label(
+                                            s.watch.effective_layer(TrackKind::Screen)
+                                        )
+                                    )
+                                })
                             })
                             .unwrap_or_else(|| "—".to_string());
                         let webcam_label = self
@@ -1655,7 +1765,15 @@ impl App {
                                     .lock()
                                     .unwrap()
                                     .clone();
-                                (st.w > 0).then(|| quality_res_label(&st))
+                                (st.w > 0).then(|| {
+                                    format!(
+                                        "{} · {}",
+                                        quality_res_label(&st),
+                                        effective_layer_label(
+                                            s.watch.effective_layer(TrackKind::Webcam)
+                                        )
+                                    )
+                                })
                             })
                             .unwrap_or_else(|| "—".to_string());
                         let rtt = agg
@@ -1663,27 +1781,31 @@ impl App {
                             .map(|r| format!("{r} ms"))
                             .unwrap_or_else(|| "— ms".to_string());
                         let bitrate = format_kbps(focus_st.kbps);
-                        let dec = if focus_st.decoder_backend.is_empty() {
-                            "—".to_string()
+                        let decoder_status = if focus_st.decoder_backend.is_empty() {
+                            "DECODIFICAÇÃO · —".to_string()
+                        } else if focus_st.decoder_accelerated {
+                            "DECODIFICAÇÃO NA GPU · OK".to_string()
                         } else {
                             format!(
-                                "{} · {}",
-                                focus_st.decoder_backend.to_uppercase(),
-                                if focus_st.decoder_accelerated {
-                                    "GPU"
-                                } else {
-                                    "CPU"
-                                }
+                                "DECODIFICAÇÃO EM CPU · {}",
+                                focus_st.decoder_backend.to_uppercase()
                             )
+                        };
+                        let decoder_color = if focus_st.decoder_backend.is_empty() {
+                            mut_()
+                        } else if focus_st.decoder_accelerated {
+                            ok()
+                        } else {
+                            warn()
                         };
                         egui::Frame::new()
                             .fill(s2())
                             .stroke(Stroke::new(1.0, line()))
                             .corner_radius(4)
-                            .inner_margin(Margin::symmetric(10, 8))
+                            .inner_margin(Margin::symmetric(10, 6))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.spacing_mut().item_spacing.y = 3.0;
                                 let row =
                                     |ui: &mut egui::Ui,
                                      label: &str,
@@ -1704,16 +1826,7 @@ impl App {
                                 row(ui, "WEBCAMS", &webcam_label, mut_());
                                 row(ui, "BITRATE", &bitrate, mut_());
                                 row(ui, "LATÊNCIA", &rtt, mut_());
-                                row(
-                                    ui,
-                                    "DECODIFICAÇÃO",
-                                    &dec,
-                                    if focus_st.decoder_accelerated {
-                                        acc()
-                                    } else {
-                                        mut_()
-                                    },
-                                );
+                                ui.label(dt(&decoder_status, 11.0).color(decoder_color));
                                 let step = self.decode_budget.modo_leve_step();
                                 let budget_label = if step != ModoLeveStep::Normal {
                                     match step {
@@ -1742,12 +1855,14 @@ impl App {
                             ModoLeveStep::Thumbnails360
                                 | ModoLeveStep::ThumbnailsWebcamsPaused
                         ) {
-                            egui::Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 235))
-                                .stroke(Stroke::new(1.0, info()))
-                                .corner_radius(4)
-                                .inner_margin(Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
+                            let _ = hud_card(
+                                ui,
+                                Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 235),
+                                Stroke::new(1.0, info()),
+                                CHAMFER_SM,
+                                Margin::symmetric(10, 8),
+                                info(),
+                                |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 4.0;
                                     let mut notice = egui::text::LayoutJob::default();
@@ -1783,9 +1898,11 @@ impl App {
                                         _ => "WEBCAMS DAS MINIATURAS PAUSADAS".to_string(),
                                     };
                                     ui.label(muted(detail.as_str(), 10.0).color(info()));
-                                });
+                                },
+                            );
                         }
-                    });
+                    },
+                );
             },
         );
     }
@@ -3178,7 +3295,11 @@ impl App {
         // is laid out — in single-origin and multi-origin views.
         self.reconcile_webcam_only_focus();
         let count = self.watches.len();
+        #[allow(deprecated)]
+        let modo_leve_dismissed_id = egui::Id::new("watch-modo-leve-dismissed");
         if count == 0 {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(modo_leve_dismissed_id, false));
             return;
         }
         // Room cells (2.2): one screen cell per origin — hidden once
@@ -3225,31 +3346,22 @@ impl App {
             self.focus = count - 1;
         }
         let full = ui.max_rect();
-        let bar_rect = Rect::from_min_max(pos2(full.left(), full.bottom() - 60.0), full.max);
-        let webcam_res = self
-            .watches
-            .iter()
-            .find_map(|s| {
-                if !s.watch.track_present(TrackKind::Webcam) {
-                    return None;
-                }
-                let st = s
-                    .watch
-                    .track(TrackKind::Webcam)
-                    .stats
-                    .lock()
-                    .unwrap()
-                    .clone();
-                (st.w > 0).then(|| quality_res_label(&st))
-            })
-            .unwrap_or_else(|| "—".to_string());
+        let multi = count >= 2;
+        let content_rect = if multi {
+            paint_tactical_grid(ui.painter(), full);
+            Rect::from_min_max(pos2(full.left(), full.top() + PLAYER_HEADER_H), full.max)
+        } else {
+            full
+        };
+        if multi {
+            let _ = watch_player_header(ui, full);
+        }
         let room_full = self.room_transmitter_count() >= crate::relay::MAX_TRANSMITTER_SLOTS;
         #[allow(deprecated)]
         let panel_id = egui::Id::new("watch-sound-quality-panel");
-        let mut sound_quality_open = count >= 2
-            && ui
-                .ctx()
-                .data(|d| d.get_temp::<bool>(panel_id).unwrap_or(false));
+        let mut sound_quality_open = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(panel_id).unwrap_or(false));
         let mut transmit_also = false;
 
         let (moved, f11, esc) = ui.input(|i| {
@@ -3324,11 +3436,7 @@ impl App {
                 pip_kind,
                 pip_rect,
                 show_ui,
-                if webcam_enlarged {
-                    CellMode::Pip
-                } else {
-                    CellMode::Strip
-                },
+                CellMode::Pip,
                 &mut actions,
                 &mut dbl_fs,
             );
@@ -3351,7 +3459,7 @@ impl App {
             let cells = &cells;
             const PAD: f32 = 8.0;
             const GAP: f32 = 8.0;
-            let grid_area = full.shrink(PAD);
+            let grid_area = content_rect.shrink(PAD);
             let plan = compute_grid(cell_count, grid_area.width(), grid_area.height(), GAP);
             if plan.scrollable {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(grid_area), |ui| {
@@ -3416,12 +3524,24 @@ impl App {
                     strip: Vec::new(),
                 });
             let main_cell = layout.main;
+            let webcam_main = main_cell.1 == TrackKind::Webcam;
+            let screen_pip = if webcam_main {
+                None
+            } else {
+                layout
+                    .strip
+                    .iter()
+                    .copied()
+                    .find(|&(si, sk)| si == main_cell.0 && sk == TrackKind::Webcam)
+            };
             if full.width() >= 760.0 {
                 let strip_w = (full.width() * 0.22).clamp(184.0, 248.0);
-                let main_rect =
-                    Rect::from_min_max(full.min, pos2(full.right() - strip_w - 1.0, full.bottom()));
+                let main_rect = Rect::from_min_max(
+                    content_rect.min,
+                    pos2(full.right() - strip_w - 1.0, full.bottom()),
+                );
                 let strip_rect =
-                    Rect::from_min_max(pos2(full.right() - strip_w, full.top()), full.max);
+                    Rect::from_min_max(pos2(full.right() - strip_w, content_rect.top()), full.max);
                 self.stream_cell(
                     ui,
                     main_cell.0,
@@ -3432,7 +3552,6 @@ impl App {
                     &mut actions,
                     &mut dbl_fs,
                 );
-                let webcam_main = main_cell.1 == TrackKind::Webcam;
                 if let Some((pi, pk)) = layout.pip {
                     if webcam_main {
                         let (pip_rect, ret_rect) = focus_pip_return_rects(main_rect);
@@ -3454,11 +3573,23 @@ impl App {
                             pk,
                             pip_rect_over(main_rect),
                             show_ui,
-                            CellMode::Strip,
+                            CellMode::Pip,
                             &mut actions,
                             &mut dbl_fs,
                         );
                     }
+                }
+                if let Some((pi, pk)) = screen_pip {
+                    self.stream_cell(
+                        ui,
+                        pi,
+                        pk,
+                        pip_rect_over(main_rect),
+                        show_ui,
+                        CellMode::Pip,
+                        &mut actions,
+                        &mut dbl_fs,
+                    );
                 }
                 if show_ui && count >= 2 {
                     paint_focus_hint(ui, main_rect);
@@ -3466,7 +3597,7 @@ impl App {
                 ui.painter().rect_filled(strip_rect, 0, bg());
                 ui.painter().vline(
                     strip_rect.left() - 0.5,
-                    full.y_range(),
+                    strip_rect.y_range(),
                     Stroke::new(1.0, line()),
                 );
                 let inner = strip_rect.shrink2(vec2(8.0, 8.0));
@@ -3481,15 +3612,24 @@ impl App {
                                 .strip
                                 .iter()
                                 .copied()
+                                .filter(|&cell| Some(cell) != screen_pip)
                                 .filter(|(_, k)| *k == TrackKind::Screen)
                                 .collect();
                             let webcam_cells: Vec<_> = layout
                                 .strip
                                 .iter()
                                 .copied()
+                                .filter(|&cell| Some(cell) != screen_pip)
                                 .filter(|(_, k)| *k == TrackKind::Webcam)
                                 .collect();
-                            ui.label(muted(format!("TRANSMISSÕES · {count} ATIVAS"), 10.0));
+                            if webcam_main {
+                                ui.label(muted(format!("TRANSMISSÕES · {count} ATIVAS"), 10.0));
+                            } else {
+                                ui.label(muted(
+                                    format!("OUTRAS TELAS ({})", screen_cells.len()),
+                                    10.0,
+                                ));
+                            }
                             let th = (tw * 9.0 / 16.0).max(76.0);
                             for &(i, kind) in &screen_cells {
                                 let (tile_rect, _) =
@@ -3507,15 +3647,7 @@ impl App {
                             }
                             if !webcam_cells.is_empty() {
                                 ui.add_space(2.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(muted("WEBCAMS", 10.0));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(muted(&webcam_res, 10.0).color(info()));
-                                        },
-                                    );
-                                });
+                                ui.label(muted("WEBCAMS · 360P30", 10.0).color(info()));
                                 let gap = 6.0;
                                 let w2 = ((tw - gap) * 0.5).max(64.0);
                                 let h2 = (w2 * 0.75).max(48.0);
@@ -3544,13 +3676,15 @@ impl App {
                 });
             } else {
                 let strip_h = 104.0;
-                let strip_rect =
-                    Rect::from_min_max(full.min, pos2(full.right(), full.top() + strip_h));
+                let strip_rect = Rect::from_min_max(
+                    content_rect.min,
+                    pos2(full.right(), content_rect.top() + strip_h),
+                );
                 let main_rect =
-                    Rect::from_min_max(pos2(full.left(), full.top() + strip_h + 1.0), full.max);
+                    Rect::from_min_max(pos2(full.left(), strip_rect.bottom() + 1.0), full.max);
                 ui.painter().rect_filled(strip_rect, 0, bg());
                 ui.painter().hline(
-                    full.x_range(),
+                    strip_rect.x_range(),
                     strip_rect.bottom() + 0.5,
                     Stroke::new(1.0, line()),
                 );
@@ -3565,6 +3699,9 @@ impl App {
                                 let th = inner.height().max(64.0);
                                 let tw = (th * 16.0 / 9.0).clamp(116.0, 180.0);
                                 for &(i, kind) in &layout.strip {
+                                    if Some((i, kind)) == screen_pip {
+                                        continue;
+                                    }
                                     let (tile_rect, _) =
                                         ui.allocate_exact_size(vec2(tw, th), Sense::hover());
                                     self.stream_cell(
@@ -3591,7 +3728,6 @@ impl App {
                     &mut actions,
                     &mut dbl_fs,
                 );
-                let webcam_main = main_cell.1 == TrackKind::Webcam;
                 if let Some((pi, pk)) = layout.pip {
                     if webcam_main {
                         let (pip_rect, ret_rect) = focus_pip_return_rects(main_rect);
@@ -3613,11 +3749,23 @@ impl App {
                             pk,
                             pip_rect_over(main_rect),
                             show_ui,
-                            CellMode::Strip,
+                            CellMode::Pip,
                             &mut actions,
                             &mut dbl_fs,
                         );
                     }
+                }
+                if let Some((pi, pk)) = screen_pip {
+                    self.stream_cell(
+                        ui,
+                        pi,
+                        pk,
+                        pip_rect_over(main_rect),
+                        show_ui,
+                        CellMode::Pip,
+                        &mut actions,
+                        &mut dbl_fs,
+                    );
                 }
                 if show_ui && count >= 2 {
                     paint_focus_hint(ui, main_rect);
@@ -3625,222 +3773,214 @@ impl App {
             }
         }
 
-        // Bottom: global transport bar (master volume, layout toggle, add screen, stats, PiP, fullscreen, leave).
+        // Bottom: floating glass dock.
         let mut leave_all = false;
         let mut leave_one = false;
         if show_ui {
-            ui.painter().rect_filled(
-                bar_rect,
-                0,
-                Color32::from_rgba_unmultiplied(0x1B, 0x1E, 0x22, 240),
+            let dock_h = 58.0;
+            let dock_w = if count >= 2 {
+                (full.width() * 0.62).clamp(460.0, 860.0)
+            } else {
+                (full.width() - 48.0).clamp(340.0, 820.0)
+            };
+            let dock_rect = Rect::from_min_size(
+                pos2(
+                    full.center().x - dock_w * 0.5,
+                    full.bottom() - dock_h - 16.0,
+                ),
+                vec2(dock_w, dock_h),
             );
-            ui.painter()
-                .hline(bar_rect.x_range(), bar_rect.top(), Stroke::new(1.0, line()));
+            chamfer_panel(
+                ui.painter(),
+                dock_rect,
+                CHAMFER_MD,
+                glass_hud_fill(),
+                Stroke::new(1.0, line()),
+                true,
+                Some(PanelBrackets {
+                    arm_len: 12.0,
+                    thickness: 1.5,
+                    color: info(),
+                }),
+            );
             let mut b = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(bar_rect.shrink2(vec2(16.0, 10.0)))
+                    .max_rect(dock_rect.shrink2(vec2(14.0, 10.0)))
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             b.spacing_mut().item_spacing.x = 8.0;
+            let focus_idx = self.focus.min(count.saturating_sub(1));
+            let focus_webcam =
+                count >= 2 && self.watches[focus_idx].focus_kind == TrackKind::Webcam;
+            let focus_muted = self.watches[focus_idx].muted;
+            let focus_volume = self.watches[focus_idx].volume;
+            let focus_label = self
+                .stream_label(&self.watches[focus_idx].link, focus_idx)
+                .to_uppercase();
+            let focus_pct =
+                (self.effective_stream_vol(focus_volume, focus_muted) * 100.0).round() as u32;
             let all_muted = self.cfg.stream_volume == 0.0 || self.watches.iter().all(|s| s.muted);
-            let spk_color = if all_muted { live_tx() } else { tx() };
-            let spk_text: egui::WidgetText = if count > 1 {
-                rich("\u{E767}  SOM", 12.5, spk_color).into()
-            } else {
-                icon(
-                    if all_muted { "\u{E74F}" } else { "\u{E767}" },
-                    16.0,
-                    spk_color,
-                )
-                .into()
-            };
-            let spk = b
-                .add(
-                    egui::Button::new(spk_text)
-                        .frame(false)
-                        .min_size(vec2(if count > 1 { 76.0 } else { 26.0 }, 26.0)),
-                )
-                .on_hover_text(if count > 1 {
-                    "Abrir som e qualidade"
-                } else if all_muted {
-                    "Ativar som"
-                } else {
-                    "Mutar"
-                })
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if spk.clicked() {
-                if count > 1 {
-                    sound_quality_open = !sound_quality_open;
-                } else if all_muted {
-                    if self.cfg.stream_volume == 0.0 {
-                        self.cfg.stream_volume = 0.8;
-                        self.persist_config();
+            if count == 1 {
+                let glyph = if all_muted { "\u{E74F}" } else { "\u{E767}" };
+                let glyph_color = if all_muted { live_tx() } else { tx() };
+                let mute_resp = b
+                    .add(
+                        egui::Button::new(icon(glyph, 16.0, glyph_color))
+                            .frame(false)
+                            .min_size(vec2(24.0, 28.0)),
+                    )
+                    .on_hover_text(if all_muted { "Ativar som" } else { "Mutar" });
+                if mute_resp.clicked() {
+                    if all_muted {
+                        if self.cfg.stream_volume == 0.0 {
+                            self.cfg.stream_volume = 0.8;
+                            self.persist_config();
+                        }
+                        self.unmute_all_streams();
+                    } else {
+                        for s in &mut self.watches {
+                            s.muted = true;
+                        }
+                        self.sync_watch_volumes();
                     }
-                    self.unmute_all_streams();
-                } else {
-                    for s in &mut self.watches {
-                        s.muted = true;
-                    }
+                }
+            }
+            if count == 1 {
+                let mut vol = self.cfg.stream_volume * 100.0;
+                let slider_resp = b
+                    .allocate_ui_with_layout(
+                        vec2(160.0, 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| neon_slider(ui, &mut vol, 0.0..=100.0, acc(), true),
+                    )
+                    .inner;
+                if slider_resp.changed() {
+                    self.cfg.stream_volume = vol / 100.0;
                     self.sync_watch_volumes();
                 }
-            }
-            b.spacing_mut().interact_size.y = 18.0;
-            let narrow = bar_rect.width() < 780.0;
-            b.spacing_mut().slider_width = if narrow { 72.0 } else { 124.0 };
-            let mut vol = self.cfg.stream_volume * 100.0;
-            let vr = b
-                .add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false))
-                .on_hover_text(if count > 1 {
-                    "Volume geral das telas (passe o mouse em cada tela para volume individual)"
-                } else {
-                    "Volume da transmissão"
-                });
-            if vr.changed() {
-                self.cfg.stream_volume = vol / 100.0;
-                self.sync_watch_volumes();
-            }
-            if vr.drag_stopped() {
-                self.persist_config();
-            }
-            if !narrow {
-                if count == 1 {
-                    if let Some(n) = self.stream_name(&self.watches[0].link) {
-                        b.add_space(6.0);
-                        b.label(dt(format!("Tela de {n}"), 14.0));
-                    }
-                } else {
-                    b.add_space(6.0);
-                    let info = match self.watch_layout {
-                        WatchLayout::Grid => format!("{count} telas simultâneas"),
-                        WatchLayout::Focus => format!(
-                            "{} (+{})",
-                            self.stream_label(&self.watches[self.focus].link, self.focus),
-                            count - 1
-                        ),
-                    };
-                    b.add(egui::Label::new(dt(info, 13.5)).truncate());
+                if slider_resp.drag_stopped() {
+                    self.persist_config();
                 }
-            }
-            b.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if count == 1 {
-                    if ghost(ui, if narrow { "\u{E711}" } else { "Sair" }, 36.0)
-                        .on_hover_text("Parar de assistir")
-                        .clicked()
-                    {
-                        leave_one = true;
+                let _ = slider_resp.on_hover_text("Volume da transmissão");
+                b.label(muted(format!("{focus_pct}%"), 11.0).color(acc()));
+                if ghost(&mut b, "SOM E QUALIDADE", 34.0)
+                    .on_hover_text("Abrir som e qualidade")
+                    .clicked()
+                {
+                    sound_quality_open = !sound_quality_open;
+                }
+                let fs_text = if self.fullscreen {
+                    "\u{E73F}  SAIR DA TELA CHEIA"
+                } else {
+                    "\u{E740}  TELA CHEIA"
+                };
+                if ghost(&mut b, fs_text, 34.0)
+                    .on_hover_text("Tela cheia (F11)")
+                    .clicked()
+                {
+                    if self.pip {
+                        self.set_pip(b.ctx(), false);
                     }
-                } else if danger(ui, if narrow { "\u{E711}" } else { "SAIR" }, 36.0)
+                    self.fullscreen = !self.fullscreen;
+                    b.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                }
+                if danger(&mut b, "SAIR", 34.0)
+                    .on_hover_text("Parar de assistir")
+                    .clicked()
+                {
+                    leave_one = true;
+                }
+                b.label(muted("some em 3 s", 10.0));
+            } else if focus_webcam {
+                b.label(muted(format!("ÁUDIO · {focus_label} · {focus_pct}%"), 11.5).color(tx()));
+                let fs_text = if self.fullscreen {
+                    "\u{E73F}  SAIR DA TELA CHEIA"
+                } else {
+                    "\u{E740}  TELA CHEIA"
+                };
+                if ghost(&mut b, fs_text, 34.0)
+                    .on_hover_text("Tela cheia (F11)")
+                    .clicked()
+                {
+                    if self.pip {
+                        self.set_pip(b.ctx(), false);
+                    }
+                    self.fullscreen = !self.fullscreen;
+                    b.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                }
+                if danger(&mut b, "SAIR", 34.0)
                     .on_hover_text("Parar de assistir todas as telas")
                     .clicked()
                 {
                     leave_all = true;
                 }
-                let (fs_icon, fs_text) = if self.fullscreen {
-                    ("\u{E73F}", "\u{E73F}  Sair da tela cheia")
+            } else {
+                let mut vol = self.cfg.stream_volume * 100.0;
+                let slider_resp = b
+                    .allocate_ui_with_layout(
+                        vec2(150.0, 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| neon_slider(ui, &mut vol, 0.0..=100.0, acc(), true),
+                    )
+                    .inner;
+                if slider_resp.changed() {
+                    self.cfg.stream_volume = vol / 100.0;
+                    self.sync_watch_volumes();
+                }
+                if slider_resp.drag_stopped() {
+                    self.persist_config();
+                }
+                let _ = slider_resp.on_hover_text("Volume geral das telas");
+                b.label(muted(format!("{focus_pct}%"), 11.0).color(acc()));
+                if ghost(&mut b, "SOM & QUALIDADE", 34.0)
+                    .on_hover_text("Abrir som e qualidade")
+                    .clicked()
+                {
+                    sound_quality_open = !sound_quality_open;
+                }
+                let tip = if room_full {
+                    "Sala cheia: 4 pessoas já estão transmitindo"
                 } else {
-                    ("\u{E740}", "\u{E740}  Tela cheia")
+                    "Abrir a escolha de tela para transmitir também"
                 };
-                if ghost(ui, if narrow { fs_icon } else { fs_text }, 36.0)
+                let btn = b
+                    .add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 34.0))
+                    .inner
+                    .on_hover_text(tip);
+                if btn.clicked() && !room_full {
+                    transmit_also = true;
+                }
+                if room_full {
+                    b.label(muted("SALA CHEIA", 10.0).color(warn()));
+                }
+                let fs_text = if self.fullscreen {
+                    "\u{E73F}  SAIR DA TELA CHEIA"
+                } else {
+                    "\u{E740}  TELA CHEIA"
+                };
+                if ghost(&mut b, fs_text, 34.0)
                     .on_hover_text("Tela cheia (F11)")
                     .clicked()
                 {
                     if self.pip {
-                        self.set_pip(ui.ctx(), false);
+                        self.set_pip(b.ctx(), false);
                     }
                     self.fullscreen = !self.fullscreen;
-                    ui.ctx()
+                    b.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                 }
-                if count >= 2 {
-                    let tip = if room_full {
-                        "Sala cheia: 4 pessoas já estão transmitindo"
-                    } else {
-                        "Abrir a escolha de tela para transmitir também"
-                    };
-                    let btn = ui
-                        .add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 36.0))
-                        .inner
-                        .on_hover_text(tip);
-                    if btn.clicked() && !room_full {
-                        transmit_also = true;
-                    }
-                    if room_full {
-                        ui.label(muted("SALA CHEIA", 10.0).color(warn()));
-                    }
-                }
-                if toggle(
-                    ui,
-                    self.pip,
-                    if narrow {
-                        "\u{E8A7}"
-                    } else {
-                        "\u{E8A7}  Mini janela"
-                    },
-                    36.0,
-                )
-                .on_hover_text("Mini player flutuante sempre no topo (PiP)")
-                .clicked()
-                {
-                    let next = !self.pip;
-                    self.set_pip(ui.ctx(), next);
-                }
-                if count >= 2 {
-                    let is_grid = self.watch_layout == WatchLayout::Grid;
-                    let (ly_icon, ly_text) = if is_grid {
-                        ("\u{E737}", "\u{E737}  Foco")
-                    } else {
-                        ("\u{E80A}", "\u{E80A}  Grade")
-                    };
-                    if toggle(ui, !is_grid, if narrow { ly_icon } else { ly_text }, 36.0)
-                        .on_hover_text(if is_grid {
-                            "Alternar para modo Foco (uma tela grande + faixa lateral)"
-                        } else {
-                            "Alternar para Grade (todas as telas lado a lado)"
-                        })
-                        .clicked()
-                    {
-                        self.watch_layout = if is_grid {
-                            WatchLayout::Focus
-                        } else {
-                            WatchLayout::Grid
-                        };
-                    }
-                }
-                if (self.nav == Intencao::Assistir || self.fullscreen)
-                    && ghost(
-                        ui,
-                        if narrow {
-                            "\u{E710}"
-                        } else {
-                            "\u{E710}  Mais uma tela"
-                        },
-                        36.0,
-                    )
-                    .on_hover_text("Adicionar outra tela para assistir simultaneamente")
+                if danger(&mut b, "SAIR", 34.0)
+                    .on_hover_text("Parar de assistir todas as telas")
                     .clicked()
                 {
-                    self.open_add_watch();
+                    leave_all = true;
                 }
-                if toggle(
-                    ui,
-                    self.show_stats,
-                    if narrow {
-                        "\u{E9D9}"
-                    } else {
-                        "\u{E9D9}  Estatísticas"
-                    },
-                    36.0,
-                )
-                .on_hover_text("Estatísticas da conexão")
-                .clicked()
-                {
-                    self.show_stats = !self.show_stats;
-                }
-            });
+            }
         }
 
-        if count >= 2 && sound_quality_open {
+        if sound_quality_open {
             let mut close = false;
             self.sound_quality_panel(ui, full, &mut actions, &mut close);
             if close {
@@ -3853,11 +3993,22 @@ impl App {
             let delivered_layer = s.watch.delivered_layer(kind);
             focused_screen_reduction_confirmed(kind, &st, delivered_layer)
         });
-        if self.decode_budget.modo_leve_step() == ModoLeveStep::FocusReduced
+        let modo_leve_step = self.decode_budget.modo_leve_step();
+        if modo_leve_step == ModoLeveStep::Normal {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(modo_leve_dismissed_id, false));
+        }
+        let modo_leve_dismissed = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(modo_leve_dismissed_id).unwrap_or(false));
+        if modo_leve_step == ModoLeveStep::FocusReduced
             && !self.decode_budget.manual_override_active()
+            && !modo_leve_dismissed
             && confirmed_screen_reduction
+            && modo_leve_card(ui, full, &mut actions)
         {
-            modo_leve_card(ui, full, &mut actions);
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(modo_leve_dismissed_id, true));
         }
         ui.ctx()
             .data_mut(|d| d.insert_temp(panel_id, sound_quality_open));
@@ -4081,7 +4232,10 @@ impl App {
                     let card_w = 300.0f32.min(rect.width() - 32.0);
                     let card_h = if has_retry { 214.0 } else { 166.0 };
                     let card = Rect::from_min_size(
-                        pos2(rect.right() - card_w - 24.0, rect.center().y - card_h * 0.5),
+                        pos2(
+                            rect.left() + 24.0,
+                            (rect.bottom() - card_h - 84.0).max(rect.top() + 24.0),
+                        ),
                         vec2(card_w, card_h),
                     );
                     ui.scope_builder(
@@ -4089,18 +4243,18 @@ impl App {
                             .max_rect(card)
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                         |ui| {
-                            let _ = ChamferFrame::new(surface())
-                                .stroke(Stroke::new(1.0, warn()))
-                                .cut(10.0)
-                                .margin(Margin::symmetric(16, 14))
-                                .show(ui, |ui| {
+                            let _ = hud_card(
+                                ui,
+                                glass_hud_fill(),
+                                Stroke::new(1.0, info().gamma_multiply(0.7)),
+                                CHAMFER_MD,
+                                Margin::symmetric(16, 14),
+                                info(),
+                                |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 6.0;
-                                    status_badge(ui, BadgeState::Reconnecting);
-                                    ui.label(
-                                        RichText::new("TENTANDO DE NOVO SOZINHO")
-                                            .font(FontId::new(10.5, mono()))
-                                            .color(mut_()),
-                                    );
+                                    ui.label(dt("ESTADO: RECONECTANDO", 15.0).color(info()));
+                                    ui.label(muted("tentando de novo sozinho", 11.0));
                                     ui.add(
                                         egui::Label::new(RichText::new(msg).size(12.5).color(tx()))
                                             .wrap(),
@@ -4129,7 +4283,8 @@ impl App {
                                             }
                                         }
                                     }
-                                });
+                                },
+                            );
                         },
                     );
                 } else if compact {
@@ -4298,121 +4453,90 @@ impl App {
         // Per-mode chrome overlays.
         match mode {
             CellMode::Single | CellMode::FocusMain => {
+                paint_edge_vignette(ui.painter(), rect);
+                if mode == CellMode::FocusMain {
+                    let bracket_color = if kind == TrackKind::Webcam {
+                        info()
+                    } else {
+                        acc()
+                    };
+                    paint_hud_brackets(ui.painter(), rect.shrink(2.0), 22.0, 2.0, bracket_color);
+                }
                 let mut top = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(rect.shrink(14.0))
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
-                if show_ui || self.show_stats || is_muted {
+                let live_or_recovered = phase == Phase::Live || keeps_last_frame(&phase, st.w);
+                if live_or_recovered || show_ui || self.show_stats || is_muted {
                     let owner = self.owner_display(&s.link);
+                    let base_label = self.stream_label(&s.link, i);
                     top.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let base_label = self.stream_label(&s.link, i);
-                        if phase == Phase::Live {
-                            if mode == CellMode::FocusMain && kind == TrackKind::Webcam {
-                                cam_chip(ui);
-                            } else {
-                                if mode == CellMode::Single {
-                                    live_chip(ui, &owner);
-                                } else {
-                                    live_pill(ui, "AO VIVO");
+                        if live_or_recovered {
+                            match (mode, kind) {
+                                (CellMode::Single, _) => {
+                                    let _ = glass_pill(
+                                        ui,
+                                        &format!("AO VIVO · {owner}"),
+                                        tx(),
+                                        Some(live()),
+                                        live_line(),
+                                    );
                                 }
-                                if kind == TrackKind::Webcam {
-                                    cam_chip(ui);
+                                (CellMode::FocusMain, TrackKind::Webcam) => {
+                                    let _ = glass_pill(
+                                        ui,
+                                        &format!("CAM · {}", base_label.to_uppercase()),
+                                        tx(),
+                                        Some(info()),
+                                        info().gamma_multiply(0.6),
+                                    );
                                 }
+                                (CellMode::FocusMain, TrackKind::Screen) => {
+                                    let _ = glass_pill(
+                                        ui,
+                                        &format!("AO VIVO · {}", base_label.to_uppercase()),
+                                        tx(),
+                                        Some(live()),
+                                        live_line(),
+                                    );
+                                }
+                                _ => {}
                             }
-                        }
-                        if mode == CellMode::FocusMain {
-                            egui::Frame::new()
-                                .fill(Color32::from_black_alpha(170))
-                                .corner_radius(3)
-                                .inner_margin(Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    if kind == TrackKind::Webcam {
-                                        ui.label(dt(base_label.to_uppercase(), 12.5).color(tx()));
-                                    } else {
-                                        ui.label(sb(&label, 12.5).color(tx()));
-                                    }
-                                });
                         }
                         if is_muted {
-                            egui::Frame::new()
-                                .fill(live_bg())
-                                .stroke(Stroke::new(1.0, live_line()))
-                                .corner_radius(3)
-                                .inner_margin(Margin::symmetric(7, 3))
-                                .show(ui, |ui| {
-                                    ui.label(rich("\u{E74F}  Mudo", 11.5, live_tx()));
-                                });
+                            let _ = glass_pill(ui, "MUDO", live_tx(), Some(live()), live_line());
                         }
-                        if !st.route.is_empty() && (show_ui || self.show_stats) {
-                            egui::Frame::new()
-                                .fill(Color32::from_black_alpha(150))
-                                .corner_radius(3)
-                                .inner_margin(Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(format!("Conexão direta · {}", st.route))
-                                            .size(12.5)
-                                            .color(tx()),
-                                    );
-                                });
-                        }
-                        if mode == CellMode::FocusMain && show_ui {
-                            if ghost(ui, "\u{E80A}  Grade", 26.0)
-                                .on_hover_text("Ver todas as telas lado a lado")
-                                .clicked()
-                            {
-                                actions.push(StreamAction::SetGrid);
-                            }
-                            if ghost(ui, if is_muted { "\u{E74F}" } else { "\u{E767}" }, 26.0)
-                                .on_hover_text(if is_muted {
-                                    "Ativar som desta tela"
-                                } else {
-                                    "Mutar esta tela"
-                                })
-                                .clicked()
-                            {
-                                actions.push(StreamAction::ToggleMute(i));
-                            }
-                            if danger(ui, "\u{E711}", 26.0)
-                                .on_hover_text("Fechar apenas esta tela")
-                                .clicked()
-                            {
-                                actions.push(StreamAction::Close(i));
-                            }
-                        }
-                        if mode == CellMode::Single && show_ui && st.w > 0 {
+                        if live_or_recovered {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let rtt = st
-                                        .rtt_ms
-                                        .map(|r| format!("{r} ms"))
-                                        .unwrap_or_else(|| "— ms".to_string());
-                                    hud_chip(ui, &format!("{}p{:.0} · {}", st.h, st.fps, rtt));
-                                },
-                            );
-                        }
-                        if mode == CellMode::FocusMain && show_ui && phase == Phase::Live {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if kind == TrackKind::Webcam {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if kind == TrackKind::Webcam && mode == CellMode::FocusMain {
                                         let layer =
                                             effective_layer_label(s.watch.effective_layer(kind));
-                                        hud_chip(
+                                        let _ = glass_pill(
                                             ui,
-                                            &format!("{} · {}", quality_res_label(&st), layer),
+                                            &format!("{} · {layer}", quality_res_label(&st)),
+                                            tx(),
+                                            None,
+                                            line(),
                                         );
                                     } else {
                                         let rtt = st
                                             .rtt_ms
                                             .map(|r| format!("{r} ms"))
                                             .unwrap_or_else(|| "— ms".to_string());
-                                        hud_chip(
+                                        let level =
+                                            signal_level(phase == Phase::Live, st.rtt_ms, None);
+                                        let _ = signal_bars(ui, level);
+                                        let _ = glass_pill(
                                             ui,
-                                            &format!("{} · {}", quality_res_label(&st), rtt),
+                                            &format!("{} · {rtt}", quality_res_label(&st)),
+                                            tx(),
+                                            None,
+                                            line(),
                                         );
                                     }
                                 },
@@ -4425,29 +4549,32 @@ impl App {
                     && s.watch.focus_pending_wait(kind).is_some()
                 {
                     let g = ui.painter().layout_no_wrap(
-                        "● TROCANDO QUALIDADE…".to_string(),
+                        "TROCANDO QUALIDADE…".to_string(),
                         FontId::new(11.0, mono()),
                         info(),
                     );
-                    let toast_rect = Rect::from_center_size(
+                    let pill_rect = Rect::from_center_size(
                         pos2(rect.center().x, rect.top() + 32.0),
-                        g.size() + vec2(24.0, 12.0),
+                        g.size() + vec2(38.0, 14.0),
                     );
-                    ui.painter().rect_filled(
-                        toast_rect,
-                        4,
-                        Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 235),
-                    );
-                    ui.painter().rect_stroke(
-                        toast_rect,
-                        4,
+                    chamfer_panel(
+                        ui.painter(),
+                        pill_rect,
+                        CHAMFER_SM,
+                        glass_hud_fill(),
                         Stroke::new(1.0, info()),
-                        egui::StrokeKind::Inside,
+                        true,
+                        None,
+                    );
+                    ui.painter().circle_filled(
+                        pos2(pill_rect.left() + 12.0, pill_rect.center().y),
+                        2.5,
+                        info(),
                     );
                     ui.painter().galley(
                         pos2(
-                            toast_rect.left() + 12.0,
-                            toast_rect.center().y - g.size().y * 0.5,
+                            pill_rect.left() + 20.0,
+                            pill_rect.center().y - g.size().y * 0.5,
                         ),
                         g,
                         info(),
@@ -4774,40 +4901,63 @@ impl App {
             }
             CellMode::Pip => {
                 let base = self.stream_label(&s.link, i).to_uppercase();
-                let tag = format!("TELA · {base}");
+                let tag = if kind == TrackKind::Webcam {
+                    format!("CAM · {base}")
+                } else {
+                    format!("TELA · {base}")
+                };
                 let g = ui
                     .painter()
                     .layout_no_wrap(tag, FontId::new(10.0, mono()), tx());
                 let tag_rect =
                     Rect::from_min_size(rect.min + vec2(8.0, 8.0), g.size() + vec2(12.0, 6.0));
-                ui.painter().rect_filled(
+                let border = if kind == TrackKind::Webcam {
+                    info().gamma_multiply(0.7)
+                } else {
+                    line()
+                };
+                chamfer_panel(
+                    ui.painter(),
                     tag_rect,
-                    3,
-                    Color32::from_rgba_unmultiplied(0x0A, 0x0A, 0x10, 210),
-                );
-                ui.painter().rect_stroke(
-                    tag_rect,
-                    3,
-                    Stroke::new(1.0, line()),
-                    egui::StrokeKind::Inside,
+                    CHAMFER_SM,
+                    glass_hud_fill(),
+                    Stroke::new(1.0, border),
+                    false,
+                    None,
                 );
                 ui.painter().galley(tag_rect.min + vec2(6.0, 3.0), g, tx());
             }
         }
 
-        // Crisp cell border painted on top.
+        // Crisp chamfered cell border painted on top.
         if framed {
-            let stroke = if hovered || mode == CellMode::Pip {
+            let stroke = if hovered {
                 Stroke::new(1.5, acc())
+            } else if mode == CellMode::Pip {
+                Stroke::new(
+                    1.5,
+                    if kind == TrackKind::Webcam {
+                        info()
+                    } else {
+                        acc()
+                    },
+                )
             } else if kind == TrackKind::Webcam {
-                Stroke::new(1.0, live())
+                Stroke::new(1.0, info().gamma_multiply(0.8))
             } else if mode == CellMode::Grid && i == self.focus && show_ui {
                 Stroke::new(1.0, acc().gamma_multiply(0.55))
             } else {
                 Stroke::new(1.0, line())
             };
-            ui.painter()
-                .rect_stroke(rect, 6, stroke, egui::StrokeKind::Inside);
+            chamfer_panel(
+                ui.painter(),
+                rect,
+                CHAMFER_SM,
+                Color32::TRANSPARENT,
+                stroke,
+                false,
+                None,
+            );
         }
 
         // Context menu on every screen cell.
@@ -5883,6 +6033,8 @@ mod tests {
         stream.watch.test_initial_ice_failure();
         app.watches.push(stream);
         app.focus = 0;
+        app.watch_link = link.to_string();
+        assert!(!app.watch_link.is_empty());
         app.ensure_discovery(Some(link.to_string()));
         assert!(app.discovery.is_some());
         let ctx = fresh_ctx();
@@ -5946,6 +6098,10 @@ mod tests {
             rejected.contains("convite ou a versão do Instscreen"),
             "explicação humana coerente com recusa SDP: {rejected}"
         );
+        assert!(
+            !rejected.contains("Quem transmite recusou"),
+            "recusa SDP usa copy neutra, sem culpar só o transmissor: {rejected}"
+        );
         for forbidden in [
             "WebRTC P2P (ICE)",
             "A rede de vocês dois não deixou",
@@ -6007,8 +6163,12 @@ mod tests {
             false,
         );
         assert!(
-            ended.contains("A transmissão terminou antes de a conexão"),
+            ended.contains("A transmissão terminou."),
             "fim de transmissão tem explicação própria: {ended}"
+        );
+        assert!(
+            !ended.contains("antes de a conexão ficar pronta"),
+            "fim de transmissão não presume que a conexão nunca ficou pronta: {ended}"
         );
         assert!(!ended.contains("WebRTC P2P (ICE)"), "{ended}");
         assert!(ended.contains("PROTOCOLO"), "{ended}");
@@ -6978,11 +7138,16 @@ mod tests {
             app.watch_assistindo(ui);
         });
         let joined = rendered_texts(&out).join("\n");
-        assert!(joined.contains("CAM"), "{joined}");
+        assert!(joined.contains("CAM · TELA 1"), "{joined}");
         assert!(joined.contains("TROCANDO QUALIDADE…"), "{joined}");
         assert!(joined.contains("1080P30 · CAMADA ALTA"), "{joined}");
         assert!(joined.contains("TELA · TELA 1"), "PiP da tela: {joined}");
         assert!(joined.contains("VOLTAR PARA A TELA"), "{joined}");
+        assert!(joined.contains("TRANSMISSÕES · 2 ATIVAS"), "{joined}");
+        assert!(joined.contains("WEBCAMS · 360P30"), "{joined}");
+        assert!(joined.contains("ÁUDIO · TELA 1 · 100%"), "{joined}");
+        assert!(joined.contains("TELA CHEIA"), "{joined}");
+        assert!(joined.contains("SAIR"), "{joined}");
 
         click_text(
             &ctx,
@@ -7787,6 +7952,485 @@ mod tests {
         assert!(
             rendered.to_lowercase().contains("tentar de novo"),
             "3.1 still offers manual retry: {rendered}"
+        );
+    }
+
+    fn text_rects(output: &eframe::egui::FullOutput, needle: &str) -> Vec<Rect> {
+        let needle_lower = needle.to_lowercase();
+        let mut exact = Vec::new();
+        let mut partial = Vec::new();
+        for clipped in &output.shapes {
+            walk_shapes(&clipped.shape, &mut |text, rect| {
+                let lower = text.to_lowercase();
+                if lower.trim() == needle_lower {
+                    exact.push(rect);
+                } else if lower.contains(&needle_lower) {
+                    partial.push(rect);
+                }
+            });
+        }
+        if exact.is_empty() { partial } else { exact }
+    }
+
+    fn click_pos(
+        ctx: &eframe::egui::Context,
+        mut draw: impl FnMut(&mut eframe::egui::Ui),
+        pos: eframe::egui::Pos2,
+    ) {
+        run_ui(
+            ctx,
+            vec![
+                eframe::egui::Event::PointerMoved(pos),
+                eframe::egui::Event::PointerButton {
+                    pos,
+                    button: eframe::egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+            &mut draw,
+        );
+        run_ui(
+            ctx,
+            vec![eframe::egui::Event::PointerButton {
+                pos,
+                button: eframe::egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            &mut draw,
+        );
+    }
+
+    #[test]
+    fn tela09_single_live_glass_pills_reconnect_card_and_auto_hiding_dock() {
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.cfg.stream_volume = 0.8;
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-tela09#t=TokenTela09",
+            Phase::Live,
+        );
+        seed_stats(
+            &stream.watch,
+            TrackKind::Screen,
+            1920,
+            1080,
+            60.0,
+            5000,
+            Some(42),
+        );
+        app.watches.push(stream);
+        app.focus = 0;
+        app.sync_watch_volumes();
+        let ctx = fresh_ctx();
+        let out = run_ui(
+            &ctx,
+            vec![eframe::egui::Event::PointerMoved(pos2(640.0, 690.0))],
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+        );
+        let joined = rendered_texts(&out).join("\n");
+        for needle in [
+            "AO VIVO ·",
+            "1080P60 · 42 ms",
+            "SOM E QUALIDADE",
+            "TELA CHEIA",
+            "SAIR",
+            "some em 3 s",
+            "80%",
+        ] {
+            assert!(
+                joined.contains(needle),
+                "faltou {needle:?} na Tela 09:\n{joined}"
+            );
+        }
+
+        // Recuperação transitória preservando o último quadro: card discreto.
+        *app.watches[0].watch.phase.lock().unwrap() = Phase::Connecting("Reconectando…".into());
+        let out = run_ui(
+            &ctx,
+            vec![eframe::egui::Event::PointerMoved(pos2(640.0, 680.0))],
+            |ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            },
+        );
+        let joined = rendered_texts(&out).join("\n");
+        assert!(joined.contains("ESTADO: RECONECTANDO"), "{joined}");
+        assert!(joined.contains("tentando de novo sozinho"), "{joined}");
+
+        // Volta ao vivo e testa auto-hide em 3 s e reaparecimento imediato.
+        *app.watches[0].watch.phase.lock().unwrap() = Phase::Live;
+        app.last_move = Instant::now() - Duration::from_secs(4);
+        let out = run_ui(&ctx, vec![], |ui| {
+            app.watch_assistindo(ui);
+        });
+        let hidden = rendered_texts(&out).join("\n");
+        assert!(
+            !hidden.contains("SOM E QUALIDADE"),
+            "dock oculto após 3 s: {hidden}"
+        );
+        assert!(
+            !hidden.contains("some em 3 s"),
+            "indicador some junto: {hidden}"
+        );
+
+        let out = run_ui(
+            &ctx,
+            vec![eframe::egui::Event::PointerMoved(pos2(640.0, 640.0))],
+            |ui| {
+                app.watch_assistindo(ui);
+            },
+        );
+        let shown = rendered_texts(&out).join("\n");
+        assert!(
+            shown.contains("SOM E QUALIDADE"),
+            "interação reexibe o dock: {shown}"
+        );
+        assert!(shown.contains("some em 3 s"), "{shown}");
+    }
+
+    #[test]
+    fn tela08_modo_leve_toast_bottom_right_dismisses_with_ok_and_override_holds() {
+        use crate::stats::ModoLeveStep;
+        let setup = || {
+            let mut app = App::test_fixture();
+            live_room(&mut app, 2, true);
+            let budget = app.decode_budget.clone();
+            budget.enable_modo_leve_ladder();
+            let session = budget.begin_owner_session("w-teste:");
+            budget.set_focus_key(Some("w-teste:tela".to_string()));
+            let costs = hot_room_costs("w-teste:");
+            for _ in 0..3 {
+                budget.publish_at("w-teste:", session, costs.clone(), Instant::now());
+            }
+            assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
+            seed_stats(
+                &app.watches[0].watch,
+                TrackKind::Screen,
+                640,
+                360,
+                30.0,
+                2500,
+                Some(42),
+            );
+            app.watches[0]
+                .watch
+                .test_prove_layer(TrackKind::Screen, Layer::Low);
+            (app, budget)
+        };
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        };
+
+        let (mut app, budget) = setup();
+        let ctx = fresh_ctx();
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(joined.contains("MODO LEVE ATIVADO"), "{joined}");
+        assert!(joined.contains("Seu PC estava sofrendo"), "{joined}");
+        assert!(joined.contains("360p30"), "{joined}");
+        assert!(joined.contains("VOLTAR PARA 1080P60"), "{joined}");
+        assert!(joined.contains("OK"), "{joined}");
+        assert!(
+            joined.contains("SOM & QUALIDADE"),
+            "o vídeo/dock seguem ativos: {joined}"
+        );
+        let toast = find_text_rect(&out, "MODO LEVE ATIVADO").expect("toast");
+        assert!(
+            toast.center().x > 640.0,
+            "toast no canto direito: {toast:?}"
+        );
+        assert!(
+            toast.center().y > 360.0,
+            "toast no canto inferior: {toast:?}"
+        );
+        assert!(
+            toast.width() < 640.0,
+            "toast discreto não cobre o vídeo: {toast:?}"
+        );
+
+        click_text(&ctx, |ui| draw(&mut app, ui), "OK");
+        assert!(
+            !budget.manual_override_active(),
+            "OK apenas dispensa o toast"
+        );
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::FocusReduced);
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        assert!(
+            !rendered_texts(&out)
+                .iter()
+                .any(|t| t.contains("MODO LEVE ATIVADO")),
+            "OK dispensa o toast sem bloquear o vídeo"
+        );
+
+        let (mut app, budget) = setup();
+        let ctx = fresh_ctx();
+        click_text(&ctx, |ui| draw(&mut app, ui), "VOLTAR PARA 1080P60");
+        assert!(
+            budget.manual_override_active(),
+            "VOLTAR fixa a preferência 1080p60"
+        );
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        assert!(
+            !rendered_texts(&out)
+                .iter()
+                .any(|t| t.contains("MODO LEVE ATIVADO")),
+            "preferência fixa suspende o toast até sair da sala"
+        );
+    }
+
+    #[test]
+    fn tela10_focus_layout_has_header_rail_webcam_pip_and_unified_dock() {
+        let mut app = App::test_fixture();
+        live_room(&mut app, 3, true);
+        for (i, s) in app.watches.iter().enumerate() {
+            let (w, h, fps, kbps, rtt) = if i == 0 {
+                (1920, 1080, 60.0, 5000, Some(42))
+            } else {
+                (1280, 720, 30.0, 3000, Some(38))
+            };
+            seed_stats(&s.watch, TrackKind::Screen, w, h, fps, kbps, rtt);
+        }
+        app.watch_layout = super::WatchLayout::Focus;
+        app.sync_sender_focus();
+        let ctx = fresh_ctx();
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        };
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        for needle in [
+            "INSTSCREEN",
+            "SALA: VÁRIAS TRANSMISSÕES",
+            "ONLINE",
+            "CONFIGURAÇÕES",
+            "OUTRAS TELAS (2)",
+            "FOCAR",
+            "WEBCAMS · 360P30",
+            "CLIQUE NUMA MINIATURA PARA TROCAR O FOCO",
+            "AO VIVO · TELA 1",
+            "1080P60 · 42 ms",
+            "CAM · TELA 1",
+            "SOM & QUALIDADE",
+            "TRANSMITIR TAMBÉM",
+            "TELA CHEIA",
+            "SAIR",
+        ] {
+            assert!(
+                joined.contains(needle),
+                "faltou {needle:?} na Tela 10:\n{joined}"
+            );
+        }
+
+        click_text(&ctx, |ui| draw(&mut app, ui), "FOCAR");
+        assert_eq!(app.focus, 1, "clicar na miniatura troca o foco");
+        assert_eq!(app.watch_layout, super::WatchLayout::Focus);
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(joined.contains("AO VIVO · TELA 2"), "{joined}");
+        assert!(
+            joined.contains("CAM · TELA 2"),
+            "PiP da webcam do foco: {joined}"
+        );
+        click_text(&ctx, |ui| draw(&mut app, ui), "CAM · TELA 2");
+        assert_eq!(app.watches[1].focus_kind, TrackKind::Webcam);
+        assert_eq!(app.watch_layout, super::WatchLayout::Focus);
+    }
+
+    #[test]
+    fn tela12_drawer_volume_quality_decoder_and_pressure_banner() {
+        let mut app = App::test_fixture();
+        live_room(&mut app, 3, true);
+        seed_stats(
+            &app.watches[0].watch,
+            TrackKind::Screen,
+            1920,
+            1080,
+            60.0,
+            5000,
+            Some(42),
+        );
+        seed_stats(
+            &app.watches[1].watch,
+            TrackKind::Screen,
+            1280,
+            720,
+            30.0,
+            3000,
+            Some(35),
+        );
+        seed_stats(
+            &app.watches[2].watch,
+            TrackKind::Screen,
+            1280,
+            720,
+            30.0,
+            3000,
+            Some(38),
+        );
+        {
+            let mut st = app.watches[0]
+                .watch
+                .track(TrackKind::Screen)
+                .stats
+                .lock()
+                .unwrap();
+            st.decoder_backend = "VAAPI".into();
+            st.decoder_accelerated = true;
+        }
+        app.watch_layout = super::WatchLayout::Focus;
+        app.watches[1].volume = 0.6;
+        app.watches[2].muted = true;
+        app.cfg.stream_volume = 1.0;
+        app.sync_watch_volumes();
+        app.sync_sender_focus();
+        app.watches[0]
+            .watch
+            .test_prove_layer(TrackKind::Screen, Layer::High);
+        let ctx = fresh_ctx();
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        };
+        click_text(&ctx, |ui| draw(&mut app, ui), "SOM & QUALIDADE");
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        for needle in [
+            "SOM E QUALIDADE",
+            "VOLUME POR STREAMER · 3 CANAIS",
+            "EM FOCO · TOCANDO",
+            "TELA 1",
+            "100%",
+            "60%",
+            "0% · MUDO",
+            "QUALIDADE ADAPTATIVA",
+            "TELA EM FOCO",
+            "1080P60 · CAMADA ALTA",
+            "MINIATURAS",
+            "720P30",
+            "WEBCAMS",
+            "360P30",
+            "DECODIFICAÇÃO NA GPU · OK",
+        ] {
+            assert!(
+                joined.contains(needle),
+                "faltou {needle:?} na Tela 12:\n{joined}"
+            );
+        }
+        assert!(
+            !joined.contains("PC NO LIMITE"),
+            "sem pressão não mostra aviso: {joined}"
+        );
+        let title = find_text_rect(&out, "SOM E QUALIDADE").expect("título do drawer");
+        assert!(title.left() > 640.0, "drawer lateral direito: {title:?}");
+
+        // Toggle de mudo independente por streamer (2º canal).
+        let volume_glyph = crate::app::theme::gl("\u{E767}").into_owned();
+        let muted_glyph = crate::app::theme::gl("\u{E74F}").into_owned();
+        let gain = |app: &App, i: usize| {
+            f32::from_bits(
+                app.watches[i]
+                    .watch
+                    .volume
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let vol_rects: Vec<_> = text_rects(&out, &volume_glyph)
+            .into_iter()
+            .filter(|r| r.left() > 860.0 && r.left() < 1020.0)
+            .collect();
+        assert!(vol_rects.len() >= 2, "glyphs de volume no drawer");
+        click_pos(&ctx, |ui| draw(&mut app, ui), vol_rects[1].center());
+        assert!(app.watches[1].muted, "mudo do canal 2 é independente");
+        assert_eq!(gain(&app, 1), 0.0);
+        assert!(!app.watches[0].muted && app.watches[2].muted);
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let muted_rects: Vec<_> = text_rects(&out, &muted_glyph)
+            .into_iter()
+            .filter(|r| r.left() > 860.0 && r.left() < 1020.0)
+            .collect();
+        assert!(muted_rects.len() >= 2, "glyphs de mudo no drawer");
+        click_pos(&ctx, |ui| draw(&mut app, ui), muted_rects[0].center());
+        assert!(!app.watches[1].muted, "desmutar restaura só o canal 2");
+        assert!((app.watches[1].volume - 0.6).abs() < 1e-6);
+        assert!((gain(&app, 1) - 0.6).abs() < 1e-6);
+        assert!(app.watches[2].muted);
+
+        // Slider neon individual do canal 1 em ~30% sem tocar no canal 2.
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let glyph_rect = text_rects(&out, &volume_glyph)
+            .into_iter()
+            .find(|r| r.left() > 860.0 && r.left() < 1020.0)
+            .expect("glyph do canal 1 no drawer");
+        let full_w: f32 = 1280.0;
+        let drawer_w = (full_w * 0.34).clamp(super::SQ_DRAWER_MIN_W, super::SQ_DRAWER_MAX_W);
+        let drawer_left = full_w - drawer_w - super::SQ_DRAWER_MARGIN;
+        let card_left = drawer_left + super::SQ_DRAWER_PAD_X + super::SQ_STREAMER_PAD_X;
+        let card_right =
+            full_w - super::SQ_DRAWER_MARGIN - super::SQ_DRAWER_PAD_X - super::SQ_STREAMER_PAD_X;
+        let slider_left = card_left + super::SQ_MUTE_W + super::SQ_ROW_GAP;
+        let track_left = slider_left + 8.0;
+        let track_right = card_right - 8.0;
+        let target_x = track_left + 0.3 * (track_right - track_left);
+        click_pos(
+            &ctx,
+            |ui| draw(&mut app, ui),
+            pos2(target_x, glyph_rect.center().y),
+        );
+        assert!(
+            (app.watches[0].volume - 0.3).abs() < 0.06,
+            "slider do canal 1 em ~30%: {}",
+            app.watches[0].volume
+        );
+        assert!(
+            (app.watches[1].volume - 0.6).abs() < 1e-6,
+            "canal 2 intacto"
+        );
+        assert!(app.watches[2].muted, "canal 3 continua mudo");
+
+        // Estado real de decodificação em CPU.
+        {
+            let mut st = app.watches[0]
+                .watch
+                .track(TrackKind::Screen)
+                .stats
+                .lock()
+                .unwrap();
+            st.decoder_backend = "SOFTWARE".into();
+            st.decoder_accelerated = false;
+        }
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(
+            joined.contains("DECODIFICAÇÃO EM CPU · SOFTWARE"),
+            "{joined}"
+        );
+
+        // Sob pressão: banner chanfrado no drawer.
+        use crate::stats::ModoLeveStep;
+        let budget = app.decode_budget.clone();
+        budget.enable_modo_leve_ladder();
+        let session = budget.begin_owner_session("w-teste:");
+        budget.set_focus_key(Some("w-teste:tela".to_string()));
+        let costs = hot_room_costs("w-teste:");
+        budget.publish_at("w-teste:", session, costs, Instant::now());
+        assert_eq!(budget.modo_leve_step(), ModoLeveStep::Thumbnails360);
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(
+            joined.contains(
+                "PC NO LIMITE — MINIATURAS EM QUALIDADE MENOR PARA MANTER O FOCO EM 1080P60"
+            ),
+            "{joined}"
         );
     }
 }
