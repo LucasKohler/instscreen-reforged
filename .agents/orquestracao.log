@@ -191,3 +191,12 @@
 2026-12-21 | 1.2 (correcao R1) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_bee3482c5e55 | antigravity
 2026-12-21 | 1.3 (correcao R1) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_55525c21f6b2 | antigravity
 2026-12-21 | 1.1 (correcao R1) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_a40e00098bd4 | antigravity
+2026-12-21 | revisão watch R2: 3 achados, 0 corrigidos, 2 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_54077737c2ba | antigravity
+2026-12-21 | revisão settings R2: 1 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_f726135a962a | antigravity
+2026-12-21 | revisão webcam+session R2: 6 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_378322d639a8 | antigravity
+2026-12-21 | pr30-r2-fix-a | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_df740c356d20 | antigravity
+2026-12-21 | 2.2 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_924ee80a4a0e | antigravity
+2026-12-21 | revisão watch-2.2 R1: 7 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_da89723e1a95 | antigravity
+2026-12-21 | pr30-r2-fix-b | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_9ec8a7ff201a | antigravity
+2026-12-21 | pr30-ci-linux-deref | assumida | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | correção pequena | 1 | - | antigravity
+2026-12-21 | 2.2-r1-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_f6b22d4df534 | antigravity
