@@ -693,6 +693,18 @@ fn paint_edge_vignette(painter: &egui::Painter, rect: Rect) {
 
 const PLAYER_HEADER_H: f32 = 44.0;
 
+fn track_dock_control(
+    response: egui::Response,
+    ids: &mut Vec<egui::Id>,
+    focused: &mut Option<egui::Id>,
+) -> egui::Response {
+    ids.push(response.id);
+    if response.has_focus() {
+        *focused = Some(response.id);
+    }
+    response
+}
+
 /// Compact shared header for multiple transmissions (Telas 10/11).
 fn watch_player_header(ui: &mut egui::Ui, area: Rect) -> bool {
     let rect = Rect::from_min_size(area.min, vec2(area.width(), PLAYER_HEADER_H));
@@ -2020,6 +2032,7 @@ impl App {
         }
         let name = self.viewer_display_name();
         self.persist_config();
+        let before = self.watches.len();
         let c = ctx.clone();
         let initial_vol = self.effective_stream_vol(1.0, false);
         match Watch::start_with_budget(
@@ -2047,6 +2060,7 @@ impl App {
                     focus_kind: TrackKind::Screen,
                     prev_kind: TrackKind::Screen,
                 });
+                self.adopt_default_watch_layout(before);
                 self.ensure_discovery(room_link);
                 self.set_focus(self.watches.len() - 1);
                 self.adding = false;
@@ -2107,6 +2121,14 @@ impl App {
         self.discovery_link = Some(link);
     }
 
+    /// Multi-origin rooms open in the 9+3 Focus layout (focused stage,
+    /// right rail and webcam PiP) as soon as a second origin enters.
+    fn adopt_default_watch_layout(&mut self, previous_count: usize) {
+        if previous_count < 2 && self.watches.len() >= 2 {
+            self.watch_layout = WatchLayout::Focus;
+        }
+    }
+
     /// Opens one watch per newly-live discovered origin (2.2),
     /// grouped by transmitter: the owner once (even across epochs)
     /// and each joiner identity once, deduplicated across brokers
@@ -2124,6 +2146,7 @@ impl App {
         let Some(room_link) = self.discovery_link.clone() else {
             return;
         };
+        let before = self.watches.len();
         let mut added_at: Vec<usize> = Vec::new();
         for origin in live {
             let already = self.watches.iter().any(|s| {
@@ -2176,6 +2199,7 @@ impl App {
                 Err(e) => self.error = Some(format!("{e:#}")),
             }
         }
+        self.adopt_default_watch_layout(before);
         for idx in added_at {
             if idx == self.focus {
                 self.sync_sender_focus();
@@ -3285,6 +3309,30 @@ impl App {
         );
     }
 
+    fn player_dock_extra_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        dock_ids: &mut Vec<egui::Id>,
+        dock_focused: &mut Option<egui::Id>,
+    ) {
+        let add = track_dock_control(ghost(ui, "MAIS UMA TELA", 30.0), dock_ids, dock_focused)
+            .on_hover_text("Abrir outra tela para assistir");
+        if add.clicked() {
+            self.open_add_watch();
+        }
+        let mini = track_dock_control(ghost(ui, "MINI JANELA", 30.0), dock_ids, dock_focused)
+            .on_hover_text("Alternar mini janela (PiP)");
+        if mini.clicked() {
+            let turn_on = !self.pip;
+            self.set_pip(ui.ctx(), turn_on);
+        }
+        let stats = track_dock_control(ghost(ui, "ESTATÍSTICAS", 30.0), dock_ids, dock_focused)
+            .on_hover_text("Mostrar ou ocultar estatísticas");
+        if stats.clicked() {
+            self.show_stats = !self.show_stats;
+        }
+    }
+
     /// Full-bleed video (single screen) or simultaneous multi-screen view (Grid / Focus),
     /// with per-screen audio/close controls and an auto-hiding transport bar.
     pub(super) fn player(&mut self, ui: &mut egui::Ui) {
@@ -3353,8 +3401,8 @@ impl App {
         } else {
             full
         };
-        if multi {
-            let _ = watch_player_header(ui, full);
+        if multi && watch_player_header(ui, full) {
+            self.open_settings(self.settings_tab);
         }
         let room_full = self.room_transmitter_count() >= crate::relay::MAX_TRANSMITTER_SLOTS;
         #[allow(deprecated)]
@@ -3364,16 +3412,38 @@ impl App {
             .data(|d| d.get_temp::<bool>(panel_id).unwrap_or(false));
         let mut transmit_also = false;
 
-        let (moved, f11, esc) = ui.input(|i| {
+        let (moved, keyboard_activity, f11, esc) = ui.input(|i| {
             (
                 i.pointer.delta() != Vec2::ZERO
                     || i.pointer.any_pressed()
                     || i.smooth_scroll_delta != Vec2::ZERO,
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Key { pressed: true, .. })),
                 i.key_pressed(egui::Key::F11),
                 i.key_pressed(egui::Key::Escape),
             )
         });
-        if moved || self.adding {
+        #[allow(deprecated)]
+        let dock_ids_id = egui::Id::new("watch-dock-control-ids");
+        #[allow(deprecated)]
+        let dock_focus_id = egui::Id::new("watch-dock-focused");
+        let focused_dock_now = ui.ctx().memory(|m| m.focused()).filter(|id| {
+            ui.ctx().data(|d| {
+                d.get_temp::<Vec<egui::Id>>(dock_ids_id)
+                    .is_some_and(|ids| ids.contains(id))
+            })
+        });
+        let prev_dock_focus = ui.ctx().data(|d| {
+            d.get_temp::<Option<egui::Id>>(dock_focus_id)
+                .unwrap_or(None)
+        });
+        if focused_dock_now != prev_dock_focus {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(dock_focus_id, focused_dock_now));
+        }
+        let dock_focus_entered = focused_dock_now.is_some() && focused_dock_now != prev_dock_focus;
+        if moved || keyboard_activity || dock_focus_entered || self.adding {
             self.last_move = Instant::now();
         }
         let idle = self.last_move.elapsed();
@@ -3776,12 +3846,14 @@ impl App {
         // Bottom: floating glass dock.
         let mut leave_all = false;
         let mut leave_one = false;
+        let mut dock_ids: Vec<egui::Id> = Vec::new();
+        let mut dock_focused: Option<egui::Id> = None;
         if show_ui {
             let dock_h = 58.0;
             let dock_w = if count >= 2 {
-                (full.width() * 0.62).clamp(460.0, 860.0)
+                (full.width() - 40.0).clamp(460.0, 1200.0)
             } else {
-                (full.width() - 48.0).clamp(340.0, 820.0)
+                (full.width() - 40.0).clamp(340.0, 1200.0)
             };
             let dock_rect = Rect::from_min_size(
                 pos2(
@@ -3823,13 +3895,20 @@ impl App {
             if count == 1 {
                 let glyph = if all_muted { "\u{E74F}" } else { "\u{E767}" };
                 let glyph_color = if all_muted { live_tx() } else { tx() };
-                let mute_resp = b
-                    .add(
+                let mute_resp = track_dock_control(
+                    b.add(
                         egui::Button::new(icon(glyph, 16.0, glyph_color))
                             .frame(false)
                             .min_size(vec2(24.0, 28.0)),
                     )
-                    .on_hover_text(if all_muted { "Ativar som" } else { "Mutar" });
+                    .on_hover_text(if all_muted {
+                        "Ativar som"
+                    } else {
+                        "Mutar"
+                    }),
+                    &mut dock_ids,
+                    &mut dock_focused,
+                );
                 if mute_resp.clicked() {
                     if all_muted {
                         if self.cfg.stream_volume == 0.0 {
@@ -3847,13 +3926,16 @@ impl App {
             }
             if count == 1 {
                 let mut vol = self.cfg.stream_volume * 100.0;
-                let slider_resp = b
-                    .allocate_ui_with_layout(
+                let slider_resp = track_dock_control(
+                    b.allocate_ui_with_layout(
                         vec2(160.0, 28.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| neon_slider(ui, &mut vol, 0.0..=100.0, acc(), true),
                     )
-                    .inner;
+                    .inner,
+                    &mut dock_ids,
+                    &mut dock_focused,
+                );
                 if slider_resp.changed() {
                     self.cfg.stream_volume = vol / 100.0;
                     self.sync_watch_volumes();
@@ -3863,9 +3945,13 @@ impl App {
                 }
                 let _ = slider_resp.on_hover_text("Volume da transmissão");
                 b.label(muted(format!("{focus_pct}%"), 11.0).color(acc()));
-                if ghost(&mut b, "SOM E QUALIDADE", 34.0)
-                    .on_hover_text("Abrir som e qualidade")
-                    .clicked()
+                if track_dock_control(
+                    ghost(&mut b, "SOM E QUALIDADE", 34.0),
+                    &mut dock_ids,
+                    &mut dock_focused,
+                )
+                .on_hover_text("Abrir som e qualidade")
+                .clicked()
                 {
                     sound_quality_open = !sound_quality_open;
                 }
@@ -3874,9 +3960,13 @@ impl App {
                 } else {
                     "\u{E740}  TELA CHEIA"
                 };
-                if ghost(&mut b, fs_text, 34.0)
-                    .on_hover_text("Tela cheia (F11)")
-                    .clicked()
+                if track_dock_control(
+                    ghost(&mut b, fs_text, 34.0),
+                    &mut dock_ids,
+                    &mut dock_focused,
+                )
+                .on_hover_text("Tela cheia (F11)")
+                .clicked()
                 {
                     if self.pip {
                         self.set_pip(b.ctx(), false);
@@ -3885,58 +3975,27 @@ impl App {
                     b.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                 }
-                if danger(&mut b, "SAIR", 34.0)
-                    .on_hover_text("Parar de assistir")
-                    .clicked()
+                if track_dock_control(
+                    danger(&mut b, "SAIR", 34.0),
+                    &mut dock_ids,
+                    &mut dock_focused,
+                )
+                .on_hover_text("Parar de assistir")
+                .clicked()
                 {
                     leave_one = true;
                 }
+                self.player_dock_extra_controls(&mut b, &mut dock_ids, &mut dock_focused);
                 b.label(muted("some em 3 s", 10.0));
             } else if focus_webcam {
                 b.label(muted(format!("ÁUDIO · {focus_label} · {focus_pct}%"), 11.5).color(tx()));
-                let fs_text = if self.fullscreen {
-                    "\u{E73F}  SAIR DA TELA CHEIA"
-                } else {
-                    "\u{E740}  TELA CHEIA"
-                };
-                if ghost(&mut b, fs_text, 34.0)
-                    .on_hover_text("Tela cheia (F11)")
-                    .clicked()
-                {
-                    if self.pip {
-                        self.set_pip(b.ctx(), false);
-                    }
-                    self.fullscreen = !self.fullscreen;
-                    b.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-                }
-                if danger(&mut b, "SAIR", 34.0)
-                    .on_hover_text("Parar de assistir todas as telas")
-                    .clicked()
-                {
-                    leave_all = true;
-                }
-            } else {
-                let mut vol = self.cfg.stream_volume * 100.0;
-                let slider_resp = b
-                    .allocate_ui_with_layout(
-                        vec2(150.0, 28.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| neon_slider(ui, &mut vol, 0.0..=100.0, acc(), true),
-                    )
-                    .inner;
-                if slider_resp.changed() {
-                    self.cfg.stream_volume = vol / 100.0;
-                    self.sync_watch_volumes();
-                }
-                if slider_resp.drag_stopped() {
-                    self.persist_config();
-                }
-                let _ = slider_resp.on_hover_text("Volume geral das telas");
-                b.label(muted(format!("{focus_pct}%"), 11.0).color(acc()));
-                if ghost(&mut b, "SOM & QUALIDADE", 34.0)
-                    .on_hover_text("Abrir som e qualidade")
-                    .clicked()
+                if track_dock_control(
+                    ghost(&mut b, "SOM & QUALIDADE", 34.0),
+                    &mut dock_ids,
+                    &mut dock_focused,
+                )
+                .on_hover_text("Abrir som e qualidade")
+                .clicked()
                 {
                     sound_quality_open = !sound_quality_open;
                 }
@@ -3945,10 +4004,13 @@ impl App {
                 } else {
                     "Abrir a escolha de tela para transmitir também"
                 };
-                let btn = b
-                    .add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 34.0))
-                    .inner
-                    .on_hover_text(tip);
+                let btn = track_dock_control(
+                    b.add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 34.0))
+                        .inner,
+                    &mut dock_ids,
+                    &mut dock_focused,
+                )
+                .on_hover_text(tip);
                 if btn.clicked() && !room_full {
                     transmit_also = true;
                 }
@@ -3960,9 +4022,13 @@ impl App {
                 } else {
                     "\u{E740}  TELA CHEIA"
                 };
-                if ghost(&mut b, fs_text, 34.0)
-                    .on_hover_text("Tela cheia (F11)")
-                    .clicked()
+                if track_dock_control(
+                    ghost(&mut b, fs_text, 34.0),
+                    &mut dock_ids,
+                    &mut dock_focused,
+                )
+                .on_hover_text("Tela cheia (F11)")
+                .clicked()
                 {
                     if self.pip {
                         self.set_pip(b.ctx(), false);
@@ -3971,15 +4037,106 @@ impl App {
                     b.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                 }
-                if danger(&mut b, "SAIR", 34.0)
-                    .on_hover_text("Parar de assistir todas as telas")
-                    .clicked()
+                if track_dock_control(
+                    danger(&mut b, "SAIR", 34.0),
+                    &mut dock_ids,
+                    &mut dock_focused,
+                )
+                .on_hover_text("Parar de assistir todas as telas")
+                .clicked()
                 {
                     leave_all = true;
                 }
+                self.player_dock_extra_controls(&mut b, &mut dock_ids, &mut dock_focused);
+            } else {
+                let mut vol = self.cfg.stream_volume * 100.0;
+                let slider_resp = track_dock_control(
+                    b.allocate_ui_with_layout(
+                        vec2(150.0, 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| neon_slider(ui, &mut vol, 0.0..=100.0, acc(), true),
+                    )
+                    .inner,
+                    &mut dock_ids,
+                    &mut dock_focused,
+                );
+                if slider_resp.changed() {
+                    self.cfg.stream_volume = vol / 100.0;
+                    self.sync_watch_volumes();
+                }
+                if slider_resp.drag_stopped() {
+                    self.persist_config();
+                }
+                let _ = slider_resp.on_hover_text("Volume geral das telas");
+                b.label(muted(format!("{focus_pct}%"), 11.0).color(acc()));
+                if track_dock_control(
+                    ghost(&mut b, "SOM & QUALIDADE", 34.0),
+                    &mut dock_ids,
+                    &mut dock_focused,
+                )
+                .on_hover_text("Abrir som e qualidade")
+                .clicked()
+                {
+                    sound_quality_open = !sound_quality_open;
+                }
+                let tip = if room_full {
+                    "Sala cheia: 4 pessoas já estão transmitindo"
+                } else {
+                    "Abrir a escolha de tela para transmitir também"
+                };
+                let btn = track_dock_control(
+                    b.add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 34.0))
+                        .inner,
+                    &mut dock_ids,
+                    &mut dock_focused,
+                )
+                .on_hover_text(tip);
+                if btn.clicked() && !room_full {
+                    transmit_also = true;
+                }
+                if room_full {
+                    b.label(muted("SALA CHEIA", 10.0).color(warn()));
+                }
+                let fs_text = if self.fullscreen {
+                    "\u{E73F}  SAIR DA TELA CHEIA"
+                } else {
+                    "\u{E740}  TELA CHEIA"
+                };
+                if track_dock_control(
+                    ghost(&mut b, fs_text, 34.0),
+                    &mut dock_ids,
+                    &mut dock_focused,
+                )
+                .on_hover_text("Tela cheia (F11)")
+                .clicked()
+                {
+                    if self.pip {
+                        self.set_pip(b.ctx(), false);
+                    }
+                    self.fullscreen = !self.fullscreen;
+                    b.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                }
+                if track_dock_control(
+                    danger(&mut b, "SAIR", 34.0),
+                    &mut dock_ids,
+                    &mut dock_focused,
+                )
+                .on_hover_text("Parar de assistir todas as telas")
+                .clicked()
+                {
+                    leave_all = true;
+                }
+                self.player_dock_extra_controls(&mut b, &mut dock_ids, &mut dock_focused);
             }
         }
 
+        if show_ui {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(dock_ids_id, dock_ids);
+                d.insert_temp(dock_focus_id, dock_focused);
+            });
+        }
         if sound_quality_open {
             let mut close = false;
             self.sound_quality_panel(ui, full, &mut actions, &mut close);
@@ -6907,6 +7064,7 @@ mod tests {
     fn live_room(app: &mut App, n: usize, webcam: bool) {
         app.cfg.brokers.clear();
         app.nav = Intencao::Assistir;
+        let before = app.watches.len();
         for i in 0..n {
             let s = inert_stream(
                 app,
@@ -6919,6 +7077,7 @@ mod tests {
             }
             app.watches.push(s);
         }
+        app.adopt_default_watch_layout(before);
         app.focus = 0;
         app.sync_sender_focus();
     }
@@ -8190,6 +8349,11 @@ mod tests {
     fn tela10_focus_layout_has_header_rail_webcam_pip_and_unified_dock() {
         let mut app = App::test_fixture();
         live_room(&mut app, 3, true);
+        assert_eq!(
+            app.watch_layout,
+            super::WatchLayout::Focus,
+            "sala com várias origens abre no 9+3 por padrão, sem forçar o layout"
+        );
         for (i, s) in app.watches.iter().enumerate() {
             let (w, h, fps, kbps, rtt) = if i == 0 {
                 (1920, 1080, 60.0, 5000, Some(42))
@@ -8198,7 +8362,6 @@ mod tests {
             };
             seed_stats(&s.watch, TrackKind::Screen, w, h, fps, kbps, rtt);
         }
-        app.watch_layout = super::WatchLayout::Focus;
         app.sync_sender_focus();
         let ctx = fresh_ctx();
         let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
@@ -8223,6 +8386,9 @@ mod tests {
             "TRANSMITIR TAMBÉM",
             "TELA CHEIA",
             "SAIR",
+            "MAIS UMA TELA",
+            "MINI JANELA",
+            "ESTATÍSTICAS",
         ] {
             assert!(
                 joined.contains(needle),
@@ -8286,7 +8452,7 @@ mod tests {
             st.decoder_backend = "VAAPI".into();
             st.decoder_accelerated = true;
         }
-        app.watch_layout = super::WatchLayout::Focus;
+        assert_eq!(app.watch_layout, super::WatchLayout::Focus);
         app.watches[1].volume = 0.6;
         app.watches[2].muted = true;
         app.cfg.stream_volume = 1.0;
@@ -8431,6 +8597,310 @@ mod tests {
                 "PC NO LIMITE — MINIATURAS EM QUALIDADE MENOR PARA MANTER O FOCO EM 1080P60"
             ),
             "{joined}"
+        );
+    }
+
+    #[test]
+    fn player_dock_keeps_more_screen_mini_window_and_stats_controls() {
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-dock-acoes#t=TokenDockAcoes123",
+            Phase::Live,
+        );
+        seed_stats(
+            &stream.watch,
+            TrackKind::Screen,
+            1920,
+            1080,
+            60.0,
+            5000,
+            Some(42),
+        );
+        app.watches.push(stream);
+        app.focus = 0;
+        app.sync_watch_volumes();
+        let ctx = fresh_ctx();
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        };
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        for needle in [
+            "MAIS UMA TELA",
+            "MINI JANELA",
+            "ESTATÍSTICAS",
+            "SOM E QUALIDADE",
+            "TELA CHEIA",
+            "SAIR",
+        ] {
+            assert!(joined.contains(needle), "faltou {needle:?}:\n{joined}");
+        }
+
+        click_text(&ctx, |ui| draw(&mut app, ui), "MINI JANELA");
+        assert!(app.pip, "MINI JANELA liga o PiP");
+        click_text(&ctx, |ui| draw(&mut app, ui), "MINI JANELA");
+        assert!(!app.pip, "MINI JANELA desliga o PiP");
+
+        click_text(&ctx, |ui| draw(&mut app, ui), "ESTATÍSTICAS");
+        assert!(app.show_stats, "ESTATÍSTICAS liga o painel de métricas");
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(
+            joined.contains("1920×1080"),
+            "estatísticas visíveis:\n{joined}"
+        );
+
+        click_text(&ctx, |ui| draw(&mut app, ui), "MAIS UMA TELA");
+        assert!(app.adding, "MAIS UMA TELA abre o diálogo de adicionar");
+        assert!(app.adding_focus);
+    }
+
+    #[test]
+    fn second_origin_live_in_room_opens_focus_layout_without_manual_switch() {
+        use crate::relay::simulated_broker::SimulatedBroker;
+        use crate::relay::{
+            PRESENCE_TTL_SECS, PresenceKind, PresenceNotice, new_presence_instance,
+        };
+        const LINK: &str = "instscreen://sala/sala-foco-padrao#t=TokenFocoPadrao123";
+        let broker = SimulatedBroker::start();
+        let mut app = App::test_fixture();
+        app.cfg.brokers = vec![broker.url()];
+        app.nav = Intencao::Assistir;
+        app.watch_link = LINK.to_string();
+        app.ensure_discovery(Some(LINK.to_string()));
+        let now = crate::platform::clock::now_secs();
+        let owner = PresenceNotice {
+            instance: new_presence_instance(),
+            connection: 1,
+            revision: 1,
+            kind: PresenceKind::Live,
+            expires_at: now + PRESENCE_TTL_SECS,
+        };
+        app.discovery
+            .as_ref()
+            .expect("discovery")
+            .registry
+            .lock()
+            .unwrap()
+            .note(true, &owner, now);
+        let ctx = fresh_ctx();
+        let _ = run_ui(&ctx, vec![], |ui| app.watch_aguardando(ui));
+        assert_eq!(app.watches.len(), 1);
+        assert_eq!(app.watch_layout, super::WatchLayout::Grid);
+
+        let joiner = PresenceNotice {
+            instance: new_presence_instance(),
+            connection: 1,
+            revision: 1,
+            kind: PresenceKind::Live,
+            expires_at: now + PRESENCE_TTL_SECS,
+        };
+        app.discovery
+            .as_ref()
+            .expect("discovery")
+            .registry
+            .lock()
+            .unwrap()
+            .note(false, &joiner, now);
+        let out = run_ui(&ctx, vec![], |ui| app.watch_conectando(ui));
+        assert_eq!(app.watches.len(), 2, "segunda origem Live abre o 2º watch");
+        assert_eq!(
+            app.watch_layout,
+            super::WatchLayout::Focus,
+            "2ª origem na sala abre em 9+3 por padrão"
+        );
+        let joined = rendered_texts(&out).join("\n");
+        assert!(joined.contains("SALA: VÁRIAS TRANSMISSÕES"), "{joined}");
+        assert!(joined.contains("OUTRAS TELAS (1)"), "{joined}");
+        assert!(
+            joined.contains("CLIQUE NUMA MINIATURA PARA TROCAR O FOCO"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn enlarged_webcam_dock_keeps_sound_quality_and_transmit_also() {
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        for s in &app.watches {
+            seed_stats(
+                &s.watch,
+                TrackKind::Screen,
+                1920,
+                1080,
+                60.0,
+                5000,
+                Some(42),
+            );
+            seed_stats(
+                &s.watch,
+                TrackKind::Webcam,
+                1920,
+                1080,
+                30.0,
+                2500,
+                Some(40),
+            );
+        }
+        app.focus = 0;
+        app.watches[0].focus_kind = TrackKind::Webcam;
+        app.watches[0].prev_kind = TrackKind::Screen;
+        app.sync_sender_focus();
+        assert_eq!(app.watch_layout, super::WatchLayout::Focus);
+        let ctx = fresh_ctx();
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        };
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(joined.contains("ÁUDIO · TELA 1 · 100%"), "{joined}");
+        for needle in [
+            "SOM & QUALIDADE",
+            "TRANSMITIR TAMBÉM",
+            "TELA CHEIA",
+            "SAIR",
+            "MAIS UMA TELA",
+            "MINI JANELA",
+            "ESTATÍSTICAS",
+        ] {
+            assert!(
+                joined.contains(needle),
+                "dock da webcam ampliada perdeu {needle:?}:\n{joined}"
+            );
+        }
+
+        click_text(&ctx, |ui| draw(&mut app, ui), "TRANSMITIR TAMBÉM");
+        assert_eq!(app.nav, Intencao::Escolher);
+        app.nav = Intencao::Assistir;
+        click_text(&ctx, |ui| draw(&mut app, ui), "SOM & QUALIDADE");
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        let joined = rendered_texts(&out).join("\n");
+        assert!(
+            joined.contains("VOLUME POR STREAMER"),
+            "drawer abre com webcam ampliada:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn keyboard_activity_and_dock_focus_rearm_overlay_auto_hide() {
+        let mut app = App::test_fixture();
+        app.cfg.brokers.clear();
+        app.nav = Intencao::Assistir;
+        let stream = inert_stream(
+            &mut app,
+            "instscreen://sala/sala-teclado#t=TokenTeclado123",
+            Phase::Live,
+        );
+        app.watches.push(stream);
+        app.focus = 0;
+        app.sync_watch_volumes();
+        let ctx = fresh_ctx();
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.watch_assistindo(ui);
+        };
+        let _ = run_ui(&ctx, vec![], |ui| {
+            app.last_move = Instant::now();
+            draw(&mut app, ui);
+        });
+        #[allow(deprecated)]
+        let dock_ids_id = eframe::egui::Id::new("watch-dock-control-ids");
+        let dock_ids = ctx
+            .data(|d| d.get_temp::<Vec<eframe::egui::Id>>(dock_ids_id))
+            .expect("ids dos controles do dock");
+        assert!(dock_ids.len() >= 2);
+
+        // Foco de teclado em um controle do dock rearma mesmo sem evento novo.
+        app.last_move = Instant::now() - Duration::from_secs(4);
+        let stale_focus = app.last_move;
+        ctx.memory_mut(|m| m.request_focus(dock_ids[1]));
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        assert!(
+            app.last_move > stale_focus,
+            "foco de teclado no dock rearma o auto-hide"
+        );
+        assert!(
+            rendered_texts(&out)
+                .iter()
+                .any(|t| t.to_lowercase().contains("tela cheia")),
+            "dock visível com foco de teclado"
+        );
+
+        // Tab rearma o temporizador e reexibe o dock.
+        app.last_move = Instant::now() - Duration::from_secs(4);
+        let stale_tab = app.last_move;
+        let out = run_ui(
+            &ctx,
+            vec![eframe::egui::Event::Key {
+                key: eframe::egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: eframe::egui::Modifiers::NONE,
+            }],
+            |ui| draw(&mut app, ui),
+        );
+        assert!(app.last_move > stale_tab, "Tab rearma o auto-hide");
+        assert!(
+            rendered_texts(&out)
+                .iter()
+                .any(|t| t.to_lowercase().contains("tela cheia")),
+            "dock reaparece com Tab"
+        );
+
+        // Setas também contam como atividade de teclado.
+        app.last_move = Instant::now() - Duration::from_secs(4);
+        let stale_arrow = app.last_move;
+        let out = run_ui(
+            &ctx,
+            vec![eframe::egui::Event::Key {
+                key: eframe::egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: eframe::egui::Modifiers::NONE,
+            }],
+            |ui| draw(&mut app, ui),
+        );
+        assert!(app.last_move > stale_arrow, "seta rearma o auto-hide");
+        assert!(
+            rendered_texts(&out)
+                .iter()
+                .any(|t| t.to_lowercase().contains("tela cheia")),
+            "dock reaparece com seta"
+        );
+    }
+
+    #[test]
+    fn player_header_settings_click_opens_config_without_ending_session() {
+        let mut app = App::test_fixture();
+        live_room(&mut app, 2, true);
+        let ctx = fresh_ctx();
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        };
+        click_text(&ctx, |ui| draw(&mut app, ui), "CONFIGURAÇÕES");
+        assert_eq!(app.nav, Intencao::Config);
+        assert_eq!(app.tela(), Tela::Config);
+        assert_eq!(
+            app.watches.len(),
+            2,
+            "abrir Configurações não encerra a sala"
+        );
+        app.voltar();
+        assert_eq!(app.nav, Intencao::Assistir);
+        assert_eq!(app.watches.len(), 2);
+        let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
+        assert!(
+            rendered_texts(&out)
+                .iter()
+                .any(|t| t.contains("SALA: VÁRIAS TRANSMISSÕES")),
+            "voltar de Configurações retoma o player da sala"
         );
     }
 }
