@@ -173,3 +173,4 @@
 2026-12-21 | fix-audio-2-medios-r4 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_4cebc24f2b96 | agy (gemini-4-neon, medium)
 2026-12-21 | revisao-codex-f7eccc6-5ad1a92 | revisão | ok (CI #50721881075) | - | 1 | codex ctx_947b98820fa7 | agy (gemini-4-neon, medium)
 2026-12-21 | fix-audio-restoring-from-silent-r5 | assumida | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | correção pequena | 1 | - | agy (gemini-4-neon, medium)
+2026-12-21 | revisao-codex-5ad1a92-06a5405 | revisão | ok (CI #50722764622) | - | 1 | codex ctx_e5b192c8e8b1 | agy (gemini-4-neon, medium)

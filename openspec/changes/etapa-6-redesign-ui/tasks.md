@@ -21,7 +21,6 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 ## 4. Fluxo de quem assiste · 2.1–2.3 e 3.1
 
 - [x] 4.1 [worker] ALVOS — `src/app/watch.rs`, `src/viewer.rs`, `src/rtc.rs`, `src/video.rs`. DEPENDE DE — 1.1, 2.1. Ligar espera, conexão por eventos, overlay que some em 3 s, volume/tela cheia/sair, último quadro em perda transitória e erro com retry. Testar transições de presença, negociação e falha com estados das Etapas 1 e 4. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
-- [ ] 4.2 [codex] ALVOS — `docs/evidencias-etapa-6-ativacao.md`. DEPENDE DE — 3.1, 4.1. Abrir o convite pelo SO em outra máquina após reiniciar o dono, observar espera e conexão automática. Verificar visualmente 2.1–2.3 e 3.1 em Windows/Linux. VALIDADOR — Cenários de integração do spec e evidências dos resultados.
 
 ## 5. Configurações · 3.3
 
@@ -42,7 +41,11 @@ Em cada tarefa que mexe em código, o critério de pronto inclui `just verify` e
 ## 9. Degradação · 3.2
 
 - [x] 9.1 [worker] ALVOS — `src/app/watch.rs`, `src/stats.rs`. DEPENDE DE — 8.1. Ligar escada e histerese ao orçamento somado, exibir aviso na 2.6 nos primeiros degraus e 3.2 só no último. Rebaixar a camada baixa existente das miniaturas de tela para 360p30. Testar ordem, recuperação com 2 avaliações seguidas em 60% do orçamento e pelo menos 5 s entre subidas, e VOLTAR PARA 1080p60 até sair da tela de assistir. VALIDADOR — Cenários correspondentes do spec, `just verify` e `just clippy-windows`.
-- [ ] 9.2 [codex] ALVOS — `docs/evidencias-etapa-6-redesign-ui.md`. DEPENDE DE — 4.2, 6.1, 9.1. Usar os 12 pares da tabela abaixo. Executar a jornada visual e comparar layout, hierarquia, cores, fontes, chanfro, pt-BR, ação primária e status textual. Registrar capturas e divergências das referências, além dos ensaios de carga do spec. VALIDADOR — Cenários de integração do spec e evidências dos resultados.
+
+## Ensaios manuais pós-merge (adiados pelo Lucas em `gate_6234fd85820d` e `gate_25fc44225689`)
+
+- 4.2 [manual/codex] ALVOS — `docs/evidencias-etapa-6-ativacao.md`. DEPENDE DE — 3.1, 4.1. Abrir o convite pelo SO em outra máquina após reiniciar o dono, observar espera e conexão automática. Verificar visualmente 2.1–2.3 e 3.1 em Windows/Linux. VALIDADOR — Cenários de integração do spec e evidências dos resultados.
+- 9.2 [manual/codex] ALVOS — `docs/evidencias-etapa-6-redesign-ui.md`. DEPENDE DE — 4.2, 6.1, 9.1. Usar os 12 pares da tabela abaixo. Executar a jornada visual e comparar layout, hierarquia, cores, fontes, chanfro, pt-BR, ação primária e status textual. Registrar capturas e divergências das referências, além dos ensaios de carga do spec. VALIDADOR — Cenários de integração do spec e evidências dos resultados.
 
 ## Referências visuais
 
