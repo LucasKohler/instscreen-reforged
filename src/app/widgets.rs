@@ -233,6 +233,7 @@ pub(super) fn paint_ambient_pool(
         return;
     }
     let center = rect.min + vec2(rect.width() * center_norm.x, rect.height() * center_norm.y);
+    let painter = painter.with_clip_rect(rect);
     let shapes: Vec<Shape> = ambient_pool_layers(intensity)
         .into_iter()
         .map(|(frac, alpha)| Shape::circle_filled(center, extent * frac, with_alpha(color, alpha)))
@@ -284,24 +285,29 @@ pub(super) fn paint_hud_brackets(
     }
 }
 
-fn card_specular_shape(rect: Rect) -> Option<Shape> {
-    if rect.width() <= 0.0 {
+fn card_specular_shape(rect: Rect, cut: f32) -> Option<Shape> {
+    let start = rect.left() + cut.max(0.0);
+    if rect.width() <= 0.0 || start >= rect.right() {
         return None;
     }
     Some(Shape::line_segment(
         [
-            pos2(rect.left(), rect.top() + 0.5),
+            pos2(start, rect.top() + 0.5),
             pos2(rect.right(), rect.top() + 0.5),
         ],
         Stroke::new(1.0, specular_color()),
     ))
 }
 
-/// Top 1 px specular highlight in rgba(255, 255, 255, 0.06).
-pub(super) fn paint_card_specular(painter: &egui::Painter, rect: Rect) {
-    if let Some(shape) = card_specular_shape(rect) {
+fn paint_card_specular_with_cut(painter: &egui::Painter, rect: Rect, cut: f32) {
+    if let Some(shape) = card_specular_shape(rect, cut) {
         painter.add(shape);
     }
+}
+
+/// Top 1 px specular highlight in rgba(255, 255, 255, 0.06).
+pub(super) fn paint_card_specular(painter: &egui::Painter, rect: Rect) {
+    paint_card_specular_with_cut(painter, rect, 0.0);
 }
 
 /// Optional HUD corner brackets drawn by [`chamfer_panel`].
@@ -327,7 +333,11 @@ pub(super) fn chamfer_panel(
         painter.add(Shape::Vec(shapes));
     }
     if specular {
-        paint_card_specular(painter, rect);
+        if cut > 0.0 {
+            paint_card_specular_with_cut(painter, rect, cut);
+        } else {
+            paint_card_specular(painter, rect);
+        }
     }
     if let Some(b) = brackets {
         paint_hud_brackets(painter, rect, b.arm_len, b.thickness, b.color);
@@ -689,7 +699,7 @@ pub(super) fn tactile_switch(
 ) -> Response {
     let interactive = enabled && ui.is_enabled();
     let bg_idx = ui.painter().add(Shape::Noop);
-    let response = ui.add_enabled(
+    let mut response = ui.add_enabled(
         interactive,
         egui::Button::new("")
             .fill(Color32::TRANSPARENT)
@@ -698,6 +708,7 @@ pub(super) fn tactile_switch(
     );
     if interactive && response.clicked() {
         *on = !*on;
+        response.mark_changed();
     }
     let hovered = interactive && response.hovered();
     let active = interactive && response.is_pointer_button_down_on();
@@ -889,7 +900,7 @@ pub(super) fn neon_slider(
 ) -> Response {
     let interactive = enabled && ui.is_enabled();
     let width = ui.available_width().clamp(120.0, 420.0);
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, mut response) = ui.allocate_exact_size(
         vec2(width, 28.0),
         if interactive {
             Sense::click_and_drag()
@@ -899,17 +910,24 @@ pub(super) fn neon_slider(
     );
     let (lo, hi) = ordered_range(&range);
     let span = hi - lo;
-    if !value.is_finite() {
-        *value = lo;
-    }
-    *value = value.clamp(lo, hi);
+    let original = *value;
+    let mut display_value = if original.is_finite() {
+        original.clamp(lo, hi)
+    } else {
+        lo
+    };
+    let mut changed = interactive && (!original.is_finite() || display_value != original);
     let track = slider_track_rect(rect);
     if interactive {
         if (response.dragged() || response.clicked())
             && let Some(ptr) = response.interact_pointer_pos()
         {
             let t = ((ptr.x - track.left()) / track.width().max(1e-3)).clamp(0.0, 1.0);
-            *value = lo + t * span;
+            let next = lo + t * span;
+            if next != display_value {
+                display_value = next;
+                changed = true;
+            }
         }
         if response.has_focus() {
             let (left, right) = ui.input(|i| {
@@ -920,19 +938,31 @@ pub(super) fn neon_slider(
             });
             let step = if span > 0.0 { span / 100.0 } else { 0.0 };
             if left {
-                *value = (*value - step).clamp(lo, hi);
+                let next = (display_value - step).clamp(lo, hi);
+                if next != display_value {
+                    display_value = next;
+                    changed = true;
+                }
             }
             if right {
-                *value = (*value + step).clamp(lo, hi);
+                let next = (display_value + step).clamp(lo, hi);
+                if next != display_value {
+                    display_value = next;
+                    changed = true;
+                }
             }
         }
+    }
+    if changed {
+        *value = display_value;
+        response.mark_changed();
     }
     let hovered = interactive && response.hovered();
     let active = interactive && (response.is_pointer_button_down_on() || response.dragged());
     let focused = interactive && response.has_focus();
     let paint = slider_paint(
         rect,
-        *value,
+        display_value,
         range,
         accent,
         interactive,
@@ -983,7 +1013,7 @@ pub(super) fn neon_slider(
         ));
     }
     ui.painter().add(Shape::Vec(shapes));
-    let accessible = format!("{:.2}", *value);
+    let accessible = format!("{:.2}", display_value);
     response.widget_info(move || {
         egui::WidgetInfo::labeled(egui::Role::Slider, interactive, accessible.clone())
     });
@@ -1048,6 +1078,7 @@ pub(super) enum TelemetryGraph<'a> {
 }
 
 fn paint_telemetry_bars(painter: &egui::Painter, rect: Rect, series: &[f32], color: Color32) {
+    let painter = painter.with_clip_rect(rect);
     if series.is_empty() {
         painter.hline(
             rect.x_range(),
@@ -1056,15 +1087,30 @@ fn paint_telemetry_bars(painter: &egui::Painter, rect: Rect, series: &[f32], col
         );
         return;
     }
-    let max = series.iter().cloned().fold(0.0_f32, f32::max).max(1e-3);
-    let n = series.len();
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
     let gap = 2.0_f32;
-    let bar_w = ((rect.width() - gap * (n as f32 - 1.0)) / n as f32).max(1.0);
-    for (i, v) in series.iter().enumerate() {
-        let t = (v / max).clamp(0.0, 1.0);
-        let h = (rect.height() * t).max(1.0);
-        let x = rect.left() + i as f32 * (bar_w + gap);
-        let bar = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bar_w, rect.bottom()));
+    let max_bars = (((rect.width() + gap) / (1.0 + gap)).floor() as usize).max(1);
+    let visible = series.len().min(max_bars);
+    let recent = &series[series.len() - visible..];
+    let max = recent.iter().cloned().fold(0.0_f32, f32::max).max(1e-3);
+    let stride = (rect.width() + gap) / visible as f32;
+    let bar_w = (stride - gap).clamp(0.0, rect.width());
+    for (i, v) in recent.iter().enumerate() {
+        let t = if v.is_finite() {
+            (v / max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let h = (rect.height() * t).max(1.0).min(rect.height());
+        let x = rect.left() + i as f32 * stride;
+        let bar_left = x.min(rect.right());
+        let bar_right = (x + bar_w).min(rect.right()).max(bar_left);
+        let bar = Rect::from_min_max(
+            pos2(bar_left, rect.bottom() - h),
+            pos2(bar_right, rect.bottom()),
+        );
         painter.rect_filled(bar, 1.0, color);
     }
 }
@@ -2418,6 +2464,24 @@ mod tests {
         assert!(circles.len() >= 6, "expected concentric ambient layers");
         let center = pos2(100.0, 50.0);
         let extent = 200.0_f32;
+        let mut clipped_to_rect = false;
+        for clipped in &output.shapes {
+            let mut leaves = Vec::new();
+            leaf_shapes(&clipped.shape, &mut leaves);
+            if leaves
+                .iter()
+                .any(|shape| matches!(shape, egui::Shape::Circle(_)))
+            {
+                assert!(
+                    rect.expand(0.01).contains_rect(clipped.clip_rect),
+                    "ambient pool clip {:?} must stay inside rect {:?}",
+                    clipped.clip_rect,
+                    rect
+                );
+                clipped_to_rect = true;
+            }
+        }
+        assert!(clipped_to_rect, "ambient pool circles were painted");
         for (c, radius, _) in &circles {
             assert_eq!(*c, center);
             assert!(*radius > 0.0);
@@ -2558,14 +2622,22 @@ mod tests {
             .filter(|(_, stroke)| stroke.width == 1.5 && stroke.color == info())
             .count();
         assert_eq!(bracket_lines, 8);
-        let specular_lines = lines
+        let specular: Vec<_> = lines
             .iter()
             .filter(|(_, stroke)| {
                 stroke.width == 1.0
                     && stroke.color == Color32::from_rgba_unmultiplied(255, 255, 255, 15)
             })
-            .count();
-        assert_eq!(specular_lines, 1);
+            .collect();
+        assert_eq!(specular.len(), 1);
+        let (specular_points, _) = specular[0];
+        assert_eq!(
+            specular_points[0].x,
+            rect.left() + CHAMFER_LG,
+            "specular starts after the top-left chamfer cut"
+        );
+        assert_eq!(specular_points[1].x, rect.right());
+        assert!((specular_points[0].y - rect.top()).abs() <= 1.0);
 
         let output = run_ui_with(&ctx, Vec::new(), |ui| {
             chamfer_panel(
@@ -2637,8 +2709,9 @@ mod tests {
         style(&ctx);
         let mut on_toggle = true;
         let first = render_switch(&ctx, &mut on_toggle, true, Vec::new());
+        assert!(!first.changed(), "idle switch reports no change");
         let center = first.rect.center();
-        render_switch(
+        let press = render_switch(
             &ctx,
             &mut on_toggle,
             true,
@@ -2647,18 +2720,44 @@ mod tests {
                 pointer_button(center, true),
             ],
         );
-        render_switch(
+        let release = render_switch(
             &ctx,
             &mut on_toggle,
             true,
             vec![pointer_button(center, false)],
         );
+        assert!(
+            press.changed() || release.changed(),
+            "clicking a switch calls response.mark_changed()"
+        );
         assert!(!on_toggle, "clicking an on switch turns it off");
+
+        let mut keyed = false;
+        let first = render_switch(&ctx, &mut keyed, true, Vec::new());
+        ctx.memory_mut(|m| m.request_focus(first.id));
+        let key_response = render_switch(
+            &ctx,
+            &mut keyed,
+            true,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(keyed, "Enter on a focused switch toggles it");
+        assert!(
+            key_response.changed(),
+            "keyboard toggle calls response.mark_changed()"
+        );
 
         let mut locked = true;
         let first = render_switch(&ctx, &mut locked, false, Vec::new());
+        assert!(!first.changed());
         let center = first.rect.center();
-        render_switch(
+        let press = render_switch(
             &ctx,
             &mut locked,
             false,
@@ -2667,13 +2766,14 @@ mod tests {
                 pointer_button(center, true),
             ],
         );
-        render_switch(
+        let release = render_switch(
             &ctx,
             &mut locked,
             false,
             vec![pointer_button(center, false)],
         );
         assert!(locked, "disabled switch ignores clicks");
+        assert!(!press.changed() && !release.changed());
     }
 
     fn render_slider(
@@ -2795,9 +2895,10 @@ mod tests {
         style(&ctx);
         let mut value = 50.0_f32;
         let first = render_slider(&ctx, &mut value, range.clone(), true, Vec::new());
+        assert!(!first.changed(), "idle slider reports no change");
         let track = slider_track_rect(first.rect);
         let target = pos2(track.left() + track.width() * 0.75, track.center().y);
-        render_slider(
+        let press = render_slider(
             &ctx,
             &mut value,
             range.clone(),
@@ -2807,12 +2908,16 @@ mod tests {
                 pointer_button(target, true),
             ],
         );
-        render_slider(
+        let release = render_slider(
             &ctx,
             &mut value,
             range.clone(),
             true,
             vec![pointer_button(target, false)],
+        );
+        assert!(
+            press.changed() || release.changed(),
+            "pointer drag/click on slider calls response.mark_changed()"
         );
         assert!(
             (value - 75.0).abs() < 2.0,
@@ -2821,9 +2926,10 @@ mod tests {
 
         let mut locked = 50.0_f32;
         let first = render_slider(&ctx, &mut locked, range.clone(), false, Vec::new());
+        assert!(!first.changed());
         let track = slider_track_rect(first.rect);
         let target = pos2(track.left() + track.width() * 0.75, track.center().y);
-        render_slider(
+        let press = render_slider(
             &ctx,
             &mut locked,
             range.clone(),
@@ -2833,7 +2939,7 @@ mod tests {
                 pointer_button(target, true),
             ],
         );
-        render_slider(
+        let release = render_slider(
             &ctx,
             &mut locked,
             range.clone(),
@@ -2841,6 +2947,24 @@ mod tests {
             vec![pointer_button(target, false)],
         );
         assert_eq!(locked, 50.0, "disabled slider ignores pointer");
+        assert!(!press.changed() && !release.changed());
+
+        let mut locked_out_of_range = 150.0_f32;
+        let response = render_slider(
+            &ctx,
+            &mut locked_out_of_range,
+            range.clone(),
+            false,
+            Vec::new(),
+        );
+        assert_eq!(
+            locked_out_of_range, 150.0,
+            "disabled slider must not clamp the stored value"
+        );
+        assert!(
+            !response.changed(),
+            "disabled out-of-range slider reports no change"
+        );
 
         let ctx = egui::Context::default();
         style(&ctx);
@@ -2855,16 +2979,21 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         });
+        let mut key_response = None;
         let mut output = ctx.run_ui(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.set_width(240.0);
-                let _ = neon_slider(ui, &mut keyed, range.clone(), accent(), true);
+                key_response = Some(neon_slider(ui, &mut keyed, range.clone(), accent(), true));
             });
         });
         output.textures_delta.clear();
         assert!(
             keyed > 50.0,
             "ArrowRight on a focused slider must increase value, got {keyed}"
+        );
+        assert!(
+            key_response.unwrap().changed(),
+            "keyboard slider change calls response.mark_changed()"
         );
     }
 
@@ -3019,6 +3148,80 @@ mod tests {
         }
         assert_eq!(fills.len(), 3);
         assert!(fills.iter().all(|c| *c == ok()));
+    }
+
+    #[test]
+    fn telemetry_bars_stay_within_plot_rect_for_many_samples() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let series: Vec<f32> = (0..30).map(|i| 0.2 + (i % 7) as f32 * 0.1).collect();
+        let mut response = None;
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            ui.set_width(120.0);
+            response = Some(hud_telemetry_card(
+                ui,
+                "Amostras",
+                "30",
+                accent(),
+                TelemetryGraph::Bars(&series),
+            ));
+        });
+        let resp = response.unwrap();
+        let graph_w = 64.0_f32.min((resp.rect.width() * 0.36).max(24.0));
+        let plot_rect = Rect::from_min_max(
+            pos2(
+                resp.rect.right() - 12.0 - graph_w,
+                resp.rect.center().y - 16.0,
+            ),
+            pos2(resp.rect.right() - 12.0, resp.rect.center().y + 16.0),
+        );
+        let mut bars = Vec::new();
+        for shape in rendered_shapes(&output) {
+            if let egui::Shape::Rect(rect_shape) = shape
+                && resp.rect.contains_rect(rect_shape.rect)
+            {
+                bars.push(rect_shape.rect);
+            }
+        }
+        assert!(!bars.is_empty(), "narrow card still paints recent bars");
+        assert!(
+            bars.len() < series.len(),
+            "narrow card drops oldest bars instead of overflowing"
+        );
+        for bar in &bars {
+            assert!(
+                bar.left() >= plot_rect.left() - 0.01,
+                "bar left {} before plot left {}",
+                bar.left(),
+                plot_rect.left()
+            );
+            assert!(
+                bar.right() <= plot_rect.right() + 0.001,
+                "bar right {} past plot right {}",
+                bar.right(),
+                plot_rect.right()
+            );
+            assert!(bar.top() >= plot_rect.top() - 0.01);
+            assert!(bar.bottom() <= plot_rect.bottom() + 0.01);
+        }
+        let mut clipped_to_plot = false;
+        for clipped in &output.shapes {
+            let mut leaves = Vec::new();
+            leaf_shapes(&clipped.shape, &mut leaves);
+            if leaves.iter().any(
+                |shape| matches!(shape, egui::Shape::Rect(r) if resp.rect.contains_rect(r.rect)),
+            ) {
+                assert!(
+                    plot_rect.expand(0.01).contains_rect(clipped.clip_rect),
+                    "histogram clip {:?} must stay inside plot rect {:?}",
+                    clipped.clip_rect,
+                    plot_rect
+                );
+                clipped_to_plot = true;
+            }
+        }
+        assert!(clipped_to_plot, "histogram bars are clipped to plot rect");
     }
 
     #[test]
