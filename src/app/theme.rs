@@ -8,7 +8,11 @@ use std::sync::Arc;
 /// Shared shape tokens from `docs/plano-implementacao-ui.md` §2.
 pub(super) const CORNER_RADIUS: u8 = 4;
 pub(super) const BORDER_WIDTH: f32 = 1.0;
-pub(super) const CHAMFER_CUT: f32 = 12.0;
+pub(super) const CHAMFER_SM: f32 = 8.0;
+pub(super) const CHAMFER_MD: f32 = 12.0;
+pub(super) const CHAMFER_LG: f32 = 16.0;
+pub(super) const CHAMFER_CUT: f32 = CHAMFER_MD;
+pub(super) const GRID_STEP: f32 = 32.0;
 
 /// Every color the UI draws with. `CLASSIC` is the "Neon Arena" look.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,6 +22,7 @@ pub(super) struct Palette {
     pub(super) surface: Color32,
     pub(super) surface_2: Color32,
     pub(super) surface_3: Color32,
+    pub(super) surface_hover: Color32,
     /// Text fields and the unselected segments: a step darker than the panels.
     pub(super) input: Color32,
     /// The empty "monitor" frames (preview, watch).
@@ -49,13 +54,14 @@ pub(super) const CLASSIC: Palette = Palette {
     bg: Color32::from_rgb(0x0A, 0x0A, 0x10),
     surface: Color32::from_rgb(0x12, 0x12, 0x1C),
     surface_2: Color32::from_rgb(0x1A, 0x1A, 0x28),
-    surface_3: Color32::from_rgb(0x25, 0x25, 0x2E),
+    surface_3: Color32::from_rgb(0x22, 0x22, 0x34),
+    surface_hover: Color32::from_rgb(0x22, 0x22, 0x34),
     input: Color32::from_rgb(0x0E, 0x0E, 0x14),
     screen_bg: Color32::from_rgb(0x06, 0x06, 0x0B),
     border: Color32::from_rgb(0x2A, 0x2A, 0x3D),
     text: Color32::from_rgb(0xF2, 0xF2, 0xF7),
     muted: Color32::from_rgb(0x8A, 0x8A, 0xA3),
-    dim: Color32::from_rgb(0x5A, 0x5A, 0x72),
+    dim: Color32::from_rgb(0x5E, 0x5E, 0x74),
     primary: Color32::from_rgb(0xC6, 0xFF, 0x1A),
     primary_hi: Color32::from_rgb(0xD9, 0xFF, 0x5C),
     selection: Color32::from_rgb(0x36, 0x46, 0x0F),
@@ -87,7 +93,7 @@ mod live {
     use eframe::egui::Color32;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
-    const N: usize = 27;
+    const N: usize = 28;
 
     const fn pack(c: Color32) -> u32 {
         ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | c.b() as u32
@@ -122,6 +128,7 @@ mod live {
             pack(p.avatars[3]),
             pack(p.avatars[4]),
             pack(p.avatars[5]),
+            pack(p.surface_hover),
         ]
     }
 
@@ -132,7 +139,7 @@ mod live {
     }
 
     static WORDS: [AtomicU32; N] =
-        atoms!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26);
+        atoms!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27);
     static DARK: AtomicBool = AtomicBool::new(true);
 
     #[inline]
@@ -167,6 +174,7 @@ accessors! {
     bg = bg @ 0;
     surface = surface @ 1;
     surface_2 = surface_2 @ 2;
+    surface_hover = surface_hover @ 27;
     border = border @ 6;
     text = text @ 7;
     muted_fg = muted @ 8;
@@ -189,6 +197,7 @@ accessors! {
     tx = text @ 7;
     mut_ = muted @ 8;
     dim = dim @ 9;
+    subtle = dim @ 9;
     acc = primary @ 10;
     acc_hi = primary_hi @ 11;
     ink = ink @ 13;
@@ -198,6 +207,16 @@ accessors! {
     live_tx = danger_tx @ 17;
     ok = ok @ 18;
     warn = warn @ 19;
+}
+
+/// Glassmorphic HUD surface: rgba(10, 10, 16, 0.82).
+pub(super) fn glass_hud_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x0A, 0x0A, 0x10, 209)
+}
+
+/// Glassmorphic drawer surface: rgba(14, 14, 22, 0.92).
+pub(super) fn glass_drawer_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x16, 235)
 }
 
 /// The six avatar fill colors.

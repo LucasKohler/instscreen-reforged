@@ -2,8 +2,9 @@
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, Response, Sense,
-    Shape, Stroke, pos2, vec2,
+    Shape, Stroke, Vec2, pos2, vec2,
 };
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use super::theme::*;
@@ -135,6 +136,202 @@ fn chamfer_shapes(
         ));
     }
     out
+}
+
+// ---------- Neon Arena v2 tactical overlays, chamfer panels and controls ----------
+
+fn tactical_grid_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(42, 42, 61, 61)
+}
+
+fn specular_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, 15)
+}
+
+fn tactical_grid_segments(rect: Rect) -> Vec<[Pos2; 2]> {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Vec::new();
+    }
+    let mut segments = Vec::new();
+    let mut x = rect.left();
+    while x <= rect.right() + 0.01 {
+        segments.push([pos2(x, rect.top()), pos2(x, rect.bottom())]);
+        x += GRID_STEP;
+    }
+    let mut y = rect.top();
+    while y <= rect.bottom() + 0.01 {
+        segments.push([pos2(rect.left(), y), pos2(rect.right(), y)]);
+        y += GRID_STEP;
+    }
+    segments
+}
+
+/// Tactical grid: 1 px lines every 32 px in rgba(42, 42, 61, 0.24), batched into one shape.
+pub(super) fn paint_tactical_grid(painter: &egui::Painter, rect: Rect) {
+    let stroke = Stroke::new(1.0, tactical_grid_color());
+    let shapes: Vec<Shape> = tactical_grid_segments(rect)
+        .into_iter()
+        .map(|points| Shape::line_segment(points, stroke))
+        .collect();
+    if !shapes.is_empty() {
+        painter.add(Shape::Vec(shapes));
+    }
+}
+
+const AMBIENT_PEAK_ALPHA: f32 = 0.105;
+const AMBIENT_MID_ALPHA: f32 = 0.03;
+const AMBIENT_MID_FRAC: f32 = 0.35;
+const AMBIENT_STOP_FRAC: f32 = 0.67;
+const AMBIENT_FRACTIONS: [f32; 9] = [0.60, 0.52, 0.45, 0.35, 0.27, 0.19, 0.11, 0.05, 0.01];
+
+fn ambient_stop_alpha(radius_frac: f32) -> f32 {
+    if radius_frac <= 0.0 {
+        AMBIENT_PEAK_ALPHA
+    } else if radius_frac >= AMBIENT_STOP_FRAC {
+        0.0
+    } else if radius_frac <= AMBIENT_MID_FRAC {
+        AMBIENT_PEAK_ALPHA
+            + (AMBIENT_MID_ALPHA - AMBIENT_PEAK_ALPHA) * (radius_frac / AMBIENT_MID_FRAC)
+    } else {
+        let t = (radius_frac - AMBIENT_MID_FRAC) / (AMBIENT_STOP_FRAC - AMBIENT_MID_FRAC);
+        AMBIENT_MID_ALPHA * (1.0 - t)
+    }
+}
+
+fn ambient_pool_layers(intensity: f32) -> Vec<(f32, u8)> {
+    let scale = intensity.clamp(0.0, 4.0);
+    if scale <= 0.0 {
+        return Vec::new();
+    }
+    let mut layers = Vec::with_capacity(AMBIENT_FRACTIONS.len());
+    let mut cumulative = 0.0_f32;
+    for frac in AMBIENT_FRACTIONS {
+        let target = (ambient_stop_alpha(frac) * scale).clamp(0.0, 1.0);
+        let raw = if cumulative >= 1.0 {
+            0.0
+        } else {
+            ((target - cumulative) / (1.0 - cumulative)).clamp(0.0, 1.0)
+        };
+        let alpha = (raw * 255.0).round() as u8;
+        let quantized = f32::from(alpha) / 255.0;
+        cumulative += quantized * (1.0 - cumulative);
+        layers.push((frac, alpha));
+    }
+    layers
+}
+
+/// Concentric ambient light pool: ~0.105 alpha at the center, ~0.03 at 35%, transparent by 67%.
+pub(super) fn paint_ambient_pool(
+    painter: &egui::Painter,
+    rect: Rect,
+    center_norm: Vec2,
+    color: Color32,
+    intensity: f32,
+) {
+    let extent = rect.width().max(rect.height());
+    if extent <= 0.0 {
+        return;
+    }
+    let center = rect.min + vec2(rect.width() * center_norm.x, rect.height() * center_norm.y);
+    let shapes: Vec<Shape> = ambient_pool_layers(intensity)
+        .into_iter()
+        .map(|(frac, alpha)| Shape::circle_filled(center, extent * frac, with_alpha(color, alpha)))
+        .collect();
+    if !shapes.is_empty() {
+        painter.add(Shape::Vec(shapes));
+    }
+}
+
+fn hud_bracket_segments(rect: Rect, arm_len: f32) -> Vec<[Pos2; 2]> {
+    let arm = arm_len
+        .max(0.0)
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
+    if arm <= 0.0 {
+        return Vec::new();
+    }
+    let (l, t, r, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    vec![
+        [pos2(l, t), pos2(l + arm, t)],
+        [pos2(l, t), pos2(l, t + arm)],
+        [pos2(r, t), pos2(r - arm, t)],
+        [pos2(r, t), pos2(r, t + arm)],
+        [pos2(l, b), pos2(l + arm, b)],
+        [pos2(l, b), pos2(l, b - arm)],
+        [pos2(r, b), pos2(r - arm, b)],
+        [pos2(r, b), pos2(r, b - arm)],
+    ]
+}
+
+/// Four L-shaped HUD corner brackets at the rect vertices.
+pub(super) fn paint_hud_brackets(
+    painter: &egui::Painter,
+    rect: Rect,
+    arm_len: f32,
+    thickness: f32,
+    color: Color32,
+) {
+    if thickness <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new(thickness, color);
+    let shapes: Vec<Shape> = hud_bracket_segments(rect, arm_len)
+        .into_iter()
+        .map(|points| Shape::line_segment(points, stroke))
+        .collect();
+    if !shapes.is_empty() {
+        painter.add(Shape::Vec(shapes));
+    }
+}
+
+fn card_specular_shape(rect: Rect) -> Option<Shape> {
+    if rect.width() <= 0.0 {
+        return None;
+    }
+    Some(Shape::line_segment(
+        [
+            pos2(rect.left(), rect.top() + 0.5),
+            pos2(rect.right(), rect.top() + 0.5),
+        ],
+        Stroke::new(1.0, specular_color()),
+    ))
+}
+
+/// Top 1 px specular highlight in rgba(255, 255, 255, 0.06).
+pub(super) fn paint_card_specular(painter: &egui::Painter, rect: Rect) {
+    if let Some(shape) = card_specular_shape(rect) {
+        painter.add(shape);
+    }
+}
+
+/// Optional HUD corner brackets drawn by [`chamfer_panel`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PanelBrackets {
+    pub(super) arm_len: f32,
+    pub(super) thickness: f32,
+    pub(super) color: Color32,
+}
+
+/// Chamfered panel/card with optional top specular line and HUD brackets.
+pub(super) fn chamfer_panel(
+    painter: &egui::Painter,
+    rect: Rect,
+    cut: f32,
+    fill: Color32,
+    stroke: Stroke,
+    specular: bool,
+    brackets: Option<PanelBrackets>,
+) {
+    let shapes = chamfer_shapes(rect, cut, fill, stroke, None, false);
+    if !shapes.is_empty() {
+        painter.add(Shape::Vec(shapes));
+    }
+    if specular {
+        paint_card_specular(painter, rect);
+    }
+    if let Some(b) = brackets {
+        paint_hud_brackets(painter, rect, b.arm_len, b.thickness, b.color);
+    }
 }
 
 /// Visual tone of a [`chamfer_button`]. Glow belongs only to the primary action.
@@ -386,6 +583,566 @@ impl ChamferFrame {
         ui.painter().set(idx, Shape::Vec(self.shapes(rect)));
         resp
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SwitchPaint {
+    track_fill: Color32,
+    track_stroke: Stroke,
+    knob_rect: Rect,
+    knob_fill: Color32,
+    knob_stroke: Stroke,
+    focus: bool,
+    glow: Option<Color32>,
+}
+
+fn switch_paint(
+    rect: Rect,
+    on: bool,
+    accent: Color32,
+    enabled: bool,
+    hovered: bool,
+    active: bool,
+    focused: bool,
+) -> SwitchPaint {
+    let hovered = enabled && hovered;
+    let active = enabled && active;
+    let focus = enabled && focused;
+    let pad = if active { 5.0 } else { 4.0 };
+    let knob_side = (rect.height() - pad * 2.0).clamp(8.0, 24.0);
+    let travel = (rect.width() - pad * 2.0 - knob_side).max(0.0);
+    let knob_x = if on {
+        rect.left() + pad + knob_side * 0.5 + travel
+    } else {
+        rect.left() + pad + knob_side * 0.5
+    };
+    let knob_rect =
+        Rect::from_center_size(pos2(knob_x, rect.center().y), vec2(knob_side, knob_side));
+    if !enabled {
+        return SwitchPaint {
+            track_fill: surface_2().gamma_multiply(0.55),
+            track_stroke: Stroke::new(BORDER_WIDTH, border().gamma_multiply(0.6)),
+            knob_rect,
+            knob_fill: subtle().gamma_multiply(0.55),
+            knob_stroke: Stroke::new(BORDER_WIDTH, border().gamma_multiply(0.5)),
+            focus: false,
+            glow: None,
+        };
+    }
+    let track_fill = if on {
+        with_alpha(
+            accent,
+            if active {
+                84
+            } else if hovered {
+                60
+            } else {
+                44
+            },
+        )
+    } else if active {
+        surface_2().gamma_multiply(1.15)
+    } else if hovered {
+        surface_hover()
+    } else {
+        surface_2()
+    };
+    let track_stroke = if on || hovered || active || focus {
+        Stroke::new(BORDER_WIDTH, accent_hi())
+    } else {
+        Stroke::new(BORDER_WIDTH, border())
+    };
+    let (knob_fill, knob_stroke) = if on {
+        (
+            if active {
+                accent.gamma_multiply(0.85)
+            } else if hovered {
+                accent_hi()
+            } else {
+                accent
+            },
+            Stroke::new(BORDER_WIDTH, if active { accent } else { accent_hi() }),
+        )
+    } else {
+        (
+            if hovered { text() } else { muted_fg() },
+            Stroke::new(BORDER_WIDTH, if hovered { accent_hi() } else { border() }),
+        )
+    };
+    SwitchPaint {
+        track_fill,
+        track_stroke,
+        knob_rect,
+        knob_fill,
+        knob_stroke,
+        focus,
+        glow: on.then_some(accent),
+    }
+}
+
+/// Neon Arena tactile switch with hover, focus, pressed and disabled states.
+pub(super) fn tactile_switch(
+    ui: &mut egui::Ui,
+    on: &mut bool,
+    accent: Color32,
+    enabled: bool,
+) -> Response {
+    let interactive = enabled && ui.is_enabled();
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let response = ui.add_enabled(
+        interactive,
+        egui::Button::new("")
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .min_size(vec2(52.0, 28.0)),
+    );
+    if interactive && response.clicked() {
+        *on = !*on;
+    }
+    let hovered = interactive && response.hovered();
+    let active = interactive && response.is_pointer_button_down_on();
+    let focused = interactive && response.has_focus();
+    let rect = response.rect;
+    let paint = switch_paint(rect, *on, accent, interactive, hovered, active, focused);
+    let cut = (rect.height() * 0.22).clamp(4.0, CHAMFER_SM);
+    let mut shapes = Vec::new();
+    if let Some(glow) = paint.glow {
+        shapes.push(Shape::convex_polygon(
+            chamfer_polygon(rect.expand(3.0), cut + 1.5),
+            with_alpha(glow, 32),
+            Stroke::NONE,
+        ));
+    }
+    shapes.push(Shape::convex_polygon(
+        chamfer_polygon(rect, cut),
+        paint.track_fill,
+        Stroke::NONE,
+    ));
+    let inset = paint.track_stroke.width * 0.5;
+    shapes.push(Shape::convex_polygon(
+        chamfer_polygon(rect.shrink(inset), (cut - inset).max(0.0)),
+        Color32::TRANSPARENT,
+        paint.track_stroke,
+    ));
+    let knob_cut = (paint.knob_rect.height() * 0.22).clamp(2.5, 5.0);
+    shapes.push(Shape::convex_polygon(
+        chamfer_polygon(paint.knob_rect, knob_cut),
+        paint.knob_fill,
+        paint.knob_stroke,
+    ));
+    if paint.focus {
+        shapes.push(Shape::convex_polygon(
+            chamfer_polygon(rect.expand(2.0), cut + 1.0),
+            Color32::TRANSPARENT,
+            Stroke::new(1.5, accent_hi()),
+        ));
+    }
+    ui.painter().set(bg_idx, Shape::Vec(shapes));
+    let state = *on;
+    let label = if state { "ligado" } else { "desligado" };
+    response.widget_info(move || {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, interactive, state, label)
+    });
+    if interactive {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+fn ordered_range(range: &RangeInclusive<f32>) -> (f32, f32) {
+    let a = *range.start();
+    let b = *range.end();
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn slider_track_rect(rect: Rect) -> Rect {
+    let inset = 8.0_f32.min(rect.width() * 0.25);
+    let h = 6.0_f32.min(rect.height().max(2.0));
+    Rect::from_min_max(
+        pos2(rect.left() + inset, rect.center().y - h * 0.5),
+        pos2(rect.right() - inset, rect.center().y + h * 0.5),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SliderPaint {
+    track_rect: Rect,
+    fill_rect: Option<Rect>,
+    fill_frac: f32,
+    thumb_rect: Rect,
+    track_fill: Color32,
+    track_stroke: Stroke,
+    fill: Color32,
+    thumb_fill: Color32,
+    thumb_stroke: Stroke,
+    focus: bool,
+    glow: Option<Color32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_paint(
+    rect: Rect,
+    value: f32,
+    range: RangeInclusive<f32>,
+    accent: Color32,
+    enabled: bool,
+    hovered: bool,
+    active: bool,
+    focused: bool,
+) -> SliderPaint {
+    let (lo, hi) = ordered_range(&range);
+    let span = hi - lo;
+    let fill_frac = if span > 0.0 && value.is_finite() {
+        ((value - lo) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let hovered = enabled && hovered;
+    let active = enabled && active;
+    let focus = enabled && focused;
+    let track_rect = slider_track_rect(rect);
+    let fill_rect = if fill_frac > 0.0 {
+        Some(Rect::from_min_max(
+            track_rect.left_top(),
+            pos2(
+                track_rect.left() + track_rect.width() * fill_frac,
+                track_rect.bottom(),
+            ),
+        ))
+    } else {
+        None
+    };
+    let thumb_size = if active {
+        vec2(12.0, 18.0)
+    } else {
+        vec2(14.0, 22.0)
+    };
+    let thumb_center = pos2(
+        track_rect.left() + track_rect.width() * fill_frac,
+        rect.center().y,
+    );
+    let thumb_rect = Rect::from_center_size(thumb_center, thumb_size);
+    let track_fill = if !enabled {
+        input().gamma_multiply(0.55)
+    } else if active {
+        surface_hover().gamma_multiply(0.85)
+    } else if hovered {
+        surface_hover()
+    } else {
+        input()
+    };
+    let track_stroke = if !enabled {
+        Stroke::new(BORDER_WIDTH, border().gamma_multiply(0.5))
+    } else if focus || active {
+        Stroke::new(BORDER_WIDTH, accent_hi())
+    } else if hovered {
+        Stroke::new(BORDER_WIDTH, accent)
+    } else {
+        Stroke::new(BORDER_WIDTH, border())
+    };
+    let fill = if enabled {
+        if active { accent_hi() } else { accent }
+    } else {
+        accent.gamma_multiply(0.35)
+    };
+    let thumb_fill = if !enabled {
+        subtle().gamma_multiply(0.6)
+    } else if active {
+        accent.gamma_multiply(0.85)
+    } else if hovered || focus {
+        accent_hi()
+    } else {
+        accent
+    };
+    let thumb_stroke = if !enabled {
+        Stroke::new(BORDER_WIDTH, border().gamma_multiply(0.5))
+    } else if active {
+        Stroke::new(BORDER_WIDTH, accent_hi())
+    } else if hovered || focus {
+        Stroke::new(BORDER_WIDTH, text())
+    } else {
+        Stroke::new(BORDER_WIDTH, ink())
+    };
+    SliderPaint {
+        track_rect,
+        fill_rect,
+        fill_frac,
+        thumb_rect,
+        track_fill,
+        track_stroke,
+        fill,
+        thumb_fill,
+        thumb_stroke,
+        focus,
+        glow: (enabled && (focus || hovered || active)).then_some(accent),
+    }
+}
+
+/// Neon slider with chamfered track, accent fill and highlighted chamfered thumb.
+pub(super) fn neon_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    accent: Color32,
+    enabled: bool,
+) -> Response {
+    let interactive = enabled && ui.is_enabled();
+    let width = ui.available_width().clamp(120.0, 420.0);
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, 28.0),
+        if interactive {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    let (lo, hi) = ordered_range(&range);
+    let span = hi - lo;
+    if !value.is_finite() {
+        *value = lo;
+    }
+    *value = value.clamp(lo, hi);
+    let track = slider_track_rect(rect);
+    if interactive {
+        if (response.dragged() || response.clicked())
+            && let Some(ptr) = response.interact_pointer_pos()
+        {
+            let t = ((ptr.x - track.left()) / track.width().max(1e-3)).clamp(0.0, 1.0);
+            *value = lo + t * span;
+        }
+        if response.has_focus() {
+            let (left, right) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp),
+                )
+            });
+            let step = if span > 0.0 { span / 100.0 } else { 0.0 };
+            if left {
+                *value = (*value - step).clamp(lo, hi);
+            }
+            if right {
+                *value = (*value + step).clamp(lo, hi);
+            }
+        }
+    }
+    let hovered = interactive && response.hovered();
+    let active = interactive && (response.is_pointer_button_down_on() || response.dragged());
+    let focused = interactive && response.has_focus();
+    let paint = slider_paint(
+        rect,
+        *value,
+        range,
+        accent,
+        interactive,
+        hovered,
+        active,
+        focused,
+    );
+    let mut shapes = Vec::new();
+    let track_cut = (paint.track_rect.height() * 0.45).clamp(1.5, 3.0);
+    shapes.push(Shape::convex_polygon(
+        chamfer_polygon(paint.track_rect, track_cut),
+        paint.track_fill,
+        Stroke::NONE,
+    ));
+    let inset = paint.track_stroke.width * 0.5;
+    shapes.push(Shape::convex_polygon(
+        chamfer_polygon(paint.track_rect.shrink(inset), (track_cut - inset).max(0.0)),
+        Color32::TRANSPARENT,
+        paint.track_stroke,
+    ));
+    if let Some(fill_rect) = paint.fill_rect {
+        let fill_cut = (fill_rect.height() * 0.45).clamp(1.0, track_cut);
+        shapes.push(Shape::convex_polygon(
+            chamfer_polygon(fill_rect, fill_cut),
+            paint.fill,
+            Stroke::NONE,
+        ));
+    }
+    if let Some(glow) = paint.glow {
+        shapes.push(Shape::convex_polygon(
+            chamfer_polygon(paint.thumb_rect.expand(3.0), 5.5),
+            with_alpha(glow, 30),
+            Stroke::NONE,
+        ));
+    }
+    let thumb_cut =
+        (paint.thumb_rect.width().min(paint.thumb_rect.height()) * 0.28).clamp(3.0, CHAMFER_SM);
+    shapes.push(Shape::convex_polygon(
+        chamfer_polygon(paint.thumb_rect, thumb_cut),
+        paint.thumb_fill,
+        paint.thumb_stroke,
+    ));
+    if paint.focus {
+        shapes.push(Shape::convex_polygon(
+            chamfer_polygon(paint.thumb_rect.expand(2.0), thumb_cut + 1.0),
+            Color32::TRANSPARENT,
+            Stroke::new(1.5, accent_hi()),
+        ));
+    }
+    ui.painter().add(Shape::Vec(shapes));
+    let accessible = format!("{:.2}", *value);
+    response.widget_info(move || {
+        egui::WidgetInfo::labeled(egui::Role::Slider, interactive, accessible.clone())
+    });
+    if interactive {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+fn progress_fill_rect(rect: Rect, progress: f32) -> Option<Rect> {
+    if !progress.is_finite() || progress <= 0.0 {
+        return None;
+    }
+    let inner = rect.shrink(1.0);
+    if inner.width() <= 0.0 || inner.height() <= 0.0 {
+        return None;
+    }
+    let width = inner.width() * progress.clamp(0.0, 1.0);
+    if width <= 0.0 {
+        return None;
+    }
+    Some(Rect::from_min_max(
+        inner.left_top(),
+        pos2(inner.left() + width, inner.bottom()),
+    ))
+}
+
+/// Chamfered progress bar (used by the CONECTANDO state).
+pub(super) fn chamfer_progress_bar(ui: &mut egui::Ui, progress: f32, accent: Color32, height: f32) {
+    let h = height.max(4.0);
+    let w = ui.available_width().max(40.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let cut = (h * 0.45).clamp(2.0, CHAMFER_SM);
+    let mut shapes = chamfer_shapes(
+        rect,
+        cut,
+        input(),
+        Stroke::new(BORDER_WIDTH, border()),
+        None,
+        false,
+    );
+    if let Some(fill_rect) = progress_fill_rect(rect, progress) {
+        let fill_cut = (cut - 1.0).max(0.0);
+        shapes.push(Shape::convex_polygon(
+            chamfer_polygon(fill_rect, fill_cut),
+            accent,
+            Stroke::NONE,
+        ));
+    }
+    ui.painter().add(Shape::Vec(shapes));
+}
+
+pub(super) const HUD_TELEMETRY_HEIGHT: f32 = 72.0;
+
+/// Integrated telemetry graph: sparkline, histogram bars or connection signal bars.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TelemetryGraph<'a> {
+    Sparkline(&'a [f32]),
+    Bars(&'a [f32]),
+    Signal(u8),
+}
+
+fn paint_telemetry_bars(painter: &egui::Painter, rect: Rect, series: &[f32], color: Color32) {
+    if series.is_empty() {
+        painter.hline(
+            rect.x_range(),
+            rect.bottom() - 1.0,
+            Stroke::new(1.0, border()),
+        );
+        return;
+    }
+    let max = series.iter().cloned().fold(0.0_f32, f32::max).max(1e-3);
+    let n = series.len();
+    let gap = 2.0_f32;
+    let bar_w = ((rect.width() - gap * (n as f32 - 1.0)) / n as f32).max(1.0);
+    for (i, v) in series.iter().enumerate() {
+        let t = (v / max).clamp(0.0, 1.0);
+        let h = (rect.height() * t).max(1.0);
+        let x = rect.left() + i as f32 * (bar_w + gap);
+        let bar = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bar_w, rect.bottom()));
+        painter.rect_filled(bar, 1.0, color);
+    }
+}
+
+fn paint_signal_bars(painter: &egui::Painter, rect: Rect, level: u8) {
+    let color = match level {
+        0 => dim(),
+        1 => warn(),
+        _ => ok(),
+    };
+    let gap = 3.0_f32;
+    let bar_w = ((rect.width() - gap * 2.0) / 3.0).max(1.0);
+    for i in 0..3u8 {
+        let h = rect.height() * ((i + 1) as f32 / 3.0);
+        let x = rect.left() + i as f32 * (bar_w + gap);
+        let bar = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bar_w, rect.bottom()));
+        let fill = if i < level { color } else { s3() };
+        painter.rect_filled(bar, 1.0, fill);
+    }
+}
+
+/// Glassmorphic HUD telemetry card: mono label, tabular value and integrated graph.
+pub(super) fn hud_telemetry_card(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    accent: Color32,
+    graph: TelemetryGraph<'_>,
+) -> Response {
+    let w = ui.available_width().clamp(120.0, 280.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(w, HUD_TELEMETRY_HEIGHT), Sense::hover());
+    chamfer_panel(
+        ui.painter(),
+        rect,
+        CHAMFER_MD,
+        glass_hud_fill(),
+        Stroke::new(BORDER_WIDTH, border()),
+        true,
+        None,
+    );
+    let graph_w = 64.0_f32.min((rect.width() * 0.36).max(24.0));
+    let text_w = (rect.width() - graph_w - 36.0).max(32.0);
+    let mut label_job = egui::text::LayoutJob::simple_singleline(
+        label.to_uppercase(),
+        FontId::new(10.5, mono()),
+        muted_fg(),
+    );
+    label_job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+    let label_galley = ui.painter().layout_job(label_job);
+    let mut value_job = egui::text::LayoutJob::simple_singleline(
+        value.to_uppercase(),
+        FontId::new(18.0, mono()),
+        accent,
+    );
+    value_job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+    let value_galley = ui.painter().layout_job(value_job);
+    ui.painter().galley(
+        pos2(rect.left() + 12.0, rect.top() + 12.0),
+        label_galley,
+        muted_fg(),
+    );
+    let value_y = rect.bottom() - 12.0 - value_galley.size().y;
+    ui.painter()
+        .galley(pos2(rect.left() + 12.0, value_y), value_galley, accent);
+    let graph_rect = Rect::from_min_max(
+        pos2(rect.right() - 12.0 - graph_w, rect.center().y - 16.0),
+        pos2(rect.right() - 12.0, rect.center().y + 16.0),
+    );
+    match graph {
+        TelemetryGraph::Sparkline(series) => sparkline(ui, graph_rect, series, accent),
+        TelemetryGraph::Bars(series) => {
+            paint_telemetry_bars(ui.painter(), graph_rect, series, accent)
+        }
+        TelemetryGraph::Signal(level) => paint_signal_bars(ui.painter(), graph_rect, level),
+    }
+    let info = format!("{label}: {value}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, info.clone()));
+    response
 }
 
 /// Textual status states used across the Neon Arena screens.
@@ -1040,7 +1797,8 @@ pub(super) fn facts_row(ui: &mut egui::Ui, items: &[(&str, &str, &str)]) {
 }
 
 /// Debug/test-only component sample: exercises the Neon Arena tokens, embedded faces, chamfer
-/// geometry, focus ring, status badges and HUD stats without touching the app's routing.
+/// geometry, focus ring, status badges, HUD stats and the v2 controls/surfaces without touching
+/// the app's routing.
 #[cfg(any(test, debug_assertions))]
 pub(super) struct ComponentSample {
     pub(super) frame: Rect,
@@ -1051,10 +1809,29 @@ pub(super) struct ComponentSample {
     pub(super) live: Response,
     pub(super) waiting: Response,
     pub(super) stat: Response,
+    pub(super) switch: Response,
+    pub(super) switch_disabled: Response,
+    pub(super) slider: Response,
+    pub(super) telemetry: Response,
+    pub(super) signal_telemetry: Response,
+    pub(super) bars_telemetry: Response,
+    pub(super) panel: Rect,
 }
 
 #[cfg(any(test, debug_assertions))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn component_sample(ui: &mut egui::Ui) -> ComponentSample {
+    let mut switch_on = true;
+    let mut slider_value = 0.65;
+    component_sample_state(ui, &mut switch_on, &mut slider_value)
+}
+
+#[cfg(any(test, debug_assertions))]
+fn component_sample_state(
+    ui: &mut egui::Ui,
+    switch_on: &mut bool,
+    slider_value: &mut f32,
+) -> ComponentSample {
     let mut primary = None;
     let mut ghost = None;
     let mut danger = None;
@@ -1062,6 +1839,13 @@ pub(super) fn component_sample(ui: &mut egui::Ui) -> ComponentSample {
     let mut live = None;
     let mut waiting = None;
     let mut stat = None;
+    let mut switch = None;
+    let mut switch_disabled = None;
+    let mut slider = None;
+    let mut telemetry = None;
+    let mut signal_telemetry = None;
+    let mut bars_telemetry = None;
+    let mut panel = None;
     let frame = ChamferFrame::new(surface())
         .margin(Margin::symmetric(18, 16))
         .show(ui, |ui| {
@@ -1095,6 +1879,64 @@ pub(super) fn component_sample(ui: &mut egui::Ui) -> ComponentSample {
                 let _ = status_badge(ui, BadgeState::Connecting);
             });
             stat = Some(hud_stat(ui, "Taxa", "60 FPS", accent()));
+            ui.horizontal(|ui| {
+                switch = Some(tactile_switch(ui, switch_on, accent(), true));
+                let mut locked = true;
+                switch_disabled = Some(tactile_switch(ui, &mut locked, accent(), false));
+                slider = Some(neon_slider(ui, slider_value, 0.0..=1.0, accent(), true));
+            });
+            chamfer_progress_bar(ui, 0.62, accent(), 8.0);
+            let spark = [0.18_f32, 0.42, 0.35, 0.6, 0.72, 0.58, 0.84, 0.76];
+            ui.horizontal(|ui| {
+                telemetry = Some(hud_telemetry_card(
+                    ui,
+                    "Bitrate",
+                    "2.4 MBPS",
+                    accent(),
+                    TelemetryGraph::Sparkline(&spark),
+                ));
+                signal_telemetry = Some(hud_telemetry_card(
+                    ui,
+                    "Sinal",
+                    "ESTÁVEL",
+                    info(),
+                    TelemetryGraph::Signal(3),
+                ));
+            });
+            let bars = [0.35_f32, 0.6, 0.45, 0.8, 0.7];
+            bars_telemetry = Some(hud_telemetry_card(
+                ui,
+                "Rede",
+                "42 MS",
+                info(),
+                TelemetryGraph::Bars(&bars),
+            ));
+            let (prect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 92.0), Sense::hover());
+            paint_tactical_grid(ui.painter(), prect);
+            paint_ambient_pool(ui.painter(), prect, vec2(0.15, 0.0), accent(), 1.0);
+            paint_ambient_pool(ui.painter(), prect, vec2(0.85, 1.0), magenta(), 0.9);
+            chamfer_panel(
+                ui.painter(),
+                prect,
+                CHAMFER_LG,
+                glass_drawer_fill(),
+                Stroke::new(BORDER_WIDTH, border()),
+                true,
+                Some(PanelBrackets {
+                    arm_len: 14.0,
+                    thickness: 1.5,
+                    color: info(),
+                }),
+            );
+            ui.painter().text(
+                prect.left_top() + vec2(18.0, 16.0),
+                Align2::LEFT_TOP,
+                "HUD · TELEMETRIA",
+                FontId::new(11.0, display()),
+                info(),
+            );
+            panel = Some(prect);
         })
         .response
         .rect;
@@ -1107,15 +1949,34 @@ pub(super) fn component_sample(ui: &mut egui::Ui) -> ComponentSample {
         live: live.unwrap(),
         waiting: waiting.unwrap(),
         stat: stat.unwrap(),
+        switch: switch.unwrap(),
+        switch_disabled: switch_disabled.unwrap(),
+        slider: slider.unwrap(),
+        telemetry: telemetry.unwrap(),
+        signal_telemetry: signal_telemetry.unwrap(),
+        bars_telemetry: bars_telemetry.unwrap(),
+        panel: panel.unwrap(),
     }
 }
 
 /// Debug-only native sample window: `INSTSCREEN_DEBUG_NEON_SAMPLE=1` opens it before the normal
 /// app initializes any profile, broker, media, tray or user data. Excluded from release builds.
 #[cfg(debug_assertions)]
-#[derive(Default)]
 struct NeonSampleApp {
     focus_requested: bool,
+    switch_on: bool,
+    slider_value: f32,
+}
+
+#[cfg(debug_assertions)]
+impl Default for NeonSampleApp {
+    fn default() -> Self {
+        Self {
+            focus_requested: false,
+            switch_on: true,
+            slider_value: 0.65,
+        }
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -1126,11 +1987,19 @@ impl eframe::App for NeonSampleApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(bg()).inner_margin(Margin::same(24)))
             .show(ui, |ui| {
-                let sample = component_sample(ui);
+                let sample =
+                    component_sample_state(ui, &mut self.switch_on, &mut self.slider_value);
                 debug_assert!(sample.frame.contains_rect(sample.primary.rect));
                 debug_assert!(sample.frame.contains_rect(sample.ghost.rect));
                 debug_assert!(sample.frame.contains_rect(sample.danger.rect));
                 debug_assert!(sample.frame.contains_rect(sample.stat.rect));
+                debug_assert!(sample.frame.contains_rect(sample.switch.rect));
+                debug_assert!(sample.frame.contains_rect(sample.switch_disabled.rect));
+                debug_assert!(sample.frame.contains_rect(sample.slider.rect));
+                debug_assert!(sample.frame.contains_rect(sample.telemetry.rect));
+                debug_assert!(sample.frame.contains_rect(sample.signal_telemetry.rect));
+                debug_assert!(sample.frame.contains_rect(sample.bars_telemetry.rect));
+                debug_assert!(sample.frame.contains_rect(sample.panel));
                 debug_assert!(sample.online.rect.width() > 20.0);
                 debug_assert!(sample.live.rect.width() > 20.0);
                 debug_assert!(sample.waiting.rect.width() > 20.0);
@@ -1366,5 +2235,822 @@ mod tests {
         });
         output.textures_delta.clear();
         assert_eq!(activated, Some(true));
+    }
+
+    fn leaf_shapes<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    leaf_shapes(s, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    fn rendered_shapes(output: &egui::FullOutput) -> Vec<&egui::Shape> {
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            leaf_shapes(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_texts(output: &egui::FullOutput) -> Vec<String> {
+        let mut out = Vec::new();
+        for shape in rendered_shapes(output) {
+            collect_texts(shape, &mut out);
+        }
+        out
+    }
+
+    fn run_ui_with(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut input = sample_input();
+        input.events = events;
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| draw(ui));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    fn composite_alpha(alphas: impl IntoIterator<Item = u8>) -> f32 {
+        let mut keep = 1.0_f32;
+        for alpha in alphas {
+            keep *= 1.0 - f32::from(alpha) / 255.0;
+        }
+        1.0 - keep
+    }
+
+    #[test]
+    fn tokens_v2_and_chamfer_scale_match_stitch() {
+        assert_eq!(CHAMFER_SM, 8.0);
+        assert_eq!(CHAMFER_MD, 12.0);
+        assert_eq!(CHAMFER_LG, 16.0);
+        assert_eq!(CHAMFER_CUT, CHAMFER_MD);
+        assert_eq!(GRID_STEP, 32.0);
+
+        assert_eq!(bg(), Color32::from_rgb(0x0A, 0x0A, 0x10));
+        assert_eq!(surface(), Color32::from_rgb(0x12, 0x12, 0x1C));
+        assert_eq!(surface_2(), Color32::from_rgb(0x1A, 0x1A, 0x28));
+        assert_eq!(surface_hover(), Color32::from_rgb(0x22, 0x22, 0x34));
+        assert_eq!(surface_hover(), s3());
+        assert_eq!(border(), Color32::from_rgb(0x2A, 0x2A, 0x3D));
+        assert_eq!(accent(), Color32::from_rgb(0xC6, 0xFF, 0x1A));
+        assert_eq!(magenta(), Color32::from_rgb(0xFF, 0x2E, 0x88));
+        assert_eq!(info(), Color32::from_rgb(0x22, 0xE1, 0xFF));
+        assert_eq!(text(), Color32::from_rgb(0xF2, 0xF2, 0xF7));
+        assert_eq!(muted_fg(), Color32::from_rgb(0x8A, 0x8A, 0xA3));
+        assert_eq!(dim(), Color32::from_rgb(0x5E, 0x5E, 0x74));
+        assert_eq!(subtle(), Color32::from_rgb(0x5E, 0x5E, 0x74));
+
+        let glass_hud = glass_hud_fill();
+        let hud_alpha = f32::from(glass_hud.a()) / 255.0;
+        assert!(
+            (0.80..=0.82).contains(&hud_alpha),
+            "glass HUD alpha {hud_alpha:.3} outside 0.80..=0.82"
+        );
+        assert_eq!(
+            glass_hud,
+            Color32::from_rgba_unmultiplied(0x0A, 0x0A, 0x10, glass_hud.a())
+        );
+        let glass_drawer = glass_drawer_fill();
+        assert_eq!(
+            glass_drawer,
+            Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x16, glass_drawer.a())
+        );
+        assert!((f32::from(glass_drawer.a()) / 255.0 - 0.92).abs() < 0.01);
+        assert!(glass_drawer.a() > glass_hud.a());
+
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(160.0, 80.0));
+        for cut in [CHAMFER_SM, CHAMFER_MD, CHAMFER_LG] {
+            let pts = chamfer_polygon(rect, cut);
+            assert_eq!(pts.len(), 6);
+            assert_eq!(pts[0], pos2(rect.left() + cut, rect.top()));
+            assert_eq!(pts[5], pos2(rect.left(), rect.top() + cut));
+            assert_eq!(pts[2], pos2(rect.right(), rect.bottom() - cut));
+            assert_eq!(pts[3], pos2(rect.right() - cut, rect.bottom()));
+            let dx = pts[0].x - pts[5].x;
+            let dy = pts[5].y - pts[0].y;
+            assert_eq!(dx, cut);
+            assert_eq!(dy, cut);
+            assert_eq!(dx.abs(), dy.abs());
+        }
+    }
+
+    #[test]
+    fn tactical_grid_draws_32px_lines_in_one_batch() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(96.0, 64.0));
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            paint_tactical_grid(ui.painter(), rect);
+        });
+        let mut lines = Vec::new();
+        for shape in rendered_shapes(&output) {
+            if let egui::Shape::LineSegment { points, stroke } = shape {
+                lines.push((*points, *stroke));
+            }
+        }
+        assert_eq!(lines.len(), 7, "4 vertical + 3 horizontal grid lines");
+        let expected = Color32::from_rgba_unmultiplied(42, 42, 61, 61);
+        let mut vertical = Vec::new();
+        let mut horizontal = Vec::new();
+        for (points, stroke) in lines {
+            assert_eq!(stroke.width, 1.0);
+            assert_eq!(stroke.color, expected);
+            assert!((f32::from(stroke.color.a()) / 255.0 - 0.24).abs() < 0.01);
+            if (points[0].x - points[1].x).abs() < 0.01 {
+                vertical.push(points[0].x);
+                assert_eq!(points[0].y, rect.top());
+                assert_eq!(points[1].y, rect.bottom());
+            } else {
+                horizontal.push(points[0].y);
+                assert_eq!(points[0].x, rect.left());
+                assert_eq!(points[1].x, rect.right());
+            }
+        }
+        vertical.sort_by(f32::total_cmp);
+        horizontal.sort_by(f32::total_cmp);
+        assert_eq!(vertical, vec![0.0, 32.0, 64.0, 96.0]);
+        assert_eq!(horizontal, vec![0.0, 32.0, 64.0]);
+    }
+
+    #[test]
+    fn ambient_pool_layers_hit_stitch_gradient_stops() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0));
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            paint_ambient_pool(ui.painter(), rect, vec2(0.5, 0.5), accent(), 1.0);
+        });
+        let mut circles = Vec::new();
+        for shape in rendered_shapes(&output) {
+            if let egui::Shape::Circle(circle) = shape {
+                circles.push((circle.center, circle.radius, circle.fill));
+            }
+        }
+        assert!(circles.len() >= 6, "expected concentric ambient layers");
+        let center = pos2(100.0, 50.0);
+        let extent = 200.0_f32;
+        for (c, radius, _) in &circles {
+            assert_eq!(*c, center);
+            assert!(*radius > 0.0);
+            assert!(*radius <= extent * 0.67 + 0.01);
+        }
+        for pair in circles.windows(2) {
+            assert!(
+                pair[0].1 > pair[1].1,
+                "layers must go from outer to inner radius"
+            );
+        }
+        assert!(circles[0].1 <= extent * 0.67 && circles[0].1 > extent * 0.5);
+        let center_alpha = composite_alpha(circles.iter().map(|(_, _, c)| c.a()));
+        assert!(
+            (0.10..=0.11).contains(&center_alpha),
+            "center ambient alpha {center_alpha:.3} outside 0.10..=0.11"
+        );
+        let mid_alpha = composite_alpha(
+            circles
+                .iter()
+                .filter(|(_, radius, _)| *radius >= extent * 0.35 - 0.01)
+                .map(|(_, _, c)| c.a()),
+        );
+        assert!(
+            (0.024..=0.036).contains(&mid_alpha),
+            "ambient alpha at 35% {mid_alpha:.3} should be ~0.03"
+        );
+
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            paint_ambient_pool(ui.painter(), rect, vec2(0.5, 0.5), accent(), 0.0);
+        });
+        let mut zero_circles = 0;
+        for shape in rendered_shapes(&output) {
+            if matches!(shape, egui::Shape::Circle(_)) {
+                zero_circles += 1;
+            }
+        }
+        assert_eq!(zero_circles, 0, "zero intensity draws nothing");
+    }
+
+    #[test]
+    fn hud_brackets_and_card_specular_draw_exact_geometry() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 60.0));
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            paint_hud_brackets(ui.painter(), rect, 12.0, 2.0, info());
+        });
+        let mut lines = Vec::new();
+        for shape in rendered_shapes(&output) {
+            if let egui::Shape::LineSegment { points, stroke } = shape {
+                lines.push((*points, *stroke));
+            }
+        }
+        assert_eq!(lines.len(), 8, "four L brackets = eight arms");
+        let corners = [
+            rect.left_top(),
+            rect.right_top(),
+            rect.left_bottom(),
+            rect.right_bottom(),
+        ];
+        for (points, stroke) in lines {
+            assert_eq!(stroke.width, 2.0);
+            assert_eq!(stroke.color, info());
+            let len = points[0].distance(points[1]);
+            assert!((len - 12.0).abs() < 0.01, "bracket arm length {len}");
+            assert!(
+                corners.iter().any(|c| *c == points[0] || *c == points[1]),
+                "every bracket arm starts at a rect corner"
+            );
+        }
+
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            paint_card_specular(ui.painter(), rect);
+        });
+        let mut specular = Vec::new();
+        for shape in rendered_shapes(&output) {
+            if let egui::Shape::LineSegment { points, stroke } = shape {
+                specular.push((*points, *stroke));
+            }
+        }
+        assert_eq!(specular.len(), 1);
+        let (points, stroke) = specular[0];
+        assert_eq!(stroke.width, 1.0);
+        assert_eq!(
+            stroke.color,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 15)
+        );
+        assert!((f32::from(stroke.color.a()) / 255.0 - 0.06).abs() < 0.005);
+        assert_eq!(points[0].x, rect.left());
+        assert_eq!(points[1].x, rect.right());
+        assert!((points[0].y - rect.top()).abs() <= 1.0);
+        assert!((points[1].y - rect.top()).abs() <= 1.0);
+    }
+
+    #[test]
+    fn chamfer_panel_applies_cut_specular_and_optional_brackets() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(180.0, 90.0));
+        let brackets = PanelBrackets {
+            arm_len: 10.0,
+            thickness: 1.5,
+            color: info(),
+        };
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            chamfer_panel(
+                ui.painter(),
+                rect,
+                CHAMFER_LG,
+                glass_drawer_fill(),
+                Stroke::new(BORDER_WIDTH, border()),
+                true,
+                Some(brackets),
+            );
+        });
+        let mut fill_points = None;
+        let mut lines = Vec::new();
+        for shape in rendered_shapes(&output) {
+            match shape {
+                egui::Shape::Path(path) if path.fill == glass_drawer_fill() => {
+                    fill_points = Some(path.points.clone());
+                }
+                egui::Shape::LineSegment { points, stroke } => {
+                    lines.push((*points, *stroke));
+                }
+                _ => {}
+            }
+        }
+        let pts = fill_points.expect("glass chamfer polygon painted");
+        assert_eq!(pts.len(), 6);
+        assert_eq!(pts[0], pos2(rect.left() + CHAMFER_LG, rect.top()));
+        assert_eq!(pts[5], pos2(rect.left(), rect.top() + CHAMFER_LG));
+        assert_eq!(pts[3], pos2(rect.right() - CHAMFER_LG, rect.bottom()));
+        assert_eq!(lines.len(), 9, "1 specular + 8 bracket arms");
+        let bracket_lines = lines
+            .iter()
+            .filter(|(_, stroke)| stroke.width == 1.5 && stroke.color == info())
+            .count();
+        assert_eq!(bracket_lines, 8);
+        let specular_lines = lines
+            .iter()
+            .filter(|(_, stroke)| {
+                stroke.width == 1.0
+                    && stroke.color == Color32::from_rgba_unmultiplied(255, 255, 255, 15)
+            })
+            .count();
+        assert_eq!(specular_lines, 1);
+
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            chamfer_panel(
+                ui.painter(),
+                rect,
+                CHAMFER_SM,
+                surface(),
+                Stroke::NONE,
+                false,
+                None,
+            );
+        });
+        let mut plain_lines = 0;
+        for shape in rendered_shapes(&output) {
+            if matches!(shape, egui::Shape::LineSegment { .. }) {
+                plain_lines += 1;
+            }
+        }
+        assert_eq!(plain_lines, 0);
+    }
+
+    fn render_switch(
+        ctx: &egui::Context,
+        on: &mut bool,
+        enabled: bool,
+        events: Vec<egui::Event>,
+    ) -> Response {
+        let mut response = None;
+        let mut input = sample_input();
+        input.events = events;
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                response = Some(tactile_switch(ui, on, accent(), enabled));
+            });
+        });
+        output.textures_delta.clear();
+        response.unwrap()
+    }
+
+    #[test]
+    fn tactile_switch_toggles_and_covers_hover_focus_active_disabled() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(52.0, 28.0));
+        let off = switch_paint(rect, false, accent(), true, false, false, false);
+        let on = switch_paint(rect, true, accent(), true, false, false, false);
+        assert!(off.knob_rect.center().x < rect.center().x);
+        assert!(on.knob_rect.center().x > rect.center().x);
+        assert_ne!(on.track_fill, off.track_fill);
+        assert_ne!(on.knob_fill, off.knob_fill);
+
+        let hovered = switch_paint(rect, false, accent(), true, true, false, false);
+        assert_ne!(hovered.track_fill, off.track_fill);
+        assert_ne!(hovered.knob_fill, off.knob_fill);
+        let active = switch_paint(rect, true, accent(), true, false, true, false);
+        assert_ne!(active.knob_rect, on.knob_rect);
+        assert_ne!(active.track_fill, on.track_fill);
+        let focused = switch_paint(rect, true, accent(), true, false, false, true);
+        assert!(focused.focus);
+        assert_eq!(focused.track_stroke.color, accent_hi());
+        let disabled = switch_paint(rect, true, accent(), false, true, true, true);
+        assert!(!disabled.focus);
+        assert_eq!(disabled.glow, None);
+        assert_eq!(
+            disabled,
+            switch_paint(rect, true, accent(), false, false, false, false)
+        );
+        assert_ne!(disabled.track_fill, on.track_fill);
+
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut on_toggle = true;
+        let first = render_switch(&ctx, &mut on_toggle, true, Vec::new());
+        let center = first.rect.center();
+        render_switch(
+            &ctx,
+            &mut on_toggle,
+            true,
+            vec![
+                egui::Event::PointerMoved(center),
+                pointer_button(center, true),
+            ],
+        );
+        render_switch(
+            &ctx,
+            &mut on_toggle,
+            true,
+            vec![pointer_button(center, false)],
+        );
+        assert!(!on_toggle, "clicking an on switch turns it off");
+
+        let mut locked = true;
+        let first = render_switch(&ctx, &mut locked, false, Vec::new());
+        let center = first.rect.center();
+        render_switch(
+            &ctx,
+            &mut locked,
+            false,
+            vec![
+                egui::Event::PointerMoved(center),
+                pointer_button(center, true),
+            ],
+        );
+        render_switch(
+            &ctx,
+            &mut locked,
+            false,
+            vec![pointer_button(center, false)],
+        );
+        assert!(locked, "disabled switch ignores clicks");
+    }
+
+    fn render_slider(
+        ctx: &egui::Context,
+        value: &mut f32,
+        range: RangeInclusive<f32>,
+        enabled: bool,
+        events: Vec<egui::Event>,
+    ) -> Response {
+        let mut response = None;
+        let mut input = sample_input();
+        input.events = events;
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(240.0);
+                response = Some(neon_slider(ui, value, range.clone(), accent(), enabled));
+            });
+        });
+        output.textures_delta.clear();
+        response.unwrap()
+    }
+
+    #[test]
+    fn neon_slider_interaction_and_visual_states() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 28.0));
+        let range = 0.0..=100.0;
+        let idle = slider_paint(
+            rect,
+            25.0,
+            range.clone(),
+            accent(),
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!((idle.fill_frac - 0.25).abs() < 1e-4);
+        let fill = idle.fill_rect.expect("quarter fill rect");
+        assert!((fill.width() - idle.track_rect.width() * 0.25).abs() < 0.1);
+        assert!(fill.left() >= idle.track_rect.left() - 0.01);
+        let min = slider_paint(
+            rect,
+            0.0,
+            range.clone(),
+            accent(),
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(min.fill_rect, None);
+        let max = slider_paint(
+            rect,
+            150.0,
+            range.clone(),
+            accent(),
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(max.fill_frac, 1.0);
+        assert!(max.thumb_rect.center().x > idle.thumb_rect.center().x);
+
+        let hovered = slider_paint(
+            rect,
+            25.0,
+            range.clone(),
+            accent(),
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_ne!(hovered.thumb_fill, idle.thumb_fill);
+        let active = slider_paint(
+            rect,
+            25.0,
+            range.clone(),
+            accent(),
+            true,
+            false,
+            true,
+            false,
+        );
+        assert_ne!(active.thumb_rect, idle.thumb_rect);
+        assert_ne!(active.track_fill, idle.track_fill);
+        let focused = slider_paint(
+            rect,
+            25.0,
+            range.clone(),
+            accent(),
+            true,
+            false,
+            false,
+            true,
+        );
+        assert!(focused.focus);
+        assert!(focused.glow.is_some());
+        let disabled = slider_paint(rect, 25.0, range.clone(), accent(), false, true, true, true);
+        assert!(!disabled.focus);
+        assert_eq!(disabled.glow, None);
+        assert_eq!(
+            disabled,
+            slider_paint(
+                rect,
+                25.0,
+                range.clone(),
+                accent(),
+                false,
+                false,
+                false,
+                false,
+            )
+        );
+        assert_ne!(disabled.fill, idle.fill);
+
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut value = 50.0_f32;
+        let first = render_slider(&ctx, &mut value, range.clone(), true, Vec::new());
+        let track = slider_track_rect(first.rect);
+        let target = pos2(track.left() + track.width() * 0.75, track.center().y);
+        render_slider(
+            &ctx,
+            &mut value,
+            range.clone(),
+            true,
+            vec![
+                egui::Event::PointerMoved(target),
+                pointer_button(target, true),
+            ],
+        );
+        render_slider(
+            &ctx,
+            &mut value,
+            range.clone(),
+            true,
+            vec![pointer_button(target, false)],
+        );
+        assert!(
+            (value - 75.0).abs() < 2.0,
+            "clicking at 75% of the track sets ~75, got {value}"
+        );
+
+        let mut locked = 50.0_f32;
+        let first = render_slider(&ctx, &mut locked, range.clone(), false, Vec::new());
+        let track = slider_track_rect(first.rect);
+        let target = pos2(track.left() + track.width() * 0.75, track.center().y);
+        render_slider(
+            &ctx,
+            &mut locked,
+            range.clone(),
+            false,
+            vec![
+                egui::Event::PointerMoved(target),
+                pointer_button(target, true),
+            ],
+        );
+        render_slider(
+            &ctx,
+            &mut locked,
+            range.clone(),
+            false,
+            vec![pointer_button(target, false)],
+        );
+        assert_eq!(locked, 50.0, "disabled slider ignores pointer");
+
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut keyed = 50.0_f32;
+        let first = render_slider(&ctx, &mut keyed, range.clone(), true, Vec::new());
+        ctx.memory_mut(|m| m.request_focus(first.id));
+        let mut raw = sample_input();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut output = ctx.run_ui(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(240.0);
+                let _ = neon_slider(ui, &mut keyed, range.clone(), accent(), true);
+            });
+        });
+        output.textures_delta.clear();
+        assert!(
+            keyed > 50.0,
+            "ArrowRight on a focused slider must increase value, got {keyed}"
+        );
+    }
+
+    #[test]
+    fn chamfer_progress_bar_clamps_and_paints_chamfered_fill() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 10.0));
+        assert_eq!(progress_fill_rect(rect, -0.5), None);
+        assert_eq!(progress_fill_rect(rect, 0.0), None);
+        let inner = rect.shrink(1.0);
+        let half = progress_fill_rect(rect, 0.5).expect("half fill");
+        assert!((half.width() / inner.width() - 0.5).abs() < 1e-4);
+        assert_eq!(half.left(), inner.left());
+        assert_eq!(half.height(), inner.height());
+        let full = progress_fill_rect(rect, 1.8).expect("clamped full fill");
+        assert_eq!(full, inner);
+
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            ui.set_width(200.0);
+            chamfer_progress_bar(ui, 0.5, accent(), 10.0);
+        });
+        let mut accent_fill = None;
+        let mut track_fill = None;
+        for shape in rendered_shapes(&output) {
+            if let egui::Shape::Path(path) = shape {
+                if path.fill == accent() {
+                    accent_fill = Some(path.points.clone());
+                } else if path.fill == input() {
+                    track_fill = Some(path.points.clone());
+                }
+            }
+        }
+        let pts = accent_fill.expect("progress fill painted in accent");
+        let track_pts = track_fill.expect("progress track painted");
+        assert_eq!(pts.len(), 6);
+        let min_x = pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let max_x = pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+        let track_min = track_pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let track_max = track_pts
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let expected = (track_max - track_min - 2.0) * 0.5;
+        assert!((max_x - min_x - expected).abs() < 1.0);
+    }
+
+    #[test]
+    fn hud_telemetry_card_renders_label_value_and_graphs() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let series = [0.2_f32, 0.8, 0.5, 0.65];
+        let mut response = None;
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            ui.set_width(240.0);
+            response = Some(hud_telemetry_card(
+                ui,
+                "Bitrate",
+                "2.4 MBPS",
+                accent(),
+                TelemetryGraph::Sparkline(&series),
+            ));
+        });
+        let resp = response.unwrap();
+        assert_eq!(resp.rect.height(), HUD_TELEMETRY_HEIGHT);
+        let texts = rendered_texts(&output);
+        assert!(texts.iter().any(|t| t.eq_ignore_ascii_case("BITRATE")));
+        assert!(texts.iter().any(|t| t == "2.4 MBPS"));
+        let mut glass_panel = false;
+        let mut spark = false;
+        for shape in rendered_shapes(&output) {
+            if let egui::Shape::Path(path) = shape {
+                if path.fill == glass_hud_fill() && path.points.len() == 6 {
+                    glass_panel = true;
+                }
+                if path.stroke.width == 1.6 && path.points.len() == series.len() {
+                    spark = true;
+                }
+            }
+        }
+        assert!(glass_panel, "telemetry card uses glass HUD surface");
+        assert!(spark, "sparkline painted inside telemetry card");
+
+        let bars = [0.2_f32, 0.8, 0.5];
+        let mut response = None;
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            ui.set_width(240.0);
+            response = Some(hud_telemetry_card(
+                ui,
+                "Sinal",
+                "82%",
+                accent(),
+                TelemetryGraph::Bars(&bars),
+            ));
+        });
+        let resp = response.unwrap();
+        let mut bar_rects = Vec::new();
+        for shape in rendered_shapes(&output) {
+            if let egui::Shape::Rect(r) = shape
+                && resp.rect.contains_rect(r.rect)
+            {
+                bar_rects.push(r.rect);
+            }
+        }
+        bar_rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert_eq!(bar_rects.len(), 3, "one bar per data point");
+        assert!(bar_rects[1].height() > bar_rects[0].height());
+
+        let mut response = None;
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            ui.set_width(240.0);
+            response = Some(hud_telemetry_card(
+                ui,
+                "Link",
+                "OK",
+                accent(),
+                TelemetryGraph::Signal(0),
+            ));
+        });
+        let resp = response.unwrap();
+        let mut fills = Vec::new();
+        for shape in rendered_shapes(&output) {
+            if let egui::Shape::Rect(r) = shape
+                && resp.rect.contains_rect(r.rect)
+            {
+                fills.push(r.fill);
+            }
+        }
+        assert_eq!(fills.len(), 3, "signal graph draws three bars");
+        assert!(fills.iter().all(|c| *c == s3()));
+
+        let mut response = None;
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            ui.set_width(240.0);
+            response = Some(hud_telemetry_card(
+                ui,
+                "Link",
+                "ÓTIMO",
+                accent(),
+                TelemetryGraph::Signal(3),
+            ));
+        });
+        let resp = response.unwrap();
+        let mut fills = Vec::new();
+        for shape in rendered_shapes(&output) {
+            if let egui::Shape::Rect(r) = shape
+                && resp.rect.contains_rect(r.rect)
+            {
+                fills.push(r.fill);
+            }
+        }
+        assert_eq!(fills.len(), 3);
+        assert!(fills.iter().all(|c| *c == ok()));
+    }
+
+    #[test]
+    fn debug_sample_covers_v2_controls_and_surfaces() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let mut sample = None;
+        let output = run_ui_with(&ctx, Vec::new(), |ui| {
+            sample = Some(component_sample(ui));
+        });
+        let s = sample.unwrap();
+        assert!(s.frame.contains_rect(s.switch.rect));
+        assert!(s.frame.contains_rect(s.switch_disabled.rect));
+        assert!(s.frame.contains_rect(s.slider.rect));
+        assert!(s.frame.contains_rect(s.telemetry.rect));
+        assert!(s.frame.contains_rect(s.signal_telemetry.rect));
+        assert!(s.frame.contains_rect(s.bars_telemetry.rect));
+        assert_eq!(s.telemetry.rect.height(), HUD_TELEMETRY_HEIGHT);
+        assert!(s.panel.width() > 100.0 && s.panel.height() > 40.0);
+        let mut lines = 0;
+        let mut glass_drawer = false;
+        for shape in rendered_shapes(&output) {
+            match shape {
+                egui::Shape::LineSegment { .. } => lines += 1,
+                egui::Shape::Path(path) if path.fill == glass_drawer_fill() => {
+                    glass_drawer = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(lines > 8, "sample paints tactical grid and/or brackets");
+        assert!(glass_drawer, "sample paints glass drawer panel");
     }
 }
