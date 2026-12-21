@@ -225,4 +225,25 @@ mod tests {
         assert_eq!(frames_to_render(0, 100_000, 8192), 8192);
         assert_eq!(frames_to_render(9000, 100_000, 8192), 8192);
     }
+
+    #[test]
+    fn playback_mix_applies_per_origin_gain_and_master_volume() {
+        let pb = Playback {
+            srcs: Arc::default(),
+            tuning: STREAM,
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        };
+        pb.push_from(0, &[0.5; 16]);
+        pb.push_from(1, &[0.5; 16]);
+        pb.set_source_gain(0, 0.25);
+        pb.set_source_gain(1, 0.0);
+        let mut out = [0.0f32; 16];
+        let mut srcs = pb.srcs.lock().unwrap();
+        assert!(mix_active(&mut srcs, &mut out, 8, 0.8));
+        assert!(
+            out.iter().all(|&v| (v - 0.1).abs() < 1e-6),
+            "per-origin gain times master volume scales the real mix: {out:?}"
+        );
+    }
 }

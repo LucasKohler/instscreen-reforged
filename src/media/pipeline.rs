@@ -1,10 +1,17 @@
 //! Portable video presets.
 
 use super::encoder::{
-    EncoderConfig, Layer, LayerSpec, SOFTWARE_LOW_BITRATE_BPS, SOFTWARE_MAX_FPS,
-    SOFTWARE_MAX_HEIGHT, software_low_config,
+    EncoderConfig, Layer, LayerSpec, SOFTWARE_LOW_BITRATE_BPS, software_low_config,
 };
 use super::gpu::fit_size;
+
+/// Screen low layer: a real 360p30 rendition of the same capture, used
+/// by screen thumbnails and the focused-track fallback. The bitrate is
+/// the 720p30 software ceiling scaled by the quarter pixel area of 360p
+/// (2.5 Mbps / 4 = 0.625 Mbps).
+const SCREEN_LOW_HEIGHT: u32 = 360;
+const SCREEN_LOW_FPS: u32 = 30;
+const SCREEN_LOW_BITRATE_BPS: u32 = SOFTWARE_LOW_BITRATE_BPS / 4;
 
 /// Webcam high layer ceiling: the camera's best mode up to 1080p
 /// (see `crate::media::webcam::pick_best_mode`).
@@ -123,8 +130,10 @@ impl Preset {
 
     /// The two hardware layers this preset derives from one capture: the
     /// preset itself as [`Layer::High`] (1080p60 for the default preset)
-    /// and, when it is not already identical, a [`Layer::Low`] capped at
-    /// 720p30 ([`SOFTWARE_MAX_HEIGHT`]/[`SOFTWARE_MAX_FPS`], 2.5 Mbps).
+    /// and, when it is not already identical, a real [`Layer::Low`]
+    /// capped at 360p30 (`SCREEN_LOW_HEIGHT`/`SCREEN_LOW_FPS`, bitrate
+    /// scaled to 0.625 Mbps for screen text). This is the layer screen
+    /// thumbnails and the focused-track fallback actually decode to.
     /// A preset already at or below the low cap collapses to the single
     /// high layer, so small/test presets keep their old behaviour.
     pub fn layer_plan(&self, src_w: u32, src_h: u32) -> Vec<LayerSpec> {
@@ -132,9 +141,9 @@ impl Preset {
         let (hi_w, hi_h) = fit_size(src_w, src_h, preset_h);
         let hi_fps = self.fps.max(1);
         let high = LayerSpec::new(Layer::High, self.encoder_config(hi_w, hi_h));
-        let low_h = preset_h.min(SOFTWARE_MAX_HEIGHT);
+        let low_h = preset_h.min(SCREEN_LOW_HEIGHT);
         let (low_w, low_hpx) = fit_size(src_w, src_h, low_h);
-        let low_fps = hi_fps.min(SOFTWARE_MAX_FPS);
+        let low_fps = hi_fps.min(SCREEN_LOW_FPS);
         if (low_w, low_hpx, low_fps) == (hi_w, hi_h, hi_fps) {
             return vec![high];
         }
@@ -144,7 +153,7 @@ impl Preset {
                 width: low_w,
                 height: low_hpx,
                 fps: low_fps,
-                bitrate: SOFTWARE_LOW_BITRATE_BPS.min(self.kbps.saturating_mul(1000).max(1)),
+                bitrate: SCREEN_LOW_BITRATE_BPS.min(self.kbps.saturating_mul(1000).max(1)),
                 layer: Layer::Low,
             },
         );
@@ -192,13 +201,12 @@ impl Preset {
     }
 
     /// The single layer offered when no GPU encoder is available: the
-    /// plan's low layer when there is one, otherwise the preset itself
-    /// capped by [`software_low_config`] (never above 720p30).
+    /// preset itself capped by [`software_low_config`] (never above
+    /// 720p30 / 2.5 Mbps), tagged [`Layer::Low`]. It deliberately does
+    /// not reuse the hardware 360p30 low layer: software H.264's ceiling
+    /// is 720p30 regardless of the hardware plan.
     pub fn software_layer_plan(&self, src_w: u32, src_h: u32) -> Vec<LayerSpec> {
         let plan = self.layer_plan(src_w, src_h);
-        if let Some(low) = plan.iter().find(|s| s.layer == Layer::Low) {
-            return vec![*low];
-        }
         vec![LayerSpec::new(Layer::Low, software_low_config(plan[0].cfg))]
     }
 }
@@ -281,7 +289,7 @@ mod tests {
     // ---- 1.1: plano de camadas derivado da mesma captura ----
 
     #[test]
-    fn layer_plan_1080p60_derives_720p30_low_from_same_source() {
+    fn layer_plan_1080p60_derives_360p30_low_from_same_source() {
         let p = Preset::ALL
             .iter()
             .map(|(_, p)| *p)
@@ -298,15 +306,43 @@ mod tests {
         assert_eq!(plan[1].layer, Layer::Low);
         assert_eq!(
             (plan[1].width(), plan[1].height(), plan[1].fps()),
-            (1280, 720, 30)
+            (640, 360, 30)
         );
-        assert_eq!(plan[1].cfg.bitrate, SOFTWARE_LOW_BITRATE_BPS);
-        // Fonte menor que 720p: as duas ficam no tamanho da fonte, sem upscale.
+        assert_eq!(plan[1].cfg.bitrate, SCREEN_LOW_BITRATE_BPS);
+        // Fonte 800x600: alta mantém o tamanho da fonte; baixa cabe em
+        // 360p mantendo a proporção (480x360), sem upscale.
         let small = p.layer_plan(800, 600);
         assert_eq!((small[0].width(), small[0].height()), (800, 600));
         assert_eq!(
             (small[1].width(), small[1].height(), small[1].fps()),
-            (800, 600, 30)
+            (480, 360, 30)
+        );
+        assert_eq!(small[1].cfg.bitrate, SCREEN_LOW_BITRATE_BPS);
+    }
+
+    #[test]
+    fn modo_leve_thumbnails360_uses_real_360p30_screen_low_layer() {
+        let p = Preset::ALL
+            .iter()
+            .map(|(_, p)| *p)
+            .find(|p| p.height == 1080 && p.fps == 60)
+            .expect("1080p60");
+        let plan = p.layer_plan(1920, 1080);
+        let low = plan
+            .iter()
+            .find(|s| s.layer == Layer::Low)
+            .expect("camada baixa de tela");
+        assert_eq!(
+            (low.width(), low.height(), low.fps()),
+            (640, 360, 30),
+            "Thumbnails360 precisa de uma baixa 360p30 real"
+        );
+        assert!(low.height() <= 360);
+        assert!(low.fps() <= 30);
+        assert!(
+            low.cfg.bitrate > 0 && low.cfg.bitrate <= SOFTWARE_LOW_BITRATE_BPS / 2,
+            "bitrate proporcional ao 360p30, não o teto de 720p30: {}",
+            low.cfg.bitrate
         );
     }
 
@@ -314,9 +350,9 @@ mod tests {
     fn layer_plan_collapses_when_preset_already_at_the_low_cap() {
         for p in [
             Preset {
-                height: 720,
+                height: 360,
                 fps: 30,
-                kbps: 2500,
+                kbps: 625,
             },
             Preset {
                 height: 180,
@@ -328,19 +364,21 @@ mod tests {
             assert_eq!(plan.len(), 1, "{p:?} não precisa de segunda camada");
             assert_eq!(plan[0].layer, Layer::High);
         }
-        // 720p60: mesma resolução, cadências distintas -> duas camadas.
-        let p60 = Preset {
-            height: 720,
-            fps: 60,
-            kbps: 4000,
-        };
-        let plan = p60.layer_plan(1920, 1080);
-        assert_eq!(plan.len(), 2);
-        assert_eq!(
-            (plan[1].width(), plan[1].height(), plan[1].fps()),
-            (1280, 720, 30)
-        );
-        assert_eq!(plan[1].cfg.bitrate, SOFTWARE_LOW_BITRATE_BPS);
+        // 720p30 e 720p60: a alta fica em 720p e a baixa desce para 360p30.
+        for (fps, kbps) in [(30, 2500), (60, 4000)] {
+            let p = Preset {
+                height: 720,
+                fps,
+                kbps,
+            };
+            let plan = p.layer_plan(1920, 1080);
+            assert_eq!(plan.len(), 2, "{p:?}");
+            assert_eq!(
+                (plan[1].width(), plan[1].height(), plan[1].fps()),
+                (640, 360, 30)
+            );
+            assert_eq!(plan[1].cfg.bitrate, SCREEN_LOW_BITRATE_BPS);
+        }
     }
 
     #[test]
