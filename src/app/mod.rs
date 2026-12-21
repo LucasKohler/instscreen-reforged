@@ -233,9 +233,11 @@ fn plan_start_audio(
             session_override: None,
         });
     }
+    let legacy_silent = matches!(&cfg.audio, AudioChoice::Off)
+        || matches!(&cfg.audio, AudioChoice::Apps(list) if list.is_empty());
     if let Some(choice) = audio_override {
         let smart = resolve_audio_choice(choice, &cfg.audio_excluded_apps, resolve_app)?;
-        let mode = if matches!(cfg.audio, AudioChoice::Off) {
+        let mode = if legacy_silent {
             AudioMode::Off
         } else {
             smart.clone()
@@ -243,6 +245,12 @@ fn plan_start_audio(
         return Ok(StartAudioPlan {
             mode,
             session_override: Some(choice.clone()),
+        });
+    }
+    if legacy_silent {
+        return Ok(StartAudioPlan {
+            mode: AudioMode::Off,
+            session_override: None,
         });
     }
     resolve_audio_choice(&cfg.audio, &cfg.audio_excluded_apps, resolve_app).map(|mode| {
@@ -482,7 +490,7 @@ fn apply_audio_rule_apply_with_resolvers(
         None
     };
     let master_off = matches!(cfg.audio, AudioChoice::Off);
-    let mut touched: Vec<usize> = Vec::new();
+    let mut targets: Vec<(usize, AudioMode)> = Vec::new();
     if let Some(desired) = desired.as_ref() {
         for i in 0..session_modes.len() {
             let override_choice = session_override_modes.get(i).and_then(|mode| mode.as_ref());
@@ -497,31 +505,27 @@ fn apply_audio_rule_apply_with_resolvers(
                 Ok(Some(target)) => target,
                 Ok(None) => continue,
                 Err(e) => {
-                    let error = finish_audio_rollback(
-                        cfg,
-                        included,
-                        snapshot,
-                        &session_modes,
-                        &touched,
-                        &mut reconfigure,
-                        e,
-                    );
-                    return Err(error);
+                    snapshot.restore(cfg, included);
+                    return Err(e);
                 }
             };
-            touched.push(i);
-            if let Err(e) = reconfigure(i, &target) {
-                let error = finish_audio_rollback(
-                    cfg,
-                    included,
-                    snapshot,
-                    &session_modes,
-                    &touched,
-                    &mut reconfigure,
-                    e,
-                );
-                return Err(error);
-            }
+            targets.push((i, target));
+        }
+    }
+    let mut touched: Vec<usize> = Vec::new();
+    for (i, target) in targets {
+        touched.push(i);
+        if let Err(e) = reconfigure(i, &target) {
+            let error = finish_audio_rollback(
+                cfg,
+                included,
+                snapshot,
+                &session_modes,
+                &touched,
+                &mut reconfigure,
+                e,
+            );
+            return Err(error);
         }
     }
     if let Err(e) = persist(cfg) {
@@ -3964,8 +3968,6 @@ mod tests {
             audio_excluded_apps: vec!["zoom".into()],
             ..Default::default()
         };
-        let previous = AudioMode::ExcludeApps(vec!["discord".into()]);
-        let desired = AudioMode::ExcludeApps(vec!["zoom".into()]);
         let unresolved = AudioChoice::Apps(Vec::new());
         let mut calls = Vec::new();
         let mut persisted = false;
@@ -3974,7 +3976,10 @@ mod tests {
             &mut included,
             snapshot,
             super::AudioRuleApply {
-                session_modes: vec![previous.clone(), AudioMode::Off],
+                session_modes: vec![
+                    AudioMode::ExcludeApps(vec!["discord".into()]),
+                    AudioMode::Off,
+                ],
                 session_override_modes: vec![None, Some(unresolved)],
                 restoring_from_off: true,
                 sync_audio: false,
@@ -3999,10 +4004,9 @@ mod tests {
             !persisted,
             "não pode persistir depois de falhar a resolução"
         );
-        assert_eq!(
-            calls,
-            vec![(0, desired), (0, previous)],
-            "rollback devolve a sessão já tocada ao modo anterior"
+        assert!(
+            calls.is_empty(),
+            "nenhuma sessão pode ser reconfigurada quando a pré-resolução falha"
         );
         assert_eq!(cfg.audio, AudioChoice::Off, "rollback de cfg.audio");
         assert_eq!(
@@ -4031,7 +4035,6 @@ mod tests {
             audio_excluded_apps: vec!["zoom".into()],
             ..Default::default()
         };
-        let previous = AudioMode::ExcludeApps(vec!["discord".into()]);
         let desired = AudioMode::ExcludeApps(vec!["zoom".into()]);
         let mut calls = Vec::new();
         let mut persisted = false;
@@ -4040,7 +4043,10 @@ mod tests {
             &mut included,
             snapshot,
             super::AudioRuleApply {
-                session_modes: vec![previous.clone(), AudioMode::Off],
+                session_modes: vec![
+                    AudioMode::ExcludeApps(vec!["discord".into()]),
+                    AudioMode::Off,
+                ],
                 session_override_modes: vec![
                     None,
                     Some(AudioChoice::Apps(vec!["game.exe".into()])),
@@ -4068,16 +4074,83 @@ mod tests {
 
         assert_eq!(result, Err("game.exe não está aberto.".into()));
         assert!(!persisted, "falha do app fechado não pode persistir");
-        assert_eq!(
-            calls,
-            vec![(0, desired), (0, previous)],
-            "rollback restaura a sessão já tocada e nunca aplica o PID antigo"
+        assert!(
+            calls.is_empty(),
+            "nenhuma sessão reconfigurada na falha de resolução e nunca aplica o PID antigo"
         );
         assert!(!calls.iter().any(|(_, mode)| {
             matches!(mode, AudioMode::Apps(apps) if apps.iter().any(|(pid, _)| *pid == 7))
         }));
         assert_eq!(cfg.audio, AudioChoice::Off);
         assert_eq!(cfg.audio_excluded_apps, vec!["discord".to_string()]);
+    }
+
+    #[test]
+    fn smart_share_restore_from_off_resolution_failure_skips_all_reconfigure() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Off,
+            audio_app_mode: AudioAppMode::Include,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = vec!["old.exe".to_string()];
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio = AudioChoice::Auto;
+        cfg.audio_excluded_apps = vec!["zoom".into()];
+        included = vec!["new.exe".to_string()];
+        let previous = AudioMode::ExcludeApps(vec!["discord".into()]);
+        let desired = AudioMode::ExcludeApps(vec!["zoom".into()]);
+        let mut calls = Vec::new();
+        let mut persisted = false;
+        let result = super::apply_audio_rule_apply_with_resolvers(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![previous, AudioMode::Off],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["closed.exe".into()])),
+                ],
+                restoring_from_off: true,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |_| Ok(desired.clone()),
+            // Mock de resolução: executável fechado é uma falha difícil de provocar aqui.
+            |choice, _| match choice {
+                AudioChoice::Apps(apps) if apps.iter().any(|exe| exe == "closed.exe") => {
+                    Err("closed.exe não está aberto.".into())
+                }
+                _ => Ok(AudioMode::Off),
+            },
+            |_| {
+                persisted = true;
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Err("closed.exe não está aberto.".into()));
+        assert!(!persisted, "falha de resolução não pode persistir");
+        assert!(
+            calls.is_empty(),
+            "sessão normal não pode reconfigurar antes de todas resolverem: {calls:?}"
+        );
+        assert_eq!(cfg.audio, AudioChoice::Off, "snapshot restaura cfg.audio");
+        assert_eq!(cfg.audio_app_mode, AudioAppMode::Include);
+        assert_eq!(cfg.audio_excluded_apps, vec!["discord".to_string()]);
+        assert_eq!(
+            included,
+            vec!["old.exe".to_string()],
+            "snapshot restaura included"
+        );
     }
 
     #[test]
@@ -5006,6 +5079,40 @@ mod tests {
             drop(broker);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn legacy_empty_apps_profile_starts_smart_share_silent() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioChoice};
+
+        let fake = |exe: &str| Ok((123, exe.trim_end_matches(".exe").to_string()));
+        let cfg = AppConfig {
+            audio: AudioChoice::Apps(Vec::new()),
+            ..Default::default()
+        };
+        let plan = super::plan_start_audio(
+            &cfg,
+            true,
+            Some(&AudioChoice::Apps(vec!["game.exe".into()])),
+            fake,
+        )
+        .expect("Smart Share resolve com perfil legado vazio");
+        assert_eq!(
+            plan.mode,
+            AudioMode::Off,
+            "perfil legado Include vazio não pode vazar áudio do jogo"
+        );
+        assert_eq!(
+            plan.session_override,
+            Some(AudioChoice::Apps(vec!["game.exe".into()])),
+            "o spec do Smart Share precisa ficar guardado para religar depois"
+        );
+
+        let plan_none =
+            super::plan_start_audio(&cfg, true, None, fake).expect("perfil legado vazio inicia");
+        assert_eq!(plan_none.mode, AudioMode::Off);
+        assert_eq!(plan_none.session_override, None);
     }
 
     #[test]
