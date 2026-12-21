@@ -2865,8 +2865,8 @@ impl App {
             self.refresh_sources(&ctx_clone);
         }
         if forget_saved {
-            self.cfg.screencast_tokens.clear();
-            self.cfg.screencast_window_token = None;
+            #[cfg(target_os = "linux")]
+            crate::capture::forget_selections(&mut self.cfg);
             self.cfg.save();
         }
         if convite_click {
@@ -3147,8 +3147,8 @@ impl App {
                                     )
                                     .clicked()
                                 {
-                                    self.cfg.screencast_tokens.clear();
-                                    self.cfg.screencast_window_token = None;
+                                    #[cfg(target_os = "linux")]
+                                    crate::capture::forget_selections(&mut self.cfg);
                                     self.cfg.save();
                                 }
                             }
@@ -6958,7 +6958,7 @@ mod tests {
         {
             let mut last = app.sessions[0].last.lock().unwrap();
             last.fps_encoded = 61.0;
-            last.kbps = 8200;
+            last.kbps = 8200.0;
             last.encode_p99 = 17.5;
             last.target_kbps = 9000;
         }
