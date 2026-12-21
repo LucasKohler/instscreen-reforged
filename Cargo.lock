@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "instscreen"
-version = "0.10.1"
+version = "1.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",

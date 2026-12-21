@@ -3,7 +3,7 @@
 ; Registers instscreen:// for the current user in HKCU and bundles the MIT notice.
 
 #ifndef AppVersion
-  #define AppVersion "0.10.1"
+  #define AppVersion "1.0.0"
 #endif
 
 [Setup]
