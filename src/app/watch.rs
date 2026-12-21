@@ -3849,12 +3849,13 @@ impl App {
         let mut dock_ids: Vec<egui::Id> = Vec::new();
         let mut dock_focused: Option<egui::Id> = None;
         if show_ui {
-            let dock_h = 58.0;
             let dock_w = if count >= 2 {
                 (full.width() - 40.0).clamp(460.0, 1200.0)
             } else {
                 (full.width() - 40.0).clamp(340.0, 1200.0)
             };
+            let compact = dock_w < 1180.0;
+            let dock_h = if compact { 100.0 } else { 58.0 };
             let dock_rect = Rect::from_min_size(
                 pos2(
                     full.center().x - dock_w * 0.5,
@@ -3875,12 +3876,7 @@ impl App {
                     color: info(),
                 }),
             );
-            let mut b = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(dock_rect.shrink2(vec2(14.0, 10.0)))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            b.spacing_mut().item_spacing.x = 8.0;
+            let dock_inner = dock_rect.shrink2(vec2(14.0, 10.0));
             let focus_idx = self.focus.min(count.saturating_sub(1));
             let focus_webcam =
                 count >= 2 && self.watches[focus_idx].focus_kind == TrackKind::Webcam;
@@ -3892,242 +3888,236 @@ impl App {
             let focus_pct =
                 (self.effective_stream_vol(focus_volume, focus_muted) * 100.0).round() as u32;
             let all_muted = self.cfg.stream_volume == 0.0 || self.watches.iter().all(|s| s.muted);
-            if count == 1 {
-                let glyph = if all_muted { "\u{E74F}" } else { "\u{E767}" };
-                let glyph_color = if all_muted { live_tx() } else { tx() };
-                let mute_resp = track_dock_control(
-                    b.add(
-                        egui::Button::new(icon(glyph, 16.0, glyph_color))
-                            .frame(false)
-                            .min_size(vec2(24.0, 28.0)),
-                    )
-                    .on_hover_text(if all_muted {
-                        "Ativar som"
+            let slider_w = if compact {
+                120.0
+            } else if count == 1 {
+                160.0
+            } else {
+                150.0
+            };
+            let mut render_dock = |b: &mut egui::Ui, transport: bool| {
+                if !transport {
+                    let fs_text = if self.fullscreen {
+                        "\u{E73F}  SAIR DA TELA CHEIA"
                     } else {
-                        "Mutar"
-                    }),
-                    &mut dock_ids,
-                    &mut dock_focused,
-                );
-                if mute_resp.clicked() {
-                    if all_muted {
-                        if self.cfg.stream_volume == 0.0 {
-                            self.cfg.stream_volume = 0.8;
-                            self.persist_config();
+                        "\u{E740}  TELA CHEIA"
+                    };
+                    if track_dock_control(ghost(b, fs_text, 34.0), &mut dock_ids, &mut dock_focused)
+                        .on_hover_text("Tela cheia (F11)")
+                        .clicked()
+                    {
+                        if self.pip {
+                            self.set_pip(b.ctx(), false);
                         }
-                        self.unmute_all_streams();
+                        self.fullscreen = !self.fullscreen;
+                        b.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                    }
+                    let sair_hint = if count == 1 {
+                        "Parar de assistir"
                     } else {
-                        for s in &mut self.watches {
-                            s.muted = true;
+                        "Parar de assistir todas as telas"
+                    };
+                    if track_dock_control(danger(b, "SAIR", 34.0), &mut dock_ids, &mut dock_focused)
+                        .on_hover_text(sair_hint)
+                        .clicked()
+                    {
+                        if count == 1 {
+                            leave_one = true;
+                        } else {
+                            leave_all = true;
                         }
+                    }
+                    self.player_dock_extra_controls(b, &mut dock_ids, &mut dock_focused);
+                    if count == 1 {
+                        b.label(muted("some em 3 s", 10.0));
+                    }
+                    return;
+                }
+                if count == 1 {
+                    let glyph = if all_muted { "\u{E74F}" } else { "\u{E767}" };
+                    let glyph_color = if all_muted { live_tx() } else { tx() };
+                    let mute_resp = track_dock_control(
+                        b.add(
+                            egui::Button::new(icon(glyph, 16.0, glyph_color))
+                                .frame(false)
+                                .min_size(vec2(24.0, 28.0)),
+                        )
+                        .on_hover_text(if all_muted {
+                            "Ativar som"
+                        } else {
+                            "Mutar"
+                        }),
+                        &mut dock_ids,
+                        &mut dock_focused,
+                    );
+                    if mute_resp.clicked() {
+                        if all_muted {
+                            if self.cfg.stream_volume == 0.0 {
+                                self.cfg.stream_volume = 0.8;
+                                self.persist_config();
+                            }
+                            self.unmute_all_streams();
+                        } else {
+                            for s in &mut self.watches {
+                                s.muted = true;
+                            }
+                            self.sync_watch_volumes();
+                        }
+                    }
+                    let mut vol = self.cfg.stream_volume * 100.0;
+                    let slider_resp = track_dock_control(
+                        b.allocate_ui_with_layout(
+                            vec2(slider_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| neon_slider(ui, &mut vol, 0.0..=100.0, acc(), true),
+                        )
+                        .inner,
+                        &mut dock_ids,
+                        &mut dock_focused,
+                    );
+                    if slider_resp.changed() {
+                        self.cfg.stream_volume = vol / 100.0;
                         self.sync_watch_volumes();
                     }
-                }
-            }
-            if count == 1 {
-                let mut vol = self.cfg.stream_volume * 100.0;
-                let slider_resp = track_dock_control(
-                    b.allocate_ui_with_layout(
-                        vec2(160.0, 28.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| neon_slider(ui, &mut vol, 0.0..=100.0, acc(), true),
+                    if slider_resp.drag_stopped() {
+                        self.persist_config();
+                    }
+                    let _ = slider_resp.on_hover_text("Volume da transmissão");
+                    b.label(muted(format!("{focus_pct}%"), 11.0).color(acc()));
+                    if track_dock_control(
+                        ghost(b, "SOM E QUALIDADE", 34.0),
+                        &mut dock_ids,
+                        &mut dock_focused,
                     )
-                    .inner,
-                    &mut dock_ids,
-                    &mut dock_focused,
-                );
-                if slider_resp.changed() {
-                    self.cfg.stream_volume = vol / 100.0;
-                    self.sync_watch_volumes();
-                }
-                if slider_resp.drag_stopped() {
-                    self.persist_config();
-                }
-                let _ = slider_resp.on_hover_text("Volume da transmissão");
-                b.label(muted(format!("{focus_pct}%"), 11.0).color(acc()));
-                if track_dock_control(
-                    ghost(&mut b, "SOM E QUALIDADE", 34.0),
-                    &mut dock_ids,
-                    &mut dock_focused,
-                )
-                .on_hover_text("Abrir som e qualidade")
-                .clicked()
-                {
-                    sound_quality_open = !sound_quality_open;
-                }
-                let fs_text = if self.fullscreen {
-                    "\u{E73F}  SAIR DA TELA CHEIA"
-                } else {
-                    "\u{E740}  TELA CHEIA"
-                };
-                if track_dock_control(
-                    ghost(&mut b, fs_text, 34.0),
-                    &mut dock_ids,
-                    &mut dock_focused,
-                )
-                .on_hover_text("Tela cheia (F11)")
-                .clicked()
-                {
-                    if self.pip {
-                        self.set_pip(b.ctx(), false);
+                    .on_hover_text("Abrir som e qualidade")
+                    .clicked()
+                    {
+                        sound_quality_open = !sound_quality_open;
                     }
-                    self.fullscreen = !self.fullscreen;
-                    b.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-                }
-                if track_dock_control(
-                    danger(&mut b, "SAIR", 34.0),
-                    &mut dock_ids,
-                    &mut dock_focused,
-                )
-                .on_hover_text("Parar de assistir")
-                .clicked()
-                {
-                    leave_one = true;
-                }
-                self.player_dock_extra_controls(&mut b, &mut dock_ids, &mut dock_focused);
-                b.label(muted("some em 3 s", 10.0));
-            } else if focus_webcam {
-                b.label(muted(format!("ÁUDIO · {focus_label} · {focus_pct}%"), 11.5).color(tx()));
-                if track_dock_control(
-                    ghost(&mut b, "SOM & QUALIDADE", 34.0),
-                    &mut dock_ids,
-                    &mut dock_focused,
-                )
-                .on_hover_text("Abrir som e qualidade")
-                .clicked()
-                {
-                    sound_quality_open = !sound_quality_open;
-                }
-                let tip = if room_full {
-                    "Sala cheia: 4 pessoas já estão transmitindo"
+                } else if focus_webcam {
+                    b.label(
+                        muted(format!("ÁUDIO · {focus_label} · {focus_pct}%"), 11.5).color(tx()),
+                    );
+                    if track_dock_control(
+                        ghost(b, "SOM & QUALIDADE", 34.0),
+                        &mut dock_ids,
+                        &mut dock_focused,
+                    )
+                    .on_hover_text("Abrir som e qualidade")
+                    .clicked()
+                    {
+                        sound_quality_open = !sound_quality_open;
+                    }
+                    let tip = if room_full {
+                        "Sala cheia: 4 pessoas já estão transmitindo"
+                    } else {
+                        "Abrir a escolha de tela para transmitir também"
+                    };
+                    let btn = track_dock_control(
+                        b.add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 34.0))
+                            .inner,
+                        &mut dock_ids,
+                        &mut dock_focused,
+                    )
+                    .on_hover_text(tip);
+                    if btn.clicked() && !room_full {
+                        transmit_also = true;
+                    }
+                    if room_full {
+                        b.label(muted("SALA CHEIA", 10.0).color(warn()));
+                    }
                 } else {
-                    "Abrir a escolha de tela para transmitir também"
-                };
-                let btn = track_dock_control(
-                    b.add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 34.0))
+                    let mut vol = self.cfg.stream_volume * 100.0;
+                    let slider_resp = track_dock_control(
+                        b.allocate_ui_with_layout(
+                            vec2(slider_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| neon_slider(ui, &mut vol, 0.0..=100.0, acc(), true),
+                        )
                         .inner,
-                    &mut dock_ids,
-                    &mut dock_focused,
-                )
-                .on_hover_text(tip);
-                if btn.clicked() && !room_full {
-                    transmit_also = true;
-                }
-                if room_full {
-                    b.label(muted("SALA CHEIA", 10.0).color(warn()));
-                }
-                let fs_text = if self.fullscreen {
-                    "\u{E73F}  SAIR DA TELA CHEIA"
-                } else {
-                    "\u{E740}  TELA CHEIA"
-                };
-                if track_dock_control(
-                    ghost(&mut b, fs_text, 34.0),
-                    &mut dock_ids,
-                    &mut dock_focused,
-                )
-                .on_hover_text("Tela cheia (F11)")
-                .clicked()
-                {
-                    if self.pip {
-                        self.set_pip(b.ctx(), false);
+                        &mut dock_ids,
+                        &mut dock_focused,
+                    );
+                    if slider_resp.changed() {
+                        self.cfg.stream_volume = vol / 100.0;
+                        self.sync_watch_volumes();
                     }
-                    self.fullscreen = !self.fullscreen;
-                    b.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                    if slider_resp.drag_stopped() {
+                        self.persist_config();
+                    }
+                    let _ = slider_resp.on_hover_text("Volume geral das telas");
+                    b.label(muted(format!("{focus_pct}%"), 11.0).color(acc()));
+                    if track_dock_control(
+                        ghost(b, "SOM & QUALIDADE", 34.0),
+                        &mut dock_ids,
+                        &mut dock_focused,
+                    )
+                    .on_hover_text("Abrir som e qualidade")
+                    .clicked()
+                    {
+                        sound_quality_open = !sound_quality_open;
+                    }
+                    let tip = if room_full {
+                        "Sala cheia: 4 pessoas já estão transmitindo"
+                    } else {
+                        "Abrir a escolha de tela para transmitir também"
+                    };
+                    let btn = track_dock_control(
+                        b.add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 34.0))
+                            .inner,
+                        &mut dock_ids,
+                        &mut dock_focused,
+                    )
+                    .on_hover_text(tip);
+                    if btn.clicked() && !room_full {
+                        transmit_also = true;
+                    }
+                    if room_full {
+                        b.label(muted("SALA CHEIA", 10.0).color(warn()));
+                    }
                 }
-                if track_dock_control(
-                    danger(&mut b, "SAIR", 34.0),
-                    &mut dock_ids,
-                    &mut dock_focused,
-                )
-                .on_hover_text("Parar de assistir todas as telas")
-                .clicked()
-                {
-                    leave_all = true;
-                }
-                self.player_dock_extra_controls(&mut b, &mut dock_ids, &mut dock_focused);
+            };
+            if compact {
+                let row_h = 34.0;
+                let row_gap = 8.0;
+                let transport_rect =
+                    Rect::from_min_size(dock_inner.min, vec2(dock_inner.width(), row_h));
+                let actions_rect = Rect::from_min_size(
+                    pos2(dock_inner.left(), dock_inner.top() + row_h + row_gap),
+                    vec2(dock_inner.width(), row_h),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(transport_rect), |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("watch-dock-transport-row")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            ui.horizontal(|b| {
+                                b.spacing_mut().item_spacing.x = 6.0;
+                                render_dock(b, true);
+                            });
+                        });
+                });
+                ui.scope_builder(egui::UiBuilder::new().max_rect(actions_rect), |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("watch-dock-actions-row")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            ui.horizontal(|b| {
+                                b.spacing_mut().item_spacing.x = 6.0;
+                                render_dock(b, false);
+                            });
+                        });
+                });
             } else {
-                let mut vol = self.cfg.stream_volume * 100.0;
-                let slider_resp = track_dock_control(
-                    b.allocate_ui_with_layout(
-                        vec2(150.0, 28.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| neon_slider(ui, &mut vol, 0.0..=100.0, acc(), true),
-                    )
-                    .inner,
-                    &mut dock_ids,
-                    &mut dock_focused,
+                let mut b = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(dock_inner)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
-                if slider_resp.changed() {
-                    self.cfg.stream_volume = vol / 100.0;
-                    self.sync_watch_volumes();
-                }
-                if slider_resp.drag_stopped() {
-                    self.persist_config();
-                }
-                let _ = slider_resp.on_hover_text("Volume geral das telas");
-                b.label(muted(format!("{focus_pct}%"), 11.0).color(acc()));
-                if track_dock_control(
-                    ghost(&mut b, "SOM & QUALIDADE", 34.0),
-                    &mut dock_ids,
-                    &mut dock_focused,
-                )
-                .on_hover_text("Abrir som e qualidade")
-                .clicked()
-                {
-                    sound_quality_open = !sound_quality_open;
-                }
-                let tip = if room_full {
-                    "Sala cheia: 4 pessoas já estão transmitindo"
-                } else {
-                    "Abrir a escolha de tela para transmitir também"
-                };
-                let btn = track_dock_control(
-                    b.add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 34.0))
-                        .inner,
-                    &mut dock_ids,
-                    &mut dock_focused,
-                )
-                .on_hover_text(tip);
-                if btn.clicked() && !room_full {
-                    transmit_also = true;
-                }
-                if room_full {
-                    b.label(muted("SALA CHEIA", 10.0).color(warn()));
-                }
-                let fs_text = if self.fullscreen {
-                    "\u{E73F}  SAIR DA TELA CHEIA"
-                } else {
-                    "\u{E740}  TELA CHEIA"
-                };
-                if track_dock_control(
-                    ghost(&mut b, fs_text, 34.0),
-                    &mut dock_ids,
-                    &mut dock_focused,
-                )
-                .on_hover_text("Tela cheia (F11)")
-                .clicked()
-                {
-                    if self.pip {
-                        self.set_pip(b.ctx(), false);
-                    }
-                    self.fullscreen = !self.fullscreen;
-                    b.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-                }
-                if track_dock_control(
-                    danger(&mut b, "SAIR", 34.0),
-                    &mut dock_ids,
-                    &mut dock_focused,
-                )
-                .on_hover_text("Parar de assistir todas as telas")
-                .clicked()
-                {
-                    leave_all = true;
-                }
-                self.player_dock_extra_controls(&mut b, &mut dock_ids, &mut dock_focused);
+                b.spacing_mut().item_spacing.x = 8.0;
+                render_dock(&mut b, true);
+                render_dock(&mut b, false);
             }
         }
 
@@ -5373,7 +5363,7 @@ mod tests {
     use crate::media::encoder::Layer;
     use crate::video::VideoView;
     use crate::viewer::{ConnectionProgress, ConnectionStatus, Phase, TrackKind, Watch};
-    use eframe::egui::{Rect, pos2, vec2};
+    use eframe::egui::{Rect, Vec2, pos2, vec2};
     use std::time::{Duration, Instant};
 
     fn diagnostic_1_4(attempt: u64) -> Diagnostic {
@@ -6440,10 +6430,19 @@ mod tests {
     fn run_ui(
         ctx: &eframe::egui::Context,
         events: Vec<eframe::egui::Event>,
+        draw: impl FnMut(&mut eframe::egui::Ui),
+    ) -> eframe::egui::FullOutput {
+        run_ui_sized(ctx, vec2(1280.0, 720.0), events, draw)
+    }
+
+    fn run_ui_sized(
+        ctx: &eframe::egui::Context,
+        size: Vec2,
+        events: Vec<eframe::egui::Event>,
         mut draw: impl FnMut(&mut eframe::egui::Ui),
     ) -> eframe::egui::FullOutput {
         let input = eframe::egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
             events,
             ..Default::default()
         };
@@ -6496,15 +6495,25 @@ mod tests {
 
     fn click_text(
         ctx: &eframe::egui::Context,
+        draw: impl FnMut(&mut eframe::egui::Ui),
+        needle: &str,
+    ) {
+        click_text_sized(ctx, vec2(1280.0, 720.0), draw, needle);
+    }
+
+    fn click_text_sized(
+        ctx: &eframe::egui::Context,
+        size: Vec2,
         mut draw: impl FnMut(&mut eframe::egui::Ui),
         needle: &str,
     ) {
-        let out = run_ui(ctx, vec![], &mut draw);
+        let out = run_ui_sized(ctx, size, vec![], &mut draw);
         let pos = find_text_rect(&out, needle)
             .unwrap_or_else(|| panic!("texto {needle:?} não renderizou"))
             .center();
-        run_ui(
+        run_ui_sized(
             ctx,
+            size,
             vec![
                 eframe::egui::Event::PointerMoved(pos),
                 eframe::egui::Event::PointerButton {
@@ -6516,8 +6525,9 @@ mod tests {
             ],
             &mut draw,
         );
-        run_ui(
+        run_ui_sized(
             ctx,
+            size,
             vec![eframe::egui::Event::PointerButton {
                 pos,
                 button: eframe::egui::PointerButton::Primary,
@@ -8133,11 +8143,21 @@ mod tests {
 
     fn click_pos(
         ctx: &eframe::egui::Context,
+        draw: impl FnMut(&mut eframe::egui::Ui),
+        pos: eframe::egui::Pos2,
+    ) {
+        click_pos_sized(ctx, vec2(1280.0, 720.0), draw, pos);
+    }
+
+    fn click_pos_sized(
+        ctx: &eframe::egui::Context,
+        size: Vec2,
         mut draw: impl FnMut(&mut eframe::egui::Ui),
         pos: eframe::egui::Pos2,
     ) {
-        run_ui(
+        run_ui_sized(
             ctx,
+            size,
             vec![
                 eframe::egui::Event::PointerMoved(pos),
                 eframe::egui::Event::PointerButton {
@@ -8149,8 +8169,9 @@ mod tests {
             ],
             &mut draw,
         );
-        run_ui(
+        run_ui_sized(
             ctx,
+            size,
             vec![eframe::egui::Event::PointerButton {
                 pos,
                 button: eframe::egui::PointerButton::Primary,
@@ -8657,6 +8678,127 @@ mod tests {
         click_text(&ctx, |ui| draw(&mut app, ui), "MAIS UMA TELA");
         assert!(app.adding, "MAIS UMA TELA abre o diálogo de adicionar");
         assert!(app.adding_focus);
+    }
+
+    #[test]
+    fn dock_controls_stay_visible_and_clickable_at_min_width() {
+        let size = vec2(780.0, 560.0);
+        let window = Rect::from_min_size(pos2(0.0, 0.0), size);
+        for count in [1usize, 2] {
+            let mut app = App::test_fixture();
+            live_room(&mut app, count, false);
+            let ctx = fresh_ctx();
+            let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+                app.last_move = Instant::now();
+                app.watch_assistindo(ui);
+            };
+            let out = run_ui_sized(&ctx, size, vec![], |ui| draw(&mut app, ui));
+            let som = if count == 1 {
+                "SOM E QUALIDADE"
+            } else {
+                "SOM & QUALIDADE"
+            };
+            let mut controls = vec![
+                "MAIS UMA TELA",
+                "MINI JANELA",
+                "ESTATÍSTICAS",
+                "TELA CHEIA",
+                "SAIR",
+                som,
+            ];
+            if count >= 2 {
+                controls.push("TRANSMITIR TAMBÉM");
+            }
+            if count == 1 {
+                controls.push("some em 3 s");
+            }
+            for needle in controls {
+                let rect = find_text_rect(&out, needle).unwrap_or_else(|| {
+                    panic!("controle {needle:?} ausente com {count} transmissor(es)")
+                });
+                assert!(
+                    rect.min.x >= window.left()
+                        && rect.max.x <= window.right()
+                        && rect.min.y >= window.top()
+                        && rect.max.y <= window.bottom(),
+                    "controle {needle:?} fora da janela de 780 px com {count} transmissor(es): {rect:?}"
+                );
+            }
+
+            let pct = find_text_rect(&out, "%").expect("percentual do volume no dock");
+            click_pos_sized(
+                &ctx,
+                size,
+                |ui| draw(&mut app, ui),
+                pos2(pct.left() - 66.0, pct.center().y),
+            );
+            assert!(
+                app.cfg.stream_volume < 0.9,
+                "slider do dock clicável em 780 px (count={count}): {}",
+                app.cfg.stream_volume
+            );
+
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "MINI JANELA");
+            assert!(app.pip, "MINI JANELA liga o PiP (count={count})");
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "MINI JANELA");
+            assert!(!app.pip, "MINI JANELA desliga o PiP (count={count})");
+
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "ESTATÍSTICAS");
+            assert!(app.show_stats, "ESTATÍSTICAS liga o painel (count={count})");
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "ESTATÍSTICAS");
+            assert!(
+                !app.show_stats,
+                "ESTATÍSTICAS desliga o painel (count={count})"
+            );
+
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "MAIS UMA TELA");
+            assert!(app.adding, "MAIS UMA TELA abre o diálogo (count={count})");
+            app.adding = false;
+            app.adding_focus = false;
+
+            if count >= 2 {
+                click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "TRANSMITIR TAMBÉM");
+                assert_eq!(
+                    app.nav,
+                    Intencao::Escolher,
+                    "TRANSMITIR TAMBÉM abre a escolha (count={count})"
+                );
+                app.nav = Intencao::Assistir;
+            }
+
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "TELA CHEIA");
+            assert!(
+                app.fullscreen,
+                "TELA CHEIA entra em tela cheia (count={count})"
+            );
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "TELA CHEIA");
+            assert!(
+                !app.fullscreen,
+                "TELA CHEIA sai da tela cheia (count={count})"
+            );
+
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), som);
+            let out = run_ui_sized(&ctx, size, vec![], |ui| draw(&mut app, ui));
+            let joined = rendered_texts(&out).join("\n");
+            assert!(
+                joined.contains("VOLUME POR STREAMER"),
+                "{som} abre o drawer (count={count}): {joined}"
+            );
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), som);
+            let out = run_ui_sized(&ctx, size, vec![], |ui| draw(&mut app, ui));
+            let joined = rendered_texts(&out).join("\n");
+            assert!(
+                !joined.contains("VOLUME POR STREAMER"),
+                "{som} fecha o drawer (count={count}): {joined}"
+            );
+
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "SAIR");
+            assert!(
+                app.watches.is_empty(),
+                "SAIR encerra a sessão (count={count})"
+            );
+            assert_eq!(app.nav, Intencao::Inicio, "SAIR volta ao início");
+        }
     }
 
     #[test]
