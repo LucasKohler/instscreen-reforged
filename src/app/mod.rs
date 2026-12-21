@@ -221,6 +221,11 @@ struct StartAudioPlan {
     session_override: Option<AudioChoice>,
 }
 
+fn audio_choice_is_silent(choice: &AudioChoice) -> bool {
+    matches!(choice, AudioChoice::Off)
+        || matches!(choice, AudioChoice::Apps(list) if list.is_empty())
+}
+
 fn plan_start_audio(
     cfg: &AppConfig,
     has_screen: bool,
@@ -233,8 +238,7 @@ fn plan_start_audio(
             session_override: None,
         });
     }
-    let legacy_silent = matches!(&cfg.audio, AudioChoice::Off)
-        || matches!(&cfg.audio, AudioChoice::Apps(list) if list.is_empty());
+    let legacy_silent = audio_choice_is_silent(&cfg.audio);
     if let Some(choice) = audio_override {
         let smart = resolve_audio_choice(choice, &cfg.audio_excluded_apps, resolve_app)?;
         let mode = if legacy_silent {
@@ -490,6 +494,8 @@ fn apply_audio_rule_apply_with_resolvers(
         None
     };
     let master_off = matches!(cfg.audio, AudioChoice::Off);
+    let restoring_from_off = restoring_from_off
+        || (audio_choice_is_silent(&snapshot.audio) && !audio_choice_is_silent(&cfg.audio));
     let mut targets: Vec<(usize, AudioMode)> = Vec::new();
     if let Some(desired) = desired.as_ref() {
         for i in 0..session_modes.len() {
@@ -2204,8 +2210,8 @@ impl App {
             .iter()
             .map(|session| session.audio_mode().clone())
             .collect();
-        let restoring_from_off = matches!(snapshot.audio, AudioChoice::Off)
-            && !matches!(self.cfg.audio, AudioChoice::Off);
+        let snapshot_was_silent = audio_choice_is_silent(&snapshot.audio);
+        let restoring_from_off = snapshot_was_silent && !audio_choice_is_silent(&self.cfg.audio);
         let session_override_modes: Vec<Option<AudioChoice>> = (0..self.sessions.len())
             .map(|i| self.session_audio_overrides.get(i).cloned().flatten())
             .collect();
@@ -2235,6 +2241,8 @@ impl App {
         match result {
             Ok(()) => {
                 let master_off = matches!(self.cfg.audio, AudioChoice::Off);
+                let restored_from_silent = restoring_from_off
+                    || (snapshot_was_silent && !audio_choice_is_silent(&self.cfg.audio));
                 let desired = if self.sessions.is_empty() {
                     None
                 } else {
@@ -2248,7 +2256,8 @@ impl App {
                         let _ = desired.as_ref()?;
                         let override_choice =
                             session_override_modes.get(i).and_then(|mode| mode.as_ref());
-                        let applies = master_off || restoring_from_off || override_choice.is_none();
+                        let applies =
+                            master_off || restored_from_silent || override_choice.is_none();
                         applies.then(|| (i, audio_choice_from_mode(session.audio_mode())))
                     })
                     .collect();
@@ -5084,7 +5093,7 @@ mod tests {
     #[test]
     fn legacy_empty_apps_profile_starts_smart_share_silent() {
         use crate::audio::AudioMode;
-        use crate::config::{AppConfig, AudioChoice};
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
 
         let fake = |exe: &str| Ok((123, exe.trim_end_matches(".exe").to_string()));
         let cfg = AppConfig {
@@ -5113,6 +5122,41 @@ mod tests {
             super::plan_start_audio(&cfg, true, None, fake).expect("perfil legado vazio inicia");
         assert_eq!(plan_none.mode, AudioMode::Off);
         assert_eq!(plan_none.session_override, None);
+
+        // Adicionar o 1o app em Include a partir de Apps([]) legado deve reativar a sessão Smart Share.
+        let mut live_cfg = AppConfig {
+            audio: AudioChoice::Apps(Vec::new()),
+            audio_app_mode: AudioAppMode::Include,
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&live_cfg, &included);
+        included.push("music.exe".into());
+        let mut calls = Vec::new();
+        let res = super::apply_audio_rule_apply_with_resolvers(
+            &mut live_cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![AudioMode::Off],
+                session_override_modes: vec![Some(AudioChoice::Apps(vec!["game.exe".into()]))],
+                restoring_from_off: false,
+                sync_audio: true,
+                empty_include_falls_back_off: true,
+            },
+            |_| Ok(AudioMode::Apps(vec![(456, "music".into())])),
+            |_, _| Ok(AudioMode::Apps(vec![(789, "game".into())])),
+            |_| Ok(()),
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            calls,
+            vec![(0, AudioMode::Apps(vec![(789, "game".into())]))]
+        );
     }
 
     #[test]
