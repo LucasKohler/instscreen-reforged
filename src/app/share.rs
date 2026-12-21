@@ -1153,7 +1153,7 @@ impl App {
                 self.audio_included_apps = vec![a];
             }
         }
-        let pc_on = !matches!(self.cfg.audio, AudioChoice::Off);
+        let pc_on = self.audio_app_controls_enabled();
         let mut toggle_clicked = false;
         ui.horizontal(|ui| {
             ui.label(sb("Áudio do PC", 13.0));
@@ -1167,7 +1167,7 @@ impl App {
         if toggle_clicked {
             self.set_audio_pc_enabled(!pc_on);
         }
-        if matches!(self.cfg.audio, AudioChoice::Off) {
+        if !pc_on {
             ui.label(muted("Só vídeo, sem som.", 12.5));
             return;
         }
@@ -3063,6 +3063,41 @@ mod tests {
         exact.or(partial)
     }
 
+    fn click_audio_picker_text(ctx: &egui::Context, app: &mut App, needle: &str) {
+        let out = run_audio_picker_ui(ctx, app, vec![]);
+        let pos = find_text_rect(&out, needle)
+            .unwrap_or_else(|| {
+                panic!(
+                    "texto {needle:?} não renderizou: {:?}",
+                    rendered_texts(&out)
+                )
+            })
+            .center();
+        run_audio_picker_ui(
+            ctx,
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        run_audio_picker_ui(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+    }
+
     fn click_picker_text(ctx: &egui::Context, app: &mut App, needle: &str) {
         let out = run_picker_ui(ctx, app, vec![]);
         let pos = find_text_rect(&out, needle)
@@ -3705,6 +3740,45 @@ mod tests {
         assert_eq!(app.audio_included_apps, vec!["game.exe".to_string()]);
         app.set_audio_pc_enabled(true);
         assert_eq!(app.cfg.audio, AudioChoice::Apps(vec!["game.exe".into()]));
+    }
+
+    #[test]
+    fn audio_picker_pending_include_shows_on_and_click_turns_off() {
+        let mut app = App::test_fixture();
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.audio_included_apps.clear();
+        app.audio_include_pending_selection = true;
+
+        let ctx = egui::Context::default();
+        crate::app::theme::fonts(&ctx);
+        crate::app::theme::style(&ctx);
+        let out = run_audio_picker_ui(&ctx, &mut app, Vec::new());
+        assert!(has_text(&out, "Ligado"), "toggle deve aparecer ligado");
+        assert!(!has_text(&out, "Desligado"));
+        assert!(
+            has_text(&out, "SÓ: NENHUM APP"),
+            "resumo Include pendente: {:?}",
+            rendered_texts(&out)
+        );
+        assert!(has_text(&out, "Escolher apps"));
+
+        click_audio_picker_text(&ctx, &mut app, "Ligado");
+        assert!(
+            !app.audio_include_pending_selection,
+            "clicar no toggle ligado desliga o áudio e limpa a pendência"
+        );
+        assert_eq!(app.cfg.audio, AudioChoice::Off);
+
+        let out = run_audio_picker_ui(&ctx, &mut app, Vec::new());
+        assert!(has_text(&out, "Desligado"));
+        assert!(has_text(&out, "Só vídeo, sem som."));
+        assert!(
+            !has_text(&out, "Escolher apps"),
+            "desligado não oferece escolher apps: {:?}",
+            rendered_texts(&out)
+        );
     }
 
     #[test]

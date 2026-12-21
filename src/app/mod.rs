@@ -173,6 +173,10 @@ fn resolve_audio_with(
     resolve_audio_choice(&cfg.audio, &cfg.audio_excluded_apps, resolve_app)
 }
 
+fn resolve_audio_override(choice: &AudioChoice, excluded: &[String]) -> Result<AudioMode, String> {
+    resolve_audio_choice(choice, excluded, app_audio)
+}
+
 fn resolve_audio_choice(
     audio: &AudioChoice,
     excluded: &[String],
@@ -214,7 +218,7 @@ fn resolve_audio_choice(
 
 struct StartAudioPlan {
     mode: AudioMode,
-    session_override: Option<AudioMode>,
+    session_override: Option<AudioChoice>,
 }
 
 fn plan_start_audio(
@@ -238,7 +242,7 @@ fn plan_start_audio(
         };
         return Ok(StartAudioPlan {
             mode,
-            session_override: Some(smart),
+            session_override: Some(choice.clone()),
         });
     }
     resolve_audio_choice(&cfg.audio, &cfg.audio_excluded_apps, resolve_app).map(|mode| {
@@ -298,18 +302,20 @@ pub(super) fn audio_choice_from_mode(mode: &AudioMode) -> AudioChoice {
 }
 
 fn audio_session_target(
-    override_mode: Option<&AudioMode>,
+    override_choice: Option<&AudioChoice>,
     desired: &AudioMode,
     master_off: bool,
     restoring_from_off: bool,
-) -> Option<AudioMode> {
+    excluded: &[String],
+    resolve_override: &mut impl FnMut(&AudioChoice, &[String]) -> Result<AudioMode, String>,
+) -> Result<Option<AudioMode>, String> {
     if master_off {
-        return Some(AudioMode::Off);
+        return Ok(Some(AudioMode::Off));
     }
-    if restoring_from_off && let Some(smart) = override_mode {
-        return Some(smart.clone());
+    if restoring_from_off && let Some(smart) = override_choice {
+        return resolve_override(smart, excluded).map(Some);
     }
-    override_mode.is_none().then(|| desired.clone())
+    Ok(override_choice.is_none().then(|| desired.clone()))
 }
 
 fn persist_audio_rule(cfg: &AppConfig, path: &std::path::Path) -> Result<(), String> {
@@ -325,7 +331,7 @@ const AUDIO_APPLY_ERROR_PREFIX: &str = "Não foi possível aplicar a regra de á
 
 struct AudioRuleApply {
     session_modes: Vec<AudioMode>,
-    session_override_modes: Vec<Option<AudioMode>>,
+    session_override_modes: Vec<Option<AudioChoice>>,
     restoring_from_off: bool,
     sync_audio: bool,
     empty_include_falls_back_off: bool,
@@ -415,6 +421,29 @@ fn apply_audio_rule_apply_with(
     apply: AudioRuleApply,
     resolve: impl FnOnce(&AppConfig) -> Result<AudioMode, String>,
     persist: impl FnOnce(&AppConfig) -> Result<(), String>,
+    reconfigure: impl FnMut(usize, &AudioMode) -> Result<(), String>,
+) -> Result<(), String> {
+    apply_audio_rule_apply_with_resolvers(
+        cfg,
+        included,
+        snapshot,
+        apply,
+        resolve,
+        resolve_audio_override,
+        persist,
+        reconfigure,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_audio_rule_apply_with_resolvers(
+    cfg: &mut AppConfig,
+    included: &mut Vec<String>,
+    snapshot: AudioRuleSnapshot,
+    apply: AudioRuleApply,
+    resolve: impl FnOnce(&AppConfig) -> Result<AudioMode, String>,
+    mut resolve_override: impl FnMut(&AudioChoice, &[String]) -> Result<AudioMode, String>,
+    persist: impl FnOnce(&AppConfig) -> Result<(), String>,
     mut reconfigure: impl FnMut(usize, &AudioMode) -> Result<(), String>,
 ) -> Result<(), String> {
     let AudioRuleApply {
@@ -456,11 +485,29 @@ fn apply_audio_rule_apply_with(
     let mut touched: Vec<usize> = Vec::new();
     if let Some(desired) = desired.as_ref() {
         for i in 0..session_modes.len() {
-            let override_mode = session_override_modes.get(i).and_then(|mode| mode.as_ref());
-            let Some(target) =
-                audio_session_target(override_mode, desired, master_off, restoring_from_off)
-            else {
-                continue;
+            let override_choice = session_override_modes.get(i).and_then(|mode| mode.as_ref());
+            let target = match audio_session_target(
+                override_choice,
+                desired,
+                master_off,
+                restoring_from_off,
+                &cfg.audio_excluded_apps,
+                &mut resolve_override,
+            ) {
+                Ok(Some(target)) => target,
+                Ok(None) => continue,
+                Err(e) => {
+                    let error = finish_audio_rollback(
+                        cfg,
+                        included,
+                        snapshot,
+                        &session_modes,
+                        &touched,
+                        &mut reconfigure,
+                        e,
+                    );
+                    return Err(error);
+                }
             };
             touched.push(i);
             if let Err(e) = reconfigure(i, &target) {
@@ -1197,10 +1244,11 @@ pub struct App {
     /// `sessions`), so the HUD of tab i reflects that session's audio rather
     /// than the current global draft.
     pub(super) session_audios: Vec<AudioChoice>,
-    /// Effective Smart Game Share filter of each live session that has one
+    /// Smart Game Share filter spec of each live session that has one
     /// (parallel to `sessions`), so global edits can skip it while Audio do PC
-    /// Off/On restores it instead of freezing the session silent.
-    pub(super) session_audio_overrides: Vec<Option<AudioMode>>,
+    /// Off/On re-resolves it to the current PID instead of freezing the
+    /// session silent or reusing a stale PID.
+    pub(super) session_audio_overrides: Vec<Option<AudioChoice>>,
     /// Test-only profile path so start flows never touch the real config.
     #[cfg(test)]
     pub(super) test_config_path: Option<std::path::PathBuf>,
@@ -1964,10 +2012,13 @@ impl App {
             return false;
         }
         let snapshot = self.audio_rule_snapshot();
-        if mode == AudioAppMode::Exclude
-            && let AudioChoice::Apps(list) = &self.cfg.audio
-        {
-            self.audio_included_apps = list.clone();
+        if mode == AudioAppMode::Exclude {
+            if self.audio_include_pending_selection {
+                self.cfg.audio = AudioChoice::Auto;
+                self.cfg.audio_before_off = None;
+            } else if let AudioChoice::Apps(list) = &self.cfg.audio {
+                self.audio_included_apps = list.clone();
+            }
         }
         self.cfg.audio_app_mode = mode;
         let ok = self.apply_audio_change_with(snapshot, ctx, true, true);
@@ -1987,6 +2038,10 @@ impl App {
         let snapshot = self.audio_rule_snapshot();
         self.cfg.restore_default_excluded_apps();
         self.audio_included_apps.clear();
+        if self.audio_include_pending_selection {
+            self.cfg.audio = AudioChoice::Auto;
+            self.cfg.audio_before_off = None;
+        }
         let ok = self.apply_audio_change_with(snapshot, ctx, true, true);
         if ok {
             self.audio_include_pending_selection = false;
@@ -2147,7 +2202,7 @@ impl App {
             .collect();
         let restoring_from_off = matches!(snapshot.audio, AudioChoice::Off)
             && !matches!(self.cfg.audio, AudioChoice::Off);
-        let session_override_modes: Vec<Option<AudioMode>> = (0..self.sessions.len())
+        let session_override_modes: Vec<Option<AudioChoice>> = (0..self.sessions.len())
             .map(|i| self.session_audio_overrides.get(i).cloned().flatten())
             .collect();
         let sessions = &mut self.sessions;
@@ -2186,11 +2241,11 @@ impl App {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, session)| {
-                        let desired = desired.as_ref()?;
-                        let override_mode =
+                        let _ = desired.as_ref()?;
+                        let override_choice =
                             session_override_modes.get(i).and_then(|mode| mode.as_ref());
-                        audio_session_target(override_mode, desired, master_off, restoring_from_off)
-                            .map(|_| (i, audio_choice_from_mode(session.audio_mode())))
+                        let applies = master_off || restoring_from_off || override_choice.is_none();
+                        applies.then(|| (i, audio_choice_from_mode(session.audio_mode())))
                     })
                     .collect();
                 for (i, choice) in updated {
@@ -2312,11 +2367,13 @@ impl App {
     }
 
     pub(super) fn resolve_start_audio(&self, has_screen: bool) -> Result<AudioMode, String> {
-        if has_screen {
-            self.resolve_audio()
-        } else {
-            Ok(AudioMode::Off)
+        if !has_screen {
+            return Ok(AudioMode::Off);
         }
+        if matches!(&self.cfg.audio, AudioChoice::Apps(list) if list.is_empty()) {
+            return Ok(AudioMode::Off);
+        }
+        self.resolve_audio()
     }
 
     /// The quality to stream at: a preset, or its resolution with our own bitrate.
@@ -3827,10 +3884,200 @@ mod tests {
             "webcam-only não pode depender de resolve_audio nem bloquear com Include vazio"
         );
         assert_eq!(
-            app.resolve_start_audio(true),
+            app.resolve_audio(),
             Err("Escolha pelo menos um app para o áudio.".into()),
-            "com tela, Include vazio continua sendo erro de resolução"
+            "resolve_audio ainda rejeita Include vazio"
         );
+        assert_eq!(
+            app.resolve_start_audio(true),
+            Ok(AudioMode::Off),
+            "config legada com Include vazio inicia silenciosa em vez de bloquear"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn smart_share_restore_from_off_re_resolves_current_pid() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let cfg_off = AppConfig {
+            audio: AudioChoice::Off,
+            audio_app_mode: AudioAppMode::Exclude,
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg_off, &included);
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            ..Default::default()
+        };
+        let mut calls = Vec::new();
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![AudioMode::Off],
+                session_override_modes: vec![Some(AudioChoice::Apps(vec!["game.exe".into()]))],
+                restoring_from_off: true,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |_| Ok(()),
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        let (pid, name) = super::widgets::app_audio("game.exe").expect("resolução atual de game");
+        assert_eq!(result, Ok(()));
+        assert_ne!(
+            calls,
+            vec![(0, AudioMode::Apps(vec![(7, "game".into())]))],
+            "não pode reaplicar o PID antigo"
+        );
+        assert_eq!(
+            calls,
+            vec![(0, AudioMode::Apps(vec![(pid, name)]))],
+            "restaurar do Off re-resolve o app para o PID atual"
+        );
+    }
+
+    #[test]
+    fn smart_share_restore_from_off_resolution_failure_rolls_back() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let cfg_off = AppConfig {
+            audio: AudioChoice::Off,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg_off, &included);
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["zoom".into()],
+            ..Default::default()
+        };
+        let previous = AudioMode::ExcludeApps(vec!["discord".into()]);
+        let desired = AudioMode::ExcludeApps(vec!["zoom".into()]);
+        let unresolved = AudioChoice::Apps(Vec::new());
+        let mut calls = Vec::new();
+        let mut persisted = false;
+        let result = super::apply_audio_rule_apply(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![previous.clone(), AudioMode::Off],
+                session_override_modes: vec![None, Some(unresolved)],
+                restoring_from_off: true,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |_| {
+                persisted = true;
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(
+            result,
+            Err("Escolha pelo menos um app para o áudio.".into()),
+            "falha ao re-resolver o override deve propagar erro"
+        );
+        assert!(
+            !persisted,
+            "não pode persistir depois de falhar a resolução"
+        );
+        assert_eq!(
+            calls,
+            vec![(0, desired), (0, previous)],
+            "rollback devolve a sessão já tocada ao modo anterior"
+        );
+        assert_eq!(cfg.audio, AudioChoice::Off, "rollback de cfg.audio");
+        assert_eq!(
+            cfg.audio_excluded_apps,
+            vec!["discord".to_string()],
+            "rollback das exclusões"
+        );
+    }
+
+    #[test]
+    fn smart_share_restore_from_off_app_closed_reports_error_rolls_back_and_never_uses_stale_pid() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let cfg_off = AppConfig {
+            audio: AudioChoice::Off,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg_off, &included);
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["zoom".into()],
+            ..Default::default()
+        };
+        let previous = AudioMode::ExcludeApps(vec!["discord".into()]);
+        let desired = AudioMode::ExcludeApps(vec!["zoom".into()]);
+        let mut calls = Vec::new();
+        let mut persisted = false;
+        let result = super::apply_audio_rule_apply_with_resolvers(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            super::AudioRuleApply {
+                session_modes: vec![previous.clone(), AudioMode::Off],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
+                restoring_from_off: true,
+                sync_audio: false,
+                empty_include_falls_back_off: false,
+            },
+            |_| Ok(desired.clone()),
+            |choice, _| match choice {
+                AudioChoice::Apps(apps) if apps.iter().any(|exe| exe == "game.exe") => {
+                    Err("game.exe não está aberto.".into())
+                }
+                _ => Ok(AudioMode::Off),
+            },
+            |_| {
+                persisted = true;
+                Ok(())
+            },
+            |i, mode| {
+                calls.push((i, mode.clone()));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Err("game.exe não está aberto.".into()));
+        assert!(!persisted, "falha do app fechado não pode persistir");
+        assert_eq!(
+            calls,
+            vec![(0, desired), (0, previous)],
+            "rollback restaura a sessão já tocada e nunca aplica o PID antigo"
+        );
+        assert!(!calls.iter().any(|(_, mode)| {
+            matches!(mode, AudioMode::Apps(apps) if apps.iter().any(|(pid, _)| *pid == 7))
+        }));
+        assert_eq!(cfg.audio, AudioChoice::Off);
+        assert_eq!(cfg.audio_excluded_apps, vec!["discord".to_string()]);
     }
 
     #[test]
@@ -4045,7 +4292,10 @@ mod tests {
             snapshot,
             super::AudioRuleApply {
                 session_modes: vec![normal, smart.clone()],
-                session_override_modes: vec![None, Some(smart)],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
                 restoring_from_off: false,
                 sync_audio: false,
                 empty_include_falls_back_off: false,
@@ -4094,7 +4344,10 @@ mod tests {
             snapshot,
             super::AudioRuleApply {
                 session_modes: vec![normal.clone(), smart.clone()],
-                session_override_modes: vec![None, Some(smart.clone())],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
                 restoring_from_off: false,
                 sync_audio: false,
                 empty_include_falls_back_off: false,
@@ -4143,7 +4396,10 @@ mod tests {
             snapshot,
             super::AudioRuleApply {
                 session_modes: vec![normal.clone(), smart.clone()],
-                session_override_modes: vec![None, Some(smart)],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
                 restoring_from_off: false,
                 sync_audio: true,
                 empty_include_falls_back_off: false,
@@ -4418,6 +4674,258 @@ mod tests {
     }
 
     #[test]
+    fn pending_include_to_exclude_restores_auto_clears_pending_and_persists() {
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let dir = audio_test_dir("pending-include-to-exclude");
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.cfg.audio_excluded_apps = vec!["zoom".into()];
+        app.audio_included_apps.clear();
+        app.audio_include_pending_selection = true;
+        app.cfg.save_to(&path);
+
+        assert!(
+            app.set_audio_app_mode_with(AudioAppMode::Exclude, None),
+            "trocar Include pendente -> Exclude deve aplicar"
+        );
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Auto,
+            "pendência Include -> Exclude religa o áudio do PC em Auto"
+        );
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Exclude);
+        assert!(!app.audio_include_pending_selection);
+        assert_eq!(app.cfg.audio_excluded_apps, vec!["zoom".to_string()]);
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(disk.audio, AudioChoice::Auto);
+        assert_eq!(disk.audio_app_mode, AudioAppMode::Exclude);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_include_restore_default_restores_auto_clears_pending_and_persists() {
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        let dir = audio_test_dir("pending-include-restore-default");
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.cfg.audio_excluded_apps = vec!["custom.exe".into()];
+        app.audio_included_apps.clear();
+        app.audio_include_pending_selection = true;
+        app.cfg.save_to(&path);
+
+        assert!(
+            app.restore_default_audio_apps_with(None),
+            "Restaurar padrão durante Include pendente deve aplicar"
+        );
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Auto,
+            "Restaurar padrão durante pendência religa o áudio do PC em Auto"
+        );
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Exclude);
+        assert!(!app.audio_include_pending_selection);
+        assert_eq!(
+            app.cfg.audio_excluded_apps,
+            crate::audio::default_call_apps()
+        );
+        assert!(app.error.is_none(), "erro inesperado: {:?}", app.error);
+        let disk = AppConfig::parse(&std::fs::read_to_string(&path).expect("config salvo"))
+            .expect("config válido em disco");
+        assert_eq!(disk.audio, AudioChoice::Auto);
+        assert_eq!(disk.audio_app_mode, AudioAppMode::Exclude);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_pc_audio_off_stays_off_when_switching_to_exclude_or_restoring_defaults() {
+        use crate::config::{AudioAppMode, AudioChoice};
+
+        let mut app = super::App::test_fixture();
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.audio_included_apps = vec!["game.exe".into()];
+        app.audio_include_pending_selection = false;
+        app.cfg.audio_excluded_apps = vec!["custom.exe".into()];
+
+        assert!(app.set_audio_app_mode_with(AudioAppMode::Exclude, None));
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Off,
+            "Off explícito não pode ser religado ao trocar para Exclude"
+        );
+        assert!(!app.audio_include_pending_selection);
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Exclude);
+
+        assert!(app.restore_default_audio_apps_with(None));
+        assert_eq!(
+            app.cfg.audio,
+            AudioChoice::Off,
+            "Off explícito não pode ser religado por Restaurar padrão"
+        );
+        assert!(!app.audio_include_pending_selection);
+        assert_eq!(app.cfg.audio_app_mode, AudioAppMode::Exclude);
+    }
+
+    #[test]
+    fn include_empty_transitions_exercise_real_reconfigure_callback() {
+        use crate::audio::AudioMode;
+        use crate::config::{AppConfig, AudioAppMode, AudioChoice};
+
+        fn apply_step(
+            cfg: &mut AppConfig,
+            included: &mut Vec<String>,
+            snapshot: super::AudioRuleSnapshot,
+            live: &mut AudioMode,
+            calls: &mut Vec<AudioMode>,
+            restoring_from_off: bool,
+        ) -> Result<(), String> {
+            super::apply_audio_rule_apply_with(
+                cfg,
+                included,
+                snapshot,
+                super::AudioRuleApply {
+                    session_modes: vec![live.clone()],
+                    session_override_modes: vec![None],
+                    restoring_from_off,
+                    sync_audio: true,
+                    empty_include_falls_back_off: true,
+                },
+                |cfg| match &cfg.audio {
+                    AudioChoice::Off => Ok(AudioMode::Off),
+                    AudioChoice::Auto | AudioChoice::System => {
+                        Ok(AudioMode::ExcludeApps(cfg.audio_excluded_apps.clone()))
+                    }
+                    AudioChoice::Apps(list) if list.is_empty() => {
+                        Err("Escolha pelo menos um app para o áudio.".into())
+                    }
+                    AudioChoice::Apps(list) => Ok(AudioMode::Apps(
+                        list.iter()
+                            .map(|exe| (0, exe.trim_end_matches(".exe").to_string()))
+                            .collect(),
+                    )),
+                    AudioChoice::App(exe) => Ok(AudioMode::Apps(vec![(
+                        0,
+                        exe.trim_end_matches(".exe").to_string(),
+                    )])),
+                },
+                |_| Ok(()),
+                |_i, mode| {
+                    calls.push(mode.clone());
+                    *live = mode.clone();
+                    Ok(())
+                },
+            )
+        }
+
+        // Fluxo 1: Exclude -> Include vazio (Off) -> Include com app.
+        let mut calls = Vec::new();
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["zoom".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let mut live = AudioMode::ExcludeApps(vec!["zoom".into()]);
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio_app_mode = AudioAppMode::Include;
+        apply_step(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            &mut live,
+            &mut calls,
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.audio, AudioChoice::Off);
+        assert_eq!(live, AudioMode::Off, "callback real silencia a sessão");
+        assert_eq!(calls, vec![AudioMode::Off]);
+
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        included.push("game.exe".into());
+        cfg.audio = AudioChoice::Apps(included.clone());
+        apply_step(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            &mut live,
+            &mut calls,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg.audio, AudioChoice::Apps(vec!["game.exe".into()]));
+        assert_eq!(
+            live,
+            AudioMode::Apps(vec![(0, "game".into())]),
+            "callback real liga Include com o app escolhido"
+        );
+        assert_eq!(
+            calls,
+            vec![AudioMode::Off, AudioMode::Apps(vec![(0, "game".into())])]
+        );
+
+        // Fluxo 2: Exclude -> Include vazio -> Exclude (pendência restaura Auto).
+        calls.clear();
+        let mut cfg = AppConfig {
+            audio: AudioChoice::Auto,
+            audio_app_mode: AudioAppMode::Exclude,
+            audio_excluded_apps: vec!["discord".into()],
+            ..Default::default()
+        };
+        let mut included = Vec::new();
+        let mut live = AudioMode::ExcludeApps(vec!["discord".into()]);
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio_app_mode = AudioAppMode::Include;
+        apply_step(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            &mut live,
+            &mut calls,
+            false,
+        )
+        .unwrap();
+        assert_eq!(live, AudioMode::Off);
+
+        let snapshot = super::AudioRuleSnapshot::capture(&cfg, &included);
+        cfg.audio = AudioChoice::Auto;
+        cfg.audio_app_mode = AudioAppMode::Exclude;
+        apply_step(
+            &mut cfg,
+            &mut included,
+            snapshot,
+            &mut live,
+            &mut calls,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg.audio, AudioChoice::Auto);
+        assert_eq!(
+            live,
+            AudioMode::ExcludeApps(vec!["discord".into()]),
+            "callback real reaplica ExcludeApps ao sair da pendência"
+        );
+        assert_eq!(
+            calls,
+            vec![
+                AudioMode::Off,
+                AudioMode::ExcludeApps(vec!["discord".into()])
+            ]
+        );
+    }
+
+    #[test]
     fn audio_rule_fix_smart_share_with_pc_audio_off_starts_silent() {
         use crate::audio::AudioMode;
         use crate::config::{AppConfig, AudioChoice};
@@ -4442,8 +4950,8 @@ mod tests {
         );
         assert_eq!(
             plan.session_override,
-            Some(smart.clone()),
-            "o filtro Smart Share precisa ficar guardado para religar depois"
+            Some(AudioChoice::Apps(vec!["game.exe".into()])),
+            "o spec do Smart Share precisa ficar guardado para religar depois"
         );
 
         let cfg_on = AppConfig {
@@ -4460,7 +4968,7 @@ mod tests {
         assert_eq!(plan_on.mode, smart);
         assert_eq!(
             plan_on.session_override,
-            Some(AudioMode::Apps(vec![(123, "game".into())]))
+            Some(AudioChoice::Apps(vec!["game.exe".into()]))
         );
 
         #[cfg(target_os = "linux")]
@@ -4491,8 +4999,8 @@ mod tests {
             );
             assert_eq!(
                 app.session_audio_overrides,
-                vec![Some(AudioMode::Apps(vec![(0, "game".into())]))],
-                "sessão guarda o modo Smart para religar o Áudio do PC depois"
+                vec![Some(AudioChoice::Apps(vec!["game.exe".into()]))],
+                "sessão guarda o spec Smart para religar o Áudio do PC depois"
             );
             drop(app);
             drop(broker);
@@ -4526,7 +5034,10 @@ mod tests {
             snapshot,
             super::AudioRuleApply {
                 session_modes: vec![normal, smart.clone()],
-                session_override_modes: vec![None, Some(smart.clone())],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
                 restoring_from_off: false,
                 sync_audio: false,
                 empty_include_falls_back_off: false,
@@ -4564,13 +5075,16 @@ mod tests {
         cfg.audio = AudioChoice::Auto;
         cfg.audio_before_off = None;
         let mut calls = Vec::new();
-        let result = super::apply_audio_rule_apply_with(
+        let result = super::apply_audio_rule_apply_with_resolvers(
             &mut cfg,
             &mut included,
             snapshot,
             super::AudioRuleApply {
                 session_modes: vec![AudioMode::Off, AudioMode::Off],
-                session_override_modes: vec![None, Some(smart.clone())],
+                session_override_modes: vec![
+                    None,
+                    Some(AudioChoice::Apps(vec!["game.exe".into()])),
+                ],
                 restoring_from_off: true,
                 sync_audio: false,
                 empty_include_falls_back_off: false,
@@ -4580,6 +5094,12 @@ mod tests {
                     AudioChoice::Off => AudioMode::Off,
                     _ => AudioMode::ExcludeApps(vec!["zoom".into()]),
                 })
+            },
+            |choice, _| match choice {
+                AudioChoice::Apps(apps) if apps.iter().any(|exe| exe == "game.exe") => {
+                    Ok(AudioMode::Apps(vec![(99, "game".into())]))
+                }
+                _ => Ok(AudioMode::Off),
             },
             |cfg| {
                 assert_eq!(cfg.audio, AudioChoice::Auto);
@@ -4595,10 +5115,11 @@ mod tests {
             calls,
             vec![
                 (0, AudioMode::ExcludeApps(vec!["zoom".into()])),
-                (1, smart.clone())
+                (1, AudioMode::Apps(vec![(99, "game".into())]))
             ],
-            "religar o Áudio do PC reaplica o modo Smart Share da sessão ativa"
+            "religar o Áudio do PC re-resolve o Smart Share para o PID atual"
         );
+        assert!(!calls.iter().any(|(_, mode)| mode == &smart));
     }
 
     #[test]

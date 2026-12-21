@@ -59,10 +59,6 @@ fn quality_hint(choice: QualityChoice) -> &'static str {
     }
 }
 
-fn pc_audio_enabled(cfg: &crate::config::AppConfig) -> bool {
-    !matches!(cfg.audio, AudioChoice::Off)
-}
-
 fn sanitize_viewer_name_live(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(24).collect()
 }
@@ -744,7 +740,7 @@ impl App {
     }
 
     fn audio_card(&mut self, ui: &mut egui::Ui) {
-        let on = pc_audio_enabled(&self.cfg);
+        let on = self.audio_app_controls_enabled();
         let mut clicked = false;
         settings_card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1750,6 +1746,127 @@ mod audio_tests {
             }
         }
         (texts, pos)
+    }
+
+    fn run_audio_card_frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        app.devices = Some(Vec::new());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 500.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| app.audio_card(ui));
+            });
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn find_rects_of_size(
+        shape: &egui::epaint::Shape,
+        width: f32,
+        height: f32,
+        out: &mut Vec<egui::Rect>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Rect(rect_shape)
+                if (rect_shape.rect.width() - width).abs() < 0.5
+                    && (rect_shape.rect.height() - height).abs() < 0.5 =>
+            {
+                out.push(rect_shape.rect);
+            }
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    find_rects_of_size(s, width, height, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_rendered_rects_of_size(
+        out: &egui::FullOutput,
+        width: f32,
+        height: f32,
+    ) -> Vec<egui::Rect> {
+        let mut rects = Vec::new();
+        for clipped in &out.shapes {
+            find_rects_of_size(&clipped.shape, width, height, &mut rects);
+        }
+        rects
+    }
+
+    #[test]
+    fn audio_card_pending_include_shows_toggle_on_and_click_turns_off() {
+        let mut app = App::test_fixture();
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.audio_app_mode = AudioAppMode::Include;
+        app.audio_included_apps.clear();
+        app.audio_include_pending_selection = true;
+
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let out = run_audio_card_frame(&ctx, &mut app, Vec::new());
+        let switch = find_rendered_rects_of_size(&out, 64.0, 36.0)
+            .into_iter()
+            .next()
+            .expect("switch do Áudio do PC renderizado");
+        let knob = find_rendered_rects_of_size(&out, 24.0, 24.0)
+            .into_iter()
+            .find(|r| {
+                r.center().x >= switch.left()
+                    && r.center().x <= switch.right()
+                    && r.center().y >= switch.top()
+                    && r.center().y <= switch.bottom()
+            })
+            .expect("knob do switch renderizado");
+        assert!(
+            knob.center().x > switch.center().x,
+            "pendência Include deve mostrar o switch ligado (knob à direita)"
+        );
+
+        let pos = switch.center();
+        run_audio_card_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run_audio_card_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+
+        assert!(
+            !app.audio_include_pending_selection,
+            "clicar no switch ligado desliga o áudio e limpa a pendência"
+        );
+        assert_eq!(app.cfg.audio, AudioChoice::Off);
     }
 
     fn click_restore_default(app: &mut App) {
