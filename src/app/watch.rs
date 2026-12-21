@@ -1235,26 +1235,57 @@ fn focus_layout_plan(
     Some(FocusLayoutPlan { main, pip, strip })
 }
 
+const DOCK_BOTTOM_MARGIN: f32 = 16.0;
+const DOCK_CONTENT_GAP: f32 = 8.0;
+
+/// Width of the floating bottom dock for `count` transmitters.
+fn dock_width(full: Rect, count: usize) -> f32 {
+    if count >= 2 {
+        (full.width() - 40.0).clamp(460.0, 1200.0)
+    } else {
+        (full.width() - 40.0).clamp(340.0, 1200.0)
+    }
+}
+
+/// Effective height of the bottom dock: compact two-row layout on
+/// narrower docks, single-line layout on wide ones.
+fn dock_height(full: Rect, count: usize) -> f32 {
+    if dock_width(full, count) < 1180.0 {
+        100.0
+    } else {
+        58.0
+    }
+}
+
+/// Bottom offset for overlays (PiP, return button) that keeps them
+/// above the dock and its bottom margin on every window width.
+fn dock_bottom_offset(full: Rect, count: usize) -> f32 {
+    dock_height(full, count) + DOCK_BOTTOM_MARGIN + DOCK_CONTENT_GAP
+}
+
 /// Rect of the automatic PiP inset over `main` (bottom-right,
-/// clear of the transport bar), shared by the single-origin and
+/// clear of the transport/dock area), shared by the single-origin and
 /// multi-origin focus layouts.
-fn pip_rect_over(main: Rect) -> Rect {
+fn pip_rect_over(main: Rect, bottom_offset: f32) -> Rect {
     let pip_w = (main.width() * 0.24).clamp(160.0, 320.0);
     let pip_h = pip_w * 9.0 / 16.0;
     Rect::from_min_size(
-        pos2(main.right() - pip_w - 12.0, main.bottom() - pip_h - 72.0),
+        pos2(
+            main.right() - pip_w - 12.0,
+            main.bottom() - pip_h - bottom_offset,
+        ),
         vec2(pip_w, pip_h),
     )
 }
 
 /// PiP + "VOLTAR PARA A TELA" button rects for an enlarged webcam
 /// (2.5): the PiP sits directly above the return button so both stay
-/// clear of the transport bar.
-fn focus_pip_return_rects(main: Rect) -> (Rect, Rect) {
+/// clear of the transport/dock area.
+fn focus_pip_return_rects(main: Rect, bottom_offset: f32) -> (Rect, Rect) {
     let pip_w = (main.width() * 0.22).clamp(180.0, 288.0);
     let pip_h = pip_w * 9.0 / 16.0;
     let right = main.right() - 12.0;
-    let bottom = main.bottom() - 72.0;
+    let bottom = main.bottom() - bottom_offset;
     let btn_h = 36.0;
     let btn_w = pip_w.max(200.0);
     let btn = Rect::from_min_size(pos2(right - btn_w, bottom - btn_h), vec2(btn_w, btn_h));
@@ -3394,6 +3425,7 @@ impl App {
             self.focus = count - 1;
         }
         let full = ui.max_rect();
+        let dock_clearance = dock_bottom_offset(full, count);
         let multi = count >= 2;
         let content_rect = if multi {
             paint_tactical_grid(ui.painter(), full);
@@ -3495,10 +3527,10 @@ impl App {
                 &mut dbl_fs,
             );
             let (pip_rect, return_rect) = if webcam_enlarged {
-                let (p, r) = focus_pip_return_rects(full);
+                let (p, r) = focus_pip_return_rects(full, dock_clearance);
                 (p, Some(r))
             } else {
-                (pip_rect_over(full), None)
+                (pip_rect_over(full, dock_clearance), None)
             };
             self.stream_cell(
                 ui,
@@ -3624,7 +3656,8 @@ impl App {
                 );
                 if let Some((pi, pk)) = layout.pip {
                     if webcam_main {
-                        let (pip_rect, ret_rect) = focus_pip_return_rects(main_rect);
+                        let (pip_rect, ret_rect) =
+                            focus_pip_return_rects(main_rect, dock_clearance);
                         self.stream_cell(
                             ui,
                             pi,
@@ -3641,7 +3674,7 @@ impl App {
                             ui,
                             pi,
                             pk,
-                            pip_rect_over(main_rect),
+                            pip_rect_over(main_rect, dock_clearance),
                             show_ui,
                             CellMode::Pip,
                             &mut actions,
@@ -3654,7 +3687,7 @@ impl App {
                         ui,
                         pi,
                         pk,
-                        pip_rect_over(main_rect),
+                        pip_rect_over(main_rect, dock_clearance),
                         show_ui,
                         CellMode::Pip,
                         &mut actions,
@@ -3800,7 +3833,8 @@ impl App {
                 );
                 if let Some((pi, pk)) = layout.pip {
                     if webcam_main {
-                        let (pip_rect, ret_rect) = focus_pip_return_rects(main_rect);
+                        let (pip_rect, ret_rect) =
+                            focus_pip_return_rects(main_rect, dock_clearance);
                         self.stream_cell(
                             ui,
                             pi,
@@ -3817,7 +3851,7 @@ impl App {
                             ui,
                             pi,
                             pk,
-                            pip_rect_over(main_rect),
+                            pip_rect_over(main_rect, dock_clearance),
                             show_ui,
                             CellMode::Pip,
                             &mut actions,
@@ -3830,7 +3864,7 @@ impl App {
                         ui,
                         pi,
                         pk,
-                        pip_rect_over(main_rect),
+                        pip_rect_over(main_rect, dock_clearance),
                         show_ui,
                         CellMode::Pip,
                         &mut actions,
@@ -3849,17 +3883,13 @@ impl App {
         let mut dock_ids: Vec<egui::Id> = Vec::new();
         let mut dock_focused: Option<egui::Id> = None;
         if show_ui {
-            let dock_w = if count >= 2 {
-                (full.width() - 40.0).clamp(460.0, 1200.0)
-            } else {
-                (full.width() - 40.0).clamp(340.0, 1200.0)
-            };
+            let dock_w = dock_width(full, count);
             let compact = dock_w < 1180.0;
-            let dock_h = if compact { 100.0 } else { 58.0 };
+            let dock_h = dock_height(full, count);
             let dock_rect = Rect::from_min_size(
                 pos2(
                     full.center().x - dock_w * 0.5,
-                    full.bottom() - dock_h - 16.0,
+                    full.bottom() - dock_h - DOCK_BOTTOM_MARGIN,
                 ),
                 vec2(dock_w, dock_h),
             );
@@ -6493,6 +6523,33 @@ mod tests {
         exact.or(partial)
     }
 
+    fn find_text_rect_and_clip(
+        output: &eframe::egui::FullOutput,
+        needle: &str,
+    ) -> Option<(Rect, Rect)> {
+        let needle_lower = needle.to_lowercase();
+        let mut exact = None;
+        let mut partial = None;
+        for clipped in &output.shapes {
+            walk_shapes(&clipped.shape, &mut |text, rect| {
+                let lower = text.to_lowercase();
+                if exact.is_none() && lower.trim() == needle_lower {
+                    exact = Some((rect, clipped.clip_rect));
+                } else if partial.is_none() && lower.contains(&needle_lower) {
+                    partial = Some((rect, clipped.clip_rect));
+                }
+            });
+        }
+        exact.or(partial)
+    }
+
+    fn rect_inside(inner: Rect, outer: Rect) -> bool {
+        inner.min.x >= outer.min.x - 0.01
+            && inner.max.x <= outer.max.x + 0.01
+            && inner.min.y >= outer.min.y - 0.01
+            && inner.max.y <= outer.max.y + 0.01
+    }
+
     fn click_text(
         ctx: &eframe::egui::Context,
         draw: impl FnMut(&mut eframe::egui::Ui),
@@ -8713,15 +8770,20 @@ mod tests {
                 controls.push("some em 3 s");
             }
             for needle in controls {
-                let rect = find_text_rect(&out, needle).unwrap_or_else(|| {
+                let (rect, clip) = find_text_rect_and_clip(&out, needle).unwrap_or_else(|| {
                     panic!("controle {needle:?} ausente com {count} transmissor(es)")
                 });
                 assert!(
-                    rect.min.x >= window.left()
-                        && rect.max.x <= window.right()
-                        && rect.min.y >= window.top()
-                        && rect.max.y <= window.bottom(),
+                    rect_inside(rect, window),
                     "controle {needle:?} fora da janela de 780 px com {count} transmissor(es): {rect:?}"
+                );
+                assert!(
+                    rect_inside(rect, clip),
+                    "controle {needle:?} cortado pelo clip_rect com {count} transmissor(es): {rect:?} fora de {clip:?}"
+                );
+                assert!(
+                    rect_inside(clip, window),
+                    "clip_rect do controle {needle:?} fora da janela de 780 px: {clip:?}"
                 );
             }
 
@@ -8799,6 +8861,64 @@ mod tests {
             );
             assert_eq!(app.nav, Intencao::Inicio, "SAIR volta ao início");
         }
+    }
+
+    #[test]
+    fn webcam_pip_and_return_button_clear_compact_dock_at_min_width() {
+        let size = vec2(780.0, 560.0);
+        let window = Rect::from_min_size(pos2(0.0, 0.0), size);
+        let dock_rect = Rect::from_min_size(
+            pos2((size.x - 740.0) * 0.5, size.y - 100.0 - 16.0),
+            vec2(740.0, 100.0),
+        );
+
+        let mut app = App::test_fixture();
+        live_room(&mut app, 1, true);
+        let ctx = fresh_ctx();
+        let draw = |app: &mut App, ui: &mut eframe::egui::Ui| {
+            app.last_move = Instant::now();
+            app.watch_assistindo(ui);
+        };
+        let out = run_ui_sized(&ctx, size, vec![], |ui| draw(&mut app, ui));
+        let dock_offset = super::dock_bottom_offset(window, 1);
+        let pip = super::pip_rect_over(window, dock_offset);
+        assert!(
+            !pip.intersects(dock_rect),
+            "PiP da webcam colide com o dock compacto em 780 px: pip={pip:?}, dock={dock_rect:?}"
+        );
+        let (tag_rect, clip) =
+            find_text_rect_and_clip(&out, "CAM · TELA 1").expect("rótulo do PiP da webcam");
+        assert!(
+            rect_inside(tag_rect, clip) && rect_inside(tag_rect, window),
+            "rótulo do PiP cortado: {tag_rect:?} clip={clip:?}"
+        );
+        assert!(
+            !tag_rect.intersects(dock_rect),
+            "rótulo do PiP da webcam sob o dock: {tag_rect:?} dock={dock_rect:?}"
+        );
+
+        app.watches[0].focus_kind = TrackKind::Webcam;
+        app.watches[0].prev_kind = TrackKind::Screen;
+        let out = run_ui_sized(&ctx, size, vec![], |ui| draw(&mut app, ui));
+        let (return_pip, return_btn) = super::focus_pip_return_rects(window, dock_offset);
+        assert!(
+            !return_pip.intersects(dock_rect),
+            "PiP da tela colide com o dock compacto: pip={return_pip:?}, dock={dock_rect:?}"
+        );
+        assert!(
+            !return_btn.intersects(dock_rect),
+            "botão VOLTAR PARA A TELA colide com o dock compacto: btn={return_btn:?}, dock={dock_rect:?}"
+        );
+        let (btn_rect, clip) =
+            find_text_rect_and_clip(&out, "VOLTAR PARA A TELA").expect("botão VOLTAR PARA A TELA");
+        assert!(
+            rect_inside(btn_rect, clip) && rect_inside(btn_rect, window),
+            "botão VOLTAR PARA A TELA cortado: {btn_rect:?} clip={clip:?}"
+        );
+        assert!(
+            !btn_rect.intersects(dock_rect),
+            "botão VOLTAR PARA A TELA sob o dock compacto: {btn_rect:?} dock={dock_rect:?}"
+        );
     }
 
     #[test]
