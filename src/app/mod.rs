@@ -2224,8 +2224,17 @@ impl App {
         self.troca_retry_pendente = None;
     }
 
+    /// Leaves the source picker and drops every selection context, including
+    /// an in-flight portal screen request.
+    fn sair_do_seletor(&mut self) {
+        self.adding_share = false;
+        self.replacing_share = None;
+        self.troca_retry_pendente = None;
+        self.descartar_selecao_portal_pendente();
+    }
+
     fn ir_para_aba(&mut self, destino: Intencao) {
-        self.limpar_contexto_troca();
+        self.sair_do_seletor();
         self.nav = destino;
     }
 
@@ -2252,22 +2261,32 @@ impl App {
         }
         match self.nav {
             Intencao::Config => self.nav = self.retorno_config,
-            Intencao::Escolher => {
-                self.adding_share = false;
-                self.replacing_share = None;
-                self.troca_retry_pendente = None;
-                self.descartar_selecao_portal_pendente();
-                self.nav = Intencao::Inicio;
+            Intencao::Escolher | Intencao::Inicio | Intencao::Assistir => {
+                if self.nav == Intencao::Escolher
+                    || self.adding_share
+                    || self.replacing_share.is_some()
+                {
+                    self.sair_do_seletor();
+                    self.nav = Intencao::Inicio;
+                }
             }
-            Intencao::Inicio | Intencao::Assistir => {}
         }
     }
 
     pub(super) fn open_settings(&mut self, sub: SettingsTab) {
         if self.nav != Intencao::Config {
-            self.retorno_config = self.nav;
+            let seletor_ativo = self.nav == Intencao::Escolher
+                && (self.adding_share
+                    || self.replacing_share.is_some()
+                    || self.troca_retry_pendente.is_some()
+                    || self.share_pending());
+            self.retorno_config = if seletor_ativo {
+                Intencao::Inicio
+            } else {
+                self.nav
+            };
         }
-        self.limpar_contexto_troca();
+        self.sair_do_seletor();
         self.nav = Intencao::Config;
         self.settings_tab = sub;
         if sub == SettingsTab::Audio && self.devices.is_none() {
@@ -2976,7 +2995,20 @@ impl App {
                 Ok(mut acquisition)
                     if acquisition.is_fixed() && acquisition.room == pendente.room =>
                 {
-                    self.preparar_aquisicao_fixa_sem_dono(&mut acquisition);
+                    if let Some(path) = self.config_path()
+                        && let Err(e) = self.cfg.ensure_owner_signing_key_at(&path)
+                    {
+                        return Err(format!(
+                            "Não foi possível garantir a chave do dono da sala fixa. A transmissão não começou. ({e:#})"
+                        ));
+                    }
+                    let Some(hex) = self.cfg.owner_signing_key.clone() else {
+                        return Err(
+                            "Não foi possível garantir a chave do dono da sala fixa. A transmissão não começou."
+                                .to_string(),
+                        );
+                    };
+                    acquisition.set_admission_signer_hex(hex);
                     return Ok(acquisition);
                 }
                 Ok(_) => {
@@ -5491,6 +5523,171 @@ mod tests {
             !app.share_pending(),
             "cancelar o seletor descarta a solicitação pendente do portal"
         );
+    }
+
+    #[test]
+    fn voltar_com_adding_share_e_nav_inicio_limpa_seletor_e_descarta_portal() {
+        let mut app = super::App::test_fixture();
+        app.nav = super::Intencao::Inicio;
+        app.adding_share = true;
+        app.test_portal_pending = true;
+        assert!(app.share_pending(), "portal pendente antes de voltar");
+
+        app.voltar();
+
+        assert_eq!(app.nav, super::Intencao::Inicio);
+        assert_eq!(app.tela(), super::Tela::Inicio);
+        assert!(
+            !app.adding_share,
+            "voltar com adding_share mesmo em Início sai do modo de adicionar tela"
+        );
+        assert!(
+            !app.share_pending(),
+            "voltar com adding_share descarta a solicitação pendente do portal"
+        );
+    }
+
+    #[test]
+    fn ir_para_aba_durante_troca_ou_adicao_descarta_portal_e_limpa_seletor() {
+        use crate::session::Room;
+
+        for (adicionando, substituindo) in [(true, None), (false, Some(42u64))] {
+            for destino in [super::Intencao::Assistir, super::Intencao::Inicio] {
+                let mut app = super::App::test_fixture();
+                app.nav = super::Intencao::Escolher;
+                app.adding_share = adicionando;
+                app.replacing_share = substituindo;
+                app.troca_retry_pendente = Some(super::RetryTrocaPropria {
+                    alvo_id: substituindo.unwrap_or(42),
+                    indice: 0,
+                    room: Room::generate(),
+                    join_link: None,
+                    sala_fixa: false,
+                });
+                app.test_portal_pending = true;
+                assert!(
+                    app.share_pending(),
+                    "portal pendente antes de trocar de aba"
+                );
+
+                app.ir_para_aba(destino);
+
+                assert_eq!(app.nav, destino);
+                assert!(!app.adding_share, "mudança de aba limpa adding_share");
+                assert!(
+                    app.replacing_share.is_none(),
+                    "mudança de aba limpa replacing_share"
+                );
+                assert!(
+                    app.troca_retry_pendente.is_none(),
+                    "mudança de aba limpa o retry pendente"
+                );
+                assert!(
+                    !app.share_pending(),
+                    "mudança de aba durante o seletor descarta o portal pendente"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn open_settings_vindo_de_escolher_com_troca_limpa_seletor_e_retorna_inicio() {
+        use crate::session::Room;
+
+        let mut app = super::App::test_fixture();
+        app.nav = super::Intencao::Escolher;
+        app.adding_share = true;
+        app.replacing_share = Some(7);
+        app.troca_retry_pendente = Some(super::RetryTrocaPropria {
+            alvo_id: 7,
+            indice: 0,
+            room: Room::generate(),
+            join_link: None,
+            sala_fixa: false,
+        });
+        app.test_portal_pending = true;
+        assert!(app.share_pending(), "portal pendente antes de abrir Config");
+
+        app.open_settings(super::SettingsTab::Profile);
+
+        assert_eq!(app.nav, super::Intencao::Config);
+        assert_eq!(app.tela(), super::Tela::Config);
+        assert!(!app.adding_share, "abrir Config sai do modo de adicionar");
+        assert!(
+            app.replacing_share.is_none(),
+            "abrir Config a partir de TROCAR TELA limpa o alvo da troca"
+        );
+        assert!(
+            app.troca_retry_pendente.is_none(),
+            "abrir Config a partir do seletor limpa o retry pendente"
+        );
+        assert!(
+            !app.share_pending(),
+            "abrir Config a partir do seletor descarta o portal pendente"
+        );
+
+        app.voltar();
+
+        assert_eq!(app.nav, super::Intencao::Inicio);
+        assert_eq!(app.tela(), super::Tela::Inicio);
+    }
+
+    #[test]
+    fn retry_de_troca_fixa_falha_fechado_quando_chave_do_dono_nao_pode_ser_gravada() {
+        use crate::config::AppConfig;
+
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-fixed-retry-no-key-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        let mut inicial = AppConfig::default();
+        let acquisition = inicial
+            .acquire_room_for_share_at(&path)
+            .expect("sala fixa inicial sem chave do dono");
+        assert!(acquisition.is_fixed());
+        let room = acquisition.room.clone();
+        drop(acquisition);
+        // O caminho atômico da chave já é um diretório: a leitura da sala
+        // fixa persistida continua funcionando, mas gravar a chave falha.
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path);
+        app.cfg = AppConfig {
+            audio: crate::config::AudioChoice::Off,
+            http_port: 0,
+            brokers: vec![],
+            ..Default::default()
+        };
+        let pendente = super::RetryTrocaPropria {
+            alvo_id: 7,
+            indice: 0,
+            room: room.clone(),
+            join_link: None,
+            sala_fixa: true,
+        };
+
+        let erro = match app.acquisition_de_retry_troca(&pendente) {
+            Ok(_) => panic!("retry de sala fixa sem chave do dono precisa falhar fechado"),
+            Err(e) => e,
+        };
+
+        assert!(
+            erro.contains("chave do dono") && erro.contains("sala fixa"),
+            "erro deve explicar que a chave do dono da sala fixa não foi garantida: {erro}"
+        );
+        assert!(
+            app.cfg.owner_signing_key.is_none(),
+            "a chave do dono não foi persistida"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]
