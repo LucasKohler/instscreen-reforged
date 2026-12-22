@@ -1299,6 +1299,10 @@ pub struct App {
     /// TROCAR TELA: picker replacing this live share in place, preserving its
     /// room, identified unambiguously by its unique session id.
     pub(super) replacing_share: Option<u64>,
+    /// Sala/convite preservado quando a troca direta já encerrou a sessão
+    /// antiga e `Session::start` falhou: o retry no mesmo seletor volta para
+    /// essa sala em vez de abrir uma sala própria.
+    pub(super) troca_retry_pendente: Option<RetryTrocaPropria>,
     /// Share (by its room pair) whose "Novo link" confirmation dialog is open.
     /// Keyed by the session that opened it, never by the currently shown tab.
     pub(super) pending_new_link: Option<Room>,
@@ -1426,6 +1430,84 @@ pub(crate) fn stop_share_transition(len: usize, cur: usize, i: usize) -> Option<
         cur.min(new_len.saturating_sub(1))
     };
     Some((next_cur, clear_hist))
+}
+
+/// O que um retry de TROCAR TELA direto precisa para não abrir uma sala
+/// própria depois de a sessão antiga já ter sido encerrada: a sala (e o
+/// convite/vaga original quando era um convite) identificada pelo id da
+/// sessão substituída, mais o índice onde ela vivia.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RetryTrocaPropria {
+    alvo_id: u64,
+    indice: usize,
+    room: Room,
+    join_link: Option<String>,
+    sala_fixa: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum PlanoTroca {
+    Viva { indice: usize },
+    Retry(RetryTrocaPropria),
+    Nenhuma,
+}
+
+fn retry_da_troca_propria(
+    alvo_id: u64,
+    indice: usize,
+    room: &Room,
+    acquisition: Option<&RoomAcquisition>,
+) -> RetryTrocaPropria {
+    RetryTrocaPropria {
+        alvo_id,
+        indice,
+        room: room.clone(),
+        join_link: acquisition
+            .and_then(RoomAcquisition::join_seat)
+            .map(|seat| seat.link.clone()),
+        sala_fixa: acquisition.is_some_and(RoomAcquisition::is_fixed),
+    }
+}
+
+fn planejar_troca(
+    replacing_share: &mut Option<u64>,
+    session_ids: &[u64],
+    pendente: &mut Option<RetryTrocaPropria>,
+) -> PlanoTroca {
+    let Some(id) = *replacing_share else {
+        *pendente = None;
+        return PlanoTroca::Nenhuma;
+    };
+    if let Some(p) = pendente.as_mut().filter(|p| p.alvo_id == id)
+        && localizar_sessao_alvo(session_ids, id).is_none()
+    {
+        p.indice = p.indice.min(session_ids.len());
+        return PlanoTroca::Retry(p.clone());
+    }
+    pendente.take();
+    match resolver_alvo_troca(replacing_share, session_ids) {
+        Some(indice) => PlanoTroca::Viva { indice },
+        None => PlanoTroca::Nenhuma,
+    }
+}
+
+fn finalizar_inicio_troca_propria<S, E>(
+    resultado: Result<S, E>,
+    pendente: &mut Option<RetryTrocaPropria>,
+    retry_info: Option<RetryTrocaPropria>,
+) -> Result<S, E> {
+    match resultado {
+        Ok(sessao) => {
+            *pendente = None;
+            Ok(sessao)
+        }
+        Err(erro) => {
+            if let Some(info) = retry_info {
+                *pendente = Some(info);
+            }
+            Err(erro)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1833,6 +1915,7 @@ impl App {
             next_session_id: 1,
             session_ids: vec![],
             replacing_share: None,
+            troca_retry_pendente: None,
             pending_new_link: None,
             error: None,
             monitors: vec![],
@@ -1969,6 +2052,7 @@ impl App {
             next_session_id: 1,
             session_ids: vec![],
             replacing_share: None,
+            troca_retry_pendente: None,
             pending_new_link: None,
             error: None,
             monitors: vec![],
@@ -2136,9 +2220,15 @@ impl App {
     /// Contextual back: closes Config to the destination it was opened from
     /// (or steps the source picker back to Inicio).
     pub(super) fn voltar(&mut self) {
+        if self.replacing_share.is_none() {
+            self.troca_retry_pendente = None;
+        }
         match self.nav {
             Intencao::Config => self.nav = self.retorno_config,
-            Intencao::Escolher => self.nav = Intencao::Inicio,
+            Intencao::Escolher => {
+                self.troca_retry_pendente = None;
+                self.nav = Intencao::Inicio;
+            }
             Intencao::Inicio | Intencao::Assistir => {}
         }
     }
@@ -2819,6 +2909,33 @@ impl App {
         ))
     }
 
+    fn acquisition_de_retry_troca(
+        &mut self,
+        pendente: &RetryTrocaPropria,
+    ) -> Result<RoomAcquisition, String> {
+        if let Some(link) = pendente.join_link.clone() {
+            return self.join_acquisition_for_link(link);
+        }
+        if pendente.sala_fixa {
+            let adquirida = match self.config_path() {
+                Some(path) => self.cfg.acquire_room_for_share_at(&path),
+                None => self.cfg.acquire_room_for_share(),
+            };
+            match adquirida {
+                Ok(acquisition) if acquisition.is_fixed() && acquisition.room == pendente.room => {
+                    return Ok(acquisition);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "Não foi possível salvar a sala fixa. A transmissão não começou. ({e:#})"
+                    ));
+                }
+            }
+        }
+        Ok(RoomAcquisition::ephemeral(pendente.room.clone()))
+    }
+
     #[cfg(target_os = "linux")]
     fn source_returned_by_portal(
         &self,
@@ -2933,12 +3050,27 @@ impl App {
         // Validation/start failures keep the pending swap for a retry in the
         // same picker.
         let tentativa_troca = self.replacing_share.is_some();
-        let alvo_troca = resolver_alvo_troca(&mut self.replacing_share, &self.session_ids)
-            .and_then(|indice| self.sessions.get(indice).map(|s| (indice, s.room.clone())));
-        if tentativa_troca && alvo_troca.is_none() {
+        let plano_troca = planejar_troca(
+            &mut self.replacing_share,
+            &self.session_ids,
+            &mut self.troca_retry_pendente,
+        );
+        let retry_troca = match &plano_troca {
+            PlanoTroca::Retry(pendente) => Some(pendente.clone()),
+            PlanoTroca::Viva { .. } | PlanoTroca::Nenhuma => None,
+        };
+        let alvo_troca = match &plano_troca {
+            PlanoTroca::Viva { indice } => self
+                .sessions
+                .get(*indice)
+                .map(|s| (*indice, s.room.clone())),
+            PlanoTroca::Retry(_) | PlanoTroca::Nenhuma => None,
+        };
+        if tentativa_troca && alvo_troca.is_none() && retry_troca.is_none() {
             self.replacing_share = None;
         }
         let substituindo = alvo_troca.is_some();
+        let retomando = retry_troca.is_some();
         // A draft invite in the share screen turns this start into a
         // joiner start: no fixed-room lease is taken and no media flows
         // until the room owner's signed grant arrives. Use the invite
@@ -3011,7 +3143,7 @@ impl App {
         // TROCAR TELA validates the new sources before touching the live
         // session (a closed window, disconnected camera or invalid audio must
         // leave the current share, invite and viewers untouched).
-        if substituindo
+        if (substituindo || retomando)
             && let Err(e) = validar_fontes_da_troca(
                 screen.as_ref(),
                 webcam.as_ref(),
@@ -3029,7 +3161,15 @@ impl App {
         // rotation already holds (or a fresh ephemeral one). Either way the
         // handle travels into the session and releases the lease only when
         // that session is torn down or this start fails.
-        let (acquisition, room, via_owner) = if let Some((indice, sala)) = alvo_troca.as_ref() {
+        let (acquisition, room, via_owner) = if let Some(pendente) = retry_troca.as_ref() {
+            match self.acquisition_de_retry_troca(pendente) {
+                Ok(acquisition) => {
+                    let room = acquisition.room.clone();
+                    (Some(acquisition), room, false)
+                }
+                Err(e) => return self.error = Some(e),
+            }
+        } else if let Some((indice, sala)) = alvo_troca.as_ref() {
             let (sala, via_owner) =
                 sala_da_troca(sala, self.owner.as_ref().map(OwnerPresence::room));
             if via_owner {
@@ -3187,6 +3327,16 @@ impl App {
                 return self.error = Some(msg);
             }
         }
+        let retry_info = (substituindo && !via_owner).then(|| {
+            let alvo_id = self
+                .replacing_share
+                .expect("id da sessão substituída na troca direta");
+            let indice = alvo_troca
+                .as_ref()
+                .map(|(indice, _)| *indice)
+                .expect("índice da sessão substituída na troca direta");
+            retry_da_troca_propria(alvo_id, indice, &room, acquisition.as_ref())
+        });
         let cfg = SessionConfig {
             screen: screen.clone(),
             webcam: webcam.clone(),
@@ -3204,8 +3354,11 @@ impl App {
             room_acquisition: acquisition,
         };
         self.save_config();
-        let indice_troca = alvo_troca.as_ref().map(|(indice, _)| *indice);
-        let troca_sem_dono = substituindo && !via_owner;
+        let indice_troca = alvo_troca
+            .as_ref()
+            .map(|(indice, _)| *indice)
+            .or_else(|| retry_troca.as_ref().map(|pendente| pendente.indice));
+        let troca_sem_dono = (substituindo && !via_owner) || retomando;
         // Owner replacements stay staged: the owner holds the lease and the
         // publisher, so the old session stays alive until Session::start
         // succeeds and `finalizar_captura_estagiada` swaps the owner's handler.
@@ -3214,7 +3367,7 @@ impl App {
         // the port and camera) and insert the new session in the same slot.
         let substituir_em = if prestaged { indice_troca } else { None };
         let inserir_em = if troca_sem_dono { indice_troca } else { None };
-        if let Some(indice) = inserir_em {
+        if substituindo && let Some(indice) = indice_troca.filter(|_| troca_sem_dono) {
             self.stop_share(indice);
         }
         let pausar_webcam = prestaged && mesma_webcam_antiga;
@@ -3253,6 +3406,8 @@ impl App {
                 )
             }
         };
+        let started =
+            finalizar_inicio_troca_propria(started, &mut self.troca_retry_pendente, retry_info);
         match started {
             Ok(antiga) => {
                 let substituiu = substituir_em.is_some() && antiga.is_some();
@@ -3621,6 +3776,7 @@ impl App {
         self.self_view.clear();
         self.adding_share = false;
         self.replacing_share = None;
+        self.troca_retry_pendente = None;
     }
 
     /// Shows share `i` on the Transmitir tab (only that one decodes a preview).
@@ -4734,6 +4890,242 @@ mod tests {
         // Só o sucesso (ou cancelar/sair do picker) limpa a troca pendente.
         replacing = None;
         assert_eq!(replacing, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn falha_no_inicio_apos_troca_propria_de_convite_preserva_sala_no_retry_e_limpa_ao_cancelar() {
+        use crate::config::{AppConfig, AudioChoice};
+        use crate::session::Room;
+
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-join-swap-retry-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path);
+        app.cfg = AppConfig {
+            audio: AudioChoice::Off,
+            http_port: 0,
+            brokers: vec![],
+            ..Default::default()
+        };
+        let tela = crate::capture::test_source::source(320, 180);
+
+        let owner_key = crate::relay::new_signing_key();
+        let room = Room::generate();
+        let convite = crate::relay::RelayConfig::default()
+            .link_with_pubkey(&room, &crate::relay::pubkey_hex(&owner_key));
+        app.join_link_draft = convite.clone();
+        app.start_source_now(Some(tela.clone()), None, super::RoomIntent::Resolve);
+        assert!(
+            app.error.is_none(),
+            "transmissão por convite inicia: {:?}",
+            app.error
+        );
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].room, room);
+        let id_antigo = app.session_ids[0];
+        app.nav = super::Intencao::Escolher;
+        app.replacing_share = Some(id_antigo);
+
+        // TROCAR TELA sem fontes: a validação não tem fonte para abrir,
+        // stop_share derruba a sessão de convite e Session::start falha.
+        app.start_source_now(None, None, super::RoomIntent::Resolve);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("nenhuma fonte")),
+            "Session::start deve falhar depois de encerrar a sessão antiga: {:?}",
+            app.error
+        );
+        assert!(app.sessions.is_empty());
+        assert_eq!(
+            app.tela(),
+            super::Tela::Escolher,
+            "seletor continua aberto após a falha"
+        );
+
+        // Retry no seletor: precisa voltar à mesma sala do convite, sem abrir
+        // sala própria.
+        app.start_source_now(Some(tela.clone()), None, super::RoomIntent::Resolve);
+        assert!(app.error.is_none(), "retry inicia: {:?}", app.error);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(
+            app.sessions[0].room, room,
+            "retry precisa preservar a sala do convite, não abrir sala própria"
+        );
+        assert!(
+            !app.sessions[0].is_fixed_room(),
+            "retry de convite continua como convidado, sem lease próprio"
+        );
+        assert_eq!(
+            app.sessions[0]
+                .room_acquisition
+                .as_ref()
+                .and_then(|a| a.join_seat())
+                .map(|seat| seat.link.as_str()),
+            Some(convite.as_str()),
+            "retry mantém a vaga do convite original"
+        );
+
+        // Nova falha e cancelamento do seletor: o convite pendente não pode
+        // vazar para a transmissão seguinte.
+        let id_atual = app.session_ids[0];
+        app.nav = super::Intencao::Escolher;
+        app.replacing_share = Some(id_atual);
+        app.start_source_now(None, None, super::RoomIntent::Resolve);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("nenhuma fonte"))
+        );
+        assert!(app.sessions.is_empty());
+        app.adding_share = false;
+        app.replacing_share = None;
+        app.voltar();
+        assert_eq!(app.tela(), super::Tela::Inicio);
+
+        app.start_source_now(Some(tela), None, super::RoomIntent::Resolve);
+        assert!(
+            app.error.is_none(),
+            "transmissão nova inicia: {:?}",
+            app.error
+        );
+        assert_eq!(app.sessions.len(), 1);
+        assert_ne!(
+            app.sessions[0].room, room,
+            "depois de cancelar, a transmissão nova não pode reaproveitar a sala do convite"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_de_troca_propria_com_convite_preserva_sala_e_limpa_ao_cancelar() {
+        use crate::config::{AppConfig, RoomAcquisition};
+        use crate::session::Room;
+
+        struct SessaoDireta {
+            room: Room,
+            room_acquisition: Option<RoomAcquisition>,
+        }
+
+        let room = Room::generate();
+        let owner_key = crate::relay::new_signing_key();
+        let convite = crate::relay::RelayConfig::default()
+            .link_with_pubkey(&room, &crate::relay::pubkey_hex(&owner_key));
+        let acquisition = RoomAcquisition::joining(
+            room.clone(),
+            crate::relay::pubkey_hex(&owner_key),
+            "identidade-do-transmissor".into(),
+            convite.clone(),
+        );
+        assert!(!acquisition.is_fixed());
+        assert_eq!(
+            acquisition.join_seat().map(|seat| seat.link.as_str()),
+            Some(convite.as_str())
+        );
+        let mut sessoes = vec![SessaoDireta {
+            room: room.clone(),
+            room_acquisition: Some(acquisition),
+        }];
+        let mut ids = vec![7u64];
+        let mut replacing = Some(7u64);
+        let mut pendente = None;
+
+        // TROCAR TELA aberto sobre a sessão de convite: escolhe o alvo vivo.
+        let plano = super::planejar_troca(&mut replacing, &ids, &mut pendente);
+        let indice = match plano {
+            super::PlanoTroca::Viva { indice } => indice,
+            outro => panic!("troca viva esperada, veio {outro:?}"),
+        };
+        assert_eq!(indice, 0);
+        let sala_antiga = sessoes[indice].room.clone();
+        let acquisition = super::retirar_aquisicao_da_troca_propria(
+            sessoes.get_mut(indice),
+            &sala_antiga,
+            |sessao| sessao.room_acquisition.take(),
+        );
+        let retry_info = super::retry_da_troca_propria(7, indice, &sala_antiga, Some(&acquisition));
+        let antiga = super::remover_sessao_em(&mut sessoes, &mut ids, indice)
+            .expect("sessão antiga removida antes de Session::start");
+        drop(antiga);
+        assert!(sessoes.is_empty());
+
+        // Mock de Session::start: abrir captura/GPU reais varia por máquina; o
+        // contrato é que a falha depois de encerrar a antiga guarde o retry.
+        let falhou: Result<&str, &str> = super::finalizar_inicio_troca_propria(
+            Err("falha ao capturar nova tela"),
+            &mut pendente,
+            Some(retry_info),
+        );
+        assert_eq!(falhou, Err("falha ao capturar nova tela"));
+        assert!(
+            pendente.is_some(),
+            "falha de Session::start depois de stop_share precisa guardar o retry"
+        );
+
+        // Retry no seletor: precisa retomar a mesma sala do convite.
+        let plano_retry = super::planejar_troca(&mut replacing, &ids, &mut pendente);
+        let retry = match plano_retry {
+            super::PlanoTroca::Retry(retry) => retry,
+            outro => panic!("retry deveria retomar a sala do convite, veio {outro:?}"),
+        };
+        assert_eq!(retry.room, room);
+        assert_eq!(retry.join_link.as_deref(), Some(convite.as_str()));
+        assert_eq!(replacing, Some(7), "seletor continua aberto no retry");
+
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-swap-invite-retry-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut app = super::App::test_fixture();
+        app.test_config_path = Some(path);
+        app.cfg = AppConfig::default();
+        let acquisition_retry = app
+            .acquisition_de_retry_troca(&retry)
+            .expect("retry reconstrói a vaga do convite");
+        assert_eq!(acquisition_retry.room, room);
+        assert!(!acquisition_retry.is_fixed(), "retry não vira sala própria");
+        assert_eq!(
+            acquisition_retry.join_seat().map(|seat| seat.link.as_str()),
+            Some(convite.as_str()),
+            "retry preserva o convite original"
+        );
+
+        // Sucesso limpa o retry pendente.
+        let ok: Result<&str, &str> =
+            super::finalizar_inicio_troca_propria(Ok("nova"), &mut pendente, None);
+        assert_eq!(ok, Ok("nova"));
+        assert!(pendente.is_none(), "sucesso limpa o retry pendente");
+
+        // Cancelar o seletor (VOLTAR) limpa o retry pendente e o convite não
+        // vaza para a transmissão seguinte.
+        app.replacing_share = Some(7);
+        app.nav = super::Intencao::Escolher;
+        app.troca_retry_pendente = Some(retry);
+        app.replacing_share = None;
+        app.voltar();
+        assert_eq!(app.tela(), super::Tela::Inicio);
+        assert!(
+            app.troca_retry_pendente.is_none(),
+            "cancelar o seletor limpa o retry pendente"
+        );
+        let plano_cancelado =
+            super::planejar_troca(&mut app.replacing_share, &[], &mut app.troca_retry_pendente);
+        assert_eq!(plano_cancelado, super::PlanoTroca::Nenhuma);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
