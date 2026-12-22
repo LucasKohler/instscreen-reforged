@@ -2224,6 +2224,12 @@ impl App {
         self.troca_retry_pendente = None;
     }
 
+    /// True while the source picker (or an active add/swap selection) owns
+    /// the navigation.
+    fn no_seletor(&self) -> bool {
+        self.nav == Intencao::Escolher || self.adding_share || self.replacing_share.is_some()
+    }
+
     /// Leaves the source picker and drops every selection context, including
     /// an in-flight portal screen request.
     fn sair_do_seletor(&mut self) {
@@ -2234,7 +2240,13 @@ impl App {
     }
 
     fn ir_para_aba(&mut self, destino: Intencao) {
-        self.sair_do_seletor();
+        if self.no_seletor() {
+            self.sair_do_seletor();
+        } else {
+            // Outside the selector a portal request may belong to a restart
+            // ("Novo link") and must survive navigation.
+            self.limpar_contexto_troca();
+        }
         self.nav = destino;
     }
 
@@ -2286,7 +2298,13 @@ impl App {
                 self.nav
             };
         }
-        self.sair_do_seletor();
+        if self.no_seletor() {
+            self.sair_do_seletor();
+        } else {
+            // Outside the selector a portal request may belong to a restart
+            // ("Novo link") and must survive opening Config again.
+            self.limpar_contexto_troca();
+        }
         self.nav = Intencao::Config;
         self.settings_tab = sub;
         if sub == SettingsTab::Audio && self.devices.is_none() {
@@ -5630,6 +5648,72 @@ mod tests {
 
         assert_eq!(app.nav, super::Intencao::Inicio);
         assert_eq!(app.tela(), super::Tela::Inicio);
+    }
+
+    #[test]
+    fn open_settings_e_ir_para_aba_fora_do_seletor_preservam_portal_pendente() {
+        for origem in [super::Intencao::Config, super::Intencao::Inicio] {
+            let mut app = super::App::test_fixture();
+            app.nav = origem;
+            app.adding_share = false;
+            app.replacing_share = None;
+            app.test_portal_pending = true;
+            #[cfg(target_os = "linux")]
+            {
+                app.pending_share = Some(answered_pending_share(
+                    0,
+                    crate::config::AudioChoice::Off,
+                    false,
+                ));
+            }
+            assert!(
+                app.share_pending(),
+                "portal pendente antes de open_settings"
+            );
+
+            app.open_settings(super::SettingsTab::Profile);
+
+            assert_eq!(app.nav, super::Intencao::Config);
+            assert!(
+                app.share_pending(),
+                "abrir Config fora do seletor preserva o pedido pendente do portal"
+            );
+            #[cfg(target_os = "linux")]
+            assert!(
+                app.pending_share.is_some(),
+                "open_settings fora do seletor não descarta pending_share do portal"
+            );
+
+            for destino in [super::Intencao::Assistir, super::Intencao::Inicio] {
+                let mut aba = super::App::test_fixture();
+                aba.nav = origem;
+                aba.adding_share = false;
+                aba.replacing_share = None;
+                aba.test_portal_pending = true;
+                #[cfg(target_os = "linux")]
+                {
+                    aba.pending_share = Some(answered_pending_share(
+                        0,
+                        crate::config::AudioChoice::Off,
+                        false,
+                    ));
+                }
+                assert!(aba.share_pending(), "portal pendente antes de ir_para_aba");
+
+                aba.ir_para_aba(destino);
+
+                assert_eq!(aba.nav, destino);
+                assert!(
+                    aba.share_pending(),
+                    "mudança de aba fora do seletor preserva o pedido pendente do portal"
+                );
+                #[cfg(target_os = "linux")]
+                assert!(
+                    aba.pending_share.is_some(),
+                    "ir_para_aba fora do seletor não descarta pending_share do portal"
+                );
+            }
+        }
     }
 
     #[test]
