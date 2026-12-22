@@ -936,25 +936,32 @@ fn peer_row_refinado(
 
 fn hud_cards(ui: &mut egui::Ui, hud: &HudValores) {
     let gap = 10.0;
-    let w = ((ui.available_width() - gap * 3.0) / 4.0).max(88.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (label, value, color) in [
-            ("TAXA", hud.taxa.as_str(), accent()),
-            ("BITRATE", hud.bitrate.as_str(), text()),
-            ("ENCODE P99", hud.encode_p99.as_str(), info()),
-            ("REDE", hud.rede.as_str(), info()),
-        ] {
-            ui.allocate_ui_with_layout(
-                vec2(w, HUD_STAT_HEIGHT),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(w);
-                    hud_stat(ui, label, value, color);
-                },
-            );
+    let cols = if ui.available_width() < 520.0 { 2 } else { 4 };
+    let w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(88.0);
+    let cards = [
+        ("TAXA", hud.taxa.as_str(), accent()),
+        ("BITRATE", hud.bitrate.as_str(), text()),
+        ("ENCODE P99", hud.encode_p99.as_str(), info()),
+        ("REDE", hud.rede.as_str(), info()),
+    ];
+    for (row_index, row) in cards.chunks(cols).enumerate() {
+        if row_index > 0 {
+            ui.add_space(gap);
         }
-    });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (label, value, color) in row {
+                ui.allocate_ui_with_layout(
+                    vec2(w, HUD_STAT_HEIGHT),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(w);
+                        hud_stat(ui, label, value, *color);
+                    },
+                );
+            }
+        });
+    }
 }
 
 #[derive(Default)]
@@ -1878,6 +1885,7 @@ impl App {
     fn sair_escolher(&mut self) {
         self.parar_preview_webcam();
         self.adding_share = false;
+        self.replacing_share = None;
         self.voltar();
     }
 
@@ -2783,56 +2791,56 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.set_width(left_w);
                                 ui.spacing_mut().item_spacing.y = 10.0;
-                                let telas = self.cartoes_fonte(FonteAba::Telas);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "TELAS DETECTADAS · {}",
-                                        telas.len()
-                                    ))
-                                    .font(FontId::new(10.5, mono()))
-                                    .color(muted_fg()),
-                                );
-                                if telas.is_empty() {
-                                    egui::Frame::new()
-                                        .fill(surface())
-                                        .stroke(Stroke::new(1.0, border()))
-                                        .corner_radius(4.0)
-                                        .inner_margin(Margin::symmetric(18, 18))
-                                        .show(ui, |ui| {
-                                            ui.label(muted(
-                                                "Nenhuma tela encontrada. Abra uma janela ou escolha a aba Janelas.",
-                                                13.0,
-                                            ));
-                                        });
-                                } else if let Some(c) = grade_fontes(ui, &telas, 2) {
-                                    pick = Some(c);
-                                }
-                                ui.add_space(6.0);
-                                let janelas = self.cartoes_fonte(FonteAba::Janelas);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "JANELAS ABERTAS · {} DETECTADAS",
-                                        janelas.len()
-                                    ))
-                                    .font(FontId::new(10.5, mono()))
-                                    .color(muted_fg()),
-                                );
-                                if janelas.is_empty() {
-                                    egui::Frame::new()
-                                        .fill(surface())
-                                        .stroke(Stroke::new(1.0, border()))
-                                        .corner_radius(4.0)
-                                        .inner_margin(Margin::symmetric(18, 18))
-                                        .show(ui, |ui| {
-                                            ui.label(muted(
-                                                "Nenhuma janela aberta. Abra o jogo ou app e toque em Atualizar fontes.",
-                                                13.0,
-                                            ));
-                                        });
-                                } else if let Some(c) =
-                                    grade_fontes(ui, &janelas, 3)
-                                {
-                                    pick = Some(c);
+                                if aba == FonteAba::Janelas {
+                                    let janelas = self.cartoes_fonte(FonteAba::Janelas);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "JANELAS ABERTAS · {} DETECTADAS",
+                                            janelas.len()
+                                        ))
+                                        .font(FontId::new(10.5, mono()))
+                                        .color(muted_fg()),
+                                    );
+                                    if janelas.is_empty() {
+                                        egui::Frame::new()
+                                            .fill(surface())
+                                            .stroke(Stroke::new(1.0, border()))
+                                            .corner_radius(4.0)
+                                            .inner_margin(Margin::symmetric(18, 18))
+                                            .show(ui, |ui| {
+                                                ui.label(muted(
+                                                    "Nenhuma janela aberta. Abra o jogo ou app e toque em Atualizar fontes.",
+                                                    13.0,
+                                                ));
+                                            });
+                                    } else if let Some(c) = grade_fontes(ui, &janelas, 3) {
+                                        pick = Some(c);
+                                    }
+                                } else {
+                                    let telas = self.cartoes_fonte(FonteAba::Telas);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "TELAS DETECTADAS · {}",
+                                            telas.len()
+                                        ))
+                                        .font(FontId::new(10.5, mono()))
+                                        .color(muted_fg()),
+                                    );
+                                    if telas.is_empty() {
+                                        egui::Frame::new()
+                                            .fill(surface())
+                                            .stroke(Stroke::new(1.0, border()))
+                                            .corner_radius(4.0)
+                                            .inner_margin(Margin::symmetric(18, 18))
+                                            .show(ui, |ui| {
+                                                ui.label(muted(
+                                                    "Nenhuma tela encontrada. Abra uma janela ou escolha a aba Janelas.",
+                                                    13.0,
+                                                ));
+                                            });
+                                    } else if let Some(c) = grade_fontes(ui, &telas, 2) {
+                                        pick = Some(c);
+                                    }
                                 }
                                 ui.add_space(6.0);
                                 ChamferFrame::new(surface())
@@ -3939,67 +3947,55 @@ impl App {
                         } else if let Some(err) = &preview_err {
                             banner_aviso(ui, err);
                         }
+                        let cols = if ui.available_width() < 520.0 { 2 } else { 4 };
                         let gap = 10.0;
-                        let card_w = ((ui.available_width() - gap * 3.0) / 4.0).max(120.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            ui.allocate_ui_with_layout(
-                                vec2(card_w, HUD_TELEMETRY_HEIGHT),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_width(card_w);
-                                    hud_telemetry_card(
-                                        ui,
-                                        "TAXA",
-                                        &hud.taxa,
-                                        accent(),
-                                        TelemetryGraph::Sparkline(&fps_series),
+                        let card_w = ((ui.available_width() - gap * (cols as f32 - 1.0))
+                            / cols as f32)
+                            .max(120.0);
+                        let cards = [
+                            (
+                                "TAXA",
+                                hud.taxa.as_str(),
+                                accent(),
+                                TelemetryGraph::Sparkline(&fps_series),
+                            ),
+                            (
+                                "BITRATE",
+                                hud.bitrate.as_str(),
+                                text(),
+                                TelemetryGraph::Sparkline(&sent_series),
+                            ),
+                            (
+                                "LATÊNCIA",
+                                hud.encode_p99.as_str(),
+                                info(),
+                                TelemetryGraph::Sparkline(&p99_series),
+                            ),
+                            (
+                                "REDE",
+                                hud.rede.as_str(),
+                                info(),
+                                TelemetryGraph::Bars(&rede_bars),
+                            ),
+                        ];
+                        for (row_index, row) in cards.chunks(cols).enumerate() {
+                            if row_index > 0 {
+                                ui.add_space(gap);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for (label, value, color, graph) in row {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(card_w, HUD_TELEMETRY_HEIGHT),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_width(card_w);
+                                            hud_telemetry_card(ui, label, value, *color, *graph);
+                                        },
                                     );
-                                },
-                            );
-                            ui.allocate_ui_with_layout(
-                                vec2(card_w, HUD_TELEMETRY_HEIGHT),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_width(card_w);
-                                    hud_telemetry_card(
-                                        ui,
-                                        "BITRATE",
-                                        &hud.bitrate,
-                                        text(),
-                                        TelemetryGraph::Sparkline(&sent_series),
-                                    );
-                                },
-                            );
-                            ui.allocate_ui_with_layout(
-                                vec2(card_w, HUD_TELEMETRY_HEIGHT),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_width(card_w);
-                                    hud_telemetry_card(
-                                        ui,
-                                        "LATÊNCIA",
-                                        &hud.encode_p99,
-                                        info(),
-                                        TelemetryGraph::Sparkline(&p99_series),
-                                    );
-                                },
-                            );
-                            ui.allocate_ui_with_layout(
-                                vec2(card_w, HUD_TELEMETRY_HEIGHT),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_width(card_w);
-                                    hud_telemetry_card(
-                                        ui,
-                                        "REDE",
-                                        &hud.rede,
-                                        info(),
-                                        TelemetryGraph::Bars(&rede_bars),
-                                    );
-                                },
-                            );
-                        });
+                                }
+                            });
+                        }
                     });
             });
 
@@ -4026,10 +4022,12 @@ impl App {
                 let _ = s.set_webcam_preview(None);
             }
             self.webcam_live_tex = None;
-            self.adding_share = true;
+            self.adding_share = false;
+            self.replacing_share = Some(self.cur);
             self.escolher();
             ui.ctx().request_repaint();
         } else if do_add_screen {
+            self.replacing_share = None;
             self.adding_share = true;
             self.escolher();
         } else if do_stop {
@@ -5060,11 +5058,18 @@ mod tests {
         app: &mut App,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
+        run_live_ui_events_at(ctx, app, vec2(1280.0, 900.0), events)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_live_ui_events_at(
+        ctx: &egui::Context,
+        app: &mut App,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                vec2(1280.0, 900.0),
-            )),
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
             events,
             ..Default::default()
         };
@@ -6796,6 +6801,87 @@ mod tests {
     }
 
     #[test]
+    fn tela02_telas_janelas_troca_grade_e_mostra_estado_vazio() {
+        let mut app = App::test_fixture();
+        app.monitors = vec![monitor(0)];
+        #[cfg(windows)]
+        {
+            app.windows = vec![Source::Window {
+                id: crate::capture::WindowId(1),
+                title: "Janela do jogo".into(),
+            }];
+        }
+        app.webcams = vec![webcam("Cam")];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = None;
+        app.escolher();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        let texts = rendered_texts(&out);
+        assert!(has_text(&out, "TELAS DETECTADAS · 1"), "{texts:?}");
+        assert!(
+            has_text(&out, "M0") || has_text(&out, "Monitor 1"),
+            "grade de telas na aba TELAS: {texts:?}"
+        );
+        assert!(
+            !has_text(&out, "JANELAS ABERTAS"),
+            "aba TELAS não pode mostrar a grade de janelas: {texts:?}"
+        );
+        #[cfg(windows)]
+        {
+            assert!(!has_text(&out, "Janela do jogo"), "{texts:?}");
+        }
+        assert!(
+            has_text(&out, "WEBCAM"),
+            "painel lateral de webcam permanece: {texts:?}"
+        );
+
+        click_picker_text(&ctx, &mut app, "JANELAS");
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        let texts = rendered_texts(&out);
+        assert!(has_text(&out, "JANELAS ABERTAS"), "{texts:?}");
+        assert!(
+            has_text(&out, "Uma janela") || has_text(&out, "Janela do jogo"),
+            "grade de janelas na aba JANELAS: {texts:?}"
+        );
+        assert!(
+            !has_text(&out, "TELAS DETECTADAS"),
+            "aba JANELAS não pode mostrar a grade de telas: {texts:?}"
+        );
+        assert!(
+            !has_text(&out, "M0") && !has_text(&out, "Monitor 1"),
+            "card de tela some ao trocar para JANELAS: {texts:?}"
+        );
+        assert!(
+            has_text(&out, "WEBCAM"),
+            "painel lateral de webcam permanece: {texts:?}"
+        );
+
+        #[cfg(windows)]
+        {
+            app.windows.clear();
+            let out = run_picker_ui(&ctx, &mut app, vec![]);
+            assert!(
+                has_text(&out, "Nenhuma janela aberta"),
+                "estado vazio limpo de JANELAS: {:?}",
+                rendered_texts(&out)
+            );
+        }
+
+        click_picker_text(&ctx, &mut app, "TELAS");
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        let texts = rendered_texts(&out);
+        assert!(has_text(&out, "TELAS DETECTADAS · 1"), "{texts:?}");
+        assert!(
+            !has_text(&out, "JANELAS ABERTAS"),
+            "voltar para TELAS esconde as janelas: {texts:?}"
+        );
+    }
+
+    #[test]
     fn tela02_preview_webcam_nao_abre_com_portal_pendente() {
         let mut app = App::test_fixture();
         app.monitors = vec![monitor(0)];
@@ -7396,6 +7482,93 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn tela03_trocar_tela_substitui_fonte_na_mesma_sala_sem_duplicar_sessao() {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-share-trocar-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broker = SimulatedBroker::start();
+        let mut cfg = AppConfig {
+            brokers: vec![broker.url()],
+            http_port: 0,
+            ..Default::default()
+        };
+        let owner = OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+        .expect("fixed room owner");
+        let mut app = App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.monitors = vec![monitor(0)];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.preset = 0;
+
+        let old_source = crate::capture::test_source::source(320, 180);
+        app.start_source_now(
+            Some(old_source.clone()),
+            None,
+            super::super::RoomIntent::Resolve,
+        );
+        assert_eq!(app.sessions.len(), 1, "sessão inicial: {:?}", app.error);
+        let room_before = app.sessions[0].room.clone();
+        let fixed_room = app.owner.as_ref().unwrap().room().clone();
+        assert_eq!(room_before, fixed_room);
+
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+
+        // TROCAR TELA abre o seletor; VOLTAR cancela a troca e preserva a sessão.
+        click_live_text(&ctx, &mut app, "TROCAR TELA");
+        assert_eq!(app.tela(), Tela::Escolher);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].room, room_before);
+        click_picker_text(&ctx, &mut app, "VOLTAR");
+        assert_eq!(app.tela(), Tela::Transmitindo);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].room, room_before);
+        assert_eq!(app.session_sources[0].0.as_ref(), Some(&old_source));
+
+        // Confirmar uma nova fonte substitui a transmissão atual na mesma sala.
+        click_live_text(&ctx, &mut app, "TROCAR TELA");
+        assert_eq!(app.tela(), Tela::Escolher);
+        let new_source = crate::capture::test_source::source(640, 360);
+        app.start_source_now(
+            Some(new_source.clone()),
+            None,
+            super::super::RoomIntent::Resolve,
+        );
+        assert!(app.error.is_none(), "nova transmissão: {:?}", app.error);
+        assert_eq!(app.tela(), Tela::Transmitindo);
+        assert_eq!(app.sessions.len(), 1, "trocar tela não duplica a sessão");
+        assert_eq!(app.sessions[0].room, room_before, "mesma sala fixa");
+        assert_eq!(
+            app.owner.as_ref().unwrap().room(),
+            &room_before,
+            "posse da sala fixa preservada"
+        );
+        assert_eq!(app.session_sources.len(), 1);
+        assert_eq!(app.session_sources[0].0.as_ref(), Some(&new_source));
+
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn tela03_pip_espelhado_telemetria_e_toggles_preservam_sala() {
         let dir = std::env::temp_dir().join(format!(
             "instscreen-share-live-refined-{}-{}",
@@ -7460,6 +7633,20 @@ mod tests {
         );
         let room_before = app.sessions[0].room.clone();
         let lan_before = app.sessions[0].lan_links.clone();
+        let hub_before = app.sessions[0].hub.clone();
+        let started_before = app.sessions[0].started;
+        let assert_same_session = |app: &App, stage: &str| {
+            assert_eq!(app.sessions.len(), 1, "{stage}: sessão única");
+            let s = &app.sessions[0];
+            assert!(
+                std::sync::Arc::ptr_eq(&hub_before, &s.hub),
+                "{stage}: sessão recriada/substituída"
+            );
+            assert_eq!(s.started, started_before, "{stage}: sessão recriada");
+            assert_eq!(s.room.id, room_before.id, "{stage}: sala id");
+            assert_eq!(s.room.token, room_before.token, "{stage}: sala token");
+            assert_eq!(s.lan_links, lan_before, "{stage}: links lan");
+        };
         let frame = {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             loop {
@@ -7513,9 +7700,7 @@ mod tests {
         // WEBCAM ON -> OFF mantém sala, servidor e tela; some o PiP.
         click_live_text(&ctx, &mut app, "WEBCAM ON");
         assert!(!app.sessions[0].webcam_enabled());
-        assert_eq!(app.sessions[0].room.id, room_before.id);
-        assert_eq!(app.sessions[0].room.token, room_before.token);
-        assert_eq!(app.sessions[0].lan_links, lan_before);
+        assert_same_session(&app, "webcam off");
         assert!(app.sessions[0].webcam_preview_frame().is_none());
         let out = run_live_ui(&ctx, &mut app);
         assert!(has_text(&out, "WEBCAM OFF"));
@@ -7525,70 +7710,170 @@ mod tests {
             rendered_texts(&out)
         );
 
-        // WEBCAM OFF -> ON religa sem trocar a sala.
+        // WEBCAM OFF -> ON: sem VA-API falha com erro explícito, sem simular sucesso.
+        app.live_webcam_error = None;
         click_live_text(&ctx, &mut app, "WEBCAM OFF");
+        assert_same_session(&app, "webcam on");
         if !app.sessions[0].webcam_enabled() {
-            // Mock de encoder de GPU/câmera: sem VA-API no CI a faixa secundária
-            // recusa iniciar; restaura o estado ligado que o toggle real deixaria.
-            app.sessions[0].hub.set_sender_tracks(true, true);
-            publicar_quadro_webcam(&app.sessions[0]);
-            app.live_webcam_error = None;
+            let erro = app
+                .live_webcam_error
+                .as_deref()
+                .unwrap_or_else(|| panic!("webcam não ligou e não reportou erro"));
+            let erro_lower = erro.to_lowercase();
+            assert!(
+                erro_lower.contains("hardware")
+                    || erro_lower.contains("va-api")
+                    || erro_lower.contains("vaapi"),
+                "erro de webcam deve corresponder à ausência de hardware/VA-API: {erro}"
+            );
+        } else {
+            assert!(
+                app.live_webcam_error.is_none(),
+                "webcam ligou mas deixou erro: {:?}",
+                app.live_webcam_error
+            );
         }
-        assert!(app.sessions[0].webcam_enabled());
-        assert_eq!(app.sessions[0].room.id, room_before.id);
-        assert_eq!(app.sessions[0].room.token, room_before.token);
-        assert_eq!(app.sessions[0].lan_links, lan_before);
 
-        // ÁUDIO ON -> OFF -> ON sem invalidar a sala.
+        // ÁUDIO ON -> OFF -> ON sem recriar a sessão nem mascarar falha de PipeWire.
         assert_ne!(app.sessions[0].audio_mode(), &crate::audio::AudioMode::Off);
+        app.error = None;
         click_live_text(&ctx, &mut app, "ÁUDIO ON");
+        assert_same_session(&app, "áudio off");
         assert_eq!(app.sessions[0].audio_mode(), &crate::audio::AudioMode::Off);
-        assert_eq!(app.sessions[0].room.id, room_before.id);
+        assert!(
+            app.error.is_none(),
+            "desligar áudio não deveria falhar: {:?}",
+            app.error
+        );
         let out = run_live_ui(&ctx, &mut app);
         assert!(has_text(&out, "ÁUDIO OFF"));
         click_live_text(&ctx, &mut app, "ÁUDIO OFF");
+        assert_same_session(&app, "áudio on");
         if app.sessions[0].audio_mode() == &crate::audio::AudioMode::Off {
-            // Mock de captura de áudio: sem PipeWire no CI o religar falha ao
-            // abrir o áudio; recria a sessão de tela software com modo ativo,
-            // mesma sala/token/link e webcam ligada para o TROCAR TELA limpar.
-            let mut fresh = crate::session::Session::start(
-                Arc::new(crate::gpu::Gpu::new().expect("gpu linux de teste")),
-                crate::session::SessionConfig {
-                    screen: Some(crate::capture::test_source::source(320, 180)),
-                    webcam: None,
-                    preset: app.preset(),
-                    audio: audio_inicial,
-                    upload_kbps: (app.cfg.upload_mbps * 1000.0) as u32,
-                    max_peers: app.cfg.max_viewers,
-                    http_port: 0,
-                    relay: None,
-                    stats_csv: None,
-                    cursor: app.cfg.cursor,
-                    room: room_before.clone(),
-                    room_acquisition: None,
-                },
-            )
-            .expect("sessão de tela de teste sem GPU/PipeWire");
-            fresh.lan_links = lan_before.clone();
-            fresh.hub.set_sender_tracks(true, true);
-            publicar_quadro_webcam(&fresh);
-            app.sessions[0] = fresh;
-            app.cur = 0;
-            app.cfg.audio = AudioChoice::Auto;
-            app.cfg.audio_before_off = None;
-            app.error = None;
+            let erro = app
+                .error
+                .as_deref()
+                .unwrap_or_else(|| panic!("religar áudio falhou sem erro reportado"));
+            assert!(
+                erro.to_lowercase().contains("pipewire"),
+                "erro de áudio deve corresponder à ausência de PipeWire: {erro}"
+            );
+        } else {
+            assert!(
+                app.error.is_none(),
+                "áudio religou mas deixou erro: {:?}",
+                app.error
+            );
         }
-        assert_ne!(app.sessions[0].audio_mode(), &crate::audio::AudioMode::Off);
-        assert_eq!(app.sessions[0].room.id, room_before.id);
-        assert_eq!(app.sessions[0].room.token, room_before.token);
 
         // Sair pelo TROCAR TELA dropa a prévia da sessão ao sair do ao vivo.
         click_live_text(&ctx, &mut app, "TROCAR TELA");
         assert_eq!(app.tela(), Tela::Escolher);
+        assert_same_session(&app, "trocar tela abre seletor");
         assert!(
             app.sessions[0].webcam_preview_frame().is_none(),
             "prévia da webcam desligada ao sair da Tela 03"
         );
+        drop(app);
+        drop(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tela03_telemetria_780px_grade_2x2_sem_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-share-live-780-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broker = SimulatedBroker::start();
+        let mut cfg = AppConfig {
+            brokers: vec![broker.url()],
+            http_port: 0,
+            ..Default::default()
+        };
+        let owner = OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+        .expect("fixed room owner");
+        let mut app = App::test_fixture();
+        app.test_config_path = Some(path.clone());
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.monitors = vec![monitor(0)];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.preset = 0;
+        app.start_source_now(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            super::super::RoomIntent::Resolve,
+        );
+        assert_eq!(app.sessions.len(), 1, "sessão ao vivo: {:?}", app.error);
+        {
+            let mut last = app.sessions[0].last.lock().unwrap();
+            last.fps_encoded = 61.0;
+            last.kbps = 8200.0;
+            last.encode_p99 = 17.5;
+            last.target_kbps = 9000;
+        }
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+
+        let out = run_live_ui_events_at(&ctx, &mut app, vec2(780.0, 900.0), vec![]);
+        let texts = rendered_texts(&out);
+        let mut rects = Vec::new();
+        for label in ["TAXA", "BITRATE", "LATÊNCIA", "REDE"] {
+            let rect = find_text_rect(&out, label)
+                .unwrap_or_else(|| panic!("card {label} não renderizou a 780px: {texts:?}"));
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= 450.0,
+                "card {label} transbordou o viewport a 780px: {rect:?}"
+            );
+            assert!(
+                rect.top() >= 0.0 && rect.bottom() <= 900.0,
+                "card {label} saiu do viewport vertical a 780px: {rect:?}"
+            );
+            rects.push(rect);
+        }
+        let (taxa, bitrate, latencia, rede) = (rects[0], rects[1], rects[2], rects[3]);
+        assert!(
+            (taxa.top() - bitrate.top()).abs() < 1.0,
+            "TAXA e BITRATE formam a primeira linha do 2x2: {taxa:?} {bitrate:?}"
+        );
+        assert!(
+            (latencia.top() - rede.top()).abs() < 1.0,
+            "LATÊNCIA e REDE formam a segunda linha do 2x2: {latencia:?} {rede:?}"
+        );
+        assert!(
+            latencia.top() > taxa.bottom(),
+            "segunda linha fica abaixo da primeira: {taxa:?} {latencia:?}"
+        );
+
+        // Com espaço sobrando, a fileira volta a ser 1x4.
+        let out = run_live_ui_events_at(&ctx, &mut app, vec2(1280.0, 900.0), vec![]);
+        let wide: Vec<_> = ["TAXA", "BITRATE", "LATÊNCIA", "REDE"]
+            .into_iter()
+            .map(|label| {
+                find_text_rect(&out, label)
+                    .unwrap_or_else(|| panic!("card {label} não renderizou a 1280px"))
+            })
+            .collect();
+        assert!(
+            wide.iter().all(|r| (r.top() - wide[0].top()).abs() < 1.0),
+            "a 1280px os quatro cards ficam numa única fileira: {wide:?}"
+        );
+
         drop(app);
         drop(broker);
         let _ = std::fs::remove_dir_all(&dir);

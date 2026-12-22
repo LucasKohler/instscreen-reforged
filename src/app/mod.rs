@@ -1273,6 +1273,8 @@ pub struct App {
     pub(super) cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     pub(super) adding_share: bool,
+    /// TROCAR TELA: picker replacing this live share in place, preserving its room.
+    pub(super) replacing_share: Option<usize>,
     /// Share (by its room pair) whose "Novo link" confirmation dialog is open.
     /// Keyed by the session that opened it, never by the currently shown tab.
     pub(super) pending_new_link: Option<Room>,
@@ -1593,6 +1595,7 @@ impl App {
             test_portal_pending: false,
             cur: 0,
             adding_share: false,
+            replacing_share: None,
             pending_new_link: None,
             error: None,
             monitors: vec![],
@@ -1726,6 +1729,7 @@ impl App {
             test_portal_pending: false,
             cur: 0,
             adding_share: false,
+            replacing_share: None,
             pending_new_link: None,
             error: None,
             monitors: vec![],
@@ -1800,7 +1804,7 @@ impl App {
     /// (and its locks) is consulted only when the intent is Assistir.
     pub(super) fn tela(&self) -> Tela {
         let tem_sessao = !self.sessions.is_empty();
-        let escolhendo = self.adding_share;
+        let escolhendo = self.adding_share || self.replacing_share.is_some();
         let estado = match self.nav {
             Intencao::Assistir => self.estado_assistir(),
             _ => EstadoAssistir::default(),
@@ -2682,6 +2686,21 @@ impl App {
             }
             crate::capture::stash_portal_stream(stream);
         }
+        // TROCAR TELA: the picker opened over an existing share replaces
+        // that share in place. Take its acquisition (when it holds the
+        // fixed lease) before stopping it, then carry the same room into
+        // the new session instead of adding a second transmission.
+        let replacing = self.replacing_share.take();
+        if let Some(i) = replacing.filter(|i| *i < self.sessions.len()) {
+            let acquisition = self
+                .sessions
+                .get_mut(i)
+                .and_then(|s| s.room_acquisition.take());
+            self.stop_share(i);
+            if let Some(acquisition) = acquisition {
+                intent = RoomIntent::Exact(acquisition);
+            }
+        }
         // A draft invite in the share screen turns this start into a
         // joiner start: no fixed-room lease is taken and no media flows
         // until the room owner's signed grant arrives. Use the invite
@@ -2924,6 +2943,7 @@ impl App {
                 self.show_share(self.sessions.len() - 1);
                 self.split_upload();
                 self.adding_share = false;
+                self.replacing_share = None;
                 if self.nav != Intencao::Assistir {
                     self.nav = Intencao::Inicio;
                 }
@@ -3204,6 +3224,7 @@ impl App {
         self.hist.clear();
         self.self_view.clear();
         self.adding_share = false;
+        self.replacing_share = None;
     }
 
     /// Shows share `i` on the Transmitir tab (only that one decodes a preview).
