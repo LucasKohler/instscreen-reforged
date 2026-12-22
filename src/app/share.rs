@@ -1088,7 +1088,7 @@ fn live_dock(
     acoes
 }
 
-trait AlvoToggleWebcam {
+pub(super) trait AlvoToggleWebcam {
     fn webcam_ligada(&self) -> bool;
     fn definir_fonte_webcam(&mut self, fonte: Source);
     fn definir_webcam_ligada(&mut self, ligada: bool) -> anyhow::Result<()>;
@@ -1135,6 +1135,36 @@ pub(super) fn fontes_para_novo_link(
     webcam_ligada: bool,
 ) -> (Option<Source>, Option<Source>) {
     (screen, if webcam_ligada { webcam } else { None })
+}
+
+trait SessaoComPreviewWebcam {
+    fn limpar_preview_webcam(&self);
+}
+
+impl SessaoComPreviewWebcam for crate::session::Session {
+    fn limpar_preview_webcam(&self) {
+        let _ = self.set_webcam_preview(None);
+    }
+}
+
+/// TROCAR TELA leaves the live share for the picker: clears the shown webcam
+/// preview and its cached texture, and records the target session id so the
+/// swap replaces that share in place. Generic over the session preview handle
+/// so the transition is testable on every platform without a GPU pipeline.
+fn aplicar_trocar_tela<S: SessaoComPreviewWebcam>(
+    sessao: Option<&S>,
+    webcam_live_tex: &mut Option<(u64, egui::TextureHandle)>,
+    adding_share: &mut bool,
+    replacing_share: &mut Option<u64>,
+    session_ids: &[u64],
+    cur: usize,
+) {
+    if let Some(s) = sessao {
+        s.limpar_preview_webcam();
+    }
+    *webcam_live_tex = None;
+    *adding_share = false;
+    *replacing_share = session_ids.get(cur).copied();
 }
 
 impl App {
@@ -1915,6 +1945,9 @@ impl App {
     }
 
     fn transmissores_ativos(&self) -> usize {
+        if self.replacing_share.is_some() {
+            return 0;
+        }
         let destino = self.sala_convite_destino();
         if destino.is_none() && self.inicio_sem_convite_abre_sala_efemera() {
             return 0;
@@ -4079,12 +4112,15 @@ impl App {
             self.open_settings(super::SettingsTab::ShortcutsNet);
         }
         if do_trocar {
-            if let Some(s) = self.sessions.get(self.cur) {
-                let _ = s.set_webcam_preview(None);
-            }
-            self.webcam_live_tex = None;
-            self.adding_share = false;
-            self.replacing_share = self.session_ids.get(self.cur).copied();
+            let sessao = self.sessions.get(self.cur);
+            aplicar_trocar_tela(
+                sessao,
+                &mut self.webcam_live_tex,
+                &mut self.adding_share,
+                &mut self.replacing_share,
+                &self.session_ids,
+                self.cur,
+            );
             self.escolher();
             ui.ctx().request_repaint();
         } else if do_add_screen {
@@ -5834,6 +5870,110 @@ mod tests {
             app.motivo_bloqueio_inicio(),
             Some(BloqueioInicio::SalaCheia),
             "convite da própria sala fixa cheia continua bloqueado"
+        );
+
+        drop(clients);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trocar_tela_nao_bloqueia_por_sala_cheia_do_convite_rascunho() {
+        let dir = std::env::temp_dir().join(format!(
+            "instscreen-share-trocar-convite-cheio-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broker = SimulatedBroker::start();
+        let mut cfg = AppConfig::default();
+        let owner = OwnerPresence::enter(
+            &mut cfg,
+            &path,
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            false,
+        )
+        .unwrap()
+        .expect("fixed room owner");
+        let room = owner.room().clone();
+        let owner_link = owner.invite_link(&room).expect("owner invite");
+        let (_, anchor) = crate::relay::parse_join_link(&owner_link).expect("signed invite");
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let client =
+                crate::relay::TransmitterClient::start(crate::relay::TransmitterClientConfig {
+                    brokers: vec![broker.url()],
+                    room: room.clone(),
+                    owner_pubhex: anchor.clone(),
+                    identity_key: std::sync::Arc::new(crate::relay::new_signing_key()),
+                    sources: vec![crate::relay::TransmitterSource::Screen],
+                    on_granted: std::sync::Arc::new(|| {}),
+                    on_lost: std::sync::Arc::new(|| {}),
+                    request_retry: Duration::from_millis(250),
+                });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !matches!(client.state(), crate::relay::TransmitterState::Granted(_)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "admissão do transmissor"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            clients.push(client);
+        }
+
+        let mut app = App::test_fixture();
+        app.cfg = cfg;
+        app.owner = Some(owner);
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![webcam("Cam")];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = Some("Cam".into());
+        app.escolher();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.motivo_bloqueio_inicio() != Some(BloqueioInicio::SalaCheia) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "quatro transmissores ativos ocupam a sala fixa"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Convite rascunho da sala lotada bloqueia um início normal...
+        app.join_link_draft = owner_link;
+        assert_eq!(
+            app.motivo_bloqueio_inicio(),
+            Some(BloqueioInicio::SalaCheia),
+            "convite da sala lotada bloqueia fora da troca"
+        );
+
+        // ...mas TROCAR TELA reutiliza a vaga da sessão substituída e ignora o rascunho.
+        app.session_ids = vec![7];
+        app.replacing_share = Some(7);
+        assert_eq!(
+            app.motivo_bloqueio_inicio(),
+            None,
+            "TROCAR TELA não pode ser bloqueado pela lotação do convite no rascunho"
+        );
+        assert!(app.pode_iniciar());
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(
+            !has_text(&out, "Sala cheia: 4 pessoas já estão transmitindo"),
+            "picker em TROCAR TELA não mostra bloqueio de sala cheia: {:?}",
+            rendered_texts(&out)
+        );
+
+        // Cancelar a troca volta a considerar o convite rascunho.
+        app.replacing_share = None;
+        assert_eq!(
+            app.motivo_bloqueio_inicio(),
+            Some(BloqueioInicio::SalaCheia)
         );
 
         drop(clients);
@@ -7926,6 +8066,66 @@ mod tests {
         drop(app);
         drop(broker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tela03_trocar_tela_limpa_previa_ativa_e_textura_sem_gpu() {
+        use std::sync::{Arc, Mutex};
+
+        // Sessão real exige pipeline de GPU; o fake publica o mesmo contrato de prévia da Tela 03.
+        struct SessaoDaTela03 {
+            preview: Arc<Mutex<Option<crate::webcam::PreviewFrame>>>,
+        }
+        impl SessaoDaTela03 {
+            fn webcam_preview_frame(&self) -> Option<crate::webcam::PreviewFrame> {
+                self.preview.lock().unwrap().clone()
+            }
+        }
+        impl super::SessaoComPreviewWebcam for SessaoDaTela03 {
+            fn limpar_preview_webcam(&self) {
+                self.preview.lock().unwrap().take();
+            }
+        }
+
+        let frame = crate::webcam::PreviewFrame::new(160, 90, vec![0u8; 160 * 90 * 4], 11)
+            .expect("quadro RGBA da webcam");
+        let session = SessaoDaTela03 {
+            preview: Arc::new(Mutex::new(Some(frame))),
+        };
+        assert!(
+            session.webcam_preview_frame().is_some(),
+            "prévia ativa precisa estar publicada antes de TROCAR TELA"
+        );
+
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture(
+            "webcam-live-trocar-tela",
+            egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 0, 0, 255]),
+            egui::TextureOptions::LINEAR,
+        );
+        let mut app = App::test_fixture();
+        app.session_ids = vec![99];
+        app.cur = 0;
+        app.adding_share = true;
+        app.webcam_live_tex = Some((11, tex));
+        assert!(app.webcam_live_tex.is_some());
+
+        super::aplicar_trocar_tela(
+            Some(&session),
+            &mut app.webcam_live_tex,
+            &mut app.adding_share,
+            &mut app.replacing_share,
+            &app.session_ids,
+            app.cur,
+        );
+
+        assert!(
+            session.webcam_preview_frame().is_none(),
+            "prévia da webcam limpa ao executar TROCAR TELA"
+        );
+        assert!(app.webcam_live_tex.is_none(), "textura ao vivo zerada");
+        assert_eq!(app.replacing_share, Some(99));
+        assert!(!app.adding_share);
     }
 
     #[cfg(target_os = "linux")]

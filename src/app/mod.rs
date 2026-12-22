@@ -1569,7 +1569,21 @@ fn remover_sessao_em<S>(sessoes: &mut Vec<S>, ids: &mut Vec<u64>, i: usize) -> O
     Some(removida)
 }
 
-fn validar_fontes_da_troca(screen: Option<&Source>, webcam: Option<&Source>) -> Result<(), String> {
+fn mesma_webcam_da_troca(nova: Option<&Source>, ativa_antiga: Option<&Source>) -> bool {
+    matches!((nova, ativa_antiga), (Some(nova), Some(antiga)) if nova == antiga)
+}
+
+fn validar_fontes_da_troca_com(
+    screen: Option<&Source>,
+    webcam: Option<&Source>,
+    webcam_ja_aberta: Option<&Source>,
+    mut tamanho_fonte: impl FnMut(&Source) -> Result<(u32, u32), String>,
+) -> Result<(), String> {
+    let webcam = if mesma_webcam_da_troca(webcam, webcam_ja_aberta) {
+        None
+    } else {
+        webcam
+    };
     for fonte in screen.into_iter().chain(webcam) {
         #[cfg(target_os = "linux")]
         if matches!(
@@ -1578,9 +1592,19 @@ fn validar_fontes_da_troca(screen: Option<&Source>, webcam: Option<&Source>) -> 
         ) {
             continue;
         }
-        crate::capture::source_size(fonte).map_err(|e| format!("{e:#}"))?;
+        tamanho_fonte(fonte)?;
     }
     Ok(())
+}
+
+fn validar_fontes_da_troca(
+    screen: Option<&Source>,
+    webcam: Option<&Source>,
+    webcam_ja_aberta: Option<&Source>,
+) -> Result<(), String> {
+    validar_fontes_da_troca_com(screen, webcam, webcam_ja_aberta, |fonte| {
+        crate::capture::source_size(fonte).map_err(|e| format!("{e:#}"))
+    })
 }
 
 fn iniciar_sessao_em<S, E>(
@@ -1611,6 +1635,42 @@ fn iniciar_sessao_em<S, E>(
         sessoes.push(nova);
     }
     Ok(None)
+}
+
+fn iniciar_sessao_em_troca<S, E>(
+    sessoes: &mut Vec<S>,
+    ids: &mut Vec<u64>,
+    proximo_id: &mut u64,
+    substituir_em: Option<usize>,
+    pausar_webcam: bool,
+    iniciar: impl FnOnce() -> Result<S, E>,
+) -> Result<Option<S>, E>
+where
+    S: share::AlvoToggleWebcam,
+{
+    let indice_antigo = substituir_em.filter(|&indice| indice < sessoes.len());
+    let mut pausou_webcam = false;
+    if pausar_webcam && let Some(indice) = indice_antigo {
+        let sessao = &mut sessoes[indice];
+        if sessao.webcam_ligada() {
+            match sessao.definir_webcam_ligada(false) {
+                Ok(()) => pausou_webcam = true,
+                Err(_) => {
+                    // Sessão só de webcam não pode desligar a única fonte;
+                    // restaura o estado anterior antes de tentar a nova sessão.
+                    let _ = sessao.definir_webcam_ligada(true);
+                }
+            }
+        }
+    }
+    let resultado = iniciar_sessao_em(sessoes, ids, proximo_id, substituir_em, None, iniciar);
+    if resultado.is_err()
+        && pausou_webcam
+        && let Some(indice) = indice_antigo
+    {
+        let _ = sessoes[indice].definir_webcam_ligada(true);
+    }
+    resultado
 }
 
 /// Weighted upload allocation across active shares (proportional to connected viewers).
@@ -2969,10 +3029,29 @@ impl App {
         } else {
             audio_choice.clone()
         };
+        let webcam_antiga_ativa = alvo_troca.as_ref().and_then(|(indice, _)| {
+            let antiga = self.sessions.get(*indice)?;
+            antiga
+                .webcam_enabled()
+                .then(|| {
+                    self.session_sources
+                        .get(*indice)
+                        .and_then(|(_, webcam)| webcam.clone())
+                })
+                .flatten()
+        });
+        let mesma_webcam_antiga =
+            mesma_webcam_da_troca(webcam.as_ref(), webcam_antiga_ativa.as_ref());
         // TROCAR TELA validates the new sources before touching the live
         // session (a closed window, disconnected camera or invalid audio must
         // leave the current share, invite and viewers untouched).
-        if substituindo && let Err(e) = validar_fontes_da_troca(screen.as_ref(), webcam.as_ref()) {
+        if substituindo
+            && let Err(e) = validar_fontes_da_troca(
+                screen.as_ref(),
+                webcam.as_ref(),
+                webcam.as_ref().filter(|_| mesma_webcam_antiga),
+            )
+        {
             self.error = Some(e);
             return;
         }
@@ -3178,12 +3257,12 @@ impl App {
         // leaves the previous session untouched when starting fails.
         let started = {
             let gate = self.owner.as_ref().and_then(OwnerPresence::media_gate);
-            iniciar_sessao_em(
+            iniciar_sessao_em_troca(
                 &mut self.sessions,
                 &mut self.session_ids,
                 &mut self.next_session_id,
                 substituir_em,
-                None,
+                mesma_webcam_antiga,
                 move || match owner_connected {
                     Some(connected) => {
                         let gate = gate
@@ -4454,6 +4533,152 @@ mod tests {
         // Só o sucesso (ou cancelar/sair do picker) limpa a troca pendente.
         replacing = None;
         assert_eq!(replacing, None);
+    }
+
+    #[test]
+    fn trocar_tela_mantendo_mesma_webcam_nao_sofre_lock_exclusivo_e_restaura_na_falha() {
+        use crate::capture::Source;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tela = Source::Monitor {
+            index: 0,
+            name: "Tela".into(),
+            w: 1920,
+            h: 1080,
+        };
+        let cam = Source::Webcam {
+            name: "Cam".into(),
+            link: "cam-exclusiva".into(),
+        };
+        let outra = Source::Webcam {
+            name: "Outra".into(),
+            link: "cam-outra".into(),
+        };
+
+        // (a) A fonte repetida é a mesma webcam ativa da sessão substituída.
+        assert!(super::mesma_webcam_da_troca(Some(&cam), Some(&cam)));
+        assert!(!super::mesma_webcam_da_troca(Some(&cam), Some(&outra)));
+        assert!(!super::mesma_webcam_da_troca(Some(&cam), None));
+        assert!(!super::mesma_webcam_da_troca(None, Some(&cam)));
+
+        // A validação não reabre a câmera já detida; a tela nova continua validada.
+        let tamanho = |fonte: &Source| -> Result<(u32, u32), String> {
+            if fonte == &cam {
+                Err("câmera em uso exclusivo".into())
+            } else {
+                Ok((1920, 1080))
+            }
+        };
+        assert_eq!(
+            super::validar_fontes_da_troca_com(Some(&tela), Some(&cam), Some(&cam), tamanho),
+            Ok(()),
+            "validação não pode reabrir a webcam já mantida pela sessão substituída"
+        );
+        assert_eq!(
+            super::validar_fontes_da_troca_com(Some(&tela), Some(&outra), Some(&cam), |_| Ok((
+                1280, 720
+            ))),
+            Ok(())
+        );
+        assert!(
+            super::validar_fontes_da_troca_com(Some(&tela), Some(&cam), None, tamanho).is_err(),
+            "sem a sessão antiga detendo a câmera, o lock real ainda aparece"
+        );
+
+        // Sessão real exige GPU/pipeline de captura; o fake modela o lock exclusivo da câmera.
+        struct SessaoFalsa {
+            nome: &'static str,
+            webcam_ligada: bool,
+            camera_em_uso: Arc<AtomicBool>,
+        }
+        impl super::share::AlvoToggleWebcam for SessaoFalsa {
+            fn webcam_ligada(&self) -> bool {
+                self.webcam_ligada
+            }
+            fn definir_fonte_webcam(&mut self, _fonte: Source) {}
+            fn definir_webcam_ligada(&mut self, ligada: bool) -> anyhow::Result<()> {
+                if ligada && self.camera_em_uso.swap(true, Ordering::Relaxed) {
+                    anyhow::bail!("câmera em uso exclusivo");
+                }
+                if !ligada {
+                    self.camera_em_uso.store(false, Ordering::Relaxed);
+                }
+                self.webcam_ligada = ligada;
+                Ok(())
+            }
+        }
+
+        // (b) Falha da nova captura restaura a webcam e o lock na sessão antiga.
+        let lock = Arc::new(AtomicBool::new(true));
+        let mut sessoes = vec![SessaoFalsa {
+            nome: "antiga",
+            webcam_ligada: true,
+            camera_em_uso: lock.clone(),
+        }];
+        let mut ids = vec![1u64];
+        let mut proximo = 2u64;
+        let tentativa = super::iniciar_sessao_em_troca(
+            &mut sessoes,
+            &mut ids,
+            &mut proximo,
+            Some(0),
+            true,
+            || -> Result<SessaoFalsa, String> {
+                if lock.load(Ordering::Relaxed) {
+                    return Err("câmera em uso exclusivo".into());
+                }
+                Err("falha ao capturar".into())
+            },
+        );
+        assert_eq!(
+            tentativa.err().as_deref(),
+            Some("falha ao capturar"),
+            "a nova sessão precisa encontrar a câmera liberada"
+        );
+        assert_eq!(sessoes.len(), 1);
+        assert_eq!(sessoes[0].nome, "antiga");
+        assert!(
+            sessoes[0].webcam_ligada,
+            "webcam restaurada na sessão antiga"
+        );
+        assert!(lock.load(Ordering::Relaxed), "lock exclusivo restaurado");
+
+        // Sucesso: a nova sessão abre a câmera depois de a antiga liberar.
+        let lock = Arc::new(AtomicBool::new(true));
+        let mut sessoes = vec![SessaoFalsa {
+            nome: "antiga",
+            webcam_ligada: true,
+            camera_em_uso: lock.clone(),
+        }];
+        let mut ids = vec![1u64];
+        let mut proximo = 2u64;
+        let lock_nova = lock.clone();
+        let troca = super::iniciar_sessao_em_troca(
+            &mut sessoes,
+            &mut ids,
+            &mut proximo,
+            Some(0),
+            true,
+            move || -> Result<SessaoFalsa, String> {
+                if lock_nova.load(Ordering::Relaxed) {
+                    return Err("câmera em uso exclusivo".into());
+                }
+                lock_nova.store(true, Ordering::Relaxed);
+                Ok(SessaoFalsa {
+                    nome: "nova",
+                    webcam_ligada: true,
+                    camera_em_uso: lock_nova.clone(),
+                })
+            },
+        );
+        let antiga = troca.expect("troca inicia").expect("substitui a antiga");
+        assert_eq!(antiga.nome, "antiga");
+        assert!(!antiga.webcam_ligada, "antiga foi pausada antes do início");
+        assert_eq!(sessoes.len(), 1);
+        assert_eq!(sessoes[0].nome, "nova");
+        assert!(sessoes[0].webcam_ligada);
+        assert!(lock.load(Ordering::Relaxed), "nova sessão detém a câmera");
     }
 
     #[test]
