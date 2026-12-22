@@ -1274,7 +1274,7 @@ pub struct App {
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     pub(super) adding_share: bool,
     /// TROCAR TELA: picker replacing this live share in place, preserving its room.
-    pub(super) replacing_share: Option<usize>,
+    pub(super) replacing_share: Option<Room>,
     /// Share (by its room pair) whose "Novo link" confirmation dialog is open.
     /// Keyed by the session that opened it, never by the currently shown tab.
     pub(super) pending_new_link: Option<Room>,
@@ -1402,6 +1402,67 @@ pub(crate) fn stop_share_transition(len: usize, cur: usize, i: usize) -> Option<
         cur.min(new_len.saturating_sub(1))
     };
     Some((next_cur, clear_hist))
+}
+
+fn localizar_sala_alvo<'a>(
+    salas: impl IntoIterator<Item = &'a Room>,
+    alvo: &Room,
+) -> Option<usize> {
+    salas.into_iter().position(|sala| sala == alvo)
+}
+
+fn link_convite_para_inicio(
+    substituindo: bool,
+    captured_join_link: &mut Option<Option<String>>,
+    join_link_draft: &str,
+) -> Option<String> {
+    if substituindo {
+        return None;
+    }
+    match captured_join_link.take() {
+        Some(captured) => captured,
+        None => {
+            let draft = join_link_draft.trim();
+            (!draft.is_empty()).then(|| draft.to_string())
+        }
+    }
+}
+
+fn sala_da_troca(sala_alvo: &Room, sala_dono: Option<&Room>) -> (Room, bool) {
+    let via_dono = sala_dono.is_some_and(|dono| dono == sala_alvo);
+    (sala_alvo.clone(), via_dono)
+}
+
+fn validar_fontes_da_troca(screen: Option<&Source>, webcam: Option<&Source>) -> Result<(), String> {
+    for fonte in screen.into_iter().chain(webcam) {
+        #[cfg(target_os = "linux")]
+        if matches!(
+            fonte,
+            Source::Window { .. } | Source::Monitor { w: 0, .. } | Source::Monitor { h: 0, .. }
+        ) {
+            continue;
+        }
+        crate::capture::source_size(fonte).map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(())
+}
+
+fn iniciar_sessao_em<S, E>(
+    sessoes: &mut Vec<S>,
+    substituir_em: Option<usize>,
+    inserir_em: Option<usize>,
+    iniciar: impl FnOnce() -> Result<S, E>,
+) -> Result<Option<S>, E> {
+    let nova = iniciar()?;
+    if let Some(indice) = substituir_em.filter(|&i| i < sessoes.len()) {
+        return Ok(Some(std::mem::replace(&mut sessoes[indice], nova)));
+    }
+    if let Some(indice) = inserir_em.filter(|&i| i <= sessoes.len()) {
+        sessoes.insert(indice, nova);
+    } else {
+        sessoes.push(nova);
+    }
+    Ok(None)
 }
 
 /// Weighted upload allocation across active shares (proportional to connected viewers).
@@ -2687,33 +2748,29 @@ impl App {
             crate::capture::stash_portal_stream(stream);
         }
         // TROCAR TELA: the picker opened over an existing share replaces
-        // that share in place. Take its acquisition (when it holds the
-        // fixed lease) before stopping it, then carry the same room into
-        // the new session instead of adding a second transmission.
-        let replacing = self.replacing_share.take();
-        if let Some(i) = replacing.filter(|i| *i < self.sessions.len()) {
-            let acquisition = self
-                .sessions
-                .get_mut(i)
-                .and_then(|s| s.room_acquisition.take());
-            self.stop_share(i);
-            if let Some(acquisition) = acquisition {
-                intent = RoomIntent::Exact(acquisition);
-            }
-        }
+        // that share in place. The target is stored by its stable Room, so
+        // resolve its current position at confirmation (another share may
+        // have stopped meanwhile); a vanished target clears the swap without
+        // stopping any other share.
+        let tentativa_troca = self.replacing_share.is_some();
+        let alvo_troca = self.replacing_share.take().and_then(|sala| {
+            localizar_sala_alvo(self.sessions.iter().map(|s| &s.room), &sala)
+                .map(|indice| (indice, sala))
+        });
+        let substituindo = alvo_troca.is_some();
         // A draft invite in the share screen turns this start into a
         // joiner start: no fixed-room lease is taken and no media flows
         // until the room owner's signed grant arrives. Use the invite
         // captured when start was clicked, not edits made during a portal
         // picker wait; direct callers without a snapshot still read the draft.
+        // During TROCAR TELA the replaced session's room always wins: never
+        // consume the captured link or the draft invite in that flow.
         if matches!(intent, RoomIntent::Resolve) {
-            let link = match self.captured_join_link.take() {
-                Some(captured) => captured,
-                None => {
-                    let draft = self.join_link_draft.trim().to_string();
-                    (!draft.is_empty()).then_some(draft)
-                }
-            };
+            let link = link_convite_para_inicio(
+                tentativa_troca,
+                &mut self.captured_join_link,
+                &self.join_link_draft,
+            );
             if let Some(link) = link {
                 match self.join_acquisition_for_link(link.clone()) {
                     Ok(acquisition) => {
@@ -2758,6 +2815,13 @@ impl App {
         } else {
             audio_choice.clone()
         };
+        // TROCAR TELA validates the new sources before touching the live
+        // session (a closed window, disconnected camera or invalid audio must
+        // leave the current share, invite and viewers untouched).
+        if substituindo && let Err(e) = validar_fontes_da_troca(screen.as_ref(), webcam.as_ref()) {
+            self.error = Some(e);
+            return;
+        }
         // The acquisition is decided now, at the moment the share really
         // starts (on Linux, after the portal answers): `Resolve` takes the
         // fixed-room lease when free — live ephemeral sessions hold no lease
@@ -2766,99 +2830,136 @@ impl App {
         // rotation already holds (or a fresh ephemeral one). Either way the
         // handle travels into the session and releases the lease only when
         // that session is torn down or this start fails.
-        // Promotion: this GUI opened passive (watch link) or without the
-        // lease, but the user is now really starting a share — try to become
-        // the owner at this effective start (on Linux, after the portal
-        // answered, since `Resolve` decides here) when the lease is free.
-        // Opening passive alone never retries; a still-busy lease falls
-        // through to the ephemeral resolution below, and a promoted owner
-        // keeps announcing `Online` after the share stops.
-        if matches!(intent, RoomIntent::Resolve)
-            && self.owner.is_none()
-            && let Some(config_path) = self.config_path()
-        {
-            let brokers = self.cfg.brokers.clone();
-            match OwnerPresence::enter(&mut self.cfg, &config_path, RelayConfig { brokers }, false)
-            {
-                Ok(owner) => self.owner = owner,
-                Err(e) => {
-                    eprintln!("[presença] promoção da sala fixa indisponível: {e:#}");
-                }
-            }
-        }
-        // Fixed pair of the GUI owner: when this GUI holds the lease and no
-        // live session is on the fixed pair yet, the share joins the owner's
-        // publisher (lease stays with the owner; the session carries no
-        // acquisition) instead of acquiring again — acquiring now would hand
-        // out an ephemeral pair because the owner already holds the lease.
-        // A second simultaneous share still resolves ephemerally, as before.
-        let owner_room = if matches!(intent, RoomIntent::Resolve) {
-            self.owner.as_ref().and_then(|owner| {
-                let room = owner.room().clone();
-                (!self.sessions.iter().any(|s| s.room == room)).then_some(room)
-            })
-        } else {
-            None
-        };
-        let (acquisition, room, via_owner) = match (intent, owner_room) {
-            (_, Some(room)) => (None, room, true),
-            (RoomIntent::Resolve, None) => match match self.config_path() {
-                Some(p) => self.cfg.acquire_room_for_share_at(&p),
-                None => self.cfg.acquire_room_for_share(),
-            } {
-                Ok(mut acquisition) => {
-                    // Fixed lease holder without an owner publisher: ensure
-                    // the persisted owner key so this session's own relay
-                    // arbitrates and signs the room.
-                    if acquisition.is_fixed()
-                        && let Some(p) = self.config_path()
-                    {
-                        match self.cfg.ensure_owner_signing_key_at(&p) {
-                            Ok(_) => {
-                                if let Some(hex) = self.cfg.owner_signing_key.clone() {
-                                    acquisition.set_admission_signer_hex(hex);
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[admissão] chave do dono indisponível: {e:#}")
-                            }
-                        }
-                    }
-                    let room = acquisition.room.clone();
-                    (Some(acquisition), room, false)
-                }
-                Err(e) => {
-                    return self.error = Some(format!(
-                        "Não foi possível salvar a sala fixa. A transmissão não começou. ({e:#})"
-                    ));
-                }
-            },
-            (RoomIntent::Exact(acquisition), None) => {
+        let (acquisition, room, via_owner) = if let Some((indice, sala)) = alvo_troca.as_ref() {
+            let (sala, via_owner) =
+                sala_da_troca(sala, self.owner.as_ref().map(OwnerPresence::room));
+            if via_owner {
+                (None, sala, true)
+            } else {
+                // Keep the replaced session's room: carry its acquisition
+                // (fixed lease, join seat or ephemeral) into the new one.
+                let indice = *indice;
+                let acquisition = self
+                    .sessions
+                    .get_mut(indice)
+                    .and_then(|s| s.room_acquisition.take())
+                    .unwrap_or_else(|| RoomAcquisition::ephemeral(sala.clone()));
                 let room = acquisition.room.clone();
                 (Some(acquisition), room, false)
             }
-        };
-        // A fixed capture start applies the saved brokers to the owner's
-        // publisher (rebuilding it when they changed, or retrying after a
-        // failed rotation startup) before anything is presented as ready.
-        // A live fixed session never reaches here as `via_owner`, so an
-        // active capture keeps its publisher until it stops, as before.
-        let owner_connected = if via_owner {
-            let brokers = self.cfg.brokers.clone();
-            match self.owner.as_mut() {
-                Some(owner) => match owner.ensure_publisher(brokers) {
-                    Ok(connected) => Some(connected),
+        } else {
+            // Promotion: this GUI opened passive (watch link) or without the
+            // lease, but the user is now really starting a share — try to become
+            // the owner at this effective start (on Linux, after the portal
+            // answered, since `Resolve` decides here) when the lease is free.
+            // Opening passive alone never retries; a still-busy lease falls
+            // through to the ephemeral resolution below, and a promoted owner
+            // keeps announcing `Online` after the share stops.
+            if matches!(intent, RoomIntent::Resolve)
+                && self.owner.is_none()
+                && let Some(config_path) = self.config_path()
+            {
+                let brokers = self.cfg.brokers.clone();
+                match OwnerPresence::enter(
+                    &mut self.cfg,
+                    &config_path,
+                    RelayConfig { brokers },
+                    false,
+                ) {
+                    Ok(owner) => self.owner = owner,
+                    Err(e) => {
+                        eprintln!("[presença] promoção da sala fixa indisponível: {e:#}");
+                    }
+                }
+            }
+            // Fixed pair of the GUI owner: when this GUI holds the lease and no
+            // live session is on the fixed pair yet, the share joins the owner's
+            // publisher (lease stays with the owner; the session carries no
+            // acquisition) instead of acquiring again — acquiring now would hand
+            // out an ephemeral pair because the owner already holds the lease.
+            // A second simultaneous share still resolves ephemerally, as before.
+            let owner_room = if matches!(intent, RoomIntent::Resolve) {
+                self.owner.as_ref().and_then(|owner| {
+                    let room = owner.room().clone();
+                    (!self.sessions.iter().any(|s| s.room == room)).then_some(room)
+                })
+            } else {
+                None
+            };
+            match (intent, owner_room) {
+                (_, Some(room)) => (None, room, true),
+                (RoomIntent::Resolve, None) => match match self.config_path() {
+                    Some(p) => self.cfg.acquire_room_for_share_at(&p),
+                    None => self.cfg.acquire_room_for_share(),
+                } {
+                    Ok(mut acquisition) => {
+                        // Fixed lease holder without an owner publisher: ensure
+                        // the persisted owner key so this session's own relay
+                        // arbitrates and signs the room.
+                        if acquisition.is_fixed()
+                            && let Some(p) = self.config_path()
+                        {
+                            match self.cfg.ensure_owner_signing_key_at(&p) {
+                                Ok(_) => {
+                                    if let Some(hex) = self.cfg.owner_signing_key.clone() {
+                                        acquisition.set_admission_signer_hex(hex);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[admissão] chave do dono indisponível: {e:#}")
+                                }
+                            }
+                        }
+                        let room = acquisition.room.clone();
+                        (Some(acquisition), room, false)
+                    }
                     Err(e) => {
                         return self.error = Some(format!(
-                            "A sala fixa foi salva, mas seu publicador não pôde ser iniciado. A transmissão não começou. ({e:#})"
+                            "Não foi possível salvar a sala fixa. A transmissão não começou. ({e:#})"
                         ));
                     }
                 },
-                None => {
-                    return self.error = Some(
-                        "A sala fixa está indisponível no momento. A transmissão não começou."
-                            .to_string(),
-                    );
+                (RoomIntent::Exact(acquisition), None) => {
+                    let room = acquisition.room.clone();
+                    (Some(acquisition), room, false)
+                }
+            }
+        };
+        let prestaged = substituindo && via_owner;
+        // A fixed capture start applies the saved brokers to the owner's
+        // publisher (rebuilding it when they changed, or retrying after a
+        // failed rotation startup) before anything is presented as ready.
+        // During a staged TROCAR TELA the old session still borrows the
+        // owner's publisher, so keep it alive and reuse its relay state; the
+        // new session only replaces it after a successful start.
+        let owner_connected = if via_owner {
+            if prestaged {
+                match self.owner.as_ref().and_then(OwnerPresence::relay_connected) {
+                    Some(connected) => Some(connected),
+                    None => {
+                        return self.error = Some(
+                            "A sala fixa está indisponível no momento. A transmissão não começou."
+                                .to_string(),
+                        );
+                    }
+                }
+            } else {
+                let brokers = self.cfg.brokers.clone();
+                match self.owner.as_mut() {
+                    Some(owner) => match owner.ensure_publisher(brokers) {
+                        Ok(connected) => Some(connected),
+                        Err(e) => {
+                            return self.error = Some(format!(
+                                "A sala fixa foi salva, mas seu publicador não pôde ser iniciado. A transmissão não começou. ({e:#})"
+                            ));
+                        }
+                    },
+                    None => {
+                        return self.error = Some(
+                            "A sala fixa está indisponível no momento. A transmissão não começou."
+                                .to_string(),
+                        );
+                    }
                 }
             }
         } else {
@@ -2866,8 +2967,11 @@ impl App {
         };
         // The owner's own slot is taken before any capture starts: a full
         // room (or restart quarantine) refuses here, with the session
-        // never begun and the start action free to try again.
-        if via_owner {
+        // never begun and the start action free to try again. A staged
+        // replacement keeps the old capture's slot and handler until the new
+        // session really starts, so it neither acquires a second lease nor
+        // releases the existing one on failure.
+        if via_owner && !prestaged {
             let preflight = match &self.owner {
                 Some(owner) => owner.capture_preflight(),
                 None => Err(
@@ -2896,35 +3000,68 @@ impl App {
             room_acquisition: acquisition,
         };
         self.save_config();
+        // A replacement whose old session owns its own relay stops only now,
+        // after every prerequisite above passed; the owner-borrowed swap is
+        // staged below and keeps the old session until Session::start succeeds.
+        let mut substituir_em = None;
+        let mut inserir_em = None;
+        if let Some((indice, _)) = alvo_troca.as_ref() {
+            if prestaged {
+                substituir_em = Some(*indice);
+            } else {
+                let indice = *indice;
+                self.stop_share(indice);
+                inserir_em = Some(indice);
+            }
+        }
         // A fixed-pair session of the owner starts no relay of its own: only
         // after it comes up do we install its handler on the owner's
-        // publisher (which flips the announcement to `Live`).
-        let started = match owner_connected {
-            Some(connected) => {
-                let gate = self
-                    .owner
-                    .as_ref()
-                    .and_then(|owner| owner.media_gate())
-                    .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
-                Session::start_via_owner_relay(gpu, cfg, connected, gate)
-            }
-            None => Session::start(gpu, cfg),
+        // publisher (which flips the announcement to `Live`). The helper
+        // leaves the previous session untouched when starting fails.
+        let started = {
+            let gate = self.owner.as_ref().and_then(OwnerPresence::media_gate);
+            iniciar_sessao_em(&mut self.sessions, substituir_em, inserir_em, move || {
+                match owner_connected {
+                    Some(connected) => {
+                        let gate = gate
+                            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                        Session::start_via_owner_relay(gpu, cfg, connected, gate)
+                    }
+                    None => Session::start(gpu, cfg),
+                }
+            })
         };
         match started {
-            Ok(mut s) => {
+            Ok(antiga) => {
+                let substituiu = substituir_em.is_some() && antiga.is_some();
+                let inseriu = !substituiu && inserir_em.is_some();
+                let indice = if substituiu {
+                    substituir_em.expect("índice da substituição")
+                } else if inseriu {
+                    inserir_em.expect("índice da inserção")
+                } else {
+                    self.sessions.len().saturating_sub(1)
+                };
                 if via_owner
                     && let Some(owner) = &self.owner
-                    && let Some(link) = owner.invite_link(&s.room)
+                    && let Some(link) = owner.invite_link(&self.sessions[indice].room)
                 {
-                    s.internet_link = Some(link);
+                    self.sessions[indice].internet_link = Some(link);
                 }
                 eprintln!(
                     "[live] internet: {:?} lan: {:?}",
-                    s.internet_link.as_deref().map(redact),
-                    s.lan_links.iter().map(|l| redact(l)).collect::<Vec<_>>()
+                    self.sessions[indice].internet_link.as_deref().map(redact),
+                    self.sessions[indice]
+                        .lan_links
+                        .iter()
+                        .map(|l| redact(l))
+                        .collect::<Vec<_>>()
                 );
                 let handler = via_owner.then(|| {
-                    let (hub, token) = (s.hub.clone(), s.room.token.clone());
+                    let (hub, token) = (
+                        self.sessions[indice].hub.clone(),
+                        self.sessions[indice].room.token.clone(),
+                    );
                     Arc::new(move |body: &str| {
                         crate::signal::handle_offer(
                             &hub,
@@ -2934,13 +3071,42 @@ impl App {
                         )
                     })
                 });
-                s.hub.set_private(self.cfg.private_stream);
+                self.sessions[indice]
+                    .hub
+                    .set_private(self.cfg.private_stream);
+                if substituiu {
+                    if let Some(slot) = self.session_sources.get_mut(indice) {
+                        *slot = (screen, webcam);
+                    } else {
+                        self.session_sources.push((screen, webcam));
+                    }
+                    if let Some(slot) = self.session_audios.get_mut(indice) {
+                        *slot = session_audio_choice;
+                    } else {
+                        self.session_audios.push(session_audio_choice);
+                    }
+                    if let Some(slot) = self.session_audio_overrides.get_mut(indice) {
+                        *slot = session_override_mode;
+                    } else {
+                        self.session_audio_overrides.push(session_override_mode);
+                    }
+                    self.self_view.clear();
+                } else if inseriu {
+                    let pos = indice.min(self.session_sources.len());
+                    self.session_sources.insert(pos, (screen, webcam));
+                    let pos = indice.min(self.session_audios.len());
+                    self.session_audios.insert(pos, session_audio_choice);
+                    let pos = indice.min(self.session_audio_overrides.len());
+                    self.session_audio_overrides
+                        .insert(pos, session_override_mode);
+                    self.self_view.clear();
+                } else {
+                    self.session_sources.push((screen, webcam));
+                    self.session_audios.push(session_audio_choice);
+                    self.session_audio_overrides.push(session_override_mode);
+                }
                 self.hist.clear();
-                self.sessions.push(s);
-                self.session_sources.push((screen, webcam));
-                self.session_audios.push(session_audio_choice);
-                self.session_audio_overrides.push(session_override_mode);
-                self.show_share(self.sessions.len() - 1);
+                self.show_share(indice);
                 self.split_upload();
                 self.adding_share = false;
                 self.replacing_share = None;
@@ -2948,17 +3114,16 @@ impl App {
                     self.nav = Intencao::Inicio;
                 }
                 if let (Some(owner), Some(handler)) = (&self.owner, handler) {
-                    let hub = self
-                        .sessions
-                        .last()
-                        .expect("sessão recém-iniciada")
-                        .hub
-                        .clone();
+                    let hub = self.sessions[indice].hub.clone();
                     owner.capture_started_with_hub(handler, hub);
                 }
+                drop(antiga);
             }
             Err(e) => {
-                if via_owner && let Some(owner) = &self.owner {
+                if via_owner
+                    && !prestaged
+                    && let Some(owner) = &self.owner
+                {
                     owner.capture_stopped();
                 }
                 self.error = Some(format!("{e:#}"));
@@ -3003,6 +3168,11 @@ impl App {
         let Some((screen, webcam)) = self.session_sources.get(i).cloned() else {
             return;
         };
+        let (screen, webcam) = crate::app::share::fontes_para_novo_link(
+            screen,
+            webcam,
+            self.sessions.get(i).is_some_and(Session::webcam_enabled),
+        );
         // Fixed share of the GUI owner: rotate under the owner's lease — the
         // new pair is persisted first, the old publisher retired (sealed
         // offline on the old pair's topic) and the new pair announced
@@ -3846,6 +4016,85 @@ mod tests {
         // No persisted fixed pair, or no live share: nothing occupies it.
         assert!(!super::fixed_room_in_use(None, only_fixed.into_iter()));
         assert!(!super::fixed_room_in_use(Some(&fixed), std::iter::empty()));
+    }
+
+    #[test]
+    fn troca_de_tela_acompanha_a_sessao_alvo_pela_sala_quando_a_anterior_fecha() {
+        use crate::session::Room;
+        let a = Room {
+            id: "sala-a".into(),
+            token: "token-a".into(),
+        };
+        let b = Room {
+            id: "sala-b".into(),
+            token: "token-b".into(),
+        };
+        let c = Room {
+            id: "sala-c".into(),
+            token: "token-c".into(),
+        };
+        let mut salas = vec![a, b.clone(), c];
+        // TROCAR TELA aberto sobre B guarda a sala de B, não a posição 1.
+        let alvo = salas[1].clone();
+        // A fecha antes da confirmação: as posições atuais deslocam.
+        salas.remove(0);
+        let indice =
+            super::localizar_sala_alvo(&salas, &alvo).expect("B continua viva depois de A fechar");
+        assert_eq!(indice, 0, "o alvo agora é a posição 0, não a antiga 1 (C)");
+        let mut sessoes = vec!["A", "B", "C"];
+        sessoes.remove(0);
+        let antiga =
+            super::iniciar_sessao_em(&mut sessoes, Some(indice), None, || Ok::<_, &str>("B-nova"))
+                .expect("iniciar troca")
+                .expect("substitui B");
+        assert_eq!(antiga, "B");
+        assert_eq!(sessoes, vec!["B-nova", "C"], "C não pode ser encerrada");
+        // Se B também tiver fechado, o alvo some e C nunca é escolhida.
+        salas.remove(0);
+        assert_eq!(super::localizar_sala_alvo(&salas, &alvo), None);
+    }
+
+    #[test]
+    fn falha_ao_iniciar_troca_preserva_a_sessao_anterior_na_sala_fixa() {
+        let mut sessoes = vec![("A", "sala-a"), ("B-fixa", "sala-fixa"), ("C", "sala-c")];
+        let antes = sessoes.clone();
+        // Mock de falha de captura/GPU: abrir pipeline real exige GPU e fonte
+        // nativa, indisponíveis no CI multiplataforma; o contrato é preservar a
+        // sessão anterior quando o início retorna erro.
+        let resultado: Result<(&str, &str), String> =
+            Err("falha ao validar/iniciar captura".to_string());
+        let iniciada = super::iniciar_sessao_em(&mut sessoes, Some(1), None, || resultado);
+        assert!(iniciada.is_err(), "o erro da nova captura sobe para a UI");
+        assert_eq!(
+            sessoes, antes,
+            "a sessão fixa anterior deve continuar viva e os viewers não caem"
+        );
+    }
+
+    #[test]
+    fn troca_tela_fixa_ignora_convite_e_preserva_a_sala() {
+        use crate::session::Room;
+        let fixed = Room {
+            id: "sala-fixa".into(),
+            token: "token-fixo".into(),
+        };
+        let link = "instscreen://sala/outra#t=segredo".to_string();
+        let mut captured = Some(Some(link.clone()));
+        let draft = link.clone();
+        let aplicado = super::link_convite_para_inicio(true, &mut captured, &draft);
+        assert_eq!(aplicado, None, "TROCAR TELA não pode consumir o convite");
+        assert_eq!(
+            captured,
+            Some(Some(link.clone())),
+            "captured_join_link fica intacto"
+        );
+        assert_eq!(draft, link, "join_link_draft fica intacto");
+        let (sala, via_dono) = super::sala_da_troca(&fixed, Some(&fixed));
+        assert_eq!(sala, fixed, "a sala da sessão substituída é preservada");
+        assert!(
+            via_dono,
+            "troca na sala fixa continua no publicador do dono"
+        );
     }
 
     #[test]

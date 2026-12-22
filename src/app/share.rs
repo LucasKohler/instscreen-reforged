@@ -1074,6 +1074,14 @@ fn alternar_webcam_sessao<A: AlvoToggleWebcam>(
     Ok(fonte_aplicada)
 }
 
+pub(super) fn fontes_para_novo_link(
+    screen: Option<Source>,
+    webcam: Option<Source>,
+    webcam_ligada: bool,
+) -> (Option<Source>, Option<Source>) {
+    (screen, if webcam_ligada { webcam } else { None })
+}
+
 impl App {
     /// True while the portal screen picker is open for a share (Linux only).
     pub(super) fn share_pending(&self) -> bool {
@@ -4023,7 +4031,7 @@ impl App {
             }
             self.webcam_live_tex = None;
             self.adding_share = false;
-            self.replacing_share = Some(self.cur);
+            self.replacing_share = self.sessions.get(self.cur).map(|s| s.room.clone());
             self.escolher();
             ui.ctx().request_repaint();
         } else if do_add_screen {
@@ -6969,6 +6977,40 @@ mod tests {
         assert!(
             pediu_33ms,
             "prévia ativa na Tela 02 deve pedir repintura ~33ms; atrasos vistos: {delays:?}"
+        );
+    }
+
+    #[test]
+    fn webcam_desligada_nao_reativa_com_novo_link() {
+        let tela = monitor(0);
+        let cam = Source::Webcam {
+            name: "Cam".into(),
+            link: "test://cam-novo-link".into(),
+        };
+        // Mock de sessão/câmera: abrir a webcam real exige câmera e encoder,
+        // indisponíveis no CI multiplataforma; o estado observável é ligada/fonte.
+        let mut sessao = FakeSessaoWebcam {
+            ligada: false,
+            fonte: None,
+        };
+        let mut fontes = (Some(tela.clone()), None);
+        let aplicada = alternar_webcam_sessao(&mut sessao, fontes.1.is_some(), Some(cam.clone()))
+            .expect("WEBCAM ON ao vivo");
+        if let Some(fonte) = aplicada {
+            fontes.1 = Some(fonte);
+        }
+        assert!(sessao.ligada);
+        assert_eq!(fontes.1, Some(cam.clone()));
+        let aplicada = alternar_webcam_sessao(&mut sessao, fontes.1.is_some(), Some(cam.clone()))
+            .expect("WEBCAM OFF ao vivo");
+        assert!(aplicada.is_none());
+        assert!(!sessao.ligada);
+        let (tela_novo, webcam_novo) =
+            fontes_para_novo_link(fontes.0.clone(), fontes.1.clone(), sessao.ligada);
+        assert_eq!(tela_novo, Some(tela));
+        assert_eq!(
+            webcam_novo, None,
+            "NOVO LINK não pode religar uma webcam desligada por WEBCAM OFF"
         );
     }
 
