@@ -213,3 +213,9 @@
 2026-12-21 | fatia-2-1-share-mod | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_053b0a5ddb34 | agy
 2026-12-21 | pr35-ci-linux-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_b703ca7e8db9 | agy
 2026-12-21 | pr35-ci-linux-tests-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_3b646f310a0c | agy
+2026-12-21 | 2.1-ci-fix-3 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_8eb2b6320a9b | antigravity
+2026-12-21 | 2.1-revisao-r1 | revisão | ok (R1 Codex e225555..e49452b: 3A/6M/0B) | - | 1 | codex ctx_48f586584cc2 | antigravity
+2026-12-21 | 2.1-r1-lote-a | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_755a8a4d431f | antigravity
+2026-12-21 | 2.1-r1-lote-b | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_4388ebeb5705 | antigravity
+2026-12-21 | 2.1-r1-ci-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d459a7a4ebc0 | antigravity
+2026-12-21 | 2.1-revisao-r2 | revisão | ok (R2 Codex e49452b..dd89d24: 4A/3M/0B) | - | 1 | codex ctx_45f224782f43 | antigravity
