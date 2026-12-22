@@ -199,6 +199,10 @@ struct Peer {
     /// selection/pressure for the webcam track. Empty rates while the
     /// peer negotiated no webcam MID, so it accounts nothing.
     webcam_sel: Arc<Mutex<LayerSelector>>,
+    /// Whether the peer's offer negotiated a webcam video MID. A
+    /// screen-only viewer never accounts or receives webcam rates,
+    /// even while the sender's camera is live.
+    has_webcam_mid: bool,
     queued_webcam: Arc<AtomicUsize>,
     needs_kf_webcam: Arc<AtomicBool>,
     /// Monotonic origin of this peer's selector clock: the same
@@ -682,6 +686,10 @@ impl LayerRates {
 
     fn contains(self, layer: Layer) -> bool {
         self.kbps(layer).is_some()
+    }
+
+    fn is_empty(self) -> bool {
+        self.high_kbps.is_none() && self.low_kbps.is_none()
     }
 
     /// Effective bitrate (kbps) a new peer's BWE/pacer starts from:
@@ -2339,6 +2347,53 @@ impl LayerSelector {
     /// once the decodable recovery AU lands, the next AU of a
     /// different producer is gated at routing time as usual.
     fn set_rates(&mut self, rates: LayerRates) -> Option<Layer> {
+        let was_active = !self.rates.is_empty();
+        if rates.is_empty() {
+            self.rates = rates;
+            if was_active || self.pending.is_some() || self.current != Layer::Low {
+                self.current = Layer::Low;
+                self.pending = None;
+                self.pending_producer = None;
+                self.current_producer = None;
+                self.below_since = None;
+                self.headroom_since = None;
+                self.last_evidence_ms = None;
+                self.last_estimate_kbps = None;
+                self.awaiting_decodable = false;
+                self.promotion_ready = false;
+                self.promo_attempt_open = false;
+                self.promo_first_au_ms = None;
+                self.clear_high_stint();
+            }
+            return None;
+        }
+        if !was_active {
+            // A track that was absent/disabled just became available: start
+            // a fresh forced selection at its preferred layer (or Low while
+            // decode pressure is active) and owe an IDR for it.
+            self.rates = rates;
+            let target = if self.decode_pressure && rates.contains(Layer::Low) {
+                Layer::Low
+            } else if rates.contains(self.current) {
+                self.current
+            } else {
+                rates.preferred()
+            };
+            self.current = target;
+            self.pending = Some(target);
+            self.pending_producer = None;
+            self.current_producer = None;
+            self.below_since = None;
+            self.headroom_since = None;
+            self.last_evidence_ms = None;
+            self.last_estimate_kbps = None;
+            self.awaiting_decodable = false;
+            self.promotion_ready = false;
+            self.promo_attempt_open = false;
+            self.promo_first_au_ms = None;
+            self.clear_high_stint();
+            return Some(target);
+        }
         let previous_high = self.rates.high_kbps;
         self.rates = rates;
         // A higher high rate raises the promotion threshold (125% of
@@ -2530,6 +2585,9 @@ impl LayerSelector {
     /// a decodable Low AU reopens the chain (and `commit_admit`
     /// then clears it without completing the pending promotion).
     fn would_admit(&self, layer: Layer, producer: u64, decodable: bool) -> bool {
+        if self.rates.is_empty() {
+            return false;
+        }
         if self.awaiting_decodable && !decodable {
             return false;
         }
@@ -3058,6 +3116,9 @@ impl Hub {
         let now_ms = self.created.elapsed().as_millis() as u64;
         let sel = sel.lock().unwrap();
         let layer = sel.effective();
+        if sel.rates.is_empty() {
+            return (layer, Initial::Idle);
+        }
         let initial = self
             .webcam_initial_idr
             .lock()
@@ -3166,9 +3227,23 @@ impl Hub {
 
     /// Release one in-flight admission's budget reservation (guard
     /// drop on early negotiation failure). Idempotent: conversion at
-    /// insertion already removed it.
+    /// insertion already removed it. When a reservation actually
+    /// leaves, its freed budget may now fit a webcam previously skipped
+    /// by registered peers, so reconsider them under the peers lock.
     fn release_reservation(&self, id: u64) {
-        self.reservations.lock().unwrap().retain(|r| r.id != id);
+        let targets = {
+            let peers = self.peers.lock().unwrap();
+            let mut reservations = self.reservations.lock().unwrap();
+            let before = reservations.len();
+            reservations.retain(|r| r.id != id);
+            if reservations.len() == before {
+                return;
+            }
+            self.reconsider_webcam_with_reservations(&peers, &mut reservations)
+        };
+        for target in targets {
+            self.request_track_keyframe(Track::Webcam, target);
+        }
     }
 
     /// Convert a reservation into a registered peer, revalidating
@@ -3197,83 +3272,116 @@ impl Hub {
             return Err("Admissão sem reserva orçamentária recusada.".into());
         };
         let reserved = reservations.remove(pos);
-        // Revalidated under the peers+reservations locks, atomically
-        // with the conversion: a grant lost (gate closed) or a
-        // `close_all` that cleared reservations while STUN/SDP was in
-        // flight can never leave this peer registered afterwards.
-        if !self.media_open() {
-            return Err("A transmissão não está admitida no momento.".into());
+        let outcome = (|| -> Result<(Option<Layer>, u32), String> {
+            // Revalidated under the peers+reservations locks, atomically
+            // with the conversion: a grant lost (gate closed) or a
+            // `close_all` that cleared reservations while STUN/SDP was in
+            // flight can never leave this peer registered afterwards.
+            if !self.media_open() {
+                return Err("A transmissão não está admitida no momento.".into());
+            }
+            // Revalidate against CURRENT rates for exactly the tracks
+            // this reservation negotiated (etapa 3, 2.1): the combined
+            // choice prices screen+webcam against the one budget.
+            let s_rates = Self::rates_from_slice(&self.layers.lock().unwrap());
+            let s_nominal = Self::rates_from_slice(&self.nominal_layers.lock().unwrap());
+            let w_rates = Self::rates_from_slice(&self.webcam_layers.lock().unwrap());
+            let w_nominal = Self::rates_from_slice(&self.webcam_nominal_layers.lock().unwrap());
+            let upload = *self.upload_kbps.lock().unwrap();
+            let max = *self.max_peers.lock().unwrap();
+            if peers.len() >= max {
+                return Err(format!("A sala está cheia ({max} viewers)."));
+            }
+            let used = accounted_total(&peers, &reservations);
+            let has_webcam_res = reserved.webcam.is_some() && peer.has_webcam_mid;
+            // A screen+webcam offer reserved while the camera was OFF was
+            // priced for screen only. If the camera became live during
+            // STUN/SDP and this peer negotiated a webcam MID, reconcile
+            // its webcam selector/accounting at admission completion,
+            // within the same combined upload budget.
+            let reconcile_webcam = !has_webcam_res && peer.has_webcam_mid && !w_rates.is_empty();
+            let screen_choice = reserved.has_screen.then_some((s_rates, s_nominal));
+            let webcam_choice =
+                (has_webcam_res || reconcile_webcam).then_some((w_rates, w_nominal));
+            let chosen = match choose_tracks(upload, used, screen_choice, webcam_choice) {
+                Some(choice) => Some(choice),
+                None if reconcile_webcam => choose_tracks(upload, used, screen_choice, None),
+                None => None,
+            };
+            let Some((chosen_s, chosen_w)) = chosen else {
+                return Err("O upload de quem transmite não comporta mais um viewer.".into());
+            };
+            let chosen_kbps = chosen_s.and_then(|l| s_rates.kbps(l)).unwrap_or(0);
+            let retarget = if let Some(chosen) = chosen_s {
+                let mut sel = peer.layer_sel.lock().unwrap();
+                let before = sel.effective();
+                sel.set_initial_layer(s_rates, chosen);
+                peer.info.lock().unwrap().layer = Some(chosen.name().into());
+                // The thread has not run yet, so its initial IDR will be
+                // coalesced (and fired) in the FINAL layer's cohort:
+                // migrate the reservation-time registration now, under
+                // the same selector guard that just retargeted the
+                // selector (peers -> reservations -> layer_sel ->
+                // initial_idr), so no reader can observe the selector on
+                // the new layer with the registration still on the old.
+                // No IDR is requested here -- a pre-ICE ask would spend
+                // the encoder gate's 1 s window before this peer can
+                // receive anything.
+                self.initial_idr.lock().unwrap().retargeted(id, chosen);
+                (chosen != reserved.layer || before != chosen).then_some(chosen)
+            } else {
+                peer.layer_sel
+                    .lock()
+                    .unwrap()
+                    .set_rates(LayerRates::default());
+                peer.info.lock().unwrap().layer = None;
+                None
+            };
+            if let Some(chosen) = chosen_w {
+                // Webcam twin of the screen block above (its own selector
+                // and coalescer; the peer loop's eligible initial ask
+                // fires the final layer's cohort IDR). The caller reads
+                // the effective layer back for its retarget IDR ask.
+                if !has_webcam_res {
+                    // Reconciled at insertion: the offer had not joined
+                    // the webcam cohort while the camera was off.
+                    self.initial_admitted_webcam(id, chosen);
+                }
+                let mut sel = peer.webcam_sel.lock().unwrap();
+                sel.set_initial_layer(w_rates, chosen);
+                peer.info.lock().unwrap().webcam_layer = Some(chosen.name().into());
+                self.webcam_initial_idr
+                    .lock()
+                    .unwrap()
+                    .retargeted(id, chosen);
+            } else {
+                peer.webcam_sel
+                    .lock()
+                    .unwrap()
+                    .set_rates(LayerRates::default());
+                peer.info.lock().unwrap().webcam_layer = None;
+            }
+            peers.push(peer);
+            self.peer_count.store(peers.len(), Relaxed);
+            Ok((retarget, chosen_kbps))
+        })();
+        match outcome {
+            Ok(ok) => Ok(ok),
+            Err(reason) => {
+                // The reservation already left the accounting: the freed
+                // budget may now fit a webcam skipped for registered peers,
+                // even though this admission failed.
+                let targets = self.reconsider_webcam_with_reservations(&peers, &mut reservations);
+                drop(reservations);
+                drop(peers);
+                if !targets.is_empty() {
+                    for target in targets {
+                        self.request_track_keyframe(Track::Webcam, target);
+                    }
+                }
+                Err(reason)
+            }
         }
-        // Revalidate against CURRENT rates for exactly the tracks
-        // this reservation negotiated (etapa 3, 2.1): the combined
-        // choice prices screen+webcam against the one budget.
-        let s_rates = Self::rates_from_slice(&self.layers.lock().unwrap());
-        let s_nominal = Self::rates_from_slice(&self.nominal_layers.lock().unwrap());
-        let w_rates = Self::rates_from_slice(&self.webcam_layers.lock().unwrap());
-        let w_nominal = Self::rates_from_slice(&self.webcam_nominal_layers.lock().unwrap());
-        let upload = *self.upload_kbps.lock().unwrap();
-        let max = *self.max_peers.lock().unwrap();
-        if peers.len() >= max {
-            return Err(format!("A sala está cheia ({max} viewers)."));
-        }
-        let used = accounted_total(&peers, &reservations);
-        let has_webcam_res = reserved.webcam.is_some();
-        let Some((chosen_s, chosen_w)) = choose_tracks(
-            upload,
-            used,
-            reserved.has_screen.then_some((s_rates, s_nominal)),
-            has_webcam_res.then_some((w_rates, w_nominal)),
-        ) else {
-            return Err("O upload de quem transmite não comporta mais um viewer.".into());
-        };
-        let chosen_kbps = chosen_s.and_then(|l| s_rates.kbps(l)).unwrap_or(0);
-        let retarget = if let Some(chosen) = chosen_s {
-            let mut sel = peer.layer_sel.lock().unwrap();
-            let before = sel.effective();
-            sel.set_initial_layer(s_rates, chosen);
-            peer.info.lock().unwrap().layer = Some(chosen.name().into());
-            // The thread has not run yet, so its initial IDR will be
-            // coalesced (and fired) in the FINAL layer's cohort:
-            // migrate the reservation-time registration now, under
-            // the same selector guard that just retargeted the
-            // selector (peers -> reservations -> layer_sel ->
-            // initial_idr), so no reader can observe the selector on
-            // the new layer with the registration still on the old.
-            // No IDR is requested here -- a pre-ICE ask would spend
-            // the encoder gate's 1 s window before this peer can
-            // receive anything.
-            self.initial_idr.lock().unwrap().retargeted(id, chosen);
-            (chosen != reserved.layer || before != chosen).then_some(chosen)
-        } else {
-            peer.layer_sel
-                .lock()
-                .unwrap()
-                .set_rates(LayerRates::default());
-            peer.info.lock().unwrap().layer = None;
-            None
-        };
-        if let Some(chosen) = chosen_w {
-            // Webcam twin of the screen block above (its own selector
-            // and coalescer; the peer loop's eligible initial ask
-            // fires the final layer's cohort IDR). The caller reads
-            // the effective layer back for its retarget IDR ask.
-            let mut sel = peer.webcam_sel.lock().unwrap();
-            sel.set_initial_layer(w_rates, chosen);
-            peer.info.lock().unwrap().webcam_layer = Some(chosen.name().into());
-            self.webcam_initial_idr
-                .lock()
-                .unwrap()
-                .retargeted(id, chosen);
-        } else {
-            peer.webcam_sel
-                .lock()
-                .unwrap()
-                .set_rates(LayerRates::default());
-            peer.info.lock().unwrap().webcam_layer = None;
-        }
-        peers.push(peer);
-        self.peer_count.store(peers.len(), Relaxed);
-        Ok((retarget, chosen_kbps))
     }
 
     /// Authorize a TWCC-proven promotion (`promotion_ready`) against
@@ -3581,6 +3689,10 @@ impl Hub {
                 }
             }
             Track::Webcam => {
+                if rates.is_empty() {
+                    r.webcam = None;
+                    return;
+                }
                 if let Some((layer, kbps)) = r.webcam.as_mut() {
                     if let Some(k) = rates.kbps(*layer) {
                         *kbps = k;
@@ -3625,11 +3737,34 @@ impl Hub {
         for r in reservations.iter_mut() {
             Self::reprice_reservation_track(r, track, rates);
         }
+        // Live webcam activation adds a real per-peer cost on top of
+        // every screen/active webcam selector and reservation. Keep a
+        // running accounted total so only peers that negotiated the
+        // webcam MID activate, and only while the combined 70% upload
+        // budget still fits (unknown upload `0` never gates).
+        let webcam_upload = if track == Track::Webcam {
+            *self.upload_kbps.lock().unwrap()
+        } else {
+            0
+        };
+        let webcam_budget = (webcam_upload != 0).then(|| upload_budget_kbps(webcam_upload));
+        let mut used = if track == Track::Webcam {
+            accounted_total(peers, reservations)
+        } else {
+            0
+        };
         let mut targets: Vec<Layer> = Vec::new();
         for p in peers.iter() {
             let id = {
-                let info = p.info.lock().unwrap();
-                info.id
+                let mut info = p.info.lock().unwrap();
+                let id = info.id;
+                if rates.is_empty() {
+                    match track {
+                        Track::Screen => info.layer = None,
+                        Track::Webcam => info.webcam_layer = None,
+                    }
+                }
+                id
             };
             let target = {
                 let sel_arc = match track {
@@ -3637,7 +3772,36 @@ impl Hub {
                     Track::Webcam => &p.webcam_sel,
                 };
                 let mut sel = sel_arc.lock().unwrap();
-                sel.set_rates(rates).filter(|&target| {
+                let applied = if track == Track::Webcam {
+                    if !rates.is_empty() && !p.has_webcam_mid {
+                        continue;
+                    }
+                    let before = sel.accounted_kbps();
+                    if !rates.is_empty() && sel.rates.is_empty() {
+                        let target = if sel.decode_pressure && rates.contains(Layer::Low) {
+                            Layer::Low
+                        } else if rates.contains(sel.current) {
+                            sel.current
+                        } else {
+                            rates.preferred()
+                        };
+                        let cost = u64::from(rates.kbps(target).unwrap_or(0));
+                        let fits =
+                            webcam_budget.is_none_or(|budget| used.saturating_add(cost) <= budget);
+                        if !fits {
+                            continue;
+                        }
+                    }
+                    let applied = sel.set_rates(rates);
+                    let after = sel.accounted_kbps();
+                    used = used
+                        .saturating_sub(u64::from(before))
+                        .saturating_add(u64::from(after));
+                    applied
+                } else {
+                    sel.set_rates(rates)
+                };
+                applied.filter(|&target| {
                     let outcome = match track {
                         Track::Screen => self.initial_idr.lock().unwrap().retargeted(id, target),
                         Track::Webcam => self
@@ -3678,6 +3842,30 @@ impl Hub {
             }
         }
         targets
+    }
+
+    /// Re-evaluate webcam activation for peers skipped for lack of
+    /// upload budget after a peer/reservation left or budget was freed,
+    /// even when the webcam rate snapshot itself did not change.
+    /// Caller holds `peers`; reservations are taken here in hub lock
+    /// order. Returns IDR targets to fire after dropping every lock.
+    fn reconsider_webcam_after_budget_freed(&self, peers: &[Peer]) -> Vec<Layer> {
+        let mut reservations = self.reservations.lock().unwrap();
+        self.reconsider_webcam_with_reservations(peers, &mut reservations)
+    }
+
+    /// Shared body of `reconsider_webcam_after_budget_freed` for callers
+    /// that already hold `peers` and `reservations` (hub lock order).
+    fn reconsider_webcam_with_reservations(
+        &self,
+        peers: &[Peer],
+        reservations: &mut [Reservation],
+    ) -> Vec<Layer> {
+        let rates = Self::rates_from_slice(&self.webcam_layers.lock().unwrap());
+        if rates.is_empty() {
+            return Vec::new();
+        }
+        self.apply_rates_to_registered_track(Track::Webcam, peers, reservations, rates)
     }
 
     /// The session reports the layers the pipeline is really encoding
@@ -3754,7 +3942,7 @@ impl Hub {
         nominal_layers: &[(Layer, u32)],
         applied_titular: Option<(Layer, u32)>,
     ) {
-        if nominal_layers.is_empty() {
+        if nominal_layers.is_empty() && track != Track::Webcam {
             return;
         }
         let mut effective_layers = nominal_layers.to_vec();
@@ -3972,8 +4160,9 @@ impl Hub {
 
     pub fn kick(&self, id: u64) {
         let mut kicked = Vec::new();
-        {
+        let targets = {
             let mut peers = self.peers.lock().unwrap();
+            let before = peers.len();
             peers.retain(|p| {
                 let info = p.info.lock().unwrap();
                 let keep = info.id != id;
@@ -3985,6 +4174,14 @@ impl Hub {
                 keep
             });
             self.peer_count.store(peers.len(), Relaxed);
+            if peers.len() != before {
+                self.reconsider_webcam_after_budget_freed(&peers)
+            } else {
+                Vec::new()
+            }
+        };
+        for target in targets {
+            self.request_track_keyframe(Track::Webcam, target);
         }
         if !kicked.is_empty() {
             let mut allowed = self.allowed.lock().unwrap();
@@ -4179,8 +4376,11 @@ impl Hub {
         }
         let decodable = crate::media::encoder::is_decodable_start(keyframe, &data);
         let mut peers = self.peers.lock().unwrap();
+        let mut removed = false;
+        let mut budget_freed = false;
         peers.retain(|p| {
             if p.closed.load(Relaxed) {
+                removed = true;
                 return false;
             }
             let (sel_arc, queued, needs_kf) = match track {
@@ -4220,6 +4420,7 @@ impl Hub {
             };
             if p.tx.send(msg).is_err() {
                 queued.fetch_sub(1, Relaxed);
+                removed = true;
                 false
             } else {
                 // Delivery stamp in THIS peer's selector-clock
@@ -4227,12 +4428,16 @@ impl Hub {
                 // loop reads elapsed ms from) -- the only domain
                 // `set_decode_pressure`/`tick` timestamps can be
                 // compared against without skew.
+                let before_accounted = sel.accounted_kbps();
                 if let Some(done) = sel.commit_admit(
                     layer,
                     producer,
                     decodable,
                     p.started.elapsed().as_millis() as u64,
                 ) {
+                    if sel.accounted_kbps() < before_accounted {
+                        budget_freed = true;
+                    }
                     match track {
                         Track::Screen => p.info.lock().unwrap().layer = Some(done.name().into()),
                         Track::Webcam => {
@@ -4244,6 +4449,15 @@ impl Hub {
             }
         });
         self.peer_count.store(peers.len(), Relaxed);
+        let targets = if removed || budget_freed {
+            self.reconsider_webcam_after_budget_freed(&peers)
+        } else {
+            Vec::new()
+        };
+        drop(peers);
+        for target in targets {
+            self.request_track_keyframe(Track::Webcam, target);
+        }
     }
 
     /// Opus packet; `rtp_time` in 48 kHz units.
@@ -4261,10 +4475,20 @@ impl Hub {
             return;
         }
         let data: Arc<[u8]> = Arc::from(data);
+        let before = peers.len();
         peers.retain(|p| {
             !p.closed.load(Relaxed) && p.tx.send(Msg::Audio(data.clone(), rtp_time)).is_ok()
         });
         self.peer_count.store(peers.len(), Relaxed);
+        let targets = if peers.len() != before {
+            self.reconsider_webcam_after_budget_freed(&peers)
+        } else {
+            Vec::new()
+        };
+        drop(peers);
+        for target in targets {
+            self.request_track_keyframe(Track::Webcam, target);
+        }
     }
 
     /// Takes a browser SDP offer (JSON `{type, sdp}`), returns the answer JSON. Spawns the peer.
@@ -4293,6 +4517,11 @@ impl Hub {
         }
         let wants_screen = assignment.iter().any(|(t, _)| *t == Track::Screen);
         let wants_webcam = assignment.iter().any(|(t, _)| *t == Track::Webcam);
+        let sendable_mids = offered_video_sendable_mids(offer_json);
+        let wants_webcam = wants_webcam
+            && assignment
+                .iter()
+                .any(|(t, mid)| *t == Track::Webcam && sendable_mids.contains(mid));
         // Atomically reserve a slot AND its budget layer(s) before
         // slow STUN gathering, so concurrent offers cannot exceed
         // max_peers or overspend the 70% upload budget. The choice
@@ -4310,6 +4539,7 @@ impl Hub {
             let nominal = Self::rates_from_slice(&self.nominal_layers.lock().unwrap());
             let w_rates = Self::rates_from_slice(&self.webcam_layers.lock().unwrap());
             let w_nominal = Self::rates_from_slice(&self.webcam_nominal_layers.lock().unwrap());
+            let wants_webcam = wants_webcam && !w_rates.is_empty();
             let active = peers.len() + reservations.len();
             let max = *self.max_peers.lock().unwrap();
             if active >= max {
@@ -4407,7 +4637,11 @@ impl Hub {
         let queued_webcam = Arc::new(AtomicUsize::new(0));
         let needs_kf = Arc::new(AtomicBool::new(false));
         let needs_kf_webcam = Arc::new(AtomicBool::new(false));
-        let track_mids: Vec<(Track, Mid)> = assignment
+        let assigned_mids = assign_offered_track_mids(tx_screen, tx_webcam, &offered);
+        let has_webcam_mid = assigned_mids.iter().any(|(t, mid)| {
+            *t == Track::Webcam && !mid.is_empty() && negotiated_video_can_send(&answer_json, mid)
+        });
+        let track_mids: Vec<(Track, Mid)> = assigned_mids
             .iter()
             .filter(|(_, mid)| !mid.is_empty())
             .map(|(t, mid)| (*t, Mid::from(mid.as_str())))
@@ -4446,6 +4680,7 @@ impl Hub {
                 closed: closed.clone(),
                 layer_sel: layer_sel.clone(),
                 webcam_sel: webcam_sel.clone(),
+                has_webcam_mid,
                 queued_webcam: queued_webcam.clone(),
                 needs_kf_webcam: needs_kf_webcam.clone(),
                 started,
@@ -4508,20 +4743,41 @@ impl Hub {
                 log_connection(i.connected, &i.route, started.elapsed());
                 if let Some(h) = hub.upgrade() {
                     h.initial_gone(id);
-                    let mut peers = h.peers.lock().unwrap();
-                    peers.retain(|p| p.info.lock().unwrap().id != id);
-                    h.peer_count.store(peers.len(), Relaxed);
+                    let targets = {
+                        let mut peers = h.peers.lock().unwrap();
+                        let before = peers.len();
+                        peers.retain(|p| p.info.lock().unwrap().id != id);
+                        h.peer_count.store(peers.len(), Relaxed);
+                        if peers.len() != before {
+                            h.reconsider_webcam_after_budget_freed(&peers)
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    for target in targets {
+                        h.request_track_keyframe(Track::Webcam, target);
+                    }
                 }
             })
         {
-            let mut peers = self.peers.lock().unwrap();
-            peers.retain(|p| p.info.lock().unwrap().id != id);
-            self.peer_count.store(peers.len(), Relaxed);
+            let targets = {
+                let mut peers = self.peers.lock().unwrap();
+                let before = peers.len();
+                peers.retain(|p| p.info.lock().unwrap().id != id);
+                self.peer_count.store(peers.len(), Relaxed);
+                if peers.len() != before {
+                    self.reconsider_webcam_after_budget_freed(&peers)
+                } else {
+                    Vec::new()
+                }
+            };
             // No thread ran to cancel the registration on exit: do it
             // here (same cleanup as the thread-exit path), or the
             // orphaned id would block every later cohort up to the cap.
-            drop(peers);
             self.initial_gone(id);
+            for target in targets {
+                self.request_track_keyframe(Track::Webcam, target);
+            }
             return Err(e.into());
         }
         Ok(answer_json)
@@ -4936,20 +5192,24 @@ fn track_hint(value: &str) -> Option<Track> {
     }
 }
 
+fn extract_sdp(raw: &str) -> String {
+    if raw.trim_start().starts_with('{') {
+        serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| v.get("sdp").and_then(|s| s.as_str()).map(str::to_string))
+            .unwrap_or_else(|| raw.to_string())
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Parse the video sections of an SDP offer (raw SDP text, or the
 /// signalling JSON carrying it under `"sdp"`) into `(mid,
 /// hint)` pairs in offer order. Pure text work — the assignment
 /// below is unit-tested without a live negotiation, and labelled
 /// sections are visible in the raw SDP the answer mirrors.
 pub(crate) fn parse_offered_video(offer: &str) -> Vec<(String, Option<Track>)> {
-    let sdp: String = if offer.trim_start().starts_with('{') {
-        serde_json::from_str::<serde_json::Value>(offer)
-            .ok()
-            .and_then(|v| v.get("sdp").and_then(|s| s.as_str()).map(str::to_string))
-            .unwrap_or_else(|| offer.to_string())
-    } else {
-        offer.to_string()
-    };
+    let sdp = extract_sdp(offer);
     let mut out: Vec<(String, Option<Track>)> = Vec::new();
     let mut cur: Option<(Option<String>, Option<Track>)> = None;
     for raw in sdp.lines() {
@@ -4978,6 +5238,85 @@ pub(crate) fn parse_offered_video(offer: &str) -> Vec<(String, Option<Track>)> {
         out.push((mid, hint));
     }
     out
+}
+
+/// Video MIDs an offer leaves able to receive media from this host:
+/// the section must not be rejected (port 0) nor answer-inactive from
+/// the viewer side (`inactive`/`sendonly`). A section merely present
+/// in the offer but inactive must not price webcam budget.
+pub(crate) fn offered_video_sendable_mids(offer: &str) -> Vec<String> {
+    let sdp = extract_sdp(offer);
+    let mut out = Vec::new();
+    let mut cur: Option<(Option<String>, bool, bool)> = None;
+    for raw in sdp.lines() {
+        let line = raw.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("m=") {
+            if let Some((Some(mid), active, can_send)) = cur.take()
+                && active
+                && can_send
+            {
+                out.push(mid);
+            }
+            let mut fields = rest.split_whitespace();
+            let kind = fields.next().unwrap_or("");
+            let port = fields.next().unwrap_or("");
+            cur = (kind == "video").then_some((None, port != "0" && !port.is_empty(), true));
+        } else if let Some((mid, _active, can_send)) = cur.as_mut() {
+            if let Some(v) = line.strip_prefix("a=mid:") {
+                *mid = Some(v.trim().to_string());
+            } else if line == "a=inactive" || line == "a=sendonly" {
+                *can_send = false;
+            } else if line == "a=recvonly" || line == "a=sendrecv" {
+                *can_send = true;
+            }
+        }
+    }
+    if let Some((Some(mid), active, can_send)) = cur.take()
+        && active
+        && can_send
+    {
+        out.push(mid);
+    }
+    out
+}
+
+/// Whether the negotiated answer leaves this host able to send on the
+/// video MID: not rejected (port 0) and direction `sendonly`/`sendrecv`
+/// (never `inactive`/`recvonly`). Used to gate `has_webcam_mid` so an
+/// inactive offered section never consumes webcam budget.
+pub(crate) fn negotiated_video_can_send(answer: &str, mid: &str) -> bool {
+    let sdp = extract_sdp(answer);
+    let mut cur: Option<(String, bool, bool)> = None;
+    let mut result = false;
+    for raw in sdp.lines() {
+        let line = raw.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("m=") {
+            if let Some((m, active, can_send)) = cur.take()
+                && m == mid
+            {
+                result = active && can_send;
+            }
+            let mut fields = rest.split_whitespace();
+            let kind = fields.next().unwrap_or("");
+            let port = fields.next().unwrap_or("");
+            cur =
+                (kind == "video").then_some((String::new(), port != "0" && !port.is_empty(), true));
+        } else if let Some((m, _active, can_send)) = cur.as_mut() {
+            if let Some(v) = line.strip_prefix("a=mid:") {
+                *m = v.trim().to_string();
+            } else if line == "a=sendonly" || line == "a=sendrecv" {
+                *can_send = true;
+            } else if line == "a=recvonly" || line == "a=inactive" {
+                *can_send = false;
+            }
+        }
+    }
+    if let Some((m, active, can_send)) = cur.take()
+        && m == mid
+    {
+        result = active && can_send;
+    }
+    result
 }
 
 /// Assign offered video MIDs to the tracks this sender actually
@@ -5031,6 +5370,22 @@ pub(crate) fn assign_offered_tracks(
         .collect()
 }
 
+/// MID assignment used to wire `run_peer` (not admission pricing). A
+/// screen-only sender keeping webcam OFF still owns the viewer's
+/// offered webcam section so a live `set_webcam_enabled(true)` can
+/// start feeding that already-negotiated MID without renegotiation.
+fn assign_offered_track_mids(
+    has_screen: bool,
+    has_webcam: bool,
+    offered: &[(String, Option<Track>)],
+) -> Vec<(Track, String)> {
+    if has_screen && !has_webcam {
+        assign_offered_tracks(true, true, offered)
+    } else {
+        assign_offered_tracks(has_screen, has_webcam, offered)
+    }
+}
+
 pub(crate) fn choose_tracks(
     upload: u32,
     used_kbps: u64,
@@ -5052,6 +5407,12 @@ pub(crate) fn choose_tracks(
             .flatten()
             .min()
     }
+    // A track whose effective rates are empty is disabled right now
+    // (e.g. webcam turned off between assignment and admission lock):
+    // price it as absent so its empty candidate list never refuses a
+    // screen that fits on its own.
+    let screen = screen.filter(|(eff, _)| !eff.is_empty());
+    let webcam = webcam.filter(|(eff, _)| !eff.is_empty());
     if screen.is_none() && webcam.is_none() {
         return None;
     }
@@ -7347,6 +7708,22 @@ mod tests {
         assert_eq!(
             choose_tracks(0, 999_999, both, cam),
             Some((Some(Layer::Low), Some(Layer::Low)))
+        );
+    }
+
+    #[test]
+    fn choose_tracks_admits_screen_when_webcam_disabled_between_reads() {
+        let screen = Some((both_rates(), both_rates()));
+        let disabled = Some((LayerRates::default(), LayerRates::default()));
+        assert_eq!(
+            choose_tracks(4_000, 0, screen, disabled),
+            Some((Some(Layer::Low), None)),
+            "orçamento 2_800 comporta a tela baixa (2_500), mas não tela+webcam (3_100)"
+        );
+        assert_eq!(
+            choose_tracks(0, 0, screen, disabled),
+            Some((Some(Layer::Low), None)),
+            "upload desconhecido não pode recusar a tela por webcam já desligada"
         );
     }
 
@@ -9782,6 +10159,7 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
             layer_sel: Arc::new(Mutex::new(sel)),
             webcam_sel: Arc::new(Mutex::new(LayerSelector::new(LayerRates::default()))),
+            has_webcam_mid: true,
             queued_webcam: Arc::new(AtomicUsize::new(0)),
             needs_kf_webcam: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
@@ -9809,6 +10187,7 @@ mod tests {
                 closed: Arc::new(AtomicBool::new(false)),
                 layer_sel: Arc::new(Mutex::new(sel)),
                 webcam_sel: Arc::new(Mutex::new(LayerSelector::new(LayerRates::default()))),
+                has_webcam_mid: true,
                 queued_webcam: Arc::new(AtomicUsize::new(0)),
                 needs_kf_webcam: Arc::new(AtomicBool::new(false)),
                 started: Instant::now(),
@@ -10262,6 +10641,7 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
             layer_sel: Arc::new(Mutex::new(LayerSelector::new(both_rates()))),
             webcam_sel: Arc::new(Mutex::new(LayerSelector::new(LayerRates::default()))),
+            has_webcam_mid: true,
             queued_webcam: Arc::new(AtomicUsize::new(0)),
             needs_kf_webcam: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
@@ -14627,6 +15007,22 @@ mod tests {
 
     impl MediaAddedLoopback {
         fn new(video_sections: usize, legacy_empty_assignment: bool, with_channel: bool) -> Self {
+            Self::new_with_tracks(
+                video_sections,
+                legacy_empty_assignment,
+                with_channel,
+                true,
+                true,
+            )
+        }
+
+        fn new_with_tracks(
+            video_sections: usize,
+            legacy_empty_assignment: bool,
+            with_channel: bool,
+            tx_screen: bool,
+            tx_webcam: bool,
+        ) -> Self {
             let host_sock = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).unwrap());
             let viewer_sock = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).unwrap());
             viewer_sock.set_nonblocking(true).unwrap();
@@ -14653,7 +15049,8 @@ mod tests {
             // oferta real (parse + atribuição de produção), salvo no
             // cenário legado, onde o mapa chega vazio a `run_peer`.
             let offer_json = serde_json::to_string(&offer).unwrap();
-            let assignment = assign_offered_tracks(true, true, &parse_offered_video(&offer_json));
+            let assignment =
+                assign_offered_track_mids(tx_screen, tx_webcam, &parse_offered_video(&offer_json));
             let track_mids: Vec<(Track, Mid)> = if legacy_empty_assignment {
                 Vec::new()
             } else {
@@ -14675,13 +15072,18 @@ mod tests {
 
             let hub = Hub::new(9_000, 0, 5, Arc::new(|| {}));
             hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
-            hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
-            hub.set_sender_tracks(true, true);
+            if tx_webcam {
+                hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+            } else {
+                hub.set_webcam_available_layers(&[]);
+            }
+            hub.set_sender_tracks(tx_screen, tx_webcam);
             let layer_sel = Arc::new(Mutex::new(LayerSelector::new_on(both_rates(), Layer::High)));
-            let webcam_sel = Arc::new(Mutex::new(LayerSelector::new_on(
-                webcam_rates(),
-                Layer::High,
-            )));
+            let webcam_sel = Arc::new(Mutex::new(if tx_webcam {
+                LayerSelector::new_on(webcam_rates(), Layer::High)
+            } else {
+                LayerSelector::new(LayerRates::default())
+            }));
             let (tx, rx) = channel::<Msg>();
             let tx_readers = tx.clone();
             let queued_video = Arc::new(AtomicUsize::new(0));
@@ -14693,10 +15095,11 @@ mod tests {
                 id: 42,
                 name: "loopback".into(),
                 layer: Some(Layer::High.name().into()),
-                webcam_layer: Some(Layer::High.name().into()),
+                webcam_layer: tx_webcam.then(|| Layer::High.name().into()),
                 ..Default::default()
             }));
             let started = Instant::now();
+            let has_webcam_mid = track_mids.iter().any(|(t, _)| *t == Track::Webcam);
             hub.peers.lock().unwrap().push(Peer {
                 tx,
                 info: info.clone(),
@@ -14705,6 +15108,7 @@ mod tests {
                 closed: closed.clone(),
                 layer_sel: layer_sel.clone(),
                 webcam_sel: webcam_sel.clone(),
+                has_webcam_mid,
                 queued_webcam: queued_webcam.clone(),
                 needs_kf_webcam: needs_kf_webcam.clone(),
                 started,
@@ -14772,6 +15176,7 @@ mod tests {
             self.received.iter().map(|(m, _)| *m).collect()
         }
 
+        #[allow(dead_code)]
         fn send_au(&mut self, track: Track) {
             self.send_au_layer(track, Layer::High);
         }
@@ -14822,11 +15227,20 @@ mod tests {
         /// ~30 fps) bombeando o viewer até a mídia chegar no MID
         /// esperado da faixa ou o prazo estourar.
         fn wait_for_au(&mut self, track: Track) -> bool {
+            self.wait_for_au_layer_timeout(track, Layer::High, Duration::from_secs(15))
+        }
+
+        fn wait_for_au_layer_timeout(
+            &mut self,
+            track: Track,
+            layer: Layer,
+            timeout: Duration,
+        ) -> bool {
             let target = match track {
                 Track::Screen => self.screen_mid,
                 Track::Webcam => self.webcam_mid.expect("seção de webcam negociada"),
             };
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + timeout;
             let mut last_send: Option<Instant> = None;
             loop {
                 self.pump_viewer();
@@ -14838,7 +15252,7 @@ mod tests {
                 }
                 let due = last_send.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
                 if self.viewer_connected && due {
-                    self.send_au(track);
+                    self.send_au_layer(track, layer);
                     last_send = Some(Instant::now());
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -14966,6 +15380,366 @@ mod tests {
             legacy.viewer_connected
         );
         legacy.close();
+    }
+
+    #[test]
+    fn webcam_off_then_live_enable_reaches_connected_viewer() {
+        let mut live = MediaAddedLoopback::new_with_tracks(2, false, false, true, false);
+        assert!(
+            live.wait_for_au(Track::Screen),
+            "tela precisava fluir antes do toggle (recebidos: {:?})",
+            live.received_mids()
+        );
+        let webcam_mid = live.webcam_mid.expect("viewer ofereceu duas seções");
+        assert!(
+            !live.received_on(webcam_mid),
+            "webcam desligada não pode receber mídia (recebidos: {:?})",
+            live.received_mids()
+        );
+        assert_eq!(
+            live.hub.sender_tracks(),
+            (true, false),
+            "pré-condição: webcam desligada na admissão"
+        );
+
+        // Mesma sequência de `Session::set_webcam_enabled(true)`:
+        // taxas/camadas efetivas primeiro, depois o flag de faixa ativa.
+        live.hub
+            .set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+        live.hub.set_sender_tracks(true, true);
+        assert!(
+            live.wait_for_au_layer_timeout(Track::Webcam, Layer::Low, Duration::from_secs(3)),
+            "viewer conectado com webcam OFF não recebeu a faixa ligada ao vivo (recebidos: {:?})",
+            live.received_mids()
+        );
+        live.close();
+    }
+
+    #[test]
+    fn webcam_disable_clears_accounting_and_frees_admission_budget() {
+        let hub = Hub::new(9_000, 7_300, 5, Arc::new(|| {}));
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+        let budget = upload_budget_kbps(7_300).min(u64::from(u32::MAX)) as u32;
+        let (_, used_before) = hub.budget_snapshot();
+        assert_eq!(used_before, 2_500 + 600, "tela baixa + webcam baixa");
+        assert!(
+            budget.saturating_sub(used_before) < 2_500,
+            "antes de desligar não sobra orçamento para uma nova tela baixa"
+        );
+
+        hub.set_webcam_available_layers(&[]);
+        assert_eq!(
+            hub.budget_snapshot(),
+            (budget, 2_500),
+            "desligar webcam precisa zerar a contabilização dela"
+        );
+        assert!(
+            budget.saturating_sub(2_500) >= 2_500,
+            "depois de desligar, o orçamento liberado admite nova tela baixa"
+        );
+        let peers = hub.peers.lock().unwrap();
+        let p = &peers[0];
+        assert_eq!(p.webcam_sel.lock().unwrap().accounted_kbps(), 0);
+        assert_eq!(p.info.lock().unwrap().webcam_layer, None);
+    }
+
+    #[test]
+    fn webcam_activation_accounts_only_negotiated_mids_within_upload_budget() {
+        let hub = Hub::new(9_000, 7_300, 5, Arc::new(|| {})); // orçamento 5_110
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let _ = fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        {
+            let mut peers = hub.peers.lock().unwrap();
+            assert!(peers[0].has_webcam_mid, "peer 1 negociou MID de webcam");
+            peers[1].has_webcam_mid = false;
+        }
+        assert_eq!(accounted(&hub), 5_000, "duas telas baixas de 2_500");
+
+        // 5_000 + 600 > 5_110: nem o peer com MID de webcam pode
+        // ativar; o peer só-tela jamais entra na conta da webcam.
+        hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+        assert_eq!(
+            hub.budget_snapshot(),
+            (5_110, 5_000),
+            "ativação da webcam não pode estourar o orçamento nem contar peer só-tela"
+        );
+        {
+            let peers = hub.peers.lock().unwrap();
+            assert_eq!(peers[0].webcam_sel.lock().unwrap().accounted_kbps(), 0);
+            assert_eq!(peers[1].webcam_sel.lock().unwrap().accounted_kbps(), 0);
+        }
+
+        // Com saldo exato (orçamento 5_600), só o peer que negociou
+        // o MID recebe a taxa baixa de 600; o só-tela segue zerado.
+        *hub.upload_kbps.lock().unwrap() = 8_000;
+        hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+        assert_eq!(hub.budget_snapshot(), (5_600, 5_600));
+        {
+            let peers = hub.peers.lock().unwrap();
+            let cam = peers[0].webcam_sel.lock().unwrap();
+            assert_eq!(cam.effective(), Layer::Low);
+            assert_eq!(cam.accounted_kbps(), 600);
+            assert_eq!(peers[1].webcam_sel.lock().unwrap().accounted_kbps(), 0);
+        }
+    }
+
+    #[test]
+    fn inactive_webcam_offer_section_does_not_consume_webcam_budget() {
+        let hub = Hub::new(9_000, 9_000, 5, Arc::new(|| {})); // orçamento 6_300
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+        hub.set_sender_tracks(true, true);
+        let mut viewer = crate::viewer::viewer_rtc_config().build(Instant::now());
+        let mut vapi = viewer.sdp_api();
+        vapi.add_media(
+            MediaKind::Video,
+            Direction::RecvOnly,
+            Some("-".into()),
+            Some("tela-track".into()),
+            None,
+        );
+        vapi.add_media(
+            MediaKind::Video,
+            Direction::Inactive,
+            Some("-".into()),
+            Some("webcam-track".into()),
+            None,
+        );
+        let (offer, _pending) = vapi.apply().expect("viewer offer");
+        let offer_json = serde_json::to_string(&offer).unwrap();
+        assert!(
+            offer_json.contains("inactive"),
+            "pré-condição: seção de webcam inativa na oferta: {offer_json}"
+        );
+        let result = hub.accept_offer(&offer_json, "Viewer", OfferRoute::LanHttp);
+        let snapshot = hub.budget_snapshot();
+        let (has_webcam_mid, webcam_accounted) = {
+            let peers = hub.peers.lock().unwrap();
+            match peers.first() {
+                Some(p) => (
+                    p.has_webcam_mid,
+                    p.webcam_sel.lock().unwrap().accounted_kbps(),
+                ),
+                None => (false, 0),
+            }
+        };
+        hub.close_all();
+        result.expect("seção inativa não pode recusar a admissão da tela");
+        assert_eq!(
+            snapshot,
+            (6_300, 2_500),
+            "somente a tela baixa deve consumir orçamento; webcam inativa fica de fora"
+        );
+        assert!(
+            !has_webcam_mid,
+            "seção inativa não é MID de webcam negociável"
+        );
+        assert_eq!(webcam_accounted, 0);
+    }
+
+    #[test]
+    fn webcam_skipped_peer_is_reconsidered_when_another_peer_leaves() {
+        let hub = Hub::new(9_000, 7_300, 5, Arc::new(|| {})); // orçamento 5_110
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let _ = fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+        assert_eq!(
+            accounted(&hub),
+            5_000,
+            "duas telas baixas ocupam o orçamento"
+        );
+        {
+            let peers = hub.peers.lock().unwrap();
+            assert_eq!(peers[0].webcam_sel.lock().unwrap().accounted_kbps(), 0);
+        }
+        hub.kick(2);
+        assert_eq!(
+            accounted(&hub),
+            3_100,
+            "ao sair o segundo viewer, a webcam baixa (600) do primeiro precisa caber"
+        );
+        {
+            let peers = hub.peers.lock().unwrap();
+            assert_eq!(peers.len(), 1);
+            let cam = peers[0].webcam_sel.lock().unwrap();
+            assert_eq!(cam.effective(), Layer::Low);
+            assert_eq!(cam.accounted_kbps(), 600);
+        }
+    }
+
+    #[test]
+    fn admission_reconciles_webcam_for_negotiated_mid_enabled_during_negotiation() {
+        let hub = Hub::new(9_000, 7_300, 5, Arc::new(|| {})); // orçamento 5_110
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        hub.initial_admitted(2, Layer::Low);
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 2,
+            layer: Layer::Low,
+            kbps: 2_500,
+            webcam: None,
+            has_screen: true,
+        });
+        assert_eq!(accounted(&hub), 2_500, "oferta reservou só a tela");
+
+        // Durante o STUN/SDP a câmera liga, na ordem de Session:
+        // taxas/camadas efetivas primeiro, depois o flag de faixa ativa.
+        hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+        hub.set_sender_tracks(true, true);
+        assert_eq!(
+            hub.reservations.lock().unwrap()[0].webcam,
+            None,
+            "a reserva antiga só-tela não é reprecificada retroativamente"
+        );
+
+        let (mut peer, _rx, _info) = bare_peer(2, selector_on(Layer::Low, both_rates()));
+        peer.has_webcam_mid = true;
+        let (retarget, kbps) = hub
+            .insert_peer_reserved(peer, 2)
+            .expect("admissão reconcilia a webcam já ativa para o MID negociado");
+        assert_eq!(retarget, None);
+        assert_eq!(kbps, 2_500);
+        assert_eq!(
+            hub.budget_snapshot(),
+            (5_110, 5_000),
+            "tela baixa 2_500 + webcam alta 2_500 escolhidas por choose_tracks dentro do orçamento"
+        );
+        {
+            let peers = hub.peers.lock().unwrap();
+            let p = &peers[0];
+            let cam = p.webcam_sel.lock().unwrap();
+            assert_eq!(cam.effective(), Layer::High);
+            assert_eq!(cam.accounted_kbps(), 2_500);
+            assert_eq!(p.info.lock().unwrap().webcam_layer.as_deref(), Some("alta"));
+        }
+    }
+
+    /// R4: quando o AU decodificável da baixa confirma o downgrade de
+    /// uma tela na alta via `send_video` (`commit_admit`), o orçamento
+    /// liberado precisa reavaliar na hora a webcam que ficara de fora
+    /// -- sem remover peer nem mexer nas taxas.
+    #[test]
+    fn screen_downgrade_commit_reconsiders_webcam_budget() {
+        let hub = Hub::new(9_000, 16_572, 5, Arc::new(|| {})); // orçamento 11_600
+        let webcam_kfs = Arc::new(Mutex::new(Vec::new()));
+        {
+            let seen = webcam_kfs.clone();
+            hub.set_on_keyframe_webcam_layer(Arc::new(move |layer: Layer| {
+                seen.lock().unwrap().push(layer)
+            }));
+        }
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let (_rx_hi, _q_hi, _kf_hi, _info_hi) =
+            fake_peer(&hub, 1, selector_on(Layer::High, both_rates()), true, None);
+        let (_rx_lo, _q_lo, _kf_lo, _info_lo) =
+            fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+        assert_eq!(
+            hub.budget_snapshot(),
+            (11_600, 11_500),
+            "duas telas ocupam 9_000 + 2_500 e a webcam de 600 fica de fora"
+        );
+        {
+            let peers = hub.peers.lock().unwrap();
+            for (idx, p) in peers.iter().enumerate() {
+                assert_eq!(
+                    p.webcam_sel.lock().unwrap().accounted_kbps(),
+                    0,
+                    "webcam do peer {} ainda fora do orçamento",
+                    idx + 1
+                );
+            }
+        }
+        // A tela da alta inicia o downgrade para a baixa; o AU
+        // decodificável da baixa confirma a troca no commit_admit.
+        let sel_hi = hub.peers.lock().unwrap()[0].layer_sel.clone();
+        assert_eq!(
+            sel_hi.lock().unwrap().set_decode_pressure(true, 0),
+            Some(Layer::Low)
+        );
+        hub.send_video_layer(au_bytes(1, true), 100, true, Layer::Low, 0);
+        assert_eq!(
+            hub.budget_snapshot(),
+            (11_600, 6_200),
+            "telas caem para 2_500 + 2_500 e as webcams de 600 entram sem remover peer"
+        );
+        {
+            let peers = hub.peers.lock().unwrap();
+            for (idx, p) in peers.iter().enumerate() {
+                let cam = p.webcam_sel.lock().unwrap();
+                assert_eq!(cam.effective(), Layer::Low, "webcam do peer {}", idx + 1);
+                assert_eq!(cam.accounted_kbps(), 600, "webcam do peer {}", idx + 1);
+            }
+        }
+        assert_eq!(
+            *webcam_kfs.lock().unwrap(),
+            vec![Layer::Low],
+            "IDR da webcam reavaliada pedido ao encoder"
+        );
+    }
+
+    /// R4: uma admissão recusada por orçamento depois de já remover a
+    /// reserva deixa o saldo livre; a webcam que estava de fora nos
+    /// peers existentes precisa ser reavaliada imediatamente, no
+    /// próprio caminho de recusa.
+    #[test]
+    fn refused_insertion_after_reservation_removal_reconsiders_webcam_budget() {
+        let hub = Hub::new(9_000, 11_000, 5, Arc::new(|| {})); // orçamento 7_700
+        let webcam_kfs = Arc::new(Mutex::new(Vec::new()));
+        {
+            let seen = webcam_kfs.clone();
+            hub.set_on_keyframe_webcam_layer(Arc::new(move |layer: Layer| {
+                seen.lock().unwrap().push(layer)
+            }));
+        }
+        hub.set_available_layers(&[(Layer::High, 9_000), (Layer::Low, 2_500)]);
+        let _ = fake_peer(&hub, 1, selector_on(Layer::Low, both_rates()), true, None);
+        let _ = fake_peer(&hub, 2, selector_on(Layer::Low, both_rates()), true, None);
+        hub.reservations.lock().unwrap().push(Reservation {
+            id: 3,
+            layer: Layer::Low,
+            kbps: 2_500,
+            webcam: None,
+            has_screen: true,
+        });
+        hub.set_webcam_available_layers(&[(Layer::High, 2_500), (Layer::Low, 600)]);
+        assert_eq!(
+            hub.budget_snapshot(),
+            (7_700, 7_500),
+            "duas telas (5_000) + reserva (2_500) não deixam caber a webcam de 600"
+        );
+        // O upload medido cai durante o STUN/SDP: orçamento 6_300.
+        *hub.upload_kbps.lock().unwrap() = 9_000;
+        let (mut peer, _rx, _info) = bare_peer(3, selector_on(Layer::Low, both_rates()));
+        peer.has_webcam_mid = false;
+        let err = hub.insert_peer_reserved(peer, 3).unwrap_err();
+        assert!(err.contains("não comporta"), "{err}");
+        assert_eq!(hub.peers().len(), 2, "terceira tela recusada não registra");
+        assert!(
+            hub.reservations.lock().unwrap().is_empty(),
+            "reserva removida na recusa"
+        );
+        assert_eq!(
+            hub.budget_snapshot(),
+            (6_300, 6_200),
+            "após remover a reserva sobram 1_300; as webcams de 600 dos peers entram"
+        );
+        {
+            let peers = hub.peers.lock().unwrap();
+            for (idx, p) in peers.iter().enumerate() {
+                let cam = p.webcam_sel.lock().unwrap();
+                assert_eq!(cam.effective(), Layer::Low, "webcam do peer {}", idx + 1);
+                assert_eq!(cam.accounted_kbps(), 600, "webcam do peer {}", idx + 1);
+            }
+        }
+        assert_eq!(
+            *webcam_kfs.lock().unwrap(),
+            vec![Layer::Low],
+            "IDR da webcam reavaliada pedido ao encoder"
+        );
     }
 
     /// R4: a evidência de orçamento atravessa SCTP real de loopback

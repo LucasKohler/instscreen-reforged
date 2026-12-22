@@ -8,7 +8,11 @@ use std::sync::Arc;
 /// Shared shape tokens from `docs/plano-implementacao-ui.md` §2.
 pub(super) const CORNER_RADIUS: u8 = 4;
 pub(super) const BORDER_WIDTH: f32 = 1.0;
-pub(super) const CHAMFER_CUT: f32 = 12.0;
+pub(super) const CHAMFER_SM: f32 = 8.0;
+pub(super) const CHAMFER_MD: f32 = 12.0;
+pub(super) const CHAMFER_LG: f32 = 16.0;
+pub(super) const CHAMFER_CUT: f32 = CHAMFER_MD;
+pub(super) const GRID_STEP: f32 = 32.0;
 
 /// Every color the UI draws with. `CLASSIC` is the "Neon Arena" look.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,6 +22,7 @@ pub(super) struct Palette {
     pub(super) surface: Color32,
     pub(super) surface_2: Color32,
     pub(super) surface_3: Color32,
+    pub(super) surface_hover: Color32,
     /// Text fields and the unselected segments: a step darker than the panels.
     pub(super) input: Color32,
     /// The empty "monitor" frames (preview, watch).
@@ -49,13 +54,14 @@ pub(super) const CLASSIC: Palette = Palette {
     bg: Color32::from_rgb(0x0A, 0x0A, 0x10),
     surface: Color32::from_rgb(0x12, 0x12, 0x1C),
     surface_2: Color32::from_rgb(0x1A, 0x1A, 0x28),
-    surface_3: Color32::from_rgb(0x25, 0x25, 0x2E),
+    surface_3: Color32::from_rgb(0x22, 0x22, 0x34),
+    surface_hover: Color32::from_rgb(0x22, 0x22, 0x34),
     input: Color32::from_rgb(0x0E, 0x0E, 0x14),
     screen_bg: Color32::from_rgb(0x06, 0x06, 0x0B),
     border: Color32::from_rgb(0x2A, 0x2A, 0x3D),
     text: Color32::from_rgb(0xF2, 0xF2, 0xF7),
     muted: Color32::from_rgb(0x8A, 0x8A, 0xA3),
-    dim: Color32::from_rgb(0x5A, 0x5A, 0x72),
+    dim: Color32::from_rgb(0x5E, 0x5E, 0x74),
     primary: Color32::from_rgb(0xC6, 0xFF, 0x1A),
     primary_hi: Color32::from_rgb(0xD9, 0xFF, 0x5C),
     selection: Color32::from_rgb(0x36, 0x46, 0x0F),
@@ -87,7 +93,7 @@ mod live {
     use eframe::egui::Color32;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
-    const N: usize = 27;
+    const N: usize = 28;
 
     const fn pack(c: Color32) -> u32 {
         ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | c.b() as u32
@@ -122,6 +128,7 @@ mod live {
             pack(p.avatars[3]),
             pack(p.avatars[4]),
             pack(p.avatars[5]),
+            pack(p.surface_hover),
         ]
     }
 
@@ -132,7 +139,7 @@ mod live {
     }
 
     static WORDS: [AtomicU32; N] =
-        atoms!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26);
+        atoms!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27);
     static DARK: AtomicBool = AtomicBool::new(true);
 
     #[inline]
@@ -167,6 +174,7 @@ accessors! {
     bg = bg @ 0;
     surface = surface @ 1;
     surface_2 = surface_2 @ 2;
+    surface_hover = surface_hover @ 27;
     border = border @ 6;
     text = text @ 7;
     muted_fg = muted @ 8;
@@ -189,6 +197,7 @@ accessors! {
     tx = text @ 7;
     mut_ = muted @ 8;
     dim = dim @ 9;
+    subtle = dim @ 9;
     acc = primary @ 10;
     acc_hi = primary_hi @ 11;
     ink = ink @ 13;
@@ -198,6 +207,16 @@ accessors! {
     live_tx = danger_tx @ 17;
     ok = ok @ 18;
     warn = warn @ 19;
+}
+
+/// Glassmorphic HUD surface: rgba(10, 10, 16, 0.82).
+pub(super) fn glass_hud_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x0A, 0x0A, 0x10, 209)
+}
+
+/// Glassmorphic drawer surface: rgba(14, 14, 22, 0.92).
+pub(super) fn glass_drawer_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x16, 235)
 }
 
 /// The six avatar fill colors.
@@ -401,62 +420,73 @@ pub(super) fn trim_working_set() {
 #[cfg(target_os = "linux")]
 pub(super) fn trim_working_set() {}
 
-/// 32x32 monitor glyph, tinted for the tray and window icon.
-fn icon_rgba(color: [u8; 3], dot: bool) -> Vec<u8> {
-    let mut px = vec![0u8; 32 * 32 * 4];
-    let mut put = |x: i32, y: i32, c: [u8; 3]| {
-        if (0..32).contains(&x) && (0..32).contains(&y) {
-            let i = ((y * 32 + x) * 4) as usize;
-            px[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
-        }
-    };
-    for x in 3..29 {
-        for t in 0..3 {
-            put(x, 5 + t, color);
-            put(x, 20 + t, color);
-        }
-    }
-    for y in 5..23 {
-        for t in 0..3 {
-            put(3 + t, y, color);
-            put(26 + t, y, color);
-        }
-    }
-    for y in 23..27 {
-        put(15, y, color);
-        put(16, y, color);
-    }
-    for x in 10..22 {
-        put(x, 27, color);
-        put(x, 28, color);
-    }
-    if dot {
-        for y in 0..32 {
-            for x in 0..32 {
-                let (dx, dy) = (x - 16, y - 13);
-                if dx * dx + dy * dy <= 16 {
-                    put(x, y, [0xFF, 0x4B, 0x3E]);
+/// Cores oficiais do ícone Neon Arena (#0A0A10 chanfrado + marca #C6FF1A).
+const ICON_DARK: [u8; 3] = [0x0A, 0x0A, 0x10];
+const ICON_LIME: [u8; 3] = [0xC6, 0xFF, 0x1A];
+const ICON_MAGENTA: [u8; 3] = [0xFF, 0x2E, 0x88];
+
+/// Fundo chanfrado em coordenadas 64x64 (corte 45° no canto superior esquerdo e inferior direito).
+fn in_icon_bg(x: f32, y: f32) -> bool {
+    (0.0..64.0).contains(&x) && (0.0..64.0).contains(&y) && x + y >= 12.0 && x + y <= 116.0
+}
+
+/// Marca "I" angular lime em coordenadas 64x64.
+fn in_icon_mark(x: f32, y: f32) -> bool {
+    ((17.0..47.0).contains(&x) && ((13.0..22.0).contains(&y) || (43.0..52.0).contains(&y)))
+        || ((28.0..36.0).contains(&x) && (22.0..43.0).contains(&y))
+}
+
+/// Rasteriza o ícone oficial com supersampling 4x4, aplicando a cor de marca pedida.
+fn icon_rgba(size: u32, mark: [u8; 3]) -> Vec<u8> {
+    const SS: u32 = 4;
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    let scale = 64.0 / size as f32;
+    for y in 0..size {
+        for x in 0..size {
+            let mut bg = 0u32;
+            let mut mk = 0u32;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let fx = (x as f32 + (sx as f32 + 0.5) / SS as f32) * scale;
+                    let fy = (y as f32 + (sy as f32 + 0.5) / SS as f32) * scale;
+                    if in_icon_mark(fx, fy) {
+                        mk += 1;
+                    } else if in_icon_bg(fx, fy) {
+                        bg += 1;
+                    }
                 }
             }
+            let covered = bg + mk;
+            let i = ((y * size + x) * 4) as usize;
+            if covered > 0 {
+                let inv = 1.0 / covered as f32;
+                let mix = |c: usize| -> u8 {
+                    ((ICON_DARK[c] as f32 * bg as f32 + mark[c] as f32 * mk as f32) * inv).round()
+                        as u8
+                };
+                px[i] = mix(0);
+                px[i + 1] = mix(1);
+                px[i + 2] = mix(2);
+            }
+            px[i + 3] = (covered as f32 * 255.0 / (SS * SS) as f32).round() as u8;
         }
     }
     px
 }
 
+fn tray_icon_rgba(live: bool) -> Vec<u8> {
+    icon_rgba(32, if live { ICON_MAGENTA } else { ICON_LIME })
+}
+
 pub(super) fn tray_icon(live: bool) -> tray_icon::Icon {
-    let c = if live {
-        [0xFF, 0x2E, 0x88]
-    } else {
-        [0x8A, 0x8A, 0xA3]
-    };
-    tray_icon::Icon::from_rgba(icon_rgba(c, live), 32, 32).expect("icon")
+    tray_icon::Icon::from_rgba(tray_icon_rgba(live), 32, 32).expect("icon")
 }
 
 pub fn window_icon() -> egui::IconData {
     egui::IconData {
-        rgba: icon_rgba([0xC6, 0xFF, 0x1A], false),
-        width: 32,
-        height: 32,
+        rgba: icon_rgba(64, ICON_LIME),
+        width: 64,
+        height: 64,
     }
 }
 
@@ -728,4 +758,120 @@ pub(super) fn style(ctx: &egui::Context) {
         ]
         .into();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pixels_contain_opaque(rgba: &[u8], rgb: [u8; 3]) -> bool {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] == 255 && p[0] == rgb[0] && p[1] == rgb[1] && p[2] == rgb[2])
+    }
+
+    #[test]
+    fn icon_ico_tem_cabecalho_e_resolucoes_esperadas() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.ico");
+        let ico = std::fs::read(path).expect("assets/icon.ico deve existir");
+        assert!(ico.len() >= 6, "cabeçalho ICONDIR truncado");
+        assert_eq!(u16::from_le_bytes([ico[0], ico[1]]), 0);
+        assert_eq!(u16::from_le_bytes([ico[2], ico[3]]), 1);
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        assert_eq!(count, 5, "esperadas as 5 resoluções do ícone oficial");
+        assert!(ico.len() >= 6 + count * 16, "tabela ICONDIR truncada");
+
+        let mut dims = Vec::new();
+        for i in 0..count {
+            let base = 6 + i * 16;
+            let w = if ico[base] == 0 {
+                256
+            } else {
+                ico[base] as usize
+            };
+            let h = if ico[base + 1] == 0 {
+                256
+            } else {
+                ico[base + 1] as usize
+            };
+            assert_eq!(w, h, "entrada {i} não é quadrada");
+            assert_eq!(ico[base + 2], 0, "entrada {i} com paleta inesperada");
+            assert_eq!(ico[base + 3], 0, "entrada {i} com reservado não zero");
+            assert_eq!(
+                u16::from_le_bytes([ico[base + 4], ico[base + 5]]),
+                1,
+                "entrada {i} com planes inválido"
+            );
+            assert_eq!(
+                u16::from_le_bytes([ico[base + 6], ico[base + 7]]),
+                32,
+                "entrada {i} deve ser RGBA de 32 bits"
+            );
+            let size = u32::from_le_bytes(ico[base + 8..base + 12].try_into().unwrap()) as usize;
+            let offset = u32::from_le_bytes(ico[base + 12..base + 16].try_into().unwrap()) as usize;
+            assert!(size > 0, "entrada {i} vazia");
+            assert!(offset >= 6 + count * 16, "entrada {i} sobrepõe o cabeçalho");
+            assert!(offset + size <= ico.len(), "entrada {i} fora do arquivo");
+
+            let data = &ico[offset..offset + size];
+            let is_png = data.starts_with(&[0x89, b'P', b'N', b'G']);
+            if !is_png {
+                assert!(data.len() >= 40, "DIB da entrada {i} truncado");
+                assert_eq!(
+                    u32::from_le_bytes(data[0..4].try_into().unwrap()),
+                    40,
+                    "BITMAPINFOHEADER inválido na entrada {i}"
+                );
+                assert_eq!(
+                    i32::from_le_bytes(data[4..8].try_into().unwrap()) as usize,
+                    w,
+                    "largura do DIB diverge na entrada {i}"
+                );
+                assert_eq!(
+                    i32::from_le_bytes(data[8..12].try_into().unwrap()) as usize,
+                    h * 2,
+                    "altura do DIB deve incluir a máscara AND na entrada {i}"
+                );
+                assert_eq!(
+                    u16::from_le_bytes(data[14..16].try_into().unwrap()),
+                    32,
+                    "bit count do DIB diverge na entrada {i}"
+                );
+            }
+            dims.push(w);
+        }
+        dims.sort_unstable();
+        assert_eq!(dims, vec![16, 32, 48, 64, 256]);
+    }
+
+    #[test]
+    fn window_icon_tem_64x64_rgba_neon_arena_nao_vazio() {
+        let icon = window_icon();
+        assert_eq!((icon.width, icon.height), (64, 64));
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert!(icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        assert!(pixels_contain_opaque(&icon.rgba, [0x0A, 0x0A, 0x10]));
+        assert!(pixels_contain_opaque(&icon.rgba, [0xC6, 0xFF, 0x1A]));
+        assert_eq!(
+            icon.rgba[3], 0,
+            "canto superior esquerdo deve ser chanfrado"
+        );
+    }
+
+    #[test]
+    fn tray_icon_ao_vivo_usa_variante_magenta() {
+        let idle = tray_icon_rgba(false);
+        let live = tray_icon_rgba(true);
+        assert_eq!(idle.len(), 32 * 32 * 4);
+        assert_eq!(live.len(), 32 * 32 * 4);
+        assert!(pixels_contain_opaque(&idle, [0x0A, 0x0A, 0x10]));
+        assert!(pixels_contain_opaque(&idle, [0xC6, 0xFF, 0x1A]));
+        assert!(!pixels_contain_opaque(&idle, [0xFF, 0x2E, 0x88]));
+        assert!(pixels_contain_opaque(&live, [0x0A, 0x0A, 0x10]));
+        assert!(pixels_contain_opaque(&live, [0xFF, 0x2E, 0x88]));
+        assert!(!pixels_contain_opaque(&live, [0xC6, 0xFF, 0x1A]));
+        assert_ne!(idle, live);
+        assert_eq!(live[3], 0, "canto superior esquerdo deve ser chanfrado");
+    }
 }
