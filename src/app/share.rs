@@ -4084,7 +4084,7 @@ impl App {
             }
             self.webcam_live_tex = None;
             self.adding_share = false;
-            self.replacing_share = self.sessions.get(self.cur).map(|s| s.room.clone());
+            self.replacing_share = self.session_ids.get(self.cur).copied();
             self.escolher();
             ui.ctx().request_repaint();
         } else if do_add_screen {
