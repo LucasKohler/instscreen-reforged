@@ -6103,7 +6103,7 @@ mod tests {
             "Pode deixar aberto",
             "VERIFICANDO SALA AUTOMATICAMENTE",
             "ÚLTIMA VEZ AO VIVO: — · P2P DIRETO",
-            "STANDBY P2P · v1.0.0",
+            concat!("STANDBY P2P · v", env!("CARGO_PKG_VERSION")),
             "SAIR",
         ] {
             assert!(joined.contains(needle), "faltou {needle:?} em:\n{joined}");
@@ -6391,7 +6391,7 @@ mod tests {
             "TENTAR DE NOVO",
             "COMO RESOLVER",
             "DIAGNÓSTICO P2P · SEM SERVIDOR",
-            "v1.0.0",
+            APP_VERSION,
         ] {
             assert!(joined.contains(needle), "faltou {needle:?} em:\n{joined}");
         }
