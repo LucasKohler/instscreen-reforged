@@ -1289,6 +1289,10 @@ pub struct App {
     /// platform (the real portal exists only on Linux).
     #[cfg(test)]
     pub(super) test_portal_pending: bool,
+    /// Origem do pedido pendente do portal Linux: `true` quando pedido dentro
+    /// do seletor de fontes, `false` quando veio de fora (ex.: "Novo link").
+    /// Só um portal aberto no seletor é descartado ao sair dele.
+    pub(super) portal_do_seletor: bool,
     pub(super) cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     pub(super) adding_share: bool,
@@ -1900,6 +1904,7 @@ impl App {
             gpu: None,
             cfg,
             owner,
+            portal_do_seletor: false,
             sessions: vec![],
             session_sources: vec![],
             session_audios: vec![],
@@ -2037,6 +2042,7 @@ impl App {
             gpu: None,
             cfg: AppConfig::default(),
             owner: None,
+            portal_do_seletor: false,
             sessions: vec![],
             session_sources: vec![],
             session_audios: vec![],
@@ -2251,8 +2257,15 @@ impl App {
     }
 
     /// Discards an in-flight portal screen selection when the selector is
-    /// cancelled: a late portal answer must not open a new share afterwards.
+    /// cancelled: only a request created by the selector is dropped, so a
+    /// portal started outside it (e.g. "Novo link") survives entering and
+    /// leaving the selector; a late portal answer must not open a new share
+    /// afterwards only for the cancelled selection.
     fn descartar_selecao_portal_pendente(&mut self) {
+        if !self.portal_do_seletor {
+            return;
+        }
+        self.portal_do_seletor = false;
         #[cfg(target_os = "linux")]
         {
             self.pending_share = None;
@@ -2925,10 +2938,14 @@ impl App {
         #[cfg(target_os = "linux")]
         match &screen {
             Some(source) => {
+                let estava_pendente = self.pending_share.is_some();
+                let origem_seletor = self.no_seletor();
                 if let Some(intent) =
                     self.begin_portal_share(source, intent, webcam.clone(), audio_override.clone())
                 {
                     self.start_source_now_with_audio(screen, webcam, intent, audio_override);
+                } else if !estava_pendente && self.pending_share.is_some() {
+                    self.portal_do_seletor = origem_seletor;
                 }
             }
             None => self.start_source_now_with_audio(screen, webcam, intent, audio_override),
@@ -5518,6 +5535,7 @@ mod tests {
         app.adding_share = true;
         app.replacing_share = Some(42);
         app.troca_retry_pendente = Some(retry);
+        app.portal_do_seletor = true;
         app.test_portal_pending = true;
         assert!(app.share_pending(), "solicitação do portal em andamento");
 
@@ -5548,6 +5566,7 @@ mod tests {
         let mut app = super::App::test_fixture();
         app.nav = super::Intencao::Inicio;
         app.adding_share = true;
+        app.portal_do_seletor = true;
         app.test_portal_pending = true;
         assert!(app.share_pending(), "portal pendente antes de voltar");
 
@@ -5582,6 +5601,7 @@ mod tests {
                     join_link: None,
                     sala_fixa: false,
                 });
+                app.portal_do_seletor = true;
                 app.test_portal_pending = true;
                 assert!(
                     app.share_pending(),
@@ -5623,6 +5643,7 @@ mod tests {
             join_link: None,
             sala_fixa: false,
         });
+        app.portal_do_seletor = true;
         app.test_portal_pending = true;
         assert!(app.share_pending(), "portal pendente antes de abrir Config");
 
@@ -5657,6 +5678,7 @@ mod tests {
             app.nav = origem;
             app.adding_share = false;
             app.replacing_share = None;
+            app.portal_do_seletor = false;
             app.test_portal_pending = true;
             #[cfg(target_os = "linux")]
             {
@@ -5689,6 +5711,7 @@ mod tests {
                 aba.nav = origem;
                 aba.adding_share = false;
                 aba.replacing_share = None;
+                aba.portal_do_seletor = false;
                 aba.test_portal_pending = true;
                 #[cfg(target_os = "linux")]
                 {
@@ -5714,6 +5737,124 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn portal_de_fora_do_seletor_sobrevive_entrar_e_sair_do_seletor() {
+        use crate::session::Room;
+
+        for saida in ["voltar", "config", "assistir", "inicio"] {
+            let mut app = super::App::test_fixture();
+            // Pedido do portal iniciado fora do seletor (ex.: "Novo link"):
+            // não há contexto de seletor na criação do pedido pendente.
+            app.portal_do_seletor = false;
+            app.test_portal_pending = true;
+            #[cfg(target_os = "linux")]
+            {
+                app.pending_share = Some(answered_pending_share(
+                    0,
+                    crate::config::AudioChoice::Off,
+                    false,
+                ));
+            }
+            assert!(
+                app.share_pending(),
+                "portal pendente antes de entrar no seletor ({saida})"
+            );
+
+            app.escolher();
+            app.adding_share = true;
+            app.replacing_share = Some(42);
+            app.troca_retry_pendente = Some(super::RetryTrocaPropria {
+                alvo_id: 42,
+                indice: 0,
+                room: Room::generate(),
+                join_link: None,
+                sala_fixa: false,
+            });
+
+            match saida {
+                "voltar" => app.voltar(),
+                "config" => app.open_settings(super::SettingsTab::Profile),
+                "assistir" => app.ir_para_aba(super::Intencao::Assistir),
+                _ => app.ir_para_aba(super::Intencao::Inicio),
+            }
+
+            assert!(
+                !app.adding_share,
+                "sair do seletor limpa adding_share ({saida})"
+            );
+            assert!(
+                app.replacing_share.is_none(),
+                "sair do seletor limpa replacing_share ({saida})"
+            );
+            assert!(
+                app.troca_retry_pendente.is_none(),
+                "sair do seletor limpa troca_retry_pendente ({saida})"
+            );
+            assert!(
+                app.share_pending(),
+                "portal pedido fora do seletor sobrevive sair do seletor ({saida})"
+            );
+            #[cfg(target_os = "linux")]
+            assert!(
+                app.pending_share.is_some(),
+                "pending_share do portal pedido fora do seletor não é descartado ({saida})"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_portal_registra_origem_na_criacao_e_so_descarta_o_do_seletor() {
+        // Pedido iniciado dentro do seletor: sair descarta o portal pendente.
+        let mut no_seletor = super::App::test_fixture();
+        no_seletor.nav = super::Intencao::Escolher;
+        no_seletor.adding_share = true;
+        no_seletor.start_with_room_intent(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            super::RoomIntent::Resolve,
+        );
+        assert!(
+            no_seletor.pending_share.is_some(),
+            "clique dentro do seletor abre o portal"
+        );
+
+        no_seletor.voltar();
+
+        assert!(
+            no_seletor.pending_share.is_none(),
+            "sair do seletor descarta o portal aberto dentro dele"
+        );
+
+        // Pedido iniciado fora do seletor: entrar e sair não descarta.
+        let mut fora = super::App::test_fixture();
+        fora.nav = super::Intencao::Inicio;
+        fora.start_with_room_intent(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            super::RoomIntent::Resolve,
+        );
+        assert!(
+            fora.pending_share.is_some(),
+            "clique fora do seletor abre o portal"
+        );
+
+        fora.escolher();
+        // Clique duplicado dentro do seletor enquanto o portal de fora segue
+        // pendente não pode reclassificar a origem do pedido.
+        fora.start_with_room_intent(
+            Some(crate::capture::test_source::source(320, 180)),
+            None,
+            super::RoomIntent::Resolve,
+        );
+        fora.voltar();
+
+        assert!(
+            fora.pending_share.is_some(),
+            "entrar e sair do seletor não descarta o portal aberto fora dele"
+        );
     }
 
     #[test]
@@ -5796,6 +5937,7 @@ mod tests {
         };
         app.nav = super::Intencao::Escolher;
         app.replacing_share = Some(42);
+        app.portal_do_seletor = true;
         app.pending_share = Some(answered_pending_share(0, AudioChoice::Off, false));
         assert!(
             app.pending_share.is_some(),
