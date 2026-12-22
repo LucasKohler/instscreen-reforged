@@ -1266,6 +1266,10 @@ pub struct App {
     /// without provisioning a real capture pipeline (GPU/PipeWire).
     #[cfg(test)]
     pub(super) test_live_sessions: bool,
+    /// Test-only marker that simulates an open portal screen picker on every
+    /// platform (the real portal exists only on Linux).
+    #[cfg(test)]
+    pub(super) test_portal_pending: bool,
     pub(super) cur: usize,
     /// Transmitir tab: the source picker over a live share, to add one more screen.
     pub(super) adding_share: bool,
@@ -1585,6 +1589,8 @@ impl App {
             test_config_path: None,
             #[cfg(test)]
             test_live_sessions: false,
+            #[cfg(test)]
+            test_portal_pending: false,
             cur: 0,
             adding_share: false,
             pending_new_link: None,
@@ -1716,6 +1722,8 @@ impl App {
             test_config_path: None,
             #[cfg(test)]
             test_live_sessions: false,
+            #[cfg(test)]
+            test_portal_pending: false,
             cur: 0,
             adding_share: false,
             pending_new_link: None,
@@ -3629,6 +3637,15 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame_ui(ui);
+    }
+}
+
+impl App {
+    /// Draws one complete app frame (top bar, routed screen, overlays) without
+    /// needing an `eframe::Frame`; production `App::ui` delegates here so UI
+    /// routing is exercisable from tests.
+    pub(super) fn frame_ui(&mut self, ui: &mut egui::Ui) {
         // Only the previous route decides whether the top bar stays hidden in
         // fullscreen; clicking a tab in top_bar may change navigation.
         let anterior = self.tela();
@@ -3655,6 +3672,9 @@ impl eframe::App for App {
         // connecting/ended); 1 origin uses the player while Live or while
         // reconnecting over its last delivered frame.
         let tela = self.tela();
+        if tela != Tela::Escolher {
+            self.parar_preview_webcam();
+        }
         let in_player = tela == Tela::Assistindo;
         egui::CentralPanel::default()
             .frame(

@@ -957,14 +957,128 @@ fn hud_cards(ui: &mut egui::Ui, hud: &HudValores) {
     });
 }
 
+#[derive(Default)]
+struct LiveDockAcoes {
+    trocar: bool,
+    audio: bool,
+    webcam: bool,
+    parar: bool,
+}
+
+/// Bottom dock of Tela 03: TROCAR TELA, ÁUDIO, WEBCAM and PARAR TRANSMISSÃO.
+fn live_dock(
+    ui: &mut egui::Ui,
+    audio_on: bool,
+    cam_on: bool,
+    audio_disponivel: bool,
+) -> LiveDockAcoes {
+    let _ = audio_disponivel;
+    let mut acoes = LiveDockAcoes::default();
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        if ghost(ui, "\u{E7F4}  TROCAR TELA", 40.0).clicked() {
+            acoes.trocar = true;
+        }
+        let audio_visivel_on = audio_on && audio_disponivel;
+        let audio_label = if audio_visivel_on {
+            "ÁUDIO ON"
+        } else {
+            "ÁUDIO OFF"
+        };
+        let audio_resp = ui
+            .add_enabled(
+                audio_disponivel,
+                egui::Button::new(
+                    RichText::new(audio_label)
+                        .font(FontId::new(11.0, mono()))
+                        .color(if audio_visivel_on { accent() } else { muted_fg() }),
+                )
+                .fill(s2())
+                .stroke(Stroke::new(1.0, if audio_visivel_on { accent() } else { line() }))
+                .min_size(vec2(124.0, 40.0)),
+            )
+            .on_disabled_hover_text(
+                "Transmissão somente de webcam não transmite áudio. Ligue uma tela para usar o áudio.",
+            );
+        if audio_resp.clicked() {
+            acoes.audio = true;
+        }
+        let cam_label = if cam_on { "WEBCAM ON" } else { "WEBCAM OFF" };
+        let cam_resp = ui.add(
+            egui::Button::new(
+                RichText::new(cam_label)
+                    .font(FontId::new(11.0, mono()))
+                    .color(if cam_on { accent() } else { muted_fg() }),
+            )
+            .fill(s2())
+            .stroke(Stroke::new(1.0, if cam_on { accent() } else { line() }))
+            .min_size(vec2(140.0, 40.0)),
+        );
+        if cam_resp.clicked() {
+            acoes.webcam = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if danger(ui, "PARAR TRANSMISSÃO", 44.0).clicked() {
+                acoes.parar = true;
+            }
+        });
+    });
+    acoes
+}
+
+trait AlvoToggleWebcam {
+    fn webcam_ligada(&self) -> bool;
+    fn definir_fonte_webcam(&mut self, fonte: Source);
+    fn definir_webcam_ligada(&mut self, ligada: bool) -> anyhow::Result<()>;
+}
+
+impl AlvoToggleWebcam for crate::session::Session {
+    fn webcam_ligada(&self) -> bool {
+        self.webcam_enabled()
+    }
+
+    fn definir_fonte_webcam(&mut self, fonte: Source) {
+        self.set_webcam_source(Some(fonte));
+    }
+
+    fn definir_webcam_ligada(&mut self, ligada: bool) -> anyhow::Result<()> {
+        self.set_webcam_enabled(ligada)
+    }
+}
+
+/// Applies the live WEBCAM toggle to a session. Only a session without its own
+/// camera receives the global picker camera; an existing session camera stays
+/// untouched and is re-enabled by the same toggle.
+fn alternar_webcam_sessao<A: AlvoToggleWebcam>(
+    alvo: &mut A,
+    tem_fonte_propria: bool,
+    fonte_global: Option<Source>,
+) -> anyhow::Result<Option<Source>> {
+    let quer_ligar = !alvo.webcam_ligada();
+    let mut fonte_aplicada = None;
+    if quer_ligar
+        && !tem_fonte_propria
+        && let Some(fonte) = fonte_global
+    {
+        alvo.definir_fonte_webcam(fonte.clone());
+        fonte_aplicada = Some(fonte);
+    }
+    alvo.definir_webcam_ligada(quer_ligar)?;
+    Ok(fonte_aplicada)
+}
+
 impl App {
     /// True while the portal screen picker is open for a share (Linux only).
     pub(super) fn share_pending(&self) -> bool {
         #[cfg(target_os = "linux")]
-        {
-            self.pending_share.is_some()
+        if self.pending_share.is_some() {
+            return true;
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(test)]
+        {
+            self.test_portal_pending
+        }
+        #[cfg(not(test))]
         {
             false
         }
@@ -1109,6 +1223,10 @@ impl App {
     /// the old worker before starting another camera and surfacing failures
     /// without touching the selected screen/window.
     fn sincronizar_preview_webcam(&mut self, device: &str) {
+        if self.share_pending() {
+            self.parar_preview_webcam();
+            return;
+        }
         if self.cam_ativa_nome().is_none() {
             if self.webcam_preview.is_some()
                 || self.webcam_preview_link.is_some()
@@ -1241,6 +1359,9 @@ impl App {
             None,
         );
         if cam_on_agora {
+            if self.webcam_preview.is_some() {
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            }
             let frame = self.webcam_preview.as_ref().and_then(|p| p.latest());
             if let Some(frame) = frame {
                 let tex = preview_texture_id(
@@ -3376,45 +3497,19 @@ impl App {
                     .inner_margin(Margin::symmetric(24, 0)),
             )
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    if ghost(ui, "\u{E7F4}  TROCAR TELA", 40.0).clicked() {
-                        do_trocar = true;
-                    }
-                    let audio_label = if audio_on { "ÁUDIO ON" } else { "ÁUDIO OFF" };
-                    let audio_resp = ui.add(
-                        egui::Button::new(
-                            RichText::new(audio_label)
-                                .font(FontId::new(11.0, mono()))
-                                .color(if audio_on { accent() } else { muted_fg() }),
-                        )
-                        .fill(s2())
-                        .stroke(Stroke::new(1.0, if audio_on { accent() } else { line() }))
-                        .min_size(vec2(124.0, 40.0)),
-                    );
-                    if audio_resp.clicked() {
-                        do_audio_toggle = true;
-                    }
-                    let cam_label = if cam_on { "WEBCAM ON" } else { "WEBCAM OFF" };
-                    let cam_resp = ui.add(
-                        egui::Button::new(
-                            RichText::new(cam_label)
-                                .font(FontId::new(11.0, mono()))
-                                .color(if cam_on { accent() } else { muted_fg() }),
-                        )
-                        .fill(s2())
-                        .stroke(Stroke::new(1.0, if cam_on { accent() } else { line() }))
-                        .min_size(vec2(140.0, 40.0)),
-                    );
-                    if cam_resp.clicked() {
-                        do_webcam_toggle = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if danger(ui, "PARAR TRANSMISSÃO", 44.0).clicked() {
-                            do_stop = true;
-                        }
-                    });
-                });
+                let acoes = live_dock(ui, audio_on, cam_on, sender_tracks.0);
+                if acoes.trocar {
+                    do_trocar = true;
+                }
+                if acoes.audio {
+                    do_audio_toggle = true;
+                }
+                if acoes.webcam {
+                    do_webcam_toggle = true;
+                }
+                if acoes.parar {
+                    do_stop = true;
+                }
             });
 
         egui::Panel::top("live-header")
@@ -3943,15 +4038,21 @@ impl App {
         } else {
             if do_webcam_toggle {
                 let source = self.webcam_source_para_sessao();
-                let res = self.sessions.get_mut(self.cur).map(|s| {
-                    let want = !s.webcam_enabled();
-                    if want && let Some(src) = source {
-                        s.set_webcam_source(Some(src));
-                    }
-                    s.set_webcam_enabled(want)
-                });
+                let tem_fonte_propria = self
+                    .session_sources
+                    .get(self.cur)
+                    .is_some_and(|(_, webcam)| webcam.is_some());
+                let res = self
+                    .sessions
+                    .get_mut(self.cur)
+                    .map(|s| alternar_webcam_sessao(s, tem_fonte_propria, source));
                 match res {
-                    Some(Ok(())) => {
+                    Some(Ok(fonte_aplicada)) => {
+                        if let Some(fonte) = fonte_aplicada
+                            && let Some((_, webcam)) = self.session_sources.get_mut(self.cur)
+                        {
+                            *webcam = Some(fonte);
+                        }
                         self.live_webcam_error = None;
                         let still_on = self
                             .sessions
@@ -3970,7 +4071,7 @@ impl App {
                     None => {}
                 }
             }
-            if do_audio_toggle {
+            if do_audio_toggle && self.sessions.get(self.cur).is_some_and(|s| s.tracks().0) {
                 self.set_audio_pc_enabled(!audio_on);
             }
             if do_new_link {
@@ -6567,6 +6668,407 @@ mod tests {
                 pressed: false,
                 modifiers: Default::default(),
             }],
+        );
+    }
+
+    fn run_full_ui_events(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(1280.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.frame_ui(ui));
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    fn click_full_ui_text(ctx: &egui::Context, app: &mut App, needle: &str) {
+        let out = run_full_ui_events(ctx, app, vec![]);
+        let pos = find_text_rect(&out, needle)
+            .unwrap_or_else(|| {
+                panic!(
+                    "texto {needle:?} não renderizou no frame completo: {:?}",
+                    rendered_texts(&out)
+                )
+            })
+            .center();
+        run_full_ui_events(
+            ctx,
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        run_full_ui_events(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+    }
+
+    fn run_webcam_card_ui(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(420.0, 520.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.webcam_card(ui, "webcam-preview-repaint");
+            });
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    fn run_live_dock_ui(
+        ctx: &egui::Context,
+        audio_on: bool,
+        cam_on: bool,
+        audio_disponivel: bool,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+    ) -> (egui::FullOutput, LiveDockAcoes) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(800.0, 140.0),
+            )),
+            events,
+            time,
+            ..Default::default()
+        };
+        let mut acoes = None;
+        let mut out = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                acoes = Some(live_dock(ui, audio_on, cam_on, audio_disponivel));
+            });
+        });
+        out.textures_delta.clear();
+        (out, acoes.expect("dock renderizado"))
+    }
+
+    struct FakeSessaoWebcam {
+        ligada: bool,
+        fonte: Option<Source>,
+    }
+
+    impl AlvoToggleWebcam for FakeSessaoWebcam {
+        fn webcam_ligada(&self) -> bool {
+            self.ligada
+        }
+
+        fn definir_fonte_webcam(&mut self, fonte: Source) {
+            self.fonte = Some(fonte);
+        }
+
+        fn definir_webcam_ligada(&mut self, ligada: bool) -> anyhow::Result<()> {
+            self.ligada = ligada;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tela02_preview_webcam_nao_abre_com_portal_pendente() {
+        let mut app = App::test_fixture();
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![Source::Webcam {
+            name: "Cam A".into(),
+            link: "test://webcam-ok".into(),
+        }];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = None;
+        app.escolher();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+
+        // Portal pendente: ligar a webcam não inicia a prévia local.
+        app.test_portal_pending = true;
+        click_picker_text(&ctx, &mut app, "LIGAR WEBCAM");
+        assert_eq!(app.cfg.webcam.as_deref(), Some("Cam A"));
+        let _ = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(
+            app.webcam_preview.is_none(),
+            "prévia da webcam não pode abrir com o portal pendente"
+        );
+        assert!(app.webcam_preview_link.is_none());
+
+        // Sem portal a prévia abre; se o portal ficar pendente depois, a prévia
+        // ativa é parada para liberar a câmera.
+        app.test_portal_pending = false;
+        let _ = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(app.webcam_preview.is_some());
+        app.test_portal_pending = true;
+        let _ = run_picker_ui(&ctx, &mut app, vec![]);
+        assert!(
+            app.webcam_preview.is_none(),
+            "prévia ativa deve parar quando o portal fica pendente"
+        );
+        assert!(app.webcam_preview_link.is_none());
+    }
+
+    #[test]
+    fn tela02_preview_webcam_pede_repintura_periodica() {
+        let mut app = App::test_fixture();
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![Source::Webcam {
+            name: "Cam A".into(),
+            link: "test://webcam-ok".into(),
+        }];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = Some("Cam A".into());
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let _ = run_webcam_card_ui(&ctx, &mut app, vec![]);
+        let mut delays = Vec::new();
+        let mut pediu_33ms = false;
+        for _ in 0..100 {
+            let out = run_webcam_card_ui(&ctx, &mut app, vec![]);
+            assert!(app.webcam_preview.is_some());
+            let delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::MAX);
+            if delay > Duration::from_millis(20) && delay <= Duration::from_millis(40) {
+                pediu_33ms = true;
+                break;
+            }
+            delays.push(delay);
+        }
+        assert!(
+            pediu_33ms,
+            "prévia ativa na Tela 02 deve pedir repintura ~33ms; atrasos vistos: {delays:?}"
+        );
+    }
+
+    #[test]
+    fn webcam_toggle_preserva_camera_propria_da_sessao() {
+        let cam_sessao = Source::Webcam {
+            name: "Cam da sessão".into(),
+            link: "test://cam-sessao".into(),
+        };
+        let cam_global = Source::Webcam {
+            name: "Cam global".into(),
+            link: "test://cam-global".into(),
+        };
+        // Mock de sessão/câmera: o CI não tem câmera nem encoder para abrir a
+        // captura real; o estado observável é a fonte escolhida pela sessão.
+        let mut sessao = FakeSessaoWebcam {
+            ligada: true,
+            fonte: Some(cam_sessao.clone()),
+        };
+        let aplicada = alternar_webcam_sessao(&mut sessao, true, Some(cam_global.clone()))
+            .expect("desligar webcam");
+        assert!(aplicada.is_none());
+        assert!(!sessao.ligada);
+        assert_eq!(sessao.fonte, Some(cam_sessao.clone()));
+        let aplicada = alternar_webcam_sessao(&mut sessao, true, Some(cam_global.clone()))
+            .expect("religar webcam");
+        assert!(aplicada.is_none());
+        assert!(sessao.ligada);
+        assert_eq!(
+            sessao.fonte,
+            Some(cam_sessao),
+            "WEBCAM OFF -> ON não pode trocar pela câmera global de outra aba"
+        );
+
+        // Sem câmera própria, a sessão adota a câmera global ao ligar.
+        let mut nova = FakeSessaoWebcam {
+            ligada: false,
+            fonte: None,
+        };
+        let aplicada = alternar_webcam_sessao(&mut nova, false, Some(cam_global.clone()))
+            .expect("ligar webcam nova");
+        assert_eq!(aplicada, Some(cam_global.clone()));
+        assert!(nova.ligada);
+        assert_eq!(nova.fonte, Some(cam_global));
+    }
+
+    #[test]
+    fn tela02_preview_webcam_para_ao_sair_pelo_roteador() {
+        let mut app = App::test_fixture();
+        app.monitors = vec![monitor(0)];
+        app.webcams = vec![Source::Webcam {
+            name: "Cam A".into(),
+            link: "test://webcam-ok".into(),
+        }];
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.webcam = Some("Cam A".into());
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+
+        for aba in ["Assistir", "Configurações", "Transmitir"] {
+            app.nav = Intencao::Inicio;
+            app.adding_share = false;
+            app.escolher();
+            app.parar_preview_webcam();
+            let _ = run_full_ui_events(&ctx, &mut app, vec![]);
+            assert!(
+                app.webcam_preview.is_some(),
+                "prévia ativa antes de clicar em {aba}"
+            );
+            click_full_ui_text(&ctx, &mut app, aba);
+            assert_ne!(app.tela(), Tela::Escolher, "aba {aba} sai da Tela 02");
+            assert!(
+                app.webcam_preview.is_none(),
+                "prévia da Tela 02 deve ser liberada ao sair por {aba}"
+            );
+            assert!(app.webcam_preview_link.is_none());
+        }
+    }
+
+    #[test]
+    fn live_dock_audio_off_desabilitado_em_sessao_so_webcam() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        ctx.style_mut_of(egui::Theme::Dark, |s| s.interaction.tooltip_delay = 0.0);
+        let (out, _) = run_live_dock_ui(&ctx, false, true, false, vec![], Some(0.0));
+        assert!(has_text(&out, "ÁUDIO OFF"), "rótulo do botão de áudio");
+        let pos = find_text_rect(&out, "ÁUDIO OFF")
+            .expect("botão ÁUDIO OFF visível")
+            .center();
+
+        // Hover mostra a explicação de que webcam sozinha não envia áudio.
+        let (_, _) = run_live_dock_ui(
+            &ctx,
+            false,
+            true,
+            false,
+            vec![egui::Event::PointerMoved(pos)],
+            Some(1.0),
+        );
+        let (_, _) = run_live_dock_ui(
+            &ctx,
+            false,
+            true,
+            false,
+            vec![egui::Event::PointerMoved(pos)],
+            Some(2.0),
+        );
+        let (out_hover, _) = run_live_dock_ui(
+            &ctx,
+            false,
+            true,
+            false,
+            vec![egui::Event::PointerMoved(pos)],
+            Some(3.0),
+        );
+        assert!(
+            has_text(&out_hover, "somente de webcam")
+                && has_text(&out_hover, "não transmite áudio"),
+            "tooltip claro no botão desabilitado: {:?}",
+            rendered_texts(&out_hover)
+        );
+
+        // Clique não dispara a alternância de áudio em sessão só webcam.
+        let mut clicou_audio = false;
+        let (_, acoes) = run_live_dock_ui(
+            &ctx,
+            false,
+            true,
+            false,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            Some(4.0),
+        );
+        clicou_audio |= acoes.audio;
+        let (_, acoes) = run_live_dock_ui(
+            &ctx,
+            false,
+            true,
+            false,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            Some(4.1),
+        );
+        clicou_audio |= acoes.audio;
+        assert!(
+            !clicou_audio,
+            "ÁUDIO OFF desabilitado não pode alternar áudio"
+        );
+
+        // Com faixa de tela o botão continua clicável.
+        let (out_screen, _) = run_live_dock_ui(&ctx, false, false, true, vec![], Some(5.0));
+        let pos_screen = find_text_rect(&out_screen, "ÁUDIO OFF")
+            .expect("botão ÁUDIO OFF com tela")
+            .center();
+        let (_, _) = run_live_dock_ui(
+            &ctx,
+            false,
+            false,
+            true,
+            vec![egui::Event::PointerMoved(pos_screen)],
+            Some(5.1),
+        );
+        let (_, _) = run_live_dock_ui(
+            &ctx,
+            false,
+            false,
+            true,
+            vec![egui::Event::PointerButton {
+                pos: pos_screen,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            Some(5.2),
+        );
+        let (_, acoes) = run_live_dock_ui(
+            &ctx,
+            false,
+            false,
+            true,
+            vec![egui::Event::PointerButton {
+                pos: pos_screen,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            Some(5.3),
+        );
+        assert!(
+            acoes.audio,
+            "com tela o toggle de áudio continua funcionando"
         );
     }
 
