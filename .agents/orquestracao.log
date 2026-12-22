@@ -208,3 +208,8 @@
 2026-12-21 | correcao-r3-pr34 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_298d0584c9a9 | antigravity (gemini-4-neon, medium)
 2026-12-21 | revisão PR #30 (0.2+1.1) R4: 2 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 4 | codex ctx_3d9cad9b8de7 | antigravity (gemini-4-neon, medium)
 2026-12-21 | revisão PR #34 (2.2 watch.rs) R4: 1 achado, 0 corrigidos, 1 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 4 | codex ctx_a3bb049c1c6c | antigravity (gemini-4-neon, medium)
+2026-12-21 | pr30-r4-rtc | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_584aea62fc19 | agy
+2026-12-21 | pr30-r5-revisao | revisão | ok (R5 Codex 0A/0M/0B) | - | 1 | codex ctx_a5afa1f8b25c | agy
+2026-12-21 | fatia-2-1-share-mod | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_053b0a5ddb34 | agy
+2026-12-21 | pr35-ci-linux-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_b703ca7e8db9 | agy
+2026-12-21 | pr35-ci-linux-tests-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_3b646f310a0c | agy
