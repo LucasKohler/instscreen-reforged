@@ -1078,16 +1078,16 @@ impl App {
     /// True while the portal screen picker is open for a share (Linux only).
     pub(super) fn share_pending(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if self.pending_share.is_some() {
-            return true;
-        }
+        let portal_aberto = self.pending_share.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let portal_aberto = false;
         #[cfg(test)]
         {
-            self.test_portal_pending
+            portal_aberto || self.test_portal_pending
         }
         #[cfg(not(test))]
         {
-            false
+            portal_aberto
         }
     }
 
@@ -5047,6 +5047,21 @@ mod tests {
         out
     }
 
+    fn render_picker_ate_erro_webcam(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let out = run_picker_ui(ctx, app, vec![]);
+            if app.webcam_preview_error.is_some() {
+                return out;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "erro assíncrono da prévia da webcam não chegou ao painel"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn run_live_ui(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
         run_live_ui_events(ctx, app, Vec::new())
@@ -7331,8 +7346,7 @@ mod tests {
             weak_device.upgrade().is_none(),
             "trocar de câmera libera o preview anterior"
         );
-        std::thread::sleep(Duration::from_millis(140));
-        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        let out = render_picker_ate_erro_webcam(&ctx, &mut app);
         let texts = rendered_texts(&out);
         assert!(
             has_text(&out, "Prévia da webcam indisponível")
@@ -7413,8 +7427,7 @@ mod tests {
         fonts(&ctx);
         style(&ctx);
         click_picker_text(&ctx, &mut app, "LIGAR WEBCAM");
-        std::thread::sleep(Duration::from_millis(140));
-        let out = run_picker_ui(&ctx, &mut app, vec![]);
+        let out = render_picker_ate_erro_webcam(&ctx, &mut app);
         assert!(has_text(&out, "A webcam foi desconectada."));
         assert!(app.pode_iniciar());
 
