@@ -6391,7 +6391,7 @@ mod tests {
             "TENTAR DE NOVO",
             "COMO RESOLVER",
             "DIAGNÓSTICO P2P · SEM SERVIDOR",
-            APP_VERSION,
+            super::APP_VERSION,
         ] {
             assert!(joined.contains(needle), "faltou {needle:?} em:\n{joined}");
         }
