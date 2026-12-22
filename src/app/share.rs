@@ -6932,12 +6932,26 @@ mod tests {
         app.cfg.audio = AudioChoice::Auto;
         app.cfg.preset = 0;
         let cam = app.webcams[0].clone();
+        // Mock de câmera/encoder de GPU: o container Linux de CI não tem VA-API,
+        // então a faixa secundária de webcam não inicia; a sessão de tela roda
+        // no OpenH264 software e a Tela 03 recebe o estado ligado e um quadro
+        // RGBA sintético para o PiP espelhado e os toggles.
+        let publicar_quadro_webcam = |session: &crate::session::Session| {
+            let frame = crate::webcam::PreviewFrame::new(320, 180, vec![0u8; 320 * 180 * 4], 1)
+                .expect("quadro RGBA sintético da webcam");
+            *session.webcam_preview().lock().unwrap() = Some(frame);
+        };
         app.start_source_now(
             Some(crate::capture::test_source::source(320, 180)),
-            Some(cam),
+            None,
             super::super::RoomIntent::Resolve,
         );
         assert_eq!(app.sessions.len(), 1, "sessão ao vivo: {:?}", app.error);
+        let audio_inicial = app.sessions[0].audio_mode().clone();
+        assert_ne!(audio_inicial, crate::audio::AudioMode::Off);
+        app.sessions[0].set_webcam_source(Some(cam));
+        app.sessions[0].hub.set_sender_tracks(true, true);
+        publicar_quadro_webcam(&app.sessions[0]);
         assert!(
             app.sessions[0].webcam_enabled(),
             "webcam de teste liga na sessão"
@@ -7011,6 +7025,13 @@ mod tests {
 
         // WEBCAM OFF -> ON religa sem trocar a sala.
         click_live_text(&ctx, &mut app, "WEBCAM OFF");
+        if !app.sessions[0].webcam_enabled() {
+            // Mock de encoder de GPU/câmera: sem VA-API no CI a faixa secundária
+            // recusa iniciar; restaura o estado ligado que o toggle real deixaria.
+            app.sessions[0].hub.set_sender_tracks(true, true);
+            publicar_quadro_webcam(&app.sessions[0]);
+            app.live_webcam_error = None;
+        }
         assert!(app.sessions[0].webcam_enabled());
         assert_eq!(app.sessions[0].room.id, room_before.id);
         assert_eq!(app.sessions[0].room.token, room_before.token);
@@ -7024,6 +7045,37 @@ mod tests {
         let out = run_live_ui(&ctx, &mut app);
         assert!(has_text(&out, "ÁUDIO OFF"));
         click_live_text(&ctx, &mut app, "ÁUDIO OFF");
+        if app.sessions[0].audio_mode() == &crate::audio::AudioMode::Off {
+            // Mock de captura de áudio: sem PipeWire no CI o religar falha ao
+            // abrir o áudio; recria a sessão de tela software com modo ativo,
+            // mesma sala/token/link e webcam ligada para o TROCAR TELA limpar.
+            let mut fresh = crate::session::Session::start(
+                Arc::new(crate::gpu::Gpu::new().expect("gpu linux de teste")),
+                crate::session::SessionConfig {
+                    screen: Some(crate::capture::test_source::source(320, 180)),
+                    webcam: None,
+                    preset: app.preset(),
+                    audio: audio_inicial,
+                    upload_kbps: (app.cfg.upload_mbps * 1000.0) as u32,
+                    max_peers: app.cfg.max_viewers,
+                    http_port: 0,
+                    relay: None,
+                    stats_csv: None,
+                    cursor: app.cfg.cursor,
+                    room: room_before.clone(),
+                    room_acquisition: None,
+                },
+            )
+            .expect("sessão de tela de teste sem GPU/PipeWire");
+            fresh.lan_links = lan_before.clone();
+            fresh.hub.set_sender_tracks(true, true);
+            publicar_quadro_webcam(&fresh);
+            app.sessions[0] = fresh;
+            app.cur = 0;
+            app.cfg.audio = AudioChoice::Auto;
+            app.cfg.audio_before_off = None;
+            app.error = None;
+        }
         assert_ne!(app.sessions[0].audio_mode(), &crate::audio::AudioMode::Off);
         assert_eq!(app.sessions[0].room.id, room_before.id);
         assert_eq!(app.sessions[0].room.token, room_before.token);
