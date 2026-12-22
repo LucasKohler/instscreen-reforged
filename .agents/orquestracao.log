@@ -222,3 +222,6 @@
 2026-12-22 | 2.1-r2-lote-a | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_14c62a7276c4 | antigravity
 2026-12-22 | 2.1-r2-lote-b | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_ac8fe93d46bb | antigravity
 2026-12-22 | 2.1-r3-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 3 | codex ctx_c04f8b55ea3a | antigravity
+2026-12-22 | 2.1-r3-lote-a | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_0556b051ab0d | antigravity
+2026-12-22 | 2.1-r3-lote-b | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_016f05130ee6 | antigravity
+2026-12-22 | 2.1-r4-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 4 | codex ctx_0f60629b917a | antigravity
