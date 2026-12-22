@@ -234,3 +234,5 @@
 2026-12-22 | 2.1-r7-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 7 | codex ctx_af620cbe4f4a | antigravity
 2026-12-22 | 2.1-r7-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d75dd7dba849 | antigravity
 2026-12-22 | 2.1-r8-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 8 | codex ctx_059e34827e81 | antigravity
+2026-12-22 | 2.1-r8-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_9fb8a3d6f53a | antigravity
+2026-12-22 | 2.1-r9-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 9 | codex ctx_7b354fc3168d | antigravity
