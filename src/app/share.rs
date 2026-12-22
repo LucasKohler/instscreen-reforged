@@ -22,6 +22,7 @@ use crate::stats::Snapshot;
 enum BloqueioInicio {
     SemFonte,
     FonteIndisponivel,
+    AbaVazia(FonteAba),
     SalaCheia,
 }
 
@@ -30,6 +31,15 @@ impl BloqueioInicio {
         match self {
             Self::SemFonte => "Escolha uma tela, janela ou webcam para entrar ao vivo.",
             Self::FonteIndisponivel => "A fonte escolhida não está disponível. Escolha outra.",
+            Self::AbaVazia(FonteAba::Janelas) => {
+                "A aba JANELAS está vazia. Escolha uma tela na aba TELAS ou abra uma janela."
+            }
+            Self::AbaVazia(FonteAba::Telas) => {
+                "A aba TELAS está vazia. Escolha uma janela na aba JANELAS ou conecte uma tela."
+            }
+            Self::AbaVazia(FonteAba::Webcam) => {
+                "A aba de webcam está vazia. Escolha uma fonte para entrar ao vivo."
+            }
             Self::SalaCheia => "Sala cheia: 4 pessoas já estão transmitindo",
         }
     }
@@ -391,6 +401,27 @@ fn bloqueio_inicio(
     } else {
         BloqueioInicio::SemFonte
     })
+}
+
+/// A visible source grid that is empty must not start a source selected in the
+/// hidden tab. Webcam-only picks are independent of the Telas/Janelas grids.
+fn bloqueio_aba_vazia(
+    choice: &SourceChoice,
+    aba_visivel: FonteAba,
+    aba_visivel_vazia: bool,
+) -> Option<BloqueioInicio> {
+    if !aba_visivel_vazia {
+        return None;
+    }
+    let aba_fonte = match (aba_visivel, choice) {
+        (FonteAba::Telas | FonteAba::Janelas, SourceChoice::Monitor(_)) => FonteAba::Telas,
+        (FonteAba::Telas | FonteAba::Janelas, SourceChoice::Window(_)) => FonteAba::Janelas,
+        _ => return None,
+    };
+    if fonte_vazia(choice) || aba_fonte == aba_visivel {
+        return None;
+    }
+    Some(BloqueioInicio::AbaVazia(aba_visivel))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -957,6 +988,30 @@ fn hud_cards(ui: &mut egui::Ui, hud: &HudValores) {
                     |ui| {
                         ui.set_width(w);
                         hud_stat(ui, label, value, *color);
+                    },
+                );
+            }
+        });
+    }
+}
+
+fn grade_telemetria(ui: &mut egui::Ui, cards: &[(&str, &str, Color32, TelemetryGraph<'_>)]) {
+    let cols = if ui.available_width() < 520.0 { 2 } else { 4 };
+    let gap = 10.0;
+    let card_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+    for (row_index, row) in cards.chunks(cols).enumerate() {
+        if row_index > 0 {
+            ui.add_space(gap);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (label, value, color, graph) in row {
+                ui.allocate_ui_with_layout(
+                    vec2(card_w, HUD_TELEMETRY_HEIGHT),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(card_w);
+                        hud_telemetry_card(ui, label, value, *color, *graph);
                     },
                 );
             }
@@ -1877,12 +1932,29 @@ impl App {
         )
     }
 
+    fn motivo_bloqueio_inicio_na_aba(&self, aba: FonteAba) -> Option<BloqueioInicio> {
+        let bloqueio = self.motivo_bloqueio_inicio();
+        if bloqueio.is_some() {
+            return bloqueio;
+        }
+        bloqueio_aba_vazia(&self.cfg.source, aba, self.contagem_aba(aba) == 0)
+    }
+
     fn pode_iniciar(&self) -> bool {
         self.motivo_bloqueio_inicio().is_none() && !self.share_pending()
     }
 
     fn iniciar_transmissao(&mut self) -> bool {
         if !self.pode_iniciar() {
+            return false;
+        }
+        self.parar_preview_webcam();
+        self.start();
+        true
+    }
+
+    fn iniciar_transmissao_na_aba(&mut self, aba: FonteAba) -> bool {
+        if self.motivo_bloqueio_inicio_na_aba(aba).is_some() || self.share_pending() {
             return false;
         }
         self.parar_preview_webcam();
@@ -2622,9 +2694,6 @@ impl App {
         #[allow(unused_mut)]
         let mut forget_saved = false;
         let mut convite_click = false;
-        let bloqueio = self.motivo_bloqueio_inicio();
-        let pending = self.share_pending();
-        let pode = bloqueio.is_none() && !pending;
         let pc_on = self.audio_app_controls_enabled();
         let preset = self.preset();
         let simulcast = simulcast_telemetria(preset);
@@ -2635,6 +2704,10 @@ impl App {
             SourceChoice::Webcam(_) => FonteAba::Webcam,
             SourceChoice::Monitor(_) => FonteAba::Telas,
         };
+        let aba_ui = aba_salva(ui).unwrap_or(aba_inicial);
+        let bloqueio = self.motivo_bloqueio_inicio_na_aba(aba_ui);
+        let pending = self.share_pending();
+        let pode = bloqueio.is_none() && !pending;
         let ctx_clone = ui.ctx().clone();
         paint_tactical_bg(ui, vec2(0.36, 0.38), accent(), 0.9);
 
@@ -2744,7 +2817,7 @@ impl App {
                             );
                         });
                         ui.add_space(10.0);
-                        let mut aba = aba_salva(ui).unwrap_or(aba_inicial);
+                        let mut aba = aba_ui;
                         ui.horizontal(|ui| {
                             ui.label(dt("O QUE VOCÊ VAI MOSTRAR?", 28.0).color(text()));
                             ui.with_layout(
@@ -2908,7 +2981,7 @@ impl App {
                                                     .margin(vec2(12.0, 11.0)),
                                                 );
                                                 ui.add_space(6.0);
-                                                let pode_convite = self.pode_iniciar();
+                                                let pode_convite = bloqueio.is_none() && !pending;
                                                 let convite = ui
                                                     .add_enabled_ui(pode_convite, |ui| {
                                                         ghost(
@@ -3007,13 +3080,13 @@ impl App {
             self.cfg.save();
         }
         if convite_click {
-            self.iniciar_transmissao();
+            self.iniciar_transmissao_na_aba(aba_ui);
         }
         if do_voltar {
             self.sair_escolher();
         }
         if start_clicked {
-            self.iniciar_transmissao();
+            self.iniciar_transmissao_na_aba(aba_ui);
         }
         start_resp.unwrap_or_else(|| ui.allocate_response(vec2(1.0, 1.0), Sense::hover()))
     }
@@ -3955,55 +4028,35 @@ impl App {
                         } else if let Some(err) = &preview_err {
                             banner_aviso(ui, err);
                         }
-                        let cols = if ui.available_width() < 520.0 { 2 } else { 4 };
-                        let gap = 10.0;
-                        let card_w = ((ui.available_width() - gap * (cols as f32 - 1.0))
-                            / cols as f32)
-                            .max(120.0);
-                        let cards = [
-                            (
-                                "TAXA",
-                                hud.taxa.as_str(),
-                                accent(),
-                                TelemetryGraph::Sparkline(&fps_series),
-                            ),
-                            (
-                                "BITRATE",
-                                hud.bitrate.as_str(),
-                                text(),
-                                TelemetryGraph::Sparkline(&sent_series),
-                            ),
-                            (
-                                "LATÊNCIA",
-                                hud.encode_p99.as_str(),
-                                info(),
-                                TelemetryGraph::Sparkline(&p99_series),
-                            ),
-                            (
-                                "REDE",
-                                hud.rede.as_str(),
-                                info(),
-                                TelemetryGraph::Bars(&rede_bars),
-                            ),
-                        ];
-                        for (row_index, row) in cards.chunks(cols).enumerate() {
-                            if row_index > 0 {
-                                ui.add_space(gap);
-                            }
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for (label, value, color, graph) in row {
-                                    ui.allocate_ui_with_layout(
-                                        vec2(card_w, HUD_TELEMETRY_HEIGHT),
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            ui.set_width(card_w);
-                                            hud_telemetry_card(ui, label, value, *color, *graph);
-                                        },
-                                    );
-                                }
-                            });
-                        }
+                        grade_telemetria(
+                            ui,
+                            &[
+                                (
+                                    "TAXA",
+                                    hud.taxa.as_str(),
+                                    accent(),
+                                    TelemetryGraph::Sparkline(&fps_series),
+                                ),
+                                (
+                                    "BITRATE",
+                                    hud.bitrate.as_str(),
+                                    text(),
+                                    TelemetryGraph::Sparkline(&sent_series),
+                                ),
+                                (
+                                    "LATÊNCIA",
+                                    hud.encode_p99.as_str(),
+                                    info(),
+                                    TelemetryGraph::Sparkline(&p99_series),
+                                ),
+                                (
+                                    "REDE",
+                                    hud.rede.as_str(),
+                                    info(),
+                                    TelemetryGraph::Bars(&rede_bars),
+                                ),
+                            ],
+                        );
                     });
             });
 
@@ -5191,6 +5244,170 @@ mod tests {
         });
         output.textures_delta.clear();
         output
+    }
+
+    fn chamfer_path_rect(points: &[egui::Pos2]) -> Rect {
+        let mut min = points[0];
+        let mut max = points[0];
+        for p in points {
+            min.x = min.x.min(p.x);
+            min.y = min.y.min(p.y);
+            max.x = max.x.max(p.x);
+            max.y = max.y.max(p.y);
+        }
+        Rect::from_min_max(min, max)
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct TelemetryCardFrame {
+        rect: Rect,
+        clip_rect: Rect,
+        border_rect: Option<Rect>,
+    }
+
+    fn walk_chamfer_paths(
+        shape: &egui::Shape,
+        clip_rect: Rect,
+        fills: &mut Vec<(Rect, Rect)>,
+        borders: &mut Vec<(Rect, Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Path(path) if path.points.len() == 6 => {
+                let rect = chamfer_path_rect(&path.points);
+                if path.fill == glass_hud_fill() {
+                    fills.push((rect, clip_rect));
+                } else if path.fill == Color32::TRANSPARENT
+                    && path.stroke.width > 0.0
+                    && matches!(
+                        path.stroke.color,
+                        eframe::epaint::ColorMode::Solid(color) if color == border()
+                    )
+                {
+                    borders.push((rect, clip_rect));
+                }
+            }
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk_chamfer_paths(s, clip_rect, fills, borders);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn telemetry_card_frames(out: &egui::FullOutput) -> Vec<TelemetryCardFrame> {
+        let mut fills = Vec::new();
+        let mut borders = Vec::new();
+        for clipped in &out.shapes {
+            walk_chamfer_paths(&clipped.shape, clipped.clip_rect, &mut fills, &mut borders);
+        }
+        let mut frames: Vec<TelemetryCardFrame> = fills
+            .into_iter()
+            .map(|(rect, clip_rect)| {
+                let border_rect = borders.iter().find_map(|(border, border_clip)| {
+                    let same_frame = (border.min.x - rect.min.x - 0.5).abs() < 0.05
+                        && (border.max.x - rect.max.x + 0.5).abs() < 0.05
+                        && (border.min.y - rect.min.y - 0.5).abs() < 0.05
+                        && (border.max.y - rect.max.y + 0.5).abs() < 0.05;
+                    (same_frame && *border_clip == clip_rect).then_some(*border)
+                });
+                TelemetryCardFrame {
+                    rect,
+                    clip_rect,
+                    border_rect,
+                }
+            })
+            .collect();
+        frames.sort_by(|a, b| {
+            a.rect
+                .top()
+                .total_cmp(&b.rect.top())
+                .then(a.rect.left().total_cmp(&b.rect.left()))
+        });
+        frames
+    }
+
+    fn assert_telemetria_grade_780(out: &egui::FullOutput) {
+        let labels = ["TAXA", "BITRATE", "LATÊNCIA", "REDE"];
+        let frames = telemetry_card_frames(out);
+        assert_eq!(
+            frames.len(),
+            labels.len(),
+            "quatro cards de telemetria com moldura chanfrada: {frames:?}"
+        );
+        let column = Rect::from_min_max(pos2(0.0, 0.0), pos2(450.0, 900.0));
+        let viewport = Rect::from_min_max(pos2(0.0, 0.0), pos2(780.0, 900.0));
+        for (label, frame) in labels.into_iter().zip(&frames) {
+            let text_rect = find_text_rect(out, label).unwrap_or_else(|| {
+                panic!(
+                    "card {label} não renderizou a 780px: {:?}",
+                    rendered_texts(out)
+                )
+            });
+            let border = frame
+                .border_rect
+                .unwrap_or_else(|| panic!("card {label} sem borda chanfrada: {frame:?}"));
+            assert!(
+                frame.rect.contains_rect(text_rect),
+                "texto {label} fora da moldura do card: texto {text_rect:?} moldura {:?}",
+                frame.rect
+            );
+            assert!(
+                column.contains_rect(frame.rect),
+                "moldura/borda do card {label} transbordou a coluna: {:?} (borda {border:?})",
+                frame.rect
+            );
+            assert!(
+                viewport.contains_rect(frame.rect),
+                "moldura/borda do card {label} saiu do viewport de 780px: {:?} (borda {border:?})",
+                frame.rect
+            );
+            assert!(
+                frame.clip_rect.expand(0.05).contains_rect(frame.rect),
+                "card {label} recortado pelo clip {:?}: moldura {:?}",
+                frame.clip_rect,
+                frame.rect
+            );
+            assert!(
+                frame.rect.contains_rect(border),
+                "borda do card {label} fora da moldura: borda {border:?} moldura {:?}",
+                frame.rect
+            );
+            assert!(
+                (frame.rect.height() - HUD_TELEMETRY_HEIGHT).abs() < 1.0,
+                "altura real do card {label} fora do token: {:?}",
+                frame.rect
+            );
+        }
+        let (frame_taxa, frame_bitrate, frame_latencia, frame_rede) =
+            (&frames[0], &frames[1], &frames[2], &frames[3]);
+        assert!(
+            (frame_taxa.rect.top() - frame_bitrate.rect.top()).abs() < 1.0
+                && (frame_latencia.rect.top() - frame_rede.rect.top()).abs() < 1.0,
+            "molduras em grade 2x2: primeira linha {:?} {:?}, segunda {:?} {:?}",
+            frame_taxa.rect,
+            frame_bitrate.rect,
+            frame_latencia.rect,
+            frame_rede.rect
+        );
+        assert!(
+            frame_taxa.rect.right() <= frame_bitrate.rect.left()
+                && frame_latencia.rect.right() <= frame_rede.rect.left(),
+            "cards da mesma linha não podem se sobrepor horizontalmente: {:?} {:?} / {:?} {:?}",
+            frame_taxa.rect,
+            frame_bitrate.rect,
+            frame_latencia.rect,
+            frame_rede.rect
+        );
+        assert!(
+            frame_taxa.rect.bottom() <= frame_latencia.rect.top()
+                && frame_bitrate.rect.bottom() <= frame_rede.rect.top(),
+            "linhas não podem se sobrepor: {:?} {:?} / {:?} {:?}",
+            frame_taxa.rect,
+            frame_latencia.rect,
+            frame_bitrate.rect,
+            frame_rede.rect
+        );
     }
 
     fn find_text_rect(out: &egui::FullOutput, needle: &str) -> Option<Rect> {
@@ -6905,6 +7122,95 @@ mod tests {
     }
 
     #[test]
+    fn tela02_aba_vazia_bloqueia_fonte_oculta_e_nao_inicia_transmissao() {
+        let mut app = App::test_fixture();
+        app.cfg.webcam = None;
+        app.escolher();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+
+        assert_eq!(
+            bloqueio_aba_vazia(&SourceChoice::Monitor(0), FonteAba::Janelas, true),
+            Some(BloqueioInicio::AbaVazia(FonteAba::Janelas)),
+            "monitor selecionado com JANELAS vazia fica bloqueado"
+        );
+        assert_eq!(
+            bloqueio_aba_vazia(&SourceChoice::Monitor(0), FonteAba::Janelas, false),
+            None,
+            "com janelas visíveis o monitor pode iniciar"
+        );
+        assert_eq!(
+            bloqueio_aba_vazia(&SourceChoice::Webcam("Cam".into()), FonteAba::Janelas, true),
+            None,
+            "webcam-only não depende da grade vazia de Telas/Janelas"
+        );
+        assert!(
+            BloqueioInicio::AbaVazia(FonteAba::Janelas)
+                .mensagem()
+                .contains("JANELAS")
+                && BloqueioInicio::AbaVazia(FonteAba::Janelas)
+                    .mensagem()
+                    .contains("TELAS")
+        );
+
+        #[cfg(windows)]
+        {
+            app.monitors = vec![monitor(0)];
+            app.windows.clear();
+            app.cfg.source = SourceChoice::Monitor(0);
+            let out = run_picker_ui(&ctx, &mut app, vec![]);
+            assert!(has_text(&out, "TELAS DETECTADAS · 1"));
+            click_picker_text(&ctx, &mut app, "JANELAS");
+            let out = run_picker_ui(&ctx, &mut app, vec![]);
+            assert!(has_text(&out, "JANELAS ABERTAS · 0 DETECTADAS"));
+            assert!(has_text(&out, "Nenhuma janela aberta"));
+            assert!(
+                has_text(&out, "A aba JANELAS está vazia"),
+                "orientação clara ao bloquear fonte da aba oculta: {:?}",
+                rendered_texts(&out)
+            );
+            app.error = None;
+            click_picker_text(&ctx, &mut app, "ENTRAR AO VIVO →");
+            assert_eq!(app.tela(), Tela::Escolher, "não pode sair do seletor");
+            assert!(app.sessions.is_empty(), "monitor oculto não pode iniciar");
+            assert!(
+                app.error.is_none(),
+                "não deve tentar iniciar a fonte oculta: {:?}",
+                app.error
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            app.monitors.clear();
+            app.windows.clear();
+            app.cfg.source = SourceChoice::Window("portal".into());
+            click_picker_text(&ctx, &mut app, "TELAS");
+            let out = run_picker_ui(&ctx, &mut app, vec![]);
+            assert!(has_text(&out, "TELAS DETECTADAS · 0"));
+            assert!(has_text(&out, "Nenhuma tela encontrada"));
+            assert!(
+                has_text(&out, "A aba TELAS está vazia"),
+                "orientação clara ao bloquear fonte da aba oculta: {:?}",
+                rendered_texts(&out)
+            );
+            app.error = None;
+            click_picker_text(&ctx, &mut app, "ENTRAR AO VIVO →");
+            assert_eq!(app.tela(), Tela::Escolher, "não pode sair do seletor");
+            assert!(app.sessions.is_empty(), "janela oculta não pode iniciar");
+            assert!(
+                app.pending_share.is_none(),
+                "não pode abrir o portal para fonte da aba oculta"
+            );
+            assert!(
+                app.error.is_none(),
+                "não deve tentar iniciar a fonte oculta: {:?}",
+                app.error
+            );
+        }
+    }
+
+    #[test]
     fn tela02_preview_webcam_nao_abre_com_portal_pendente() {
         let mut app = App::test_fixture();
         app.monitors = vec![monitor(0)];
@@ -7821,7 +8127,24 @@ mod tests {
             );
         }
 
-        // Sair pelo TROCAR TELA dropa a prévia da sessão ao sair do ao vivo.
+        // Garante uma prévia ativa antes de sair pelo TROCAR TELA. A faixa de
+        // webcam precisa estar ligada para o frame do ao vivo não limpar a
+        // prévia antes do clique; assim a ação apaga um PreviewFrame ativo.
+        app.sessions[0].hub.set_sender_tracks(true, true);
+        publicar_quadro_webcam(&app.sessions[0]);
+        assert!(
+            app.sessions[0].webcam_enabled(),
+            "webcam ligada para manter a prévia ativa até o clique"
+        );
+        assert!(
+            app.sessions[0].webcam_preview_frame().is_some(),
+            "prévia ativa precisa estar publicada antes de TROCAR TELA"
+        );
+        let out = run_live_ui(&ctx, &mut app);
+        assert!(
+            has_text(&out, "TROCAR TELA") && app.sessions[0].webcam_preview_frame().is_some(),
+            "prévia ativa continua publicada no frame que antecede TROCAR TELA"
+        );
         click_live_text(&ctx, &mut app, "TROCAR TELA");
         assert_eq!(app.tela(), Tela::Escolher);
         assert_same_session(&app, "trocar tela abre seletor");
@@ -7832,6 +8155,81 @@ mod tests {
         drop(app);
         drop(broker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tela03_grade_telemetria_molduras_cabem_no_viewport_780px_sem_gpu() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let series = [0.2_f32, 0.8, 0.5, 0.65];
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(780.0, 900.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(
+                        vec2(450.0, 900.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(450.0);
+                            egui::Frame::new()
+                                .inner_margin(Margin::symmetric(24, 14))
+                                .show(ui, |ui| {
+                                    ui.set_width(402.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("telemetria-780-test")
+                                        .auto_shrink(false)
+                                        .show(ui, |ui| {
+                                            ui.set_width(402.0);
+                                            grade_telemetria(
+                                                ui,
+                                                &[
+                                                    (
+                                                        "TAXA",
+                                                        "61 FPS",
+                                                        accent(),
+                                                        TelemetryGraph::Sparkline(&series),
+                                                    ),
+                                                    (
+                                                        "BITRATE",
+                                                        "8.2 Mbps",
+                                                        text(),
+                                                        TelemetryGraph::Sparkline(&series),
+                                                    ),
+                                                    (
+                                                        "LATÊNCIA",
+                                                        "17.5 ms",
+                                                        info(),
+                                                        TelemetryGraph::Sparkline(&series),
+                                                    ),
+                                                    (
+                                                        "REDE",
+                                                        "ÓTIMA",
+                                                        info(),
+                                                        TelemetryGraph::Bars(&series),
+                                                    ),
+                                                ],
+                                            );
+                                        });
+                                });
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        vec2(330.0, 900.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(330.0);
+                        },
+                    );
+                });
+            });
+        });
+        out.textures_delta.clear();
+        assert_telemetria_grade_780(&out);
     }
 
     #[cfg(target_os = "linux")]
@@ -7914,6 +8312,10 @@ mod tests {
             latencia.top() > taxa.bottom(),
             "segunda linha fica abaixo da primeira: {taxa:?} {latencia:?}"
         );
+
+        // Geometria real das molduras/bordas chanfradas dos 4 cards no viewport
+        // de 780px: cabem na coluna, no viewport, sem recorte nem sobreposição.
+        assert_telemetria_grade_780(&out);
 
         // Com espaço sobrando, a fileira volta a ser 1x4.
         let out = run_live_ui_events_at(&ctx, &mut app, vec2(1280.0, 900.0), vec![]);
