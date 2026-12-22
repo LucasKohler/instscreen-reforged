@@ -4934,8 +4934,9 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
                 // Tall enough for the right rack's final section (other-room invite)
-                // to stay inside the scroll viewport and actually paint.
-                vec2(1280.0, 1600.0),
+                // to stay inside the scroll viewport and actually paint, including
+                // Linux's extra portal window card.
+                vec2(1280.0, 2200.0),
             )),
             events,
             ..Default::default()
@@ -6930,9 +6931,10 @@ mod tests {
         app.cfg.webcam = Some("Cam".into());
         app.cfg.audio = AudioChoice::Auto;
         app.cfg.preset = 0;
+        let cam = app.webcams[0].clone();
         app.start_source_now(
             Some(crate::capture::test_source::source(320, 180)),
-            None,
+            Some(cam),
             super::super::RoomIntent::Resolve,
         );
         assert_eq!(app.sessions.len(), 1, "sessão ao vivo: {:?}", app.error);
