@@ -174,3 +174,69 @@
 2026-12-21 | revisao-codex-f7eccc6-5ad1a92 | revisão | ok (CI #50721881075) | - | 1 | codex ctx_947b98820fa7 | agy (gemini-4-neon, medium)
 2026-12-21 | fix-audio-restoring-from-silent-r5 | assumida | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | correção pequena | 1 | - | agy (gemini-4-neon, medium)
 2026-12-21 | revisao-codex-5ad1a92-06a5405 | revisão | ok (CI #50722764622) | - | 1 | codex ctx_e5b192c8e8b1 | agy (gemini-4-neon, medium)
+2026-12-21 | 0.2 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_481c069ceb8d | antigravity
+2026-12-21 | 0.1 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_1445267dab33 | antigravity
+2026-12-21 | revisão 0.1 R1: 7 achados, 5 corrigidos, 2 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_c6b105838171 | antigravity
+2026-12-21 | 1.1 | rejeitada | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | Session::set_webcam_preview reabria a camera via WebcamPreview causando lock exclusivo na Tela 03 (viola design.md §3) | 1 | pi ctx_4935bf4a604c | antigravity
+2026-12-21 | revisão 0.1 R2: 3 achados, 0 corrigidos, 3 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_0f0cf72b8b3e | antigravity
+2026-12-21 | 1.1 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_54a91b196afa | antigravity
+2026-12-21 | 1.1 (fix CI linux mut session) | assumida | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | correção pequena | 1 | - | antigravity
+2026-12-21 | 1.3 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_9995c6d75826 | antigravity
+2026-12-21 | revisão webcam+session R1: 6 achados, 0 corrigidos, 1 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_e2e06e88b02c | antigravity
+2026-12-21 | 1.2 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d0a6a9d3cd2d | antigravity
+2026-12-21 | 1.4 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_fe899a0e569c | antigravity
+2026-12-21 | revisão watch 05-07 R1: 3 achados, 0 corrigidos, 1 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_51d1336c7d45 | antigravity
+2026-12-21 | revisão settings Tela 04 R1: 3 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_6a3809792c07 | antigravity
+2026-12-21 | revisão icone+build.rs R1: 2 achados, 0 corrigidos, 2 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_27ce03b8e5cd | antigravity
+2026-12-21 | 1.2 (correcao R1) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_bee3482c5e55 | antigravity
+2026-12-21 | 1.3 (correcao R1) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_55525c21f6b2 | antigravity
+2026-12-21 | 1.1 (correcao R1) | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_a40e00098bd4 | antigravity
+2026-12-21 | revisão watch R2: 3 achados, 0 corrigidos, 2 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_54077737c2ba | antigravity
+2026-12-21 | revisão settings R2: 1 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_f726135a962a | antigravity
+2026-12-21 | revisão webcam+session R2: 6 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_378322d639a8 | antigravity
+2026-12-21 | pr30-r2-fix-a | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_df740c356d20 | antigravity
+2026-12-21 | 2.2 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_924ee80a4a0e | antigravity
+2026-12-21 | revisão watch-2.2 R1: 7 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_da89723e1a95 | antigravity
+2026-12-21 | pr30-r2-fix-b | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_9ec8a7ff201a | antigravity
+2026-12-21 | pr30-ci-linux-deref | assumida | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | correção pequena | 1 | - | antigravity
+2026-12-21 | 2.2-r1-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_f6b22d4df534 | antigravity
+2026-12-21 | revisão PR #30 (0.2+1.1) R3: 6 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 3 | codex ctx_c2a74ef821fe | antigravity (gemini-4-neon, medium)
+2026-12-21 | revisão PR #34 (2.2 watch.rs) R2: 1 achado, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | codex ctx_8b0e215d2e95 | antigravity (gemini-4-neon, medium)
+2026-12-21 | correcao-r2-pr34 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_feb8e4cdfbb3 | antigravity (gemini-4-neon, medium)
+2026-12-21 | revisão PR #34 (2.2 watch.rs) R3: 2 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 3 | codex ctx_dc540690481d | antigravity (gemini-4-neon, medium)
+2026-12-21 | correcao-r3-pr30 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_69790e7637ed | antigravity (gemini-4-neon, medium)
+2026-12-21 | correcao-r3-pr34 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_298d0584c9a9 | antigravity (gemini-4-neon, medium)
+2026-12-21 | revisão PR #30 (0.2+1.1) R4: 2 achados, 0 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 4 | codex ctx_3d9cad9b8de7 | antigravity (gemini-4-neon, medium)
+2026-12-21 | revisão PR #34 (2.2 watch.rs) R4: 1 achado, 0 corrigidos, 1 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 4 | codex ctx_a3bb049c1c6c | antigravity (gemini-4-neon, medium)
+2026-12-21 | pr30-r4-rtc | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_584aea62fc19 | agy
+2026-12-21 | pr30-r5-revisao | revisão | ok (R5 Codex 0A/0M/0B) | - | 1 | codex ctx_a5afa1f8b25c | agy
+2026-12-21 | fatia-2-1-share-mod | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_053b0a5ddb34 | agy
+2026-12-21 | pr35-ci-linux-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_b703ca7e8db9 | agy
+2026-12-21 | pr35-ci-linux-tests-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_3b646f310a0c | agy
+2026-12-21 | 2.1-ci-fix-3 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_8eb2b6320a9b | antigravity
+2026-12-21 | 2.1-revisao-r1 | revisão | ok (R1 Codex e225555..e49452b: 3A/6M/0B) | - | 1 | codex ctx_48f586584cc2 | antigravity
+2026-12-21 | 2.1-r1-lote-a | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_755a8a4d431f | antigravity
+2026-12-21 | 2.1-r1-lote-b | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_4388ebeb5705 | antigravity
+2026-12-21 | 2.1-r1-ci-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d459a7a4ebc0 | antigravity
+2026-12-21 | 2.1-revisao-r2 | revisão | ok (R2 Codex e49452b..dd89d24: 4A/3M/0B) | - | 1 | codex ctx_45f224782f43 | antigravity
+2026-12-22 | 2.1-r2-lote-a | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_14c62a7276c4 | antigravity
+2026-12-22 | 2.1-r2-lote-b | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_ac8fe93d46bb | antigravity
+2026-12-22 | 2.1-r3-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 3 | codex ctx_c04f8b55ea3a | antigravity
+2026-12-22 | 2.1-r3-lote-a | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_0556b051ab0d | antigravity
+2026-12-22 | 2.1-r3-lote-b | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_016f05130ee6 | antigravity
+2026-12-22 | 2.1-r4-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 4 | codex ctx_0f60629b917a | antigravity
+2026-12-22 | 2.1-r4-lote | rejeitada | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | arquivo fora dos ALVOS (src/signal.rs, explicitamente fora de escopo no proposal.md) | 1 | pi ctx_e47acb89d914 | antigravity
+2026-12-22 | 2.1-r4-lote | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_9f35fe2992e4 | antigravity
+2026-12-22 | 2.1-r5-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 5 | codex ctx_03de4f398c15 | antigravity
+2026-12-22 | 2.1-r5-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d680356474aa | antigravity
+2026-12-22 | 2.1-r6-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 6 | codex ctx_fd3c15fa8f45 | antigravity
+2026-12-22 | 2.1-r6-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_c9ebe9830936 | antigravity
+2026-12-22 | 2.1-r7-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 7 | codex ctx_af620cbe4f4a | antigravity
+2026-12-22 | 2.1-r7-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d75dd7dba849 | antigravity
+2026-12-22 | 2.1-r8-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 8 | codex ctx_059e34827e81 | antigravity
+2026-12-22 | 2.1-r8-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_9fb8a3d6f53a | antigravity
+2026-12-22 | 2.1-r9-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 9 | codex ctx_7b354fc3168d | antigravity
+2026-12-22 | 2.1-r9-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_f4adb02000fa | antigravity
+2026-12-22 | 2.1-r10-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 10 | codex ctx_0f95db303d4a | antigravity
+2026-12-22 | 3.1 | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_bbbddc5c60a4 | antigravity
+2026-12-22 | 3.1-r1-antigravity | revisão | ok (CI PR #37 verde: escopo, validar) | - | 1 | antigravity ctx_0c9a1d2b4e83 | antigravity

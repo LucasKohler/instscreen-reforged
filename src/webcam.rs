@@ -3,7 +3,7 @@
 
 pub(crate) use crate::media::webcam::*;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -73,11 +73,30 @@ pub fn list() -> Vec<Source> {
 /// Some cameras drop off the device list for 1-3 s after being closed, so stop -> start
 /// (or the size probe right before streaming) retries instead of failing.
 fn open(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
+    open_until(link, || false).map(|(r, _src, w, h, stride)| (r, w, h, stride))
+}
+
+/// Opens the camera with a cancellable retry loop. The source is returned
+/// alongside the reader so preview shutdown can call `Shutdown` to unblock a
+/// pending synchronous `ReadSample`.
+fn open_until(
+    link: &str,
+    stop: impl Fn() -> bool,
+) -> Result<(IMFSourceReader, IMFMediaSource, u32, u32, isize)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
+        if stop() {
+            bail!("prévia da webcam cancelada");
+        }
         match open_once(link) {
             Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(250))
+                let nap_until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while std::time::Instant::now() < nap_until {
+                    if stop() {
+                        bail!("prévia da webcam cancelada");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
             }
             r => return r,
         }
@@ -85,7 +104,7 @@ fn open(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
 }
 
 /// Opens the camera at its largest mode up to 1080p (then highest fps), delivering RGB32.
-fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
+fn open_once(link: &str) -> Result<(IMFSourceReader, IMFMediaSource, u32, u32, isize)> {
     let act = devices_in_mf()?
         .into_iter()
         .find(|a| {
@@ -135,7 +154,7 @@ fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
         r.SetCurrentMediaType(VIDEO, None, &t)
             .context("formato da webcam não suportado")?;
         let (w, h, stride) = current_format(&r)?;
-        Ok((r, w, h, stride))
+        Ok((r, src, w, h, stride))
     }
 }
 
@@ -367,8 +386,196 @@ unsafe fn upload_sample(
     Ok(())
 }
 
+/// Converts one MF RGB32 sample (BGRA/BGRX memory layout, possibly bottom-up) into
+/// tightly packed top-down RGBA pixels.
+#[allow(dead_code)]
+unsafe fn sample_to_rgba(s: &IMFSample, w: u32, h: u32, default_stride: isize) -> Result<Vec<u8>> {
+    let row = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("largura inválida"))?;
+    if w == 0 || h == 0 || default_stride.unsigned_abs() < row {
+        bail!("frame inválido");
+    }
+    let len = row
+        .checked_mul(h as usize)
+        .ok_or_else(|| anyhow!("tamanho inválido"))?;
+    unsafe {
+        let buf = s.ConvertToContiguousBuffer()?;
+        let (p, pitch, b2) = match windows::core::Interface::cast::<IMF2DBuffer>(&buf) {
+            Ok(b2) => {
+                let (mut p, mut pitch) = (std::ptr::null_mut(), 0i32);
+                b2.Lock2D(&mut p, &mut pitch)?;
+                if p.is_null() || pitch.unsigned_abs() < w * 4 {
+                    let _ = b2.Unlock2D();
+                    return Err(anyhow!("frame inválido"));
+                }
+                (p, pitch as isize, Some(b2))
+            }
+            Err(_) => {
+                let (mut p, mut len_buf) = (std::ptr::null_mut(), 0u32);
+                buf.Lock(&mut p, None, Some(&mut len_buf))?;
+                let abs_stride = default_stride.unsigned_abs().max(row);
+                if p.is_null() || (len_buf as usize) < abs_stride * h as usize {
+                    let _ = buf.Unlock();
+                    return Err(anyhow!("frame curto"));
+                }
+                let start = if default_stride < 0 {
+                    p.add(abs_stride * (h as usize - 1))
+                } else {
+                    p
+                };
+                (
+                    start,
+                    if default_stride < 0 {
+                        -(abs_stride as isize)
+                    } else {
+                        abs_stride as isize
+                    },
+                    None,
+                )
+            }
+        };
+        let mut out = vec![0u8; len];
+        for y in 0..h as usize {
+            let src = std::slice::from_raw_parts(p.offset(y as isize * pitch), row);
+            let dst = &mut out[y * row..(y + 1) * row];
+            let (src_px, _) = src.as_chunks::<4>();
+            let (dst_px, _) = dst.as_chunks_mut::<4>();
+            for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        }
+        let unlock = match b2 {
+            Some(b2) => b2.Unlock2D().map_err(anyhow::Error::from),
+            None => buf.Unlock().map_err(anyhow::Error::from),
+        };
+        unlock?;
+        Ok(out)
+    }
+}
+
+#[allow(dead_code)] // public pre-live preview API for Tela 02 and contract tests
+impl WebcamPreview {
+    /// Starts a local RGBA preview for `link` (a Device Source symbolic link).
+    pub fn start(link: &str) -> Result<Self> {
+        Self::start_with_slot(link, WebcamPreviewSlot::new())
+    }
+
+    fn start_with_slot(link: &str, slot: WebcamPreviewSlot) -> Result<Self> {
+        #[cfg(test)]
+        if let Some(result) = test_preview(link, slot.clone()) {
+            return result;
+        }
+        if link.trim().is_empty() {
+            bail!("caminho de webcam inválido");
+        }
+        let link = link.to_string();
+        let preview = WebcamPreview::spawn(slot, "instscreen-webcam-preview", move |ctx| {
+            crate::prio::below_normal("Capture");
+            let _com = ComGuard::init();
+            let _mf = match MfGuard::init() {
+                Ok(g) => g,
+                Err(e) => {
+                    ctx.fail(format!("{e:#}"));
+                    return;
+                }
+            };
+            let (r, src, mut w, mut h, mut stride) =
+                match open_until(&link, || ctx.stop_requested()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !ctx.stop_requested() {
+                            ctx.fail(format!("{e:#}"));
+                        }
+                        return;
+                    }
+                };
+            if ctx.stop_requested() {
+                return;
+            }
+            let source = SendCom(src);
+            let cancel_source = SendCom(source.0.clone());
+            ctx.set_cancel(move || unsafe {
+                let src = cancel_source;
+                let _ = src.0.Shutdown();
+            });
+            while !ctx.stop_requested() {
+                let (mut flags, mut s) = (0u32, None);
+                let ok =
+                    unsafe { r.ReadSample(VIDEO, 0, None, Some(&mut flags), None, Some(&mut s)) };
+                if ctx.stop_requested() {
+                    break;
+                }
+                if ok.is_err()
+                    || flags
+                        & (MF_SOURCE_READERF_ERROR.0 as u32
+                            | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)
+                        != 0
+                {
+                    ctx.fail("A webcam foi desconectada.");
+                    break;
+                }
+                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0
+                    && let Ok((nw, nh, ns)) = unsafe { current_format(&r) }
+                    && nw > 0
+                    && nh > 0
+                {
+                    (w, h, stride) = (nw, nh, ns);
+                }
+                let Some(s) = s else { continue };
+                if ctx.stop_requested() {
+                    break;
+                }
+                if let Ok(rgba) = unsafe { sample_to_rgba(&s, w, h, stride) } {
+                    ctx.publish(w, h, rgba);
+                }
+            }
+            ctx.clear_cancel();
+            drop(source);
+        })?;
+        Ok(preview)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn webcam_preview_start_is_non_blocking_and_publishes_open_failure() {
+        let started = std::time::Instant::now();
+        let preview = super::WebcamPreview::start("instscreen-no-such-camera")
+            .expect("prévia inicia em background sem esperar retries/abertura");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(300),
+            "start bloqueou a UI por {:?} durante a abertura",
+            started.elapsed()
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
+        let error = loop {
+            if let Some(e) = preview.error() {
+                break e;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "falha de abertura não foi publicada em last_error"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(
+            error.to_ascii_lowercase().contains("desconectada"),
+            "erro inesperado: {error}"
+        );
+        let dropped = std::time::Instant::now();
+        drop(preview);
+        assert!(
+            dropped.elapsed() < std::time::Duration::from_secs(2),
+            "Drop da prévia bloqueou por {:?}",
+            dropped.elapsed()
+        );
+    }
+
     /// Needs a camera: `cargo test webcam -- --ignored`.
     #[test]
     #[ignore]

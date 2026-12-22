@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::capture::Source;
 use crate::encoder::{Encoder, EncoderKind, EncoderState, Layer, LayerRuntime, Track, UsableLayer};
 use crate::gpu::Gpu;
+use crate::media::webcam::{PreviewFrame, WebcamPreviewSlot};
 use crate::pipeline::{Preset, VideoPipeline};
 use crate::rtc::Hub;
 use crate::stats::{Sampler, Snapshot};
@@ -145,6 +146,72 @@ pub fn random_id(n: usize) -> String {
 }
 
 type PreviewTx = Arc<Mutex<Option<SyncSender<(Arc<[u8]>, Option<i64>)>>>>;
+
+/// Feeds one usable webcam access unit to the local preview decoder. Never
+/// blocks the encoder thread: a full queue asks for a fresh IDR, and a dead
+/// receiver releases the sender slot.
+fn forward_webcam_preview_frame(
+    frame: &crate::encoder::EncodedFrame,
+    tx_slot: &PreviewTx,
+    kf: &AtomicBool,
+) {
+    let Ok(mut guard) = tx_slot.lock() else {
+        return;
+    };
+    let Some(tx) = guard.as_ref() else {
+        return;
+    };
+    match tx.try_send((frame.data.clone(), None)) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => kf.store(true, Relaxed),
+        Err(TrySendError::Disconnected(_)) => {
+            *guard = None;
+            kf.store(true, Relaxed);
+        }
+    }
+}
+
+/// Lazy decoder behind the live local webcam preview: consumes the session's
+/// own webcam track access units (never opening a second camera capture),
+/// converts each decoded NV12 picture to RGBA and publishes it to the shared
+/// preview slot until stop is requested.
+fn webcam_preview_decode_loop(
+    rx: std::sync::mpsc::Receiver<(Arc<[u8]>, Option<i64>)>,
+    slot: WebcamPreviewSlot,
+    stop: Arc<AtomicBool>,
+    kf: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+) {
+    #[cfg(windows)]
+    let _com = crate::audio::ComGuard::init();
+    let mut decoder = match crate::decoder::Decoder::new() {
+        Ok(decoder) => decoder,
+        Err(e) => {
+            if let Ok(mut guard) = error.lock() {
+                *guard = Some(format!("Falha ao decodificar a prévia da webcam: {e:#}"));
+            }
+            return;
+        }
+    };
+    while !stop.load(Relaxed) {
+        let au = match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((au, _)) => au,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if stop.load(Relaxed) {
+            break;
+        }
+        let result = decoder.decode(&au, |frame| {
+            if let Some(rgba) = crate::media::webcam::nv12_to_rgba(&frame) {
+                slot.publish(frame.w, frame.h, rgba);
+            }
+        });
+        if result.is_err() {
+            kf.store(true, Relaxed);
+        }
+    }
+}
 
 /// Builds the hub's keyframe callback over the layer encoders registered
 /// once the pipeline is up. The cell holds only `Weak<Encoder>`: this is
@@ -365,9 +432,9 @@ pub(crate) fn titular_applied_kbps(
 /// Per-track control state (etapa 3, 2.1): the control loop's
 /// titular/applied-rate machine, duplicated per pipeline so screen
 /// and webcam layer sets, applied rates and FPS adaptation never
-/// share state. `gate` is `Some` only for the primary pipeline (the
-/// preview's usable-layer gate); a secondary webcam routes purely
-/// through the hub's per-peer selectors.
+/// share state. `gate` is `Some` on the primary pipeline and on the
+/// secondary webcam pipeline: it isolates the one usable layer fed to
+/// the local preview decoder (the hub still routes all layers).
 struct TrackCtl {
     pipeline: Arc<Mutex<Option<VideoPipeline>>>,
     track: Track,
@@ -400,7 +467,7 @@ fn control_track_tick(
     hub: &Hub,
     ctl: &mut TrackCtl,
     sampler: Option<&mut Sampler>,
-    preview_kf: &AtomicBool,
+    preview_kfs: &[&AtomicBool],
 ) -> TrackTick {
     let (snapshot, source_closed) = {
         let guard = ctl.pipeline.lock().unwrap();
@@ -411,7 +478,16 @@ fn control_track_tick(
                 snapshot: None,
             };
         };
-        if ctl.gate.is_some() && preview_kf.swap(false, Relaxed) {
+        let need_kf = if ctl.gate.is_some() {
+            let mut need = false;
+            for flag in preview_kfs {
+                need |= flag.swap(false, Relaxed);
+            }
+            need
+        } else {
+            false
+        };
+        if need_kf {
             p.force_keyframe();
         }
         let live = state_from_encoders(&p.encoders);
@@ -596,9 +672,26 @@ pub struct Session {
     /// screen-only, loudly logged). A webcam-only session's
     /// pipeline is `pipeline` above.
     webcam_pipeline: Arc<Mutex<Option<VideoPipeline>>>,
-    /// Start-time snapshot of the webcam pipeline, fallback for
-    /// `webcam_encoder_state()` when its encoders are gone.
-    webcam_enc_state: Option<EncoderState>,
+    /// Snapshot of the secondary webcam pipeline, fallback for
+    /// `webcam_encoder_state()` when its encoders are gone (cleared when off).
+    webcam_enc_state: Mutex<Option<EncoderState>>,
+    /// Shared local RGBA webcam preview buffer for the live toggle UI.
+    pub webcam_preview: Arc<Mutex<Option<PreviewFrame>>>,
+    webcam_preview_slot: WebcamPreviewSlot,
+    /// Lazy decoder fed by this session's own webcam track AUs (never a
+    /// second camera capture).
+    webcam_preview_tx: PreviewTx,
+    webcam_preview_kf: Arc<AtomicBool>,
+    webcam_preview_stop: Arc<AtomicBool>,
+    webcam_preview_thread: Mutex<Option<JoinHandle<()>>>,
+    webcam_preview_error: Arc<Mutex<Option<String>>>,
+    /// Camera source chosen for this session, kept for live WEBCAM ON/OFF.
+    webcam_source: Option<Source>,
+    /// Control-loop state for the secondary webcam track; `None` while off.
+    webcam_ctl: Arc<Mutex<Option<TrackCtl>>>,
+    webcam_gpu: Arc<Gpu>,
+    webcam_preset: Preset,
+    webcam_cursor: AtomicBool,
     /// Our own stream decoded back, as friends see it (only while `preview_on`; lazy-started).
     pub preview: Arc<Mutex<Option<crate::decoder::Nv12>>>,
     preview_on: Arc<AtomicBool>,
@@ -646,6 +739,16 @@ impl Session {
         if !has_screen && !has_webcam_cfg {
             bail!("nenhuma fonte (tela ou webcam) para transmitir");
         }
+        let webcam_source = cfg.webcam.clone();
+        let webcam_preview_slot = WebcamPreviewSlot::new();
+        let webcam_preview = webcam_preview_slot.frame_slot();
+        let webcam_preview_tx: PreviewTx = Arc::new(Mutex::new(None));
+        let webcam_preview_kf = Arc::new(AtomicBool::new(false));
+        let webcam_preview_stop = Arc::new(AtomicBool::new(false));
+        let webcam_preview_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let webcam_gpu = gpu.clone();
+        let webcam_preset = cfg.preset;
+        let webcam_cursor = AtomicBool::new(cfg.cursor);
         let primary_track = if has_screen {
             Track::Screen
         } else {
@@ -681,6 +784,7 @@ impl Session {
         // `select_initial` below).
         let usable_gate = Arc::new(UsableLayer::new_unselected());
         let gate2 = usable_gate.clone();
+        let (wptx_primary, wpkf_primary) = (webcam_preview_tx.clone(), webcam_preview_kf.clone());
         let pipeline = VideoPipeline::start_for(
             gpu.clone(),
             primary_source,
@@ -704,6 +808,9 @@ impl Session {
                 // stream (gate semantics unchanged, incl. runtime fallback).
                 if !gate2.accept_frame(f) {
                     return;
+                }
+                if primary_track == Track::Webcam {
+                    forward_webcam_preview_frame(f, &wptx_primary, &wpkf_primary);
                 }
                 if on.load(Relaxed)
                     && let Ok(mut guard) = ptx_slot.lock()
@@ -773,8 +880,13 @@ impl Session {
         // and the session continues screen-only — loudly, never as a
         // silent software webcam.
         let mut webcam_pipeline_started: Option<VideoPipeline> = None;
+        let mut webcam_gate_started: Option<Arc<UsableLayer>> = None;
         if has_screen && has_webcam_cfg {
             let h3 = hub.clone();
+            let wgate = Arc::new(UsableLayer::new_unselected());
+            let gate3 = wgate.clone();
+            let (wptx_secondary, wpkf_secondary) =
+                (webcam_preview_tx.clone(), webcam_preview_kf.clone());
             match VideoPipeline::start_for(
                 gpu.clone(),
                 cfg.webcam.as_ref().unwrap(),
@@ -791,6 +903,10 @@ impl Session {
                         f.layer,
                         f.producer,
                     );
+                    if !gate3.accept_frame(f) {
+                        return;
+                    }
+                    forward_webcam_preview_frame(f, &wptx_secondary, &wpkf_secondary);
                 },
             ) {
                 Ok(wp) => {
@@ -803,7 +919,9 @@ impl Session {
                     hub.set_on_keyframe_webcam_layer(encoder_layer_keyframe_callback(
                         webcam_encoders_cell.clone(),
                     ));
+                    wgate.select_initial(wp.encoder_state.usable_layer().unwrap_or(Layer::High));
                     wp.force_keyframe();
+                    webcam_gate_started = Some(wgate);
                     webcam_pipeline_started = Some(wp);
                 }
                 Err(e) => {
@@ -1051,13 +1169,13 @@ impl Session {
         );
         primary_ctl.base_fps = primary_base_fps;
         primary_ctl.cur_fps = primary_base_fps;
-        let secondary_ctl = webcam_enc_state.as_ref().map(|ws| {
+        let webcam_ctl = Arc::new(Mutex::new(webcam_enc_state.as_ref().map(|ws| {
             let mut ctl = TrackCtl::new(
                 webcam_pipeline.clone(),
                 Track::Webcam,
                 ws,
                 cfg.preset.kbps,
-                None,
+                webcam_gate_started.clone(),
                 false,
             );
             let webcam_fps = ws
@@ -1070,15 +1188,26 @@ impl Session {
             ctl.base_fps = webcam_fps;
             ctl.cur_fps = webcam_fps;
             ctl
-        });
+        })));
         let control = {
-            let (hub, stopped, stop_signal, end_reason, last, preview_kf) = (
+            let (
+                hub,
+                stopped,
+                stop_signal,
+                end_reason,
+                last,
+                preview_kf,
+                webcam_ctl,
+                webcam_preview_kf,
+            ) = (
                 hub.clone(),
                 stopped.clone(),
                 stop_signal.clone(),
                 end_reason.clone(),
                 last.clone(),
                 preview_kf.clone(),
+                webcam_ctl.clone(),
+                webcam_preview_kf.clone(),
             );
             let csv = cfg.stats_csv.clone();
             std::thread::Builder::new()
@@ -1093,7 +1222,9 @@ impl Session {
                         }
                     };
                     let mut primary_ctl = primary_ctl;
-                    let mut secondary_ctl = secondary_ctl;
+                    let screen_kfs = [preview_kf.as_ref()];
+                    let webcam_kfs = [webcam_preview_kf.as_ref()];
+                    let webcam_primary_kfs = [preview_kf.as_ref(), webcam_preview_kf.as_ref()];
                     while !stopped.load(Relaxed) {
                         let (lock, cv) = &*stop_signal;
                         let g = lock.lock().unwrap();
@@ -1108,12 +1239,21 @@ impl Session {
                         // snapshot, applied-rate hysteresis, adaptive
                         // FPS and the stats sample, all for the
                         // primary track.
-                        let tick = control_track_tick(
-                            &hub,
-                            &mut primary_ctl,
-                            Some(&mut sampler),
-                            &preview_kf,
-                        );
+                        let tick = if primary_ctl.track == Track::Webcam {
+                            control_track_tick(
+                                &hub,
+                                &mut primary_ctl,
+                                Some(&mut sampler),
+                                &webcam_primary_kfs,
+                            )
+                        } else {
+                            control_track_tick(
+                                &hub,
+                                &mut primary_ctl,
+                                Some(&mut sampler),
+                                &screen_kfs,
+                            )
+                        };
                         if tick.gone {
                             break;
                         }
@@ -1131,8 +1271,9 @@ impl Session {
                         // A closed camera ends the session like a
                         // closed window does (the track cannot be
                         // renegotiated away mid-share).
-                        if let Some(wctl) = secondary_ctl.as_mut() {
-                            let wtick = control_track_tick(&hub, wctl, None, &preview_kf);
+                        let mut wguard = webcam_ctl.lock().unwrap();
+                        if let Some(wctl) = wguard.as_mut() {
+                            let wtick = control_track_tick(&hub, wctl, None, &webcam_kfs);
                             if wtick.gone {
                                 break;
                             }
@@ -1142,11 +1283,12 @@ impl Session {
                                 break;
                             }
                         }
+                        drop(wguard);
                     }
                 })?
         };
 
-        Ok(Self {
+        let session = Self {
             room,
             room_acquisition: cfg.room_acquisition,
             hub,
@@ -1172,13 +1314,31 @@ impl Session {
             audio,
             pipeline,
             webcam_pipeline,
-            webcam_enc_state,
+            webcam_enc_state: Mutex::new(webcam_enc_state),
+            webcam_preview,
+            webcam_preview_slot,
+            webcam_preview_tx,
+            webcam_preview_kf,
+            webcam_preview_stop,
+            webcam_preview_thread: Mutex::new(None),
+            webcam_preview_error,
+            webcam_source,
+            webcam_ctl,
+            webcam_gpu,
+            webcam_preset,
+            webcam_cursor,
             preview,
             preview_on,
             preview_kf,
             preview_tx,
             _timer: timer,
-        })
+        };
+        if session.webcam_enabled()
+            && let Err(e) = session.start_webcam_preview()
+        {
+            eprintln!("[webcam] prévia local indisponível: {e:#}");
+        }
+        Ok(session)
     }
 
     /// True while this session holds the fixed room under its lease (real
@@ -1251,7 +1411,236 @@ impl Session {
         guard
             .as_ref()
             .map(|p| state_from_encoders(&p.encoders))
-            .or_else(|| self.webcam_enc_state.clone())
+            .or_else(|| self.webcam_enc_state.lock().unwrap().clone())
+    }
+
+    /// Shared local RGBA preview buffer for the live webcam toggle UI.
+    #[allow(dead_code)] // read by the UI layer / contract tests
+    pub fn webcam_preview(&self) -> Arc<Mutex<Option<PreviewFrame>>> {
+        self.webcam_preview.clone()
+    }
+
+    /// Latest local preview frame, if any.
+    #[allow(dead_code)] // convenience for the UI layer consuming webcam_preview
+    pub fn webcam_preview_frame(&self) -> Option<PreviewFrame> {
+        self.webcam_preview.lock().unwrap().clone()
+    }
+
+    /// Last decoder error from the active local preview, if any.
+    #[allow(dead_code)] // read by the UI layer / contract tests
+    pub fn webcam_preview_error(&self) -> Option<String> {
+        self.webcam_preview_error.lock().unwrap().clone()
+    }
+
+    /// Starts (`Some(_)`) or stops (`None`) the local RGBA preview. The preview
+    /// decodes the session's own webcam track bitstream, never reopening the
+    /// camera; stopping joins the decoder and clears the shared frame
+    /// deterministically.
+    #[allow(dead_code)] // called by the UI layer / contract tests
+    pub fn set_webcam_preview(&self, link: Option<&str>) -> Result<()> {
+        match link {
+            Some(_) => {
+                if self.webcam_enabled() {
+                    self.start_webcam_preview()?;
+                }
+                Ok(())
+            }
+            None => {
+                self.stop_webcam_preview();
+                Ok(())
+            }
+        }
+    }
+
+    fn start_webcam_preview(&self) -> Result<()> {
+        self.webcam_preview_error.lock().unwrap().take();
+        let mut sender = self.webcam_preview_tx.lock().unwrap();
+        if sender.is_some() {
+            return Ok(());
+        }
+        self.webcam_preview_stop.store(false, Relaxed);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Arc<[u8]>, Option<i64>)>(2);
+        let slot = self.webcam_preview_slot.clone();
+        let stop = self.webcam_preview_stop.clone();
+        let kf = self.webcam_preview_kf.clone();
+        let error = self.webcam_preview_error.clone();
+        let thread = std::thread::Builder::new()
+            .name("instscreen-webcam-preview".into())
+            .spawn(move || webcam_preview_decode_loop(rx, slot, stop, kf, error))?;
+        *sender = Some(tx);
+        drop(sender);
+        *self.webcam_preview_thread.lock().unwrap() = Some(thread);
+        self.force_webcam_keyframe();
+        Ok(())
+    }
+
+    fn force_webcam_keyframe(&self) {
+        let (has_screen, has_webcam) = self.hub.sender_tracks();
+        if !has_webcam {
+            return;
+        }
+        if !has_screen {
+            if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
+                p.force_keyframe();
+            }
+        } else {
+            let ctl = self.webcam_ctl.lock().unwrap();
+            if let Some(ctl) = ctl.as_ref()
+                && let Some(p) = ctl.pipeline.lock().unwrap().as_ref()
+            {
+                p.force_keyframe();
+            }
+        }
+    }
+
+    fn stop_webcam_preview(&self) {
+        self.webcam_preview_stop.store(true, Relaxed);
+        let sender = self.webcam_preview_tx.lock().unwrap().take();
+        drop(sender);
+        if let Some(thread) = self.webcam_preview_thread.lock().unwrap().take() {
+            let _ = thread.join();
+        }
+        self.webcam_preview_slot.clear();
+        self.webcam_preview_error.lock().unwrap().take();
+    }
+
+    /// Whether the live webcam track is currently on.
+    pub fn webcam_enabled(&self) -> bool {
+        self.hub.sender_tracks().1
+    }
+
+    #[allow(dead_code)] // UI alias
+    pub fn webcam_on(&self) -> bool {
+        self.webcam_enabled()
+    }
+
+    /// Selects/changes the camera source used by live WEBCAM ON/OFF without
+    /// touching the fixed room, HTTP server or the screen pipeline.
+    #[allow(dead_code)] // used by the UI when picking a camera before toggling on
+    pub fn set_webcam_source(&mut self, source: Option<Source>) {
+        self.webcam_source = source;
+    }
+
+    /// Live WEBCAM ON/OFF: starts/stops only the secondary webcam track in
+    /// place, preserving the room, HTTP server and screen session.
+    pub fn set_webcam_enabled(&mut self, on: bool) -> Result<()> {
+        let (has_screen, has_webcam) = self.hub.sender_tracks();
+        if on {
+            if has_webcam {
+                self.start_webcam_preview()?;
+                return Ok(());
+            }
+            if !has_screen {
+                bail!("Não é possível ligar a webcam sem a tela nesta sessão.");
+            }
+            let source = self
+                .webcam_source
+                .clone()
+                .context("Nenhuma webcam selecionada.")?;
+            let hub = self.hub.clone();
+            let wgate = Arc::new(UsableLayer::new_unselected());
+            let gate3 = wgate.clone();
+            let (wptx, wpkf) = (
+                self.webcam_preview_tx.clone(),
+                self.webcam_preview_kf.clone(),
+            );
+            let wp = VideoPipeline::start_for(
+                self.webcam_gpu.clone(),
+                &source,
+                self.webcam_preset,
+                self.webcam_cursor.load(Relaxed),
+                Track::Webcam,
+                true,
+                move |f| {
+                    hub.send_video_track(
+                        Track::Webcam,
+                        f.data.clone(),
+                        f.capture_time,
+                        f.keyframe,
+                        f.layer,
+                        f.producer,
+                    );
+                    if !gate3.accept_frame(f) {
+                        return;
+                    }
+                    forward_webcam_preview_frame(f, &wptx, &wpkf);
+                },
+            )
+            .context("falha ao ligar a webcam")?;
+            let webcam_encoders_cell: Arc<OnceLock<Vec<Weak<Encoder>>>> = Arc::new(OnceLock::new());
+            let _ = webcam_encoders_cell
+                .set(wp.encoders.iter().map(Arc::downgrade).collect::<Vec<_>>());
+            self.hub.set_webcam_available_layers_with_applied(
+                &nominal_layers(&wp.encoder_state),
+                titular_info(&wp.encoder_state).map(|info| (info.layer, info.initial_kbps)),
+            );
+            self.hub
+                .set_on_keyframe_webcam_layer(encoder_layer_keyframe_callback(
+                    webcam_encoders_cell,
+                ));
+            wgate.select_initial(wp.encoder_state.usable_layer().unwrap_or(Layer::High));
+            wp.force_keyframe();
+            let state = wp.encoder_state.clone();
+            let webcam_fps = state
+                .layers
+                .iter()
+                .map(|l| l.fps)
+                .max()
+                .unwrap_or(self.webcam_preset.fps)
+                .max(1);
+            let mut ctl = TrackCtl::new(
+                self.webcam_pipeline.clone(),
+                Track::Webcam,
+                &state,
+                self.webcam_preset.kbps,
+                Some(wgate),
+                false,
+            );
+            ctl.base_fps = webcam_fps;
+            ctl.cur_fps = webcam_fps;
+            {
+                let mut ctl_guard = self.webcam_ctl.lock().unwrap();
+                *self.webcam_pipeline.lock().unwrap() = Some(wp);
+                *ctl_guard = Some(ctl);
+            }
+            *self.webcam_enc_state.lock().unwrap() = Some(state);
+            self.hub.set_sender_tracks(has_screen, true);
+            if let Err(e) = self.start_webcam_preview() {
+                eprintln!("[webcam] prévia local indisponível: {e:#}");
+            }
+            Ok(())
+        } else {
+            if has_webcam && !has_screen {
+                bail!("Não é possível desligar a única fonte da sessão.");
+            }
+            self.stop_webcam_preview();
+            if !has_webcam {
+                return Ok(());
+            }
+            {
+                let mut ctl_guard = self.webcam_ctl.lock().unwrap();
+                let old = self.webcam_pipeline.lock().unwrap().take();
+                *ctl_guard = None;
+                drop(ctl_guard);
+                drop(old);
+            }
+            *self.webcam_enc_state.lock().unwrap() = None;
+            self.hub.set_webcam_available_layers_with_applied(&[], None);
+            self.hub.set_sender_tracks(has_screen, false);
+            Ok(())
+        }
+    }
+
+    #[allow(dead_code)] // UI toggle alias
+    pub fn set_webcam(&mut self, on: bool) -> Result<()> {
+        self.set_webcam_enabled(on)
+    }
+
+    #[allow(dead_code)] // UI toggle convenience
+    pub fn toggle_webcam(&mut self) -> Result<bool> {
+        let next = !self.webcam_enabled();
+        self.set_webcam_enabled(next)?;
+        Ok(next)
     }
 
     pub fn encoder_state(&self) -> EncoderState {
@@ -1530,6 +1919,7 @@ impl Drop for Session {
             cv.notify_all();
         }
         self.set_preview(false);
+        self.stop_webcam_preview();
         // Close locally BEFORE any slot is freed: gate shut (every
         // route refuses new offers at reservation/insertion), peers
         // closed, LAN/relay listeners down — only then do the
@@ -1550,7 +1940,12 @@ impl Drop for Session {
             let _ = c.join();
         }
         self.pipeline.lock().unwrap().take();
-        self.webcam_pipeline.lock().unwrap().take();
+        {
+            let mut ctl_guard = self.webcam_ctl.lock().unwrap();
+            self.webcam_pipeline.lock().unwrap().take();
+            *ctl_guard = None;
+        }
+        self.webcam_enc_state.lock().unwrap().take();
     }
 }
 
@@ -2086,5 +2481,332 @@ mod room_rotation_tests {
             1_000,
         );
         assert_eq!(fifth, AdmissionDecision::RoomFull);
+    }
+}
+
+#[cfg(test)]
+mod webcam_preview_contract_tests {
+    use super::*;
+    use crate::media::webcam::WebcamPreviewSlot;
+    use std::sync::Arc;
+
+    #[test]
+    fn webcam_toggle_keeps_fixed_room_and_screen_intact() {
+        let fixed_room = Room::generate();
+        let expected_id = fixed_room.id.clone();
+        let expected_token = fixed_room.token.clone();
+        let screen = Source::Monitor {
+            index: 0,
+            name: "Tela principal".into(),
+            w: 1920,
+            h: 1080,
+        };
+        let camera = Source::Webcam {
+            name: "Câmera de teste".into(),
+            link: "test://webcam-0".into(),
+        };
+        let mut cfg = SessionConfig {
+            screen: Some(screen.clone()),
+            webcam: Some(camera.clone()),
+            preset: Preset {
+                height: 1080,
+                fps: 60,
+                kbps: 9_000,
+            },
+            audio: crate::audio::AudioMode::Off,
+            upload_kbps: 20_000,
+            max_peers: 2,
+            http_port: 0,
+            relay: None,
+            stats_csv: None,
+            cursor: false,
+            room: fixed_room.clone(),
+            room_acquisition: None,
+        };
+        assert_eq!(cfg.tracks(), (true, true));
+        assert_eq!(cfg.room, fixed_room);
+        assert!(cfg.room.has_generated_shape());
+
+        cfg.webcam = None;
+        assert_eq!(
+            cfg.tracks(),
+            (true, false),
+            "webcam desligada mantém a tela"
+        );
+        assert_eq!(cfg.room.id, expected_id, "sala fixa preservada ao desligar");
+        assert_eq!(
+            cfg.room.token, expected_token,
+            "token fixo preservado ao desligar"
+        );
+        assert_eq!(cfg.screen, Some(screen.clone()));
+
+        cfg.webcam = Some(camera.clone());
+        assert_eq!(cfg.tracks(), (true, true), "webcam religada ao vivo");
+        assert_eq!(cfg.room.id, expected_id, "sala fixa preservada ao religar");
+        assert_eq!(
+            cfg.room.token, expected_token,
+            "token fixo preservado ao religar"
+        );
+        assert_eq!(cfg.screen, Some(screen));
+        assert_eq!(cfg.webcam, Some(camera));
+    }
+
+    #[test]
+    fn shared_webcam_preview_buffer_tracks_latest_frame() {
+        let slot = WebcamPreviewSlot::new();
+        let shared = slot.frame_slot();
+        assert!(shared.lock().unwrap().is_none());
+
+        let first: Arc<[u8]> = vec![10; 2 * 4].into();
+        let published = slot.publish(2, 1, first.clone()).expect("quadro válido");
+        assert_eq!((published.width, published.height), (2, 1));
+
+        let seen = shared
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("quadro no buffer compartilhado");
+        assert_eq!((seen.width, seen.height, seen.seq), (2, 1, 1));
+        assert_eq!(&*seen.rgba, &*first);
+
+        let second: Arc<[u8]> = vec![20; 3 * 4].into();
+        let published = slot.publish(1, 3, second.clone()).expect("quadro válido");
+        assert_eq!(published.seq, 2);
+
+        let seen = shared.lock().unwrap().clone().expect("quadro mais recente");
+        assert_eq!((seen.width, seen.height, seen.seq), (1, 3, 2));
+        assert_eq!(&*seen.rgba, &*second);
+    }
+
+    #[test]
+    fn webcam_preview_clears_deterministically_on_disable_and_exit() {
+        let slot = WebcamPreviewSlot::new();
+        let shared = slot.frame_slot();
+        let rgba: Arc<[u8]> = vec![30; 2 * 2 * 4].into();
+        let weak = Arc::downgrade(&rgba);
+        slot.publish(2, 2, rgba).expect("quadro válido");
+        assert!(shared.lock().unwrap().is_some());
+
+        slot.clear();
+        assert!(!slot.is_active(), "webcam desligada sem frame ativo");
+        assert!(
+            shared.lock().unwrap().is_none(),
+            "buffer compartilhado limpo ao desligar"
+        );
+        assert!(
+            weak.upgrade().is_none(),
+            "bytes do preview liberados ao desligar"
+        );
+
+        let next = slot.publish(1, 1, vec![1, 2, 3, 4]).expect("quadro válido");
+        assert!(next.seq > 1, "religar a webcam retoma a sequência");
+        let next_weak = Arc::downgrade(&next.rgba);
+        drop(next);
+        assert!(
+            next_weak.upgrade().is_some(),
+            "novo quadro ativo após religar"
+        );
+        drop(shared);
+        drop(slot);
+        assert!(
+            next_weak.upgrade().is_none(),
+            "buffer e frame liberados ao sair"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod live_webcam_session_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wait_until<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(value) = f() {
+                return Some(value);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn cfg_with(webcam: Option<Source>) -> SessionConfig {
+        SessionConfig {
+            screen: Some(crate::capture::test_source::source(320, 180)),
+            webcam,
+            preset: Preset {
+                height: 180,
+                fps: 15,
+                kbps: 800,
+            },
+            audio: crate::audio::AudioMode::Off,
+            upload_kbps: 5000,
+            max_peers: 2,
+            http_port: 0,
+            relay: None,
+            stats_csv: None,
+            cursor: false,
+            room: Room::generate(),
+            room_acquisition: None,
+        }
+    }
+
+    #[test]
+    fn webcam_toggle_preserves_fixed_room_http_and_screen() {
+        let broken_cam = Source::Webcam {
+            name: "Câmera de teste".into(),
+            link: "/dev/instscreen-no-such-video".into(),
+        };
+        let cfg = cfg_with(Some(broken_cam));
+        let expected_room = cfg.room.clone();
+        let mut session =
+            Session::start(Arc::new(Gpu::new().expect("linux gpu")), cfg).expect("sessão");
+        assert_eq!(session.tracks(), (true, false));
+        let lan = session.lan_links.clone();
+        let out = session.out_size();
+        let label = session.encoder_label();
+
+        session
+            .set_webcam_enabled(false)
+            .expect("desligar webcam já desligada é idempotente");
+        assert_eq!(session.tracks(), (true, false));
+        assert!(
+            session.set_webcam_enabled(true).is_err(),
+            "webcam inválida não pode ligar"
+        );
+        assert_eq!(session.tracks(), (true, false));
+        assert_eq!(
+            session.room.id, expected_room.id,
+            "sala fixa preservada ao alternar WEBCAM ON/OFF"
+        );
+        assert_eq!(session.room.token, expected_room.token);
+        assert_eq!(
+            session.lan_links, lan,
+            "mesmo servidor HTTP/sala, sem reiniciar"
+        );
+        assert_eq!(session.out_size(), out, "tela intacta");
+        assert_eq!(session.encoder_label(), label, "mesmo encoder da tela");
+        assert!(!session.is_stopped());
+    }
+
+    #[test]
+    fn session_webcam_preview_publishes_and_clears_on_disable_and_exit() {
+        let link = "test://webcam-track-preview";
+        let before = crate::webcam::test_track_open_count(link);
+        let mut cfg = cfg_with(Some(Source::Webcam {
+            name: "Câmera de teste".into(),
+            link: link.into(),
+        }));
+        cfg.screen = None;
+        let session =
+            Session::start(Arc::new(Gpu::new().expect("linux gpu")), cfg).expect("sessão webcam");
+        assert_eq!(session.tracks(), (false, true));
+        assert!(session.webcam_preview().lock().unwrap().is_none());
+
+        let frame = wait_until(Duration::from_secs(5), || {
+            session.webcam_preview().lock().unwrap().clone()
+        })
+        .expect("quadro na prévia da sessão vindo da faixa webcam");
+        assert!(frame.width > 0 && frame.height > 0);
+        assert_eq!(
+            frame.rgba.len(),
+            frame.width as usize * frame.height as usize * 4
+        );
+        assert_eq!(session.webcam_preview_error(), None);
+        let first_seq = frame.seq;
+        drop(frame);
+
+        let next = wait_until(Duration::from_secs(2), || {
+            session
+                .webcam_preview()
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|f| f.seq > first_seq)
+        })
+        .expect("prévia continua publicando quadros");
+        assert!(next.seq > first_seq);
+        drop(next);
+        assert_eq!(
+            crate::webcam::test_track_open_count(link),
+            before + 1,
+            "a transmissão ao vivo abre a câmera uma única vez"
+        );
+
+        session
+            .set_webcam_preview(Some(link))
+            .expect("prévia já ligada permanece ligada");
+        assert_eq!(
+            crate::webcam::test_track_open_count(link),
+            before + 1,
+            "set_webcam_preview não abre uma segunda captura da câmera"
+        );
+
+        let frame = wait_until(Duration::from_secs(2), || {
+            session.webcam_preview().lock().unwrap().clone()
+        })
+        .expect("quadro antes de parar");
+        let weak = Arc::downgrade(&frame.rgba);
+        drop(frame);
+        session.set_webcam_preview(None).expect("para prévia");
+        assert!(session.webcam_preview().lock().unwrap().is_none());
+        assert!(
+            weak.upgrade().is_none(),
+            "bytes do preview liberados ao desligar a prévia"
+        );
+
+        session
+            .set_webcam_preview(Some(link))
+            .expect("religa prévia");
+        let frame = wait_until(Duration::from_secs(5), || {
+            session.webcam_preview().lock().unwrap().clone()
+        })
+        .expect("quadro ao religar");
+        assert_eq!(
+            crate::webcam::test_track_open_count(link),
+            before + 1,
+            "religar a prévia não reabre a câmera"
+        );
+        let live_weak = Arc::downgrade(&frame.rgba);
+        drop(frame);
+        drop(session);
+        assert!(
+            live_weak.upgrade().is_none(),
+            "bytes do preview liberados ao sair da sessão"
+        );
+    }
+
+    #[test]
+    fn session_preview_does_not_open_second_camera_and_disable_clears() {
+        let mut session = Session::start(Arc::new(Gpu::new().expect("linux gpu")), cfg_with(None))
+            .expect("sessão");
+        session
+            .set_webcam_preview(Some("test://webcam-ok"))
+            .expect("sem faixa webcam não abre captura");
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            session.webcam_preview_frame().is_none(),
+            "sem faixa webcam a prévia não publica nem abre segunda câmera"
+        );
+
+        let rgba: Arc<[u8]> = vec![7; 2 * 2 * 4].into();
+        let weak = Arc::downgrade(&rgba);
+        session
+            .webcam_preview_slot
+            .publish(2, 2, rgba)
+            .expect("quadro manual válido");
+        assert!(session.webcam_preview_frame().is_some());
+        session
+            .set_webcam_enabled(false)
+            .expect("desligar webcam já desligada é idempotente");
+        assert!(session.webcam_preview().lock().unwrap().is_none());
+        assert!(
+            weak.upgrade().is_none(),
+            "set_webcam_enabled(false) limpa o buffer da prévia"
+        );
+        assert_eq!(session.webcam_preview_error(), None);
     }
 }
