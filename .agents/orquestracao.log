@@ -228,3 +228,5 @@
 2026-12-22 | 2.1-r4-lote | rejeitada | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | arquivo fora dos ALVOS (src/signal.rs, explicitamente fora de escopo no proposal.md) | 1 | pi ctx_e47acb89d914 | antigravity
 2026-12-22 | 2.1-r4-lote | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_9f35fe2992e4 | antigravity
 2026-12-22 | 2.1-r5-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 5 | codex ctx_03de4f398c15 | antigravity
+2026-12-22 | 2.1-r5-fix | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | pi ctx_d680356474aa | antigravity
+2026-12-22 | 2.1-r6-codex | revisão | ok (CI PR #35 verde: escopo, test Windows, linux, validar) | - | 6 | codex ctx_fd3c15fa8f45 | antigravity
