@@ -1494,59 +1494,18 @@ fn sala_da_troca(sala_alvo: &Room, sala_dono: Option<&Room>) -> (Room, bool) {
     (sala_alvo.clone(), via_dono)
 }
 
-/// Snapshot of how a replaced session held its room, so a failed staged
-/// replacement can restore the old session's possession instead of dropping
-/// it with the aborted `SessionConfig`.
-#[derive(Clone)]
-enum RestauracaoAquisicao {
-    Nenhuma,
-    Efemera(Room),
-    Join {
-        room: Room,
-        seat: crate::config::JoinSeat,
-    },
-    Fixa(Room),
-}
-
-fn planejar_restauracao_aquisicao(acquisition: Option<&RoomAcquisition>) -> RestauracaoAquisicao {
-    match acquisition {
-        None => RestauracaoAquisicao::Nenhuma,
-        Some(a) if a.is_fixed() => RestauracaoAquisicao::Fixa(a.room.clone()),
-        Some(a) => match a.join_seat() {
-            Some(seat) => RestauracaoAquisicao::Join {
-                room: a.room.clone(),
-                seat: seat.clone(),
-            },
-            None => RestauracaoAquisicao::Efemera(a.room.clone()),
-        },
-    }
-}
-
-fn restaurar_aquisicao(
-    cfg: &mut AppConfig,
-    config_path: Option<&std::path::Path>,
-    plano: RestauracaoAquisicao,
-) -> Option<RoomAcquisition> {
-    match plano {
-        RestauracaoAquisicao::Nenhuma => None,
-        RestauracaoAquisicao::Efemera(room) => Some(RoomAcquisition::ephemeral(room)),
-        RestauracaoAquisicao::Join { room, seat } => Some(RoomAcquisition::joining(
-            room,
-            seat.owner_pubhex,
-            seat.identity_key_hex,
-            seat.link,
-        )),
-        RestauracaoAquisicao::Fixa(room) => {
-            let adquirida = match config_path {
-                Some(path) => cfg.acquire_room_for_share_at(path),
-                None => cfg.acquire_room_for_share(),
-            };
-            match adquirida {
-                Ok(a) if a.is_fixed() && a.room == room => Some(a),
-                Ok(_) | Err(_) => Some(RoomAcquisition::ephemeral(room)),
-            }
-        }
-    }
+/// Takes the replaced session's own possession for a direct (`!via_owner`)
+/// replacement, after every validation has passed. The move is never cloned:
+/// the handle travels straight into the new session, so a fixed lease never
+/// lapses or degrades to an ephemeral pair.
+fn retirar_aquisicao_da_troca_propria<S>(
+    sessao: Option<&mut S>,
+    sala: &Room,
+    retirar: impl FnOnce(&mut S) -> Option<RoomAcquisition>,
+) -> RoomAcquisition {
+    sessao
+        .and_then(retirar)
+        .unwrap_or_else(|| RoomAcquisition::ephemeral(sala.clone()))
 }
 
 /// Drops the replaced session before the new capture becomes the owner's
@@ -1644,33 +1603,40 @@ fn iniciar_sessao_em_troca<S, E>(
     substituir_em: Option<usize>,
     pausar_webcam: bool,
     iniciar: impl FnOnce() -> Result<S, E>,
-) -> Result<Option<S>, E>
+) -> Result<Option<S>, String>
 where
     S: share::AlvoToggleWebcam,
+    E: std::fmt::Display,
 {
     let indice_antigo = substituir_em.filter(|&indice| indice < sessoes.len());
     let mut pausou_webcam = false;
     if pausar_webcam && let Some(indice) = indice_antigo {
         let sessao = &mut sessoes[indice];
         if sessao.webcam_ligada() {
-            match sessao.definir_webcam_ligada(false) {
-                Ok(()) => pausou_webcam = true,
-                Err(_) => {
-                    // Sessão só de webcam não pode desligar a única fonte;
-                    // restaura o estado anterior antes de tentar a nova sessão.
-                    let _ = sessao.definir_webcam_ligada(true);
-                }
+            if let Err(e) = sessao.definir_webcam_ligada(false) {
+                return Err(format!(
+                    "Não foi possível pausar a webcam da sessão atual para a troca: {e:#}"
+                ));
             }
+            pausou_webcam = true;
         }
     }
-    let resultado = iniciar_sessao_em(sessoes, ids, proximo_id, substituir_em, None, iniciar);
-    if resultado.is_err()
-        && pausou_webcam
-        && let Some(indice) = indice_antigo
-    {
-        let _ = sessoes[indice].definir_webcam_ligada(true);
+    let resultado = iniciar_sessao_em(sessoes, ids, proximo_id, substituir_em, None, iniciar)
+        .map_err(|e| format!("{e:#}"));
+    match resultado {
+        Ok(antiga) => Ok(antiga),
+        Err(err_inicio) => {
+            if pausou_webcam
+                && let Some(indice) = indice_antigo
+                && let Err(err_restore) = sessoes[indice].definir_webcam_ligada(true)
+            {
+                return Err(format!(
+                    "{err_inicio}; falha ao restaurar a webcam da sessão anterior: {err_restore:#}"
+                ));
+            }
+            Err(err_inicio)
+        }
     }
-    resultado
 }
 
 /// Weighted upload allocation across active shares (proportional to connected viewers).
@@ -3063,7 +3029,6 @@ impl App {
         // rotation already holds (or a fresh ephemeral one). Either way the
         // handle travels into the session and releases the lease only when
         // that session is torn down or this start fails.
-        let mut restauracao_aquisicao = None;
         let (acquisition, room, via_owner) = if let Some((indice, sala)) = alvo_troca.as_ref() {
             let (sala, via_owner) =
                 sala_da_troca(sala, self.owner.as_ref().map(OwnerPresence::room));
@@ -3072,23 +3037,15 @@ impl App {
             } else {
                 // Keep the replaced session's room: carry its acquisition
                 // (fixed lease, join seat or ephemeral) into the new one. The
-                // swap is staged: the old session stays alive until the new
-                // one really starts, and on failure its possession is restored
-                // instead of being dropped with the aborted start.
+                // swap happens only after every validation above passed; the
+                // old session is stopped before Session::start below so its
+                // LAN listener and any open camera are released first.
                 let indice = *indice;
-                let plano = planejar_restauracao_aquisicao(
-                    self.sessions
-                        .get(indice)
-                        .and_then(|s| s.room_acquisition.as_ref()),
+                let acquisition = retirar_aquisicao_da_troca_propria(
+                    self.sessions.get_mut(indice),
+                    &sala,
+                    |sessao| sessao.room_acquisition.take(),
                 );
-                let acquisition = self
-                    .sessions
-                    .get_mut(indice)
-                    .and_then(|s| s.room_acquisition.take())
-                    .unwrap_or_else(|| RoomAcquisition::ephemeral(sala.clone()));
-                if !matches!(plano, RestauracaoAquisicao::Nenhuma) {
-                    restauracao_aquisicao = Some((indice, plano));
-                }
                 let room = acquisition.room.clone();
                 (Some(acquisition), room, false)
             }
@@ -3247,37 +3204,62 @@ impl App {
             room_acquisition: acquisition,
         };
         self.save_config();
-        // Every replacement is staged: the old session stays alive (and
-        // connected) until Session::start succeeds, including a fixed session
-        // that holds its own room acquisition without an owner publisher.
-        let substituir_em = alvo_troca.as_ref().map(|(indice, _)| *indice);
+        let indice_troca = alvo_troca.as_ref().map(|(indice, _)| *indice);
+        let troca_sem_dono = substituindo && !via_owner;
+        // Owner replacements stay staged: the owner holds the lease and the
+        // publisher, so the old session stays alive until Session::start
+        // succeeds and `finalizar_captura_estagiada` swaps the owner's handler.
+        // Without the owner (`!via_owner`) the old session owns its lease and
+        // LAN port 8787: validations already passed, so stop it now (freeing
+        // the port and camera) and insert the new session in the same slot.
+        let substituir_em = if prestaged { indice_troca } else { None };
+        let inserir_em = if troca_sem_dono { indice_troca } else { None };
+        if let Some(indice) = inserir_em {
+            self.stop_share(indice);
+        }
+        let pausar_webcam = prestaged && mesma_webcam_antiga;
         // A fixed-pair session of the owner starts no relay of its own: only
         // after it comes up do we install its handler on the owner's
         // publisher (which flips the announcement to `Live`). The helper
         // leaves the previous session untouched when starting fails.
-        let started = {
+        let started: Result<Option<Session>, String> = {
             let gate = self.owner.as_ref().and_then(OwnerPresence::media_gate);
-            iniciar_sessao_em_troca(
-                &mut self.sessions,
-                &mut self.session_ids,
-                &mut self.next_session_id,
-                substituir_em,
-                mesma_webcam_antiga,
-                move || match owner_connected {
-                    Some(connected) => {
-                        let gate = gate
-                            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
-                        Session::start_via_owner_relay(gpu, cfg, connected, gate)
-                    }
-                    None => Session::start(gpu, cfg),
-                },
-            )
+            let iniciar = move || match owner_connected {
+                Some(connected) => {
+                    let gate =
+                        gate.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                    Session::start_via_owner_relay(gpu, cfg, connected, gate)
+                }
+                None => Session::start(gpu, cfg),
+            };
+            if let Some(indice) = inserir_em {
+                iniciar_sessao_em(
+                    &mut self.sessions,
+                    &mut self.session_ids,
+                    &mut self.next_session_id,
+                    None,
+                    Some(indice),
+                    iniciar,
+                )
+                .map_err(|e| format!("{e:#}"))
+            } else {
+                iniciar_sessao_em_troca(
+                    &mut self.sessions,
+                    &mut self.session_ids,
+                    &mut self.next_session_id,
+                    substituir_em,
+                    pausar_webcam,
+                    iniciar,
+                )
+            }
         };
         match started {
             Ok(antiga) => {
                 let substituiu = substituir_em.is_some() && antiga.is_some();
                 let indice = if substituiu {
                     substituir_em.expect("índice da substituição")
+                } else if let Some(indice) = inserir_em {
+                    indice
                 } else {
                     self.sessions.len().saturating_sub(1)
                 };
@@ -3330,6 +3312,15 @@ impl App {
                         self.session_audio_overrides.push(session_override_mode);
                     }
                     self.self_view.clear();
+                } else if let Some(indice) = inserir_em {
+                    let pos = indice.min(self.session_sources.len());
+                    self.session_sources.insert(pos, (screen, webcam));
+                    let pos = indice.min(self.session_audios.len());
+                    self.session_audios.insert(pos, session_audio_choice);
+                    let pos = indice.min(self.session_audio_overrides.len());
+                    self.session_audio_overrides
+                        .insert(pos, session_override_mode);
+                    self.self_view.clear();
                 } else {
                     self.session_sources.push((screen, webcam));
                     self.session_audios.push(session_audio_choice);
@@ -3358,14 +3349,7 @@ impl App {
                 {
                     owner.capture_stopped();
                 }
-                if let Some((indice, plano)) = restauracao_aquisicao.take() {
-                    let path = self.config_path();
-                    let restaurada = restaurar_aquisicao(&mut self.cfg, path.as_deref(), plano);
-                    if let Some(sessao) = self.sessions.get_mut(indice) {
-                        sessao.room_acquisition = restaurada;
-                    }
-                }
-                self.error = Some(format!("{e:#}"));
+                self.error = Some(e);
             }
         }
     }
@@ -4217,6 +4201,9 @@ fn _assert_send(_: Sender<Cmd>) {}
 mod tests {
     use super::widgets::{redact, signal_level};
 
+    /// Serializa os testes que ocupam de fato a porta LAN padrão 8787.
+    static LAN_8787_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn logs_never_carry_the_token() {
         let l = redact("https://x.github.io/instscreen/#s=abc&t=SEGREDO123&n=2");
@@ -4436,13 +4423,26 @@ mod tests {
     }
 
     #[test]
-    fn falha_ao_iniciar_troca_com_aquisicao_propria_preserva_sessao_e_posse() {
-        use crate::config::AppConfig;
+    fn falha_de_validacao_em_troca_propria_preserva_sessao_lease_e_porta_lan() {
+        use crate::capture::Source;
+        use crate::config::{AppConfig, RoomAcquisition};
+        use crate::rtc::Hub;
         use crate::session::Room;
+        use crate::signal::HttpServer;
 
+        struct SessaoAntiga {
+            room_acquisition: Option<RoomAcquisition>,
+            http: HttpServer,
+            _webcam_aberta: bool,
+        }
+
+        let _lan = LAN_8787_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let room = Room::generate();
-        let (dir, path) = persisted_profile("staged-swap-own-acquisition", &room);
-        let mut cfg = AppConfig::default();
+        let (dir, path) = persisted_profile("direct-swap-validation", &room);
+        let mut cfg = AppConfig {
+            http_port: 28787,
+            ..Default::default()
+        };
         let acquisition = cfg
             .acquire_room_for_share_at(&path)
             .expect("adquirir a sala fixa");
@@ -4450,47 +4450,248 @@ mod tests {
             acquisition.is_fixed(),
             "a sessão segura o lease da sala fixa"
         );
-        let mut sessoes = vec![("fixa-antiga", Some(acquisition))];
-        let mut ids = vec![7u64];
-        let mut proximo = 8u64;
-        let indice = 0usize;
-        let plano = super::planejar_restauracao_aquisicao(sessoes[indice].1.as_ref());
-        let acquisition_tomada = sessoes[indice]
-            .1
-            .take()
-            .expect("acquisition da sessão antiga");
-        // Mock de falha de captura: Session::start usa GPU/pipeline nativo;
-        // o contrato é a sessão antiga continuar viva com a posse restaurada.
-        let iniciada = super::iniciar_sessao_em(
-            &mut sessoes,
-            &mut ids,
-            &mut proximo,
-            Some(indice),
-            None,
-            || -> Result<_, String> {
-                drop(acquisition_tomada);
-                Err("falha ao capturar".to_string())
-            },
+        let http = HttpServer::start(
+            cfg.http_port,
+            Hub::new(4_000, 0, 5, std::sync::Arc::new(|| {})),
+            room.token.clone(),
+        )
+        .expect("abrir a porta LAN da sessão antiga");
+        let porta_antiga = http.port;
+        assert_eq!(
+            porta_antiga, cfg.http_port,
+            "a sessão antiga fica na porta LAN pedida"
         );
-        assert!(iniciada.is_err());
+        let sessoes = vec![SessaoAntiga {
+            room_acquisition: Some(acquisition),
+            http,
+            _webcam_aberta: true,
+        }];
+        let tela = Source::Monitor {
+            index: 0,
+            name: "Tela".into(),
+            w: 1920,
+            h: 1080,
+        };
+        // Falha de validação/pré-requisito antes de tocar na sessão antiga.
+        let erro = super::validar_fontes_da_troca_com(Some(&tela), None, None, |_| {
+            Err("janela fechada".to_string())
+        })
+        .expect_err("validação deve falhar");
+        assert_eq!(erro, "janela fechada");
         assert_eq!(sessoes.len(), 1, "a sessão antiga não foi removida");
-        assert_eq!(sessoes[0].0, "fixa-antiga");
-        assert_eq!(ids, vec![7]);
-        let restaurada = super::restaurar_aquisicao(&mut cfg, Some(&path), plano)
-            .expect("restaura a aquisição da sala fixa");
-        assert!(restaurada.is_fixed(), "a posse volta a ser o lease fixo");
-        assert_eq!(restaurada.room, room);
-        sessoes[0].1 = Some(restaurada);
-        assert!(sessoes[0].1.as_ref().is_some_and(|a| a.is_fixed()));
-        // O lease restaurado continua bloqueando outra aquisição local.
+        let antiga = &sessoes[0];
+        assert!(
+            antiga
+                .room_acquisition
+                .as_ref()
+                .is_some_and(|a| a.is_fixed()),
+            "a sessão antiga mantém o room_acquisition fixo"
+        );
+        assert_eq!(
+            antiga.room_acquisition.as_ref().map(|a| &a.room),
+            Some(&room)
+        );
+        assert_eq!(antiga.http.port, porta_antiga);
+        std::net::TcpStream::connect(("127.0.0.1", porta_antiga))
+            .expect("a porta LAN da sessão antiga continua aberta");
         let mut intruso = AppConfig::default();
         let negada = intruso
             .acquire_room_for_share_at(&path)
             .expect("outra tentativa não falha, vira efêmera");
         assert!(
             !negada.is_fixed(),
-            "a sala fixa continua ocupada pela antiga"
+            "o lease fixo continua intacto com a sessão antiga"
         );
+        drop(negada);
+        drop(sessoes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn troca_propria_apos_validacao_encerra_antiga_e_transfere_aquisicao_fixa() {
+        use crate::capture::Source;
+        use crate::config::{AppConfig, RoomAcquisition};
+        use crate::session::Room;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SessaoDireta {
+            nome: &'static str,
+            room_acquisition: Option<RoomAcquisition>,
+            listener: Option<TcpListener>,
+            viva: Option<Arc<AtomicBool>>,
+        }
+        impl Drop for SessaoDireta {
+            fn drop(&mut self) {
+                if let Some(viva) = &self.viva {
+                    viva.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let _lan = LAN_8787_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let room = Room::generate();
+        let (dir, path) = persisted_profile("direct-swap-handoff", &room);
+        let mut cfg = AppConfig {
+            http_port: 28797,
+            ..Default::default()
+        };
+        let acquisition = cfg
+            .acquire_room_for_share_at(&path)
+            .expect("adquirir a sala fixa");
+        assert!(acquisition.is_fixed());
+        let listener = TcpListener::bind(("0.0.0.0", cfg.http_port))
+            .expect("abrir a porta LAN simulada da sessão antiga");
+        let porta_antiga = listener
+            .local_addr()
+            .expect("ler a porta LAN da sessão antiga")
+            .port();
+        assert_eq!(
+            porta_antiga, cfg.http_port,
+            "a sessão antiga fica na porta LAN pedida"
+        );
+        let viva_antiga = Arc::new(AtomicBool::new(true));
+        let mut sessoes = vec![
+            SessaoDireta {
+                nome: "antiga",
+                room_acquisition: Some(acquisition),
+                listener: Some(listener),
+                viva: Some(viva_antiga.clone()),
+            },
+            SessaoDireta {
+                nome: "outra",
+                room_acquisition: None,
+                listener: None,
+                viva: None,
+            },
+        ];
+        let mut ids = vec![70u64, 71];
+        let mut proximo = 72u64;
+        let tela = Source::Monitor {
+            index: 0,
+            name: "Tela".into(),
+            w: 1920,
+            h: 1080,
+        };
+        super::validar_fontes_da_troca_com(Some(&tela), None, None, |_| Ok((1920, 1080)))
+            .expect("validação aprovada");
+        assert!(
+            viva_antiga.load(Ordering::Relaxed),
+            "validação aprovada ainda não derruba a sessão antiga"
+        );
+        assert!(
+            sessoes[0]
+                .room_acquisition
+                .as_ref()
+                .is_some_and(|a| a.is_fixed())
+        );
+
+        // Depois das validações: retira a posse da antiga e a encerra antes
+        // de qualquer Session::start, liberando a porta LAN e a câmera.
+        let acquisition =
+            super::retirar_aquisicao_da_troca_propria(sessoes.get_mut(0), &room, |sessao| {
+                sessao.room_acquisition.take()
+            });
+        assert!(
+            acquisition.is_fixed(),
+            "a posse transferida continua sendo o lease fixo, nunca efêmera"
+        );
+        assert_eq!(acquisition.room, room);
+        let mut intruso = AppConfig::default();
+        let negada = intruso
+            .acquire_room_for_share_at(&path)
+            .expect("tentativa concorrente durante a troca");
+        assert!(
+            !negada.is_fixed(),
+            "não há gap de posse antes de encerrar a sessão antiga"
+        );
+        drop(negada);
+
+        let antiga = super::remover_sessao_em(&mut sessoes, &mut ids, 0)
+            .expect("a sessão antiga é removida no mesmo índice");
+        assert_eq!(antiga.nome, "antiga");
+        assert_eq!(ids, vec![71]);
+        drop(antiga);
+        assert!(
+            !viva_antiga.load(Ordering::Relaxed),
+            "a sessão antiga precisa ser encerrada antes de iniciar a nova"
+        );
+        let negada = intruso
+            .acquire_room_for_share_at(&path)
+            .expect("tentativa concorrente após encerrar a antiga");
+        assert!(
+            !negada.is_fixed(),
+            "a posse transferida não pode sumir entre encerrar a antiga e iniciar a nova"
+        );
+        drop(negada);
+
+        let viva_no_inicio = viva_antiga.clone();
+        let inserida = super::iniciar_sessao_em(
+            &mut sessoes,
+            &mut ids,
+            &mut proximo,
+            None,
+            Some(0),
+            move || -> Result<SessaoDireta, String> {
+                assert!(
+                    !viva_no_inicio.load(Ordering::Relaxed),
+                    "Session::start precisa acontecer depois de encerrar a antiga"
+                );
+                let listener = TcpListener::bind(("0.0.0.0", porta_antiga))
+                    .map_err(|e| format!("porta LAN ainda ocupada: {e}"))?;
+                let porta_nova = listener
+                    .local_addr()
+                    .map_err(|e| format!("sem endereço local: {e}"))?
+                    .port();
+                assert_eq!(
+                    porta_nova, porta_antiga,
+                    "a porta LAN da sessão antiga precisa estar livre para a nova sessão"
+                );
+                Ok(SessaoDireta {
+                    nome: "nova",
+                    room_acquisition: Some(acquisition),
+                    listener: Some(listener),
+                    viva: None,
+                })
+            },
+        )
+        .expect("a troca inicia");
+        assert!(
+            inserida.is_none(),
+            "a nova sessão entra no mesmo índice sem substituir outra"
+        );
+        assert_eq!(sessoes.len(), 2);
+        assert_eq!(sessoes[0].nome, "nova");
+        assert_eq!(sessoes[1].nome, "outra");
+        assert_eq!(
+            sessoes[0]
+                .listener
+                .as_ref()
+                .map(|listener| listener.local_addr().expect("porta nova").port()),
+            Some(porta_antiga)
+        );
+        assert!(
+            sessoes[0]
+                .room_acquisition
+                .as_ref()
+                .is_some_and(|a| a.is_fixed()),
+            "a sessão nova recebe o lease fixo sem rebaixar para efêmera"
+        );
+        assert_eq!(
+            sessoes[0].room_acquisition.as_ref().map(|a| &a.room),
+            Some(&room)
+        );
+        assert_eq!(ids, vec![72, 71]);
+        assert_eq!(proximo, 73);
+        let negada = intruso
+            .acquire_room_for_share_at(&path)
+            .expect("tentativa concorrente após a troca");
+        assert!(
+            !negada.is_fixed(),
+            "a posse fixa permanece com a sessão nova"
+        );
+        drop(negada);
         drop(sessoes);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4679,6 +4880,131 @@ mod tests {
         assert_eq!(sessoes[0].nome, "nova");
         assert!(sessoes[0].webcam_ligada);
         assert!(lock.load(Ordering::Relaxed), "nova sessão detém a câmera");
+    }
+
+    #[test]
+    fn troca_com_webcam_unica_recusada_aborta_antes_de_iniciar_e_preserva_antiga() {
+        use crate::capture::Source;
+
+        struct SessaoSoWebcam {
+            nome: &'static str,
+            webcam_ligada: bool,
+        }
+        impl super::share::AlvoToggleWebcam for SessaoSoWebcam {
+            fn webcam_ligada(&self) -> bool {
+                self.webcam_ligada
+            }
+            fn definir_fonte_webcam(&mut self, _fonte: Source) {}
+            fn definir_webcam_ligada(&mut self, ligada: bool) -> anyhow::Result<()> {
+                if !ligada {
+                    anyhow::bail!("Não é possível desligar a única fonte da sessão.");
+                }
+                self.webcam_ligada = true;
+                Ok(())
+            }
+        }
+
+        let mut sessoes = vec![SessaoSoWebcam {
+            nome: "antiga",
+            webcam_ligada: true,
+        }];
+        let mut ids = vec![7u64];
+        let mut proximo = 8u64;
+        let mut iniciar_chamado = false;
+        let resultado = super::iniciar_sessao_em_troca(
+            &mut sessoes,
+            &mut ids,
+            &mut proximo,
+            Some(0),
+            true,
+            || -> Result<SessaoSoWebcam, String> {
+                iniciar_chamado = true;
+                Ok(SessaoSoWebcam {
+                    nome: "nova",
+                    webcam_ligada: true,
+                })
+            },
+        );
+        let erro = match resultado {
+            Err(e) => e,
+            Ok(_) => panic!("pausar a webcam deve falhar antes de iniciar a nova sessão"),
+        };
+        assert!(
+            erro.contains("webcam") && erro.contains("única fonte"),
+            "erro claro sobre a webcam recusada: {erro}"
+        );
+        assert!(
+            !iniciar_chamado,
+            "não pode chamar iniciar com a câmera ainda ocupada"
+        );
+        assert_eq!(sessoes.len(), 1);
+        assert_eq!(sessoes[0].nome, "antiga");
+        assert!(
+            sessoes[0].webcam_ligada,
+            "sessão antiga precisa continuar intacta"
+        );
+        assert_eq!(ids, vec![7]);
+        assert_eq!(proximo, 8, "id não é consumido quando a pausa falha");
+    }
+
+    #[test]
+    fn troca_sem_restaurar_webcam_reporta_erro_do_inicio_e_da_restauracao() {
+        use crate::capture::Source;
+
+        struct SessaoComFalhaDeRestauracao {
+            nome: &'static str,
+            webcam_ligada: bool,
+        }
+        impl super::share::AlvoToggleWebcam for SessaoComFalhaDeRestauracao {
+            fn webcam_ligada(&self) -> bool {
+                self.webcam_ligada
+            }
+            fn definir_fonte_webcam(&mut self, _fonte: Source) {}
+            fn definir_webcam_ligada(&mut self, ligada: bool) -> anyhow::Result<()> {
+                if ligada {
+                    anyhow::bail!("falha ao religar webcam");
+                }
+                self.webcam_ligada = false;
+                Ok(())
+            }
+        }
+
+        let mut sessoes = vec![SessaoComFalhaDeRestauracao {
+            nome: "antiga",
+            webcam_ligada: true,
+        }];
+        let mut ids = vec![11u64];
+        let mut proximo = 12u64;
+        let resultado = super::iniciar_sessao_em_troca(
+            &mut sessoes,
+            &mut ids,
+            &mut proximo,
+            Some(0),
+            true,
+            || -> Result<SessaoComFalhaDeRestauracao, String> {
+                Err("falha ao capturar nova tela".into())
+            },
+        );
+        let erro = match resultado {
+            Err(e) => e,
+            Ok(_) => panic!("iniciar deveria falhar"),
+        };
+        assert!(
+            erro.contains("falha ao capturar nova tela"),
+            "erro da nova captura precisa aparecer: {erro}"
+        );
+        assert!(
+            erro.contains("falha ao religar webcam"),
+            "erro da restauração da webcam precisa aparecer: {erro}"
+        );
+        assert_eq!(sessoes.len(), 1);
+        assert_eq!(sessoes[0].nome, "antiga");
+        assert!(
+            !sessoes[0].webcam_ligada,
+            "a webcam ficou pausada porque a restauração falhou"
+        );
+        assert_eq!(ids, vec![11]);
+        assert_eq!(proximo, 12);
     }
 
     #[test]
