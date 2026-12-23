@@ -1524,6 +1524,22 @@ impl Watch {
     }
 }
 
+/// Last step before the process exits: asks every watch to leave and gives the
+/// connected ones a moment to say goodbye, so the transmitter frees their slot
+/// at once. Dropping a `Watch` alone never waits (see its `Drop`).
+pub(crate) fn leave_before_exit<'a>(watches: impl Iterator<Item = &'a Watch> + Clone) {
+    for w in watches.clone() {
+        w.stop.store(true, Relaxed);
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let leaving = |w: &Watch| {
+        w.dtls_connected.load(Relaxed) && w.thread.as_ref().is_some_and(|t| !t.is_finished())
+    };
+    while Instant::now() < deadline && watches.clone().any(leaving) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 impl Drop for Watch {
     fn drop(&mut self) {
         // Don't join: signaling can block for up to 20 s and this runs on the UI thread.
@@ -3459,18 +3475,7 @@ fn run(
     let mut last_gate_media = Instant::now() - Duration::from_secs(10);
     let result = loop {
         if ctx.stop.load(Relaxed) {
-            rtc.disconnect();
-            while let Ok(out) = rtc.poll_output() {
-                match out {
-                    Output::Transmit(t) => {
-                        if let Some((_, s)) = sock_map.iter().find(|(a, _)| *a == t.source) {
-                            let _ = s.send_to(&t.contents, t.destination);
-                        }
-                    }
-                    Output::Timeout(_) => break,
-                    Output::Event(_) => {}
-                }
-            }
+            crate::rtc::say_goodbye(&mut rtc, &sock_map);
             break Err((End::Stopped, connected));
         }
         let timeout = loop {
@@ -3486,6 +3491,8 @@ fn run(
                     }
                 }
                 Output::Event(e) => match e {
+                    // The transmitter said goodbye: leave the frozen image now.
+                    Event::Closed => break None,
                     Event::Connected => {
                         if !connected {
                             connected_at = Some(Instant::now());

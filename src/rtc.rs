@@ -154,7 +154,14 @@ pub struct PeerInfo {
     pub webcam_layer: Option<String>,
     pub loss_pct: Option<f32>,
     pub sent_kbps: u32,
+    /// Last packet this viewer sent us (media feedback, STUN, control).
+    #[serde(skip)]
+    pub last_rx: Option<Instant>,
 }
+
+/// Silence after which a viewer is taken for gone when its own name asks to
+/// come back to a full room; a live one sends feedback many times a second.
+const SILENT_VIEWER: Duration = Duration::from_secs(3);
 
 enum Msg {
     Packet {
@@ -4195,6 +4202,33 @@ impl Hub {
         }
     }
 
+    /// A viewer that crashed or lost the network keeps its slot until ICE
+    /// gives up (~25 s), so coming back to a full room was refused by its own
+    /// ghost. Frees the slot of a same-named viewer that went silent.
+    fn drop_silent_namesake(&self, name: &str) {
+        let targets = {
+            let mut peers = self.peers.lock().unwrap();
+            let full = peers.len() + self.reservations.lock().unwrap().len()
+                >= *self.max_peers.lock().unwrap();
+            let ghost = peers.iter().position(|p| {
+                let info = p.info.lock().unwrap();
+                info.name.eq_ignore_ascii_case(name)
+                    && info.last_rx.unwrap_or(p.started).elapsed() >= SILENT_VIEWER
+            });
+            let (true, Some(i)) = (full, ghost) else {
+                return;
+            };
+            let ghost = peers.remove(i);
+            ghost.closed.store(true, Relaxed);
+            let _ = ghost.tx.send(Msg::Close);
+            self.peer_count.store(peers.len(), Relaxed);
+            self.reconsider_webcam_after_budget_freed(&peers)
+        };
+        for target in targets {
+            self.request_track_keyframe(Track::Webcam, target);
+        }
+    }
+
     /// Private stream and `name` not accepted yet: keeps them in the waiting list and returns
     /// what their viewer shows while it asks again. None: let them in.
     pub fn knock(&self, name: &str) -> Option<String> {
@@ -4504,6 +4538,7 @@ impl Hub {
         if has_name(&self.banned.lock().unwrap(), &clean) {
             bail!("Quem transmite removeu ou recusou você nesta transmissão.");
         }
+        self.drop_silent_namesake(&clean);
         // Which offered video MIDs map to which sender track
         // (etapa 3, 2.1) decides what this peer is priced for: the
         // assignment reads the offer's own labels/order against the
@@ -4782,6 +4817,25 @@ impl Hub {
         }
         Ok(answer_json)
     }
+}
+
+/// Ends a connection telling the other side (RTCP BYE + DTLS close_notify), so
+/// it reacts at once instead of waiting ICE out. `close` drops queued media, and
+/// a lost goodbye only falls back to the usual timeouts.
+pub(crate) fn say_goodbye(rtc: &mut Rtc, sock_map: &[(SocketAddr, Arc<UdpSocket>)]) {
+    let _ = rtc.close();
+    while let Ok(out) = rtc.poll_output() {
+        match out {
+            Output::Transmit(t) => {
+                if let Some((_, s)) = sock_map.iter().find(|(a, _)| *a == t.source) {
+                    let _ = s.send_to(&t.contents, t.destination);
+                }
+            }
+            Output::Timeout(_) => break,
+            Output::Event(_) => {}
+        }
+    }
+    rtc.disconnect();
 }
 
 /// Sockets plus the router mappings that must stay alive for the whole ICE session.
@@ -6102,18 +6156,7 @@ fn run_peer(
         // (and emitting) whatever sits ahead of the Close. The flush
         // below is the same disconnect path as the Close arm.
         if closed.load(Relaxed) {
-            rtc.disconnect();
-            while let Ok(out) = rtc.poll_output() {
-                match out {
-                    Output::Transmit(t) => {
-                        if let Some((_, s)) = sock_map.iter().find(|(a, _)| *a == t.source) {
-                            let _ = s.send_to(&t.contents, t.destination);
-                        }
-                    }
-                    Output::Timeout(_) => break,
-                    Output::Event(_) => {}
-                }
-            }
+            say_goodbye(&mut rtc, &sock_map);
             return Ok(());
         }
         let timeout = loop {
@@ -6125,6 +6168,8 @@ fn run_peer(
                     }
                 }
                 Output::Event(e) => match e {
+                    // The viewer left: free its slot now, not when ICE expires.
+                    Event::Closed => return Ok(()),
                     Event::Connected => {
                         connected = true;
                         disconnected_at = None;
@@ -6750,6 +6795,7 @@ fn run_peer(
                                 },
                             );
                             if !closed.load(Relaxed) && rtc.accepts(&input) {
+                                info.lock().unwrap().last_rx = Some(now);
                                 rtc.handle_input(input)?;
                             }
                         }
@@ -7038,20 +7084,7 @@ fn run_peer(
                         }
                     }
                     Msg::Close => {
-                        rtc.disconnect();
-                        while let Ok(out) = rtc.poll_output() {
-                            match out {
-                                Output::Transmit(t) => {
-                                    if let Some((_, s)) =
-                                        sock_map.iter().find(|(a, _)| *a == t.source)
-                                    {
-                                        let _ = s.send_to(&t.contents, t.destination);
-                                    }
-                                }
-                                Output::Timeout(_) => break,
-                                Output::Event(_) => {}
-                            }
-                        }
+                        say_goodbye(&mut rtc, &sock_map);
                         return Ok(());
                     }
                 }
@@ -10167,6 +10200,39 @@ mod tests {
         hub.peer_count
             .store(hub.peers.lock().unwrap().len(), Relaxed);
         (rx, queued_video, needs_kf, info)
+    }
+
+    #[test]
+    fn returning_viewer_replaces_only_its_own_silent_ghost() {
+        let hub = Hub::new(4000, 0, 2, Arc::new(|| {}));
+        let join = |id, name: &str, silent_secs| {
+            let sel = LayerSelector::new(LayerRates::default());
+            let (rx, _, _, info) = fake_peer(&hub, id, sel, true, None);
+            let mut info = info.lock().unwrap();
+            info.name = name.into();
+            info.last_rx = Instant::now().checked_sub(Duration::from_secs(silent_secs));
+            rx
+        };
+        let names = || {
+            let mut n: Vec<_> = hub.peers().into_iter().map(|p| p.name).collect();
+            n.sort();
+            n
+        };
+        let ana = join(1, "Ana", 10);
+        hub.drop_silent_namesake("Ana");
+        assert_eq!(names(), ["Ana"], "sobra vaga: ninguém sai");
+        let _bia = join(2, "Bia", 0);
+        hub.drop_silent_namesake("Rui");
+        hub.drop_silent_namesake("Bia");
+        assert_eq!(
+            names(),
+            ["Ana", "Bia"],
+            "outro nome ou conexão viva não sai"
+        );
+        hub.drop_silent_namesake("ana");
+        assert_eq!(names(), ["Bia"]);
+        assert!(matches!(ana.try_recv(), Ok(Msg::Close)));
+        assert_eq!(hub.peer_count.load(Relaxed), 1);
     }
 
     /// Unregistered peer for insertion tests (mirrors the Peer
@@ -15339,6 +15405,38 @@ mod tests {
                 let _ = thread.join();
             }
         }
+    }
+
+    /// Quem encerra avisa o outro lado: sem a despedida, o viewer ficava 10 s
+    /// "ao vivo" numa imagem congelada e a vaga de quem saía durava ~25 s.
+    #[test]
+    fn both_sides_notice_a_goodbye_at_once() {
+        let connected = || {
+            let mut pair = MediaAddedLoopback::new_with_tracks(1, false, true, true, false);
+            // Uma sessão de verdade: com o canal de controle ainda abrindo,
+            // o str0m engole a despedida e valem os prazos de sempre.
+            assert!(pair.wait_until(Duration::from_secs(10), |p| p.control_open));
+            assert!(pair.wait_for_au(Track::Screen));
+            pair
+        };
+        let mut pair = connected();
+        pair.hub.close_all();
+        assert!(
+            pair.wait_until(Duration::from_secs(2), |p| !p.viewer.is_alive()),
+            "o viewer percebe o fim da transmissão"
+        );
+        let mut pair = connected();
+        let addr = pair.viewer_sock.local_addr().unwrap();
+        let socks = [(addr, pair.viewer_sock.clone())];
+        say_goodbye(&mut pair.viewer, &socks);
+        assert!(
+            pair.wait_until(Duration::from_secs(2), |p| p
+                .peer_thread
+                .as_ref()
+                .unwrap()
+                .is_finished()),
+            "o host percebe a saída do viewer"
+        );
     }
 
     /// Regressão ponta a ponta do bug do MID de tela atribuído

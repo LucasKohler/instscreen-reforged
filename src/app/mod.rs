@@ -4050,6 +4050,7 @@ impl App {
             match rx.try_recv() {
                 Ok(Ok(())) => {
                     self.stop_all();
+                    crate::viewer::leave_before_exit(self.watches.iter().map(|s| &s.watch));
                     self.stop_all_watches(ctx);
                     std::process::exit(0);
                 }
@@ -4240,6 +4241,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::viewer::leave_before_exit(self.watches.iter().map(|s| &s.watch));
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             self.handle_cmd(ctx, cmd);

@@ -537,6 +537,7 @@ fn watch_test(a: &Args) -> Result<()> {
             ),
         }
     }
+    viewer::leave_before_exit(std::iter::once(&w));
     Ok(())
 }
 
