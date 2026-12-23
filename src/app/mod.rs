@@ -1,6 +1,6 @@
 //! Desktop UI (egui) + tray icon + global hotkeys.
 //!
-//! Three top-level tabs in the top bar: "Transmitir" (ready / live), "Assistir" (native viewer),
+//! Three areas reached from the page headers: "Transmitir" (ready / live), "Assistir" (native viewer),
 //! and "Configurações" (name, audio output, stream, shortcuts & network). Closing the window
 //! hides it to the tray (D10, D11).
 
@@ -8,6 +8,8 @@
 mod linux_ipc;
 mod settings;
 mod share;
+#[cfg(test)]
+mod telas_png;
 mod theme;
 mod watch;
 pub(crate) mod widgets;
@@ -4042,25 +4044,29 @@ impl App {
     }
 
     /// "Atualizar para vX": one click downloads, checks and restarts on the new version.
-    fn update_button(&mut self, ui: &mut egui::Ui) {
+    /// Follows a running update on every screen, so it finishes wherever the user is.
+    fn poll_update(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.updating {
             match rx.try_recv() {
                 Ok(Ok(())) => {
                     self.stop_all();
-                    self.stop_all_watches(ui.ctx());
+                    self.stop_all_watches(ctx);
                     std::process::exit(0);
                 }
                 Ok(Err(e)) => {
                     self.update_err = Some(e);
                     self.updating = None;
                 }
-                Err(_) => {
-                    ui.label(muted("Baixando a nova versão…", 12.5));
-                    ui.spinner();
-                    ui.ctx().request_repaint_after(Duration::from_millis(200));
-                    return;
-                }
+                Err(_) => ctx.request_repaint_after(Duration::from_millis(200)),
             }
+        }
+    }
+
+    fn update_button(&mut self, ui: &mut egui::Ui) {
+        if self.updating.is_some() {
+            ui.spinner();
+            ui.label(muted("Baixando a nova versão…", 12.5));
+            return;
         }
         let Some(r) = self.update.lock().unwrap().clone() else {
             return;
@@ -4092,120 +4098,88 @@ impl App {
         }
     }
 
-    /// Logo, the navigation tabs, and on the right the update button and the tally light.
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            logo(ui);
-            ui.add_space(12.0);
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let tela = self.tela();
-            let live = (!self.sessions.is_empty()).then_some(live());
-            let na_transmissao = matches!(tela, Tela::Inicio | Tela::Escolher | Tela::Transmitindo);
-            if tab(ui, na_transmissao, "Transmitir", live).clicked() {
-                self.ir_para_aba(Intencao::Inicio);
-            }
-            let watching = (!self.watches.is_empty()).then_some(ok());
-            let na_assistida = matches!(
-                tela,
-                Tela::Aguardando | Tela::Conectando | Tela::Assistindo | Tela::Erro
-            );
-            if tab(ui, na_assistida, "Assistir", watching).clicked() {
-                self.ir_para_aba(Intencao::Assistir);
-            }
-            if tab(ui, tela == Tela::Config, "Configurações", None).clicked() {
-                let cur = self.settings_tab;
-                self.open_settings(cur);
-            }
-            if tela == Tela::Config && ghost(ui, "Voltar", 28.0).clicked() {
-                self.voltar();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                let roomy = ui.available_width() > 480.0;
-                self.tally(ui, roomy);
-                if roomy {
-                    ui.label(
-                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                            .size(11.5)
-                            .color(dim()),
-                    );
-                }
-                self.update_button(ui);
+    /// Dismissible warning floating under the header.
+    fn error_banner(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.error.clone() else {
+            return;
+        };
+        let width = (ctx.content_rect().width() - 48.0).min(640.0);
+        egui::Area::new(egui::Id::unique("error-banner"))
+            .anchor(
+                egui::Align2::CENTER_TOP,
+                vec2(0.0, header_height(ctx) + 12.0),
+            )
+            .show(ctx, |ui| {
+                ChamferFrame::new(surface_2())
+                    .stroke(Stroke::new(1.0, warn()))
+                    .cut(CHAMFER_SM)
+                    .margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 32.0);
+                        ui.horizontal(|ui| {
+                            ui.label(icon(I_WARN, 16.0, warn()));
+                            let room = (ui.available_width() - 90.0).max(40.0);
+                            ui.allocate_ui(vec2(room, 20.0), |ui| {
+                                ui.add(egui::Label::new(RichText::new(e).color(warn())).wrap());
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ghost(ui, "Fechar", 28.0).clicked() {
+                                        self.error = None;
+                                    }
+                                },
+                            );
+                        });
+                    });
             });
-        });
     }
 
-    /// The status light: PRONTO, ASSISTINDO, or red AO VIVO with the time and the audience.
-    fn tally(&self, ui: &mut egui::Ui, roomy: bool) {
-        let first = self.sessions.iter().min_by_key(|s| s.started);
-        let (fill, line, dot, head, tail) = match first {
-            Some(s) => {
-                let n: usize = self
-                    .sessions
-                    .iter()
-                    .map(|s| s.hub.peers().iter().filter(|p| p.connected).count())
-                    .sum();
-                let screens = match self.sessions.len() {
-                    1 => String::new(),
-                    k => format!("{k} telas · "),
-                };
-                (
-                    live(),
-                    live(),
-                    Color32::WHITE,
-                    format!("AO VIVO  {}", hms(s.started.elapsed())),
-                    match n {
-                        0 => format!("{screens}ninguém assistindo ainda"),
-                        1 => format!("{screens}1 assistindo"),
-                        n => format!("{screens}{n} assistindo"),
-                    },
-                )
-            }
-            None if !self.watches.is_empty() => (
-                input(),
-                line(),
-                ok(),
-                "ASSISTINDO".to_string(),
-                self.focused()
-                    .and_then(|s| self.stream_name(&s.link))
-                    .unwrap_or_default(),
-            ),
-            None => (
-                input(),
-                line(),
-                dim(),
-                "PRONTO".to_string(),
-                if self.hotkey_ok {
-                    "Ctrl + Shift + L inicia e para".to_string()
-                } else if cfg!(target_os = "linux") {
-                    "Atalhos: veja Configurações".to_string()
-                } else {
-                    "Atalho em uso por outro app".to_string()
-                },
-            ),
+    /// Gear of the page headers.
+    pub(super) fn header_settings(&mut self, ui: &mut egui::Ui) {
+        if icon_button(ui, I_SETTINGS, "Configurações").clicked() {
+            let cur = self.settings_tab;
+            self.open_settings(cur);
+        }
+    }
+
+    /// Way to the watching side (dot = something is open there) and the update offer.
+    pub(super) fn header_assistir(&mut self, ui: &mut egui::Ui) {
+        let icon = if self.watches.is_empty() {
+            muted_fg()
+        } else {
+            accent()
         };
-        let live = !self.sessions.is_empty();
-        egui::Frame::new()
-            .fill(fill)
-            .stroke(Stroke::new(1.0, line))
-            .corner_radius(4)
-            .inner_margin(Margin::symmetric(12, 7))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 9.0;
-                    if roomy && !tail.is_empty() {
-                        ui.label(RichText::new(tail).size(12.5).color(if live {
-                            Color32::from_rgb(0xFF, 0xE1, 0xDE)
-                        } else {
-                            mut_()
-                        }));
-                    }
-                    ui.label(dt(head, 12.5).color(if live { Color32::WHITE } else { tx() }));
-                    let (r, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.5, dot);
-                });
-            });
+        if hud_button(
+            ui,
+            "\u{E768}",
+            "ASSISTIR",
+            36.0,
+            0.0,
+            HudTone::neutral(icon),
+        )
+        .on_hover_text("Abrir a sala de um amigo")
+        .clicked()
+        {
+            self.ir_para_aba(Intencao::Assistir);
+        }
+        self.update_button(ui);
+    }
+
+    /// On the watching side: shows that we are live and leads back to that screen.
+    pub(super) fn header_ao_vivo(&mut self, ui: &mut egui::Ui) {
+        let Some(started) = self.sessions.iter().map(|s| s.started).min() else {
+            return;
+        };
+        let label = format!("AO VIVO {}", hms(started.elapsed()));
+        if status_badge_with_text(ui, BadgeState::Live, &label)
+            .interact(Sense::click())
+            .on_hover_text("Voltar para a sua transmissão")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.ir_para_aba(Intencao::Inicio);
+        }
     }
 }
 
@@ -4348,28 +4322,7 @@ impl App {
     /// needing an `eframe::Frame`; production `App::ui` delegates here so UI
     /// routing is exercisable from tests.
     pub(super) fn frame_ui(&mut self, ui: &mut egui::Ui) {
-        // Only the previous route decides whether the top bar stays hidden in
-        // fullscreen; clicking a tab in top_bar may change navigation.
-        let anterior = self.tela();
-        if !(anterior == Tela::Assistindo && self.fullscreen) {
-            egui::Panel::top("top")
-                .resizable(false)
-                .exact_size(54.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(s1())
-                        .inner_margin(Margin {
-                            left: 18,
-                            right: 14,
-                            top: 0,
-                            bottom: 0,
-                        })
-                        .stroke(Stroke::new(1.0, line())),
-                )
-                .show(ui, |ui| self.top_bar(ui));
-        }
-        // Recompute after top_bar so the same route drives both the panel
-        // background/player priority and the single dispatch match below.
+        self.poll_update(ui.ctx());
         // Player priority: 2+ origins keep the player open (even if one is
         // connecting/ended); 1 origin uses the player while Live or while
         // reconnecting over its last delivered frame.
@@ -4385,44 +4338,6 @@ impl App {
                     .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
-                if !in_player && let Some(e) = self.error.clone() {
-                    egui::Panel::top("error")
-                        .resizable(false)
-                        .frame(egui::Frame::new().inner_margin(Margin {
-                            left: 16,
-                            right: 16,
-                            top: 12,
-                            bottom: 4,
-                        }))
-                        .show(ui, |ui| {
-                            egui::Frame::new()
-                                .fill(Color32::from_rgb(0x2E, 0x26, 0x18))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(0x6B, 0x52, 0x26)))
-                                .corner_radius(4)
-                                .inner_margin(Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.label(icon(I_WARN, 15.0, warn()));
-                                        let room = (ui.available_width() - 80.0).max(40.0);
-                                        ui.allocate_ui(vec2(room, 20.0), |ui| {
-                                            ui.add(
-                                                egui::Label::new(RichText::new(e).color(warn()))
-                                                    .wrap(),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ghost(ui, "Fechar", 28.0).clicked() {
-                                                    self.error = None;
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-                        });
-                }
                 // Existing renderers are the hooks for 3.1 (share flow) and
                 // 4.1 (watch flow). The router only selects the derived Tela.
                 match tela {
@@ -4435,6 +4350,9 @@ impl App {
                     Tela::Config => self.settings_page(ui),
                 }
             });
+        if !in_player {
+            self.error_banner(ui.ctx());
+        }
         self.add_watch_window(ui.ctx());
         self.new_link_dialog(ui.ctx());
         self.toasts(ui.ctx());

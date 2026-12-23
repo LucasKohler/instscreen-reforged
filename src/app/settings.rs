@@ -16,9 +16,7 @@ const SAVE_FAILED_KEY: &str = "instscreen-settings-save-failed";
 pub(super) const SAVE_ERROR_PREFIX: &str = "Não foi possível salvar as configurações:";
 const PENDING_LINK_KEY: &str = "instscreen-settings-pending-new-link";
 const CARD_CHAMFER: f32 = 10.0;
-const CARD_WIDTH: f32 = 768.0;
-const HEADER_HEIGHT: f32 = 60.0;
-const FOOTER_HEIGHT: f32 = 40.0;
+const CARD_WIDTH: f32 = 704.0;
 #[cfg(test)]
 const TEST_SAVE_PATH_KEY: &str = "instscreen-settings-test-save-path";
 
@@ -231,11 +229,43 @@ fn field_label(ui: &mut egui::Ui, text: &str) {
 }
 
 fn field_label_colored(ui: &mut egui::Ui, text: &str, color: Color32) {
-    ui.label(
-        RichText::new(text)
-            .font(FontId::new(11.5, mono()))
-            .color(color),
-    );
+    ui.label(hud_label(text, 11.5, color));
+}
+
+/// Title of a settings card: colored icon + white mono label.
+fn card_title(ui: &mut egui::Ui, glyph: &str, color: Color32, text: &str) {
+    ui.label(icon(glyph, 19.0, color));
+    ui.label(hud_label(text, 13.5, tx()));
+}
+
+/// Card with title, one line of help and a switch on the right.
+fn switch_card(
+    ui: &mut egui::Ui,
+    (glyph, color): (&str, Color32),
+    title: &str,
+    help: &str,
+    accessible: &'static str,
+    on: &mut bool,
+) {
+    settings_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(icon(glyph, 19.0, color));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(hud_label(title, 13.5, tx()));
+                ui.label(muted(help, 13.0));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let response = tactile_switch(ui, on, accent(), true);
+                let on = *on;
+                let accessible = switch_accessible_label(accessible, on);
+                response.widget_info(move || {
+                    egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, accessible.clone())
+                });
+            });
+        });
+    });
 }
 
 fn settings_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -244,7 +274,8 @@ fn settings_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> 
         .cut(CARD_CHAMFER)
         .margin(Margin::symmetric(24, 20))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 12.0;
             add(ui)
         });
     paint_card_specular(ui.painter(), response.response.rect);
@@ -254,10 +285,11 @@ fn settings_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> 
 fn settings_text_input(ui: &mut egui::Ui, value: &mut String) -> egui::Response {
     let id = ui.make_persistent_id("settings-viewer-name");
     let focused = ui.memory(|m| m.has_focus(id));
-    let response = ChamferFrame::new(bg())
+    let response = egui::Frame::new()
+        .fill(bg())
         .stroke(Stroke::new(1.0, if focused { accent() } else { border() }))
-        .cut(CHAMFER_SM)
-        .margin(Margin::symmetric(14, 12))
+        .corner_radius(CORNER_RADIUS)
+        .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.add(
                 egui::TextEdit::singleline(value)
@@ -282,35 +314,17 @@ fn settings_header(
     badge: SaveBadgeState,
     back_clicked: &mut bool,
 ) {
-    let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        0.0,
-        Color32::from_rgba_unmultiplied(0x0A, 0x0A, 0x10, 217),
-    );
-    painter.hline(
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, tint(bg(), 217));
+    p.hline(
         rect.x_range(),
-        rect.bottom(),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x2A, 0x2A, 0x3D, 179)),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, border()),
     );
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "CONFIGURAÇÕES",
-        FontId::new(20.0, display()),
-        tx(),
-    );
-    let inner = rect.shrink2(vec2(24.0, 0.0));
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            if header_back_button(ui).clicked() {
-                *back_clicked = true;
-            }
-        },
-    );
+    let title = title_galley(p, "CONFIGURAÇÕES", 18.0, 0.0, tx());
+    p.galley(rect.center() - title.size() * 0.5, title, tx());
+    *back_clicked = back_button(ui, rect).clicked();
+    let inner = rect.shrink2(vec2(page_margin(ui.ctx()), 0.0));
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(inner)
@@ -322,59 +336,20 @@ fn settings_header(
 }
 
 fn settings_footer(ui: &egui::Ui, rect: egui::Rect) {
-    let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, tint(surface(), 230));
-    painter.hline(
-        rect.x_range(),
-        rect.top(),
-        Stroke::new(1.0, tint(border(), 204)),
-    );
-    painter.text(
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, tint(surface(), 230));
+    p.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, border()));
+    p.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
-        format!("v{} · P2P DIRETO · SEM SERVIDOR", env!("CARGO_PKG_VERSION")),
-        FontId::new(11.0, mono()),
-        dim(),
+        concat!(
+            "V",
+            env!("CARGO_PKG_VERSION"),
+            " · P2P DIRETO · SEM SERVIDOR"
+        ),
+        FontId::new(12.0, mono()),
+        muted_fg(),
     );
-}
-
-fn header_back_button(ui: &mut egui::Ui) -> egui::Response {
-    let enabled = ui.is_enabled();
-    let job = rich("VOLTAR", 11.5, tx());
-    let bg_idx = ui.painter().add(egui::Shape::Noop);
-    let response = ui.add(
-        egui::Button::new(job)
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .min_size(vec2(92.0, 34.0)),
-    );
-    let hovered = enabled && response.hovered();
-    let rect = response.rect;
-    let fill = if hovered { s3() } else { surface_2() };
-    let stroke = if hovered || response.has_focus() {
-        Stroke::new(1.0, tint(accent(), 128))
-    } else {
-        Stroke::new(1.0, border())
-    };
-    let mut shapes = vec![egui::Shape::convex_polygon(
-        chamfer_polygon(rect, CHAMFER_SM),
-        fill,
-        stroke,
-    )];
-    if response.has_focus() {
-        shapes.push(egui::Shape::convex_polygon(
-            chamfer_polygon(rect.expand(2.0), CHAMFER_SM + 1.0),
-            Color32::TRANSPARENT,
-            Stroke::new(1.5, accent_hi()),
-        ));
-    }
-    ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "VOLTAR"));
-    if enabled {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        response
-    }
 }
 
 fn saved_badge(ui: &mut egui::Ui, state: SaveBadgeState) -> egui::Response {
@@ -394,19 +369,26 @@ fn saved_badge(ui: &mut egui::Ui, state: SaveBadgeState) -> egui::Response {
             .min_size(vec2(0.0, 30.0)),
     );
     let rect = response.rect;
-    let mut shapes = Vec::new();
+    let mut shapes: Vec<egui::Shape> = Vec::new();
     if state == SaveBadgeState::Saved {
-        shapes.push(egui::Shape::convex_polygon(
-            chamfer_polygon(rect.expand(3.0), 9.0),
-            tint(accent(), 30),
-            Stroke::NONE,
-        ));
+        let halo = egui::Shadow {
+            offset: [0, 0],
+            blur: 16,
+            spread: 0,
+            color: tint(accent(), 64),
+        };
+        shapes.push(halo.as_shape(rect, CORNER_RADIUS).into());
     }
-    shapes.push(egui::Shape::convex_polygon(
-        chamfer_polygon(rect, 6.0),
-        surface_2(),
-        Stroke::new(1.0, tint(color, 102)),
-    ));
+    shapes.push(
+        egui::epaint::RectShape::new(
+            rect,
+            CORNER_RADIUS,
+            surface_2(),
+            Stroke::new(1.0, tint(color, 150)),
+            egui::StrokeKind::Inside,
+        )
+        .into(),
+    );
     ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
     response.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Label, true, accessible));
     response
@@ -418,17 +400,17 @@ fn quality_option(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) ->
     let color = if selected {
         ink()
     } else if enabled {
-        tx()
+        muted_fg()
     } else {
-        mut_()
+        dim()
     };
-    let job = rich(&shown, 13.0, color);
+    let job = rich(&shown, 12.0, color);
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let response = ui.add(
         egui::Button::new(job)
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
-            .min_size(vec2(width, 42.0)),
+            .min_size(vec2(width, 38.0)),
     );
     let hovered = enabled && response.hovered();
     let rect = response.rect;
@@ -478,7 +460,7 @@ fn quality_option(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) ->
 fn link_regen_button(ui: &mut egui::Ui) -> egui::Response {
     let enabled = ui.is_enabled();
     let response = ui.add(
-        egui::Button::new(rich("GERAR NOVO LINK", 11.5, magenta()))
+        egui::Button::new(rich("\u{E72C}  GERAR NOVO LINK", 11.0, magenta()))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE),
     );
@@ -492,43 +474,7 @@ fn link_regen_button(ui: &mut egui::Ui) -> egui::Response {
 }
 
 fn link_action_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let enabled = ui.is_enabled();
-    let shown = label.to_uppercase();
-    let job = rich(&shown, 12.5, bg());
-    let bg_idx = ui.painter().add(egui::Shape::Noop);
-    let response = ui.add(
-        egui::Button::new(job)
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .min_size(vec2(112.0, 42.0)),
-    );
-    let hovered = enabled && response.hovered();
-    let rect = response.rect;
-    let fill = if !enabled {
-        info().gamma_multiply(0.4)
-    } else if hovered {
-        Color32::from_rgb(info().r().saturating_add(20), info().g(), info().b())
-    } else {
-        info()
-    };
-    let stroke = if response.has_focus() {
-        Stroke::new(1.5, tx())
-    } else {
-        Stroke::new(1.0, info())
-    };
-    ui.painter().set(
-        bg_idx,
-        egui::Shape::convex_polygon(chamfer_polygon(rect, CHAMFER_SM), fill, stroke),
-    );
-    let accessible = shown;
-    response.widget_info(move || {
-        egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible.clone())
-    });
-    if enabled {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        response
-    }
+    hud_button(ui, "\u{E8C8}", label, 48.0, 112.0, HudTone::cyan())
 }
 
 impl App {
@@ -750,18 +696,9 @@ impl App {
         let full = ui.available_rect_before_wrap();
         ui.painter().rect_filled(full, 0.0, bg());
         paint_tactical_grid(ui.painter(), full);
-        paint_ambient_pool(ui.painter(), full, vec2(0.15, 0.08), info(), 1.0);
-        paint_ambient_pool(ui.painter(), full, vec2(0.85, 0.92), accent(), 1.0);
+        paint_ambient_pool(ui.painter(), full, vec2(0.5, 0.42), accent(), 0.6);
 
-        let header_rect = egui::Rect::from_min_size(full.min, vec2(full.width(), HEADER_HEIGHT));
-        let footer_rect = egui::Rect::from_min_size(
-            egui::pos2(full.left(), full.bottom() - FOOTER_HEIGHT),
-            vec2(full.width(), FOOTER_HEIGHT),
-        );
-        let content_rect = egui::Rect::from_min_max(
-            egui::pos2(full.left(), header_rect.bottom()),
-            egui::pos2(full.right(), footer_rect.top()),
-        );
+        let (header_rect, content_rect, footer_rect) = page_rects(ui, footer_height(&ctx));
 
         let mut back_clicked = false;
         settings_header(ui, header_rect, badge, &mut back_clicked);
@@ -778,21 +715,22 @@ impl App {
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     let avail = ui.available_width();
-                    let col = avail.min(CARD_WIDTH);
+                    let col = (avail - 40.0).min(CARD_WIDTH);
                     let side = ((avail - col) * 0.5).max(0.0);
                     ui.horizontal_top(|ui| {
                         ui.add_space(side);
                         ui.vertical(|ui| {
                             ui.set_width(col);
-                            ui.spacing_mut().item_spacing.y = 18.0;
-                            ui.add_space(26.0);
+                            ui.spacing_mut().item_spacing.y = 20.0;
+                            ui.add_space(fluid(&ctx, 0.0, 12.0));
                             self.name_card(ui);
                             self.quality_card(ui);
                             self.audio_card(ui);
-                            self.audio_apps_card(ui);
                             #[cfg(target_os = "windows")]
                             self.windows_card(ui);
                             self.link_card(ui, &mut copy_clicked, &mut regen_clicked);
+                            settings_card(ui, |ui| self.device_picker(ui));
+                            self.audio_apps_card(ui);
                             ui.add_space(14.0);
                         });
                     });
@@ -815,7 +753,8 @@ impl App {
         let mut finished = false;
         settings_card(ui, |ui| {
             ui.horizontal(|ui| {
-                field_label_colored(ui, "SEU NOME", accent());
+                ui.spacing_mut().item_spacing.x = 10.0;
+                card_title(ui, I_BADGE, accent(), "SEU NOME");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(muted("Aparece para quem assiste", 13.0));
                 });
@@ -834,24 +773,26 @@ impl App {
         let current = quality_choice(&self.cfg);
         let mut picked = None;
         settings_card(ui, |ui| {
-            field_label_colored(ui, "QUALIDADE", info());
-            ChamferFrame::new(bg())
-                .stroke(Stroke::new(1.0, border()))
-                .cut(CHAMFER_SM)
-                .margin(Margin::same(4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let count = QUALITY_OPTIONS.len() as f32;
-                        let width =
-                            ((ui.available_width() - 4.0 * (count - 1.0)) / count).max(84.0);
-                        for (label, choice) in QUALITY_OPTIONS {
-                            if quality_option(ui, label, current == choice, width).clicked() {
-                                picked = Some(choice);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                card_title(ui, I_HQ, info(), "QUALIDADE");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::Frame::new()
+                        .fill(bg())
+                        .stroke(Stroke::new(1.0, border()))
+                        .corner_radius(CORNER_RADIUS)
+                        .inner_margin(Margin::same(4))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.spacing_mut().button_padding.x = 12.0;
+                            for (label, choice) in QUALITY_OPTIONS.iter().rev() {
+                                if quality_option(ui, label, current == *choice, 0.0).clicked() {
+                                    picked = Some(*choice);
+                                }
                             }
-                        }
-                    });
+                        });
                 });
+            });
             ui.label(muted(quality_hint(current), 13.0));
         });
         if let Some(choice) = picked {
@@ -863,30 +804,14 @@ impl App {
     fn audio_card(&mut self, ui: &mut egui::Ui) {
         let on = self.audio_app_controls_enabled();
         let mut next = on;
-        settings_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    field_label_colored(ui, "ÁUDIO DO PC", accent());
-                    ui.label(sb("Capturar som do sistema", 15.5).color(tx()));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let response = tactile_switch(ui, &mut next, accent(), true);
-                    let accessible = switch_accessible_label("Áudio do PC", next);
-                    response.widget_info(move || {
-                        egui::WidgetInfo::selected(
-                            egui::Role::CheckBox,
-                            true,
-                            next,
-                            accessible.clone(),
-                        )
-                    });
-                });
-            });
-            ui.add_space(2.0);
-            ui.separator();
-            ui.add_space(2.0);
-            self.device_picker(ui);
-        });
+        switch_card(
+            ui,
+            ("\u{E767}", accent()),
+            "ÁUDIO DO PC",
+            "Capturar som do sistema",
+            "Áudio do PC",
+            &mut next,
+        );
         if next != on {
             let ctx = ui.ctx().clone();
             self.set_pc_audio_capture(next, &ctx);
@@ -1130,26 +1055,14 @@ impl App {
         debug_assert!(open_with_windows_supported());
         let on = self.cfg.open_with_windows;
         let mut next = on;
-        settings_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    field_label_colored(ui, "ABRIR COM O WINDOWS", accent());
-                    ui.label(muted("Sua sala fica online assim que o PC liga", 13.0));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let response = tactile_switch(ui, &mut next, accent(), true);
-                    let accessible = switch_accessible_label("Abrir com o Windows", next);
-                    response.widget_info(move || {
-                        egui::WidgetInfo::selected(
-                            egui::Role::CheckBox,
-                            true,
-                            next,
-                            accessible.clone(),
-                        )
-                    });
-                });
-            });
-        });
+        switch_card(
+            ui,
+            ("\u{E7E8}", if on { accent() } else { muted_fg() }),
+            "ABRIR COM O WINDOWS",
+            "Sua sala fica online assim que o PC liga",
+            "Abrir com o Windows",
+            &mut next,
+        );
         if next != on {
             let ctx = ui.ctx().clone();
             self.toggle_open_with_windows_with(&ctx, sync_open_with_windows);
@@ -1161,7 +1074,8 @@ impl App {
         let copied = link.as_ref().is_some_and(|value| self.was_copied(value));
         settings_card(ui, |ui| {
             ui.horizontal(|ui| {
-                field_label_colored(ui, "LINK DA SALA", info());
+                ui.spacing_mut().item_spacing.x = 10.0;
+                card_title(ui, "\u{E71B}", info(), "LINK DA SALA");
                 if link.is_some() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if link_regen_button(ui).clicked() {
@@ -1171,31 +1085,14 @@ impl App {
                 }
             });
             if let Some(link) = link.as_deref() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let copy_w = 112.0;
-                    let field_w = (ui.available_width() - copy_w - 10.0).max(120.0);
-                    egui::Frame::new()
-                        .fill(bg())
-                        .stroke(Stroke::new(1.0, border()))
-                        .corner_radius(4)
-                        .inner_margin(Margin::symmetric(12, 12))
-                        .show(ui, |ui| {
-                            ui.set_width((field_w - 24.0).max(40.0));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(link)
-                                        .font(FontId::new(12.5, mono()))
-                                        .color(info()),
-                                )
-                                .truncate()
-                                .selectable(true),
-                            );
-                        });
+                let row = vec2(ui.available_width(), 48.0);
+                ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     if link_action_button(ui, if copied { "COPIADO!" } else { "COPIAR" }).clicked()
                     {
                         *copy_clicked = true;
                     }
+                    super::share::link_field(ui, link, ui.available_width(), 48.0);
                 });
             } else {
                 ui.label(muted(
@@ -1847,6 +1744,12 @@ mod tests {
         height: f32,
     ) -> Option<egui::Pos2> {
         match shape {
+            egui::epaint::Shape::Rect(r)
+                if (r.rect.width() - width).abs() <= 0.75
+                    && (r.rect.height() - height).abs() <= 0.75 =>
+            {
+                Some(r.rect.center())
+            }
             egui::epaint::Shape::Path(path) if path.closed && !path.points.is_empty() => {
                 let min_x = path
                     .points
@@ -1987,30 +1890,6 @@ mod tests {
             .any(|clipped| scan(&clipped.shape, color))
     }
 
-    fn has_rendered_circle_rgb(output: &egui::FullOutput, color: Color32) -> bool {
-        fn scan(shape: &egui::epaint::Shape, color: Color32) -> bool {
-            match shape {
-                egui::epaint::Shape::Circle(circle) => {
-                    let alpha = circle.fill.a();
-                    alpha > 0
-                        && circle.fill
-                            == Color32::from_rgba_unmultiplied(
-                                color.r(),
-                                color.g(),
-                                color.b(),
-                                alpha,
-                            )
-                }
-                egui::epaint::Shape::Vec(v) => v.iter().any(|s| scan(s, color)),
-                _ => false,
-            }
-        }
-        output
-            .shapes
-            .iter()
-            .any(|clipped| scan(&clipped.shape, color))
-    }
-
     #[test]
     fn tela04_chrome_renders_grid_ambient_header_and_footer() {
         let ctx = egui::Context::default();
@@ -2036,7 +1915,7 @@ mod tests {
             texts.iter().any(|t| t.contains("SALVO")),
             "badge SALVO: {texts:?}"
         );
-        let footer = format!("v{} · P2P DIRETO · SEM SERVIDOR", env!("CARGO_PKG_VERSION"));
+        let footer = format!("V{} · P2P DIRETO · SEM SERVIDOR", env!("CARGO_PKG_VERSION"));
         assert!(
             texts.iter().any(|t| t == &footer),
             "rodapé ausente: {texts:?}"
@@ -2046,11 +1925,10 @@ mod tests {
             "grade tática 32px ausente"
         );
         assert!(
-            has_rendered_circle_rgb(&output, info()),
-            "pool ambiente ciano ausente"
-        );
-        assert!(
-            has_rendered_circle_rgb(&output, accent()),
+            output
+                .shapes
+                .iter()
+                .any(|c| matches!(c.shape, egui::epaint::Shape::Mesh(_))),
             "pool ambiente lima ausente"
         );
         assert!(
@@ -2075,7 +1953,7 @@ mod tests {
                 .any(|t| t.contains("SALVO"))
         );
         assert!(
-            !has_rendered_color(&first, tint(accent(), 30)),
+            !has_rendered_color(&first, tint(accent(), 64)),
             "badge SALVO não deve acender sem autosave recente"
         );
         assert!(!app.saved_recently(&ctx));
@@ -2092,7 +1970,7 @@ mod tests {
             "indicador deve continuar visível após autosave"
         );
         assert!(
-            has_rendered_color(&second, tint(accent(), 30)),
+            has_rendered_color(&second, tint(accent(), 64)),
             "autosave deve acender o glow do badge SALVO"
         );
 
@@ -2118,7 +1996,7 @@ mod tests {
             "falha deve mostrar badge de erro coerente: {failed_colors:?}"
         );
         assert!(
-            !has_rendered_color(&failed, tint(accent(), 30)),
+            !has_rendered_color(&failed, tint(accent(), 64)),
             "falha não pode manter o glow lima do badge SALVO"
         );
 
@@ -2135,7 +2013,7 @@ mod tests {
             "autosave seguinte deve restaurar o badge SALVO: {recovered_colors:?}"
         );
         assert!(
-            has_rendered_color(&recovered, tint(accent(), 30)),
+            has_rendered_color(&recovered, tint(accent(), 64)),
             "autosave seguinte deve reacender o glow do badge"
         );
 
@@ -2277,7 +2155,7 @@ mod tests {
             "seção de áudio por aplicativo preservada: {texts:?}"
         );
         let switch =
-            rendered_path_center(&output, 52.0, 34.0).expect("switch táctil v2 do áudio do PC");
+            rendered_path_center(&output, 48.0, 34.0).expect("switch táctil v2 do áudio do PC");
         click_settings_position(&ctx, &mut app, switch, size);
         assert!(matches!(app.cfg.audio, AudioChoice::Off));
         assert!(matches!(disk(&path).audio, AudioChoice::Off));
@@ -2292,7 +2170,7 @@ mod tests {
                 .any(|t| t.to_lowercase().contains("áudio do pc está desligado")),
             "aviso de áudio desligado: {texts:?}"
         );
-        let switch = rendered_path_center(&output, 52.0, 34.0).expect("switch para religar");
+        let switch = rendered_path_center(&output, 48.0, 34.0).expect("switch para religar");
         click_settings_position(&ctx, &mut app, switch, size);
         assert_eq!(app.cfg.audio, AudioChoice::Apps(apps.clone()));
         assert_eq!(disk(&path).audio, AudioChoice::Apps(apps));
@@ -2337,10 +2215,11 @@ mod tests {
         assert!(
             colors
                 .iter()
-                .any(|(t, c)| t == "GERAR NOVO LINK" && *c == magenta()),
+                .any(|(t, c)| t.contains("GERAR NOVO LINK") && *c == magenta()),
             "ação GERAR NOVO LINK deve ser magenta #FF2E88: {colors:?}"
         );
-        let regen = rendered_text_center(&output, "GERAR NOVO LINK").expect("ação de novo link");
+        let regen =
+            rendered_text_center(&output, "\u{E72C}  GERAR NOVO LINK").expect("ação de novo link");
         click_settings_position(&ctx, &mut app, regen, size);
         assert!(
             app.pending_link_change(&ctx),
@@ -2520,6 +2399,18 @@ mod audio_tests {
         out: &mut Vec<egui::Rect>,
     ) {
         match shape {
+            egui::epaint::Shape::Rect(r)
+                if (r.rect.width() - width).abs() <= 0.75
+                    && (r.rect.height() - height).abs() <= 0.75 =>
+            {
+                out.push(r.rect);
+            }
+            egui::epaint::Shape::Circle(c) if (c.radius * 2.0 - width).abs() <= 0.75 => {
+                out.push(egui::Rect::from_center_size(
+                    c.center,
+                    egui::vec2(width, height),
+                ));
+            }
             egui::epaint::Shape::Path(path) if path.closed && !path.points.is_empty() => {
                 let min_x = path
                     .points
@@ -2579,7 +2470,7 @@ mod audio_tests {
         fonts(&ctx);
         style(&ctx);
         let out = run_audio_card_frame(&ctx, &mut app, Vec::new());
-        let switch = find_rendered_paths(&out, 52.0, 34.0)
+        let switch = find_rendered_paths(&out, 48.0, 34.0)
             .into_iter()
             .next()
             .expect("switch do Áudio do PC renderizado");

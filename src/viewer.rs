@@ -1258,6 +1258,14 @@ impl Watch {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_no_transmitter(&self) {
+        self.connection
+            .lock()
+            .unwrap()
+            .observe(ConnectionEvent::NoTransmitter, Instant::now());
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_before_sdp(&self) {
         self.connection
             .lock()

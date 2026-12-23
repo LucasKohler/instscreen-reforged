@@ -5,6 +5,7 @@ use eframe::egui::{
     Shape, Stroke, Vec2, pos2, vec2,
 };
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::theme::*;
@@ -84,15 +85,25 @@ fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
-/// Stacked glow layers `(grow, alpha)` outside a primary/live shape: the outer layer alone is
-/// ~30% and the inner overlap composites to ~43% (additive ~50%), inside the design band of
-/// 30–50%.
-const GLOW_LAYERS: [(f32, u8); 3] = [(8.0, 77), (5.0, 25), (2.5, 25)];
+/// Soft light around a shape, like the design's `drop-shadow(0 0 24px …)`: one blurred
+/// rectangle instead of stacked solid outlines, which showed hard edges.
+fn glow_shape(rect: Rect, color: Color32, blur: u8, alpha: u8) -> Shape {
+    egui::Shadow {
+        offset: [0, 0],
+        blur,
+        spread: 0,
+        color: with_alpha(color, alpha),
+    }
+    .as_shape(rect, CORNER_RADIUS)
+    .into()
+}
 
-/// Stacked glow layers `(grow, radius, alpha)` of a live status badge: the outer layer is ~30%
-/// and the inner overlap composites to ~37% (additive ~40%), also inside 30–50%.
-const BADGE_GLOW_LAYERS: [(f32, u8, u8); 2] =
-    [(5.0, CORNER_RADIUS + 2, 77), (2.5, CORNER_RADIUS + 1, 25)];
+/// Glow of the primary action and of live frames: 36% at the edge.
+const GLOW_BLUR: u8 = 34;
+const GLOW_ALPHA: u8 = 92;
+/// Smaller glow of the status badges.
+const BADGE_GLOW_BLUR: u8 = 16;
+const BADGE_GLOW_ALPHA: u8 = 64;
 
 fn chamfer_shapes(
     rect: Rect,
@@ -104,14 +115,7 @@ fn chamfer_shapes(
 ) -> Vec<Shape> {
     let mut out = Vec::new();
     if let Some(g) = glow {
-        for (grow, alpha) in GLOW_LAYERS {
-            let r = rect.expand(grow);
-            out.push(Shape::convex_polygon(
-                chamfer_polygon(r, cut + grow * 0.5),
-                with_alpha(g, alpha),
-                Stroke::NONE,
-            ));
-        }
+        out.push(glow_shape(rect, g, GLOW_BLUR, GLOW_ALPHA));
     }
     out.push(Shape::convex_polygon(
         chamfer_polygon(rect, cut),
@@ -178,49 +182,39 @@ pub(super) fn paint_tactical_grid(painter: &egui::Painter, rect: Rect) {
     }
 }
 
-const AMBIENT_PEAK_ALPHA: f32 = 0.105;
-const AMBIENT_MID_ALPHA: f32 = 0.03;
-const AMBIENT_MID_FRAC: f32 = 0.35;
-const AMBIENT_STOP_FRAC: f32 = 0.67;
-const AMBIENT_FRACTIONS: [f32; 9] = [0.60, 0.52, 0.45, 0.35, 0.27, 0.19, 0.11, 0.05, 0.01];
+/// Gradient stops `(radius fraction, alpha)` of the ambient light, from the design's CSS.
+const AMBIENT_STOPS: [(f32, f32); 3] = [(0.0, 0.10), (0.34, 0.03), (0.66, 0.0)];
 
-fn ambient_stop_alpha(radius_frac: f32) -> f32 {
-    if radius_frac <= 0.0 {
-        AMBIENT_PEAK_ALPHA
-    } else if radius_frac >= AMBIENT_STOP_FRAC {
-        0.0
-    } else if radius_frac <= AMBIENT_MID_FRAC {
-        AMBIENT_PEAK_ALPHA
-            + (AMBIENT_MID_ALPHA - AMBIENT_PEAK_ALPHA) * (radius_frac / AMBIENT_MID_FRAC)
-    } else {
-        let t = (radius_frac - AMBIENT_MID_FRAC) / (AMBIENT_STOP_FRAC - AMBIENT_MID_FRAC);
-        AMBIENT_MID_ALPHA * (1.0 - t)
+/// Radial gradient as one small mesh (the GPU interpolates between the stops): no visible rings
+/// and each pixel is painted once, unlike stacked translucent circles.
+fn ambient_pool_mesh(center: Pos2, extent: f32, color: Color32, intensity: f32) -> egui::Mesh {
+    const SEGMENTS: u32 = 64;
+    let mut mesh = egui::Mesh::default();
+    let tint = |alpha: f32| {
+        with_alpha(
+            color,
+            ((alpha * intensity).clamp(0.0, 1.0) * 255.0).round() as u8,
+        )
+    };
+    mesh.colored_vertex(center, tint(AMBIENT_STOPS[0].1));
+    for (frac, alpha) in &AMBIENT_STOPS[1..] {
+        for i in 0..SEGMENTS {
+            let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            mesh.colored_vertex(center + Vec2::angled(a) * extent * *frac, tint(*alpha));
+        }
     }
+    for i in 0..SEGMENTS {
+        let next = (i + 1) % SEGMENTS;
+        let (a, b) = (1 + i, 1 + next);
+        let (c, d) = (a + SEGMENTS, b + SEGMENTS);
+        mesh.add_triangle(0, a, b);
+        mesh.add_triangle(a, c, b);
+        mesh.add_triangle(b, c, d);
+    }
+    mesh
 }
 
-fn ambient_pool_layers(intensity: f32) -> Vec<(f32, u8)> {
-    let scale = intensity.clamp(0.0, 4.0);
-    if scale <= 0.0 {
-        return Vec::new();
-    }
-    let mut layers = Vec::with_capacity(AMBIENT_FRACTIONS.len());
-    let mut cumulative = 0.0_f32;
-    for frac in AMBIENT_FRACTIONS {
-        let target = (ambient_stop_alpha(frac) * scale).clamp(0.0, 1.0);
-        let raw = if cumulative >= 1.0 {
-            0.0
-        } else {
-            ((target - cumulative) / (1.0 - cumulative)).clamp(0.0, 1.0)
-        };
-        let alpha = (raw * 255.0).round() as u8;
-        let quantized = f32::from(alpha) / 255.0;
-        cumulative += quantized * (1.0 - cumulative);
-        layers.push((frac, alpha));
-    }
-    layers
-}
-
-/// Concentric ambient light pool: ~0.105 alpha at the center, ~0.03 at 35%, transparent by 67%.
+/// Ambient light pool: 10% at the center, 3% at 34% of the longest side, gone at 66%.
 pub(super) fn paint_ambient_pool(
     painter: &egui::Painter,
     rect: Rect,
@@ -229,18 +223,13 @@ pub(super) fn paint_ambient_pool(
     intensity: f32,
 ) {
     let extent = rect.width().max(rect.height());
-    if extent <= 0.0 {
+    if extent <= 0.0 || intensity <= 0.0 {
         return;
     }
     let center = rect.min + vec2(rect.width() * center_norm.x, rect.height() * center_norm.y);
-    let painter = painter.with_clip_rect(rect);
-    let shapes: Vec<Shape> = ambient_pool_layers(intensity)
-        .into_iter()
-        .map(|(frac, alpha)| Shape::circle_filled(center, extent * frac, with_alpha(color, alpha)))
-        .collect();
-    if !shapes.is_empty() {
-        painter.add(Shape::Vec(shapes));
-    }
+    painter
+        .with_clip_rect(rect)
+        .add(ambient_pool_mesh(center, extent, color, intensity));
 }
 
 fn hud_bracket_segments(rect: Rect, arm_len: f32) -> Vec<[Pos2; 2]> {
@@ -253,18 +242,14 @@ fn hud_bracket_segments(rect: Rect, arm_len: f32) -> Vec<[Pos2; 2]> {
     }
     let (l, t, r, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
     vec![
-        [pos2(l, t), pos2(l + arm, t)],
-        [pos2(l, t), pos2(l, t + arm)],
         [pos2(r, t), pos2(r - arm, t)],
         [pos2(r, t), pos2(r, t + arm)],
         [pos2(l, b), pos2(l + arm, b)],
         [pos2(l, b), pos2(l, b - arm)],
-        [pos2(r, b), pos2(r - arm, b)],
-        [pos2(r, b), pos2(r, b - arm)],
     ]
 }
 
-/// Four L-shaped HUD corner brackets at the rect vertices.
+/// L-shaped HUD brackets on the top-right and bottom-left corners: the other two are chamfered.
 pub(super) fn paint_hud_brackets(
     painter: &egui::Painter,
     rect: Rect,
@@ -465,13 +450,13 @@ fn button_layout_job(
     let rendered = text.to_uppercase();
     let mut job = egui::text::LayoutJob::default();
     for c in rendered.chars() {
-        let family = if is_icon_pua(c) {
-            icons()
+        let (size, family) = if is_icon_pua(c) {
+            (size + 4.0, icons())
         } else {
-            family.clone()
+            (size, family.clone())
         };
         job.append(
-            &icon_glyph(c).to_string(),
+            &c.to_string(),
             0.0,
             egui::text::TextFormat {
                 font_id: FontId::new(size, family),
@@ -497,18 +482,28 @@ pub(super) fn chamfer_button(
     let job = button_layout_job(text, tone, h, initial.text);
     let accessible = accessible_text(text);
     let bg_idx = ui.painter().add(Shape::Noop);
+    let padding = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding.x = match tone {
+        ChamferButtonTone::Secondary => 14.0,
+        _ if h >= 44.0 => 26.0,
+        _ => 16.0,
+    };
     let response = ui.add(
         egui::Button::new(job)
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
             .min_size(vec2(0.0, h)),
     );
+    ui.spacing_mut().button_padding = padding;
     let hovered = enabled && response.hovered();
     let active = enabled && response.is_pointer_button_down_on();
     let focused = response.has_focus();
     let paint = button_paint(tone, h, enabled, hovered, active, focused);
     let rect = response.rect;
-    let cut = (rect.height() * 0.28).clamp(6.0, 14.0);
+    let cut = match tone {
+        ChamferButtonTone::Secondary => CHAMFER_SM,
+        _ => (rect.height() * 0.28).clamp(6.0, 14.0),
+    };
     ui.painter().set(
         bg_idx,
         Shape::Vec(chamfer_shapes(
@@ -704,7 +699,7 @@ pub(super) fn tactile_switch(
         egui::Button::new("")
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
-            .min_size(vec2(52.0, 28.0)),
+            .min_size(vec2(48.0, 28.0)),
     );
     if interactive && response.clicked() {
         *on = !*on;
@@ -715,37 +710,38 @@ pub(super) fn tactile_switch(
     let focused = interactive && response.has_focus();
     let rect = response.rect;
     let paint = switch_paint(rect, *on, accent, interactive, hovered, active, focused);
-    let cut = (rect.height() * 0.22).clamp(4.0, CHAMFER_SM);
+    let round = CornerRadius::same((rect.height() * 0.5) as u8);
     let mut shapes = Vec::new();
     if let Some(glow) = paint.glow {
-        shapes.push(Shape::convex_polygon(
-            chamfer_polygon(rect.expand(3.0), cut + 1.5),
-            with_alpha(glow, 32),
-            Stroke::NONE,
-        ));
+        let halo = egui::Shadow {
+            offset: [0, 0],
+            blur: 12,
+            spread: 0,
+            color: with_alpha(glow, 60),
+        };
+        shapes.push(halo.as_shape(rect, round).into());
     }
-    shapes.push(Shape::convex_polygon(
-        chamfer_polygon(rect, cut),
-        paint.track_fill,
-        Stroke::NONE,
-    ));
-    let inset = paint.track_stroke.width * 0.5;
-    shapes.push(Shape::convex_polygon(
-        chamfer_polygon(rect.shrink(inset), (cut - inset).max(0.0)),
-        Color32::TRANSPARENT,
-        paint.track_stroke,
-    ));
-    let knob_cut = (paint.knob_rect.height() * 0.22).clamp(2.5, 5.0);
-    shapes.push(Shape::convex_polygon(
-        chamfer_polygon(paint.knob_rect, knob_cut),
+    shapes.push(
+        egui::epaint::RectShape::new(
+            rect,
+            round,
+            paint.track_fill,
+            paint.track_stroke,
+            egui::StrokeKind::Inside,
+        )
+        .into(),
+    );
+    shapes.push(Shape::circle_filled(
+        paint.knob_rect.center(),
+        paint.knob_rect.width() * 0.5,
         paint.knob_fill,
-        paint.knob_stroke,
     ));
     if paint.focus {
-        shapes.push(Shape::convex_polygon(
-            chamfer_polygon(rect.expand(2.0), cut + 1.0),
-            Color32::TRANSPARENT,
+        shapes.push(Shape::rect_stroke(
+            rect.expand(3.0),
+            CornerRadius::same((rect.height() * 0.5) as u8 + 3),
             Stroke::new(1.5, accent_hi()),
+            egui::StrokeKind::Inside,
         ));
     }
     ui.painter().set(bg_idx, Shape::Vec(shapes));
@@ -1067,7 +1063,7 @@ pub(super) fn chamfer_progress_bar(ui: &mut egui::Ui, progress: f32, accent: Col
     ui.painter().add(Shape::Vec(shapes));
 }
 
-pub(super) const HUD_TELEMETRY_HEIGHT: f32 = 72.0;
+pub(super) const HUD_TELEMETRY_HEIGHT: f32 = 84.0;
 
 /// Integrated telemetry graph: sparkline, histogram bars or connection signal bars.
 #[derive(Clone, Copy, Debug)]
@@ -1115,7 +1111,7 @@ fn paint_telemetry_bars(painter: &egui::Painter, rect: Rect, series: &[f32], col
     }
 }
 
-fn paint_signal_bars(painter: &egui::Painter, rect: Rect, level: u8) {
+pub(super) fn paint_signal_bars(painter: &egui::Painter, rect: Rect, level: u8) {
     let color = match level {
         0 => dim(),
         1 => warn(),
@@ -1140,51 +1136,62 @@ pub(super) fn hud_telemetry_card(
     accent: Color32,
     graph: TelemetryGraph<'_>,
 ) -> Response {
-    let w = ui.available_width().clamp(120.0, 280.0);
+    let w = ui.available_width().max(120.0);
     let (rect, response) = ui.allocate_exact_size(vec2(w, HUD_TELEMETRY_HEIGHT), Sense::hover());
-    chamfer_panel(
-        ui.painter(),
+    ui.painter().rect(
         rect,
-        CHAMFER_MD,
-        glass_hud_fill(),
+        CORNER_RADIUS,
+        surface(),
         Stroke::new(BORDER_WIDTH, border()),
-        true,
-        None,
+        egui::StrokeKind::Inside,
     );
-    let graph_w = 64.0_f32.min((rect.width() * 0.36).max(24.0));
-    let text_w = (rect.width() - graph_w - 36.0).max(32.0);
-    let mut label_job = egui::text::LayoutJob::simple_singleline(
-        label.to_uppercase(),
-        FontId::new(10.5, mono()),
+    let pad = 14.0;
+    let graph_w = 46.0_f32.min(rect.width() * 0.32);
+    let line = |text: &str, size: f32, color: Color32, width: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            text.to_string(),
+            FontId::new(size, mono()),
+            color,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        ui.painter().layout_job(job)
+    };
+    let room = rect.width() - pad * 2.0;
+    let label_galley = line(
+        &label.to_uppercase(),
+        11.0,
         muted_fg(),
+        room - graph_w - 6.0,
     );
-    label_job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
-    let label_galley = ui.painter().layout_job(label_job);
-    let mut value_job = egui::text::LayoutJob::simple_singleline(
-        value.to_uppercase(),
-        FontId::new(18.0, mono()),
-        accent,
-    );
-    value_job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
-    let value_galley = ui.painter().layout_job(value_job);
+    // The value shrinks before it is cut: "P2P DIRETO" must fit the narrow card.
+    let chars = value.chars().count().max(1) as f32;
+    let value_size = (room / (chars * 0.69)).clamp(12.0, 22.0).floor();
+    let value_galley = line(value, value_size, accent, room);
     ui.painter().galley(
-        pos2(rect.left() + 12.0, rect.top() + 12.0),
+        pos2(rect.left() + pad, rect.top() + 14.0),
         label_galley,
         muted_fg(),
     );
-    let value_y = rect.bottom() - 12.0 - value_galley.size().y;
+    let value_y = rect.bottom() - 13.0 - value_galley.size().y;
     ui.painter()
-        .galley(pos2(rect.left() + 12.0, value_y), value_galley, accent);
-    let graph_rect = Rect::from_min_max(
-        pos2(rect.right() - 12.0 - graph_w, rect.center().y - 16.0),
-        pos2(rect.right() - 12.0, rect.center().y + 16.0),
+        .galley(pos2(rect.left() + pad, value_y), value_galley, accent);
+    let graph_rect = Rect::from_min_size(
+        pos2(rect.right() - pad - graph_w, rect.top() + 12.0),
+        vec2(graph_w, 16.0),
     );
     match graph {
         TelemetryGraph::Sparkline(series) => sparkline(ui, graph_rect, series, accent),
         TelemetryGraph::Bars(series) => {
             paint_telemetry_bars(ui.painter(), graph_rect, series, accent)
         }
-        TelemetryGraph::Signal(level) => paint_signal_bars(ui.painter(), graph_rect, level),
+        TelemetryGraph::Signal(level) => paint_signal_bars(
+            ui.painter(),
+            Rect::from_min_max(
+                pos2(graph_rect.right() - 16.0, graph_rect.top()),
+                graph_rect.max,
+            ),
+            level,
+        ),
     }
     let info = format!("{label}: {value}");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, info.clone()));
@@ -1198,32 +1205,17 @@ pub(super) enum BadgeState {
     Live,
     Waiting,
     Connecting,
-    Reconnecting,
     Offline,
     Error,
 }
 
 impl BadgeState {
-    pub(super) fn from_label(text: &str) -> Self {
-        match text.trim().to_uppercase().as_str() {
-            "ONLINE" => Self::Online,
-            "AO VIVO" => Self::Live,
-            "AGUARDANDO" => Self::Waiting,
-            "CONECTANDO" => Self::Connecting,
-            "RECONECTANDO" => Self::Reconnecting,
-            "SEM CONEXÃO" => Self::Offline,
-            "ERRO" => Self::Error,
-            _ => Self::Live,
-        }
-    }
-
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Online => "ONLINE",
             Self::Live => "AO VIVO",
             Self::Waiting => "AGUARDANDO",
             Self::Connecting => "CONECTANDO",
-            Self::Reconnecting => "RECONECTANDO",
             Self::Offline => "SEM CONEXÃO",
             Self::Error => "ERRO",
         }
@@ -1233,66 +1225,80 @@ impl BadgeState {
         match self {
             Self::Online => accent(),
             Self::Live | Self::Error => magenta(),
-            Self::Waiting => muted_fg(),
+            Self::Waiting => info(),
             Self::Connecting => info(),
-            Self::Reconnecting => warn(),
             Self::Offline => dim(),
         }
     }
 
     fn glows(self) -> bool {
-        self == Self::Live
+        matches!(self, Self::Online | Self::Connecting)
+    }
+
+    /// Filled tag (dark text) instead of an outlined one.
+    fn solid(self) -> bool {
+        matches!(self, Self::Live | Self::Error)
     }
 }
 
-/// Rounded 4 px status badge with 1 px border; only ONLINE and AO VIVO glow.
+/// Status badge: outlined, or a filled chamfered tag for AO VIVO and errors.
 pub(super) fn status_badge(ui: &mut egui::Ui, state: BadgeState) -> Response {
     status_badge_with_text(ui, state, state.label())
 }
 
 pub(super) fn status_badge_with_text(ui: &mut egui::Ui, state: BadgeState, text: &str) -> Response {
+    let solid = state.solid();
     let color = state.color();
-    let rendered = text.to_uppercase();
-    let g = ui
-        .painter()
-        .layout_no_wrap(rendered, FontId::new(11.0, mono()), color);
-    let dot = 7.0;
-    let pad_x = 10.0;
-    let size = vec2(
-        g.size().x + pad_x * 2.0 + dot + 6.0,
-        (g.size().y + 8.0).max(24.0),
-    );
+    let ink_or_color = if solid { ink() } else { color };
+    let g =
+        ui.painter()
+            .layout_no_wrap(text.to_uppercase(), FontId::new(12.0, mono()), ink_or_color);
+    let pad_x = 14.0;
+    let size = vec2(g.size().x + pad_x * 2.0 + 16.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
-    if state.glows() {
-        for (grow, radius, alpha) in BADGE_GLOW_LAYERS {
-            p.rect_filled(rect.expand(grow), radius, with_alpha(color, alpha));
-        }
-    }
-    p.rect_filled(rect, CORNER_RADIUS, with_alpha(color, 28));
-    p.rect_stroke(
-        rect,
-        CORNER_RADIUS,
-        Stroke::new(BORDER_WIDTH, with_alpha(color, 170)),
-        egui::StrokeKind::Inside,
-    );
-    let t = ui.input(|i| i.time) as f32;
-    let dot_r = if state == BadgeState::Live {
-        let pulse = 0.5 + 0.5 * (t * 2.6).sin();
-        2.4 + 0.9 * pulse
+    if solid {
+        p.add(Shape::Vec(chamfer_shapes(
+            rect,
+            CHAMFER_SM,
+            color,
+            Stroke::NONE,
+            None,
+            false,
+        )));
     } else {
-        3.0
-    };
-    let dot_c = pos2(rect.left() + pad_x + dot * 0.5 - 1.0, rect.center().y);
-    p.circle_filled(dot_c, dot_r, color);
-    let text_pos = pos2(
-        dot_c.x + dot * 0.5 + 6.0,
-        rect.center().y - g.size().y * 0.5,
-    );
-    p.galley(text_pos, g, color);
-    if state == BadgeState::Live {
-        ui.ctx().request_repaint_after(Duration::from_millis(80));
+        if state.glows() {
+            p.add(glow_shape(rect, color, BADGE_GLOW_BLUR, BADGE_GLOW_ALPHA));
+        }
+        p.rect_filled(rect, CORNER_RADIUS, surface_2());
+        p.rect_stroke(
+            rect,
+            CORNER_RADIUS,
+            Stroke::new(BORDER_WIDTH, with_alpha(color, 150)),
+            egui::StrokeKind::Inside,
+        );
     }
+    let dot_c = pos2(rect.left() + pad_x + 4.0, rect.center().y);
+    let dot_r = if state == BadgeState::Live {
+        let t = ui.input(|i| i.time) as f32;
+        ui.ctx().request_repaint_after(Duration::from_millis(80));
+        3.2 + 0.8 * (t * 2.6).sin()
+    } else {
+        4.0
+    };
+    if state == BadgeState::Error {
+        p.text(
+            dot_c,
+            Align2::CENTER_CENTER,
+            "\u{E711}",
+            FontId::new(14.0, icons()),
+            ink_or_color,
+        );
+    } else {
+        p.circle_filled(dot_c, dot_r, ink_or_color);
+    }
+    let text_pos = pos2(dot_c.x + 12.0, rect.center().y - g.size().y * 0.5);
+    p.galley(text_pos, g, ink_or_color);
     let info = if text.is_empty() {
         state.label().to_string()
     } else {
@@ -1421,7 +1427,7 @@ pub(super) fn source_row(
             p.text(
                 th.center(),
                 Align2::CENTER_CENTER,
-                gl(glyph),
+                glyph,
                 FontId::new(18.0, icons()),
                 dim(),
             );
@@ -1463,7 +1469,7 @@ pub(super) fn slots(ui: &mut egui::Ui, fit: usize, total: usize) {
 }
 
 pub(super) fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    chamfer_button(ui, text, ChamferButtonTone::Primary, 44.0)
+    chamfer_button(ui, text, ChamferButtonTone::Primary, 48.0)
 }
 
 pub(super) fn ghost(ui: &mut egui::Ui, text: &str, h: f32) -> egui::Response {
@@ -1475,78 +1481,64 @@ pub(super) fn danger(ui: &mut egui::Ui, text: &str, h: f32) -> egui::Response {
     chamfer_button(ui, text, ChamferButtonTone::Danger, h)
 }
 
-/// A toggle that reads as pressed when on (light fill).
+/// A toggle that reads as pressed when on (lime outline and text).
 pub(super) fn toggle(ui: &mut egui::Ui, on: bool, text: &str, h: f32) -> egui::Response {
-    let r = ui.add(
-        egui::Button::new(rich(text, 13.5, if on { bg() } else { tx() }))
-            .fill(if on { tx() } else { s2() })
-            .stroke(Stroke::new(1.0, if on { tx() } else { line() }))
-            .min_size(vec2(h, h))
-            .corner_radius(4),
-    );
+    let r = hud_button(ui, "", text, h, h, HudTone::switch(on));
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, text));
     r
 }
 
-/// Segmented control: one bordered strip, equal segments, the selected one amber.
+/// Segmented control: one bordered strip, equal segments, the selected one a lime chamfer.
 pub(super) fn segmented(ui: &mut egui::Ui, labels: &[&str], sel: &mut usize) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-    let n = labels.len();
-    let w = rect.width() / n as f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CORNER_RADIUS,
+        bg(),
+        Stroke::new(BORDER_WIDTH, border()),
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink(3.0);
+    let w = inner.width() / labels.len() as f32;
+    // One size for all labels: the longest must fit its segment.
+    let longest = labels.iter().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+    let size = ((w - 10.0) / (longest * 0.69)).clamp(8.5, 12.0);
     for (i, l) in labels.iter().enumerate() {
-        let r = Rect::from_min_size(rect.min + vec2(i as f32 * w, 0.0), vec2(w, rect.height()));
+        let r = Rect::from_min_size(inner.min + vec2(i as f32 * w, 0.0), vec2(w, inner.height()));
         let resp = ui
             .interact(r, ui.scope_id().with(("seg", labels[0], i)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let on = *sel == i;
-        let (l4, r4) = (if i == 0 { 4 } else { 0 }, if i + 1 == n { 4 } else { 0 });
-        let cr = CornerRadius {
-            nw: l4,
-            sw: l4,
-            ne: r4,
-            se: r4,
-        };
-        let fill = if on {
-            acc()
-        } else if resp.hovered() {
-            s2()
-        } else {
-            input()
-        };
         let p = ui.painter();
-        p.rect_filled(r, cr, fill);
-        if i > 0 {
-            p.vline(r.left(), r.y_range(), Stroke::new(1.0, line()));
+        if on || resp.hovered() || resp.has_focus() {
+            p.add(Shape::convex_polygon(
+                chamfer_polygon(r, CHAMFER_SM),
+                if on { accent() } else { surface_2() },
+                if resp.has_focus() {
+                    Stroke::new(1.5, accent_hi())
+                } else {
+                    Stroke::NONE
+                },
+            ));
         }
         p.text(
             r.center(),
             Align2::CENTER_CENTER,
             *l,
-            FontId::new(12.5, semibold()),
+            FontId::new(size, mono()),
             if on {
                 ink()
             } else if resp.hovered() {
-                tx()
+                text()
             } else {
-                mut_()
+                muted_fg()
             },
         );
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *l));
         if resp.clicked() {
             *sel = i;
         }
-    }
-    ui.painter()
-        .rect_stroke(rect, 4, Stroke::new(1.0, line()), egui::StrokeKind::Inside);
-}
-
-/// "AO VIVO" tag with a breathing dot (only shown over video, which repaints anyway).
-pub(super) fn live_pill(ui: &mut egui::Ui, text: &str) {
-    let state = BadgeState::from_label(text);
-    if text.trim().eq_ignore_ascii_case(state.label()) {
-        let _ = status_badge(ui, state);
-    } else {
-        let _ = status_badge_with_text(ui, state, text);
     }
 }
 
@@ -1606,7 +1598,7 @@ pub(super) fn channel_row_badge(
     p.text(
         r.left_center() + vec2(12.0, 0.0),
         Align2::LEFT_CENTER,
-        gl(glyph),
+        glyph,
         FontId::new(15.0, family),
         dim(),
     );
@@ -1770,76 +1762,488 @@ pub(super) fn meter(ui: &mut egui::Ui, label: &str, value: String, series: &[f32
     sparkline(ui, spark, series, color);
 }
 
-/// Brand mark: amber tile with a monitor glyph, drawn in code like the tray icon.
-pub(super) fn logo(ui: &mut egui::Ui) {
-    let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(r, 5, acc());
-    let screen = Rect::from_center_size(r.center() - vec2(0.0, 2.0), vec2(14.0, 10.0));
-    p.rect_stroke(screen, 2, Stroke::new(2.0, ink()), egui::StrokeKind::Middle);
-    p.line_segment(
-        [
-            pos2(r.center().x - 3.5, r.bottom() - 6.0),
-            pos2(r.center().x + 3.5, r.bottom() - 6.0),
-        ],
-        Stroke::new(2.0, ink()),
+/// Size between `lo` (780x560, the minimum window) and `hi` (the 1440x1024 design canvas).
+pub(super) fn fluid(ctx: &egui::Context, lo: f32, hi: f32) -> f32 {
+    let s = ctx.content_rect().size();
+    let t = ((s.x - 780.0) / (1200.0 - 780.0)).min((s.y - 600.0) / (920.0 - 600.0));
+    (lo + (hi - lo) * t.clamp(0.0, 1.0)).round()
+}
+
+/// Horizontal margin of headers, footers and full-width content.
+pub(super) fn page_margin(ctx: &egui::Context) -> f32 {
+    fluid(ctx, 20.0, 40.0)
+}
+
+pub(super) fn header_height(ctx: &egui::Context) -> f32 {
+    fluid(ctx, 56.0, 80.0)
+}
+
+pub(super) fn footer_height(ctx: &egui::Context) -> f32 {
+    fluid(ctx, 40.0, 48.0)
+}
+
+/// Footer that holds a button (SAIR, CANCELAR).
+pub(super) fn action_footer_height(ctx: &egui::Context) -> f32 {
+    fluid(ctx, 48.0, 66.0)
+}
+
+/// Small bordered chip with mono text ("PASSO 2/2", the live timer).
+pub(super) fn mono_chip(ui: &mut egui::Ui, text: &str, size: f32, height: f32, color: Color32) {
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::new(size, mono()), color);
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 22.0, height), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CORNER_RADIUS,
+        surface_2(),
+        Stroke::new(BORDER_WIDTH, border()),
+        egui::StrokeKind::Inside,
     );
-    ui.add_space(-2.0);
-    ui.label(dt("instScreen", 16.0));
+    ui.painter()
+        .galley(rect.center() - g.size() * 0.5, g, color);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+}
+
+/// Header shared by every screen: accent bar + INSTSCREEN (click = home), optional room chip and
+/// the controls `right` adds from the right edge. Returns the brand's response.
+pub(super) fn page_header(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    room: Option<&str>,
+    right: impl FnOnce(&mut egui::Ui),
+) -> Response {
+    let margin = page_margin(ui.ctx());
+    page_header_at(ui, rect, margin, room, right)
+}
+
+/// VOLTAR button at the left edge of a header.
+pub(super) fn back_button(ui: &mut egui::Ui, header: Rect) -> Response {
+    let left = header.left() + page_margin(ui.ctx());
+    let slot = Rect::from_min_max(pos2(left, header.top()), header.max);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(slot)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let tone = HudTone {
+        text: muted_fg(),
+        ..HudTone::neutral(muted_fg())
+    };
+    hud_button(&mut child, "\u{E72B}", "VOLTAR", 30.0, 0.0, tone)
+}
+
+/// [`page_header`] with the brand `margin` px from the left edge.
+pub(super) fn page_header_at(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    margin: f32,
+    room: Option<&str>,
+    right: impl FnOnce(&mut egui::Ui),
+) -> Response {
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, with_alpha(bg(), 217));
+    p.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, border()),
+    );
+    let cy = rect.center().y;
+    let bar = Rect::from_center_size(pos2(rect.left() + margin + 3.0, cy), vec2(6.0, 24.0));
+    p.rect_filled(bar, 0.0, accent());
+    let brand = title_galley(p, "INSTSCREEN", 18.0, 0.04, text());
+    let brand_rect = Rect::from_min_size(
+        pos2(bar.right() + 12.0, cy - brand.size().y * 0.5),
+        brand.size(),
+    );
+    p.galley(brand_rect.min, brand, text());
+    let mut left_end = brand_rect.right();
+    if let Some(room) = room {
+        let mut job = egui::text::LayoutJob::default();
+        let format = |color| egui::TextFormat::simple(FontId::new(12.0, mono()), color);
+        job.append("SALA: ", 0.0, format(muted_fg()));
+        job.append(room, 0.0, format(muted_fg()));
+        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() * 0.3).max(90.0));
+        let g = p.layout_job(job);
+        let chip = Rect::from_min_size(
+            pos2(left_end + 16.0, cy - 18.0),
+            vec2(g.size().x + 28.0, 36.0),
+        );
+        p.rect(
+            chip,
+            CORNER_RADIUS,
+            surface_2(),
+            Stroke::new(BORDER_WIDTH, border()),
+            egui::StrokeKind::Inside,
+        );
+        p.galley(pos2(chip.left() + 14.0, cy - g.size().y * 0.5), g, text());
+        left_end = chip.right();
+    }
+    let slot = Rect::from_min_max(
+        pos2(left_end + 12.0, rect.top()),
+        pos2(rect.right() - page_margin(ui.ctx()), rect.bottom()),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(slot)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = 16.0;
+    right(&mut child);
+    let resp = ui
+        .interact(
+            bar.union(brand_rect).expand(6.0),
+            ui.scope_id().with("marca"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Ir para o início");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "INSTSCREEN"));
+    resp
+}
+
+/// Footer strip shared by the screens: optional status dot, a label and right-side controls.
+pub(super) fn page_footer(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    dot: Option<Color32>,
+    label: &str,
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    let margin = page_margin(ui.ctx());
+    ui.painter()
+        .rect_filled(rect, 0.0, with_alpha(surface(), 230));
+    ui.painter()
+        .hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, border()));
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + margin, rect.top()),
+        pos2(rect.right() - margin, rect.bottom()),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = 12.0;
+    right(&mut child);
+    child.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        if let Some(color) = dot {
+            let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 4.0, color);
+        }
+        ui.add(egui::Label::new(hud_label(label, 12.0, muted_fg())).truncate());
+    });
+}
+
+/// Version label of the footers.
+pub(super) fn version_label(ui: &mut egui::Ui) {
+    ui.label(hud_label(
+        concat!("V", env!("CARGO_PKG_VERSION")),
+        12.0,
+        muted_fg(),
+    ));
+}
+
+/// HUD label text (JetBrains Mono SemiBold).
+pub(super) fn hud_label(text: impl Into<String>, size: f32, color: Color32) -> egui::RichText {
+    egui::RichText::new(text.into())
+        .font(FontId::new(size, mono()))
+        .color(color)
+}
+
+/// Display-face line with explicit tracking (in em), for painted titles.
+pub(super) fn title_galley(
+    p: &egui::Painter,
+    text: &str,
+    size: f32,
+    tracking: f32,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut format = egui::TextFormat::simple(FontId::new(size, display()), color);
+    format.extra_letter_spacing = tracking * size;
+    let mut job = egui::text::LayoutJob::default();
+    job.append(text, 0.0, format);
+    job.wrap.max_width = f32::INFINITY;
+    p.layout_job(job)
+}
+
+/// Square 40x40 icon button (gear, close): `label` is its accessible name and tooltip.
+pub(super) fn icon_button(ui: &mut egui::Ui, glyph: &str, label: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    ui.painter().rect(
+        rect,
+        CORNER_RADIUS,
+        if hot { surface_hover() } else { surface_2() },
+        Stroke::new(BORDER_WIDTH, if hot { accent() } else { border() }),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::new(20.0, icons()),
+        if hot { text() } else { muted_fg() },
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Colors of a [`hud_button`].
+#[derive(Clone, Copy)]
+pub(super) struct HudTone {
+    pub(super) fill: Color32,
+    pub(super) line: Color32,
+    pub(super) text: Color32,
+    pub(super) icon: Color32,
+}
+
+impl HudTone {
+    pub(super) fn neutral(icon: Color32) -> Self {
+        Self {
+            fill: surface_2(),
+            line: border(),
+            text: text(),
+            icon,
+        }
+    }
+
+    /// Toggle: lime outline when on, muted when off.
+    pub(super) fn switch(on: bool) -> Self {
+        let c = if on { accent() } else { muted_fg() };
+        Self {
+            fill: surface_2(),
+            line: if on {
+                with_alpha(accent(), 170)
+            } else {
+                border()
+            },
+            text: c,
+            icon: c,
+        }
+    }
+
+    /// Main action.
+    pub(super) fn lime() -> Self {
+        Self {
+            fill: accent(),
+            line: accent(),
+            text: ink(),
+            icon: ink(),
+        }
+    }
+
+    pub(super) fn magenta_outline() -> Self {
+        Self {
+            fill: surface_2(),
+            line: with_alpha(magenta(), 170),
+            text: magenta(),
+            icon: magenta(),
+        }
+    }
+
+    pub(super) fn cyan() -> Self {
+        Self {
+            fill: info(),
+            line: info(),
+            text: ink(),
+            icon: ink(),
+        }
+    }
+
+    pub(super) fn cyan_outline() -> Self {
+        Self {
+            fill: bg(),
+            line: info(),
+            text: info(),
+            icon: info(),
+        }
+    }
+}
+
+/// Icon and label of a [`hud_button`] laid out, with the width they take between the paddings.
+fn hud_button_galleys(
+    ui: &egui::Ui,
+    glyph: &str,
+    label: &str,
+    height: f32,
+    tone: HudTone,
+) -> (Option<Arc<egui::Galley>>, Arc<egui::Galley>, f32) {
+    let p = ui.painter();
+    let size = if height >= 48.0 { 14.0 } else { 12.0 };
+    let label_g = p.layout_no_wrap(label.to_string(), FontId::new(size, mono()), tone.text);
+    let icon_g = (!glyph.is_empty()).then(|| {
+        p.layout_no_wrap(
+            glyph.to_string(),
+            FontId::new(size + 5.0, icons()),
+            tone.icon,
+        )
+    });
+    let gap = if label.is_empty() { 0.0 } else { 8.0 };
+    let icon_w = icon_g.as_ref().map_or(0.0, |g| g.size().x + gap);
+    let content = icon_w + label_g.size().x;
+    (icon_g, label_g, content)
+}
+
+/// Total width of a [`hud_button`] that fits its content (square when it is only an icon).
+pub(super) fn hud_button_width(ui: &egui::Ui, glyph: &str, label: &str, height: f32) -> f32 {
+    if label.is_empty() {
+        return height;
+    }
+    let tone = HudTone::neutral(text());
+    let pad = match height {
+        h if h >= 48.0 => 24.0,
+        h if h >= 30.0 => 16.0,
+        _ => 10.0,
+    };
+    hud_button_galleys(ui, glyph, label, height, tone).2 + pad * 2.0
+}
+
+/// Icon + mono label button; `width` 0 fits the content.
+pub(super) fn hud_button(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    label: &str,
+    height: f32,
+    width: f32,
+    tone: HudTone,
+) -> Response {
+    let enabled = ui.is_enabled();
+    let (icon_g, label_g, content) = hud_button_galleys(ui, glyph, label, height, tone);
+    let icon_w = content - label_g.size().x;
+    let fit = hud_button_width(ui, glyph, label, height);
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(width.max(fit), height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hot = enabled && (resp.hovered() || resp.has_focus());
+    let fill = if hot {
+        tone.fill.lerp_to_gamma(Color32::WHITE, 0.12)
+    } else {
+        tone.fill
+    };
+    ui.painter().add(Shape::Vec(chamfer_shapes(
+        rect,
+        CHAMFER_SM,
+        fill,
+        Stroke::new(BORDER_WIDTH, if hot { tone.icon } else { tone.line }),
+        None,
+        resp.has_focus(),
+    )));
+    let mut x = rect.center().x - content * 0.5;
+    let cy = rect.center().y;
+    if let Some(g) = icon_g {
+        ui.painter()
+            .galley(pos2(x, cy - g.size().y * 0.5), g, tone.icon);
+        x += icon_w;
+    }
+    ui.painter()
+        .galley(pos2(x, cy - label_g.size().y * 0.5), label_g, tone.text);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Lays `add` out as one row centered in the available width (width taken from the last frame).
+pub(super) fn centered_row<R>(
+    ui: &mut egui::Ui,
+    id: &str,
+    height: f32,
+    gap: f32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let id = ui.make_persistent_id(("centered-row", id));
+    let known: Option<f32> = ui.data(|d| d.get_temp(id));
+    let avail = ui.available_width();
+    let (slot, _) = ui.allocate_exact_size(vec2(avail, height), Sense::hover());
+    let side = ((avail - known.unwrap_or(avail)) * 0.5).max(0.0).floor();
+    let area = Rect::from_min_max(pos2(slot.left() + side, slot.top()), slot.max);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(area)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = gap;
+    let out = add(&mut child);
+    let used = child.min_rect().width();
+    if known.is_none_or(|k| (k - used).abs() > 0.5) {
+        ui.data_mut(|d| d.insert_temp(id, used));
+        ui.ctx().request_repaint();
+    }
+    out
+}
+
+/// Header, body and footer rectangles of a full-screen page.
+pub(super) fn page_rects(ui: &egui::Ui, footer: f32) -> (Rect, Rect, Rect) {
+    let area = ui.available_rect_before_wrap();
+    let top = area.top() + header_height(ui.ctx());
+    let bottom = area.bottom() - footer;
+    (
+        Rect::from_min_max(area.min, pos2(area.right(), top)),
+        Rect::from_min_max(pos2(area.left(), top), pos2(area.right(), bottom)),
+        Rect::from_min_max(pos2(area.left(), bottom), area.max),
+    )
+}
+
+/// Adds `content` vertically centered in the free height (from the top when it does not fit),
+/// inside a scroll area. The height comes from the previous frame, so nothing is laid out twice.
+pub(super) fn centered_page(
+    ui: &mut egui::Ui,
+    body: Rect,
+    id: &str,
+    width: f32,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    let id = ui.make_persistent_id(id);
+    let ui = &mut ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(body)
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+    );
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let free = ui.available_size();
+            let known: Option<f32> = ui.data(|d| d.get_temp(id));
+            ui.add_space(((free.y - known.unwrap_or(free.y)) * 0.5).max(16.0).floor());
+            let w = width.min(free.x - 32.0).max(120.0);
+            let area = Rect::from_min_size(
+                pos2(ui.max_rect().center().x - w * 0.5, ui.cursor().top()),
+                vec2(w, ui.available_height()),
+            );
+            let used = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(area)
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                    |ui| {
+                        ui.set_width(w);
+                        content(ui);
+                    },
+                )
+                .response
+                .rect
+                .height();
+            ui.add_space(16.0);
+            if known.is_none_or(|k| (k - used).abs() > 0.5) {
+                ui.data_mut(|d| d.insert_temp(id, used));
+                ui.ctx().request_repaint();
+            }
+        });
 }
 
 pub(super) fn hms(d: Duration) -> String {
     let s = d.as_secs();
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-}
-
-/// A tab in the top bar: full bar height, amber underline when selected, status dot.
-pub(super) fn tab(
-    ui: &mut egui::Ui,
-    selected: bool,
-    label: &str,
-    dot: Option<Color32>,
-) -> egui::Response {
-    let g = ui
-        .painter()
-        .layout_no_wrap(label.into(), FontId::new(14.0, semibold()), tx());
-    let w = g.size().x + 32.0 + if dot.is_some() { 14.0 } else { 0.0 };
-    let (r, resp) = ui.allocate_exact_size(vec2(w, ui.available_height()), Sense::click());
-    let p = ui.painter();
-    let c = if selected || resp.hovered() {
-        tx()
-    } else {
-        mut_()
-    };
-    p.galley(pos2(r.left() + 16.0, r.center().y - g.size().y / 2.0), g, c);
-    if let Some(d) = dot {
-        p.circle_filled(pos2(r.right() - 20.0, r.center().y), 3.0, d);
-    }
-    if selected {
-        p.rect_filled(
-            Rect::from_min_max(pos2(r.left(), r.bottom() - 2.0), r.right_bottom()),
-            0,
-            acc(),
-        );
-    }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Icon + bold + muted facts in one row; only the bold part when narrow.
-pub(super) fn facts_row(ui: &mut egui::Ui, items: &[(&str, &str, &str)]) {
-    let full = ui.available_width() > 720.0;
-    ui.spacing_mut().item_spacing.x = 6.0;
-    for (k, (g, b, s)) in items.iter().enumerate() {
-        if k > 0 {
-            ui.add_space(18.0);
-        }
-        ui.label(icon(g, 14.0, acc()));
-        ui.label(sb(*b, 13.0));
-        if full {
-            ui.label(muted(*s, 13.0));
-        }
-    }
 }
 
 /// Debug/test-only component sample: exercises the Neon Arena tokens, embedded faces, chamfer
@@ -2122,13 +2526,12 @@ mod tests {
         assert_eq!(BadgeState::Live.label(), "AO VIVO");
         assert_eq!(BadgeState::Waiting.label(), "AGUARDANDO");
         assert_eq!(BadgeState::Connecting.label(), "CONECTANDO");
-        assert_eq!(BadgeState::Reconnecting.label(), "RECONECTANDO");
         assert_eq!(BadgeState::Offline.label(), "SEM CONEXÃO");
         assert_eq!(BadgeState::Error.label(), "ERRO");
-        assert!(!BadgeState::Online.glows());
-        assert!(BadgeState::Live.glows());
+        assert!(BadgeState::Online.glows());
+        assert!(!BadgeState::Live.glows());
         assert!(!BadgeState::Waiting.glows());
-        assert!(!BadgeState::Connecting.glows());
+        assert!(BadgeState::Connecting.glows());
 
         let primary_paint =
             button_paint(ChamferButtonTone::Primary, 44.0, true, false, false, false);
@@ -2149,45 +2552,37 @@ mod tests {
         assert_eq!(accessible, "Copiar link");
     }
 
-    fn glow_opacity(alphas: impl IntoIterator<Item = u8>) -> (f32, f32) {
-        let mut keep = 1.0_f32;
-        let mut sum = 0.0_f32;
-        for alpha in alphas {
-            let a = f32::from(alpha) / 255.0;
-            sum += a;
-            keep *= 1.0 - a;
-        }
-        ((1.0 - keep) * 100.0, sum * 100.0)
-    }
-
     #[test]
-    fn glow_stays_in_design_band_and_only_primary_or_live_glows() {
-        for (name, outer, (peak, sum)) in [
-            (
-                "primary",
-                GLOW_LAYERS[0].1,
-                glow_opacity(GLOW_LAYERS.map(|(_, alpha)| alpha)),
-            ),
-            (
-                "live badge",
-                BADGE_GLOW_LAYERS[0].2,
-                glow_opacity(BADGE_GLOW_LAYERS.map(|(_, _, alpha)| alpha)),
-            ),
+    fn glow_is_one_blurred_shape_and_only_primary_online_and_connecting_glow() {
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(120.0, 40.0));
+        for (name, blur, alpha) in [
+            ("primary", GLOW_BLUR, GLOW_ALPHA),
+            ("badge", BADGE_GLOW_BLUR, BADGE_GLOW_ALPHA),
         ] {
-            let outer = f32::from(outer) / 255.0 * 100.0;
+            let opacity = f32::from(alpha) / 255.0;
             assert!(
-                (30.0..=50.0).contains(&outer),
-                "{name} outer glow {outer:.1}% outside 30–50%"
+                (0.20..=0.50).contains(&opacity),
+                "{name} glow {opacity:.2} outside the design band"
             );
-            assert!(
-                (30.0..=50.0).contains(&peak),
-                "{name} glow peak {peak:.1}% outside 30–50%"
-            );
-            assert!(
-                (30.0..=50.0).contains(&sum),
-                "{name} glow sum {sum:.1}% outside 30–50%"
-            );
+            let Shape::Rect(glow) = glow_shape(rect, accent(), blur, alpha) else {
+                panic!("{name} glow must be a blurred rectangle");
+            };
+            assert!(glow.blur_width > 0.0, "{name} glow has a soft edge");
+            assert_eq!(glow.fill.a(), alpha);
         }
+        let shapes = chamfer_shapes(
+            rect,
+            CHAMFER_MD,
+            accent(),
+            Stroke::NONE,
+            Some(accent()),
+            false,
+        );
+        let blurred = shapes
+            .iter()
+            .filter(|s| matches!(s, Shape::Rect(r) if r.blur_width > 0.0))
+            .count();
+        assert_eq!(blurred, 1, "one soft shape instead of stacked outlines");
 
         assert_eq!(
             button_paint(ChamferButtonTone::Primary, 44.0, true, false, false, false).glow,
@@ -2201,16 +2596,15 @@ mod tests {
             );
         }
         for state in [
+            BadgeState::Live,
             BadgeState::Waiting,
-            BadgeState::Connecting,
-            BadgeState::Reconnecting,
             BadgeState::Offline,
             BadgeState::Error,
         ] {
             assert!(!state.glows(), "{state:?} must not glow");
         }
-        assert!(!BadgeState::Online.glows());
-        assert!(BadgeState::Live.glows());
+        assert!(BadgeState::Online.glows());
+        assert!(BadgeState::Connecting.glows());
     }
 
     #[test]
@@ -2249,7 +2643,7 @@ mod tests {
         assert!(first.online.rect.width() > 20.0);
         assert!(first.waiting.rect.width() > first.online.rect.width());
         assert_eq!(first.stat.rect.height(), HUD_STAT_HEIGHT);
-        assert_eq!(first.live.rect.height(), 24.0);
+        assert_eq!(first.live.rect.height(), 28.0);
         assert!(!first.primary.has_focus());
         let focus_id = first.primary.id;
 
@@ -2343,14 +2737,6 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::default(),
         }
-    }
-
-    fn composite_alpha(alphas: impl IntoIterator<Item = u8>) -> f32 {
-        let mut keep = 1.0_f32;
-        for alpha in alphas {
-            keep *= 1.0 - f32::from(alpha) / 255.0;
-        }
-        1.0 - keep
     }
 
     #[test]
@@ -2448,78 +2834,54 @@ mod tests {
     }
 
     #[test]
-    fn ambient_pool_layers_hit_stitch_gradient_stops() {
+    fn ambient_pool_is_one_mesh_that_hits_stitch_gradient_stops() {
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0));
         let ctx = egui::Context::default();
         style(&ctx);
-        let output = run_ui_with(&ctx, Vec::new(), |ui| {
-            paint_ambient_pool(ui.painter(), rect, vec2(0.5, 0.5), accent(), 1.0);
-        });
-        let mut circles = Vec::new();
-        for shape in rendered_shapes(&output) {
-            if let egui::Shape::Circle(circle) = shape {
-                circles.push((circle.center, circle.radius, circle.fill));
+        let draw = |intensity: f32| {
+            let output = run_ui_with(&ctx, Vec::new(), |ui| {
+                paint_ambient_pool(ui.painter(), rect, vec2(0.5, 0.5), accent(), intensity);
+            });
+            let mut meshes = Vec::new();
+            for clipped in &output.shapes {
+                let mut leaves = Vec::new();
+                leaf_shapes(&clipped.shape, &mut leaves);
+                for leaf in leaves {
+                    if let egui::Shape::Mesh(mesh) = leaf {
+                        assert!(
+                            rect.expand(0.01).contains_rect(clipped.clip_rect),
+                            "pool clip {:?} must stay inside {rect:?}",
+                            clipped.clip_rect
+                        );
+                        meshes.push(mesh.clone());
+                    }
+                }
             }
-        }
-        assert!(circles.len() >= 6, "expected concentric ambient layers");
+            meshes
+        };
+        let meshes = draw(1.0);
+        assert_eq!(meshes.len(), 1, "a single mesh: no stacked overdraw");
+        let mesh = &meshes[0];
+        assert!(mesh.is_valid());
         let center = pos2(100.0, 50.0);
         let extent = 200.0_f32;
-        let mut clipped_to_rect = false;
-        for clipped in &output.shapes {
-            let mut leaves = Vec::new();
-            leaf_shapes(&clipped.shape, &mut leaves);
-            if leaves
-                .iter()
-                .any(|shape| matches!(shape, egui::Shape::Circle(_)))
-            {
-                assert!(
-                    rect.expand(0.01).contains_rect(clipped.clip_rect),
-                    "ambient pool clip {:?} must stay inside rect {:?}",
-                    clipped.clip_rect,
-                    rect
-                );
-                clipped_to_rect = true;
-            }
-        }
-        assert!(clipped_to_rect, "ambient pool circles were painted");
-        for (c, radius, _) in &circles {
-            assert_eq!(*c, center);
-            assert!(*radius > 0.0);
-            assert!(*radius <= extent * 0.67 + 0.01);
-        }
-        for pair in circles.windows(2) {
+        for v in &mesh.vertices {
+            let frac = v.pos.distance(center) / extent;
+            let alpha = f32::from(v.color.a()) / 255.0;
+            let expected = if frac < 0.01 {
+                0.10
+            } else if frac < 0.5 {
+                0.03
+            } else {
+                0.0
+            };
             assert!(
-                pair[0].1 > pair[1].1,
-                "layers must go from outer to inner radius"
+                (alpha - expected).abs() < 0.006,
+                "alpha {alpha:.3} at {frac:.2}, expected {expected}"
             );
+            assert!(frac <= 0.661);
         }
-        assert!(circles[0].1 <= extent * 0.67 && circles[0].1 > extent * 0.5);
-        let center_alpha = composite_alpha(circles.iter().map(|(_, _, c)| c.a()));
-        assert!(
-            (0.10..=0.11).contains(&center_alpha),
-            "center ambient alpha {center_alpha:.3} outside 0.10..=0.11"
-        );
-        let mid_alpha = composite_alpha(
-            circles
-                .iter()
-                .filter(|(_, radius, _)| *radius >= extent * 0.35 - 0.01)
-                .map(|(_, _, c)| c.a()),
-        );
-        assert!(
-            (0.024..=0.036).contains(&mid_alpha),
-            "ambient alpha at 35% {mid_alpha:.3} should be ~0.03"
-        );
-
-        let output = run_ui_with(&ctx, Vec::new(), |ui| {
-            paint_ambient_pool(ui.painter(), rect, vec2(0.5, 0.5), accent(), 0.0);
-        });
-        let mut zero_circles = 0;
-        for shape in rendered_shapes(&output) {
-            if matches!(shape, egui::Shape::Circle(_)) {
-                zero_circles += 1;
-            }
-        }
-        assert_eq!(zero_circles, 0, "zero intensity draws nothing");
+        assert!(draw(0.0).is_empty(), "zero intensity draws nothing");
     }
 
     #[test]
@@ -2536,13 +2898,9 @@ mod tests {
                 lines.push((*points, *stroke));
             }
         }
-        assert_eq!(lines.len(), 8, "four L brackets = eight arms");
-        let corners = [
-            rect.left_top(),
-            rect.right_top(),
-            rect.left_bottom(),
-            rect.right_bottom(),
-        ];
+        assert_eq!(lines.len(), 4, "two L brackets = four arms");
+        // The other two corners are chamfered.
+        let corners = [rect.right_top(), rect.left_bottom()];
         for (points, stroke) in lines {
             assert_eq!(stroke.width, 2.0);
             assert_eq!(stroke.color, info());
@@ -2616,12 +2974,12 @@ mod tests {
         assert_eq!(pts[0], pos2(rect.left() + CHAMFER_LG, rect.top()));
         assert_eq!(pts[5], pos2(rect.left(), rect.top() + CHAMFER_LG));
         assert_eq!(pts[3], pos2(rect.right() - CHAMFER_LG, rect.bottom()));
-        assert_eq!(lines.len(), 9, "1 specular + 8 bracket arms");
+        assert_eq!(lines.len(), 5, "1 specular + 4 bracket arms");
         let bracket_lines = lines
             .iter()
             .filter(|(_, stroke)| stroke.width == 1.5 && stroke.color == info())
             .count();
-        assert_eq!(bracket_lines, 8);
+        assert_eq!(bracket_lines, 4);
         let specular: Vec<_> = lines
             .iter()
             .filter(|(_, stroke)| {
@@ -3063,19 +3421,20 @@ mod tests {
         let texts = rendered_texts(&output);
         assert!(texts.iter().any(|t| t.eq_ignore_ascii_case("BITRATE")));
         assert!(texts.iter().any(|t| t == "2.4 MBPS"));
-        let mut glass_panel = false;
+        let mut card = false;
         let mut spark = false;
         for shape in rendered_shapes(&output) {
-            if let egui::Shape::Path(path) = shape {
-                if path.fill == glass_hud_fill() && path.points.len() == 6 {
-                    glass_panel = true;
-                }
-                if path.stroke.width == 1.6 && path.points.len() == series.len() {
+            match shape {
+                egui::Shape::Rect(r) if r.rect == resp.rect => card = r.fill == surface(),
+                egui::Shape::Path(path)
+                    if path.stroke.width == 1.6 && path.points.len() == series.len() =>
+                {
                     spark = true;
                 }
+                _ => {}
             }
         }
-        assert!(glass_panel, "telemetry card uses glass HUD surface");
+        assert!(card, "telemetry card is a flat surface card");
         assert!(spark, "sparkline painted inside telemetry card");
 
         let bars = [0.2_f32, 0.8, 0.5];
@@ -3094,7 +3453,7 @@ mod tests {
         let mut bar_rects = Vec::new();
         for shape in rendered_shapes(&output) {
             if let egui::Shape::Rect(r) = shape
-                && resp.rect.contains_rect(r.rect)
+                && resp.rect.shrink(1.0).contains_rect(r.rect)
             {
                 bar_rects.push(r.rect);
             }
@@ -3118,7 +3477,7 @@ mod tests {
         let mut fills = Vec::new();
         for shape in rendered_shapes(&output) {
             if let egui::Shape::Rect(r) = shape
-                && resp.rect.contains_rect(r.rect)
+                && resp.rect.shrink(1.0).contains_rect(r.rect)
             {
                 fills.push(r.fill);
             }
@@ -3141,7 +3500,7 @@ mod tests {
         let mut fills = Vec::new();
         for shape in rendered_shapes(&output) {
             if let egui::Shape::Rect(r) = shape
-                && resp.rect.contains_rect(r.rect)
+                && resp.rect.shrink(1.0).contains_rect(r.rect)
             {
                 fills.push(r.fill);
             }
@@ -3168,18 +3527,16 @@ mod tests {
             ));
         });
         let resp = response.unwrap();
-        let graph_w = 64.0_f32.min((resp.rect.width() * 0.36).max(24.0));
+        let graph_w = 46.0_f32.min(resp.rect.width() * 0.32);
+        let inside = resp.rect.shrink(1.0);
         let plot_rect = Rect::from_min_max(
-            pos2(
-                resp.rect.right() - 12.0 - graph_w,
-                resp.rect.center().y - 16.0,
-            ),
-            pos2(resp.rect.right() - 12.0, resp.rect.center().y + 16.0),
+            pos2(resp.rect.right() - 14.0 - graph_w, resp.rect.top() + 12.0),
+            pos2(resp.rect.right() - 14.0, resp.rect.top() + 28.0),
         );
         let mut bars = Vec::new();
         for shape in rendered_shapes(&output) {
             if let egui::Shape::Rect(rect_shape) = shape
-                && resp.rect.contains_rect(rect_shape.rect)
+                && inside.contains_rect(rect_shape.rect)
             {
                 bars.push(rect_shape.rect);
             }
@@ -3209,9 +3566,10 @@ mod tests {
         for clipped in &output.shapes {
             let mut leaves = Vec::new();
             leaf_shapes(&clipped.shape, &mut leaves);
-            if leaves.iter().any(
-                |shape| matches!(shape, egui::Shape::Rect(r) if resp.rect.contains_rect(r.rect)),
-            ) {
+            if leaves
+                .iter()
+                .any(|shape| matches!(shape, egui::Shape::Rect(r) if inside.contains_rect(r.rect)))
+            {
                 assert!(
                     plot_rect.expand(0.01).contains_rect(clipped.clip_rect),
                     "histogram clip {:?} must stay inside plot rect {:?}",

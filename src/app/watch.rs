@@ -2,8 +2,7 @@
 //! Grid shows every watched screen at once; Focus is one large screen plus a strip of the rest.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, Vec2, pos2,
-    vec2,
+    self, Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,13 +32,13 @@ const OVERLAY_IDLE: Duration = Duration::from_secs(3);
 #[allow(dead_code)]
 const SQ_DRAWER_MIN_W: f32 = 320.0;
 #[allow(dead_code)]
-const SQ_DRAWER_MAX_W: f32 = 400.0;
+const SQ_DRAWER_MAX_W: f32 = 440.0;
 #[allow(dead_code)]
 const SQ_DRAWER_MARGIN: f32 = 12.0;
 #[allow(dead_code)]
-const SQ_DRAWER_PAD_X: f32 = 16.0;
+const SQ_DRAWER_PAD_X: f32 = 20.0;
 #[allow(dead_code)]
-const SQ_STREAMER_PAD_X: f32 = 10.0;
+const SQ_STREAMER_PAD_X: f32 = 14.0;
 #[allow(dead_code)]
 const SQ_MUTE_W: f32 = 24.0;
 #[allow(dead_code)]
@@ -263,8 +262,7 @@ fn failure_can_retry(status: &ConnectionStatus) -> bool {
     matches!(status.state, ConnectionState::Retrying(_))
 }
 
-const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-const WATCH_HEADER_H: f32 = 52.0;
+const APP_VERSION: &str = concat!("V", env!("CARGO_PKG_VERSION"));
 
 fn watch_backdrop(ui: &egui::Ui, area: Rect, pool_color: Color32, pool_center: Vec2) {
     let p = ui.painter();
@@ -273,204 +271,136 @@ fn watch_backdrop(ui: &egui::Ui, area: Rect, pool_color: Color32, pool_center: V
     paint_ambient_pool(p, area, pool_center, pool_color, 1.0);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WatchHeaderState {
-    Waiting,
-    Connecting,
-    Error,
-}
-
-fn watch_header_status_text(state: WatchHeaderState) -> &'static str {
-    match state {
-        WatchHeaderState::Waiting => "AGUARDANDO",
-        WatchHeaderState::Connecting => "CONECTANDO",
-        WatchHeaderState::Error => "✕ SEM CONEXÃO",
-    }
-}
-
-fn watch_header(ui: &egui::Ui, area: Rect, room: &str, state: WatchHeaderState) -> Rect {
-    let p = ui.painter();
-    let rect = Rect::from_min_max(area.min, pos2(area.right(), area.top() + WATCH_HEADER_H));
-    p.rect_filled(
-        rect,
-        0.0,
-        Color32::from_rgba_unmultiplied(0x0A, 0x0A, 0x10, 217),
-    );
-    p.hline(
-        rect.x_range(),
-        rect.bottom() - 0.5,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x2A, 0x2A, 0x3D, 178)),
-    );
-
-    let bar = Rect::from_min_size(
-        pos2(rect.left() + 24.0, rect.center().y - 11.0),
-        vec2(4.0, 22.0),
-    );
-    p.rect_filled(bar, 1.0, accent());
-    let mut x = bar.right() + 10.0;
-    let brand = p.layout_no_wrap("INSTSCREEN".into(), FontId::new(20.0, display()), tx());
-    let brand_w = brand.size().x;
-    let brand_h = brand.size().y;
-    p.galley(pos2(x, rect.center().y - brand_h * 0.5), brand, tx());
-    x += brand_w + 16.0;
-
-    let room_label = p.layout_no_wrap("SALA:".into(), FontId::new(11.0, mono()), mut_());
-    let room_value = p.layout_no_wrap(room.to_string(), FontId::new(11.0, mono()), tx());
-    let room_label_w = room_label.size().x;
-    let room_label_h = room_label.size().y;
-    let room_value_w = room_value.size().x;
-    let room_value_h = room_value.size().y;
-    let room_gap = 6.0;
-    let room_rect = Rect::from_min_size(
-        pos2(x, rect.center().y - 14.0),
-        vec2(room_label_w + room_gap + room_value_w + 24.0, 28.0),
-    );
-    chamfer_panel(
-        p,
-        room_rect,
-        CHAMFER_SM,
-        surface_2(),
-        Stroke::new(BORDER_WIDTH, line()),
-        false,
-        None,
-    );
-    p.galley(
-        pos2(
-            room_rect.left() + 12.0,
-            room_rect.center().y - room_label_h * 0.5,
-        ),
-        room_label,
-        mut_(),
-    );
-    p.galley(
-        pos2(
-            room_rect.left() + 12.0 + room_label_w + room_gap,
-            room_rect.center().y - room_value_h * 0.5,
-        ),
-        room_value,
-        tx(),
-    );
-
-    let status_text = watch_header_status_text(state);
-    let status_color = match state {
-        WatchHeaderState::Error => ink(),
-        WatchHeaderState::Waiting | WatchHeaderState::Connecting => info(),
-    };
-    let status_galley = p.layout_no_wrap(
-        status_text.to_string(),
-        FontId::new(11.5, mono()),
-        status_color,
-    );
-    let has_dot = state != WatchHeaderState::Error;
-    let padding_x = 12.0;
-    let dot_w = if has_dot { 10.0 } else { 0.0 };
-    let dot_gap = if has_dot { 6.0 } else { 0.0 };
-    let status_w = padding_x * 2.0 + dot_w + dot_gap + status_galley.size().x;
-    let status_rect = Rect::from_min_size(
-        pos2(rect.right() - 24.0 - status_w, rect.center().y - 14.0),
-        vec2(status_w, 28.0),
-    );
-    let (status_fill, status_stroke) = match state {
-        WatchHeaderState::Error => (magenta(), Stroke::NONE),
-        WatchHeaderState::Waiting | WatchHeaderState::Connecting => (
-            Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 26),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 140)),
-        ),
-    };
-    chamfer_panel(
-        p,
-        status_rect,
-        CHAMFER_SM,
-        status_fill,
-        status_stroke,
-        false,
-        None,
-    );
-    if has_dot {
-        let t = ui.input(|i| i.time) as f32;
-        let pulse = 0.5 + 0.5 * (t * 2.6).sin();
-        let alpha = (110.0 + 135.0 * pulse) as u8;
-        let dot_c = pos2(status_rect.left() + padding_x + 5.0, status_rect.center().y);
-        let dot_color = Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, alpha);
-        match state {
-            WatchHeaderState::Waiting => {
-                p.circle_stroke(dot_c, 4.0, Stroke::new(1.4, dot_color));
-                p.circle_filled(dot_c, 1.6, info());
-            }
-            WatchHeaderState::Connecting => {
-                p.circle_filled(dot_c, 2.4 + 0.9 * pulse, dot_color);
-            }
-            WatchHeaderState::Error => {}
-        }
-        ui.ctx().request_repaint_after(Duration::from_millis(80));
-    }
-    p.galley(
-        pos2(
-            status_rect.left() + padding_x + dot_w + dot_gap,
-            status_rect.center().y - status_galley.size().y * 0.5,
-        ),
-        status_galley,
-        status_color,
-    );
-    rect
-}
-
-fn hud_pill(
-    ui: &mut egui::Ui,
-    text: &str,
-    text_color: Color32,
-    fill: Color32,
-    border: Color32,
-) -> egui::Response {
-    let g = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), FontId::new(11.0, mono()), text_color);
-    let gw = g.size().x;
-    let gh = g.size().y;
-    let (rect, resp) = ui.allocate_exact_size(vec2(gw + 28.0, 26.0), Sense::hover());
-    chamfer_panel(
-        ui.painter(),
-        rect,
-        CHAMFER_SM,
-        fill,
-        Stroke::new(BORDER_WIDTH, border),
-        false,
-        None,
-    );
-    ui.painter().galley(
-        pos2(rect.center().x - gw * 0.5, rect.center().y - gh * 0.5),
-        g,
-        text_color,
-    );
-    let info = text.to_string();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, info.clone()));
-    resp
-}
-
+/// Filled lime tag of the connecting screen: "LUCAS ESTÁ AO VIVO".
 fn live_badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let rendered = text.to_uppercase();
     let g = ui
         .painter()
         .layout_no_wrap(rendered.clone(), FontId::new(12.0, mono()), ink());
-    let gw = g.size().x;
-    let gh = g.size().y;
-    let (rect, resp) = ui.allocate_exact_size(vec2(gw + 30.0, 28.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 44.0, 28.0), Sense::hover());
     chamfer_panel(
         ui.painter(),
         rect,
         CHAMFER_SM,
         accent(),
-        Stroke::new(BORDER_WIDTH, accent()),
+        Stroke::NONE,
         false,
         None,
     );
-    ui.painter().galley(
-        pos2(rect.center().x - gw * 0.5, rect.center().y - gh * 0.5),
-        g,
-        ink(),
-    );
+    let cy = rect.center().y;
+    ui.painter()
+        .circle_filled(pos2(rect.left() + 20.0, cy), 4.0, ink());
+    ui.painter()
+        .galley(pos2(rect.left() + 30.0, cy - g.size().y * 0.5), g, ink());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, rendered.clone()));
     resp
+}
+
+/// Outlined exit button of the footers (SAIR, CANCELAR).
+fn footer_exit(ui: &mut egui::Ui, glyph: &str, label: &str) -> bool {
+    let tone = HudTone {
+        text: muted_fg(),
+        ..HudTone::neutral(muted_fg())
+    };
+    hud_button(ui, glyph, label, 32.0, 0.0, tone).clicked()
+}
+
+/// Read-only chip of the footers: icon + mono text.
+fn footer_chip(ui: &mut egui::Ui, glyph: &str, text: &str) -> egui::Response {
+    let p = ui.painter();
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_string(),
+        FontId::new(11.0, mono()),
+        mut_(),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((ui.available_width() - 48.0).max(60.0));
+    let g = p.layout_job(job);
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 46.0, 30.0), Sense::hover());
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CORNER_RADIUS,
+        surface_2(),
+        Stroke::new(BORDER_WIDTH, line()),
+        egui::StrokeKind::Inside,
+    );
+    let cy = rect.center().y;
+    p.text(
+        pos2(rect.left() + 20.0, cy),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::new(16.0, icons()),
+        info(),
+    );
+    p.galley(pos2(rect.left() + 34.0, cy - g.size().y * 0.5), g, mut_());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    resp
+}
+
+/// Diagnostic box of the error screen: code strip on top, then label/value columns.
+fn diagnostic_table(ui: &mut egui::Ui, code: &str, columns: [(&str, &str); 3]) {
+    let width = ui.available_width();
+    let pad = 14.0;
+    let shares = [0.27, 0.45, 0.28];
+    let p = ui.painter().clone();
+    let cells: Vec<_> = columns
+        .iter()
+        .zip(shares)
+        .map(|((label, value), share)| {
+            let w = width * share;
+            let label = p.layout_no_wrap(label.to_string(), FontId::new(11.0, mono()), mut_());
+            let value = p.layout(
+                value.to_string(),
+                FontId::new(13.0, mono()),
+                tx(),
+                w - pad * 2.0,
+            );
+            (w, label, value)
+        })
+        .collect();
+    let strip_h = 36.0;
+    let row_h = cells
+        .iter()
+        .map(|(_, l, v)| l.size().y + v.size().y + 4.0)
+        .fold(0.0, f32::max)
+        + 26.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, strip_h + row_h), Sense::hover());
+    let strip = Rect::from_min_size(rect.min, vec2(width, strip_h));
+    p.rect_filled(rect, CORNER_RADIUS, bg());
+    p.rect_filled(strip, CORNER_RADIUS, surface_2());
+    let rule = Stroke::new(1.0, line());
+    p.hline(rect.x_range(), strip.bottom(), rule);
+    let mut code_job = egui::text::LayoutJob::simple_singleline(
+        code.to_string(),
+        FontId::new(11.0, mono()),
+        magenta(),
+    );
+    code_job.wrap = egui::text::TextWrapping::truncate_at_width(width - 70.0);
+    let g = p.layout_job(code_job);
+    p.galley(
+        pos2(rect.left() + pad, strip.center().y - g.size().y * 0.5),
+        g,
+        magenta(),
+    );
+    p.text(
+        pos2(rect.right() - 22.0, strip.center().y),
+        Align2::CENTER_CENTER,
+        I_TERMINAL,
+        FontId::new(16.0, icons()),
+        mut_(),
+    );
+    let mut x = rect.left();
+    for (i, (w, label, value)) in cells.into_iter().enumerate() {
+        if i > 0 {
+            p.vline(x, strip.bottom()..=rect.bottom(), rule);
+        }
+        let top = strip.bottom() + 13.0;
+        let label_h = label.size().y;
+        p.galley(pos2(x + pad, top), label, mut_());
+        p.galley(pos2(x + pad, top + label_h + 4.0), value, tx());
+        x += w;
+    }
+    p.rect_stroke(rect, CORNER_RADIUS, rule, egui::StrokeKind::Inside);
 }
 
 fn hud_card<R>(
@@ -488,141 +418,76 @@ fn hud_card<R>(
         .margin(margin)
         .show(ui, add);
     let rect = resp.response.rect;
-    paint_hud_brackets(ui.painter(), rect, 15.0, 1.5, bracket_color);
+    paint_hud_brackets(ui.painter(), rect, 12.0, 2.0, bracket_color);
     paint_card_specular(ui.painter(), rect);
     resp
 }
 
-fn info_outline_button(ui: &mut egui::Ui, text: &str, h: f32) -> egui::Response {
-    let enabled = ui.is_enabled();
-    let rendered = text.to_uppercase();
-    let job = egui::text::LayoutJob::simple_singleline(rendered, FontId::new(13.0, mono()), info());
-    let bg_idx = ui.painter().add(egui::Shape::Noop);
-    let response = ui.add(
-        egui::Button::new(job)
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .min_size(vec2(0.0, h)),
-    );
-    let hovered = enabled && response.hovered();
-    let active = enabled && response.is_pointer_button_down_on();
-    let focused = enabled && response.has_focus();
-    let rect = response.rect;
-    let cut = (rect.height() * 0.28).clamp(6.0, CHAMFER_MD);
-    let fill = if !enabled {
-        surface_2().gamma_multiply(0.6)
-    } else if active {
-        Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 54)
-    } else if hovered {
-        Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 32)
-    } else {
-        surface_2()
-    };
-    let stroke = if !enabled {
-        Stroke::new(BORDER_WIDTH, border())
-    } else if focused || hovered || active {
-        Stroke::new(BORDER_WIDTH, info())
-    } else {
-        Stroke::new(
-            BORDER_WIDTH,
-            Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 150),
-        )
-    };
-    let mut shapes = vec![
-        egui::Shape::convex_polygon(chamfer_polygon(rect, cut), fill, Stroke::NONE),
-        egui::Shape::convex_polygon(
-            chamfer_polygon(
-                rect.shrink(stroke.width * 0.5),
-                (cut - stroke.width * 0.5).max(0.0),
-            ),
-            Color32::TRANSPARENT,
-            stroke,
-        ),
-    ];
-    if focused {
-        shapes.push(egui::Shape::convex_polygon(
-            chamfer_polygon(rect.expand(2.0), cut + 1.0),
-            Color32::TRANSPARENT,
-            Stroke::new(1.5, info()),
-        ));
-    }
-    ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
-    let accessible = text.to_string();
-    response.widget_info(move || {
-        egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible.clone())
-    });
-    if enabled {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        response
-    }
-}
-
-fn stepper_job(
-    marker: &str,
-    label: &str,
-    marker_color: Color32,
-    label_color: Color32,
-) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        &format!("{marker}\n"),
-        0.0,
-        egui::TextFormat {
-            font_id: FontId::new(14.0, mono()),
-            color: marker_color,
-            valign: egui::Align::Center,
-            ..Default::default()
-        },
-    );
-    job.append(
-        label,
-        0.0,
-        egui::TextFormat {
-            font_id: FontId::new(10.5, mono()),
-            color: label_color,
-            valign: egui::Align::Center,
-            ..Default::default()
-        },
-    );
-    job
-}
-
+/// Three boxed steps of the connection: done (lime check), current (cyan) and waiting (gray).
 fn p2p_stepper(ui: &mut egui::Ui, checklist: ConnectChecklist) {
     let t = ui.input(|i| i.time) as f32;
     let pulse = 0.5 + 0.5 * (t * 2.4).sin();
-    let active_color =
-        Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, (150.0 + 105.0 * pulse) as u8);
     let rows = [
         ("SALA ENCONTRADA", checklist.signaling),
         ("CONEXÃO SEGURA", checklist.secure),
         ("RECEBENDO VÍDEO", checklist.video),
     ];
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width().max(180.0), 58.0), Sense::hover());
-    let col_w = rect.width() / 3.0;
+    let gap = 12.0;
+    let height = 48.0;
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width().max(180.0), height),
+        Sense::hover(),
+    );
+    let w = (rect.width() - gap * 2.0) / 3.0;
+    let p = ui.painter();
     for (idx, (label, state)) in rows.into_iter().enumerate() {
-        let (marker, marker_color, label_color) = match state {
-            StepState::Done => ("✓", accent(), accent()),
-            StepState::Active => ("▸", active_color, active_color),
-            StepState::Waiting => ("·", dim(), muted_fg()),
+        let (marker, color) = match state {
+            StepState::Done => ("✓", accent()),
+            StepState::Active => ("▸", info()),
+            StepState::Waiting => ("·", dim()),
         };
-        let galley = ui
-            .painter()
-            .layout_job(stepper_job(marker, label, marker_color, label_color));
-        let cx = rect.left() + col_w * (idx as f32 + 0.5);
-        let pos = pos2(
-            cx - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+        let cell = Rect::from_min_size(
+            pos2(rect.left() + (w + gap) * idx as f32, rect.top()),
+            vec2(w, height),
         );
-        ui.painter().galley(pos, galley, label_color);
-    }
-    for idx in 1..3 {
-        let x = rect.left() + col_w * idx as f32;
-        ui.painter().vline(
-            x,
-            (rect.top() + 4.0)..=(rect.bottom() - 4.0),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x2A, 0x2A, 0x3D, 160)),
+        let line = match state {
+            StepState::Active => color.gamma_multiply(0.55 + 0.45 * pulse),
+            StepState::Done => color.gamma_multiply(0.55),
+            StepState::Waiting => border(),
+        };
+        p.rect(
+            cell,
+            CORNER_RADIUS,
+            surface_2(),
+            Stroke::new(BORDER_WIDTH, line),
+            egui::StrokeKind::Inside,
+        );
+        let dot = pos2(cell.left() + 24.0, cell.center().y);
+        let mark = if state == StepState::Done {
+            p.circle_filled(dot, 9.5, color);
+            ink()
+        } else {
+            p.circle_stroke(dot, 9.0, Stroke::new(1.5, line));
+            color
+        };
+        p.text(
+            dot,
+            Align2::CENTER_CENTER,
+            marker,
+            FontId::new(12.0, mono()),
+            mark,
+        );
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            label.to_string(),
+            FontId::new(if w < 170.0 { 10.0 } else { 11.0 }, mono()),
+            color,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(w - 48.0);
+        let g = p.layout_job(job);
+        p.galley(
+            pos2(dot.x + 18.0, cell.center().y - g.size().y * 0.5),
+            g,
+            color,
         );
     }
     ui.ctx().request_repaint_after(Duration::from_millis(80));
@@ -636,32 +501,69 @@ fn glass_pill(
     dot: Option<Color32>,
     border: Color32,
 ) -> egui::Response {
+    hud_tag(ui, text, text_color, dot, glass_hud_fill(), border)
+}
+
+/// Chamfered tag over the video: solid (AO VIVO, CAM) or glass (name, quality).
+fn hud_tag(
+    ui: &mut egui::Ui,
+    text: &str,
+    text_color: Color32,
+    dot: Option<Color32>,
+    fill: Color32,
+    border: Color32,
+) -> egui::Response {
     let g = ui
         .painter()
-        .layout_no_wrap(text.to_string(), FontId::new(11.0, mono()), text_color);
-    let dot_w = if dot.is_some() { 10.0 } else { 0.0 };
+        .layout_no_wrap(text.to_string(), FontId::new(12.0, mono()), text_color);
+    let dot_w = if dot.is_some() { 14.0 } else { 0.0 };
     let (rect, resp) =
-        ui.allocate_exact_size(vec2(g.size().x + 24.0 + dot_w, 26.0), Sense::hover());
+        ui.allocate_exact_size(vec2(g.size().x + 26.0 + dot_w, 32.0), Sense::hover());
+    chamfer_panel(
+        ui.painter(),
+        rect,
+        CHAMFER_SM,
+        fill,
+        Stroke::new(BORDER_WIDTH, border),
+        false,
+        None,
+    );
+    let mut x = rect.left() + 13.0;
+    if let Some(color) = dot {
+        ui.painter()
+            .circle_filled(pos2(x + 3.0, rect.center().y), 3.5, color);
+        x += dot_w;
+    }
+    ui.painter()
+        .galley(pos2(x, rect.center().y - g.size().y * 0.5), g, text_color);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    resp
+}
+
+/// "1080P60 · 42 MS" with the signal bars inside: lime when the link is good, cyan otherwise.
+fn quality_pill(ui: &mut egui::Ui, text: &str, level: u8) {
+    let color = if level >= 3 { accent() } else { info() };
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::new(12.0, mono()), color);
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 52.0, 32.0), Sense::hover());
     chamfer_panel(
         ui.painter(),
         rect,
         CHAMFER_SM,
         glass_hud_fill(),
-        Stroke::new(BORDER_WIDTH, border),
-        true,
+        Stroke::new(BORDER_WIDTH, color.gamma_multiply(0.6)),
+        false,
         None,
     );
-    let mut x = rect.left() + 12.0;
-    if let Some(color) = dot {
-        ui.painter()
-            .circle_filled(pos2(x + 2.5, rect.center().y), 3.0, color);
-        x += dot_w;
-    }
-    ui.painter()
-        .galley(pos2(x, rect.center().y - g.size().y * 0.5), g, text_color);
-    let info = text.to_string();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, info.clone()));
-    resp
+    ui.painter().galley(
+        pos2(rect.left() + 13.0, rect.center().y - g.size().y * 0.5),
+        g,
+        color,
+    );
+    let bars = Rect::from_center_size(pos2(rect.right() - 21.0, rect.center().y), vec2(17.0, 13.0));
+    paint_signal_bars(ui.painter(), bars, level);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
 }
 
 fn paint_edge_vignette(painter: &egui::Painter, rect: Rect) {
@@ -691,8 +593,6 @@ fn paint_edge_vignette(painter: &egui::Painter, rect: Rect) {
     }
 }
 
-const PLAYER_HEADER_H: f32 = 44.0;
-
 fn track_dock_control(
     response: egui::Response,
     ids: &mut Vec<egui::Id>,
@@ -705,121 +605,56 @@ fn track_dock_control(
     response
 }
 
-/// Compact shared header for multiple transmissions (Telas 10/11).
-fn watch_player_header(ui: &mut egui::Ui, area: Rect) -> bool {
-    let rect = Rect::from_min_size(area.min, vec2(area.width(), PLAYER_HEADER_H));
-    let p = ui.painter();
-    p.rect_filled(rect, 0.0, glass_hud_fill());
-    p.hline(
-        rect.x_range(),
-        rect.bottom() - 0.5,
-        Stroke::new(1.0, line()),
-    );
-    let bar = Rect::from_min_size(
-        pos2(rect.left() + 16.0, rect.center().y - 10.0),
-        vec2(4.0, 20.0),
-    );
-    p.rect_filled(bar, 1.0, accent());
-    let brand = p.layout_no_wrap("INSTSCREEN".into(), FontId::new(18.0, display()), tx());
-    let bx = bar.right() + 10.0;
-    p.galley(
-        pos2(bx, rect.center().y - brand.size().y * 0.5),
-        brand,
-        tx(),
-    );
-    let room = p.layout_no_wrap(
-        "SALA: VÁRIAS TRANSMISSÕES".into(),
-        FontId::new(11.0, mono()),
-        tx(),
-    );
-    let room_rect = Rect::from_min_size(
-        pos2(bx + 152.0, rect.center().y - 13.0),
-        room.size() + vec2(24.0, 10.0),
-    );
-    chamfer_panel(
-        p,
-        room_rect,
-        CHAMFER_SM,
-        surface_2(),
-        Stroke::new(BORDER_WIDTH, line()),
-        false,
-        None,
-    );
-    p.galley(
-        pos2(
-            room_rect.left() + 12.0,
-            room_rect.center().y - room.size().y * 0.5,
-        ),
-        room,
-        tx(),
-    );
-    let right = Rect::from_min_max(
-        pos2(rect.right() - 380.0, rect.top() + 6.0),
-        pos2(rect.right() - 16.0, rect.bottom() - 6.0),
-    );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(right)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-    );
-    child.spacing_mut().item_spacing.x = 8.0;
-    let mut clicked = false;
-    if ghost(&mut child, "\u{E713}  CONFIGURAÇÕES", 28.0)
-        .on_hover_text("Configurações")
-        .clicked()
-    {
-        clicked = true;
-    }
-    live_pill(&mut child, "ONLINE");
-    clicked
-}
-
+/// Radar of the waiting screen: dashed ring, inner ring, four ticks and the boxed center icon.
 fn draw_radar(ui: &egui::Ui, rect: Rect) {
     let p = ui.painter();
     let c = rect.center();
     let r = rect.width().min(rect.height()) * 0.5;
-    let outer_r = r * 0.92;
-    let faint = Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 90);
-    let mid = Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 130);
-    let dashes = 36usize;
+    let t = ui.input(|i| i.time) as f32;
+    let ring = info().gamma_multiply(0.45);
+    let dashes = 30usize;
     let step = std::f32::consts::TAU / dashes as f32;
-    let dash = step * 0.55;
+    let outer = r * 0.94;
     for i in 0..dashes {
-        let a0 = i as f32 * step;
-        let a1 = a0 + dash;
+        // The dashed ring turns slowly, like the radar sweep of the design.
+        let a = i as f32 * step + t * 0.12;
         p.line_segment(
             [
-                pos2(c.x + outer_r * a0.cos(), c.y + outer_r * a0.sin()),
-                pos2(c.x + outer_r * a1.cos(), c.y + outer_r * a1.sin()),
+                c + egui::Vec2::angled(a) * outer,
+                c + egui::Vec2::angled(a + step * 0.5) * outer,
             ],
-            Stroke::new(1.25, faint),
+            Stroke::new(1.2, ring),
         );
     }
-    p.circle_stroke(c, outer_r * 0.62, Stroke::new(1.0, mid));
-    for (dx, dy) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
-        let dir = vec2(dx, dy);
+    p.circle_stroke(c, r * 0.64, Stroke::new(1.0, info().gamma_multiply(0.6)));
+    for dir in [
+        vec2(0.0, -1.0),
+        vec2(1.0, 0.0),
+        vec2(0.0, 1.0),
+        vec2(-1.0, 0.0),
+    ] {
         p.line_segment(
-            [c + dir * (outer_r * 0.86), c + dir * (outer_r * 1.10)],
+            [c + dir * (r * 0.80), c + dir * r],
             Stroke::new(1.5, info()),
         );
     }
-    let t = ui.input(|i| i.time) as f32;
-    let pulse = 0.5 + 0.5 * (t * 2.2).sin();
-    let glow_alpha = (30.0 + 45.0 * pulse) as u8;
-    let center = Rect::from_center_size(c, vec2(18.0, 18.0));
-    p.add(egui::Shape::convex_polygon(
-        chamfer_polygon(center.expand(4.0 + 2.0 * pulse), CHAMFER_SM),
-        Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, glow_alpha),
-        Stroke::NONE,
-    ));
+    let center = Rect::from_center_size(c, vec2(r * 0.86, r * 0.86));
     chamfer_panel(
         p,
         center,
         CHAMFER_SM,
-        info(),
+        surface_2(),
         Stroke::new(1.0, info()),
         false,
         None,
+    );
+    let pulse = 0.5 + 0.5 * (t * 2.2).sin();
+    p.text(
+        c,
+        Align2::CENTER_CENTER,
+        I_RADAR,
+        FontId::new(r * 0.46, icons()),
+        info().gamma_multiply(0.7 + 0.3 * pulse),
     );
     ui.ctx().request_repaint_after(Duration::from_millis(80));
 }
@@ -984,7 +819,16 @@ fn compact_retry_button(ui: &mut egui::Ui, rect: Rect) -> egui::Response {
             .max_rect(rect)
             .layout(egui::Layout::top_down_justified(egui::Align::Center)),
         |ui| {
-            let retry = ghost(ui, retry_action_label(true), COMPACT_RETRY_H)
+            let (h, w) = (rect.height(), rect.width());
+            let label = retry_action_label(true)
+                .trim_start_matches(['\u{E72C}', ' '])
+                .to_uppercase();
+            let glyph = if hud_button_width(ui, "\u{E72C}", &label, h) <= w {
+                "\u{E72C}"
+            } else {
+                ""
+            };
+            let retry = hud_button(ui, glyph, &label, h, w, HudTone::neutral(info()))
                 .on_hover_text(RETRY_TOOLTIP)
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             retry.widget_info(|| {
@@ -1235,32 +1079,87 @@ fn focus_layout_plan(
     Some(FocusLayoutPlan { main, pip, strip })
 }
 
-const DOCK_BOTTOM_MARGIN: f32 = 16.0;
-const DOCK_CONTENT_GAP: f32 = 8.0;
+const DOCK_H: f32 = 64.0;
+/// Room under the floating dock: the "SOME EM 3 S" note.
+const DOCK_BOTTOM_MARGIN: f32 = 34.0;
+const DOCK_CONTENT_GAP: f32 = 10.0;
+const DOCK_BUTTON_H: f32 = 36.0;
+const DOCK_GAP: f32 = 8.0;
+const DOCK_PCT_W: f32 = 42.0;
+/// Room with several transmissions: header and dock have their own strips around the stage.
+const ROOM_DOCK_H: f32 = 68.0;
+const ROOM_HINT_H: f32 = 30.0;
+const ROOM_GAP: f32 = 12.0;
 
-/// Width of the floating bottom dock for `count` transmitters.
-fn dock_width(full: Rect, count: usize) -> f32 {
-    if count >= 2 {
-        (full.width() - 40.0).clamp(460.0, 1200.0)
-    } else {
-        (full.width() - 40.0).clamp(340.0, 1200.0)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DockKey {
+    Sound,
+    Transmit,
+    Fullscreen,
+    Leave,
+    AddScreen,
+    MiniWindow,
+    Stats,
+}
+
+struct DockButton {
+    key: DockKey,
+    glyph: &'static str,
+    /// Painted next to the icon; empty = icon only.
+    label: &'static str,
+    /// Accessible name, and the tooltip.
+    name: &'static str,
+    tip: &'static str,
+    tone: HudTone,
+    enabled: bool,
+}
+
+/// How much of the dock is spelled out. The first one that fits is used.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DockDetail {
+    Full,
+    MainLabels,
+    Icons,
+    IconsNoSlider,
+}
+
+impl DockDetail {
+    const ALL: [Self; 4] = [
+        Self::Full,
+        Self::MainLabels,
+        Self::Icons,
+        Self::IconsNoSlider,
+    ];
+
+    fn slider_w(self) -> f32 {
+        match self {
+            Self::Full => 140.0,
+            Self::MainLabels | Self::Icons => 120.0,
+            Self::IconsNoSlider => 0.0,
+        }
+    }
+
+    fn label(self, key: DockKey, label: &'static str) -> &'static str {
+        let shown = match key {
+            DockKey::AddScreen | DockKey::MiniWindow | DockKey::Stats => false,
+            DockKey::Leave | DockKey::Transmit => {
+                matches!(self, Self::Full | Self::MainLabels)
+            }
+            DockKey::Sound | DockKey::Fullscreen => self == Self::Full,
+        };
+        if shown { label } else { "" }
     }
 }
 
-/// Effective height of the bottom dock: compact two-row layout on
-/// narrower docks, single-line layout on wide ones.
-fn dock_height(full: Rect, count: usize) -> f32 {
-    if dock_width(full, count) < 1180.0 {
-        100.0
-    } else {
-        58.0
-    }
+/// Left edge of the "SOM E QUALIDADE" drawer inside `area`.
+fn drawer_left(area: Rect) -> f32 {
+    let w = (area.width() * 0.31).clamp(SQ_DRAWER_MIN_W, SQ_DRAWER_MAX_W);
+    area.right() - w - SQ_DRAWER_MARGIN
 }
 
-/// Bottom offset for overlays (PiP, return button) that keeps them
-/// above the dock and its bottom margin on every window width.
-fn dock_bottom_offset(full: Rect, count: usize) -> f32 {
-    dock_height(full, count) + DOCK_BOTTOM_MARGIN + DOCK_CONTENT_GAP
+/// Bottom offset for overlays (PiP, return button) that keeps them above the floating dock.
+fn dock_bottom_offset() -> f32 {
+    DOCK_H + DOCK_BOTTOM_MARGIN + DOCK_CONTENT_GAP
 }
 
 /// Rect of the automatic PiP inset over `main` (bottom-right,
@@ -1286,8 +1185,8 @@ fn focus_pip_return_rects(main: Rect, bottom_offset: f32) -> (Rect, Rect) {
     let pip_h = pip_w * 9.0 / 16.0;
     let right = main.right() - 12.0;
     let bottom = main.bottom() - bottom_offset;
-    let btn_h = 36.0;
-    let btn_w = pip_w.max(200.0);
+    let btn_h = 40.0;
+    let btn_w = 216.0;
     let btn = Rect::from_min_size(pos2(right - btn_w, bottom - btn_h), vec2(btn_w, btn_h));
     let pip = Rect::from_min_size(
         pos2(right - pip_w, btn.top() - 8.0 - pip_h),
@@ -1321,12 +1220,13 @@ fn format_kbps(kbps: u32) -> String {
     }
 }
 
-fn paint_focus_hint(ui: &egui::Ui, main: Rect) {
+/// Hint line right under the stage.
+fn paint_focus_hint(ui: &egui::Ui, stage: Rect) {
     ui.painter().text(
-        pos2(main.left() + 16.0, main.bottom() - 74.0),
-        Align2::LEFT_BOTTOM,
+        pos2(stage.left(), stage.bottom() + ROOM_HINT_H * 0.5),
+        Align2::LEFT_CENTER,
         "CLIQUE NUMA MINIATURA PARA TROCAR O FOCO",
-        FontId::new(10.5, mono()),
+        FontId::new(11.0, mono()),
         mut_(),
     );
 }
@@ -1356,13 +1256,13 @@ fn focused_screen_reduction_confirmed(
 /// focused screen itself is confirmed decoded at the reduced layer. The
 /// action lifts the automatic restriction immediately and suspends it until
 /// the user leaves the watch screen; OK only dismisses the toast.
-fn modo_leve_card(ui: &mut egui::Ui, full: Rect, actions: &mut Vec<StreamAction>) -> bool {
-    let card_w = (full.width() - 32.0).clamp(280.0, 360.0);
-    let card_h = 150.0;
+fn modo_leve_card(ui: &mut egui::Ui, stage: Rect, actions: &mut Vec<StreamAction>) -> bool {
+    let card_w = (stage.width() - 32.0).clamp(280.0, 400.0);
+    let card_h = 164.0;
     let card = Rect::from_min_size(
         pos2(
-            full.right() - card_w - 20.0,
-            (full.bottom() - 84.0 - card_h).max(full.top() + 12.0),
+            stage.right() - card_w - 16.0,
+            (stage.bottom() - 16.0 - card_h).max(stage.top() + 12.0),
         ),
         vec2(card_w, card_h),
     );
@@ -1372,48 +1272,132 @@ fn modo_leve_card(ui: &mut egui::Ui, full: Rect, actions: &mut Vec<StreamAction>
             .max_rect(card)
             .layout(egui::Layout::top_down(egui::Align::Min)),
         |ui| {
-            let _ = hud_card(
-                ui,
-                glass_hud_fill(),
-                Stroke::new(1.0, info().gamma_multiply(0.55)),
-                CHAMFER_MD,
-                Margin::symmetric(14, 10),
-                info(),
-                |ui| {
+            let frame = ChamferFrame::new(glass_drawer_fill())
+                .stroke(Stroke::new(1.0, line()))
+                .cut(CHAMFER_MD)
+                .margin(Margin::same(18))
+                .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    ui.label(rich("MODO LEVE ATIVADO", 12.0, info()));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Seu PC estava sofrendo, então caímos para 360p30 para não travar.",
-                            )
-                            .size(12.5)
-                            .color(tx()),
-                        )
-                        .wrap(),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if chamfer_button(
-                            ui,
-                            "VOLTAR PARA 1080P60",
-                            ChamferButtonTone::Primary,
-                            30.0,
-                        )
-                        .clicked()
-                        {
-                            actions.push(StreamAction::ManualOverride1080);
-                        }
-                        if ghost(ui, "OK", 30.0).clicked() {
-                            dismissed = true;
-                        }
+                    ui.spacing_mut().item_spacing.y = 14.0;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        let (icon_box, _) =
+                            ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+                        chamfer_panel(
+                            ui.painter(),
+                            icon_box,
+                            CHAMFER_SM,
+                            info().gamma_multiply(0.15),
+                            Stroke::new(1.0, info().gamma_multiply(0.5)),
+                            false,
+                            None,
+                        );
+                        ui.painter().text(
+                            icon_box.center(),
+                            Align2::CENTER_CENTER,
+                            I_SPEED,
+                            FontId::new(22.0, icons()),
+                            info(),
+                        );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(dt("MODO LEVE ATIVADO", 17.0).color(tx()));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Seu PC estava sofrendo, então caímos para 360p30 para não travar.",
+                                    )
+                                    .size(13.5)
+                                    .color(tx()),
+                                )
+                                .wrap(),
+                            );
+                        });
                     });
-                },
-            );
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), DOCK_BUTTON_H),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            if hud_button(ui, "", "OK", DOCK_BUTTON_H, 0.0, HudTone::lime())
+                                .clicked()
+                            {
+                                dismissed = true;
+                            }
+                            let back = HudTone::neutral(info());
+                            if hud_button(ui, "", "VOLTAR PARA 1080P60", DOCK_BUTTON_H, 0.0, back)
+                                .clicked()
+                            {
+                                actions.push(StreamAction::ManualOverride1080);
+                            }
+                        },
+                    );
+                });
+            paint_card_specular(ui.painter(), frame.response.rect);
         },
     );
     dismissed
+}
+
+/// Discreet recovery card in the top-right corner, under the quality pill.
+fn reconnect_card(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    notice: Option<&ConnectingNotice>,
+    origin: usize,
+    actions: &mut Vec<StreamAction>,
+) {
+    let width = 264.0f32.min(rect.width() - 32.0);
+    let card = Rect::from_min_size(
+        pos2(rect.right() - 16.0 - width, rect.top() + 60.0),
+        vec2(width, rect.height() - 76.0),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(card)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            ChamferFrame::new(glass_drawer_fill())
+                .stroke(Stroke::new(1.0, info().gamma_multiply(0.6)))
+                .cut(CHAMFER_SM)
+                .margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.add(egui::Spinner::new().size(16.0).color(info()));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(hud_label("ESTADO: RECONECTANDO", 11.0, info()));
+                            ui.label(
+                                RichText::new("tentando de novo sozinho")
+                                    .size(13.5)
+                                    .color(tx()),
+                            );
+                        });
+                    });
+                    let Some(notice) = notice else {
+                        return;
+                    };
+                    ui.add(egui::Label::new(muted(&notice.full_summary, 12.0)).wrap());
+                    if notice.can_retry {
+                        let retry =
+                            ghost(ui, retry_action_label(false), 32.0).on_hover_text(RETRY_TOOLTIP);
+                        retry.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                retry_action_accessible_label(),
+                            )
+                        });
+                        if retry.clicked() {
+                            actions.push(StreamAction::ManualRetry(origin));
+                        }
+                    }
+                });
+        },
+    );
 }
 
 fn focus_return_button(
@@ -1422,20 +1406,62 @@ fn focus_return_button(
     actions: &mut Vec<StreamAction>,
     origin: usize,
 ) {
-    let clicked = ui
-        .scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(rect)
-                .layout(egui::Layout::top_down(egui::Align::Center)),
-            |ui| {
-                ui.add_space(1.0);
-                chamfer_button(ui, "VOLTAR PARA A TELA", ChamferButtonTone::Primary, 34.0).clicked()
-            },
-        )
-        .inner;
-    if clicked {
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    if hud_button(
+        &mut child,
+        I_MONITOR,
+        "VOLTAR PARA A TELA",
+        rect.height(),
+        rect.width(),
+        HudTone::lime(),
+    )
+    .clicked()
+    {
         actions.push(StreamAction::FocusTrack(origin, TrackKind::Screen));
     }
+}
+
+/// Bordered group of the side rail: title, value on the right, then the thumbnails.
+fn rail_card(ui: &mut egui::Ui, title: &str, value: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(surface())
+        .stroke(Stroke::new(1.0, line()))
+        .corner_radius(CORNER_RADIUS)
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.horizontal(|ui| {
+                ui.label(hud_label(title, 11.0, mut_()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(hud_label(value, 11.0, info()));
+                });
+            });
+            add(ui);
+        });
+}
+
+/// Strip under a side thumbnail: "TELA 02" and FOCAR. True when clicked.
+fn rail_footer(ui: &mut egui::Ui, origin: usize) -> bool {
+    ui.add_space(-ROOM_GAP);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        0.0,
+        surface(),
+        Stroke::new(1.0, line()),
+        egui::StrokeKind::Inside,
+    );
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(12.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row.label(hud_label(format!("TELA {:02}", origin + 1), 11.0, mut_()));
+    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        hud_button(ui, "", "FOCAR", 28.0, 0.0, HudTone::switch(true)).clicked()
+    })
+    .inner
 }
 
 /// Whether entering webcam-only focus (`cur_pair` just became
@@ -1477,28 +1503,15 @@ fn webcam_strip_plan(screen_absent: bool, webcam_present: bool) -> WebcamStripPl
     }
 }
 
-/// Extra CAM chrome is part of the overlay and follows its 3 s idle rule.
-fn webcam_strip_chrome_visible(show_ui: bool, hovered: bool) -> bool {
-    show_ui || hovered
-}
-
-/// Compact CAM tag for a webcam strip thumbnail.
-fn strip_cam_tag(ui: &mut egui::Ui, rect: Rect) {
-    let ink = Color32::from_rgb(0x0A, 0x0A, 0x10);
-    let g = ui
-        .painter()
-        .layout_no_wrap("CAM".into(), FontId::new(9.5, mono()), ink);
-    let tag = Rect::from_min_size(rect.min + vec2(6.0, 6.0), g.size() + vec2(10.0, 4.0));
-    ui.painter().rect_filled(tag, 3, info());
-    ui.painter().galley(tag.min + vec2(5.0, 2.0), g, ink);
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CellMode {
     Single,
     Grid,
     FocusMain,
+    /// Thumbnail with its name on a bottom bar.
     Strip,
+    /// Side card of the room: name and quality on top, FOCAR under the picture.
+    Rail,
     Pip,
 }
 
@@ -1579,298 +1592,266 @@ impl App {
         self.sessions.len().max(discovered).max(watched)
     }
 
-    /// 2.6 "SOM E QUALIDADE" floating HUD panel: per-origin volume/mute
-    /// controls (feeding the same StreamAction gains as the mix) and the
-    /// real quality data read from each track's WatchStats / effective
-    /// layer / focus tracker.
+    /// 2.6 "SOM E QUALIDADE" side drawer: per-origin volume/mute controls (feeding the same
+    /// StreamAction gains as the mix) and the real quality data read from each track's
+    /// WatchStats / effective layer / focus tracker.
     fn sound_quality_panel(
         &self,
         ui: &mut egui::Ui,
-        full: Rect,
+        area: Rect,
         actions: &mut Vec<StreamAction>,
         close: &mut bool,
     ) {
-        let w = (full.width() * 0.34).clamp(SQ_DRAWER_MIN_W, SQ_DRAWER_MAX_W);
-        let rect = Rect::from_min_size(
-            pos2(
-                full.right() - w - SQ_DRAWER_MARGIN,
-                full.top() + SQ_DRAWER_MARGIN,
-            ),
-            vec2(w, (full.height() - SQ_DRAWER_MARGIN * 2.0).max(240.0)),
+        let rect = Rect::from_min_max(
+            pos2(drawer_left(area), area.top() + SQ_DRAWER_MARGIN),
+            pos2(area.right() - SQ_DRAWER_MARGIN, area.bottom()),
         );
         let count = self.watches.len();
+        // Clicks on the panel never reach the picture under it.
+        ui.interact(rect, ui.scope_id().with("sq-drawer"), Sense::click());
+        chamfer_panel(
+            ui.painter(),
+            rect,
+            CHAMFER_MD,
+            glass_drawer_fill(),
+            Stroke::new(1.0, line()),
+            true,
+            None,
+        );
+        let head = Rect::from_min_size(rect.min, vec2(rect.width(), 60.0));
+        ui.painter()
+            .hline(head.x_range(), head.bottom(), Stroke::new(1.0, line()));
+        let bar = Rect::from_min_size(
+            pos2(head.left() + SQ_DRAWER_PAD_X, head.center().y - 10.0),
+            vec2(6.0, 20.0),
+        );
+        ui.painter().rect_filled(bar, 1.0, accent());
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(rect)
+                .max_rect(Rect::from_min_max(
+                    pos2(bar.right() + 10.0, head.top()),
+                    pos2(head.right() - SQ_DRAWER_PAD_X, head.bottom()),
+                ))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.label(dt("SOM E QUALIDADE", 18.0).color(tx()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if hud_button(ui, "\u{E711}", "", 32.0, 0.0, HudTone::neutral(mut_()))
+                        .on_hover_text("Fechar painel")
+                        .clicked()
+                    {
+                        *close = true;
+                    }
+                });
+            },
+        );
+        let step = self.decode_budget.modo_leve_step();
+
+        let focus_i = self.focus.min(count.saturating_sub(1));
+        let focus_watch = self.watches.get(focus_i);
+        let focus_kind = focus_watch
+            .map(|s| s.focus_kind)
+            .unwrap_or(TrackKind::Screen);
+        let focus_st = focus_watch
+            .map(|s| s.watch.track(focus_kind).stats.lock().unwrap().clone())
+            .unwrap_or_default();
+        let agg = focus_watch
+            .map(|s| s.watch.stats.lock().unwrap().clone())
+            .unwrap_or_default();
+        let focus_quality = format!(
+            "{} · {}",
+            quality_res_label(&focus_st),
+            effective_layer_label(focus_watch.and_then(|s| s.watch.effective_layer(focus_kind)))
+        );
+        let miniatura_label = self
+            .watches
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != focus_i)
+            .find_map(|(_, s)| {
+                let st = s
+                    .watch
+                    .track(TrackKind::Screen)
+                    .stats
+                    .lock()
+                    .unwrap()
+                    .clone();
+                (st.w > 0).then(|| {
+                    format!(
+                        "{} · {}",
+                        quality_res_label(&st),
+                        effective_layer_label(s.watch.effective_layer(TrackKind::Screen))
+                    )
+                })
+            })
+            .unwrap_or_else(|| "—".to_string());
+        let webcam_label = self
+            .watches
+            .iter()
+            .find_map(|s| {
+                if !s.watch.track_present(TrackKind::Webcam) {
+                    return None;
+                }
+                let st = s
+                    .watch
+                    .track(TrackKind::Webcam)
+                    .stats
+                    .lock()
+                    .unwrap()
+                    .clone();
+                (st.w > 0).then(|| {
+                    format!(
+                        "{} · {}",
+                        quality_res_label(&st),
+                        effective_layer_label(s.watch.effective_layer(TrackKind::Webcam))
+                    )
+                })
+            })
+            .unwrap_or_else(|| "—".to_string());
+        let rtt = agg
+            .rtt_ms
+            .map(|r| format!("{r} ms"))
+            .unwrap_or_else(|| "— ms".to_string());
+        let bitrate = format_kbps(focus_st.kbps);
+        let decoder_status = if focus_st.decoder_backend.is_empty() {
+            "DECODIFICAÇÃO · —".to_string()
+        } else if focus_st.decoder_accelerated {
+            "DECODIFICAÇÃO NA GPU · OK".to_string()
+        } else {
+            format!(
+                "DECODIFICAÇÃO EM CPU · {}",
+                focus_st.decoder_backend.to_uppercase()
+            )
+        };
+        let decoder_color = if focus_st.decoder_backend.is_empty() {
+            mut_()
+        } else if focus_st.decoder_accelerated {
+            ok()
+        } else {
+            warn()
+        };
+        let mut content = Rect::from_min_max(
+            pos2(rect.left() + SQ_DRAWER_PAD_X, head.bottom() + 1.0),
+            pos2(rect.right() - SQ_DRAWER_PAD_X, rect.bottom() - 10.0),
+        );
+        // The pressure warning stays at the bottom, outside the scrolling body.
+        if matches!(
+            step,
+            ModoLeveStep::Thumbnails360 | ModoLeveStep::ThumbnailsWebcamsPaused
+        ) {
+            let detail = match step {
+                ModoLeveStep::Thumbnails360
+                    if miniatura_label == "—" || miniatura_label.is_empty() =>
+                {
+                    "MINIATURAS DE TELA EM QUALIDADE REDUZIDA".to_string()
+                }
+                ModoLeveStep::Thumbnails360 => {
+                    format!("MINIATURAS DE TELA EM {miniatura_label}")
+                }
+                _ => "WEBCAMS DAS MINIATURAS PAUSADAS".to_string(),
+            };
+            const PAD: Vec2 = vec2(14.0, 12.0);
+            const ICON_W: f32 = 30.0;
+            let line = |text: String, size: f32, color: Color32| {
+                let width = content.width() - PAD.x * 2.0 - ICON_W;
+                ui.painter()
+                    .layout(text, FontId::new(size, mono()), color, width)
+            };
+            let title = line(
+                "PC NO LIMITE — MINIATURAS EM QUALIDADE MENOR PARA MANTER O FOCO EM 1080P60".into(),
+                11.0,
+                accent(),
+            );
+            let detail = line(detail, 10.0, mut_());
+            let height = title.size().y + detail.size().y + 4.0 + PAD.y * 2.0;
+            let banner = content.with_min_y(content.bottom() - height);
+            chamfer_panel(
+                ui.painter(),
+                banner,
+                CHAMFER_SM,
+                accent().gamma_multiply(0.12),
+                Stroke::new(1.0, accent().gamma_multiply(0.7)),
+                false,
+                None,
+            );
+            ui.painter().text(
+                pos2(banner.left() + PAD.x, banner.center().y),
+                Align2::LEFT_CENTER,
+                I_WARN,
+                FontId::new(18.0, icons()),
+                accent(),
+            );
+            let at = banner.min + PAD + vec2(ICON_W, 0.0);
+            let below = vec2(0.0, title.size().y + 4.0);
+            ui.painter().galley(at, title, accent());
+            ui.painter().galley(at + below, detail, mut_());
+            content.max.y = banner.top() - 10.0;
+        }
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(content)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| {
-                let _ = hud_card(
-                    ui,
-                    glass_drawer_fill(),
-                    Stroke::new(1.0, line()),
-                    CHAMFER_MD,
-                    Margin::symmetric(SQ_DRAWER_PAD_X as i8, 10),
-                    info(),
-                    |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("sq-drawer-body")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.set_width(content.width());
+                        ui.spacing_mut().interact_size.y = 16.0;
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            ui.label(dt("SOM E QUALIDADE", 18.0).color(tx()));
+                            ui.label(hud_label("VOLUME POR STREAMER", 11.0, mut_()));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(rich("×", 18.0, mut_()))
-                                                .frame(false)
-                                                .min_size(vec2(28.0, 28.0)),
-                                        )
-                                        .on_hover_text("Fechar painel")
-                                        .clicked()
-                                    {
-                                        *close = true;
-                                    }
+                                    let plural = if count == 1 { "CANAL" } else { "CANAIS" };
+                                    ui.label(hud_label(format!("{count} {plural}"), 11.0, info()));
                                 },
                             );
                         });
-                        ui.separator();
-                        ui.label(
-                            muted(format!("VOLUME POR STREAMER · {count} CANAIS"), 11.0)
-                                .color(info()),
-                        );
                         for (i, s) in self.watches.iter().enumerate() {
-                            let is_focus = i == self.focus;
-                            let _ = ChamferFrame::new(s2())
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if is_focus {
-                                        acc().gamma_multiply(0.65)
-                                    } else {
-                                        line()
-                                    },
-                                ))
-                                .cut(CHAMFER_SM)
-                                .margin(Margin::symmetric(SQ_STREAMER_PAD_X as i8, 6))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 5.0;
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            dt(self.stream_label(&s.link, i).to_uppercase(), 13.0)
-                                                .color(if s.muted { mut_() } else { tx() }),
-                                        );
-                                        if is_focus {
-                                            ui.label(
-                                                muted(
-                                                    if s.muted {
-                                                        "EM FOCO · MUDO"
-                                                    } else {
-                                                        "EM FOCO · TOCANDO"
-                                                    },
-                                                    9.5,
-                                                )
-                                                .color(if s.muted { mut_() } else { acc() }),
-                                            );
-                                        } else if s.muted {
-                                            ui.label(muted("MUDO", 9.5));
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let text = if s.muted {
-                                                    "0% · MUDO".to_string()
-                                                } else {
-                                                    format!("{:.0}%", s.volume * 100.0)
-                                                };
-                                                ui.label(muted(text, 11.0).color(if s.muted {
-                                                    mut_()
-                                                } else if is_focus {
-                                                    acc()
-                                                } else {
-                                                    tx()
-                                                }));
-                                            },
-                                        );
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = SQ_ROW_GAP;
-                                        let glyph = if s.muted { "\u{E74F}" } else { "\u{E767}" };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(icon(
-                                                    glyph,
-                                                    15.0,
-                                                    if s.muted { live_tx() } else { mut_() },
-                                                ))
-                                                .frame(false)
-                                                .min_size(vec2(SQ_MUTE_W, 24.0)),
-                                            )
-                                            .on_hover_text(if s.muted {
-                                                "Ativar som"
-                                            } else {
-                                                "Mutar"
-                                            })
-                                            .clicked()
-                                        {
-                                            actions.push(StreamAction::ToggleMute(i));
-                                        }
-                                        let slider_w = ui.available_width();
-                                        let slider_resp = ui
-                                            .allocate_ui_with_layout(
-                                                vec2(slider_w, 28.0),
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    let mut v = if s.muted {
-                                                        0.0
-                                                    } else {
-                                                        s.volume * 100.0
-                                                    };
-                                                    let resp = neon_slider(
-                                                        ui,
-                                                        &mut v,
-                                                        0.0..=100.0,
-                                                        if is_focus { acc() } else { info() },
-                                                        true,
-                                                    );
-                                                    if resp.changed() {
-                                                        actions.push(StreamAction::SetVolume(
-                                                            i,
-                                                            v / 100.0,
-                                                        ));
-                                                    }
-                                                    resp
-                                                },
-                                            )
-                                            .inner;
-                                        let _ = slider_resp.on_hover_text(format!(
-                                            "Volume de {}",
-                                            self.stream_label(&s.link, i)
-                                        ));
-                                    });
-                                });
+                            self.streamer_volume_card(ui, i, s, actions);
                         }
-
-                        ui.separator();
-                        ui.label(muted("QUALIDADE ADAPTATIVA", 11.0));
-                        let focus_i = self.focus.min(count.saturating_sub(1));
-                        let focus_watch = self.watches.get(focus_i);
-                        let focus_kind = focus_watch
-                            .map(|s| s.focus_kind)
-                            .unwrap_or(TrackKind::Screen);
-                        let focus_st = focus_watch
-                            .map(|s| s.watch.track(focus_kind).stats.lock().unwrap().clone())
-                            .unwrap_or_default();
-                        let agg = focus_watch
-                            .map(|s| s.watch.stats.lock().unwrap().clone())
-                            .unwrap_or_default();
-                        let focus_quality = format!(
-                            "{} · {}",
-                            quality_res_label(&focus_st),
-                            effective_layer_label(
-                                focus_watch.and_then(|s| s.watch.effective_layer(focus_kind))
-                            )
+                        let (rule, _) =
+                            ui.allocate_exact_size(vec2(content.width(), 9.0), Sense::hover());
+                        ui.painter().hline(
+                            rule.x_range(),
+                            rule.center().y,
+                            Stroke::new(1.0, line()),
                         );
-                        let miniatura_label = self
-                            .watches
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| *i != focus_i)
-                            .find_map(|(_, s)| {
-                                let st = s
-                                    .watch
-                                    .track(TrackKind::Screen)
-                                    .stats
-                                    .lock()
-                                    .unwrap()
-                                    .clone();
-                                (st.w > 0).then(|| {
-                                    format!(
-                                        "{} · {}",
-                                        quality_res_label(&st),
-                                        effective_layer_label(
-                                            s.watch.effective_layer(TrackKind::Screen)
-                                        )
-                                    )
-                                })
-                            })
-                            .unwrap_or_else(|| "—".to_string());
-                        let webcam_label = self
-                            .watches
-                            .iter()
-                            .find_map(|s| {
-                                if !s.watch.track_present(TrackKind::Webcam) {
-                                    return None;
-                                }
-                                let st = s
-                                    .watch
-                                    .track(TrackKind::Webcam)
-                                    .stats
-                                    .lock()
-                                    .unwrap()
-                                    .clone();
-                                (st.w > 0).then(|| {
-                                    format!(
-                                        "{} · {}",
-                                        quality_res_label(&st),
-                                        effective_layer_label(
-                                            s.watch.effective_layer(TrackKind::Webcam)
-                                        )
-                                    )
-                                })
-                            })
-                            .unwrap_or_else(|| "—".to_string());
-                        let rtt = agg
-                            .rtt_ms
-                            .map(|r| format!("{r} ms"))
-                            .unwrap_or_else(|| "— ms".to_string());
-                        let bitrate = format_kbps(focus_st.kbps);
-                        let decoder_status = if focus_st.decoder_backend.is_empty() {
-                            "DECODIFICAÇÃO · —".to_string()
-                        } else if focus_st.decoder_accelerated {
-                            "DECODIFICAÇÃO NA GPU · OK".to_string()
-                        } else {
-                            format!(
-                                "DECODIFICAÇÃO EM CPU · {}",
-                                focus_st.decoder_backend.to_uppercase()
-                            )
-                        };
-                        let decoder_color = if focus_st.decoder_backend.is_empty() {
-                            mut_()
-                        } else if focus_st.decoder_accelerated {
-                            ok()
-                        } else {
-                            warn()
-                        };
+                        ui.label(hud_label("QUALIDADE", 11.0, mut_()));
                         egui::Frame::new()
-                            .fill(s2())
+                            .fill(bg())
                             .stroke(Stroke::new(1.0, line()))
-                            .corner_radius(4)
-                            .inner_margin(Margin::symmetric(10, 6))
+                            .corner_radius(CORNER_RADIUS)
+                            .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.spacing_mut().item_spacing.y = 3.0;
-                                let row =
-                                    |ui: &mut egui::Ui,
-                                     label: &str,
-                                     value: &str,
-                                     color: Color32| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(muted(label, 10.0));
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.label(dt(value, 11.0).color(color));
-                                                },
-                                            );
-                                        });
-                                    };
+                                ui.spacing_mut().item_spacing.y = 7.0;
+                                let row = |ui: &mut egui::Ui, label: &str, value: &str, color| {
+                                    // Too long for one line: the value goes under its label.
+                                    let chars = label.chars().count() + value.chars().count();
+                                    if chars as f32 * 8.2 + 12.0 > ui.available_width() {
+                                        ui.label(hud_label(label, 11.0, mut_()));
+                                        ui.add(
+                                            egui::Label::new(hud_label(value, 11.5, color)).wrap(),
+                                        );
+                                        return;
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label(hud_label(label, 11.0, mut_()));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| ui.label(hud_label(value, 11.5, color)),
+                                        );
+                                    });
+                                };
                                 row(ui, "TELA EM FOCO", &focus_quality, tx());
-                                row(ui, "MINIATURAS", &miniatura_label, mut_());
-                                row(ui, "WEBCAMS", &webcam_label, mut_());
-                                row(ui, "BITRATE", &bitrate, mut_());
-                                row(ui, "LATÊNCIA", &rtt, mut_());
-                                ui.label(dt(&decoder_status, 11.0).color(decoder_color));
-                                let step = self.decode_budget.modo_leve_step();
+                                row(ui, "MINIATURAS", &miniatura_label, tx());
+                                row(ui, "WEBCAMS", &webcam_label, tx());
+                                row(ui, "BITRATE", &bitrate, tx());
+                                row(ui, "LATÊNCIA", &rtt, tx());
                                 let budget_label = if step != ModoLeveStep::Normal {
                                     match step {
                                         ModoLeveStep::Thumbnails360
@@ -1891,63 +1872,111 @@ impl App {
                                 if !budget_label.is_empty() {
                                     row(ui, "ORÇAMENTO", &budget_label, warn());
                                 }
+                                let (rule, _) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 3.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().hline(
+                                    rule.x_range(),
+                                    rule.center().y,
+                                    Stroke::new(1.0, line()),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(hud_label(&decoder_status, 11.0, decoder_color));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let (dot, _) = ui.allocate_exact_size(
+                                                vec2(8.0, 8.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                dot.center(),
+                                                4.0,
+                                                decoder_color,
+                                            );
+                                        },
+                                    );
+                                });
                             });
-                        let step = self.decode_budget.modo_leve_step();
-                        if matches!(
-                            step,
-                            ModoLeveStep::Thumbnails360
-                                | ModoLeveStep::ThumbnailsWebcamsPaused
-                        ) {
-                            let _ = hud_card(
-                                ui,
-                                Color32::from_rgba_unmultiplied(0x0E, 0x0E, 0x14, 235),
-                                Stroke::new(1.0, info()),
-                                CHAMFER_SM,
-                                Margin::symmetric(10, 8),
-                                info(),
-                                |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    let mut notice = egui::text::LayoutJob::default();
-                                    notice.append(
-                                        "PC NO LIMITE",
-                                        0.0,
-                                        egui::text::TextFormat {
-                                            font_id: FontId::new(10.5, mono()),
-                                            color: warn(),
-                                            ..Default::default()
-                                        },
-                                    );
-                                    notice.append(
-                                        " — MINIATURAS EM QUALIDADE MENOR PARA MANTER O FOCO EM 1080P60",
-                                        0.0,
-                                        egui::text::TextFormat {
-                                            font_id: FontId::new(11.0, semibold()),
-                                            color: tx(),
-                                            ..Default::default()
-                                        },
-                                    );
-                                    ui.add(egui::Label::new(notice).wrap());
-                                    let detail = match step {
-                                        ModoLeveStep::Thumbnails360
-                                            if miniatura_label == "—"
-                                                || miniatura_label.is_empty() =>
-                                        {
-                                            "MINIATURAS DE TELA EM QUALIDADE REDUZIDA".to_string()
-                                        }
-                                        ModoLeveStep::Thumbnails360 => {
-                                            format!("MINIATURAS DE TELA EM {miniatura_label}")
-                                        }
-                                        _ => "WEBCAMS DAS MINIATURAS PAUSADAS".to_string(),
-                                    };
-                                    ui.label(muted(detail.as_str(), 10.0).color(info()));
-                                },
-                            );
-                        }
-                    },
-                );
+                    });
             },
         );
+    }
+
+    /// One channel of the drawer: name, state, volume and mute.
+    fn streamer_volume_card(
+        &self,
+        ui: &mut egui::Ui,
+        i: usize,
+        s: &Stream,
+        actions: &mut Vec<StreamAction>,
+    ) {
+        let is_focus = i == self.focus;
+        let name = self.stream_label(&s.link, i);
+        let border = if is_focus {
+            accent().gamma_multiply(0.7)
+        } else {
+            line()
+        };
+        egui::Frame::new()
+            .fill(bg())
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CORNER_RADIUS)
+            .inner_margin(Margin::symmetric(SQ_STREAMER_PAD_X as i8, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let color = if s.muted { mut_() } else { tx() };
+                    ui.label(dt(name.to_uppercase(), 14.0).color(color));
+                    if is_focus {
+                        let (text, fill, ink) = if s.muted {
+                            ("EM FOCO · MUDO", s2(), mut_())
+                        } else {
+                            ("EM FOCO · TOCANDO", accent(), ink())
+                        };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .corner_radius(CORNER_RADIUS)
+                            .inner_margin(Margin::symmetric(7, 2))
+                            .show(ui, |ui| ui.label(hud_label(text, 9.5, ink)));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (text, color) = match (s.muted, is_focus) {
+                            (true, _) => ("0% · MUDO".to_string(), mut_()),
+                            (false, true) => (format!("{:.0}%", s.volume * 100.0), accent()),
+                            (false, false) => (format!("{:.0}%", s.volume * 100.0), tx()),
+                        };
+                        ui.label(hud_label(text, 11.5, color));
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = SQ_ROW_GAP;
+                    let (glyph, color, tip) = if s.muted {
+                        ("\u{E74F}", live_tx(), "Ativar som")
+                    } else {
+                        (
+                            "\u{E767}",
+                            if is_focus { accent() } else { mut_() },
+                            "Mutar",
+                        )
+                    };
+                    let mute = egui::Button::new(icon(glyph, 18.0, color))
+                        .frame(false)
+                        .min_size(vec2(SQ_MUTE_W, 24.0));
+                    if ui.add(mute).on_hover_text(tip).clicked() {
+                        actions.push(StreamAction::ToggleMute(i));
+                    }
+                    let mut v = if s.muted { 0.0 } else { s.volume * 100.0 };
+                    let slider = neon_slider(ui, &mut v, 0.0..=100.0, accent(), true);
+                    if slider.changed() {
+                        actions.push(StreamAction::SetVolume(i, v / 100.0));
+                    }
+                    slider.on_hover_text(format!("Volume de {name}"));
+                });
+            });
     }
 
     fn persist_config(&self) {
@@ -2579,6 +2608,21 @@ impl App {
             .unwrap_or_else(|| format!("Tela {}", idx + 1))
     }
 
+    /// Header of the watch pages before the player: brand, room and one status badge.
+    fn watch_header(&mut self, ui: &mut egui::Ui, rect: Rect, room: &str, state: BadgeState) {
+        let brand = page_header(ui, rect, Some(room), |ui| {
+            if state == BadgeState::Offline {
+                status_badge_with_text(ui, BadgeState::Error, "SEM CONEXÃO");
+            } else {
+                status_badge(ui, state);
+            }
+            self.header_ao_vivo(ui);
+        });
+        if brand.clicked() {
+            self.ir_para_aba(super::Intencao::Inicio);
+        }
+    }
+
     /// 2.1 AGUARDANDO: direct invite opened while nobody is live. Presence
     /// discovery runs here; a live event opens the watch and moves to 2.2.
     pub(super) fn watch_aguardando(&mut self, ui: &mut egui::Ui) {
@@ -2608,105 +2652,91 @@ impl App {
         });
         let owner = self.owner_display(&link);
         let mut leave = false;
-        let area = ui.available_rect_before_wrap();
-        watch_backdrop(ui, area, info(), vec2(0.5, 0.42));
-        let header = watch_header(ui, area, &room, WatchHeaderState::Waiting);
-        let footer_rect = Rect::from_min_max(
-            pos2(area.left() + 24.0, area.bottom() - 46.0),
-            pos2(area.right() - 24.0, area.bottom() - 10.0),
+        let (header, body, footer) = page_rects(ui, action_footer_height(ui.ctx()));
+        watch_backdrop(ui, header.union(footer), info(), vec2(0.5, 0.45));
+        self.watch_header(ui, header, &room, BadgeState::Waiting);
+        page_footer(
+            ui,
+            footer,
+            None,
+            &format!("STANDBY P2P · {APP_VERSION}"),
+            |ui| leave = footer_exit(ui, I_LOGOUT, "SAIR"),
         );
-        let body = Rect::from_min_max(
-            pos2(area.left() + 24.0, header.bottom() + 8.0),
-            pos2(area.right() - 24.0, footer_rect.top() - 6.0),
-        );
-        let col_w = (body.width() - 32.0).clamp(280.0, 620.0);
-        let col_rect = Rect::from_min_size(
-            pos2(body.center().x - col_w * 0.5, body.top()),
-            vec2(col_w, body.height().max(120.0)),
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(col_rect)
-                .layout(egui::Layout::top_down(egui::Align::Center)),
-            |ui| {
-                let top_pad = ((body.height() - 370.0) * 0.42).clamp(8.0, 96.0);
-                ui.add_space(top_pad);
-                let radar_side = (body.height() * 0.26).clamp(108.0, 148.0);
-                let (radar_rect, _) =
-                    ui.allocate_exact_size(vec2(radar_side, radar_side), Sense::hover());
-                draw_radar(ui, radar_rect);
-                ui.add_space(16.0);
-                let title_size = if col_w < 480.0 { 26.0 } else { 34.0 };
-                ui.add(
-                    egui::Label::new(
-                        dt(format!("{owner} AINDA NÃO ESTÁ AO VIVO"), title_size).color(tx()),
+        let ctx = ui.ctx().clone();
+        // The design's name is short; a long one gets a wider column so the title keeps two lines.
+        let width = if owner.chars().count() > 9 {
+            672.0
+        } else {
+            576.0
+        };
+        centered_page(ui, body, "watch-aguardando", width, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let side = fluid(&ctx, 92.0, 112.0);
+            let (radar, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+            draw_radar(ui, radar);
+            ui.add_space(fluid(&ctx, 18.0, 28.0));
+            ui.add(
+                egui::Label::new(
+                    dt(
+                        format!("{owner} AINDA NÃO ESTÁ AO VIVO"),
+                        fluid(&ctx, 36.0, 52.0),
                     )
-                    .wrap(),
-                );
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(muted(
-                        "Pode deixar aberto — você entra sozinho quando começar.",
-                        15.0,
-                    ))
-                    .wrap(),
-                );
-                ui.add_space(18.0);
-                let card = hud_card(
-                    ui,
-                    surface(),
-                    Stroke::new(BORDER_WIDTH, line()),
-                    CHAMFER_LG,
-                    Margin::symmetric(22, 16),
-                    info(),
-                    |ui| {
-                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let (dot_rect, _) =
-                                    ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
-                                let t = ui.input(|i| i.time) as f32;
-                                let pulse = 0.5 + 0.5 * (t * 2.6).sin();
-                                let alpha = (90.0 + 150.0 * pulse) as u8;
-                                ui.painter().circle_filled(
-                                    dot_rect.center(),
-                                    2.8 + pulse,
-                                    Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, alpha),
-                                );
-                                ui.label(rich("VERIFICANDO SALA AUTOMATICAMENTE", 12.0, tx()));
-                            });
-                            ui.add(
-                                egui::Label::new(rich(
-                                    &format!(
-                                        "ÚLTIMA VEZ AO VIVO: {} · P2P DIRETO",
-                                        format_last_live(now, last)
-                                    ),
-                                    11.5,
-                                    mut_(),
-                                ))
-                                .wrap(),
-                            );
-                        });
-                    },
-                );
-                let _ = card.response.on_hover_text(waiting_status_line(now, last));
-                ui.ctx().request_repaint_after(Duration::from_millis(80));
-            },
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(footer_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                ui.label(rich(&format!("STANDBY P2P · {APP_VERSION}"), 11.0, dim()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ghost(ui, "SAIR", 30.0).clicked() {
-                        leave = true;
-                    }
-                });
-            },
-        );
+                    .color(tx()),
+                )
+                .wrap(),
+            );
+            ui.add_space(12.0);
+            ui.add(
+                egui::Label::new(muted(
+                    "Pode deixar aberto — você entra sozinho quando começar.",
+                    fluid(&ctx, 15.0, 17.0),
+                ))
+                .wrap(),
+            );
+            ui.add_space(fluid(&ctx, 22.0, 32.0));
+            let card = hud_card(
+                ui,
+                surface(),
+                Stroke::new(BORDER_WIDTH, line()),
+                CHAMFER_LG,
+                Margin::symmetric(24, 18),
+                info(),
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    centered_row(ui, "verificando", 20.0, 10.0, |ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+                        let t = ui.input(|i| i.time) as f32;
+                        let pulse = 0.5 + 0.5 * (t * 2.6).sin();
+                        ui.painter().circle_filled(
+                            dot.center(),
+                            3.6 + 1.2 * pulse,
+                            info().gamma_multiply(0.6 + 0.4 * pulse),
+                        );
+                        ui.label(hud_label("VERIFICANDO SALA AUTOMATICAMENTE", 13.0, tx()));
+                    });
+                    ui.add_space(12.0);
+                    let (rule, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter()
+                        .hline(rule.x_range(), rule.center().y, Stroke::new(1.0, line()));
+                    ui.add_space(12.0);
+                    ui.add(
+                        egui::Label::new(hud_label(
+                            format!(
+                                "ÚLTIMA VEZ AO VIVO: {} · P2P DIRETO",
+                                format_last_live(now, last)
+                            ),
+                            11.0,
+                            mut_(),
+                        ))
+                        .wrap(),
+                    );
+                },
+            );
+            let _ = card.response.on_hover_text(waiting_status_line(now, last));
+            ui.ctx().request_repaint_after(Duration::from_millis(80));
+        });
         if leave {
             self.leave_watching(ui.ctx());
         }
@@ -2742,101 +2772,73 @@ impl App {
         let percent = checklist.percent;
         let mut cancel = false;
         let mut retry = false;
-        let area = ui.available_rect_before_wrap();
-        watch_backdrop(ui, area, info(), vec2(0.5, 0.42));
-        let header = watch_header(ui, area, &room, WatchHeaderState::Connecting);
-        let footer_rect = Rect::from_min_max(
-            pos2(area.left() + 24.0, area.bottom() - 78.0),
-            pos2(area.right() - 24.0, area.bottom() - 8.0),
-        );
-        let body = Rect::from_min_max(
-            pos2(area.left() + 24.0, header.bottom() + 8.0),
-            pos2(area.right() - 24.0, footer_rect.top() - 6.0),
-        );
-        let col_w = (body.width() - 32.0).clamp(280.0, 640.0);
-        let col_rect = Rect::from_min_size(
-            pos2(body.center().x - col_w * 0.5, body.top()),
-            vec2(col_w, body.height().max(200.0)),
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(col_rect)
-                .layout(egui::Layout::top_down(egui::Align::Center)),
-            |ui| {
-                let top_pad = ((body.height() - 400.0) * 0.34).clamp(8.0, 64.0);
-                ui.add_space(top_pad);
-                let _ = live_badge(ui, &format!("{owner} ESTÁ AO VIVO"));
+        let (header, body, footer) = page_rects(ui, action_footer_height(ui.ctx()));
+        watch_backdrop(ui, header.union(footer), info(), vec2(0.5, 0.42));
+        self.watch_header(ui, header, &room, BadgeState::Connecting);
+        page_footer(ui, footer, None, "", |ui| {
+            cancel = footer_exit(ui, "\u{E711}", "CANCELAR");
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let _ = footer_chip(ui, I_SHIELD, "P2P DIRETO · CRIPTOGRAFADO (DTLS-SRTP)");
+            });
+        });
+        let ctx = ui.ctx().clone();
+        centered_page(ui, body, "watch-conectando", 672.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let _ = live_badge(ui, &format!("{owner} ESTÁ AO VIVO"));
+            ui.add_space(10.0);
+            ui.add(
+                egui::Label::new(dt("ENTRANDO NA SALA", fluid(&ctx, 36.0, 52.0)).color(tx()))
+                    .wrap(),
+            );
+            ui.add_space(fluid(&ctx, 22.0, 32.0));
+            let card = hud_card(
+                ui,
+                surface(),
+                Stroke::new(BORDER_WIDTH, line()),
+                CHAMFER_LG,
+                Margin::same(fluid(&ctx, 20.0, 28.0) as i8),
+                info(),
+                |ui| {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.horizontal(|ui| {
+                            ui.label(hud_label("SINCRONIZANDO STREAM", 12.0, info()));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(hud_label(format!("{percent}%"), 14.0, info()));
+                                },
+                            );
+                        });
+                        chamfer_progress_bar(ui, percent as f32 / 100.0, info(), 14.0);
+                        ui.add_space(fluid(&ctx, 12.0, 20.0));
+                        p2p_stepper(ui, checklist);
+                    });
+                },
+            );
+            let _ = card.response;
+            if let Some(notice) = &notice {
                 ui.add_space(10.0);
-                let title_size = if col_w < 480.0 { 28.0 } else { 36.0 };
-                ui.add(egui::Label::new(dt("ENTRANDO NA SALA", title_size).color(tx())).wrap());
-                ui.add_space(16.0);
-                let card = hud_card(
-                    ui,
-                    surface(),
-                    Stroke::new(BORDER_WIDTH, line()),
-                    CHAMFER_LG,
-                    Margin::symmetric(24, 20),
-                    info(),
-                    |ui| {
-                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                            ui.spacing_mut().item_spacing.y = 10.0;
-                            ui.horizontal(|ui| {
-                                ui.label(rich("SINCRONIZANDO STREAM", 12.0, mut_()));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(rich(&format!("{percent}%"), 13.0, info()));
-                                    },
-                                );
-                            });
-                            chamfer_progress_bar(ui, percent as f32 / 100.0, info(), 14.0);
-                            ui.add_space(2.0);
-                            p2p_stepper(ui, checklist);
-                        });
-                    },
-                );
-                let _ = card.response;
-                if let Some(notice) = &notice {
-                    ui.add_space(10.0);
-                    let _ = ChamferFrame::new(surface_2())
-                        .stroke(Stroke::new(1.0, warn()))
-                        .cut(CHAMFER_SM)
-                        .margin(Margin::symmetric(16, 12))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            ui.label(rich(&notice.full_summary, 12.0, warn()));
-                            if let Some(reason) = &notice.reason {
-                                ui.add(egui::Label::new(muted(reason, 12.0)).wrap());
+                let _ = ChamferFrame::new(surface_2())
+                    .stroke(Stroke::new(1.0, warn()))
+                    .cut(CHAMFER_SM)
+                    .margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(rich(&notice.full_summary, 12.0, warn()));
+                        if let Some(reason) = &notice.reason {
+                            ui.add(egui::Label::new(muted(reason, 12.0)).wrap());
+                        }
+                        if notice.can_retry {
+                            let resp = ghost(ui, retry_action_label(false), 32.0)
+                                .on_hover_text(RETRY_TOOLTIP);
+                            if resp.clicked() {
+                                retry = true;
                             }
-                            if notice.can_retry {
-                                let resp = ghost(ui, retry_action_label(false), 32.0)
-                                    .on_hover_text(RETRY_TOOLTIP);
-                                if resp.clicked() {
-                                    retry = true;
-                                }
-                            }
-                        });
-                }
-            },
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(footer_rect)
-                .layout(egui::Layout::top_down(egui::Align::Center)),
-            |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                let _ = hud_pill(
-                    ui,
-                    &format!("{I_LOCK}  P2P DIRETO · CRIPTOGRAFADO (DTLS-SRTP)"),
-                    mut_(),
-                    Color32::from_rgba_unmultiplied(0x12, 0x12, 0x1E, 200),
-                    line(),
-                );
-                if ghost(ui, "CANCELAR", 30.0).clicked() {
-                    cancel = true;
-                }
-            },
-        );
+                        }
+                    });
+            }
+        });
         if cancel {
             self.leave_watching(ui.ctx());
         } else if retry {
@@ -2889,257 +2891,119 @@ impl App {
         };
         let mut retry = false;
         let mut leave = false;
-        let area = ui.available_rect_before_wrap();
-        watch_backdrop(ui, area, magenta(), vec2(0.5, 0.40));
-        let header = watch_header(ui, area, &room, WatchHeaderState::Error);
-        let footer_rect = Rect::from_min_max(
-            pos2(area.left() + 24.0, area.bottom() - 44.0),
-            pos2(area.right() - 24.0, area.bottom() - 8.0),
-        );
-        let body = Rect::from_min_max(
-            pos2(area.left() + 24.0, header.bottom() + 8.0),
-            pos2(area.right() - 24.0, footer_rect.top() - 6.0),
-        );
-        let col_w = (body.width() - 32.0).clamp(300.0, 620.0);
-        let col_rect = Rect::from_min_size(
-            pos2(body.center().x - col_w * 0.5, body.top()),
-            vec2(col_w, body.height().max(220.0)),
-        );
+        let (header, body, footer) = page_rects(ui, footer_height(ui.ctx()));
+        watch_backdrop(ui, header.union(footer), magenta(), vec2(0.5, 0.30));
+        self.watch_header(ui, header, &room, BadgeState::Offline);
+        page_footer(ui, footer, None, "DIAGNÓSTICO P2P · SEM SERVIDOR", |ui| {
+            leave = footer_exit(ui, I_LOGOUT, "SAIR");
+            ui.label(hud_label(APP_VERSION, 12.0, muted_fg()));
+        });
         let help_id = egui::Id::unique(("watch-erro-como-resolver", room.as_str()));
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(col_rect)
-                .layout(egui::Layout::top_down(egui::Align::Center)),
-            |ui| {
-                let top_pad = ((body.height() - 470.0) * 0.32).clamp(4.0, 48.0);
-                ui.add_space(top_pad);
-                let card = hud_card(
-                    ui,
-                    surface(),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xFF, 0x2E, 0x88, 153)),
-                    CHAMFER_LG,
-                    Margin::symmetric(24, 20),
-                    magenta(),
-                    |ui| {
-                        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
-                            let (icon_frame, _) =
-                                ui.allocate_exact_size(vec2(60.0, 60.0), Sense::hover());
-                            chamfer_panel(
-                                ui.painter(),
-                                icon_frame,
-                                CHAMFER_MD,
-                                Color32::from_rgba_unmultiplied(0xFF, 0x2E, 0x88, 36),
-                                Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(0xFF, 0x2E, 0x88, 185),
-                                ),
-                                false,
-                                None,
-                            );
-                            ui.painter().text(
-                                icon_frame.center(),
-                                Align2::CENTER_CENTER,
-                                gl("\u{E71B}").into_owned(),
-                                FontId::new(28.0, icons()),
-                                magenta(),
-                            );
-                            let slash = icon_frame.shrink(16.0);
-                            ui.painter().line_segment(
-                                [
-                                    pos2(slash.left(), slash.bottom()),
-                                    pos2(slash.right(), slash.top()),
-                                ],
-                                Stroke::new(2.0, magenta()),
-                            );
-                            let title_size = if col_w < 480.0 { 24.0 } else { 30.0 };
-                            ui.add(
-                                egui::Label::new(
-                                    dt("NÃO DEU PARA CONECTAR", title_size).color(tx()),
-                                )
-                                .wrap(),
-                            );
-                            if !title.is_empty()
-                                && title != "Não deu para conectar"
-                                && title != "Conexão encerrada"
-                            {
-                                ui.add(egui::Label::new(sb(&title, 13.5).color(tx())).wrap());
-                            }
-                            ui.add(egui::Label::new(muted(failure_copy.summary, 13.5)).wrap());
-                            ui.add_space(2.0);
-                            let _ = ChamferFrame::new(bg())
-                                .stroke(Stroke::new(BORDER_WIDTH, line()))
-                                .cut(CHAMFER_SM)
-                                .margin(Margin::symmetric(16, 12))
-                                .show(ui, |ui| {
-                                    ui.with_layout(
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.y = 8.0;
-                                            ui.label(rich(&code_line, 11.0, magenta()));
-                                            let col_gap = 12.0;
-                                            let avail = ui.available_width().max(180.0);
-                                            let usable = (avail - col_gap * 2.0).max(140.0);
-                                            let widths =
-                                                [usable * 0.27, usable * 0.45, usable * 0.28];
-                                            let columns = [
-                                                (
-                                                    "PROTOCOLO",
-                                                    failure_copy.protocol.to_string(),
-                                                    tx(),
-                                                ),
-                                                ("FALHA", reason.clone(), magenta_tx()),
-                                                ("SALA", room.clone(), info()),
-                                            ];
-                                            let mut col_rects = Vec::new();
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = col_gap;
-                                                for ((label, value, color), width) in
-                                                    columns.into_iter().zip(widths)
-                                                {
-                                                    let col = ui
-                                                        .allocate_ui_with_layout(
-                                                            vec2(width, 84.0),
-                                                            egui::Layout::top_down(
-                                                                egui::Align::Min,
-                                                            ),
-                                                            |ui| {
-                                                                ui.spacing_mut().item_spacing.y =
-                                                                    4.0;
-                                                                ui.label(
-                                                                    RichText::new(label)
-                                                                        .font(FontId::new(
-                                                                            10.0,
-                                                                            mono(),
-                                                                        ))
-                                                                        .color(mut_()),
-                                                                );
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(value)
-                                                                            .size(11.5)
-                                                                            .family(
-                                                                                super::theme::body(
-                                                                                ),
-                                                                            )
-                                                                            .color(color),
-                                                                    )
-                                                                    .wrap(),
-                                                                );
-                                                            },
-                                                        )
-                                                        .response
-                                                        .rect;
-                                                    col_rects.push(col);
-                                                }
-                                            });
-                                            for pair in col_rects.windows(2) {
-                                                let x = (pair[0].right() + pair[1].left()) * 0.5;
-                                                ui.painter().vline(
-                                                    x,
-                                                    pair[0].top()..=pair[0].bottom(),
-                                                    Stroke::new(
-                                                        1.0,
-                                                        Color32::from_rgba_unmultiplied(
-                                                            0x2A, 0x2A, 0x3D, 160,
-                                                        ),
-                                                    ),
-                                                );
-                                            }
-                                        },
-                                    );
-                                });
+        let ctx = ui.ctx().clone();
+        let magenta_line = magenta().gamma_multiply(0.6);
+        centered_page(ui, body, "watch-erro", 768.0, |ui| {
+            let card = hud_card(
+                ui,
+                surface(),
+                Stroke::new(1.0, magenta_line),
+                CHAMFER_LG,
+                Margin::same(fluid(&ctx, 22.0, 32.0) as i8),
+                magenta(),
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let side = fluid(&ctx, 52.0, 64.0);
+                    let (frame, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                    chamfer_panel(
+                        ui.painter(),
+                        frame,
+                        CHAMFER_MD,
+                        magenta().gamma_multiply(0.18),
+                        Stroke::new(1.0, magenta_line),
+                        false,
+                        None,
+                    );
+                    ui.painter().text(
+                        frame.center(),
+                        Align2::CENTER_CENTER,
+                        I_LINK_OFF,
+                        FontId::new(side * 0.52, icons()),
+                        magenta(),
+                    );
+                    ui.add_space(fluid(&ctx, 14.0, 24.0));
+                    ui.add(
+                        egui::Label::new(
+                            dt("NÃO DEU PARA CONECTAR", fluid(&ctx, 28.0, 36.0)).color(tx()),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.scope(|ui| {
+                        ui.set_max_width(580.0);
+                        if !title.is_empty()
+                            && title != "Não deu para conectar"
+                            && title != "Conexão encerrada"
+                        {
+                            ui.add(egui::Label::new(sb(&title, 14.0).color(tx())).wrap());
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
-                                let slot_primary = 214.0;
-                                let slot_info = 188.0;
-                                let total = slot_primary + 12.0 + slot_info;
-                                ui.add_space(((ui.available_width() - total) * 0.5).max(0.0));
-                                let primary_rect = ui
-                                    .allocate_ui_with_layout(
-                                        vec2(slot_primary, 44.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            let resp = primary(ui, retry_action_label(false))
-                                                .on_hover_text(RETRY_TOOLTIP);
-                                            resp.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::Role::Button,
-                                                    true,
-                                                    retry_action_accessible_label(),
-                                                )
-                                            });
-                                            if resp.clicked() {
-                                                retry = true;
-                                            }
-                                        },
-                                    )
-                                    .response
-                                    .rect;
-                                let _ = primary_rect;
-                                let _ = ui.allocate_ui_with_layout(
-                                    vec2(slot_info, 44.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        if info_outline_button(ui, "COMO RESOLVER", 44.0).clicked()
-                                        {
-                                            let now_open = ui.ctx().data(|d| {
-                                                d.get_temp::<bool>(help_id).unwrap_or(false)
-                                            });
-                                            ui.ctx()
-                                                .data_mut(|d| d.insert_temp(help_id, !now_open));
-                                        }
-                                    },
-                                );
-                            });
-                            let help_open = ui
-                                .ctx()
-                                .data(|d| d.get_temp::<bool>(help_id).unwrap_or(false));
-                            if help_open {
-                                let _ = ChamferFrame::new(surface_2())
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(0x22, 0xE1, 0xFF, 110),
-                                    ))
-                                    .cut(CHAMFER_SM)
-                                    .margin(Margin::symmetric(14, 10))
-                                    .show(ui, |ui| {
-                                        ui.with_layout(
-                                            egui::Layout::top_down(egui::Align::Min),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.y = 4.0;
-                                                ui.label(rich("COMO RESOLVER", 10.5, info()));
-                                                for line in failure_copy.guidance {
-                                                    ui.add(
-                                                        egui::Label::new(muted(line, 12.0)).wrap(),
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    });
-                            }
+                        }
+                        ui.add(
+                            egui::Label::new(muted(failure_copy.summary, fluid(&ctx, 15.0, 17.0)))
+                                .wrap(),
+                        );
+                    });
+                    ui.add_space(fluid(&ctx, 16.0, 28.0));
+                    diagnostic_table(
+                        ui,
+                        &code_line,
+                        [
+                            ("PROTOCOLO", failure_copy.protocol),
+                            ("FALHA", &reason),
+                            ("SALA", &room),
+                        ],
+                    );
+                    ui.add_space(fluid(&ctx, 18.0, 32.0));
+                    centered_row(ui, "erro-acoes", 54.0, 16.0, |ui| {
+                        let resp =
+                            primary(ui, retry_action_label(false)).on_hover_text(RETRY_TOOLTIP);
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                retry_action_accessible_label(),
+                            )
                         });
-                    },
-                );
-                let _ = card.response;
-            },
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(footer_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                ui.label(rich("DIAGNÓSTICO P2P · SEM SERVIDOR", 10.5, dim()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    if ghost(ui, "SAIR", 30.0).clicked() {
-                        leave = true;
+                        retry = resp.clicked();
+                        let tone = HudTone {
+                            fill: bg(),
+                            ..HudTone::neutral(info())
+                        };
+                        if hud_button(ui, I_HELP, "COMO RESOLVER", 48.0, 0.0, tone).clicked() {
+                            let open = ctx.data(|d| d.get_temp::<bool>(help_id).unwrap_or(false));
+                            ctx.data_mut(|d| d.insert_temp(help_id, !open));
+                        }
+                    });
+                    if ctx.data(|d| d.get_temp::<bool>(help_id).unwrap_or(false)) {
+                        ui.add_space(16.0);
+                        ChamferFrame::new(surface_2())
+                            .stroke(Stroke::new(1.0, info().gamma_multiply(0.45)))
+                            .cut(CHAMFER_SM)
+                            .margin(Margin::symmetric(16, 12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    ui.label(hud_label("COMO RESOLVER", 11.0, info()));
+                                    for line in failure_copy.guidance {
+                                        ui.add(egui::Label::new(muted(line, 13.0)).wrap());
+                                    }
+                                });
+                            });
                     }
-                    ui.label(rich(APP_VERSION, 10.5, dim()));
-                });
-            },
-        );
+                },
+            );
+            let _ = card.response;
+        });
         if retry {
             // The click can race an automatic attempt that just started
             // (connection already Trying while the phase snapshot was still
@@ -3171,197 +3035,396 @@ impl App {
         self.player(ui);
     }
 
+    /// Link entry form: nothing is open yet.
     pub(super) fn watch_page(&mut self, ui: &mut egui::Ui) {
-        self.sync_discovered(ui.ctx());
-        self.reconcile_webcam_only_focus();
+        let (header, body, footer) = page_rects(ui, footer_height(ui.ctx()));
+        watch_backdrop(ui, header.union(footer), info(), vec2(0.5, 0.45));
+        let brand_x = page_margin(ui.ctx()) + 130.0;
+        let brand = page_header_at(ui, header, brand_x, None, |ui| {
+            self.header_settings(ui);
+            self.header_ao_vivo(ui);
+        });
+        if back_button(ui, header).clicked() || brand.clicked() {
+            self.ir_para_aba(super::Intencao::Inicio);
+        }
+        page_footer(
+            ui,
+            footer,
+            Some(info()),
+            "P2P DIRETO · CRIPTOGRAFADO · SEM SERVIDOR",
+            version_label,
+        );
+        centered_page(ui, body, "watch-link", 672.0, |ui| {
+            let ctx = ui.ctx().clone();
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(dt("ASSISTIR A UM AMIGO", fluid(&ctx, 32.0, 48.0)).color(tx()));
+            ui.add_space(8.0);
+            ui.label(muted("Cole o convite de quem está transmitindo.", 16.0));
+            ui.add_space(fluid(&ctx, 22.0, 36.0));
+            let card = ChamferFrame::new(surface())
+                .cut(CHAMFER_LG)
+                .stroke(Stroke::new(1.0, line()))
+                .margin(Margin::same(24))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 12.0;
+                    self.link_form(ui);
+                });
+            paint_hud_brackets(ui.painter(), card.response.rect, 12.0, 2.0, info());
+        });
+    }
+
+    fn link_form(&mut self, ui: &mut egui::Ui) {
+        fn field(ui: &mut egui::Ui, width: f32, edit: egui::TextEdit) -> egui::Response {
+            egui::Frame::new()
+                .fill(bg())
+                .stroke(Stroke::new(1.0, line()))
+                .corner_radius(CORNER_RADIUS)
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.add(
+                        edit.frame(egui::Frame::NONE)
+                            .desired_width((width - 34.0).max(60.0)),
+                    )
+                })
+                .inner
+        }
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.label(hud_label("LINK DA SALA", 11.0, mut_()));
+            let ready = !self.watch_link.trim().is_empty();
+            let button_w = hud_button_width(ui, "\u{E768}", "ASSISTIR", 50.0);
+            let row = vec2(ui.available_width(), 50.0);
+            ui.allocate_ui_with_layout(row, left, |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let edit = egui::TextEdit::singleline(&mut self.watch_link)
+                    .hint_text("instscreen://sala/…#t=…")
+                    .font(FontId::new(14.0, mono()));
+                let link = field(ui, row.x - button_w - 12.0, edit);
+                let enter = link.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let go = ui
+                    .add_enabled_ui(ready, |ui| {
+                        hud_button(ui, "\u{E768}", "ASSISTIR", 50.0, 0.0, HudTone::lime())
+                    })
+                    .inner
+                    .clicked();
+                if ready && (go || enter) {
+                    self.start_watch(ui.ctx());
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(hud_label("SEU NOME", 11.0, mut_()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(muted("Aparece para quem transmite", 13.0));
+                });
+            });
+            let edit = egui::TextEdit::singleline(&mut self.cfg.viewer_name)
+                .hint_text("Amigo")
+                .char_limit(24)
+                .font(FontId::new(16.0, body()));
+            field(ui, ui.available_width(), edit);
+        });
+    }
+
+    /// Dock buttons in reading order; the last three are the app's extras.
+    fn dock_buttons(&self, room: bool, room_full: bool) -> Vec<DockButton> {
+        let mut out = vec![DockButton {
+            key: DockKey::Sound,
+            glyph: I_TUNE,
+            label: "SOM E QUALIDADE",
+            name: "Som e qualidade",
+            tip: "Abrir som e qualidade",
+            tone: HudTone::neutral(info()),
+            enabled: true,
+        }];
         if self.watches.len() >= 2 {
-            return; // multi-screen player takes the whole area (see ui())
+            out.push(DockButton {
+                key: DockKey::Transmit,
+                glyph: I_BROADCAST,
+                label: if room_full {
+                    "SALA CHEIA"
+                } else {
+                    "TRANSMITIR TAMBÉM"
+                },
+                name: "Transmitir também",
+                tip: if room_full {
+                    "Sala cheia: 4 pessoas já estão transmitindo"
+                } else {
+                    "Abrir a escolha de tela para transmitir também"
+                },
+                tone: if room_full {
+                    HudTone::neutral(dim())
+                } else {
+                    HudTone::switch(true)
+                },
+                enabled: !room_full,
+            });
         }
-        let phase = self.focused().map(|s| s.watch.phase());
-        if let Some(Phase::Live) = phase {
-            return; // the player takes the whole area (see ui())
-        }
-        // One state capture supplies both the diagnostic and the retry delay,
-        // so a deadline transition cannot pair values from two different reads.
-        let connection = self.focused().map(|s| s.watch.connection_status());
-        let connecting_notice = connection.as_ref().and_then(connecting_notice);
-        // An empty "monitor" in the middle; the form (or the spinner) sits inside it.
-        let area = ui.available_rect_before_wrap().shrink(24.0);
-        let w = area.width().min(820.0);
-        let h = (w * 9.0 / 16.0).min(area.height() - 56.0).max(320.0);
-        let top = area.top() + ((area.height() - 56.0 - h) / 2.0).max(0.0);
-        let mon = Rect::from_min_size(pos2(area.center().x - w / 2.0, top), vec2(w, h));
-        screen(ui, mon, Stroke::new(1.0, line()));
-        // Waiting/reconnecting after a drop: keep the last picture under the
-        // spinner + Cancelar overlay instead of going black.
-        if matches!(phase, Some(Phase::Connecting(_)))
-            && let Some(s) = self.focused()
-        {
-            let st = s.watch.stats.lock().unwrap().clone();
-            if st.w > 0 {
-                let inner = mon.shrink(1.0);
-                s.view_for(s.focus_kind).paint(
-                    ui,
-                    crate::video::fit(inner, st.w, st.h),
-                    s.watch.track(s.focus_kind).frame.clone(),
-                );
-                ui.painter()
-                    .rect_filled(inner, 6, Color32::from_black_alpha(110));
+        out.push(DockButton {
+            key: DockKey::Fullscreen,
+            glyph: if self.fullscreen { "\u{E73F}" } else { I_FULL },
+            label: if self.fullscreen {
+                "SAIR DA TELA CHEIA"
+            } else {
+                "TELA CHEIA"
+            },
+            name: "Tela cheia",
+            tip: "Tela cheia (F11)",
+            tone: if room {
+                HudTone::neutral(tx())
+            } else {
+                HudTone::lime()
+            },
+            enabled: true,
+        });
+        out.push(DockButton {
+            key: DockKey::Leave,
+            glyph: I_LOGOUT,
+            label: "SAIR",
+            name: "Sair",
+            tip: if self.watches.len() == 1 {
+                "Parar de assistir"
+            } else {
+                "Parar de assistir todas as telas"
+            },
+            tone: HudTone::magenta_outline(),
+            enabled: true,
+        });
+        let toggle = |on: bool| {
+            if on {
+                HudTone::switch(true)
+            } else {
+                HudTone::neutral(mut_())
+            }
+        };
+        out.push(DockButton {
+            key: DockKey::AddScreen,
+            glyph: "\u{E710}",
+            label: "",
+            name: "Mais uma tela",
+            tip: "Mais uma tela: abrir outra para assistir junto",
+            tone: toggle(false),
+            enabled: true,
+        });
+        out.push(DockButton {
+            key: DockKey::MiniWindow,
+            glyph: "\u{E8A7}",
+            label: "",
+            name: "Mini janela",
+            tip: "Mini janela sempre visível",
+            tone: toggle(self.pip),
+            enabled: true,
+        });
+        out.push(DockButton {
+            key: DockKey::Stats,
+            glyph: "\u{E9D9}",
+            label: "",
+            name: "Estatísticas",
+            tip: "Mostrar ou ocultar estatísticas",
+            tone: toggle(self.show_stats),
+            enabled: true,
+        });
+        out
+    }
+
+    /// Volume of everything being watched: mute, slider and percentage.
+    fn dock_volume(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: Option<Arc<egui::Galley>>,
+        slider_w: f32,
+        ids: &mut Vec<egui::Id>,
+        focused: &mut Option<egui::Id>,
+    ) {
+        let all_muted = self.cfg.stream_volume == 0.0 || self.watches.iter().all(|s| s.muted);
+        let (glyph, tone, tip) = if all_muted {
+            ("\u{E74F}", HudTone::neutral(live_tx()), "Ativar som")
+        } else {
+            ("\u{E767}", HudTone::neutral(accent()), "Mutar")
+        };
+        let mute = hud_button(ui, glyph, "", DOCK_BUTTON_H, 0.0, tone);
+        mute.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+        if track_dock_control(mute.on_hover_text(tip), ids, focused).clicked() {
+            if all_muted {
+                if self.cfg.stream_volume == 0.0 {
+                    self.cfg.stream_volume = 0.8;
+                    self.persist_config();
+                }
+                self.unmute_all_streams();
+            } else {
+                for s in &mut self.watches {
+                    s.muted = true;
+                }
+                self.sync_watch_volumes();
             }
         }
-        let form_w = (w - 64.0).min(560.0);
-        let connecting = matches!(phase, Some(Phase::Connecting(_)));
-        let est = if connecting { 170.0 } else { 250.0 };
-        let inner = Rect::from_min_size(
-            pos2(
-                mon.center().x - form_w / 2.0,
-                mon.top() + ((h - est) / 2.0).max(16.0),
-            ),
-            vec2(form_w, h - 32.0),
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(inner)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-            |ui| {
-                if let Some(Phase::Connecting(msg)) = &phase {
-                    ui.vertical_centered(|ui| {
-                        ui.add(egui::Spinner::new().size(34.0).color(acc()));
-                        ui.add_space(6.0);
-                        ui.label(dt(msg, 19.0));
-                        if let Some(notice) = &connecting_notice {
-                            ui.label(muted(&notice.full_summary, 12.5));
-                            if let Some(reason) = &notice.reason {
-                                ui.label(muted(reason, 12.5));
-                            }
-                            ui.add_space(4.0);
-                            if notice.can_retry {
-                                let retry = ghost(ui, retry_action_label(false), 32.0)
-                                    .on_hover_text(RETRY_TOOLTIP);
-                                retry.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::Role::Button,
-                                        true,
-                                        retry_action_accessible_label(),
-                                    )
-                                });
-                                if retry.clicked()
-                                    && let Some(s) = self.focused()
-                                {
-                                    s.watch.retry_now();
-                                    ui.ctx().request_repaint();
-                                }
-                            }
-                            ui.add_space(4.0);
-                        }
-                        ui.label(muted(
-                            "A conexão é direta com o PC de quem transmite, criptografada.",
-                            13.0,
-                        ));
-                        ui.add_space(6.0);
-                        if ghost(ui, "Cancelar", 36.0).clicked() {
-                            self.stop_watch(ui.ctx());
-                        }
-                    });
-                    return;
-                }
-                if let Some(Phase::Ended { title, text }) = &phase {
-                    egui::Frame::new()
-                        .fill(live_bg())
-                        .stroke(Stroke::new(1.0, live_line()))
-                        .corner_radius(4)
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(sb(title, 14.0).color(live_tx()));
-                            ui.label(RichText::new(text).size(13.0).color(tx()));
-                        });
-                    ui.add_space(4.0);
-                }
-                ui.label(dt("Cole o link do seu amigo", 26.0));
-                ui.add_space(-6.0);
-                ui.label(muted("Cole o convite de quem está transmitindo.", 14.0));
-                ui.add_space(4.0);
-                let ready = !self.watch_link.trim().is_empty();
-                let label = if matches!(phase, Some(Phase::Ended { .. })) {
-                    "\u{E72C}  Tentar de novo"
-                } else {
-                    "\u{E768}  Assistir"
-                };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.watch_link)
-                            .hint_text("instscreen://sala/…#t=…")
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(ui.available_width() - 160.0)
-                            .margin(vec2(12.0, 13.0)),
-                    );
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let go = ui
-                        .add_enabled_ui(ready, |ui| primary(ui, label))
-                        .inner
-                        .clicked();
-                    if ready && (go || enter) {
-                        self.start_watch(ui.ctx());
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(muted("Seu nome", 13.0));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.cfg.viewer_name)
-                            .hint_text("Amigo")
-                            .char_limit(24)
-                            .desired_width(180.0),
-                    );
-                    ui.label(muted("aparece para quem transmite", 12.5).color(dim()));
-                });
-            },
-        );
-        let facts = Rect::from_min_size(pos2(mon.left(), mon.bottom() + 16.0), vec2(w, 24.0));
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(facts)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                facts_row(
-                    ui,
-                    &[
-                        (I_LOCK, "Direto e criptografado", "nada passa por servidor"),
-                        (
-                            "\u{E80A}",
-                            "Várias telas juntas",
-                            "grade lado a lado na mesma aba",
-                        ),
-                        (I_FULL, "Tela cheia", "F11 ou duplo clique"),
-                    ],
-                );
-            },
+        if let Some(g) = label {
+            let (slot, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+            ui.painter().galley(slot.min, g, mut_());
+        }
+        if slider_w == 0.0 {
+            return;
+        }
+        let mut vol = self.cfg.stream_volume * 100.0;
+        let slider = ui
+            .allocate_ui_with_layout(
+                vec2(slider_w, 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| neon_slider(ui, &mut vol, 0.0..=100.0, accent(), true),
+            )
+            .inner;
+        let slider = track_dock_control(slider, ids, focused);
+        if slider.changed() {
+            self.cfg.stream_volume = vol / 100.0;
+            self.sync_watch_volumes();
+        }
+        if slider.drag_stopped() {
+            self.persist_config();
+        }
+        slider.on_hover_text(if self.watches.len() == 1 {
+            "Volume da transmissão"
+        } else {
+            "Volume geral das telas"
+        });
+        let focus = &self.watches[self.focus.min(self.watches.len() - 1)];
+        let pct = (self.effective_stream_vol(focus.volume, focus.muted) * 100.0).round();
+        let g =
+            ui.painter()
+                .layout_no_wrap(format!("{pct:.0}%"), FontId::new(12.0, mono()), accent());
+        let (slot, _) = ui.allocate_exact_size(vec2(DOCK_PCT_W, DOCK_BUTTON_H), Sense::hover());
+        ui.painter().galley(
+            pos2(slot.left(), slot.center().y - g.size().y * 0.5),
+            g,
+            accent(),
         );
     }
 
-    fn player_dock_extra_controls(
+    /// The player's dock: its own strip in a room, a centered glass panel over the picture
+    /// otherwise. Returns the button that was clicked.
+    fn player_dock(
         &mut self,
         ui: &mut egui::Ui,
-        dock_ids: &mut Vec<egui::Id>,
-        dock_focused: &mut Option<egui::Id>,
-    ) {
-        let add = track_dock_control(ghost(ui, "MAIS UMA TELA", 30.0), dock_ids, dock_focused)
-            .on_hover_text("Abrir outra tela para assistir");
-        if add.clicked() {
-            self.open_add_watch();
+        full: Rect,
+        room_bar: Option<Rect>,
+        room_full: bool,
+        ids: &mut Vec<egui::Id>,
+        focused: &mut Option<egui::Id>,
+    ) -> Option<DockKey> {
+        let buttons = self.dock_buttons(room_bar.is_some(), room_full);
+        let focus = &self.watches[self.focus.min(self.watches.len() - 1)];
+        let audio_label =
+            (room_bar.is_some() && focus.focus_kind == TrackKind::Webcam).then(|| {
+                let name = self.stream_label(&focus.link, self.focus);
+                ui.painter().layout_no_wrap(
+                    format!("ÁUDIO · {}", name.to_uppercase()),
+                    FontId::new(12.0, mono()),
+                    mut_(),
+                )
+            });
+        let margin = page_margin(ui.ctx());
+        let avail = match room_bar {
+            Some(bar) => bar.width() - margin * 2.0,
+            None => full.width() - 56.0,
+        };
+        let audio_w = |d: DockDetail| match &audio_label {
+            Some(g) if d == DockDetail::Full => g.size().x + DOCK_GAP,
+            _ => 0.0,
+        };
+        let volume_w = |d: DockDetail| {
+            let slider = match d.slider_w() {
+                0.0 => 0.0,
+                w => w + DOCK_PCT_W + DOCK_GAP * 2.0,
+            };
+            audio_w(d) + DOCK_BUTTON_H + slider
+        };
+        let buttons_w = |d: DockDetail| {
+            buttons
+                .iter()
+                .map(|b| {
+                    hud_button_width(ui, b.glyph, d.label(b.key, b.label), DOCK_BUTTON_H) + DOCK_GAP
+                })
+                .sum::<f32>()
+                - DOCK_GAP
+        };
+        // Space between the volume and the buttons.
+        const SPLIT: f32 = 24.0;
+        let total = |d: DockDetail| volume_w(d) + SPLIT + buttons_w(d);
+        let detail = DockDetail::ALL
+            .into_iter()
+            .find(|d| total(*d) <= avail)
+            .unwrap_or(DockDetail::IconsNoSlider);
+        let (total_w, buttons_total) = (total(detail), buttons_w(detail));
+        let inner = match room_bar {
+            Some(bar) => {
+                ui.painter().rect_filled(bar, 0.0, surface());
+                ui.painter()
+                    .hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, line()));
+                bar.shrink2(vec2(margin, 0.0))
+            }
+            None => {
+                let panel = Rect::from_min_size(
+                    pos2(
+                        full.center().x - total_w * 0.5 - 16.0,
+                        full.bottom() - DOCK_BOTTOM_MARGIN - DOCK_H,
+                    ),
+                    vec2(total_w + 32.0, DOCK_H),
+                );
+                chamfer_panel(
+                    ui.painter(),
+                    panel,
+                    CHAMFER_MD,
+                    glass_hud_fill(),
+                    Stroke::new(1.0, line()),
+                    true,
+                    None,
+                );
+                ui.painter().text(
+                    pos2(full.center().x, full.bottom() - DOCK_BOTTOM_MARGIN * 0.5),
+                    Align2::CENTER_CENTER,
+                    "SOME EM 3 S",
+                    FontId::new(10.5, mono()),
+                    tx(),
+                );
+                panel.shrink2(vec2(16.0, 0.0))
+            }
+        };
+        let row = |ui: &mut egui::Ui, rect: Rect| {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            child.spacing_mut().item_spacing.x = DOCK_GAP;
+            child
+        };
+        let mut left = row(ui, inner);
+        let audio_label = audio_label.filter(|_| detail == DockDetail::Full);
+        self.dock_volume(&mut left, audio_label, detail.slider_w(), ids, focused);
+        let start = inner.right() - buttons_total;
+        if room_bar.is_none() {
+            ui.painter().vline(
+                start - SPLIT * 0.5,
+                inner.center().y - 12.0..=inner.center().y + 12.0,
+                Stroke::new(1.0, line()),
+            );
         }
-        let mini = track_dock_control(ghost(ui, "MINI JANELA", 30.0), dock_ids, dock_focused)
-            .on_hover_text("Alternar mini janela (PiP)");
-        if mini.clicked() {
-            let turn_on = !self.pip;
-            self.set_pip(ui.ctx(), turn_on);
+        let mut right = row(ui, Rect::from_min_max(pos2(start, inner.top()), inner.max));
+        let mut clicked = None;
+        for b in &buttons {
+            let label = detail.label(b.key, b.label);
+            let r = right
+                .add_enabled_ui(b.enabled, |ui| {
+                    hud_button(ui, b.glyph, label, DOCK_BUTTON_H, 0.0, b.tone)
+                })
+                .inner;
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, b.enabled, b.name));
+            let r = r.on_hover_text(b.tip).on_disabled_hover_text(b.tip);
+            if track_dock_control(r, ids, focused).clicked() {
+                clicked = Some(b.key);
+            }
         }
-        let stats = track_dock_control(ghost(ui, "ESTATÍSTICAS", 30.0), dock_ids, dock_focused)
-            .on_hover_text("Mostrar ou ocultar estatísticas");
-        if stats.clicked() {
-            self.show_stats = !self.show_stats;
-        }
+        clicked
     }
 
     /// Full-bleed video (single screen) or simultaneous multi-screen view (Grid / Focus),
@@ -3425,16 +3488,37 @@ impl App {
             self.focus = count - 1;
         }
         let full = ui.max_rect();
-        let dock_clearance = dock_bottom_offset(full, count);
-        let multi = count >= 2;
-        let content_rect = if multi {
-            paint_tactical_grid(ui.painter(), full);
-            Rect::from_min_max(pos2(full.left(), full.top() + PLAYER_HEADER_H), full.max)
-        } else {
-            full
+        // With several transmissions the header and the dock have their own strips; full screen
+        // and the mini window give everything to the picture, with the floating dock.
+        let room = (count >= 2 && !self.fullscreen && !self.pip)
+            .then(|| page_rects(ui, fluid(ui.ctx(), 60.0, ROOM_DOCK_H)));
+        let stage = match room {
+            Some((_, body, _)) => {
+                let margin = page_margin(ui.ctx());
+                Rect::from_min_max(
+                    pos2(body.left() + margin, body.top() + ROOM_GAP),
+                    pos2(body.right() - margin, body.bottom() - ROOM_HINT_H),
+                )
+            }
+            None => full,
         };
-        if multi && watch_player_header(ui, full) {
-            self.open_settings(self.settings_tab);
+        let dock_clearance = match room {
+            Some(_) => 14.0,
+            None => dock_bottom_offset(),
+        };
+        if count >= 2 {
+            ui.painter().rect_filled(full, 0.0, bg());
+            paint_tactical_grid(ui.painter(), full);
+        }
+        if let Some((header, _, _)) = room {
+            let brand = page_header(ui, header, Some("VÁRIAS TRANSMISSÕES"), |ui| {
+                self.header_settings(ui);
+                status_badge(ui, BadgeState::Online);
+                self.header_ao_vivo(ui);
+            });
+            if brand.clicked() {
+                self.ir_para_aba(super::Intencao::Inicio);
+            }
         }
         let room_full = self.room_transmitter_count() >= crate::relay::MAX_TRANSMITTER_SLOTS;
         #[allow(deprecated)]
@@ -3559,9 +3643,8 @@ impl App {
             );
         } else if self.watch_layout == WatchLayout::Grid {
             let cells = &cells;
-            const PAD: f32 = 8.0;
-            const GAP: f32 = 8.0;
-            let grid_area = content_rect.shrink(PAD);
+            const GAP: f32 = ROOM_GAP;
+            let grid_area = stage.shrink(if room.is_some() { 0.0 } else { GAP });
             let plan = compute_grid(cell_count, grid_area.width(), grid_area.height(), GAP);
             if plan.scrollable {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(grid_area), |ui| {
@@ -3636,14 +3719,15 @@ impl App {
                     .copied()
                     .find(|&(si, sk)| si == main_cell.0 && sk == TrackKind::Webcam)
             };
-            if full.width() >= 760.0 {
-                let strip_w = (full.width() * 0.22).clamp(184.0, 248.0);
+            if stage.width() >= 700.0 {
+                let mut rail_focus = None;
+                let rail_w = (stage.width() * 0.24).clamp(196.0, 340.0);
                 let main_rect = Rect::from_min_max(
-                    content_rect.min,
-                    pos2(full.right() - strip_w - 1.0, full.bottom()),
+                    stage.min,
+                    pos2(stage.right() - rail_w - ROOM_GAP, stage.bottom()),
                 );
                 let strip_rect =
-                    Rect::from_min_max(pos2(full.right() - strip_w, content_rect.top()), full.max);
+                    Rect::from_min_max(pos2(stage.right() - rail_w, stage.top()), stage.max);
                 self.stream_cell(
                     ui,
                     main_cell.0,
@@ -3694,97 +3778,81 @@ impl App {
                         &mut dbl_fs,
                     );
                 }
-                if show_ui && count >= 2 {
+                if room.is_some() {
                     paint_focus_hint(ui, main_rect);
                 }
-                ui.painter().rect_filled(strip_rect, 0, bg());
-                ui.painter().vline(
-                    strip_rect.left() - 0.5,
-                    strip_rect.y_range(),
-                    Stroke::new(1.0, line()),
-                );
-                let inner = strip_rect.shrink2(vec2(8.0, 8.0));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                let (screens, webcams): (Vec<_>, Vec<_>) = layout
+                    .strip
+                    .iter()
+                    .copied()
+                    .filter(|&cell| Some(cell) != screen_pip)
+                    .partition(|(_, k)| *k == TrackKind::Screen);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(strip_rect), |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("watch-strip-v")
                         .auto_shrink(false)
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
-                            let tw = ui.available_width().max(120.0);
-                            let screen_cells: Vec<_> = layout
-                                .strip
-                                .iter()
-                                .copied()
-                                .filter(|&cell| Some(cell) != screen_pip)
-                                .filter(|(_, k)| *k == TrackKind::Screen)
-                                .collect();
-                            let webcam_cells: Vec<_> = layout
-                                .strip
-                                .iter()
-                                .copied()
-                                .filter(|&cell| Some(cell) != screen_pip)
-                                .filter(|(_, k)| *k == TrackKind::Webcam)
-                                .collect();
-                            if webcam_main {
-                                ui.label(muted(format!("TRANSMISSÕES · {count} ATIVAS"), 10.0));
-                            } else {
-                                ui.label(muted(
-                                    format!("OUTRAS TELAS ({})", screen_cells.len()),
-                                    10.0,
-                                ));
-                            }
-                            let th = (tw * 9.0 / 16.0).max(76.0);
-                            for &(i, kind) in &screen_cells {
-                                let (tile_rect, _) =
-                                    ui.allocate_exact_size(vec2(tw, th), Sense::hover());
+                            ui.spacing_mut().item_spacing.y = ROOM_GAP;
+                            let mut cell = |ui: &mut egui::Ui, size, mode, (i, kind)| {
+                                let (tile, _) = ui.allocate_exact_size(size, Sense::hover());
                                 self.stream_cell(
                                     ui,
                                     i,
                                     kind,
-                                    tile_rect,
+                                    tile,
                                     show_ui,
-                                    CellMode::Strip,
+                                    mode,
                                     &mut actions,
                                     &mut dbl_fs,
                                 );
-                            }
-                            if !webcam_cells.is_empty() {
-                                ui.add_space(2.0);
-                                ui.label(muted("WEBCAMS · 360P30", 10.0).color(info()));
-                                let gap = 6.0;
-                                let w2 = ((tw - gap) * 0.5).max(64.0);
-                                let h2 = (w2 * 0.75).max(48.0);
-                                for chunk in webcam_cells.chunks(2) {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = gap;
-                                        for &(i, kind) in chunk {
-                                            let (tile_rect, _) = ui
-                                                .allocate_exact_size(vec2(w2, h2), Sense::hover());
-                                            self.stream_cell(
-                                                ui,
-                                                i,
-                                                kind,
-                                                tile_rect,
-                                                show_ui,
-                                                CellMode::Strip,
-                                                &mut actions,
-                                                &mut dbl_fs,
-                                            );
-                                        }
+                            };
+                            if webcam_main && !screens.is_empty() {
+                                let ativas = match screens.len() {
+                                    1 => "1 ATIVA".to_string(),
+                                    n => format!("{n} ATIVAS"),
+                                };
+                                rail_card(ui, "TRANSMISSÕES", &ativas, |ui| {
+                                    let w = ui.available_width();
+                                    for &c in &screens {
+                                        cell(ui, vec2(w, w * 9.0 / 16.0), CellMode::Strip, c);
+                                    }
+                                });
+                            } else {
+                                for &c in &screens {
+                                    let w = ui.available_width();
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        cell(ui, vec2(w, w * 9.0 / 16.0), CellMode::Rail, c);
                                     });
+                                    if rail_footer(ui, c.0) {
+                                        rail_focus = Some(c);
+                                    }
                                 }
                             }
-                            ui.add_space(60.0);
+                            if !webcams.is_empty() {
+                                rail_card(ui, "WEBCAMS", "360P30", |ui| {
+                                    let w = ((ui.available_width() - 8.0) * 0.5).floor();
+                                    for pair in webcams.chunks(2) {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            for &c in pair {
+                                                cell(ui, vec2(w, w * 0.62), CellMode::Strip, c);
+                                            }
+                                        });
+                                    }
+                                });
+                            }
                         });
                 });
+                if let Some((i, kind)) = rail_focus {
+                    actions.push(StreamAction::FocusTrack(i, kind));
+                }
             } else {
                 let strip_h = 104.0;
-                let strip_rect = Rect::from_min_max(
-                    content_rect.min,
-                    pos2(full.right(), content_rect.top() + strip_h),
-                );
+                let strip_rect =
+                    Rect::from_min_max(stage.min, pos2(stage.right(), stage.top() + strip_h));
                 let main_rect =
-                    Rect::from_min_max(pos2(full.left(), strip_rect.bottom() + 1.0), full.max);
+                    Rect::from_min_max(pos2(stage.left(), strip_rect.bottom() + 1.0), stage.max);
                 ui.painter().rect_filled(strip_rect, 0, bg());
                 ui.painter().hline(
                     strip_rect.x_range(),
@@ -3871,295 +3939,58 @@ impl App {
                         &mut dbl_fs,
                     );
                 }
-                if show_ui && count >= 2 {
+                if room.is_some() {
                     paint_focus_hint(ui, main_rect);
                 }
             }
         }
 
-        // Bottom: floating glass dock.
         let mut leave_all = false;
         let mut leave_one = false;
-        let mut dock_ids: Vec<egui::Id> = Vec::new();
-        let mut dock_focused: Option<egui::Id> = None;
-        if show_ui {
-            let dock_w = dock_width(full, count);
-            let compact = dock_w < 1180.0;
-            let dock_h = dock_height(full, count);
-            let dock_rect = Rect::from_min_size(
-                pos2(
-                    full.center().x - dock_w * 0.5,
-                    full.bottom() - dock_h - DOCK_BOTTOM_MARGIN,
-                ),
-                vec2(dock_w, dock_h),
-            );
-            chamfer_panel(
-                ui.painter(),
-                dock_rect,
-                CHAMFER_MD,
-                glass_hud_fill(),
-                Stroke::new(1.0, line()),
-                true,
-                Some(PanelBrackets {
-                    arm_len: 12.0,
-                    thickness: 1.5,
-                    color: info(),
-                }),
-            );
-            let dock_inner = dock_rect.shrink2(vec2(14.0, 10.0));
-            let focus_idx = self.focus.min(count.saturating_sub(1));
-            let focus_webcam =
-                count >= 2 && self.watches[focus_idx].focus_kind == TrackKind::Webcam;
-            let focus_muted = self.watches[focus_idx].muted;
-            let focus_volume = self.watches[focus_idx].volume;
-            let focus_label = self
-                .stream_label(&self.watches[focus_idx].link, focus_idx)
-                .to_uppercase();
-            let focus_pct =
-                (self.effective_stream_vol(focus_volume, focus_muted) * 100.0).round() as u32;
-            let all_muted = self.cfg.stream_volume == 0.0 || self.watches.iter().all(|s| s.muted);
-            let slider_w = if compact {
-                120.0
-            } else if count == 1 {
-                160.0
-            } else {
-                150.0
-            };
-            let mut render_dock = |b: &mut egui::Ui, transport: bool| {
-                if !transport {
-                    let fs_text = if self.fullscreen {
-                        "\u{E73F}  SAIR DA TELA CHEIA"
-                    } else {
-                        "\u{E740}  TELA CHEIA"
-                    };
-                    if track_dock_control(ghost(b, fs_text, 34.0), &mut dock_ids, &mut dock_focused)
-                        .on_hover_text("Tela cheia (F11)")
-                        .clicked()
-                    {
-                        if self.pip {
-                            self.set_pip(b.ctx(), false);
-                        }
-                        self.fullscreen = !self.fullscreen;
-                        b.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        if show_ui || room.is_some() {
+            let mut dock_ids: Vec<egui::Id> = Vec::new();
+            let mut dock_focused: Option<egui::Id> = None;
+            let bar = room.map(|(_, _, dock)| dock);
+            match self.player_dock(ui, full, bar, room_full, &mut dock_ids, &mut dock_focused) {
+                Some(DockKey::Sound) => sound_quality_open = !sound_quality_open,
+                Some(DockKey::Transmit) => transmit_also = true,
+                Some(DockKey::Fullscreen) => {
+                    if self.pip {
+                        self.set_pip(ui.ctx(), false);
                     }
-                    let sair_hint = if count == 1 {
-                        "Parar de assistir"
-                    } else {
-                        "Parar de assistir todas as telas"
-                    };
-                    if track_dock_control(danger(b, "SAIR", 34.0), &mut dock_ids, &mut dock_focused)
-                        .on_hover_text(sair_hint)
-                        .clicked()
-                    {
-                        if count == 1 {
-                            leave_one = true;
-                        } else {
-                            leave_all = true;
-                        }
-                    }
-                    self.player_dock_extra_controls(b, &mut dock_ids, &mut dock_focused);
-                    if count == 1 {
-                        b.label(muted("some em 3 s", 10.0));
-                    }
-                    return;
+                    self.fullscreen = !self.fullscreen;
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                 }
-                if count == 1 {
-                    let glyph = if all_muted { "\u{E74F}" } else { "\u{E767}" };
-                    let glyph_color = if all_muted { live_tx() } else { tx() };
-                    let mute_resp = track_dock_control(
-                        b.add(
-                            egui::Button::new(icon(glyph, 16.0, glyph_color))
-                                .frame(false)
-                                .min_size(vec2(24.0, 28.0)),
-                        )
-                        .on_hover_text(if all_muted {
-                            "Ativar som"
-                        } else {
-                            "Mutar"
-                        }),
-                        &mut dock_ids,
-                        &mut dock_focused,
-                    );
-                    if mute_resp.clicked() {
-                        if all_muted {
-                            if self.cfg.stream_volume == 0.0 {
-                                self.cfg.stream_volume = 0.8;
-                                self.persist_config();
-                            }
-                            self.unmute_all_streams();
-                        } else {
-                            for s in &mut self.watches {
-                                s.muted = true;
-                            }
-                            self.sync_watch_volumes();
-                        }
-                    }
-                    let mut vol = self.cfg.stream_volume * 100.0;
-                    let slider_resp = track_dock_control(
-                        b.allocate_ui_with_layout(
-                            vec2(slider_w, 28.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| neon_slider(ui, &mut vol, 0.0..=100.0, acc(), true),
-                        )
-                        .inner,
-                        &mut dock_ids,
-                        &mut dock_focused,
-                    );
-                    if slider_resp.changed() {
-                        self.cfg.stream_volume = vol / 100.0;
-                        self.sync_watch_volumes();
-                    }
-                    if slider_resp.drag_stopped() {
-                        self.persist_config();
-                    }
-                    let _ = slider_resp.on_hover_text("Volume da transmissão");
-                    b.label(muted(format!("{focus_pct}%"), 11.0).color(acc()));
-                    if track_dock_control(
-                        ghost(b, "SOM E QUALIDADE", 34.0),
-                        &mut dock_ids,
-                        &mut dock_focused,
-                    )
-                    .on_hover_text("Abrir som e qualidade")
-                    .clicked()
-                    {
-                        sound_quality_open = !sound_quality_open;
-                    }
-                } else if focus_webcam {
-                    b.label(
-                        muted(format!("ÁUDIO · {focus_label} · {focus_pct}%"), 11.5).color(tx()),
-                    );
-                    if track_dock_control(
-                        ghost(b, "SOM & QUALIDADE", 34.0),
-                        &mut dock_ids,
-                        &mut dock_focused,
-                    )
-                    .on_hover_text("Abrir som e qualidade")
-                    .clicked()
-                    {
-                        sound_quality_open = !sound_quality_open;
-                    }
-                    let tip = if room_full {
-                        "Sala cheia: 4 pessoas já estão transmitindo"
-                    } else {
-                        "Abrir a escolha de tela para transmitir também"
-                    };
-                    let btn = track_dock_control(
-                        b.add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 34.0))
-                            .inner,
-                        &mut dock_ids,
-                        &mut dock_focused,
-                    )
-                    .on_hover_text(tip);
-                    if btn.clicked() && !room_full {
-                        transmit_also = true;
-                    }
-                    if room_full {
-                        b.label(muted("SALA CHEIA", 10.0).color(warn()));
-                    }
-                } else {
-                    let mut vol = self.cfg.stream_volume * 100.0;
-                    let slider_resp = track_dock_control(
-                        b.allocate_ui_with_layout(
-                            vec2(slider_w, 28.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| neon_slider(ui, &mut vol, 0.0..=100.0, acc(), true),
-                        )
-                        .inner,
-                        &mut dock_ids,
-                        &mut dock_focused,
-                    );
-                    if slider_resp.changed() {
-                        self.cfg.stream_volume = vol / 100.0;
-                        self.sync_watch_volumes();
-                    }
-                    if slider_resp.drag_stopped() {
-                        self.persist_config();
-                    }
-                    let _ = slider_resp.on_hover_text("Volume geral das telas");
-                    b.label(muted(format!("{focus_pct}%"), 11.0).color(acc()));
-                    if track_dock_control(
-                        ghost(b, "SOM & QUALIDADE", 34.0),
-                        &mut dock_ids,
-                        &mut dock_focused,
-                    )
-                    .on_hover_text("Abrir som e qualidade")
-                    .clicked()
-                    {
-                        sound_quality_open = !sound_quality_open;
-                    }
-                    let tip = if room_full {
-                        "Sala cheia: 4 pessoas já estão transmitindo"
-                    } else {
-                        "Abrir a escolha de tela para transmitir também"
-                    };
-                    let btn = track_dock_control(
-                        b.add_enabled_ui(!room_full, |ui| ghost(ui, "TRANSMITIR TAMBÉM", 34.0))
-                            .inner,
-                        &mut dock_ids,
-                        &mut dock_focused,
-                    )
-                    .on_hover_text(tip);
-                    if btn.clicked() && !room_full {
-                        transmit_also = true;
-                    }
-                    if room_full {
-                        b.label(muted("SALA CHEIA", 10.0).color(warn()));
-                    }
+                Some(DockKey::Leave) if count == 1 => leave_one = true,
+                Some(DockKey::Leave) => leave_all = true,
+                Some(DockKey::AddScreen) => self.open_add_watch(),
+                Some(DockKey::MiniWindow) => {
+                    let turn_on = !self.pip;
+                    self.set_pip(ui.ctx(), turn_on);
                 }
-            };
-            if compact {
-                let row_h = 34.0;
-                let row_gap = 8.0;
-                let transport_rect =
-                    Rect::from_min_size(dock_inner.min, vec2(dock_inner.width(), row_h));
-                let actions_rect = Rect::from_min_size(
-                    pos2(dock_inner.left(), dock_inner.top() + row_h + row_gap),
-                    vec2(dock_inner.width(), row_h),
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(transport_rect), |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt("watch-dock-transport-row")
-                        .auto_shrink(false)
-                        .show(ui, |ui| {
-                            ui.horizontal(|b| {
-                                b.spacing_mut().item_spacing.x = 6.0;
-                                render_dock(b, true);
-                            });
-                        });
-                });
-                ui.scope_builder(egui::UiBuilder::new().max_rect(actions_rect), |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt("watch-dock-actions-row")
-                        .auto_shrink(false)
-                        .show(ui, |ui| {
-                            ui.horizontal(|b| {
-                                b.spacing_mut().item_spacing.x = 6.0;
-                                render_dock(b, false);
-                            });
-                        });
-                });
-            } else {
-                let mut b = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(dock_inner)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                b.spacing_mut().item_spacing.x = 8.0;
-                render_dock(&mut b, true);
-                render_dock(&mut b, false);
+                Some(DockKey::Stats) => self.show_stats = !self.show_stats,
+                None => {}
             }
-        }
-
-        if show_ui {
             ui.ctx().data_mut(|d| {
                 d.insert_temp(dock_ids_id, dock_ids);
                 d.insert_temp(dock_focus_id, dock_focused);
             });
         }
+        // Where cards over the picture may go: never on the dock.
+        let overlay_area = match room {
+            Some((_, body, _)) => body,
+            None => full.with_max_y(full.bottom() - dock_bottom_offset()),
+        };
         if sound_quality_open {
             let mut close = false;
-            self.sound_quality_panel(ui, full, &mut actions, &mut close);
+            if room.is_some() {
+                let id = ui.scope_id().with("sq-scrim");
+                close = ui.interact(overlay_area, id, Sense::click()).clicked();
+                ui.painter()
+                    .rect_filled(overlay_area, 0.0, Color32::from_black_alpha(150));
+            }
+            self.sound_quality_panel(ui, overlay_area, &mut actions, &mut close);
             if close {
                 sound_quality_open = false;
             }
@@ -4182,7 +4013,15 @@ impl App {
             && !self.decode_budget.manual_override_active()
             && !modo_leve_dismissed
             && confirmed_screen_reduction
-            && modo_leve_card(ui, full, &mut actions)
+            && modo_leve_card(
+                ui,
+                if sound_quality_open {
+                    overlay_area.with_max_x(drawer_left(overlay_area))
+                } else {
+                    overlay_area
+                },
+                &mut actions,
+            )
         {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(modo_leve_dismissed_id, true));
@@ -4367,8 +4206,12 @@ impl App {
         let frame_slot = s.watch.track(kind).frame.clone();
         let any_muted = self.watches.iter().any(|w| w.muted);
 
-        let framed = matches!(mode, CellMode::Grid | CellMode::Strip | CellMode::Pip);
-        let rounding = if framed { 6 } else { 0 };
+        let framed = matches!(
+            mode,
+            CellMode::Grid | CellMode::Strip | CellMode::Rail | CellMode::Pip
+        );
+        let thumb = matches!(mode, CellMode::Strip | CellMode::Rail | CellMode::Pip);
+        let rounding = if framed { 2 } else { 0 };
         ui.painter().rect_filled(
             rect,
             rounding,
@@ -4396,8 +4239,7 @@ impl App {
         // State overlays (connecting, ended, waiting for first frame, GL error).
         match &phase {
             Phase::Connecting(msg) => {
-                let compact =
-                    matches!(mode, CellMode::Strip | CellMode::Pip) || rect.height() < 160.0;
+                let compact = thumb || rect.height() < 160.0;
                 if keeps_last_frame(&phase, st.w)
                     && !compact
                     && rect.width() >= 420.0
@@ -4405,65 +4247,7 @@ impl App {
                 {
                     // Transient loss after a delivered frame: keep the last
                     // picture visible and float the reconnect state beside it.
-                    let has_retry = connecting_notice.as_ref().is_some_and(|n| n.can_retry);
-                    let card_w = 300.0f32.min(rect.width() - 32.0);
-                    let card_h = if has_retry { 214.0 } else { 166.0 };
-                    let card = Rect::from_min_size(
-                        pos2(
-                            rect.left() + 24.0,
-                            (rect.bottom() - card_h - 84.0).max(rect.top() + 24.0),
-                        ),
-                        vec2(card_w, card_h),
-                    );
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(card)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                        |ui| {
-                            let _ = hud_card(
-                                ui,
-                                glass_hud_fill(),
-                                Stroke::new(1.0, info().gamma_multiply(0.7)),
-                                CHAMFER_MD,
-                                Margin::symmetric(16, 14),
-                                info(),
-                                |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 6.0;
-                                    ui.label(dt("ESTADO: RECONECTANDO", 15.0).color(info()));
-                                    ui.label(muted("tentando de novo sozinho", 11.0));
-                                    ui.add(
-                                        egui::Label::new(RichText::new(msg).size(12.5).color(tx()))
-                                            .wrap(),
-                                    );
-                                    if let Some(notice) = &connecting_notice {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&notice.full_summary)
-                                                    .size(11.0)
-                                                    .color(mut_()),
-                                            )
-                                            .wrap(),
-                                        );
-                                        if notice.can_retry {
-                                            let retry = ghost(ui, retry_action_label(false), 32.0)
-                                                .on_hover_text(RETRY_TOOLTIP);
-                                            retry.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::Role::Button,
-                                                    true,
-                                                    retry_action_accessible_label(),
-                                                )
-                                            });
-                                            if retry.clicked() {
-                                                actions.push(StreamAction::ManualRetry(i));
-                                            }
-                                        }
-                                    }
-                                },
-                            );
-                        },
-                    );
+                    reconnect_card(ui, rect, connecting_notice.as_ref(), i, actions);
                 } else if compact {
                     let has_notice = connecting_notice.is_some();
                     let can_retry = connecting_notice.as_ref().is_some_and(|n| n.can_retry);
@@ -4554,8 +4338,7 @@ impl App {
                 }
             }
             Phase::Ended { title, text } => {
-                let compact =
-                    matches!(mode, CellMode::Strip | CellMode::Pip) || rect.height() < 165.0;
+                let compact = thumb || rect.height() < 165.0;
                 let inner = rect.shrink(if compact { 8.0 } else { 18.0 });
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.vertical_centered(|ui| {
@@ -4616,11 +4399,7 @@ impl App {
                         rect.center(),
                         Align2::CENTER_CENTER,
                         "Esperando o primeiro quadro…",
-                        FontId::proportional(if matches!(mode, CellMode::Strip | CellMode::Pip) {
-                            11.5
-                        } else {
-                            14.0
-                        }),
+                        FontId::proportional(if thumb { 11.5 } else { 14.0 }),
                         mut_(),
                     );
                 }
@@ -4632,16 +4411,16 @@ impl App {
             CellMode::Single | CellMode::FocusMain => {
                 paint_edge_vignette(ui.painter(), rect);
                 if mode == CellMode::FocusMain {
-                    let bracket_color = if kind == TrackKind::Webcam {
-                        info()
-                    } else {
-                        acc()
-                    };
-                    paint_hud_brackets(ui.painter(), rect.shrink(2.0), 22.0, 2.0, bracket_color);
+                    ui.painter().rect_stroke(
+                        rect,
+                        0.0,
+                        Stroke::new(1.0, line()),
+                        egui::StrokeKind::Inside,
+                    );
                 }
                 let mut top = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(rect.shrink(14.0))
+                        .max_rect(rect.shrink(16.0))
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
                 let live_or_recovered = phase == Phase::Live || keeps_last_frame(&phase, st.w);
@@ -4662,22 +4441,13 @@ impl App {
                                     );
                                 }
                                 (CellMode::FocusMain, TrackKind::Webcam) => {
-                                    let _ = glass_pill(
-                                        ui,
-                                        &format!("CAM · {}", base_label.to_uppercase()),
-                                        tx(),
-                                        Some(info()),
-                                        info().gamma_multiply(0.6),
-                                    );
+                                    hud_tag(ui, "CAM", ink(), None, info(), info());
+                                    glass_pill(ui, &base_label.to_uppercase(), tx(), None, line());
                                 }
                                 (CellMode::FocusMain, TrackKind::Screen) => {
-                                    let _ = glass_pill(
-                                        ui,
-                                        &format!("AO VIVO · {}", base_label.to_uppercase()),
-                                        tx(),
-                                        Some(live()),
-                                        live_line(),
-                                    );
+                                    let white = Color32::WHITE;
+                                    hud_tag(ui, "AO VIVO", white, Some(white), live(), live());
+                                    glass_pill(ui, &base_label.to_uppercase(), tx(), None, line());
                                 }
                                 _ => {}
                             }
@@ -4703,17 +4473,14 @@ impl App {
                                     } else {
                                         let rtt = st
                                             .rtt_ms
-                                            .map(|r| format!("{r} ms"))
-                                            .unwrap_or_else(|| "— ms".to_string());
+                                            .map(|r| format!("{r} MS"))
+                                            .unwrap_or_else(|| "— MS".to_string());
                                         let level =
                                             signal_level(phase == Phase::Live, st.rtt_ms, None);
-                                        let _ = signal_bars(ui, level);
-                                        let _ = glass_pill(
+                                        quality_pill(
                                             ui,
                                             &format!("{} · {rtt}", quality_res_label(&st)),
-                                            tx(),
-                                            None,
-                                            line(),
+                                            level,
                                         );
                                     }
                                 },
@@ -4950,59 +4717,44 @@ impl App {
                         });
                 }
             }
-            CellMode::Strip => {
-                // Compact name bar at bottom + hover mute/close buttons at top-right.
-                if kind == TrackKind::Screen && count >= 2 {
-                    let btn_rect = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(64.0, 22.0));
-                    let clicked = ui
-                        .scope_builder(
-                            egui::UiBuilder::new()
-                                .max_rect(btn_rect)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                ghost(ui, "FOCAR", 22.0).clicked()
-                            },
-                        )
-                        .inner;
-                    if clicked {
-                        actions.push(StreamAction::FocusTrack(i, kind));
-                    }
-                }
-                if kind == TrackKind::Webcam && webcam_strip_chrome_visible(show_ui, hovered) {
-                    strip_cam_tag(ui, rect);
-                }
-                let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 22.0), rect.max);
-                ui.painter().rect_filled(
-                    bar,
-                    CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: 6,
-                        se: 6,
-                    },
-                    Color32::from_rgba_unmultiplied(8, 10, 12, 185),
-                );
+            CellMode::Strip | CellMode::Rail => {
+                // Name and quality + hover mute/close buttons.
+                let label = self.stream_label(&s.link, i).to_uppercase();
                 let text = match &phase {
                     Phase::Live => {
                         if is_muted {
-                            format!("{label} · mudo")
+                            format!("{label} · MUDO")
                         } else {
                             label.clone()
                         }
                     }
-                    Phase::Ended { .. } => format!("{label} · encerrada"),
-                    Phase::Connecting(_) => format!("{label} · conectando…"),
+                    Phase::Ended { .. } => format!("{label} · ENCERRADA"),
+                    Phase::Connecting(_) => format!("{label} · CONECTANDO…"),
                 };
                 let text = if track_paused && phase == Phase::Live {
-                    format!("{text} · pausada")
+                    format!("{text} · PAUSADA")
                 } else {
                     text
                 };
+                let rail = mode == CellMode::Rail;
+                let bar = if rail {
+                    Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(rect.width() - 16.0, 24.0))
+                } else {
+                    Rect::from_min_max(pos2(rect.left(), rect.bottom() - 26.0), rect.max)
+                };
+                let chip = |r: Rect| {
+                    let fill = glass_drawer_fill();
+                    let stroke = Stroke::new(1.0, line());
+                    ui.painter()
+                        .rect(r, CORNER_RADIUS, fill, stroke, egui::StrokeKind::Inside);
+                };
+                if !rail {
+                    ui.painter().rect_filled(bar, 0.0, glass_hud_fill());
+                }
                 let qual_galley = (kind == TrackKind::Screen && st.w > 0).then(|| {
                     ui.painter().layout_no_wrap(
                         quality_res_label(&st),
-                        FontId::new(10.0, mono()),
+                        FontId::new(10.5, mono()),
                         info(),
                     )
                 });
@@ -5012,22 +4764,28 @@ impl App {
                     .unwrap_or(0.0);
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     text,
-                    FontId::proportional(11.5),
+                    FontId::new(11.0, mono()),
                     if is_muted { mut_() } else { tx() },
                 );
                 job.wrap = egui::text::TextWrapping::truncate_at_width(
-                    (bar.width() - 14.0 - qual_w).max(20.0),
+                    (bar.width() - 24.0 - qual_w).max(20.0),
                 );
                 let g = ui.painter().layout_job(job);
+                if rail {
+                    chip(bar.with_max_x(bar.left() + g.size().x + 16.0));
+                }
                 ui.painter().galley(
-                    pos2(bar.left() + 7.0, bar.center().y - g.size().y * 0.5),
+                    pos2(bar.left() + 8.0, bar.center().y - g.size().y * 0.5),
                     g,
                     tx(),
                 );
                 if let Some(gq) = qual_galley {
+                    if rail {
+                        chip(bar.with_min_x(bar.right() - gq.size().x - 16.0));
+                    }
                     ui.painter().galley(
                         pos2(
-                            bar.right() - gq.size().x - 6.0,
+                            bar.right() - gq.size().x - 8.0,
                             bar.center().y - gq.size().y * 0.5,
                         ),
                         gq,
@@ -5036,7 +4794,14 @@ impl App {
                 }
                 if hovered || is_muted {
                     let top_r = Rect::from_min_size(
-                        pos2(rect.right() - 56.0, rect.top() + 4.0),
+                        pos2(
+                            rect.right() - 60.0,
+                            if rail {
+                                rect.bottom() - 30.0
+                            } else {
+                                rect.top() + 6.0
+                            },
+                        ),
                         vec2(52.0, 22.0),
                     );
                     let mut tr = ui.new_child(
@@ -5078,49 +4843,32 @@ impl App {
             }
             CellMode::Pip => {
                 let base = self.stream_label(&s.link, i).to_uppercase();
-                let tag = if kind == TrackKind::Webcam {
+                let webcam = kind == TrackKind::Webcam;
+                let tag = if webcam {
                     format!("CAM · {base}")
                 } else {
                     format!("TELA · {base}")
                 };
                 let g = ui
                     .painter()
-                    .layout_no_wrap(tag, FontId::new(10.0, mono()), tx());
-                let tag_rect =
-                    Rect::from_min_size(rect.min + vec2(8.0, 8.0), g.size() + vec2(12.0, 6.0));
-                let border = if kind == TrackKind::Webcam {
-                    info().gamma_multiply(0.7)
+                    .layout_no_wrap(tag, FontId::new(10.5, mono()), tx());
+                let size = g.size() + vec2(16.0, 9.0);
+                let top = if webcam {
+                    rect.bottom() - 8.0 - size.y
                 } else {
-                    line()
+                    rect.top() + 8.0
                 };
-                chamfer_panel(
-                    ui.painter(),
-                    tag_rect,
-                    CHAMFER_SM,
-                    glass_hud_fill(),
-                    Stroke::new(1.0, border),
-                    false,
-                    None,
-                );
-                ui.painter().galley(tag_rect.min + vec2(6.0, 3.0), g, tx());
+                let tag_rect = Rect::from_min_size(pos2(rect.left() + 8.0, top), size);
+                ui.painter()
+                    .rect_filled(tag_rect, CORNER_RADIUS, glass_drawer_fill());
+                ui.painter().galley(tag_rect.min + vec2(8.0, 4.5), g, tx());
             }
         }
 
         // Crisp chamfered cell border painted on top.
         if framed {
-            let stroke = if hovered {
+            let stroke = if hovered || mode == CellMode::Pip {
                 Stroke::new(1.5, acc())
-            } else if mode == CellMode::Pip {
-                Stroke::new(
-                    1.5,
-                    if kind == TrackKind::Webcam {
-                        info()
-                    } else {
-                        acc()
-                    },
-                )
-            } else if kind == TrackKind::Webcam {
-                Stroke::new(1.0, info().gamma_multiply(0.8))
             } else if mode == CellMode::Grid && i == self.focus && show_ui {
                 Stroke::new(1.0, acc().gamma_multiply(0.55))
             } else {
@@ -5145,10 +4893,7 @@ impl App {
             if count >= 2 {
                 match mode {
                     CellMode::Grid => {
-                        if ui
-                            .button(gl("\u{E740}  Focar esta tela").into_owned())
-                            .clicked()
-                        {
+                        if ui.button("\u{E740}  Focar esta tela".to_string()).clicked() {
                             actions.push(StreamAction::FocusTrack(i, kind));
                             actions.push(StreamAction::ToggleFocusLayout(i, kind));
                             ui.close();
@@ -5156,23 +4901,20 @@ impl App {
                     }
                     CellMode::FocusMain => {
                         if ui
-                            .button(gl("\u{E80A}  Voltar para grade").into_owned())
+                            .button("\u{E80A}  Voltar para grade".to_string())
                             .clicked()
                         {
                             actions.push(StreamAction::SetGrid);
                             ui.close();
                         }
                     }
-                    CellMode::Strip => {
-                        if ui
-                            .button(gl("\u{E740}  Focar esta tela").into_owned())
-                            .clicked()
-                        {
+                    CellMode::Strip | CellMode::Rail => {
+                        if ui.button("\u{E740}  Focar esta tela".to_string()).clicked() {
                             actions.push(StreamAction::FocusTrack(i, kind));
                             ui.close();
                         }
                         if ui
-                            .button(gl("\u{E80A}  Voltar para grade").into_owned())
+                            .button("\u{E80A}  Voltar para grade".to_string())
                             .clicked()
                         {
                             actions.push(StreamAction::SetGrid);
@@ -5230,7 +4972,7 @@ impl App {
             });
             if count >= 2 {
                 if ui
-                    .button(gl("\u{E767}  Ouvir só esta tela").into_owned())
+                    .button("\u{E767}  Ouvir só esta tela".to_string())
                     .clicked()
                 {
                     actions.push(StreamAction::Solo(i));
@@ -5243,9 +4985,7 @@ impl App {
             }
             ui.separator();
             if matches!(phase, Phase::Ended { .. })
-                && ui
-                    .button(gl("\u{E72C}  Tentar de novo").into_owned())
-                    .clicked()
+                && ui.button("\u{E72C}  Tentar de novo".to_string()).clicked()
             {
                 actions.push(StreamAction::Reconnect(i));
                 ui.close();
@@ -5290,7 +5030,7 @@ impl App {
                     }
                 }
             }
-            CellMode::Strip | CellMode::Pip => {
+            CellMode::Strip | CellMode::Rail | CellMode::Pip => {
                 if resp.clicked() {
                     actions.push(StreamAction::FocusTrack(i, kind));
                 }
@@ -5375,7 +5115,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{App, Intencao, Stream, Tela};
     use super::{
         BudgetFocusPublish, CellMode, OVERLAY_IDLE, SenderFocusAsk, StepState, StreamAction,
@@ -5384,9 +5124,9 @@ mod tests {
         connection_checklist, error_code_text, failure_can_retry, focus_layout_plan,
         format_last_live, grid_cell_rect, keeps_last_frame, overlay_visible,
         retry_action_accessible_label, retry_action_label, sender_focus_plan, waiting_status_line,
-        webcam_only_focus_correction, webcam_only_mutes_others, webcam_strip_chrome_visible,
-        webcam_strip_plan,
+        webcam_only_focus_correction, webcam_only_mutes_others, webcam_strip_plan,
     };
+    use crate::app::theme::{I_BROADCAST, I_FULL, I_LOGOUT, I_SETTINGS, I_TUNE};
     use crate::conexao::{
         Diagnostic, FailureKind, IceCode, ScheduledRetry, State as ConnectionState,
     };
@@ -5957,19 +5697,6 @@ mod tests {
     }
 
     #[test]
-    fn webcam_strip_chrome_respects_three_second_overlay_idle() {
-        let shown = overlay_visible(Duration::from_millis(2999));
-        let hidden = overlay_visible(Duration::from_secs(3));
-        assert!(webcam_strip_chrome_visible(shown, false));
-        assert!(
-            !webcam_strip_chrome_visible(hidden, false),
-            "CAM chrome must hide with the 3 s overlay"
-        );
-        assert!(webcam_strip_chrome_visible(hidden, true));
-        assert!(!webcam_strip_chrome_visible(false, false));
-    }
-
-    #[test]
     fn connection_checklist_uses_real_signaling_dtls_and_frame_stages() {
         let initial = connection_checklist(ConnectionProgress::default());
         assert_eq!(
@@ -6103,7 +5830,7 @@ mod tests {
             "Pode deixar aberto",
             "VERIFICANDO SALA AUTOMATICAMENTE",
             "ÚLTIMA VEZ AO VIVO: — · P2P DIRETO",
-            concat!("STANDBY P2P · v", env!("CARGO_PKG_VERSION")),
+            concat!("STANDBY P2P · V", env!("CARGO_PKG_VERSION")),
             "SAIR",
         ] {
             assert!(joined.contains(needle), "faltou {needle:?} em:\n{joined}");
@@ -6441,7 +6168,7 @@ mod tests {
         );
     }
 
-    fn inert_stream(app: &mut App, link: &str, phase: Phase) -> Stream {
+    pub(in crate::app) fn inert_stream(app: &mut App, link: &str, phase: Phase) -> Stream {
         let watch = Watch::test_watch("w-teste:", app.decode_budget.clone());
         *watch.phase.lock().unwrap() = phase;
         Stream {
@@ -6543,6 +6270,11 @@ mod tests {
         exact.or(partial)
     }
 
+    // Icon-only dock buttons.
+    const ADD_SCREEN: &str = "\u{E710}";
+    const MINI_WINDOW: &str = "\u{E8A7}";
+    const STATS: &str = "\u{E9D9}";
+
     fn rect_inside(inner: Rect, outer: Rect) -> bool {
         inner.min.x >= outer.min.x - 0.01
             && inner.max.x <= outer.max.x + 0.01
@@ -6550,7 +6282,7 @@ mod tests {
             && inner.max.y <= outer.max.y + 0.01
     }
 
-    fn click_text(
+    pub(in crate::app) fn click_text(
         ctx: &eframe::egui::Context,
         draw: impl FnMut(&mut eframe::egui::Ui),
         needle: &str,
@@ -6806,9 +6538,8 @@ mod tests {
         let ctx = eframe::egui::Context::default();
         crate::app::theme::fonts(&ctx);
         crate::app::theme::style(&ctx);
-        // Linux maps Segoe PUA icons through `gl()`/`icon_glyph()`; click the glyph actually rendered.
-        let volume_glyph = crate::app::theme::gl("\u{E767}").into_owned();
-        let muted_glyph = crate::app::theme::gl("\u{E74F}").into_owned();
+        let volume_glyph = "\u{E767}".to_string();
+        let muted_glyph = "\u{E74F}".to_string();
         let vol = |app: &App| {
             f32::from_bits(
                 app.watches[0]
@@ -7098,7 +6829,7 @@ mod tests {
         ));
     }
 
-    fn seed_stats(
+    pub(in crate::app) fn seed_stats(
         watch: &Watch,
         kind: TrackKind,
         w: u32,
@@ -7121,14 +6852,14 @@ mod tests {
         }
     }
 
-    fn fresh_ctx() -> eframe::egui::Context {
+    pub(in crate::app) fn fresh_ctx() -> eframe::egui::Context {
         let ctx = eframe::egui::Context::default();
         crate::app::theme::fonts(&ctx);
         crate::app::theme::style(&ctx);
         ctx
     }
 
-    fn live_room(app: &mut App, n: usize, webcam: bool) {
+    pub(in crate::app) fn live_room(app: &mut App, n: usize, webcam: bool) {
         app.cfg.brokers.clear();
         app.nav = Intencao::Assistir;
         let before = app.watches.len();
@@ -7164,7 +6895,8 @@ mod tests {
         app.watch_layout = super::WatchLayout::Focus;
         app.sync_sender_focus();
         let ctx = fresh_ctx();
-        let out = run_ui(&ctx, vec![], |ui| {
+        // Tall enough for the whole rail: three screens and the webcams.
+        let out = run_ui_sized(&ctx, vec2(1440.0, 1024.0), vec![], |ui| {
             app.last_move = Instant::now();
             app.watch_assistindo(ui);
         });
@@ -7179,9 +6911,9 @@ mod tests {
             joined.contains("CLIQUE NUMA MINIATURA PARA TROCAR O FOCO"),
             "{joined}"
         );
-        assert!(joined.contains("TRANSMITIR TAMBÉM"), "{joined}");
+        assert!(joined.contains("SALA CHEIA"), "{joined}");
         assert!(joined.contains("1080P60"), "{joined}");
-        assert!(joined.contains("42 ms"), "{joined}");
+        assert!(joined.contains("42 MS"), "{joined}");
         assert!(
             joined.contains("720P30"),
             "miniatura com qualidade real: {joined}"
@@ -7257,7 +6989,7 @@ mod tests {
                 app.last_move = Instant::now();
                 app.watch_assistindo(ui);
             },
-            "TRANSMITIR TAMBÉM",
+            "SALA CHEIA",
         );
         assert_eq!(app.nav, Intencao::Assistir);
         assert_eq!(app.tela(), Tela::Assistindo);
@@ -7364,14 +7096,15 @@ mod tests {
             app.watch_assistindo(ui);
         });
         let joined = rendered_texts(&out).join("\n");
-        assert!(joined.contains("CAM · TELA 1"), "{joined}");
+        assert!(joined.contains("CAM\nTELA 1"), "{joined}");
         assert!(joined.contains("TROCANDO QUALIDADE…"), "{joined}");
         assert!(joined.contains("1080P30 · CAMADA ALTA"), "{joined}");
         assert!(joined.contains("TELA · TELA 1"), "PiP da tela: {joined}");
         assert!(joined.contains("VOLTAR PARA A TELA"), "{joined}");
-        assert!(joined.contains("TRANSMISSÕES · 2 ATIVAS"), "{joined}");
-        assert!(joined.contains("WEBCAMS · 360P30"), "{joined}");
-        assert!(joined.contains("ÁUDIO · TELA 1 · 100%"), "{joined}");
+        assert!(joined.contains("TRANSMISSÕES\n1 ATIVA"), "{joined}");
+        assert!(joined.contains("WEBCAMS\n360P30"), "{joined}");
+        assert!(joined.contains("ÁUDIO · TELA 1"), "{joined}");
+        assert!(joined.contains("100%"), "{joined}");
         assert!(joined.contains("TELA CHEIA"), "{joined}");
         assert!(joined.contains("SAIR"), "{joined}");
 
@@ -7512,7 +7245,7 @@ mod tests {
                 app.last_move = Instant::now();
                 app.watch_assistindo(ui);
             },
-            "×",
+            "\u{E711}",
         );
         let out = run_ui(&ctx, vec![], |ui| {
             app.last_move = Instant::now();
@@ -7567,7 +7300,7 @@ mod tests {
         assert!((gain(&app, 1) - 0.3).abs() < 1e-6);
     }
 
-    fn hot_room_costs(owner: &str) -> Vec<crate::stats::TrackCost> {
+    pub(in crate::app) fn hot_room_costs(owner: &str) -> Vec<crate::stats::TrackCost> {
         vec![
             crate::stats::TrackCost {
                 key: format!("{owner}tela"),
@@ -8274,11 +8007,11 @@ mod tests {
         let joined = rendered_texts(&out).join("\n");
         for needle in [
             "AO VIVO ·",
-            "1080P60 · 42 ms",
+            "1080P60 · 42 MS",
             "SOM E QUALIDADE",
             "TELA CHEIA",
             "SAIR",
-            "some em 3 s",
+            "SOME EM 3 S",
             "80%",
         ] {
             assert!(
@@ -8313,7 +8046,7 @@ mod tests {
             "dock oculto após 3 s: {hidden}"
         );
         assert!(
-            !hidden.contains("some em 3 s"),
+            !hidden.contains("SOME EM 3 S"),
             "indicador some junto: {hidden}"
         );
 
@@ -8329,7 +8062,7 @@ mod tests {
             shown.contains("SOM E QUALIDADE"),
             "interação reexibe o dock: {shown}"
         );
-        assert!(shown.contains("some em 3 s"), "{shown}");
+        assert!(shown.contains("SOME EM 3 S"), "{shown}");
     }
 
     #[test]
@@ -8376,7 +8109,7 @@ mod tests {
         assert!(joined.contains("VOLTAR PARA 1080P60"), "{joined}");
         assert!(joined.contains("OK"), "{joined}");
         assert!(
-            joined.contains("SOM & QUALIDADE"),
+            joined.contains("SOM E QUALIDADE"),
             "o vídeo/dock seguem ativos: {joined}"
         );
         let toast = find_text_rect(&out, "MODO LEVE ATIVADO").expect("toast");
@@ -8452,21 +8185,22 @@ mod tests {
             "INSTSCREEN",
             "SALA: VÁRIAS TRANSMISSÕES",
             "ONLINE",
-            "CONFIGURAÇÕES",
-            "OUTRAS TELAS (2)",
+            I_SETTINGS,
+            "TELA 02",
+            "TELA 03",
             "FOCAR",
-            "WEBCAMS · 360P30",
+            "WEBCAMS\n360P30",
             "CLIQUE NUMA MINIATURA PARA TROCAR O FOCO",
-            "AO VIVO · TELA 1",
-            "1080P60 · 42 ms",
+            "AO VIVO\nTELA 1",
+            "1080P60 · 42 MS",
             "CAM · TELA 1",
-            "SOM & QUALIDADE",
+            "SOM E QUALIDADE",
             "TRANSMITIR TAMBÉM",
             "TELA CHEIA",
             "SAIR",
-            "MAIS UMA TELA",
-            "MINI JANELA",
-            "ESTATÍSTICAS",
+            ADD_SCREEN,
+            MINI_WINDOW,
+            STATS,
         ] {
             assert!(
                 joined.contains(needle),
@@ -8479,7 +8213,7 @@ mod tests {
         assert_eq!(app.watch_layout, super::WatchLayout::Focus);
         let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
         let joined = rendered_texts(&out).join("\n");
-        assert!(joined.contains("AO VIVO · TELA 2"), "{joined}");
+        assert!(joined.contains("AO VIVO\nTELA 2"), "{joined}");
         assert!(
             joined.contains("CAM · TELA 2"),
             "PiP da webcam do foco: {joined}"
@@ -8544,18 +8278,18 @@ mod tests {
             app.last_move = Instant::now();
             app.watch_assistindo(ui);
         };
-        click_text(&ctx, |ui| draw(&mut app, ui), "SOM & QUALIDADE");
+        click_text(&ctx, |ui| draw(&mut app, ui), "SOM E QUALIDADE");
         let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
         let joined = rendered_texts(&out).join("\n");
         for needle in [
             "SOM E QUALIDADE",
-            "VOLUME POR STREAMER · 3 CANAIS",
+            "VOLUME POR STREAMER\n3 CANAIS",
             "EM FOCO · TOCANDO",
             "TELA 1",
             "100%",
             "60%",
             "0% · MUDO",
-            "QUALIDADE ADAPTATIVA",
+            "QUALIDADE",
             "TELA EM FOCO",
             "1080P60 · CAMADA ALTA",
             "MINIATURAS",
@@ -8573,12 +8307,18 @@ mod tests {
             !joined.contains("PC NO LIMITE"),
             "sem pressão não mostra aviso: {joined}"
         );
-        let title = find_text_rect(&out, "SOM E QUALIDADE").expect("título do drawer");
+        let title = *text_rects(&out, "SOM E QUALIDADE")
+            .last()
+            .expect("título do drawer");
         assert!(title.left() > 640.0, "drawer lateral direito: {title:?}");
 
         // Toggle de mudo independente por streamer (2º canal).
-        let volume_glyph = crate::app::theme::gl("\u{E767}").into_owned();
-        let muted_glyph = crate::app::theme::gl("\u{E74F}").into_owned();
+        let full_w: f32 = 1280.0;
+        let drawer_w = (full_w * 0.31).clamp(super::SQ_DRAWER_MIN_W, super::SQ_DRAWER_MAX_W);
+        let drawer_left = full_w - drawer_w - super::SQ_DRAWER_MARGIN;
+        let in_drawer = |r: &Rect| r.left() > drawer_left && r.left() < drawer_left + 80.0;
+        let volume_glyph = "\u{E767}".to_string();
+        let muted_glyph = "\u{E74F}".to_string();
         let gain = |app: &App, i: usize| {
             f32::from_bits(
                 app.watches[i]
@@ -8590,7 +8330,7 @@ mod tests {
         let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
         let vol_rects: Vec<_> = text_rects(&out, &volume_glyph)
             .into_iter()
-            .filter(|r| r.left() > 860.0 && r.left() < 1020.0)
+            .filter(in_drawer)
             .collect();
         assert!(vol_rects.len() >= 2, "glyphs de volume no drawer");
         click_pos(&ctx, |ui| draw(&mut app, ui), vol_rects[1].center());
@@ -8600,7 +8340,7 @@ mod tests {
         let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
         let muted_rects: Vec<_> = text_rects(&out, &muted_glyph)
             .into_iter()
-            .filter(|r| r.left() > 860.0 && r.left() < 1020.0)
+            .filter(in_drawer)
             .collect();
         assert!(muted_rects.len() >= 2, "glyphs de mudo no drawer");
         click_pos(&ctx, |ui| draw(&mut app, ui), muted_rects[0].center());
@@ -8613,11 +8353,8 @@ mod tests {
         let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
         let glyph_rect = text_rects(&out, &volume_glyph)
             .into_iter()
-            .find(|r| r.left() > 860.0 && r.left() < 1020.0)
+            .find(in_drawer)
             .expect("glyph do canal 1 no drawer");
-        let full_w: f32 = 1280.0;
-        let drawer_w = (full_w * 0.34).clamp(super::SQ_DRAWER_MIN_W, super::SQ_DRAWER_MAX_W);
-        let drawer_left = full_w - drawer_w - super::SQ_DRAWER_MARGIN;
         let card_left = drawer_left + super::SQ_DRAWER_PAD_X + super::SQ_STREAMER_PAD_X;
         let card_right =
             full_w - super::SQ_DRAWER_MARGIN - super::SQ_DRAWER_PAD_X - super::SQ_STREAMER_PAD_X;
@@ -8708,9 +8445,9 @@ mod tests {
         let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
         let joined = rendered_texts(&out).join("\n");
         for needle in [
-            "MAIS UMA TELA",
-            "MINI JANELA",
-            "ESTATÍSTICAS",
+            ADD_SCREEN,
+            MINI_WINDOW,
+            STATS,
             "SOM E QUALIDADE",
             "TELA CHEIA",
             "SAIR",
@@ -8718,12 +8455,12 @@ mod tests {
             assert!(joined.contains(needle), "faltou {needle:?}:\n{joined}");
         }
 
-        click_text(&ctx, |ui| draw(&mut app, ui), "MINI JANELA");
+        click_text(&ctx, |ui| draw(&mut app, ui), MINI_WINDOW);
         assert!(app.pip, "MINI JANELA liga o PiP");
-        click_text(&ctx, |ui| draw(&mut app, ui), "MINI JANELA");
+        click_text(&ctx, |ui| draw(&mut app, ui), MINI_WINDOW);
         assert!(!app.pip, "MINI JANELA desliga o PiP");
 
-        click_text(&ctx, |ui| draw(&mut app, ui), "ESTATÍSTICAS");
+        click_text(&ctx, |ui| draw(&mut app, ui), STATS);
         assert!(app.show_stats, "ESTATÍSTICAS liga o painel de métricas");
         let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
         let joined = rendered_texts(&out).join("\n");
@@ -8732,7 +8469,7 @@ mod tests {
             "estatísticas visíveis:\n{joined}"
         );
 
-        click_text(&ctx, |ui| draw(&mut app, ui), "MAIS UMA TELA");
+        click_text(&ctx, |ui| draw(&mut app, ui), ADD_SCREEN);
         assert!(app.adding, "MAIS UMA TELA abre o diálogo de adicionar");
         assert!(app.adding_focus);
     }
@@ -8750,24 +8487,14 @@ mod tests {
                 app.watch_assistindo(ui);
             };
             let out = run_ui_sized(&ctx, size, vec![], |ui| draw(&mut app, ui));
-            let som = if count == 1 {
-                "SOM E QUALIDADE"
-            } else {
-                "SOM & QUALIDADE"
-            };
-            let mut controls = vec![
-                "MAIS UMA TELA",
-                "MINI JANELA",
-                "ESTATÍSTICAS",
-                "TELA CHEIA",
-                "SAIR",
-                som,
-            ];
+            // Icons only at this width; names stay in the tooltip and accessibility tree.
+            let som = I_TUNE;
+            let mut controls = vec![ADD_SCREEN, MINI_WINDOW, STATS, I_FULL, I_LOGOUT, som];
             if count >= 2 {
-                controls.push("TRANSMITIR TAMBÉM");
+                controls.push(I_BROADCAST);
             }
             if count == 1 {
-                controls.push("some em 3 s");
+                controls.push("SOME EM 3 S");
             }
             for needle in controls {
                 let (rect, clip) = find_text_rect_and_clip(&out, needle).unwrap_or_else(|| {
@@ -8800,26 +8527,26 @@ mod tests {
                 app.cfg.stream_volume
             );
 
-            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "MINI JANELA");
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), MINI_WINDOW);
             assert!(app.pip, "MINI JANELA liga o PiP (count={count})");
-            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "MINI JANELA");
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), MINI_WINDOW);
             assert!(!app.pip, "MINI JANELA desliga o PiP (count={count})");
 
-            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "ESTATÍSTICAS");
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), STATS);
             assert!(app.show_stats, "ESTATÍSTICAS liga o painel (count={count})");
-            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "ESTATÍSTICAS");
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), STATS);
             assert!(
                 !app.show_stats,
                 "ESTATÍSTICAS desliga o painel (count={count})"
             );
 
-            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "MAIS UMA TELA");
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), ADD_SCREEN);
             assert!(app.adding, "MAIS UMA TELA abre o diálogo (count={count})");
             app.adding = false;
             app.adding_focus = false;
 
             if count >= 2 {
-                click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "TRANSMITIR TAMBÉM");
+                click_text_sized(&ctx, size, |ui| draw(&mut app, ui), I_BROADCAST);
                 assert_eq!(
                     app.nav,
                     Intencao::Escolher,
@@ -8828,12 +8555,12 @@ mod tests {
                 app.nav = Intencao::Assistir;
             }
 
-            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "TELA CHEIA");
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), I_FULL);
             assert!(
                 app.fullscreen,
                 "TELA CHEIA entra em tela cheia (count={count})"
             );
-            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "TELA CHEIA");
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "\u{E73F}");
             assert!(
                 !app.fullscreen,
                 "TELA CHEIA sai da tela cheia (count={count})"
@@ -8854,7 +8581,7 @@ mod tests {
                 "{som} fecha o drawer (count={count}): {joined}"
             );
 
-            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), "SAIR");
+            click_text_sized(&ctx, size, |ui| draw(&mut app, ui), I_LOGOUT);
             assert!(
                 app.watches.is_empty(),
                 "SAIR encerra a sessão (count={count})"
@@ -8868,8 +8595,11 @@ mod tests {
         let size = vec2(780.0, 560.0);
         let window = Rect::from_min_size(pos2(0.0, 0.0), size);
         let dock_rect = Rect::from_min_size(
-            pos2((size.x - 740.0) * 0.5, size.y - 100.0 - 16.0),
-            vec2(740.0, 100.0),
+            pos2(
+                (size.x - 740.0) * 0.5,
+                size.y - super::DOCK_H - super::DOCK_BOTTOM_MARGIN,
+            ),
+            vec2(740.0, super::DOCK_H),
         );
 
         let mut app = App::test_fixture();
@@ -8880,7 +8610,7 @@ mod tests {
             app.watch_assistindo(ui);
         };
         let out = run_ui_sized(&ctx, size, vec![], |ui| draw(&mut app, ui));
-        let dock_offset = super::dock_bottom_offset(window, 1);
+        let dock_offset = super::dock_bottom_offset();
         let pip = super::pip_rect_over(window, dock_offset);
         assert!(
             !pip.intersects(dock_rect),
@@ -8977,7 +8707,7 @@ mod tests {
         );
         let joined = rendered_texts(&out).join("\n");
         assert!(joined.contains("SALA: VÁRIAS TRANSMISSÕES"), "{joined}");
-        assert!(joined.contains("OUTRAS TELAS (1)"), "{joined}");
+        assert!(joined.contains("TELA 02"), "{joined}");
         assert!(
             joined.contains("CLIQUE NUMA MINIATURA PARA TROCAR O FOCO"),
             "{joined}"
@@ -9020,15 +8750,15 @@ mod tests {
         };
         let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
         let joined = rendered_texts(&out).join("\n");
-        assert!(joined.contains("ÁUDIO · TELA 1 · 100%"), "{joined}");
+        assert!(joined.contains("ÁUDIO · TELA 1"), "{joined}");
         for needle in [
-            "SOM & QUALIDADE",
+            "SOM E QUALIDADE",
             "TRANSMITIR TAMBÉM",
             "TELA CHEIA",
             "SAIR",
-            "MAIS UMA TELA",
-            "MINI JANELA",
-            "ESTATÍSTICAS",
+            ADD_SCREEN,
+            MINI_WINDOW,
+            STATS,
         ] {
             assert!(
                 joined.contains(needle),
@@ -9039,7 +8769,7 @@ mod tests {
         click_text(&ctx, |ui| draw(&mut app, ui), "TRANSMITIR TAMBÉM");
         assert_eq!(app.nav, Intencao::Escolher);
         app.nav = Intencao::Assistir;
-        click_text(&ctx, |ui| draw(&mut app, ui), "SOM & QUALIDADE");
+        click_text(&ctx, |ui| draw(&mut app, ui), "SOM E QUALIDADE");
         let out = run_ui(&ctx, vec![], |ui| draw(&mut app, ui));
         let joined = rendered_texts(&out).join("\n");
         assert!(
@@ -9146,7 +8876,7 @@ mod tests {
             app.last_move = Instant::now();
             app.watch_assistindo(ui);
         };
-        click_text(&ctx, |ui| draw(&mut app, ui), "CONFIGURAÇÕES");
+        click_text(&ctx, |ui| draw(&mut app, ui), I_SETTINGS);
         assert_eq!(app.nav, Intencao::Config);
         assert_eq!(app.tela(), Tela::Config);
         assert_eq!(
