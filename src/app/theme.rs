@@ -255,9 +255,8 @@ fn base_visuals() -> egui::Visuals {
     }
 }
 
-// Segoe Fluent Icons / MDL2 Assets code points (Windows icon font). On Linux, `gl()` / `rich()`
-// translate every Segoe PUA code point into crisp Nerd Font glyphs (installed on Omarchy) when
-// available, falling back to guaranteed BMP symbols covered by egui's bundled fonts.
+// Icon code points: the Segoe ones the UI already used, drawn with the embedded Material Symbols
+// subset (`assets/fonts/gerar.py`), the icon set of the Stitch design, on every system.
 pub(super) const I_BROADCAST: &str = "\u{E93E}";
 pub(super) const I_MONITOR: &str = "\u{E7F4}";
 pub(super) const I_WINDOW: &str = "\u{E737}";
@@ -265,145 +264,23 @@ pub(super) const I_WEBCAM: &str = "\u{E8B8}";
 pub(super) const I_LOCK: &str = "\u{E72E}";
 pub(super) const I_FULL: &str = "\u{E740}";
 pub(super) const I_WARN: &str = "\u{E7BA}";
+pub(super) const I_SETTINGS: &str = "\u{E713}";
+pub(super) const I_RADAR: &str = "\u{E001}";
+pub(super) const I_LINK_OFF: &str = "\u{E002}";
+pub(super) const I_LOGOUT: &str = "\u{E003}";
+pub(super) const I_TUNE: &str = "\u{E004}";
+pub(super) const I_SPEED: &str = "\u{E005}";
+pub(super) const I_HELP: &str = "\u{E006}";
+pub(super) const I_SHIELD: &str = "\u{E007}";
+pub(super) const I_TERMINAL: &str = "\u{E008}";
+pub(super) const I_BADGE: &str = "\u{E00B}";
+pub(super) const I_HQ: &str = "\u{E00C}";
+pub(super) const I_SWAP: &str = "\u{E00D}";
+pub(super) const I_WEBCAM_OFF: &str = "\u{E00E}";
 
-#[cfg(target_os = "linux")]
-static HAS_NERD_FONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Segoe icon text as drawable text: identity on Windows (the icon font is loaded there).
-#[cfg(windows)]
-pub(super) fn gl(s: &str) -> std::borrow::Cow<'_, str> {
-    std::borrow::Cow::Borrowed(s)
-}
-
-/// Linux: replaces the Segoe private-use code points used by the UI with glyphs that egui's
-/// bundled fonts do cover, so no icon renders as a missing-glyph box.
-#[cfg(target_os = "linux")]
-pub(super) fn gl(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.chars().any(is_icon_pua) {
-        std::borrow::Cow::Owned(s.chars().map(icon_glyph).collect())
-    } else {
-        std::borrow::Cow::Borrowed(s)
-    }
-}
-
-/// Is `c` in the private-use area where the Segoe icon code points live?
+/// Is `c` in the private-use area where the icon code points live?
 pub(super) fn is_icon_pua(c: char) -> bool {
     ('\u{E000}'..='\u{F8FF}').contains(&c)
-}
-
-/// One Segoe code point -> its Linux stand-in (identity on Windows).
-#[cfg(windows)]
-pub(super) fn icon_glyph(c: char) -> char {
-    c
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn icon_glyph(c: char) -> char {
-    if HAS_NERD_FONT.load(std::sync::atomic::Ordering::Relaxed) {
-        return match c {
-            '\u{E93E}' => '\u{F09E}', // broadcast waves (nf-fa-rss)
-            '\u{E8BD}' => '\u{F075}', // chat
-            '\u{E8C8}' => '\u{F0C5}', // copy
-            '\u{E8A7}' => '\u{F08E}', // open in new window
-            '\u{E890}' => '\u{F06E}', // view
-            '\u{E774}' => '\u{F0AC}', // globe
-            '\u{E737}' => '\u{F2D0}', // window
-            '\u{E71B}' => '\u{F0C1}', // link
-            '\u{E71A}' => '\u{F04D}', // stop
-            '\u{EB9F}' => '\u{F03E}', // picture
-            '\u{E9D9}' => '\u{F080}', // stats
-            '\u{E76E}' => '\u{F118}', // react
-            '\u{E73F}' => '\u{F066}', // leave full screen
-            '\u{E716}' => '\u{F0C0}', // people
-            '\u{E70F}' => '\u{F044}', // edit
-            '\u{ED1A}' => '\u{F070}', // hide
-            '\u{E945}' => '\u{F0E7}', // bolt
-            '\u{E8D6}' => '\u{F028}', // test voice
-            '\u{E8B8}' => '\u{F03D}', // webcam
-            '\u{E8A5}' => '\u{F15B}', // document
-            '\u{E898}' => '\u{F062}', // up
-            '\u{E896}' => '\u{F019}', // download
-            '\u{E7FC}' => '\u{F11B}', // game
-            '\u{E7F6}' => '\u{F028}', // sound on (not deafened)
-            '\u{E7F4}' => '\u{F108}', // monitor
-            '\u{E7E8}' => '\u{F011}', // power / leave
-            '\u{E7BA}' => '\u{F071}', // warning
-            '\u{E786}' => '\u{F008}', // clip
-            '\u{E77B}' => '\u{F007}', // contact
-            '\u{E778}' => '\u{F095}', // hang up
-            '\u{E769}' => '\u{F04C}', // pause
-            '\u{E74D}' => '\u{F1F8}', // delete
-            '\u{E72E}' => '\u{F023}', // lock
-            '\u{E72B}' => '\u{F060}', // back
-            '\u{E723}' => '\u{F0C6}', // attach
-            '\u{E720}' => '\u{F130}', // microphone
-            '\u{E712}' => '\u{F141}', // more
-            '\u{E70D}' => '\u{F078}', // chevron down
-            '\u{E767}' => '\u{F028}', // volume
-            '\u{E74F}' => '\u{F131}', // muted
-            '\u{E711}' => '\u{F00D}', // close
-            '\u{E768}' => '\u{F04B}', // play
-            '\u{E80A}' => '\u{F00A}', // grid
-            '\u{E72C}' => '\u{F021}', // refresh
-            '\u{E710}' => '\u{F067}', // add
-            '\u{E740}' => '\u{F065}', // full screen
-            '\u{E73E}' => '\u{F00C}', // check
-            '\u{E713}' => '\u{F013}', // settings
-            other => other,
-        };
-    }
-    // Fallback when no Nerd Font is installed: guaranteed BMP symbols in egui's bundled fonts.
-    match c {
-        '\u{E93E}' => '\u{25C9}', // broadcast (fisheye)
-        '\u{E8BD}' => '\u{2709}', // chat
-        '\u{E8C8}' => '\u{2398}', // copy
-        '\u{E8A7}' => '\u{2197}', // open in new window
-        '\u{E890}' => '\u{25CE}', // view
-        '\u{E774}' => '\u{25CF}', // globe
-        '\u{E737}' => '\u{25A3}', // window
-        '\u{E71B}' => '\u{221E}', // link
-        '\u{E71A}' => '\u{25A0}', // stop
-        '\u{EB9F}' => '\u{25A3}', // picture
-        '\u{E9D9}' => '\u{2261}', // stats
-        '\u{E76E}' => '\u{263A}', // react
-        '\u{E73F}' => '\u{25A2}', // leave full screen
-        '\u{E716}' => '\u{25CF}', // people
-        '\u{E70F}' => '\u{270E}', // edit
-        '\u{ED1A}' => '\u{2298}', // hide
-        '\u{E945}' => '\u{26A1}', // bolt
-        '\u{E8D6}' => '\u{266A}', // test voice
-        '\u{E8B8}' => '\u{25CE}', // webcam
-        '\u{E8A5}' => '\u{25A4}', // document
-        '\u{E898}' => '\u{2191}', // up
-        '\u{E896}' => '\u{2193}', // download
-        '\u{E7FC}' => '\u{25C6}', // game
-        '\u{E7F6}' => '\u{266A}', // sound on
-        '\u{E7F4}' => '\u{25A2}', // monitor
-        '\u{E7E8}' => '\u{2715}', // power / leave
-        '\u{E7BA}' => '\u{26A0}', // warning
-        '\u{E786}' => '\u{25B6}', // clip
-        '\u{E77B}' => '\u{25CF}', // contact
-        '\u{E778}' => '\u{260E}', // hang up
-        '\u{E769}' => '\u{23F8}', // pause
-        '\u{E74D}' => '\u{2715}', // delete
-        '\u{E72E}' => '\u{25A0}', // lock
-        '\u{E72B}' => '\u{2190}', // back
-        '\u{E723}' => '\u{2295}', // attach
-        '\u{E720}' => '\u{25CF}', // microphone
-        '\u{E712}' => '\u{2026}', // more
-        '\u{E70D}' => '\u{25BE}', // chevron down
-        '\u{E767}' => '\u{266A}', // volume
-        '\u{E74F}' => '\u{2715}', // muted
-        '\u{E711}' => '\u{2715}', // close
-        '\u{E768}' => '\u{25B6}', // play
-        '\u{E80A}' => '\u{229E}', // grid
-        '\u{E72C}' => '\u{21BB}', // refresh
-        '\u{E710}' => '+',        // add
-        '\u{E740}' => '\u{26F6}', // full screen
-        '\u{E73E}' => '\u{2713}', // check
-        '\u{E713}' => '\u{2699}', // settings
-        other => other,
-    }
 }
 
 /// Empties the working set (pages go to the standby list; nothing is lost). M5.4.
@@ -490,155 +367,106 @@ pub fn window_icon() -> egui::IconData {
     }
 }
 
-/// Loads the OS monospace and icon fonts into `f`; returns `(mono, icon)` availability.
-/// Windows: Consolas + the Segoe icon font from the Windows fonts folder.
+/// Loads the OS monospace font into `f` (fallback for glyphs the embedded faces lack).
 #[cfg(windows)]
-fn system_fonts(f: &mut egui::FontDefinitions) -> (bool, bool) {
+fn system_mono(f: &mut egui::FontDefinitions) -> bool {
     let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or("C:\\Windows".into()))
         .join("Fonts");
-    let mut load = |key: &str, file: &str| match std::fs::read(dir.join(file)) {
-        Ok(b) => {
-            f.font_data
-                .insert(key.into(), Arc::new(egui::FontData::from_owned(b)));
-            true
-        }
-        Err(_) => false,
-    };
-    let mono = load("sysmono", "consola.ttf");
-    let icon = load("icons", "SegoeIcons.ttf") || load("icons", "segmdl2.ttf");
-    (mono, icon)
+    load_mono(f, dir.join("consola.ttf"))
 }
 
-/// Linux: loads a system monospace font and (when present, e.g. on Omarchy) a Nerd Font for
-/// monochrome vector UI icons so `icon()` / `rich()` / `gl()` never show missing-glyph boxes.
 #[cfg(target_os = "linux")]
-fn system_fonts(f: &mut egui::FontDefinitions) -> (bool, bool) {
-    let fc_path = |pattern: &str| {
-        std::process::Command::new("fc-match")
-            .args(["-f", "%{file}", pattern])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| std::path::PathBuf::from(s.trim()))
-    };
-    // egui can only parse .ttf/.otf (not .ttc/.pcf/.woff2): skip whatever else fc-match picked.
-    let usable = |p: &std::path::PathBuf| {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf"))
-    };
-    let nerd_known = [
-        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
-        "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Regular.ttf",
-        "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf",
-        "/usr/share/fonts/TTF/MesloLGSNerdFont-Regular.ttf",
-        "/usr/share/fonts/TTF/FiraCodeNerdFont-Regular.ttf",
-    ]
-    .map(std::path::PathBuf::from);
-    let mono_known = [
+fn system_mono(f: &mut egui::FontDefinitions) -> bool {
+    let from_fc = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", "monospace"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| std::path::PathBuf::from(s.trim()));
+    let known = [
         "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
         "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Regular.ttf",
         "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
     ]
     .map(std::path::PathBuf::from);
-
-    let mono_fc = fc_path("monospace");
-    let mut mono_loaded = false;
-    let mut icon_loaded = false;
-    let mut mono_bytes_if_nerd: Option<Arc<egui::FontData>> = None;
-
-    for path in mono_fc.into_iter().chain(mono_known).filter(usable) {
-        if let Ok(b) = std::fs::read(&path) {
-            let data = Arc::new(egui::FontData::from_owned(b));
-            let is_nerd = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.contains("NerdFont"));
-            if is_nerd {
-                mono_bytes_if_nerd = Some(data.clone());
-            }
-            f.font_data.insert("sysmono".into(), data);
-            mono_loaded = true;
-            break;
-        }
-    }
-
-    if let Some(data) = mono_bytes_if_nerd {
-        f.font_data.insert("icons".into(), data);
-        icon_loaded = true;
-    } else {
-        let nerd_fc = fc_path("JetBrainsMono Nerd Font").filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.contains("NerdFont"))
-        });
-        for path in nerd_fc.into_iter().chain(nerd_known).filter(usable) {
-            if let Ok(b) = std::fs::read(&path) {
-                f.font_data
-                    .insert("icons".into(), Arc::new(egui::FontData::from_owned(b)));
-                icon_loaded = true;
-                break;
-            }
-        }
-    }
-    HAS_NERD_FONT.store(icon_loaded, std::sync::atomic::Ordering::Relaxed);
-    (mono_loaded, icon_loaded)
+    // egui can only parse .ttf/.otf (not .ttc/.pcf/.woff2): skip whatever else fc-match picked.
+    from_fc
+        .into_iter()
+        .chain(known)
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf"))
+        })
+        .any(|p| load_mono(f, p))
 }
 
-/// Embedded OFL faces: Anybody ExtraBold (titles), Space Grotesk Regular (body) and JetBrains
-/// Mono Regular (labels/stats). Segoe/Consolas (Windows) or system mono + Nerd Font (Linux)
-/// stay as fallbacks and keep the existing per-OS icon strategy; egui fonts remain last resort.
-pub(super) fn fonts(ctx: &egui::Context) {
-    const BODY: &[u8] = include_bytes!("../../assets/fonts/SpaceGrotesk-Regular.ttf");
-    const DISPLAY: &[u8] = include_bytes!("../../assets/fonts/Anybody-ExtraBold.ttf");
-    const MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+fn load_mono(f: &mut egui::FontDefinitions, path: std::path::PathBuf) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    f.font_data.insert(
+        "sysmono".into(),
+        Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    true
+}
 
+/// Embedded faces of the Stitch design: Anybody ExtraBold (titles), Space Grotesk (body),
+/// JetBrains Mono SemiBold with the design's 0.08em tracking (labels/stats; Regular covers the
+/// glyphs its subset lacks) and Material Symbols (icons). See `assets/fonts/gerar.py`.
+pub(super) fn fonts(ctx: &egui::Context) {
     let mut f = egui::FontDefinitions::default();
     for (key, bytes) in [
-        ("ui", BODY),
-        ("sb", BODY),
-        ("disp", DISPLAY),
-        ("mono", MONO),
+        (
+            "ui",
+            include_bytes!("../../assets/fonts/SpaceGrotesk-Regular.ttf").as_slice(),
+        ),
+        (
+            "disp",
+            include_bytes!("../../assets/fonts/Anybody-ExtraBold.ttf"),
+        ),
+        (
+            "monosb",
+            include_bytes!("../../assets/fonts/JetBrainsMono-SemiBold.ttf"),
+        ),
+        (
+            "mono",
+            include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
+        ),
+        (
+            "icons",
+            include_bytes!("../../assets/fonts/MaterialSymbols.ttf"),
+        ),
     ] {
         f.font_data
             .insert(key.into(), Arc::new(egui::FontData::from_static(bytes)));
     }
-    let (sys_mono, icon) = system_fonts(&mut f);
+    let sys_mono = system_mono(&mut f);
     let base = f.families[&FontFamily::Proportional].clone();
-    f.families
-        .get_mut(&FontFamily::Proportional)
-        .unwrap()
-        .insert(0, "ui".into());
-    if let Some(mon) = f.families.get_mut(&FontFamily::Monospace) {
-        mon.insert(0, "mono".into());
-        if sys_mono {
-            mon.insert(1, "sysmono".into());
-        }
+    let family = |first: &[&str], rest: &[String]| -> Vec<String> {
+        first
+            .iter()
+            .map(|s| s.to_string())
+            .chain(rest.iter().cloned())
+            .collect()
+    };
+    let mut mono_first = vec!["monosb", "mono", "icons"];
+    if sys_mono {
+        mono_first.push("sysmono");
     }
-    for (name, first) in [("sb", "sb"), ("disp", "disp")] {
-        let mut fam = base.clone();
-        fam.insert(0, first.into());
-        fam.insert(1, "ui".into());
-        f.families.insert(FontFamily::Name(name.into()), fam);
+    let mono = family(&mono_first, &f.families[&FontFamily::Monospace]);
+    f.families.insert(FontFamily::Monospace, mono);
+    for (name, first) in [
+        (FontFamily::Proportional, ["ui", "icons"].as_slice()),
+        (semibold(), &["ui", "icons"]),
+        (display(), &["disp", "ui", "icons"]),
+        (icons(), &["icons"]),
+    ] {
+        f.families.insert(name, family(first, &base));
     }
-    let mut ic = base.clone();
-    if icon {
-        ic.insert(0, "icons".into());
-        #[cfg(target_os = "linux")]
-        {
-            // Also register Nerd Font as fallback in Proportional and semibold so direct `gl(...)`
-            // labels render icons crisply without missing-glyph boxes.
-            if let Some(prop) = f.families.get_mut(&FontFamily::Proportional) {
-                prop.push("icons".into());
-            }
-            if let Some(sb_fam) = f.families.get_mut(&FontFamily::Name("sb".into())) {
-                sb_fam.push("icons".into());
-            }
-        }
-    }
-    f.families.insert(FontFamily::Name("icons".into()), ic);
     ctx.set_fonts(f);
 }
 
@@ -651,7 +479,7 @@ pub(super) fn body() -> FontFamily {
     FontFamily::Proportional
 }
 
-/// JetBrains Mono Regular for labels, stats, room links and HUD numbers.
+/// JetBrains Mono SemiBold for labels, stats, room links and HUD numbers.
 pub(super) fn mono() -> FontFamily {
     FontFamily::Monospace
 }
@@ -672,7 +500,7 @@ pub(super) fn rich(text: &str, size: f32, color: Color32) -> egui::text::LayoutJ
     for c in text.chars() {
         let family = if is_icon_pua(c) { icons() } else { mono() };
         j.append(
-            &icon_glyph(c).to_string(),
+            &c.to_string(),
             0.0,
             egui::TextFormat {
                 font_id: FontId::new(size, family),
@@ -690,9 +518,18 @@ pub(super) fn sb(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text.into()).size(size).family(semibold())
 }
 
-/// Title text (semi-expanded bold).
+/// Letter spacing of the display face at `size`: the design tightens headings and opens the
+/// small brand/button titles.
+pub(super) fn display_tracking(size: f32) -> f32 {
+    if size >= 26.0 { -0.028 * size } else { 0.0 }
+}
+
+/// Title text (Anybody ExtraBold).
 pub(super) fn dt(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text.into()).size(size).family(display())
+    RichText::new(text.into())
+        .size(size)
+        .family(display())
+        .extra_letter_spacing(display_tracking(size))
 }
 
 pub(super) fn muted(text: impl Into<String>, size: f32) -> RichText {
@@ -700,10 +537,7 @@ pub(super) fn muted(text: impl Into<String>, size: f32) -> RichText {
 }
 
 pub(super) fn icon(glyph: &str, size: f32, color: Color32) -> RichText {
-    RichText::new(gl(glyph).into_owned())
-        .family(icons())
-        .size(size)
-        .color(color)
+    RichText::new(glyph).family(icons()).size(size).color(color)
 }
 
 pub(super) fn style(ctx: &egui::Context) {
