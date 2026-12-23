@@ -454,6 +454,8 @@ struct TrackCtl {
 struct TrackTick {
     gone: bool,
     source_closed: bool,
+    /// Set with `source_closed` when the source never opened (webcam only).
+    open_error: Option<String>,
     snapshot: Option<Snapshot>,
 }
 
@@ -470,12 +472,13 @@ fn control_track_tick(
     sampler: Option<&mut Sampler>,
     preview_kfs: &[&AtomicBool],
 ) -> TrackTick {
-    let (snapshot, source_closed) = {
+    let (snapshot, source_closed, open_error) = {
         let guard = ctl.pipeline.lock().unwrap();
         let Some(p) = guard.as_ref() else {
             return TrackTick {
                 gone: true,
                 source_closed: false,
+                open_error: None,
                 snapshot: None,
             };
         };
@@ -571,13 +574,31 @@ fn control_track_tick(
                 accounted_kbps,
             )
         });
-        (snapshot, p.source_closed())
+        let source_closed = p.source_closed();
+        let open_error = source_closed.then(|| p.open_error()).flatten();
+        (snapshot, source_closed, open_error)
     };
     TrackTick {
         gone: false,
         source_closed,
+        open_error,
         snapshot,
     }
+}
+
+/// Takes the secondary webcam track down and leaves the screen untouched.
+fn drop_webcam_track(
+    hub: &Hub,
+    ctl: &mut Option<TrackCtl>,
+    pipeline: &Mutex<Option<VideoPipeline>>,
+    enc_state: &Mutex<Option<EncoderState>>,
+) {
+    let old = pipeline.lock().unwrap().take();
+    *ctl = None;
+    drop(old);
+    *enc_state.lock().unwrap() = None;
+    hub.set_webcam_available_layers_with_applied(&[], None);
+    hub.set_sender_tracks(hub.sender_tracks().0, false);
 }
 
 impl TrackCtl {
@@ -675,7 +696,9 @@ pub struct Session {
     webcam_pipeline: Arc<Mutex<Option<VideoPipeline>>>,
     /// Snapshot of the secondary webcam pipeline, fallback for
     /// `webcam_encoder_state()` when its encoders are gone (cleared when off).
-    webcam_enc_state: Mutex<Option<EncoderState>>,
+    webcam_enc_state: Arc<Mutex<Option<EncoderState>>>,
+    /// Why the secondary webcam was dropped: the camera never opened.
+    webcam_open_error: Arc<Mutex<Option<String>>>,
     /// Shared local RGBA webcam preview buffer for the live toggle UI.
     pub webcam_preview: Arc<Mutex<Option<PreviewFrame>>>,
     webcam_preview_slot: WebcamPreviewSlot,
@@ -1190,7 +1213,14 @@ impl Session {
             ctl.cur_fps = webcam_fps;
             ctl
         })));
+        let webcam_enc_state = Arc::new(Mutex::new(webcam_enc_state));
+        let webcam_open_error = Arc::new(Mutex::new(None));
         let control = {
+            let (webcam_pipeline, webcam_enc_state, webcam_open_error) = (
+                webcam_pipeline.clone(),
+                webcam_enc_state.clone(),
+                webcam_open_error.clone(),
+            );
             let (
                 hub,
                 stopped,
@@ -1262,7 +1292,10 @@ impl Session {
                             *last.lock().unwrap() = snap;
                         }
                         if tick.source_closed {
-                            *end_reason.lock().unwrap() = Some(closed_msg.into());
+                            *end_reason.lock().unwrap() = Some(match tick.open_error {
+                                Some(e) => format!("Não foi possível abrir a webcam: {e}"),
+                                None => closed_msg.into(),
+                            });
                             stopped.store(true, Relaxed);
                             break;
                         }
@@ -1278,7 +1311,17 @@ impl Session {
                             if wtick.gone {
                                 break;
                             }
-                            if wtick.source_closed {
+                            if let Some(e) = wtick.open_error {
+                                // The camera never opened: the share goes on with the screen.
+                                eprintln!("[webcam] não abriu, seguindo só com a tela: {e}");
+                                drop_webcam_track(
+                                    &hub,
+                                    &mut wguard,
+                                    &webcam_pipeline,
+                                    &webcam_enc_state,
+                                );
+                                *webcam_open_error.lock().unwrap() = Some(e);
+                            } else if wtick.source_closed {
                                 *end_reason.lock().unwrap() = Some(webcam_closed_msg.into());
                                 stopped.store(true, Relaxed);
                                 break;
@@ -1315,7 +1358,8 @@ impl Session {
             audio,
             pipeline,
             webcam_pipeline,
-            webcam_enc_state: Mutex::new(webcam_enc_state),
+            webcam_enc_state,
+            webcam_open_error,
             webcam_preview,
             webcam_preview_slot,
             webcam_preview_tx,
@@ -1433,6 +1477,11 @@ impl Session {
         self.webcam_preview_error.lock().unwrap().clone()
     }
 
+    /// Taken once by the UI after the camera failed to open and the share went on without it.
+    pub fn take_webcam_open_error(&self) -> Option<String> {
+        self.webcam_open_error.lock().unwrap().take()
+    }
+
     /// Starts (`Some(_)`) or stops (`None`) the local RGBA preview. The preview
     /// decodes the session's own webcam track bitstream, never reopening the
     /// camera; stopping joins the decoder and clears the shared frame
@@ -1538,6 +1587,7 @@ impl Session {
                 .webcam_source
                 .clone()
                 .context("Nenhuma webcam selecionada.")?;
+            self.webcam_open_error.lock().unwrap().take();
             let hub = self.hub.clone();
             let wgate = Arc::new(UsableLayer::new_unselected());
             let gate3 = wgate.clone();
@@ -1618,16 +1668,12 @@ impl Session {
             if !has_webcam {
                 return Ok(());
             }
-            {
-                let mut ctl_guard = self.webcam_ctl.lock().unwrap();
-                let old = self.webcam_pipeline.lock().unwrap().take();
-                *ctl_guard = None;
-                drop(ctl_guard);
-                drop(old);
-            }
-            *self.webcam_enc_state.lock().unwrap() = None;
-            self.hub.set_webcam_available_layers_with_applied(&[], None);
-            self.hub.set_sender_tracks(has_screen, false);
+            drop_webcam_track(
+                &self.hub,
+                &mut self.webcam_ctl.lock().unwrap(),
+                &self.webcam_pipeline,
+                &self.webcam_enc_state,
+            );
             Ok(())
         }
     }
@@ -2809,5 +2855,106 @@ mod live_webcam_session_tests {
             "set_webcam_enabled(false) limpa o buffer da prévia"
         );
         assert_eq!(session.webcam_preview_error(), None);
+    }
+}
+
+/// Need a monitor and a GPU encoder: `cargo test live_webcam -- --ignored --test-threads=1`.
+#[cfg(all(test, windows))]
+mod live_webcam_tests {
+    use super::*;
+
+    fn session(webcam: Option<Source>, screen: bool) -> Session {
+        let screen = screen.then(|| crate::capture::monitors().remove(0));
+        let cfg = SessionConfig {
+            screen,
+            webcam,
+            preset: Preset {
+                height: 1080,
+                fps: 60,
+                kbps: 8000,
+            },
+            audio: crate::audio::AudioMode::Off,
+            upload_kbps: 20_000,
+            max_peers: 2,
+            http_port: 0,
+            relay: None,
+            stats_csv: None,
+            cursor: false,
+            room: Room::generate(),
+            room_acquisition: None,
+        };
+        Session::start(Arc::new(Gpu::new().unwrap()), cfg).expect("sessão")
+    }
+
+    fn wait(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !ready() {
+            assert!(Instant::now() < deadline, "tempo esgotado: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn broken_webcam(link: &str) -> Source {
+        crate::webcam::set_test_size(link, (1280, 720));
+        Source::Webcam {
+            name: "Quebrada".into(),
+            link: link.into(),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_webcam_that_never_opens_leaves_the_screen_on() {
+        let s = session(Some(broken_webcam("quebrada-1")), true);
+        assert!(s.webcam_enabled());
+        wait("webcam retirada", || !s.webcam_enabled());
+        wait("motivo publicado", || s.take_webcam_open_error().is_some());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!s.is_stopped(), "a tela precisa continuar no ar");
+        assert_eq!(s.tracks(), (true, false));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_webcam_alone_that_never_opens_ends_with_the_reason() {
+        let s = session(Some(broken_webcam("quebrada-2")), false);
+        wait("fim da sessão", || s.is_stopped());
+        let reason = s.end_reason.lock().unwrap().clone().unwrap_or_default();
+        assert!(reason.contains("abrir a webcam"), "{reason}");
+    }
+
+    /// Needs a camera too.
+    #[test]
+    #[ignore]
+    fn live_webcam_toggle_never_blocks_the_ui_thread() {
+        let camera = crate::webcam::list().into_iter().next().expect("webcam");
+        let Source::Webcam { link, .. } = &camera else {
+            unreachable!()
+        };
+        crate::webcam::size(link).unwrap();
+        // Stopping waits for the preview frame being converted: ~15 ms optimized, ~300 ms in debug.
+        let limit = Duration::from_millis(if cfg!(debug_assertions) { 600 } else { 100 });
+        let t = Instant::now();
+        let mut s = session(Some(camera.clone()), true);
+        println!("início tela+webcam {:?}", t.elapsed());
+        for round in 0..3 {
+            wait("prévia da webcam", || s.webcam_preview_frame().is_some());
+            let t = Instant::now();
+            s.set_webcam_enabled(false).unwrap();
+            let off = t.elapsed();
+            let t = Instant::now();
+            s.set_webcam_enabled(true).unwrap();
+            let on = t.elapsed();
+            println!("rodada {round}: desligar {off:?}, ligar {on:?}");
+            assert!(off < limit && on < limit, "desligar {off:?}, ligar {on:?}");
+        }
+        wait("prévia da webcam", || s.webcam_preview_frame().is_some());
+        let t = Instant::now();
+        drop(s);
+        println!("encerrar {:?}", t.elapsed());
+        let t = Instant::now();
+        let s = session(Some(camera), false);
+        println!("início só webcam {:?}", t.elapsed());
+        wait("prévia da webcam", || s.webcam_preview_frame().is_some());
     }
 }

@@ -958,12 +958,25 @@ impl App {
     }
 
     fn audio_add_panel(&mut self, ui: &mut egui::Ui) {
-        let procs = crate::audio::processes();
-        #[cfg(target_os = "linux")]
-        let playing = crate::audio::audio_apps();
-        #[cfg(not(target_os = "linux"))]
-        let playing: Vec<String> = Vec::new();
-        let candidates = super::audio_add_candidates(&procs, &playing);
+        // Listing the processes takes ~11 ms: not on every frame.
+        let id = egui::Id::unique("audio-add-candidates");
+        let now = ui.input(|i| i.time);
+        let known = ui
+            .data(|d| d.get_temp::<(f64, Vec<String>)>(id))
+            .filter(|(at, _)| now - at < 2.0);
+        let candidates = match known {
+            Some((_, list)) => list,
+            None => {
+                let procs = crate::audio::processes();
+                #[cfg(target_os = "linux")]
+                let playing = crate::audio::audio_apps();
+                #[cfg(not(target_os = "linux"))]
+                let playing: Vec<String> = Vec::new();
+                let list = super::audio_add_candidates(&procs, &playing);
+                ui.data_mut(|d| d.insert_temp(id, (now, list.clone())));
+                list
+            }
+        };
         ui.add_space(6.0);
         if candidates.is_empty() {
             ui.label(muted("Nenhum app tocando ou aberto encontrado.", 12.0));

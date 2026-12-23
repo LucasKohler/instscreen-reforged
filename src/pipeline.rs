@@ -12,7 +12,7 @@
 pub(crate) use crate::media::pipeline::*;
 
 use anyhow::Result;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
@@ -542,7 +542,12 @@ impl VideoPipeline {
     }
 
     pub fn source_closed(&self) -> bool {
-        self.capture.closed.load(Relaxed)
+        self.capture.closed.load(Acquire)
+    }
+
+    /// Why the source never opened, once `source_closed` is true (webcam only).
+    pub fn open_error(&self) -> Option<String> {
+        self.capture.open_error()
     }
 
     pub fn dropped(&self) -> u64 {

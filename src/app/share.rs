@@ -3430,6 +3430,13 @@ impl App {
         if let Some(e) = preview_result {
             self.live_webcam_error = Some(format!("Prévia da webcam indisponível: {e:#}"));
         }
+        if let Some(e) = self
+            .sessions
+            .get(self.cur)
+            .and_then(|s| s.take_webcam_open_error())
+        {
+            self.live_webcam_error = Some(format!("Webcam indisponível: {e}"));
+        }
         if !cam_on {
             self.webcam_live_tex = None;
         }

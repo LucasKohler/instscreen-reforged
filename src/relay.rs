@@ -3591,14 +3591,22 @@ impl TransmitterClient {
     }
 }
 
+/// How long a teardown on the UI thread waits for the brokers' goodbye.
+const GOODBYE_WAIT: Duration = Duration::from_millis(500);
+
 impl Drop for TransmitterClient {
     fn drop(&mut self) {
         // The manager sees the stop flag, publishes its signed releases and
         // the offline presence, then exits; joining keeps that best-effort
         // exit inside the session teardown.
+        // Bounded: a broker write can block for 5 s and this runs on the UI
+        // thread; past the wait the manager finishes the exit on its own.
         self.shared.stop.store(true, Relaxed);
         if let Some(thread) = self.thread.lock().unwrap().take() {
-            let _ = thread.join();
+            let deadline = Instant::now() + GOODBYE_WAIT;
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         if let Some(watchdog) = self.watchdog.lock().unwrap().take() {
             let _ = watchdog.join();
@@ -5027,8 +5035,9 @@ impl Conn {
         url: &str,
         topics: &[String],
         will: Option<(&str, &[u8], bool)>,
+        cancel: &AtomicBool,
     ) -> Result<Self> {
-        Self::open_inner(url, topics, will, None)
+        Self::open_inner(url, topics, will, Some(cancel))
     }
 
     fn open_cancellable(url: &str, topics: &[String], cancel: &AtomicBool) -> Result<Self> {
@@ -5628,9 +5637,18 @@ impl Drop for Relay {
         if let Some(lease) = &self.lease {
             lease.release();
         }
-        for t in self.threads.drain(..) {
-            let _ = t.join();
+        // Only a connected route has a goodbye to publish. One still opening
+        // (up to 5 s per address with the broker unreachable) sees `stop` and
+        // ends by itself: this drop runs on the UI thread.
+        let deadline = Instant::now() + GOODBYE_WAIT;
+        for (i, t) in self.threads.drain(..).enumerate() {
+            while !t.is_finished() && self.connected.lock().unwrap()[i] && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
+        // A route still ending must not keep the session's hub alive.
+        self.set_handler(None);
     }
 }
 
@@ -5822,6 +5840,7 @@ fn host_loop(
         presence
             .enabled()
             .then_some((&will_topic, &will_payload, true)),
+        stop,
     )?;
     set_connected(true);
     let (reply_tx, reply_rx): (Sender<(String, Vec<u8>)>, Receiver<_>) = channel();
@@ -7985,6 +8004,38 @@ mod tests {
         assert_eq!(
             gate.lock().unwrap().decision(NOW + 2),
             RoomDecision::Attempt
+        );
+    }
+
+    #[test]
+    fn dropping_a_publisher_does_not_wait_for_a_broker_that_never_answers() {
+        use simulated_broker::SimulatedBroker;
+        // O publicador é encerrado na thread da janela ("Novo link", troca de
+        // broker, sair do app): preso na abertura, segurava ~4,4 s.
+        let broker = SimulatedBroker::start();
+        broker.set_hold_handshake(true);
+        let handler: Handler = Arc::new(|_: &str| (200, String::new()));
+        let held = Arc::downgrade(&handler);
+        let relay = Relay::start(
+            RelayConfig {
+                brokers: vec![broker.url()],
+            },
+            &Room::generate(),
+            handler,
+        )
+        .expect("publicador");
+        std::thread::sleep(Duration::from_millis(200));
+        let t = Instant::now();
+        drop(relay);
+        let dropped = t.elapsed();
+        broker.set_hold_handshake(false);
+        assert!(
+            dropped < Duration::from_secs(1),
+            "o encerramento esperou o broker: {dropped:?}"
+        );
+        assert!(
+            held.upgrade().is_none(),
+            "a rota que ainda encerra não pode segurar a sessão"
         );
     }
 
