@@ -145,14 +145,44 @@ pub(crate) fn nv12_to_rgba(frame: &crate::decoder::Nv12) -> Option<Vec<u8>> {
     Some(rgba)
 }
 
+/// Preview frames are shown ~350 points wide: 640 px is enough even on a 2x display.
+const PREVIEW_MIN_WIDTH: u32 = 640;
+
+/// Averages k x k pixel blocks so the frame is as small as possible but still at least
+/// [`PREVIEW_MIN_WIDTH`] wide (1080p -> 640x360). Uploading full 1080p RGBA to the UI texture
+/// at camera rate costs ~250 MB/s for a thumbnail.
+pub(crate) fn shrink_rgba(width: u32, height: u32, rgba: Arc<[u8]>) -> (u32, u32, Arc<[u8]>) {
+    let k = (width / PREVIEW_MIN_WIDTH) as usize;
+    if k < 2 || (height as usize) < k || !PreviewFrame::has_valid_shape(width, height, rgba.len()) {
+        return (width, height, rgba);
+    }
+    let (out_w, out_h) = (width as usize / k, height as usize / k);
+    let (stride, area) = (width as usize * 4, (k * k) as u32);
+    let mut out = Vec::with_capacity(out_w * out_h * 4);
+    let mut sums = vec![[0u32; 4]; out_w];
+    for block_row in rgba.chunks_exact(stride * k).take(out_h) {
+        sums.fill([0; 4]);
+        for row in block_row.chunks_exact(stride) {
+            for (sum, block) in sums.iter_mut().zip(row.chunks_exact(k * 4)) {
+                for px in block.as_chunks::<4>().0 {
+                    for (s, c) in sum.iter_mut().zip(px) {
+                        *s += u32::from(*c);
+                    }
+                }
+            }
+        }
+        out.extend(sums.iter().flatten().map(|s| (s / area) as u8));
+    }
+    (out_w as u32, out_h as u32, out.into())
+}
+
 /// Local webcam preview handle for the pre-live camera screen (Tela 02),
 /// shared by both platform backends.
 ///
 /// The worker publishes RGBA frames into the shared [`WebcamPreviewSlot`] and
 /// records the first runtime failure in `error`. Dropping the handle signals
-/// the worker to stop, joins it deterministically once a backend cancellation
-/// was registered (bounded wait otherwise), and clears the published frame so
-/// pixels and the capture device are released deterministically.
+/// the worker to stop, runs the backend cancellation (if any), waits a bounded
+/// time for the worker and clears the published frame.
 type PreviewCancel = Box<dyn FnOnce() + Send>;
 type PreviewCancelSlot = Arc<Mutex<Option<PreviewCancel>>>;
 
@@ -165,10 +195,11 @@ pub struct WebcamPreview {
     cancel: PreviewCancelSlot,
     /// Set once the worker touches the preview contract (registers a
     /// backend cancel, publishes, fails or polls stop). Kept for tests
-    /// and diagnostics; Drop only joins unbounded when a backend cancel
-    /// was actually registered.
+    /// and diagnostics.
     engaged: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// See [`Self::releasing_in_background`].
+    background_release: bool,
 }
 
 #[allow(dead_code)] // methods consumed by platform backends and pre-live preview tests
@@ -210,7 +241,16 @@ impl WebcamPreview {
             cancel,
             engaged,
             thread: Some(thread),
+            background_release: false,
         })
+    }
+
+    /// Drop signals the worker and returns without waiting for the camera to
+    /// close. For backends where closing takes long and the next open copes
+    /// with a camera that is still being released.
+    pub(crate) fn releasing_in_background(mut self) -> Self {
+        self.background_release = true;
+        self
     }
 }
 
@@ -225,21 +265,17 @@ impl Drop for WebcamPreview {
         }
         let cancel = self.cancel.lock().unwrap_or_else(|e| e.into_inner()).take();
         let thread = self.thread.take();
-        // A registered backend cancellation owns a deterministic join:
-        // invoke it to unblock the worker and wait for release so the
-        // next live capture can reopen the camera; swallow worker/cancel
-        // panics so Drop itself never unwinds or leaks the handle.
+        // Unblock the worker first when the backend registered a cancellation;
+        // swallow its panics so Drop itself never unwinds.
         if let Some(cancel) = cancel {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cancel));
-            if let Some(thread) = thread {
-                let _ = thread.join();
-            }
+        }
+        if self.background_release {
             return;
         }
-        // No cancellation was registered: even an engaged worker may be
-        // stuck before `set_cancel` (e.g. Linux probe_modes opening the
-        // device). Never join unbounded in that window; keep the bounded
-        // wait so a wedged backend cannot freeze the UI.
+        // The wait lets the next live capture reopen the camera, but it runs on
+        // the UI thread: it is always bounded, because no backend can promise
+        // that its cancellation really wakes the worker.
         let Ok(waiter) = std::thread::Builder::new()
             .name("instscreen-webcam-preview-drop".into())
             .spawn(move || {
@@ -281,6 +317,7 @@ impl PreviewCtx {
         rgba: impl Into<Arc<[u8]>>,
     ) -> Option<PreviewFrame> {
         self.engaged.store(true, Relaxed);
+        let (width, height, rgba) = shrink_rgba(width, height, rgba.into());
         let _gate = self.publish_gate.lock().unwrap_or_else(|e| e.into_inner());
         if self.stop.load(Relaxed) {
             return None;
@@ -394,6 +431,25 @@ pub(crate) fn pick_best_mode(modes: &[(u64, u32)]) -> Option<usize> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn preview_shrinks_hd_frames_by_averaging_and_keeps_small_ones() {
+        // Columns alternate 0 and 90 in every channel: each 3x3 average is 30 or 60.
+        let rgba: Arc<[u8]> = (0..1920usize * 1080)
+            .flat_map(|i| [if i % 1920 % 2 == 0 { 0 } else { 90 }; 4])
+            .collect();
+        let (w, h, small) = shrink_rgba(1920, 1080, rgba);
+        assert_eq!((w, h, small.len()), (640, 360, 640 * 360 * 4));
+        assert_eq!(small[..8], [30, 30, 30, 30, 60, 60, 60, 60]);
+
+        let vga: Arc<[u8]> = vec![7; 640 * 480 * 4].into();
+        let (w, h, same) = shrink_rgba(640, 480, vga.clone());
+        assert_eq!((w, h), (640, 480));
+        assert!(Arc::ptr_eq(&vga, &same));
+
+        // A buffer that does not match its size is left for `publish` to reject.
+        assert_eq!(shrink_rgba(1920, 1080, vec![0; 16].into()).2.len(), 16);
+    }
 
     #[test]
     fn preview_frames_advance_seq_with_dimensions_and_rgba() {
@@ -638,6 +694,28 @@ mod preview_api_tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "Drop da prévia bloqueou a UI por {:?} com worker preso",
+            started.elapsed()
+        );
+    }
+
+    /// v1.1.0 regression: Media Foundation accepts the cancellation but the
+    /// blocked read never returns. The UI thread must not wait forever.
+    #[test]
+    fn webcam_preview_drop_is_bounded_when_cancel_does_not_wake_worker() {
+        let slot = WebcamPreviewSlot::new();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let preview = WebcamPreview::spawn(slot, "test-deaf-cancel-preview", move |ctx| {
+            ctx.set_cancel(|| {});
+            let _ = ready_tx.send(());
+            std::thread::sleep(Duration::from_secs(5));
+        })
+        .expect("prévia sintética");
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        drop(preview);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Drop da prévia travou a UI por {:?}",
             started.elapsed()
         );
     }

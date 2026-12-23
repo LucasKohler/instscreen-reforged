@@ -86,11 +86,13 @@ fn preview_texture_id(
         [frame.width as usize, frame.height as usize],
         &frame.rgba,
     );
-    let tex = ctx.load_texture(
-        format!("{nome}-{}", frame.seq),
-        image,
-        egui::TextureOptions::LINEAR,
-    );
+    // Same texture for every frame: a new one per frame reallocates GPU memory at camera rate.
+    if let Some((seq, tex)) = cache.as_mut() {
+        tex.set(image, egui::TextureOptions::LINEAR);
+        *seq = frame.seq;
+        return tex.id();
+    }
+    let tex = ctx.load_texture(nome, image, egui::TextureOptions::LINEAR);
     let id = tex.id();
     *cache = Some((frame.seq, tex));
     id
@@ -114,41 +116,50 @@ fn paint_tactical_bg(ui: &egui::Ui, center: egui::Vec2, color: Color32, intensit
 
 /// Glassmorphic HUD pill with a dot and a single exact text Shape.
 fn glass_pill(ui: &egui::Ui, left_top: egui::Pos2, label: &str, dot: Color32) -> Rect {
-    let painter = ui.painter();
-    let galley = painter.layout_no_wrap(label.to_string(), FontId::new(10.0, mono()), text());
-    let size = vec2(
-        10.0 + 6.0 + 6.0 + galley.size().x + 10.0,
-        galley.size().y.max(11.0) + 10.0,
-    );
-    let rect = Rect::from_min_size(left_top, size);
-    painter.rect_filled(rect, CORNER_RADIUS, glass_hud_fill());
-    painter.rect_stroke(
-        rect,
-        CORNER_RADIUS,
-        Stroke::new(1.0, border()),
-        egui::StrokeKind::Inside,
-    );
-    painter.circle_filled(pos2(rect.left() + 13.0, rect.center().y), 3.0, dot);
-    painter.galley(
-        pos2(rect.left() + 22.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        text(),
+    let rect = glass_label(ui, left_top, label, 12.0);
+    ui.painter()
+        .circle_filled(pos2(rect.left() + 14.0, rect.center().y), 3.5, dot);
+    rect
+}
+
+/// Same pill with an icon instead of the dot.
+fn glass_text(
+    ui: &egui::Ui,
+    left_top: egui::Pos2,
+    glyph: &str,
+    text: &str,
+    color: Color32,
+) -> Rect {
+    let rect = glass_label(ui, left_top, text, 18.0);
+    ui.painter().text(
+        pos2(rect.left() + 18.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::new(15.0, icons()),
+        color,
     );
     rect
 }
 
-fn glass_text(ui: &egui::Ui, left_top: egui::Pos2, text: &str, color: Color32) -> Rect {
-    let painter = ui.painter();
-    let galley = painter.layout_no_wrap(text.to_string(), FontId::new(9.5, mono()), color);
-    let rect = Rect::from_min_size(left_top, galley.size() + vec2(16.0, 10.0));
-    painter.rect_filled(rect, CORNER_RADIUS, glass_hud_fill());
-    painter.rect_stroke(
+fn glass_label(ui: &egui::Ui, left_top: egui::Pos2, label: &str, mark: f32) -> Rect {
+    let p = ui.painter();
+    let galley = p.layout_no_wrap(label.to_string(), FontId::new(11.0, mono()), text());
+    let rect = Rect::from_min_size(left_top, vec2(galley.size().x + mark + 24.0, 28.0));
+    p.rect(
         rect,
         CORNER_RADIUS,
+        glass_hud_fill(),
         Stroke::new(1.0, border()),
         egui::StrokeKind::Inside,
     );
-    painter.galley(rect.min + vec2(8.0, 5.0), galley, color);
+    p.galley(
+        pos2(
+            rect.left() + mark + 12.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        text(),
+    );
     rect
 }
 
@@ -204,105 +215,113 @@ fn cyan_button(
     height: f32,
     full_width: bool,
 ) -> egui::Response {
-    let label_galley =
-        ui.painter()
-            .layout_no_wrap(label.to_string(), FontId::new(11.5, mono()), ink());
-    let glyph_galley = glyph.map(|g| {
-        ui.painter().layout_no_wrap(
-            gl(g).to_string(),
-            FontId::new(height * 0.36, icons()),
-            ink(),
-        )
-    });
-    let gap = if glyph_galley.is_some() { 8.0 } else { 0.0 };
-    let content_w = glyph_galley.as_ref().map_or(0.0, |g| g.size().x) + gap + label_galley.size().x;
     let width = if full_width {
         ui.available_width().max(120.0)
     } else {
-        (content_w + 34.0).max(132.0)
+        132.0
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let hot = resp.hovered() || resp.is_pointer_button_down_on();
-    let fill = if hot {
-        Color32::from_rgb(0x57, 0xE9, 0xFF)
-    } else {
-        info()
-    };
-    chamfer_panel(
-        ui.painter(),
-        rect,
-        CHAMFER_SM,
-        fill,
-        Stroke::new(1.0, info()),
-        true,
-        None,
+    let tone = HudTone::cyan();
+    hud_button(ui, glyph.unwrap_or_default(), label, height, width, tone)
+}
+
+/// Read-only box with the room link, cut with "…" when it does not fit.
+pub(super) fn link_field(ui: &mut egui::Ui, link: &str, width: f32, height: f32) {
+    let (field, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let p = ui.painter();
+    p.rect(
+        field,
+        CORNER_RADIUS,
+        bg(),
+        Stroke::new(1.0, line()),
+        egui::StrokeKind::Inside,
     );
-    let mut x = rect.center().x - content_w / 2.0;
-    if let Some(g) = glyph_galley {
-        let y = rect.center().y - g.size().y / 2.0;
-        ui.painter().galley(pos2(x, y), g, ink());
-        x += content_w - label_galley.size().x;
-    }
-    let y = rect.center().y - label_galley.size().y / 2.0;
-    ui.painter().galley(pos2(x, y), label_galley, ink());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        link.to_string(),
+        FontId::new(14.0, mono()),
+        text(),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((width - 60.0).max(40.0));
+    let galley = p.layout_job(job);
+    p.galley(
+        pos2(
+            field.left() + 16.0,
+            field.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        text(),
+    );
+    p.text(
+        pos2(field.right() - 24.0, field.center().y),
+        Align2::CENTER_CENTER,
+        "\u{E71B}",
+        FontId::new(16.0, icons()),
+        dim(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, link));
 }
 
 fn transmitir_cta(ui: &mut egui::Ui) -> egui::Response {
-    let label =
-        ui.painter()
-            .layout_no_wrap("TRANSMITIR".into(), FontId::new(24.0, display()), ink());
-    let hint = ui
-        .painter()
-        .layout_no_wrap("[ENTER]".into(), FontId::new(10.5, mono()), ink());
-    let glyph = ui.painter().layout_no_wrap(
-        gl("\u{E93E}").to_string(),
-        FontId::new(22.0, icons()),
-        ink(),
+    let size = fluid(ui.ctx(), 20.0, 24.0);
+    let p = ui.painter();
+    let label = title_galley(p, "TRANSMITIR", size, 0.018, ink());
+    let hint = p.layout_no_wrap("[ENTER]".into(), FontId::new(11.0, mono()), ink());
+    let glyph = p.layout_no_wrap("\u{E93E}".into(), FontId::new(size + 4.0, icons()), ink());
+    let gap = 16.0;
+    let pill_size = hint.size() + vec2(16.0, 10.0);
+    let content_w = glyph.size().x + gap + label.size().x + gap + pill_size.x;
+    let pad = fluid(ui.ctx(), 40.0, 56.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(content_w + pad * 2.0, fluid(ui.ctx(), 58.0, 68.0)),
+        Sense::click(),
     );
-    let content_w = glyph.size().x + 10.0 + label.size().x + 14.0 + hint.size().x;
-    let width = (content_w + 54.0).max(330.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 64.0), Sense::click());
     let hot = resp.hovered() || resp.is_pointer_button_down_on();
-    chamfer_panel(
-        ui.painter(),
-        rect,
-        CHAMFER_LG,
-        if hot { accent_hi() } else { accent() },
-        Stroke::new(1.0, accent_hi()),
-        true,
-        None,
-    );
-    let glyph_w = glyph.size().x;
-    let label_w = label.size().x;
-    let mut x = rect.center().x - content_w / 2.0;
+    ChamferFrame::new(if hot { accent_hi() } else { accent() })
+        .stroke(Stroke::NONE)
+        .cut(CHAMFER_LG)
+        .glow(accent())
+        .paint(ui, rect);
+    let p = ui.painter();
     let cy = rect.center().y;
-    ui.painter()
-        .galley(pos2(x, cy - glyph.size().y / 2.0), glyph, ink());
-    x += glyph_w + 10.0;
-    ui.painter()
-        .galley(pos2(x, cy - label.size().y / 2.0), label, ink());
-    x += label_w + 14.0;
-    let pill = Rect::from_min_size(
-        pos2(x, cy - hint.size().y / 2.0 - 4.0),
-        hint.size() + vec2(12.0, 8.0),
-    );
-    ui.painter()
-        .rect_filled(pill, 3.0, Color32::from_rgba_unmultiplied(10, 10, 16, 42));
-    ui.painter().rect_stroke(
+    let mut x = rect.left() + pad;
+    let glyph_w = glyph.size().x;
+    p.galley(pos2(x, cy - glyph.size().y / 2.0), glyph, ink());
+    x += glyph_w + gap;
+    let label_w = label.size().x;
+    p.galley(pos2(x, cy - label.size().y / 2.0), label, ink());
+    x += label_w + gap;
+    let pill = Rect::from_min_size(pos2(x, cy - pill_size.y / 2.0), pill_size);
+    p.rect(
         pill,
         3.0,
+        Color32::from_rgba_unmultiplied(10, 10, 16, 38),
         Stroke::new(1.0, Color32::from_rgba_unmultiplied(10, 10, 16, 90)),
         egui::StrokeKind::Inside,
     );
-    ui.painter().galley(
-        pos2(pill.left() + 6.0, cy - hint.size().y / 2.0),
-        hint,
-        ink(),
-    );
+    p.galley(pill.min + vec2(8.0, 5.0), hint, ink());
+    if resp.has_focus() {
+        p.rect_stroke(
+            rect.expand(4.0),
+            CORNER_RADIUS,
+            Stroke::new(1.5, accent_hi()),
+            egui::StrokeKind::Inside,
+        );
+    }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "TRANSMITIR [ENTER]"));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A column of fixed width at `min`; content wider than it never pushes the next one. Returns
+/// the bottom of what was added.
+fn coluna(ui: &mut egui::Ui, min: egui::Pos2, w: f32, add: impl FnOnce(&mut egui::Ui)) -> f32 {
+    let area = Rect::from_min_size(min, vec2(w, ui.available_height()));
+    let mut col = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(area)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    col.set_width(w);
+    add(&mut col);
+    col.min_rect().bottom()
 }
 
 fn grade_fontes(ui: &mut egui::Ui, cards: &[CartaoFonte], max_cols: usize) -> Option<SourceChoice> {
@@ -486,88 +505,84 @@ struct CartaoFonte {
     selecionado: bool,
 }
 
-/// One selectable source card with thumbnail, mono caption and lime check.
+/// One selectable source card: thumbnail, one caption line and the lime check when selected.
 fn cartao_fonte_widget(ui: &mut egui::Ui, card: &CartaoFonte, largura: f32) -> egui::Response {
-    let thumb_h = ((largura - 20.0) * 9.0 / 16.0).max(84.0);
-    let altura = 12.0 + thumb_h + 54.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(largura, altura), Sense::click());
-    let frame = ChamferFrame::new(if card.selecionado { s2() } else { surface() })
-        .cut(12.0)
-        .stroke(Stroke::new(
-            if card.selecionado { 2.0 } else { 1.0 },
-            if card.selecionado {
-                accent()
-            } else if resp.hovered() {
-                muted_fg()
-            } else {
-                border()
-            },
-        ));
-    frame.paint(ui, rect);
+    let pad = 12.0;
+    let thumb_h = ((largura - pad * 2.0) * 9.0 / 16.0).max(84.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(largura, pad + thumb_h + 40.0), Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    ChamferFrame::new(if card.selecionado { s2() } else { surface() })
+        .cut(CHAMFER_MD)
+        .stroke(match (card.selecionado, hot) {
+            (true, _) => Stroke::new(2.0, accent()),
+            (false, true) => Stroke::new(1.0, muted_fg()),
+            (false, false) => Stroke::new(1.0, border()),
+        })
+        .paint(ui, rect);
+    let th = Rect::from_min_size(
+        rect.min + vec2(pad, pad),
+        vec2(rect.width() - pad * 2.0, thumb_h),
+    );
     let p = ui.painter();
-    let inner = rect.shrink(10.0);
-    let th = Rect::from_min_size(inner.min, vec2(inner.width(), thumb_h));
-    p.rect_filled(th, 4, screen_bg());
+    p.rect_filled(th, 2.0, screen_bg());
     match &card.thumb {
         CartaoThumb::Tex(tex) => {
             let s = tex.size_vec2();
             let fit = crate::video::fit(th, s.x as u32, s.y as u32);
-            egui::Image::new(tex).corner_radius(4).paint_at(ui, fit);
+            egui::Image::new(tex).corner_radius(2.0).paint_at(ui, fit);
         }
         CartaoThumb::Icon(glyph) => {
-            ui.painter().text(
+            p.text(
                 th.center(),
                 Align2::CENTER_CENTER,
-                gl(glyph),
-                FontId::new(28.0, icons()),
+                glyph,
+                FontId::new(34.0, icons()),
                 dim(),
             );
         }
     }
+    let p = ui.painter();
     if card.principal {
-        let g = p.layout_no_wrap("PRINCIPAL".into(), FontId::new(9.5, mono()), info());
+        let g = p.layout_no_wrap("PRINCIPAL".into(), FontId::new(10.0, mono()), info());
+        let size = g.size() + vec2(16.0, 8.0);
         let badge = Rect::from_min_size(
-            egui::pos2(th.left() + 8.0, th.bottom() - 8.0 - g.size().y - 4.0),
-            g.size() + vec2(10.0, 4.0),
+            egui::pos2(th.left() + 10.0, th.bottom() - 10.0 - size.y),
+            size,
         );
-        p.rect_filled(badge, 3, Color32::from_rgba_unmultiplied(10, 10, 16, 220));
-        p.galley(badge.min + vec2(5.0, 2.0), g, info());
+        p.rect_filled(badge, 2.0, glass_hud_fill());
+        p.galley(badge.min + vec2(8.0, 4.0), g, info());
     }
     if card.selecionado {
         let check = Rect::from_min_size(
-            egui::pos2(th.right() - 30.0, th.top() + 8.0),
-            vec2(22.0, 22.0),
+            egui::pos2(th.right() - 40.0, th.top() + 10.0),
+            vec2(30.0, 28.0),
         );
-        p.rect_filled(check, 4, accent());
+        chamfer_panel(p, check, CHAMFER_SM, accent(), Stroke::NONE, false, None);
         p.text(
             check.center(),
             Align2::CENTER_CENTER,
-            "✓",
-            FontId::new(14.0, semibold()),
+            "\u{E73E}",
+            FontId::new(19.0, icons()),
             ink(),
         );
     }
-    let text_y = th.bottom() + 10.0;
-    let mut title_job = egui::text::LayoutJob::simple_singleline(
-        card.titulo.to_uppercase(),
-        FontId::new(13.0, semibold()),
-        text(),
-    );
-    title_job.wrap = egui::text::TextWrapping::truncate_at_width(inner.width());
-    let title = ui.painter().layout_job(title_job);
-    ui.painter()
-        .galley(egui::pos2(inner.left(), text_y), title.clone(), text());
-    let mut sub_job = egui::text::LayoutJob::simple_singleline(
-        card.detalhe.to_uppercase(),
-        FontId::new(11.0, mono()),
-        muted_fg(),
-    );
-    sub_job.wrap = egui::text::TextWrapping::truncate_at_width(inner.width());
-    let sub = ui.painter().layout_job(sub_job);
-    ui.painter().galley(
-        egui::pos2(inner.left(), text_y + title.size().y + 4.0),
-        sub,
-        muted_fg(),
+    let color = if card.selecionado { accent() } else { text() };
+    let caption = if card.detalhe.is_empty() {
+        card.titulo.to_uppercase()
+    } else {
+        format!("{} · {}", card.titulo, card.detalhe).to_uppercase()
+    };
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(caption, FontId::new(12.5, mono()), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(th.width());
+    let g = p.layout_job(job);
+    p.galley(
+        egui::pos2(
+            th.left() + 2.0,
+            (th.bottom() + rect.bottom()) * 0.5 - g.size().y * 0.5,
+        ),
+        g,
+        color,
     );
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -913,56 +928,61 @@ fn peer_row_refinado(
         Some(CamadaPeer::Desconhecida) => warn(),
         None => muted_fg(),
     };
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        chamfer_avatar(ui, &p.name, 34.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CORNER_RADIUS,
+        s2(),
+        Stroke::new(1.0, line()),
+        egui::StrokeKind::Inside,
+    );
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(12.0, 8.0)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = 8.0;
+    if row
+        .add(
+            egui::Button::new(icon("\u{E711}", 14.0, mut_()))
+                .frame(false)
+                .min_size(vec2(24.0, 28.0)),
+        )
+        .on_hover_text(format!("Expulsar {}", p.name))
+        .clicked()
+    {
+        *kick_id = Some(p.id);
+    }
+    signal_bars(&mut row, signal_level(p.connected, p.rtt_ms, p.loss_pct)).on_hover_text(format!(
+        "RTT {} · perda {}",
+        linha.rtt,
+        p.loss_pct.map(|l| format!("{l:.1}%")).unwrap_or("–".into())
+    ));
+    egui::Frame::new()
+        .fill(cor.gamma_multiply(0.10))
+        .stroke(Stroke::new(1.0, cor.gamma_multiply(0.6)))
+        .corner_radius(3.0)
+        .inner_margin(Margin::symmetric(7, 3))
+        .show(&mut row, |ui| {
+            ui.label(hud_label(&linha.camada, 11.0, cor));
+        });
+    row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        chamfer_avatar(ui, &p.name, 38.0);
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.add(egui::Label::new(sb(&linha.nome, 13.5)).truncate());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(5.0);
+            ui.add(egui::Label::new(sb(&linha.nome, 15.0)).truncate());
             let sub = if !linha.conectado {
                 format!("Conectando · {}", linha.rtt)
             } else if linha.fraca {
                 format!("PC mais fraco · {}", linha.rtt)
             } else {
-                format!("PC · {}", linha.rtt)
+                linha.rtt.clone()
             };
-            ui.add(egui::Label::new(muted(sub, 10.5)).truncate());
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if ui
-                .add(
-                    egui::Button::new(icon("\u{E711}", 12.0, mut_()))
-                        .frame(false)
-                        .min_size(vec2(26.0, 26.0)),
-                )
-                .on_hover_text(format!("Expulsar {}", p.name))
-                .clicked()
-            {
-                *kick_id = Some(p.id);
-            }
-            signal_bars(ui, signal_level(p.connected, p.rtt_ms, p.loss_pct)).on_hover_text(
-                format!(
-                    "RTT {} · perda {}",
-                    linha.rtt,
-                    p.loss_pct.map(|l| format!("{l:.1}%")).unwrap_or("–".into())
-                ),
-            );
-            egui::Frame::new()
-                .fill(s2())
-                .stroke(Stroke::new(1.0, cor))
-                .corner_radius(3.0)
-                .inner_margin(Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(&linha.camada)
-                            .font(FontId::new(10.5, mono()))
-                            .color(cor),
-                    );
-                });
+            ui.add(egui::Label::new(hud_label(sub, 11.0, muted_fg())).truncate());
         });
     });
-    ui.add_space(8.0);
 }
 
 fn hud_cards(ui: &mut egui::Ui, hud: &HudValores) {
@@ -1034,57 +1054,52 @@ fn live_dock(
     cam_on: bool,
     audio_disponivel: bool,
 ) -> LiveDockAcoes {
-    let _ = audio_disponivel;
     let mut acoes = LiveDockAcoes::default();
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        if ghost(ui, "\u{E7F4}  TROCAR TELA", 40.0).clicked() {
-            acoes.trocar = true;
-        }
-        let audio_visivel_on = audio_on && audio_disponivel;
-        let audio_label = if audio_visivel_on {
-            "ÁUDIO ON"
-        } else {
-            "ÁUDIO OFF"
-        };
-        let audio_resp = ui
-            .add_enabled(
-                audio_disponivel,
-                egui::Button::new(
-                    RichText::new(audio_label)
-                        .font(FontId::new(11.0, mono()))
-                        .color(if audio_visivel_on { accent() } else { muted_fg() }),
-                )
-                .fill(s2())
-                .stroke(Stroke::new(1.0, if audio_visivel_on { accent() } else { line() }))
-                .min_size(vec2(124.0, 40.0)),
-            )
+    let height = ui.available_height();
+    let compact = ui.available_width() < 800.0;
+    centered_row(
+        ui,
+        "live-dock",
+        height,
+        if compact { 10.0 } else { 16.0 },
+        |ui| {
+            let trocar = hud_button(
+                ui,
+                I_SWAP,
+                "TROCAR TELA",
+                40.0,
+                0.0,
+                HudTone::neutral(info()),
+            );
+            acoes.trocar = trocar.clicked();
+            let audio = audio_on && audio_disponivel;
+            let (glyph, label) = if audio {
+                ("\u{E767}", "ÁUDIO ON")
+            } else {
+                ("\u{E74F}", "ÁUDIO OFF")
+            };
+            acoes.audio = ui
+            .add_enabled_ui(audio_disponivel, |ui| {
+                hud_button(ui, glyph, label, 40.0, 0.0, HudTone::switch(audio))
+            })
+            .inner
             .on_disabled_hover_text(
                 "Transmissão somente de webcam não transmite áudio. Ligue uma tela para usar o áudio.",
-            );
-        if audio_resp.clicked() {
-            acoes.audio = true;
-        }
-        let cam_label = if cam_on { "WEBCAM ON" } else { "WEBCAM OFF" };
-        let cam_resp = ui.add(
-            egui::Button::new(
-                RichText::new(cam_label)
-                    .font(FontId::new(11.0, mono()))
-                    .color(if cam_on { accent() } else { muted_fg() }),
             )
-            .fill(s2())
-            .stroke(Stroke::new(1.0, if cam_on { accent() } else { line() }))
-            .min_size(vec2(140.0, 40.0)),
-        );
-        if cam_resp.clicked() {
-            acoes.webcam = true;
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if danger(ui, "PARAR TRANSMISSÃO", 44.0).clicked() {
-                acoes.parar = true;
-            }
-        });
-    });
+            .clicked();
+            let (glyph, label) = if cam_on {
+                (I_WEBCAM, "WEBCAM ON")
+            } else {
+                (I_WEBCAM_OFF, "WEBCAM OFF")
+            };
+            acoes.webcam =
+                hud_button(ui, glyph, label, 40.0, 0.0, HudTone::switch(cam_on)).clicked();
+            let (rule, _) = ui.allocate_exact_size(vec2(1.0, 28.0), Sense::hover());
+            ui.painter()
+                .vline(rule.center().x, rule.y_range(), Stroke::new(1.0, line()));
+            acoes.parar = danger(ui, "\u{E71A}  PARAR TRANSMISSÃO", 46.0).clicked();
+        },
+    );
     acoes
 }
 
@@ -1382,45 +1397,36 @@ impl App {
         let mut toggle_clicked = false;
 
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(icon(I_WEBCAM, 20.0, if cam_on { accent() } else { mut_() }));
-            ui.label(dt("WEBCAM", 18.0).color(text()));
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let (glyph, cor) = if cam_on {
+                (I_WEBCAM, accent())
+            } else {
+                (I_WEBCAM_OFF, mut_())
+            };
+            ui.label(icon(glyph, 20.0, cor));
+            // In a narrow column the state label alone names the card.
+            if ui.available_width() > 270.0 {
+                ui.label(dt("WEBCAM", 18.0).color(text()));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let status = if cam_on { "ON" } else { "OFF" };
-                let status_resp = ui.add(
-                    egui::Button::new(
-                        RichText::new(status)
-                            .font(FontId::new(10.5, mono()))
-                            .color(if cam_on { accent() } else { muted_fg() }),
-                    )
-                    .frame(false)
-                    .fill(Color32::TRANSPARENT),
-                );
-                if status_resp.clicked() {
-                    toggle_clicked = true;
-                }
                 let mut st = cam_on;
                 if tactile_switch(ui, &mut st, accent(), enabled).changed() && st != cam_on {
                     toggle_clicked = true;
                 }
+                let rotulo = if !tem_cameras && !cam_on {
+                    "SEM WEBCAM"
+                } else if cam_on {
+                    "WEBCAM LIGADA"
+                } else {
+                    "LIGAR WEBCAM"
+                };
+                let botao = egui::Button::new(hud_label(rotulo, 11.0, cor)).frame(false);
+                if ui.add_enabled(enabled, botao).clicked() {
+                    toggle_clicked = true;
+                }
             });
         });
-        let rotulo = if !tem_cameras && !cam_on {
-            "SEM WEBCAM"
-        } else if cam_on {
-            "WEBCAM LIGADA"
-        } else {
-            "LIGAR WEBCAM"
-        };
-        let rotulo_resp = ui.add_enabled(
-            enabled,
-            egui::Button::new(sb(rotulo, 12.5))
-                .frame(false)
-                .fill(Color32::TRANSPARENT),
-        );
-        if rotulo_resp.clicked() {
-            toggle_clicked = true;
-        }
+        ui.add_space(4.0);
 
         if toggle_clicked {
             if cam_on {
@@ -1475,7 +1481,7 @@ impl App {
                 ui.painter().text(
                     preview_rect.center() - vec2(0.0, 8.0),
                     Align2::CENTER_CENTER,
-                    gl(I_WEBCAM),
+                    I_WEBCAM,
                     FontId::new(28.0, icons()),
                     accent(),
                 );
@@ -1487,11 +1493,15 @@ impl App {
                     accent(),
                 );
             }
-            paint_hud_brackets(ui.painter(), preview_rect.shrink(10.0), 16.0, 2.0, accent());
             glass_pill(
                 ui,
                 preview_rect.min + vec2(10.0, 10.0),
-                "PREVIEW · ESPELHADO",
+                // Leaves room for CAM ON in a narrow column.
+                if preview_rect.width() < 270.0 {
+                    "ESPELHADO"
+                } else {
+                    "PREVIEW · ESPELHADO"
+                },
                 accent(),
             );
             let galley = ui.painter().layout_no_wrap(
@@ -1522,7 +1532,7 @@ impl App {
             ui.painter().text(
                 preview_rect.center() - vec2(0.0, 8.0),
                 Align2::CENTER_CENTER,
-                gl(I_WEBCAM),
+                I_WEBCAM_OFF,
                 FontId::new(28.0, icons()),
                 dim(),
             );
@@ -1583,10 +1593,13 @@ impl App {
             ui.spacing_mut().item_spacing.x = 6.0;
             let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 3.0, info());
-            ui.label(
-                RichText::new("ATÉ 1080P · CAMADA BAIXA 360P30")
-                    .font(FontId::new(10.5, mono()))
-                    .color(info()),
+            ui.add(
+                egui::Label::new(
+                    RichText::new("ATÉ 1080P · CAMADA BAIXA 360P30")
+                        .font(FontId::new(10.5, mono()))
+                        .color(info()),
+                )
+                .truncate(),
             );
         });
     }
@@ -1648,7 +1661,7 @@ impl App {
             ui.painter().text(
                 preview_rect.center() - vec2(0.0, 10.0),
                 Align2::CENTER_CENTER,
-                gl(I_WEBCAM),
+                I_WEBCAM,
                 FontId::new(30.0, icons()),
                 live(),
             );
@@ -1673,7 +1686,7 @@ impl App {
             ui.painter().text(
                 preview_rect.center() - vec2(0.0, 10.0),
                 Align2::CENTER_CENTER,
-                gl(I_WEBCAM),
+                I_WEBCAM,
                 FontId::new(28.0, icons()),
                 dim(),
             );
@@ -1764,10 +1777,7 @@ impl App {
                     #[cfg(windows)]
                     let (titulo, detalhe) = {
                         let _ = name;
-                        (
-                            format!("Monitor {}", i + 1),
-                            format!("{w}×{h}{}", if i == 0 { " · principal" } else { "" }),
-                        )
+                        (format!("Monitor {}", i + 1), format!("{w}×{h}"))
                     };
                     #[cfg(target_os = "linux")]
                     let detalhe = if crate::capture::has_saved_selection(&self.cfg, m) {
@@ -1801,7 +1811,7 @@ impl App {
                             Some(CartaoFonte {
                                 choice: SourceChoice::Window(title.clone()),
                                 titulo: title.clone(),
-                                detalhe: "Janela aberta".into(),
+                                detalhe: String::new(),
                                 thumb: CartaoThumb::Icon(I_WINDOW),
                                 principal: false,
                                 selecionado: self.cfg.source == SourceChoice::Window(title.clone()),
@@ -2323,7 +2333,7 @@ impl App {
         } else {
             ("\u{E8C8}", "COPIAR LINK")
         };
-        let resp = cyan_button(ui, Some(glyph), label, 46.0, false);
+        let resp = cyan_button(ui, Some(glyph), label, 50.0, false);
         if resp.clicked() {
             self.copy(ui, link);
             ui.ctx().request_repaint_after(Duration::from_secs(2));
@@ -2344,70 +2354,36 @@ impl App {
         let card = ChamferFrame::new(surface())
             .cut(CHAMFER_LG)
             .stroke(Stroke::new(1.0, line()))
-            .margin(Margin::symmetric(22, 18))
+            .margin(Margin::same(fluid(ui.ctx(), 18.0, 24.0) as i8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.spacing_mut().item_spacing.y = 14.0;
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("LINK FIXO DA SALA")
-                            .font(FontId::new(10.5, mono()))
-                            .color(muted_fg()),
-                    );
+                    ui.label(hud_label("LINK FIXO DA SALA", 11.0, muted_fg()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::Frame::new()
                             .fill(s2())
                             .stroke(Stroke::new(1.0, line()))
-                            .corner_radius(3.0)
-                            .inner_margin(Margin::symmetric(8, 4))
+                            .corner_radius(CORNER_RADIUS)
+                            .inner_margin(Margin::symmetric(10, 3))
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("O link é fixo — vale para sempre.")
-                                        .font(FontId::new(9.5, mono()))
-                                        .color(muted_fg()),
-                                );
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(hud_label(
+                                    "O LINK É FIXO — VALE PARA SEMPRE.",
+                                    11.0,
+                                    muted_fg(),
+                                ));
+                                ui.label(icon(I_LOCK, 13.0, info()));
                             });
                     });
                 });
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let link_w = (ui.available_width() - 174.0).max(140.0);
-                    let (field, field_resp) =
-                        ui.allocate_exact_size(vec2(link_w, 46.0), Sense::click());
-                    chamfer_panel(
-                        ui.painter(),
-                        field,
-                        CHAMFER_SM,
-                        bg(),
-                        Stroke::new(1.0, line()),
-                        false,
-                        None,
-                    );
-                    let mut job = egui::text::LayoutJob::simple_singleline(
-                        link.to_string(),
-                        FontId::new(13.0, mono()),
-                        text(),
-                    );
-                    job.wrap = egui::text::TextWrapping::truncate_at_width(
-                        (field.width() - 24.0).max(40.0),
-                    );
-                    let galley = ui.painter().layout_job(job);
-                    ui.painter().galley(
-                        pos2(
-                            field.left() + 12.0,
-                            field.center().y - galley.size().y / 2.0,
-                        ),
-                        galley,
-                        text(),
-                    );
-                    field_resp
-                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, link));
+                let row = vec2(ui.available_width(), 50.0);
+                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                ui.allocate_ui_with_layout(row, layout, |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     button = Some(self.invite_copy_button(ui, link));
+                    link_field(ui, link, ui.available_width(), 50.0);
                 });
-                ui.label(muted(
-                    "Mande o link no grupo. Quem clicar entra direto.",
-                    12.0,
-                ));
             });
         paint_hud_brackets(ui.painter(), card.response.rect, 12.0, 2.0, info());
         button.unwrap_or_else(|| ui.allocate_response(vec2(1.0, 1.0), Sense::hover()))
@@ -2432,41 +2408,20 @@ impl App {
         let online = link.is_some();
         let rede = EstadoRede::da_sinalizacao(self.sinalizacao_status());
         let mut transmitir = None;
-        let mut abrir_config = false;
-        let mut sobre = false;
-        paint_tactical_bg(ui, vec2(0.5, 0.42), accent(), 0.85);
-        egui::Panel::top("inicio-header")
-            .resizable(false)
-            .exact_size(58.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(bg())
-                    .stroke(Stroke::new(1.0, line()))
-                    .inner_margin(Margin::symmetric(22, 0)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let (bar, _) = ui.allocate_exact_size(vec2(6.0, 24.0), Sense::hover());
-                    ui.painter().rect_filled(bar, 1.0, accent());
-                    ui.label(dt("INSTSCREEN", 18.0).color(text()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        if ghost(ui, "\u{E8B8}  Configurações", 34.0).clicked() {
-                            abrir_config = true;
-                        }
-                        status_badge(
-                            ui,
-                            if online {
-                                BadgeState::Online
-                            } else {
-                                rede.badge(false)
-                            },
-                        );
-                        sobre = true;
-                    });
-                });
-            });
+        let (header, body, footer) = page_rects(ui, footer_height(ui.ctx()));
+        paint_tactical_bg(ui, vec2(0.5, 0.42), accent(), 1.0);
+        page_header(ui, header, None, |ui| {
+            self.header_settings(ui);
+            status_badge(
+                ui,
+                if online {
+                    BadgeState::Online
+                } else {
+                    rede.badge(false)
+                },
+            );
+            self.header_assistir(ui);
+        });
         let mut rodape = format!(
             "{} ASSISTINDO · {}",
             self.sessions
@@ -2495,107 +2450,64 @@ impl App {
             rodape.push_str(" · ");
             rodape.push_str(extra);
         }
-        egui::Panel::bottom("inicio-footer")
-            .resizable(false)
-            .exact_size(42.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(surface())
+        page_footer(ui, footer, Some(info()), &rodape, version_label);
+        centered_page(ui, body, "share-inicio", 672.0, |ui| {
+            let ctx = ui.ctx().clone();
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(dt("SUA SALA ESTÁ PRONTA", fluid(&ctx, 36.0, 52.0)).color(text()));
+            ui.add_space(8.0);
+            ui.label(muted(
+                "Mande o link no grupo. Quem clicar entra direto.",
+                fluid(&ctx, 15.0, 17.0),
+            ));
+            ui.add_space(fluid(&ctx, 22.0, 32.0));
+            if let Some(link) = &link {
+                let _ = self.fixed_invite_card(ui, link);
+            } else {
+                ChamferFrame::new(surface())
+                    .cut(CHAMFER_LG)
                     .stroke(Stroke::new(1.0, line()))
-                    .inner_margin(Margin::symmetric(22, 0)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 3.0, info());
-                    ui.label(
-                        RichText::new(&rodape)
-                            .font(FontId::new(10.5, mono()))
-                            .color(muted_fg()),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .font(FontId::new(10.5, mono()))
-                                .color(muted_fg()),
-                        );
-                    });
-                });
-            });
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(24, 18))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("share-inicio")
-                    .auto_shrink(false)
+                    .margin(Margin::same(24))
                     .show(ui, |ui| {
-                        let avail = ui.available_width();
-                        let side = ((avail - 760.0) * 0.5).max(0.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(side);
-                            ui.vertical_centered(|ui| {
-                                ui.set_width((avail - side * 2.0).clamp(260.0, 760.0));
-                                ui.spacing_mut().item_spacing.y = 10.0;
-                                ui.label(
-                                    muted(
-                                        if online {
-                                            "SALA FIXA · CONVITE PRONTO"
-                                        } else {
-                                            "SALA FIXA · SEM CONVITE"
-                                        },
-                                        11.0,
-                                    ),
-                                );
-                                ui.label(dt("SUA SALA ESTÁ PRONTA", 38.0).color(text()));
-                                ui.label(muted(
-                                    "Mande o link no grupo. Quem clicar entra direto.",
-                                    15.0,
-                                ));
-                                ui.add_space(8.0);
-                                if let Some(link) = &link {
-                                    let _ = self.fixed_invite_card(ui, link);
-                                } else {
-                                    ChamferFrame::new(surface())
-                                        .cut(CHAMFER_LG)
-                                        .stroke(Stroke::new(1.0, line()))
-                                        .margin(Margin::symmetric(22, 18))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.label(
-                                                dt("SALA FIXA INDISPONÍVEL", 13.0)
-                                                    .color(muted_fg()),
-                                            );
-                                            ui.label(muted(
-                                                "Não foi possível preparar o convite fixo nesta janela. Você ainda pode transmitir por um link novo.",
-                                                13.0,
-                                            ));
-                                        });
-                                }
-                                ui.add_space(8.0);
-                                let cta = transmitir_cta(ui);
-                                if cta.clicked() {
-                                    self.escolher();
-                                }
-                                transmitir = Some(cta);
-                                ui.label(muted("Você escolhe a tela no próximo passo.", 12.0));
-                                if ghost(ui, "\u{E7FC}  Jogo em foco", 30.0)
-                                    .on_hover_text(
-                                        "Ctrl + Shift + G: detecta a janela/jogo em foco + áudio do processo e copia o link na hora",
-                                    )
-                                    .clicked()
-                                {
-                                    let ctx = ui.ctx().clone();
-                                    self.start_smart_game(&ctx);
-                                }
-                                sobre = true;
-                            });
-                        });
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.label(dt("SALA FIXA INDISPONÍVEL", 16.0).color(muted_fg()));
+                        ui.label(muted(
+                            "Não foi possível preparar o convite fixo nesta janela. Você ainda pode transmitir por um link novo.",
+                            13.0,
+                        ));
                     });
-            });
-        if abrir_config {
-            self.open_settings(super::SettingsTab::ShortcutsNet);
-        }
-        if sobre && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            }
+            ui.add_space(fluid(&ctx, 26.0, 40.0));
+            let atalho = if self.hotkey_ok {
+                "Ctrl + Shift + L inicia e para"
+            } else if cfg!(target_os = "linux") {
+                "Atalhos: veja Configurações"
+            } else {
+                "Atalho em uso por outro app"
+            };
+            let cta = transmitir_cta(ui).on_hover_text(atalho);
+            if cta.clicked() {
+                self.escolher();
+            }
+            transmitir = Some(cta);
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("Você escolhe a tela no próximo passo")
+                    .size(13.0)
+                    .color(text()),
+            );
+            ui.add_space(14.0);
+            if ghost(ui, "\u{E7FC}  Jogo em foco", 30.0)
+                .on_hover_text(
+                    "Ctrl + Shift + G: detecta a janela/jogo em foco + áudio do processo e copia o link na hora",
+                )
+                .clicked()
+            {
+                self.start_smart_game(&ctx);
+            }
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.escolher();
         }
         transmitir.unwrap_or_else(|| ui.allocate_response(vec2(1.0, 1.0), Sense::hover()))
@@ -2720,7 +2632,6 @@ impl App {
     fn escolher_tela(&mut self, ui: &mut egui::Ui) -> egui::Response {
         let mut start_clicked = false;
         let mut start_resp = None;
-        let mut do_voltar = false;
         let mut dock_audio_toggle = false;
         let mut pick: Option<SourceChoice> = None;
         let mut refresh_now = false;
@@ -2742,149 +2653,93 @@ impl App {
         let pending = self.share_pending();
         let pode = bloqueio.is_none() && !pending;
         let ctx_clone = ui.ctx().clone();
-        paint_tactical_bg(ui, vec2(0.36, 0.38), accent(), 0.9);
-
-        egui::Panel::bottom("picker-dock")
-            .resizable(false)
-            .exact_size(78.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(surface())
-                    .stroke(Stroke::new(1.0, line()))
-                    .inner_margin(Margin::symmetric(24, 0)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let mut st = pc_on;
-                    let sw = tactile_switch(ui, &mut st, accent(), true);
-                    if sw.changed() && st != pc_on {
-                        dock_audio_toggle = true;
-                    }
-                    let lit = st;
-                    let audio_label = format!("ÁUDIO DO PC · {}", if lit { "ON" } else { "OFF" });
-                    let audio_resp = ui.add(
-                        egui::Button::new(
-                            RichText::new(&audio_label)
-                                .font(FontId::new(11.0, mono()))
-                                .color(if lit { accent() } else { muted_fg() }),
-                        )
-                        .fill(s2())
-                        .stroke(Stroke::new(1.0, if lit { accent() } else { line() })),
-                    );
-                    if audio_resp.clicked() {
-                        dock_audio_toggle = true;
-                    }
-                    ui.label(muted(
-                        if lit {
-                            "Seus amigos ouvem o som do jogo"
-                        } else {
-                            "Só vídeo, sem som."
-                        },
-                        12.0,
-                    ));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
-                        let cta = ui.add_enabled_ui(pode, |ui| {
-                            let resp = ui.add_sized(vec2(214.0, 46.0), |ui: &mut egui::Ui| {
-                                primary(ui, "ENTRAR AO VIVO →")
-                            });
-                            if resp.clicked() {
-                                start_clicked = true;
-                            }
-                            resp
-                        });
-                        start_resp = Some(cta.inner);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(
-                                RichText::new(&simulcast)
-                                    .font(FontId::new(10.5, mono()))
-                                    .color(info()),
-                            );
-                            ui.label(muted(
-                                "Outras pessoas da sala também podem transmitir ao mesmo tempo.",
-                                11.5,
-                            ));
-                        });
+        let dock_h = fluid(&ctx_clone, 78.0, 92.0);
+        let margem = page_margin(&ctx_clone);
+        let (header, body, dock) = page_rects(ui, dock_h);
+        paint_tactical_bg(ui, vec2(0.36, 0.38), accent(), 0.8);
+        let brand_x = margem + 130.0;
+        let brand = page_header_at(ui, header, brand_x, None, |ui| {
+            let rede = EstadoRede::da_sinalizacao(self.sinalizacao_status());
+            status_badge(ui, rede.badge(pode));
+            ui.label(hud_label("PASSO 2/2", 12.0, muted_fg()));
+        });
+        let do_voltar = back_button(ui, header).clicked();
+        ui.painter().rect_filled(dock, 0.0, surface());
+        ui.painter()
+            .hline(dock.x_range(), dock.top() + 0.5, Stroke::new(1.0, line()));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(dock.shrink2(vec2(margem, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let mut st = pc_on;
+                if tactile_switch(ui, &mut st, accent(), true).changed() && st != pc_on {
+                    dock_audio_toggle = true;
+                }
+                ui.allocate_ui(vec2(250.0, 44.0), |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let label = format!("ÁUDIO DO PC · {}", if st { "ON" } else { "OFF" });
+                        let cor = if st { accent() } else { muted_fg() };
+                        let botao = egui::Button::new(hud_label(label, 12.0, cor)).frame(false);
+                        if ui.add(botao).clicked() {
+                            dock_audio_toggle = true;
+                        }
+                        ui.label(muted(
+                            if st {
+                                "Seus amigos ouvem o som do jogo"
+                            } else {
+                                "Só vídeo, sem som."
+                            },
+                            13.0,
+                        ));
                     });
                 });
-            });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cta = ui
+                        .add_enabled_ui(pode, |ui| primary(ui, "ENTRAR AO VIVO →"))
+                        .inner;
+                    start_clicked = cta.clicked();
+                    start_resp = Some(cta);
+                    ui.add(egui::Label::new(hud_label(&simulcast, 12.0, info())).truncate())
+                        .on_hover_text(
+                            "Outras pessoas da sala também podem transmitir ao mesmo tempo.",
+                        );
+                });
+            },
+        );
 
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(24, 14))
-            .show(ui, |ui| {
+        let conteudo = body.shrink2(vec2(margem, 0.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(conteudo), |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("picker-main")
                     .auto_shrink(false)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if ghost(ui, "←  VOLTAR", 32.0).clicked() {
-                                do_voltar = true;
-                            }
-                            let (bar, _) =
-                                ui.allocate_exact_size(vec2(6.0, 22.0), Sense::hover());
-                            ui.painter().rect_filled(bar, 1.0, accent());
-                            ui.label(dt("INSTSCREEN", 17.0).color(text()));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    let rede = EstadoRede::da_sinalizacao(
-                                        self.sinalizacao_status(),
-                                    );
-                                    status_badge(ui, rede.badge(pode));
-                                    egui::Frame::new()
-                                        .fill(s2())
-                                        .stroke(Stroke::new(1.0, line()))
-                                        .corner_radius(3.0)
-                                        .inner_margin(Margin::symmetric(8, 4))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("PASSO 2/2")
-                                                    .font(FontId::new(10.0, mono()))
-                                                    .color(muted_fg()),
-                                            );
-                                        });
-                                },
-                            );
-                        });
-                        ui.add_space(10.0);
+                        ui.add_space(fluid(&ctx_clone, 16.0, 32.0));
                         let mut aba = aba_ui;
                         ui.horizontal(|ui| {
-                            ui.label(dt("O QUE VOCÊ VAI MOSTRAR?", 28.0).color(text()));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let mut idx = if aba == FonteAba::Janelas {
-                                        1
-                                    } else {
-                                        0
-                                    };
-                                    ui.allocate_ui_with_layout(
-                                        vec2(228.0, 34.0),
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            segmented(
-                                                ui,
-                                                &["TELAS", "JANELAS"],
-                                                &mut idx,
-                                            );
-                                        },
-                                    );
-                                    let nova = if idx == 1 {
-                                        FonteAba::Janelas
-                                    } else {
-                                        FonteAba::Telas
-                                    };
-                                    if nova != aba {
-                                        aba = nova;
-                                        salvar_aba(ui, aba);
-                                    }
-                                },
+                            ui.label(
+                                dt("O QUE VOCÊ VAI MOSTRAR?", fluid(&ctx_clone, 26.0, 36.0))
+                                    .color(text()),
                             );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let mut idx = usize::from(aba == FonteAba::Janelas);
+                                ui.allocate_ui(vec2(228.0, 38.0), |ui| {
+                                    segmented(ui, &["TELAS", "JANELAS"], &mut idx);
+                                });
+                                let nova = if idx == 1 {
+                                    FonteAba::Janelas
+                                } else {
+                                    FonteAba::Telas
+                                };
+                                if nova != aba {
+                                    aba = nova;
+                                    salvar_aba(ui, aba);
+                                }
+                            });
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(fluid(&ctx_clone, 14.0, 28.0));
                         if let Some(b) = bloqueio {
                             banner_aviso(ui, b.mensagem());
                             ui.add_space(6.0);
@@ -2898,12 +2753,10 @@ impl App {
                         }
                         let gap = 18.0;
                         let avail = ui.available_width().max(320.0);
-                        let left_w = ((avail - gap) * 8.0 / 12.0).max(280.0);
-                        let right_w = (avail - gap - left_w).max(250.0);
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            ui.vertical(|ui| {
-                                ui.set_width(left_w);
+                        let right_w = ((avail - gap) / 3.0).max(250.0);
+                        let left_w = avail - gap - right_w;
+                        let topo = ui.cursor().min;
+                        let fim_esq = coluna(ui, topo, left_w, |ui| {
                                 ui.spacing_mut().item_spacing.y = 10.0;
                                 if aba == FonteAba::Janelas {
                                     let janelas = self.cartoes_fonte(FonteAba::Janelas);
@@ -2957,47 +2810,22 @@ impl App {
                                     }
                                 }
                                 ui.add_space(6.0);
-                                ChamferFrame::new(surface())
-                                    .cut(CHAMFER_MD)
-                                    .stroke(Stroke::new(1.0, line()))
-                                    .margin(Margin::symmetric(16, 14))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        section(
-                                            ui,
-                                            "ÁUDIO DO PC",
-                                            "o que seus amigos ouvem",
-                                            |ui| self.audio_picker(ui),
-                                        );
-                                    });
-                                ui.add_space(6.0);
-                                ChamferFrame::new(surface())
-                                    .cut(CHAMFER_MD)
-                                    .stroke(Stroke::new(1.0, line()))
-                                    .margin(Margin::symmetric(16, 14))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        section(
-                                            ui,
-                                            "QUALIDADE",
-                                            "cai sozinha se a rede de alguém não aguentar",
-                                            |ui| self.quality(ui),
-                                        );
-                                        ui.add_space(4.0);
-                                        section(ui, "CAPTURA", "", |ui| {
-                                            self.capture_options(ui)
-                                        });
-                                    });
+                                section(ui, "ÁUDIO DO PC", "o que seus amigos ouvem", |ui| {
+                                    self.audio_picker(ui)
+                                });
+                                section(
+                                    ui,
+                                    "QUALIDADE",
+                                    "cai sozinha se a rede de alguém não aguentar",
+                                    |ui| {
+                                        self.quality(ui);
+                                        self.capture_options(ui);
+                                    },
+                                );
                                 if let Some(aviso) = &aviso_soft {
                                     banner_aviso(ui, aviso);
                                 }
-                                ChamferFrame::new(surface())
-                                    .cut(CHAMFER_MD)
-                                    .stroke(Stroke::new(1.0, line()))
-                                    .margin(Margin::symmetric(16, 14))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        section(
+                                section(
                                             ui,
                                             "TRANSMITIR PARA OUTRA SALA",
                                             "com o link do dono",
@@ -3039,7 +2867,6 @@ impl App {
                                                 ));
                                             },
                                         );
-                                    });
                                 #[cfg(target_os = "linux")]
                                 {
                                     let saved = !self.cfg.screencast_tokens.is_empty()
@@ -3064,7 +2891,7 @@ impl App {
                                     }
                                 }
                                 ui.add_space(4.0);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if ghost(
                                         ui,
                                         "\u{E72C}  Atualizar fontes",
@@ -3083,8 +2910,7 @@ impl App {
                                     ));
                                 });
                             });
-                            ui.vertical(|ui| {
-                                ui.set_width(right_w);
+                        let fim_dir = coluna(ui, topo + vec2(left_w + gap, 0.0), right_w, |ui| {
                                 ChamferFrame::new(surface())
                                     .cut(CHAMFER_LG)
                                     .stroke(Stroke::new(1.0, line()))
@@ -3094,7 +2920,10 @@ impl App {
                                         self.webcam_card(ui, "picker");
                                     });
                             });
-                        });
+                        ui.allocate_rect(
+                            Rect::from_min_max(topo, pos2(topo.x + avail, fim_esq.max(fim_dir))),
+                            Sense::hover(),
+                        );
                     });
             });
 
@@ -3114,6 +2943,11 @@ impl App {
         }
         if convite_click {
             self.iniciar_transmissao_na_aba(aba_ui);
+        }
+        // Last, so the webcam card above cannot reopen the preview in this frame.
+        if brand.clicked() {
+            self.parar_preview_webcam();
+            self.ir_para_aba(super::Intencao::Inicio);
         }
         if do_voltar {
             self.sair_escolher();
@@ -3524,7 +3358,6 @@ impl App {
         let mut do_trocar = false;
         let mut do_webcam_toggle = false;
         let mut do_audio_toggle = false;
-        let mut do_settings = false;
         let mut kick_id: Option<u64> = None;
         let mut do_copy: Option<String> = None;
 
@@ -3605,244 +3438,111 @@ impl App {
         let fps_series: Vec<f32> = self.hist.iter().map(|s| s.fps).collect();
         let sent_series: Vec<f32> = self.hist.iter().map(|s| s.sent_mbps).collect();
         let p99_series: Vec<f32> = self.hist.iter().map(|s| s.p99).collect();
-        let rede_bars: Vec<f32> = self.hist.iter().map(|s| s.sent_mbps).collect();
+        let rede_nivel = match relay {
+            Some((c, _)) if c > 0 => 3,
+            _ => 0,
+        };
         let enc_label = enc.clone();
-        paint_tactical_bg(ui, vec2(0.5, 0.34), live(), 0.85);
+        let (header, body, dock) = page_rects(ui, 78.0);
+        paint_tactical_bg(ui, vec2(0.5, 0.62), live(), 0.8);
+        page_header(ui, header, None, |ui| {
+            self.header_settings(ui);
+            mono_chip(ui, &hms(started.elapsed()), 14.0, 36.0, text());
+            status_badge(ui, BadgeState::Live);
+            self.header_assistir(ui);
+            if self.sessions.len() > 1 {
+                for i in (0..self.sessions.len()).rev() {
+                    let n = self.sessions[i]
+                        .hub
+                        .peers()
+                        .iter()
+                        .filter(|p| p.connected)
+                        .count();
+                    let label = format!("Tela {} · {n}", i + 1);
+                    if toggle(ui, i == self.cur, &label, 28.0).clicked() {
+                        do_pick = Some(i);
+                    }
+                }
+            }
+        });
 
-        egui::Panel::bottom("live-dock")
-            .resizable(false)
-            .exact_size(78.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(bg())
-                    .stroke(Stroke::new(1.0, line()))
-                    .inner_margin(Margin::symmetric(24, 0)),
-            )
-            .show(ui, |ui| {
+        ui.painter().rect_filled(dock, 0.0, surface());
+        ui.painter()
+            .hline(dock.x_range(), dock.top() + 0.5, Stroke::new(1.0, line()));
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(dock.shrink2(vec2(20.0, 0.0))),
+            |ui| {
                 let acoes = live_dock(ui, audio_on, cam_on, sender_tracks.0);
-                if acoes.trocar {
-                    do_trocar = true;
-                }
-                if acoes.audio {
-                    do_audio_toggle = true;
-                }
-                if acoes.webcam {
-                    do_webcam_toggle = true;
-                }
-                if acoes.parar {
-                    do_stop = true;
-                }
-            });
+                do_trocar = acoes.trocar;
+                do_audio_toggle = acoes.audio;
+                do_webcam_toggle = acoes.webcam;
+                do_stop = acoes.parar;
+            },
+        );
 
-        egui::Panel::top("live-header")
-            .resizable(false)
-            .exact_size(58.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(bg())
-                    .stroke(Stroke::new(1.0, line()))
-                    .inner_margin(Margin::symmetric(24, 0)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let (bar, _) = ui.allocate_exact_size(vec2(6.0, 24.0), Sense::hover());
-                    ui.painter().rect_filled(bar, 1.0, live());
-                    ui.label(dt("INSTSCREEN", 17.0).color(text()));
-                    status_badge(ui, BadgeState::Live);
-                    ui.label(
-                        RichText::new(hms(started.elapsed()))
-                            .font(FontId::new(18.0, mono()))
-                            .color(text()),
-                    );
-                    if cam_on {
-                        indicador_cam_ui(ui, sender_tracks);
-                    }
-                    if self.sessions.len() > 1 {
-                        let tabs: Vec<(usize, String)> = self
-                            .sessions
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| {
-                                let n = s.hub.peers().iter().filter(|p| p.connected).count();
-                                (i, format!("Tela {} · {n}", i + 1))
-                            })
-                            .collect();
-                        for (i, label) in tabs {
-                            if toggle(ui, i == self.cur, &label, 26.0).clicked() {
-                                do_pick = Some(i);
-                            }
-                        }
-                    }
+        // 12-column grid of the design: 8 for the preview, 4 for the audience.
+        let ctx = ui.ctx().clone();
+        let pad = fluid(&ctx, 14.0, 24.0);
+        let gap = fluid(&ctx, 14.0, 24.0);
+        let grid_w = (body.width() - page_margin(&ctx) * 2.0).min(1200.0);
+        let grid = Rect::from_center_size(body.center(), vec2(grid_w, body.height() - pad * 2.0));
+        let rack_w = ((grid_w - gap * 11.0) / 12.0 * 4.0 + gap * 3.0).max(300.0);
+        let rack = Rect::from_min_max(pos2(grid.right() - rack_w, grid.top()), grid.max);
+        let main = Rect::from_min_max(grid.min, pos2(rack.left() - gap, grid.bottom()));
+
+        ChamferFrame::new(surface()).cut(CHAMFER_MD).paint(ui, rack);
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(rack.shrink(fluid(&ctx, 14.0, 20.0))),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.horizontal(|ui| {
+                    ui.label(dt(assistindo_titulo(&peers), 18.0).color(text()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ghost(ui, "\u{E8B8}  Configurações", 30.0).clicked() {
-                            do_settings = true;
-                        }
-                        if ghost(ui, "\u{E710}  Adicionar tela", 30.0)
-                            .on_hover_text(
-                                "Transmitir mais um monitor, janela ou câmera ao mesmo tempo",
-                            )
-                            .clicked()
-                        {
-                            do_add_screen = true;
-                        }
+                        mono_chip(ui, sala_tipo_label(private), 11.0, 24.0, muted_fg());
                     });
                 });
-            });
-
-        egui::Panel::right("live-rack")
-            .resizable(false)
-            .exact_size(if ui.available_width() > 900.0 {
-                380.0
-            } else {
-                330.0
-            })
-            .frame(
-                egui::Frame::new()
-                    .fill(surface())
-                    .stroke(Stroke::new(1.0, line())),
-            )
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("live-rack")
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 8.0;
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(14.0);
-                            ui.vertical(|ui| {
-                                ui.set_width((ui.available_width() - 14.0).max(120.0));
-                                ChamferFrame::new(s2())
-                                    .cut(CHAMFER_MD)
-                                    .stroke(Stroke::new(1.0, line()))
-                                    .margin(Margin::symmetric(14, 14))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.label(dt(assistindo_titulo(&peers), 20.0).color(text()));
-                                        ui.label(muted(assistindo_nota(private, &peers), 11.0));
-                                        ui.add_space(8.0);
-                                        if peers.is_empty() {
-                                            ui.label(muted(
-                                                "Ninguém ainda. Mande o link para os amigos.",
-                                                13.0,
-                                            ));
-                                            ui.add_space(4.0);
-                                        }
-                                        for p in peers.iter().filter(|p| p.connected) {
-                                            peer_row_refinado(
-                                                ui,
-                                                p,
-                                                &enc_state,
-                                                snap.target_kbps,
-                                                &mut kick_id,
-                                            );
-                                        }
-                                        let pendentes = pendentes_contagem(&peers);
-                                        if pendentes > 0 {
-                                            ui.label(muted(
-                                                format!("CONECTANDO ({pendentes})"),
-                                                11.0,
-                                            ));
-                                            ui.add_space(4.0);
-                                            for p in peers.iter().filter(|p| !p.connected) {
-                                                peer_row_refinado(
-                                                    ui,
-                                                    p,
-                                                    &enc_state,
-                                                    snap.target_kbps,
-                                                    &mut kick_id,
-                                                );
-                                            }
-                                        }
-                                        if let Some(link) = &link_sala {
-                                            ui.add_space(6.0);
-                                            let copied = self.was_copied(link);
-                                            let label = if copied {
-                                                "LINK COPIADO!"
-                                            } else {
-                                                "COPIAR LINK DA SALA"
-                                            };
-                                            let glyph = if copied {
-                                                "\u{E73E}"
-                                            } else {
-                                                "\u{E8C8}"
-                                            };
-                                            if cyan_button(ui, Some(glyph), label, 40.0, true)
-                                                .clicked()
-                                            {
-                                                do_copy = Some(link.clone());
-                                            }
-                                            if copied
-                                                && let Some((_, at)) = &self.copied
-                                            {
-                                                let left = Duration::from_secs(2)
-                                                    .saturating_sub(at.elapsed());
-                                                if !left.is_zero() {
-                                                    ui.ctx().request_repaint_after(left);
-                                                }
-                                            }
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(link)
-                                                        .font(FontId::new(10.0, mono()))
-                                                        .color(dim()),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(link);
-                                            if ghost(ui, "Novo link", 28.0)
-                                                .on_hover_text(
-                                                    "Gera um link novo e desconecta quem está com o antigo",
-                                                )
-                                                .clicked()
-                                            {
-                                                do_new_link = true;
-                                            }
-                                        }
-                                        ui.add_space(4.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            let (txt, c) = match relay {
-                                                Some((c, n)) if c > 0 => (
-                                                    format!(
-                                                        "Sinalização pela internet: ok ({c}/{n})"
-                                                    ),
-                                                    ok(),
-                                                ),
-                                                Some((_, n)) => (
-                                                    format!(
-                                                        "Sinalização: conectando (0/{n})"
-                                                    ),
-                                                    warn(),
-                                                ),
-                                                None => (
-                                                    "Sinalização pela internet desativada"
-                                                        .to_string(),
-                                                    warn(),
-                                                ),
-                                            };
-                                            let (r, _) = ui.allocate_exact_size(
-                                                vec2(8.0, 16.0),
-                                                Sense::hover(),
-                                            );
-                                            ui.painter().circle_filled(r.center(), 3.5, c);
-                                            ui.label(muted(txt, 11.5));
-                                            if let Some(lan) = &lan {
-                                                let t = if self.was_copied(lan) {
-                                                    "copiado!"
-                                                } else {
-                                                    "copiar link da rede local"
-                                                };
-                                                if ui
-                                                    .link(RichText::new(t).size(11.5))
-                                                    .clicked()
-                                                {
-                                                    do_copy = Some(lan.clone());
-                                                }
-                                            }
-                                        });
-                                        if let Some(state) = &admission {
+                let (rule, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+                ui.painter()
+                    .hline(rule.x_range(), rule.center().y, Stroke::new(1.0, line()));
+                let footer_h = if link_sala.is_some() { 82.0 } else { 0.0 };
+                let list_h = (ui.available_height() - footer_h).max(60.0);
+                ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("live-rack")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 12.0;
+                            if peers.is_empty() {
+                                ui.label(muted("Ninguém ainda. Mande o link para os amigos.", 14.0));
+                            }
+                            for p in peers.iter().filter(|p| p.connected) {
+                                peer_row_refinado(
+                                    ui,
+                                    p,
+                                    &enc_state,
+                                    snap.target_kbps,
+                                    &mut kick_id,
+                                );
+                            }
+                            let pendentes = pendentes_contagem(&peers);
+                            if pendentes > 0 {
+                                ui.label(hud_label(
+                                    format!("CONECTANDO ({pendentes})"),
+                                    11.0,
+                                    muted_fg(),
+                                ));
+                                for p in peers.iter().filter(|p| !p.connected) {
+                                    peer_row_refinado(
+                                        ui,
+                                        p,
+                                        &enc_state,
+                                        snap.target_kbps,
+                                        &mut kick_id,
+                                    );
+                                }
+                            }
+                            if let Some(state) = &admission {
                                             match state {
                                                 crate::relay::TransmitterState::Waiting => {
                                                     ui.label(muted(
@@ -3872,226 +3572,258 @@ impl App {
                                                 }
                                             }
                                         }
-                                    });
-                                if legacy_audio {
-                                    audio_legacy_warning(ui);
-                                    ui.add_space(4.0);
-                                }
-                                ChamferFrame::new(s2())
-                                    .cut(CHAMFER_MD)
-                                    .stroke(Stroke::new(1.0, line()))
-                                    .margin(Margin::symmetric(14, 12))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        section(ui, "QUEM PODE ENTRAR", "", |ui| {
-                                            self.access(ui)
-                                        });
-                                    });
-                                ui.add_space(6.0);
-                            });
+                            if legacy_audio {
+                                audio_legacy_warning(ui);
+                            }
                         });
+                });
+                if let Some(link) = &link_sala {
+                    let copied = self.was_copied(link);
+                    let (glyph, label) = if copied {
+                        ("\u{E73E}", "LINK COPIADO!")
+                    } else {
+                        ("\u{E8C8}", "COPIAR LINK DA SALA")
+                    };
+                    let width = ui.available_width();
+                    if hud_button(ui, glyph, label, 46.0, width, HudTone::cyan_outline())
+                        .on_hover_text(link)
+                        .clicked()
+                    {
+                        do_copy = Some(link.clone());
+                    }
+                    if copied && let Some((_, at)) = &self.copied {
+                        let left = Duration::from_secs(2).saturating_sub(at.elapsed());
+                        if !left.is_zero() {
+                            ui.ctx().request_repaint_after(left);
+                        }
+                    }
+                    centered_row(ui, "rack-links", 20.0, 14.0, |ui| {
+                        if ui
+                            .link(RichText::new("Novo link").size(12.0).color(muted_fg()))
+                            .on_hover_text("Gera um link novo e desconecta quem está com o antigo")
+                            .clicked()
+                        {
+                            do_new_link = true;
+                        }
+                        if let Some(lan) = &lan {
+                            let t = if self.was_copied(lan) {
+                                "copiado!"
+                            } else {
+                                "copiar link da rede local"
+                            };
+                            if ui.link(RichText::new(t).size(12.0).color(muted_fg())).clicked() {
+                                do_copy = Some(lan.clone());
+                            }
+                        }
                     });
-            });
+                }
+            },
+        );
 
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(24, 14))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("live-main")
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 8.0;
-                        let avail_w = ui.available_width().max(280.0);
-                        let max_h =
-                            (ui.available_height() - 56.0 - HUD_TELEMETRY_HEIGHT - 26.0).max(150.0);
-                        let ph = (avail_w * 9.0 / 16.0).min(max_h).max(140.0);
-                        let pw = (ph * 16.0 / 9.0).min(avail_w).max(200.0);
-                        let side = ((avail_w - pw) * 0.5).max(0.0);
-                        let r = ui
-                            .horizontal(|ui| {
-                                ui.add_space(side);
-                                let (rect, _) =
-                                    ui.allocate_exact_size(vec2(pw, ph), Sense::hover());
-                                rect
-                            })
-                            .inner;
-                        chamfer_panel(
-                            ui.painter(),
-                            r,
-                            CHAMFER_MD,
-                            bg(),
-                            Stroke::new(1.5, live()),
-                            true,
-                            None,
+        ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("live-main")
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let avail_w = ui.available_width().max(280.0);
+                    let max_h = (main.height() - HUD_TELEMETRY_HEIGHT - gap - 2.0).max(150.0);
+                    let ph = (avail_w * 9.0 / 16.0).min(max_h);
+                    let (slot, _) = ui.allocate_exact_size(vec2(avail_w, ph), Sense::hover());
+                    let r = Rect::from_center_size(
+                        slot.center(),
+                        vec2((ph * 16.0 / 9.0).min(avail_w), ph),
+                    );
+                    chamfer_panel(
+                        ui.painter(),
+                        r,
+                        CHAMFER_MD,
+                        bg(),
+                        Stroke::new(2.0, live()),
+                        true,
+                        None,
+                    );
+                    let pip_w = (r.width() * 0.285).clamp(170.0, 226.0);
+                    if on {
+                        self.self_view.paint(
+                            ui,
+                            crate::video::fit(r.shrink(3.0), size.0, size.1),
+                            preview,
                         );
-                        if on {
-                            self.self_view.paint(
-                                ui,
-                                crate::video::fit(r.shrink(3.0), size.0, size.1),
-                                preview,
+                    } else {
+                        // Beside the webcam inset, never under it.
+                        let livre = if cam_on && r.width() < 900.0 {
+                            r.with_max_x(r.right() - pip_w - 24.0)
+                        } else {
+                            r
+                        };
+                        let g = ui.painter().layout(
+                            "Prévia desligada: \"Mostrar prévia\" exibe o que os amigos veem"
+                                .into(),
+                            FontId::proportional(13.0),
+                            dim(),
+                            (livre.width() - 40.0).max(80.0),
+                        );
+                        ui.painter().text(
+                            livre.center() - vec2(0.0, 14.0),
+                            Align2::CENTER_CENTER,
+                            "\u{E890}",
+                            FontId::new(34.0, icons()),
+                            dim(),
+                        );
+                        ui.painter().galley(
+                            livre.center() + vec2(-g.size().x * 0.5, 12.0),
+                            g,
+                            dim(),
+                        );
+                    }
+                    glass_pill(ui, r.min + vec2(16.0, 14.0), "PREVIEW AO VIVO", live());
+                    let legenda = self.legenda_hud_sessao();
+                    glass_text(
+                        ui,
+                        pos2(r.left() + 16.0, r.bottom() - 42.0),
+                        "\u{E7F4}",
+                        &legenda,
+                        accent(),
+                    );
+                    if cam_on {
+                        let pip_h = pip_w * 9.0 / 16.0;
+                        let pip = Rect::from_min_size(
+                            pos2(r.right() - pip_w - 18.0, r.bottom() - pip_h - 58.0),
+                            vec2(pip_w, pip_h),
+                        );
+                        ChamferFrame::new(bg())
+                            .stroke(Stroke::new(1.5, accent()))
+                            .cut(CHAMFER_SM)
+                            .paint(ui, pip);
+                        let inner = pip.shrink(2.0);
+                        if let Some(frame) = &live_frame {
+                            let tex = preview_texture_id(
+                                ui.ctx(),
+                                &mut self.webcam_live_tex,
+                                "webcam-live",
+                                frame,
                             );
+                            pintar_quadro_espelhado(ui, tex, inner, frame);
                         } else {
                             ui.painter().text(
-                                r.center() - vec2(0.0, 12.0),
+                                inner.center(),
                                 Align2::CENTER_CENTER,
-                                gl("\u{E890}"),
-                                FontId::new(30.0, icons()),
-                                dim(),
-                            );
-                            ui.painter().text(
-                                r.center() + vec2(0.0, 22.0),
-                                Align2::CENTER_CENTER,
-                                "Prévia desligada: \"Mostrar prévia\" exibe o que os amigos veem",
-                                FontId::proportional(13.0),
-                                dim(),
+                                I_WEBCAM,
+                                FontId::new(28.0, icons()),
+                                accent(),
                             );
                         }
-                        glass_pill(ui, r.min + vec2(12.0, 12.0), "AO VIVO", live());
-                        glass_text(
+                        glass_pill(
                             ui,
-                            pos2(r.left() + 12.0, r.bottom() - 32.0),
-                            &format!("{} · {}", qual.to_uppercase(), enc_label.to_uppercase()),
-                            info(),
+                            pos2(pip.left() + 6.0, pip.bottom() - 34.0),
+                            "VOCÊ · CAM",
+                            accent(),
                         );
-                        if cam_on {
-                            let pip_w = (r.width() * 0.26).clamp(190.0, 240.0);
-                            let pip_h = pip_w * 9.0 / 16.0;
-                            let pip = Rect::from_min_size(
-                                pos2(r.right() - pip_w - 14.0, r.bottom() - pip_h - 14.0),
-                                vec2(pip_w, pip_h),
-                            );
-                            chamfer_panel(
-                                ui.painter(),
-                                pip,
-                                CHAMFER_SM,
-                                Color32::from_rgb(10, 10, 16),
-                                Stroke::new(1.5, info()),
-                                true,
-                                None,
-                            );
-                            let inner = pip.shrink(2.0);
-                            if let Some(frame) = &live_frame {
-                                let tex = preview_texture_id(
-                                    ui.ctx(),
-                                    &mut self.webcam_live_tex,
-                                    "webcam-live",
-                                    frame,
-                                );
-                                pintar_quadro_espelhado(ui, tex, inner, frame);
-                            } else {
-                                ui.painter().text(
-                                    inner.center(),
-                                    Align2::CENTER_CENTER,
-                                    gl(I_WEBCAM),
-                                    FontId::new(26.0, icons()),
-                                    accent(),
-                                );
+                    }
+                    ui.add_space(gap);
+                    grade_telemetria(
+                        ui,
+                        &[
+                            (
+                                "TAXA",
+                                hud.taxa.as_str(),
+                                accent(),
+                                TelemetryGraph::Sparkline(&fps_series),
+                            ),
+                            (
+                                "BITRATE",
+                                hud.bitrate.as_str(),
+                                text(),
+                                TelemetryGraph::Bars(&sent_series),
+                            ),
+                            (
+                                "LATÊNCIA",
+                                hud.encode_p99.as_str(),
+                                info(),
+                                TelemetryGraph::Sparkline(&p99_series),
+                            ),
+                            (
+                                "REDE",
+                                hud.rede.as_str(),
+                                info(),
+                                TelemetryGraph::Signal(rede_nivel),
+                            ),
+                        ],
+                    );
+                    ui.add_space(gap);
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    if let Some(w) = warning {
+                        banner_aviso(ui, &aviso_software_live(w, &qual));
+                    }
+                    if let Some(err) = self.live_webcam_error.clone() {
+                        banner_aviso(ui, &err);
+                    } else if let Some(err) = &preview_err {
+                        banner_aviso(ui, err);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let t = if on {
+                            "\u{ED1A}  Ocultar prévia"
+                        } else {
+                            "\u{E890}  Mostrar prévia"
+                        };
+                        if ghost(ui, t, 32.0).clicked()
+                            && let Some(s) = self.sessions.get(self.cur)
+                        {
+                            let c = ui.ctx().clone();
+                            s.set_preview_repaint(!on, Arc::new(move || c.request_repaint()));
+                        }
+                        let cur_on = self.cfg.cursor;
+                        if toggle(ui, cur_on, "CURSOR", 32.0)
+                            .on_hover_text("Mostrar ou ocultar o cursor do mouse ao vivo")
+                            .clicked()
+                        {
+                            self.cfg.cursor = !cur_on;
+                            self.cfg.save();
+                            if let Some(s) = self.sessions.get(self.cur) {
+                                s.set_cursor(self.cfg.cursor);
                             }
-                            paint_hud_brackets(ui.painter(), pip.shrink(8.0), 12.0, 2.0, info());
-                            let caption = match &live_frame {
-                                Some(f) => format!("VOCÊ · CAM · {}P30", f.height),
-                                None => "VOCÊ · CAM".to_string(),
-                            };
-                            glass_pill(ui, pip.min + vec2(8.0, 8.0), &caption, info());
                         }
-                        ui.add_space(4.0);
-                        let legenda = self.legenda_hud_sessao();
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&legenda)
-                                            .font(FontId::new(11.5, mono()))
-                                            .color(muted_fg()),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(
-                                        RichText::new(qual.to_uppercase())
-                                            .font(FontId::new(11.5, mono()))
-                                            .color(info()),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(muted(format!("· {enc_label}"), 10.5))
-                                            .truncate(),
-                                    );
-                                });
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let cur_on = self.cfg.cursor;
-                                    if toggle(ui, cur_on, "Cursor", 28.0)
-                                        .on_hover_text(
-                                            "Mostrar ou ocultar o cursor do mouse ao vivo",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.cfg.cursor = !cur_on;
-                                        self.cfg.save();
-                                        if let Some(s) = self.sessions.get(self.cur) {
-                                            s.set_cursor(self.cfg.cursor);
-                                        }
-                                    }
-                                    let t = if on {
-                                        "\u{ED1A}  Ocultar prévia"
-                                    } else {
-                                        "\u{E890}  Mostrar prévia"
-                                    };
-                                    if ghost(ui, t, 28.0).clicked()
-                                        && let Some(s) = self.sessions.get(self.cur)
-                                    {
-                                        let c = ui.ctx().clone();
-                                        s.set_preview_repaint(
-                                            !on,
-                                            Arc::new(move || c.request_repaint()),
-                                        );
-                                    }
-                                },
-                            );
-                        });
-                        if let Some(w) = warning {
-                            banner_aviso(ui, &aviso_software_live(w, &qual));
+                        if ghost(ui, "\u{E710}  Adicionar tela", 32.0)
+                            .on_hover_text(
+                                "Transmitir mais um monitor, janela ou câmera ao mesmo tempo",
+                            )
+                            .clicked()
+                        {
+                            do_add_screen = true;
                         }
-                        if let Some(err) = self.live_webcam_error.clone() {
-                            banner_aviso(ui, &err);
-                        } else if let Some(err) = &preview_err {
-                            banner_aviso(ui, err);
+                        if cam_on {
+                            indicador_cam_ui(ui, sender_tracks);
                         }
-                        grade_telemetria(
-                            ui,
-                            &[
-                                (
-                                    "TAXA",
-                                    hud.taxa.as_str(),
-                                    accent(),
-                                    TelemetryGraph::Sparkline(&fps_series),
-                                ),
-                                (
-                                    "BITRATE",
-                                    hud.bitrate.as_str(),
-                                    text(),
-                                    TelemetryGraph::Sparkline(&sent_series),
-                                ),
-                                (
-                                    "LATÊNCIA",
-                                    hud.encode_p99.as_str(),
-                                    info(),
-                                    TelemetryGraph::Sparkline(&p99_series),
-                                ),
-                                (
-                                    "REDE",
-                                    hud.rede.as_str(),
-                                    info(),
-                                    TelemetryGraph::Bars(&rede_bars),
-                                ),
-                            ],
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let (txt, c) = match relay {
+                            Some((c, n)) if c > 0 => {
+                                (format!("Sinalização pela internet: ok ({c}/{n})"), ok())
+                            }
+                            Some((_, n)) => (format!("Sinalização: conectando (0/{n})"), warn()),
+                            None => ("Sinalização pela internet desativada".to_string(), warn()),
+                        };
+                        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, c);
+                        ui.add(
+                            egui::Label::new(muted(
+                                format!("{txt} · {} · {enc_label}", qual.to_uppercase()),
+                                12.0,
+                            ))
+                            .truncate(),
                         );
                     });
-            });
+                    section(
+                        ui,
+                        "QUEM PODE ENTRAR",
+                        assistindo_nota(private, &peers).as_str(),
+                        |ui| self.access(ui),
+                    );
+                });
+        });
 
         if let Some(text) = do_copy {
             self.copy(ui, &text);
@@ -4107,9 +3839,6 @@ impl App {
         }
         if let Some(i) = do_pick {
             self.show_share(i);
-        }
-        if do_settings {
-            self.open_settings(super::SettingsTab::ShortcutsNet);
         }
         if do_trocar {
             let sessao = self.sessions.get(self.cur);
@@ -4534,7 +4263,7 @@ impl App {
                     ui.painter().text(
                         r.center() - vec2(0.0, 12.0),
                         Align2::CENTER_CENTER,
-                        gl("\u{E890}"),
+                        "\u{E890}",
                         FontId::new(30.0, icons()),
                         dim(),
                     );
@@ -4699,7 +4428,7 @@ fn audio_legacy_warning(ui: &mut egui::Ui) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::app::theme::{fonts, style};
     use crate::app::{App, Intencao, OwnerPresence, Tela, fixed_invite_link};
@@ -5282,19 +5011,7 @@ mod tests {
         output
     }
 
-    fn chamfer_path_rect(points: &[egui::Pos2]) -> Rect {
-        let mut min = points[0];
-        let mut max = points[0];
-        for p in points {
-            min.x = min.x.min(p.x);
-            min.y = min.y.min(p.y);
-            max.x = max.x.max(p.x);
-            max.y = max.y.max(p.y);
-        }
-        Rect::from_min_max(min, max)
-    }
-
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Debug)]
     struct TelemetryCardFrame {
         rect: Rect,
         clip_rect: Rect,
@@ -5308,18 +5025,13 @@ mod tests {
         borders: &mut Vec<(Rect, Rect)>,
     ) {
         match shape {
-            egui::Shape::Path(path) if path.points.len() == 6 => {
-                let rect = chamfer_path_rect(&path.points);
-                if path.fill == glass_hud_fill() {
-                    fills.push((rect, clip_rect));
-                } else if path.fill == Color32::TRANSPARENT
-                    && path.stroke.width > 0.0
-                    && matches!(
-                        path.stroke.color,
-                        eframe::epaint::ColorMode::Solid(color) if color == border()
-                    )
-                {
-                    borders.push((rect, clip_rect));
+            // Flat card: fill and inner 1 px border in one shape.
+            egui::Shape::Rect(r)
+                if r.fill == surface() && (r.rect.height() - HUD_TELEMETRY_HEIGHT).abs() < 1.0 =>
+            {
+                fills.push((r.rect, clip_rect));
+                if r.stroke.color == border() {
+                    borders.push((r.rect.shrink(0.5), clip_rect));
                 }
             }
             egui::Shape::Vec(v) => {
@@ -5570,7 +5282,7 @@ mod tests {
         let out = run_picker_ui(&ctx, &mut app, vec![]);
         assert!(has_text(&out, "CAM ON"), "active preview seal");
         assert!(has_text(&out, "CÂMERA PRONTA"));
-        assert!(!has_text(&out, "PRÉVIA AO VIVO"));
+        assert!(!has_text(&out, "PREVIEW AO VIVO"));
         assert!(has_text(&out, "DISPOSITIVO DE VÍDEO"));
 
         // Turning it off returns to screen-only.
@@ -7517,7 +7229,7 @@ mod tests {
         fonts(&ctx);
         style(&ctx);
 
-        for aba in ["Assistir", "Configurações", "Transmitir"] {
+        for aba in ["VOLTAR", "INSTSCREEN"] {
             app.nav = Intencao::Inicio;
             app.adding_share = false;
             app.escolher();

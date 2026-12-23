@@ -4,8 +4,9 @@
 pub(crate) use crate::media::webcam::*;
 
 use anyhow::{Context, Result, anyhow, bail};
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
@@ -73,16 +74,11 @@ pub fn list() -> Vec<Source> {
 /// Some cameras drop off the device list for 1-3 s after being closed, so stop -> start
 /// (or the size probe right before streaming) retries instead of failing.
 fn open(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
-    open_until(link, || false).map(|(r, _src, w, h, stride)| (r, w, h, stride))
+    open_until(link, || false)
 }
 
-/// Opens the camera with a cancellable retry loop. The source is returned
-/// alongside the reader so preview shutdown can call `Shutdown` to unblock a
-/// pending synchronous `ReadSample`.
-fn open_until(
-    link: &str,
-    stop: impl Fn() -> bool,
-) -> Result<(IMFSourceReader, IMFMediaSource, u32, u32, isize)> {
+/// Opens the camera with a cancellable retry loop.
+fn open_until(link: &str, stop: impl Fn() -> bool) -> Result<(IMFSourceReader, u32, u32, isize)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if stop() {
@@ -104,7 +100,7 @@ fn open_until(
 }
 
 /// Opens the camera at its largest mode up to 1080p (then highest fps), delivering RGB32.
-fn open_once(link: &str) -> Result<(IMFSourceReader, IMFMediaSource, u32, u32, isize)> {
+fn open_once(link: &str) -> Result<(IMFSourceReader, u32, u32, isize)> {
     let act = devices_in_mf()?
         .into_iter()
         .find(|a| {
@@ -154,7 +150,11 @@ fn open_once(link: &str) -> Result<(IMFSourceReader, IMFMediaSource, u32, u32, i
         r.SetCurrentMediaType(VIDEO, None, &t)
             .context("formato da webcam não suportado")?;
         let (w, h, stride) = current_format(&r)?;
-        Ok((r, src, w, h, stride))
+        SIZES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(link.to_string(), (w, h));
+        Ok((r, w, h, stride))
     }
 }
 
@@ -171,7 +171,20 @@ unsafe fn current_format(r: &IMFSourceReader) -> Result<(u32, u32, isize)> {
     }
 }
 
+/// Frame size of each camera already opened, by link. The mode choice is deterministic, and
+/// opening + closing a camera just to read its size takes ~0.7 s on the UI thread.
+static SIZES: Mutex<BTreeMap<String, (u32, u32)>> = Mutex::new(BTreeMap::new());
+
 pub fn size(link: &str) -> Result<(u32, u32)> {
+    let known = SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(link)
+        .copied();
+    // An unplugged camera still fails: `Cam::start` opens the real device right after this.
+    if let Some(size) = known {
+        return Ok(size);
+    }
     let _com = ComGuard::init();
     let _mf = MfGuard::init()?;
     open(link).map(|(_, w, h, _)| (w, h))
@@ -180,6 +193,8 @@ pub fn size(link: &str) -> Result<(u32, u32)> {
 /// Reader thread; stops (and releases the camera) on drop.
 pub struct Cam {
     stop: Arc<AtomicBool>,
+    /// The capture loop ended: `on_frame` will not run again.
+    idle: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -187,19 +202,15 @@ impl Drop for Cam {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
         if let Some(t) = self.thread.take() {
-            // Bounded wait: a hung USB webcam inside ReadSample must not freeze the UI forever.
-            let done = std::sync::Arc::new(AtomicBool::new(false));
-            let d2 = done.clone();
-            let waiter = std::thread::spawn(move || {
-                let _ = t.join();
-                d2.store(true, Relaxed);
-            });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while !done.load(Relaxed) && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            if done.load(Relaxed) {
-                let _ = waiter.join();
+            // Wait only for the capture loop (at most one frame), so no frame arrives after the
+            // drop. Closing the camera takes ~0.8 s in the driver and stays on the worker. Bounded:
+            // a hung USB webcam inside ReadSample must not freeze the UI.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !self.idle.load(Relaxed)
+                && !t.is_finished()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
     }
@@ -217,6 +228,8 @@ impl Cam {
         let link = link.to_string();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
+        let idle = Arc::new(AtomicBool::new(false));
+        let idle2 = idle.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("instscreen-webcam".into())
@@ -262,7 +275,7 @@ impl Cam {
                             != 0
                     {
                         closed.store(true, Relaxed); // unplugged or taken by another app
-                        return;
+                        break;
                     }
                     if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0
                         && let Ok((nw, nh, ns)) = unsafe { current_format(&r) }
@@ -286,12 +299,15 @@ impl Cam {
                     }
                     on_frame(&tex, t);
                 }
+                drop(on_frame);
+                idle2.store(true, Relaxed);
             })?;
         ready_rx
             .recv()
             .map_err(|_| anyhow!("webcam: thread morreu"))??;
         Ok(Self {
             stop,
+            idle,
             thread: Some(thread),
         })
     }
@@ -483,25 +499,22 @@ impl WebcamPreview {
                     return;
                 }
             };
-            let (r, src, mut w, mut h, mut stride) =
-                match open_until(&link, || ctx.stop_requested()) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !ctx.stop_requested() {
-                            ctx.fail(format!("{e:#}"));
-                        }
-                        return;
+            let (r, mut w, mut h, mut stride) = match open_until(&link, || ctx.stop_requested()) {
+                Ok(v) => v,
+                Err(e) => {
+                    if !ctx.stop_requested() {
+                        ctx.fail(format!("{e:#}"));
                     }
-                };
+                    return;
+                }
+            };
             if ctx.stop_requested() {
                 return;
             }
-            let source = SendCom(src);
-            let cancel_source = SendCom(source.0.clone());
-            ctx.set_cancel(move || unsafe {
-                let src = cancel_source;
-                let _ = src.0.Shutdown();
-            });
+            // No `set_cancel` here: `IMFMediaSource::Shutdown` does not wake a pending
+            // synchronous `ReadSample`, so shutting the camera down from the UI thread left this
+            // worker blocked forever and froze the app. The stop flag is seen at the next frame;
+            // releasing the reader then shuts the camera down.
             while !ctx.stop_requested() {
                 let (mut flags, mut s) = (0u32, None);
                 let ok =
@@ -533,10 +546,9 @@ impl WebcamPreview {
                     ctx.publish(w, h, rgba);
                 }
             }
-            ctx.clear_cancel();
-            drop(source);
         })?;
-        Ok(preview)
+        // Closing the camera takes ~0.8 s in the driver; `open_until` retries meanwhile.
+        Ok(preview.releasing_in_background())
     }
 }
 
@@ -612,5 +624,83 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(2));
         drop(p);
         assert!(n.load(super::Relaxed) > 10);
+    }
+
+    /// Needs a camera: `cargo test webcam_preview_cycles -- --ignored --nocapture`.
+    /// Mirrors the UI thread (STA, no message pump while dropping).
+    #[test]
+    #[ignore]
+    fn webcam_preview_cycles_never_block_the_ui_thread() {
+        use std::time::{Duration, Instant};
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        let t = Instant::now();
+        let cams = super::list();
+        println!("list: {:?}", t.elapsed());
+        let Some(super::Source::Webcam { link, .. }) = cams.first() else {
+            panic!("nenhuma webcam");
+        };
+        // 0 ms: dropped while opening; the others: dropped while streaming.
+        for wait_ms in [1500u64, 0, 200, 800, 2500, 1500] {
+            let t = Instant::now();
+            let preview = super::WebcamPreview::start(link).unwrap();
+            let start = t.elapsed();
+            let mut first = None;
+            let mut size = (0, 0);
+            while t.elapsed() < Duration::from_millis(wait_ms) {
+                if let Some(f) = preview.latest() {
+                    first.get_or_insert_with(|| t.elapsed());
+                    size = (f.width, f.height);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let seq = preview.latest().map(|f| f.seq);
+            let error = preview.error();
+            let t = Instant::now();
+            drop(preview);
+            let dropped = t.elapsed();
+            println!(
+                "wait {wait_ms} ms: start {start:?}, first {first:?}, {size:?}, seq {seq:?}, err {error:?}, drop {dropped:?}"
+            );
+            assert!(
+                dropped < Duration::from_millis(50),
+                "Drop bloqueou a UI por {dropped:?}"
+            );
+        }
+        // Prévia -> ao vivo: a captura reabre a câmera logo depois do Drop.
+        let preview = super::WebcamPreview::start(link).unwrap();
+        while preview.latest().is_none() && preview.error().is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let t = Instant::now();
+        drop(preview);
+        println!("handover drop {:?}", t.elapsed());
+        let gpu = crate::gpu::Gpu::new().unwrap();
+        for round in 0..3 {
+            let t = Instant::now();
+            println!("size {:?} em {:?}", super::size(link), t.elapsed());
+            let t = Instant::now();
+            let closed = std::sync::Arc::new(super::AtomicBool::new(false));
+            let n = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let n2 = n.clone();
+            let cb = Box::new(move |_: &super::ID3D11Texture2D, _| {
+                n2.fetch_add(1, super::Relaxed);
+            });
+            let cam = super::Cam::start(&gpu, link, 30, cb, closed.clone()).unwrap();
+            println!("Cam::start {:?}", t.elapsed());
+            std::thread::sleep(Duration::from_secs(3));
+            println!("round {round}: frames {n:?} closed {closed:?}");
+            let t = Instant::now();
+            drop(cam);
+            let dropped = t.elapsed();
+            println!("Cam::drop {dropped:?}");
+            assert!(n.load(super::Relaxed) > 0, "a captura não recebeu quadros");
+            assert!(!closed.load(super::Relaxed), "a câmera caiu na passagem");
+            assert!(
+                dropped < Duration::from_millis(200),
+                "Cam::drop bloqueou a UI por {dropped:?}"
+            );
+        }
     }
 }

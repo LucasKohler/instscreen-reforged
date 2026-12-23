@@ -204,7 +204,8 @@ fn webcam_preview_decode_loop(
         }
         let result = decoder.decode(&au, |frame| {
             if let Some(rgba) = crate::media::webcam::nv12_to_rgba(&frame) {
-                slot.publish(frame.w, frame.h, rgba);
+                let (w, h, rgba) = crate::media::webcam::shrink_rgba(frame.w, frame.h, rgba.into());
+                slot.publish(w, h, rgba);
             }
         });
         if result.is_err() {
