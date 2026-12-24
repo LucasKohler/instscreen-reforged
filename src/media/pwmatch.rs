@@ -347,6 +347,12 @@ pub(crate) fn node_matches(
             pids,
             discord,
         } => {
+            // What a launcher or browser runs is not part of the call app that opened it.
+            let end = ancestors
+                .iter()
+                .position(|(_, exe)| crate::media::audio::is_launcher(exe))
+                .map_or(ancestors.len(), |i| i + 1);
+            let ancestors = &ancestors[..end];
             let listed_discord = names.iter().any(|n| mentions_discord(&normalize_name(n)));
             let generic_voice =
                 listed_discord && is_discord_voice(p) && !has_explicit_client_identity(p);
@@ -354,8 +360,9 @@ pub(crate) fn node_matches(
                 || names.iter().any(|n| name_matches(p, n))
                 || (*discord && is_discord(p))
                 || generic_voice;
-            let ancestor_excluded = ancestor_by_pid(pids)
-                || ancestor_by_name(names)
+            let ancestor_excluded = ancestors
+                .iter()
+                .any(|(pid, exe)| pids.contains(pid) || process_matches_names(exe, names))
                 || (*discord
                     && ancestors
                         .iter()
@@ -949,6 +956,27 @@ mod tests {
         }
         let game = props("game.exe", "Game", "", Some(99));
         assert!(node_matches(&game, &sel, 7));
+    }
+
+    #[test]
+    fn exclusion_stops_at_the_launcher_that_discord_opened() {
+        let procs: Vec<(u32, u32, String)> = [
+            (20, 1, "Discord"),
+            (21, 20, "call-worker"),
+            (30, 20, "steam"),
+            (40, 30, "game"),
+        ]
+        .map(|(p, pp, n)| (p, pp, n.to_string()))
+        .to_vec();
+        let captured = |sel: &Selector, bin: &str, pid: u32| {
+            super::node_matches(&props(bin, "", "", Some(pid)), sel, 7, &procs)
+        };
+        let discord = exclude(&["discord"], &[], false);
+        assert!(captured(&discord, "game", 40));
+        assert!(captured(&discord, "steam", 30));
+        assert!(!captured(&discord, "call-worker", 21));
+        assert!(captured(&exclude(&[], &[20], true), "game", 40));
+        assert!(!captured(&exclude(&["steam"], &[], false), "game", 40));
     }
 
     #[test]

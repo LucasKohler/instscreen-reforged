@@ -120,19 +120,21 @@ fn raw_subtree(ps: &[(u32, u32, String)], root: u32) -> HashSet<u32> {
     seen
 }
 
-/// `root` and its real descendants, ignoring children born before their recorded parent.
+/// `root` and its real descendants, ignoring children born before their recorded parent and
+/// the branches whose executable `cut` rejects.
 fn real_subtree<F: Fn(u32) -> Option<u64>>(
     ps: &[(u32, u32, String)],
     birth: &F,
     root: u32,
+    cut: fn(&str) -> bool,
 ) -> HashSet<u32> {
     let mut seen = HashSet::from([root]);
     let mut stack = vec![root];
     while let Some(p) = stack.pop() {
         let parent_born = birth(p);
-        for (c, _, _) in ps.iter().filter(|(c, parent, _)| *parent == p && *c != p) {
+        for (c, _, exe) in ps.iter().filter(|(c, parent, _)| *parent == p && *c != p) {
             let adopted = matches!((parent_born, birth(*c)), (Some(pb), Some(cb)) if cb < pb);
-            if !adopted && seen.insert(*c) {
+            if !adopted && !cut(exe) && seen.insert(*c) {
                 stack.push(*c);
             }
         }
@@ -168,13 +170,13 @@ fn excluded_tree_pids<F: Fn(u32) -> Option<u64>>(
     excluded_names: &[String],
     extra_excluded_roots: &[u32],
 ) -> HashSet<u32> {
-    let mut out = real_subtree(ps, birth, own_pid);
+    let mut out = real_subtree(ps, birth, own_pid, |_| false);
     for &root in extra_excluded_roots {
-        out.extend(real_subtree(ps, birth, root));
+        out.extend(real_subtree(ps, birth, root, is_launcher));
     }
     for (pid, _, name) in ps {
         if excluded_names.iter().any(|n| exe_matches(name, n)) {
-            out.extend(real_subtree(ps, birth, *pid));
+            out.extend(real_subtree(ps, birth, *pid, is_launcher));
         }
     }
     out
@@ -289,7 +291,7 @@ fn app_pids_excluding_own<F: Fn(u32) -> Option<u64>>(
     if !process_snapshot_usable(ps, own_pid) {
         return Vec::new();
     }
-    let own_tree = real_subtree(ps, birth, own_pid);
+    let own_tree = real_subtree(ps, birth, own_pid, |_| false);
     let mut seen = HashSet::new();
     requested
         .iter()
@@ -761,6 +763,7 @@ where
 
 pub struct AudioCapture {
     stop: Arc<AtomicBool>,
+    meter: Arc<SoundMeter>,
     mode_tx: Sender<ModeRequest>,
     legacy: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -791,16 +794,19 @@ impl AudioCapture {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let s2 = stop.clone();
         let legacy2 = legacy.clone();
+        let meter = Arc::new(SoundMeter::new());
+        let meter2 = meter.clone();
         let thread = std::thread::Builder::new()
             .name("instscreen-audio".into())
             .spawn(move || {
-                audio_thread(mode, mode_rx, hub, s2, legacy2, ready_tx);
+                audio_thread(mode, mode_rx, hub, s2, legacy2, meter2, ready_tx);
             })?;
         ready_rx
             .recv()
             .map_err(|_| anyhow!("thread de áudio morreu"))??;
         Ok(Some(Self {
             stop,
+            meter,
             mode_tx,
             legacy,
             thread: Some(thread),
@@ -819,12 +825,18 @@ impl AudioCapture {
                 gate: gate.clone(),
             })
             .map_err(|_| anyhow!("thread de áudio encerrada"))?;
+        self.meter.reset();
         await_reconfigure_reply(&reply_rx, &gate, Duration::from_secs(10))
     }
 
     #[allow(dead_code)]
     pub fn is_legacy_fallback(&self) -> bool {
         self.legacy.load(Relaxed)
+    }
+
+    /// Time since this capture last sent something audible.
+    pub fn silent_for(&self) -> Duration {
+        self.meter.silent_for()
     }
 }
 
@@ -1148,6 +1160,7 @@ struct AudioEngine {
     hub: Arc<Hub>,
     stop: Arc<AtomicBool>,
     legacy: Arc<AtomicBool>,
+    meter: Arc<SoundMeter>,
     enc: rusty_opus::OpusEncoder,
     rtp: u64,
     frame: Vec<f32>,
@@ -1166,6 +1179,7 @@ fn audio_thread(
     hub: Arc<Hub>,
     stop: Arc<AtomicBool>,
     legacy: Arc<AtomicBool>,
+    meter: Arc<SoundMeter>,
     ready_tx: SyncSender<Result<()>>,
 ) {
     crate::prio::below_normal("Audio");
@@ -1183,6 +1197,7 @@ fn audio_thread(
         hub,
         stop,
         legacy,
+        meter,
         enc,
         rtp: 0,
         frame: vec![0f32; FRAME * 2],
@@ -1442,6 +1457,7 @@ impl AudioEngine {
             packet,
             rtp_anchor,
             state,
+            meter,
             ..
         } = self;
         let queues: &mut [Vec<f32>] = match state {
@@ -1450,7 +1466,10 @@ impl AudioEngine {
             CaptureState::Off => &mut empty,
             CaptureState::Legacy => return Ok(()),
         };
-        pump_audio(queues, enc, hub, rtp, frame, packet, rtp_anchor, has_peers)
+        pump_audio(queues, enc, hub, rtp, frame, packet, rtp_anchor, has_peers)?;
+        // The last mixed frame: sampled every pump, silence included.
+        meter.note(frame);
+        Ok(())
     }
 }
 
@@ -2058,6 +2077,32 @@ mod planning_tests {
             plan_include_targets(&ps, &birth, 10, &excluded, &[], &[21]),
             vec![21],
             "an allowed child alone is its own target"
+        );
+    }
+
+    #[test]
+    fn game_opened_through_discord_and_steam_is_captured() {
+        let ps = [
+            proc(1, 0, "instscreen.exe"),
+            proc(20, 0, "Discord.exe"),
+            proc(21, 20, "Discord Helper.exe"),
+            proc(30, 20, "steam.exe"),
+            proc(40, 30, "MonsterHunterWilds.exe"),
+        ];
+        let birth = |pid: u32| Some(u64::from(pid));
+        let excluded = default_call_apps();
+        assert_eq!(
+            plan_include_targets(&ps, &birth, 1, &excluded, &[], &[20, 21, 40]),
+            vec![40]
+        );
+        assert_eq!(
+            plan_include_targets(&ps, &birth, 1, &[], &[20], &[20, 21, 40]),
+            vec![40],
+            "a raiz excluída por pid segue a mesma regra"
+        );
+        assert!(
+            plan_include_targets(&ps, &birth, 1, &names(&["steam"]), &[], &[40]).is_empty(),
+            "excluir a Steam continua excluindo os jogos dela"
         );
     }
 
