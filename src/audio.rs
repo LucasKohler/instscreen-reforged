@@ -26,6 +26,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{Interface, implement};
 
+use crate::audio_subtract::{Stream, Subtractor};
 use crate::rtc::Hub;
 
 /// RAII wrapper for a Win32 event HANDLE: never leaked on early error and never closed while
@@ -59,8 +60,9 @@ impl Drop for ComGuard {
 
 const FRAME: usize = 960; // 20 ms
 const FRAME_MS: Duration = Duration::from_millis(20);
-const SESSION_TTL_MS: u64 = 1500;
-const SESSION_REFRESH_MS: u64 = 400;
+const SESSION_REFRESH_MS: u32 = 400;
+/// A capture takes this long to deliver: until then the open calls could not be taken out.
+const CAPTURE_WARMUP: Duration = Duration::from_millis(150);
 const RECONNECT_MIN_MS: u64 = 250;
 const RECONNECT_MAX_MS: u64 = 1000;
 
@@ -182,62 +184,11 @@ fn excluded_tree_pids<F: Fn(u32) -> Option<u64>>(
     out
 }
 
-/// Whether an INCLUDE target would capture our own process or an excluded app, either through
-/// a real excluded ancestor or through the raw recorded tree Windows walks (including adopted
-/// children).
-fn tree_is_unsafe(
-    ps: &[(u32, u32, String)],
-    excluded_tree: &HashSet<u32>,
-    own_pid: u32,
-    excluded_names: &[String],
-    extra_excluded_roots: &[u32],
-    target_pid: u32,
-) -> bool {
-    if excluded_tree.contains(&target_pid) {
-        return true;
-    }
-    raw_subtree(ps, target_pid).iter().any(|&p| {
-        p == own_pid
-            || extra_excluded_roots.contains(&p)
-            || ps
-                .iter()
-                .any(|(q, _, name)| *q == p && excluded_names.iter().any(|n| exe_matches(name, n)))
-    })
-}
-
-fn prune_unsafe_tracked<F: Fn(u32) -> Option<u64>>(
-    tracked: &mut BTreeMap<u32, u64>,
-    ps: &[(u32, u32, String)],
-    birth: &F,
-    own_pid: u32,
-    excluded_names: &[String],
-    extra_excluded_roots: &[u32],
-) -> Vec<u32> {
-    let excluded_tree =
-        excluded_tree_pids(ps, birth, own_pid, excluded_names, extra_excluded_roots);
-    let mut removed = Vec::new();
-    tracked.retain(|&pid, _| {
-        let unsafe_tree = tree_is_unsafe(
-            ps,
-            &excluded_tree,
-            own_pid,
-            excluded_names,
-            extra_excluded_roots,
-            pid,
-        );
-        if unsafe_tree {
-            removed.push(pid);
-        }
-        !unsafe_tree
-    });
-    removed.sort_unstable();
-    removed
-}
-
-/// Active session trees allowed in the multi-exclude mode, as INCLUDE target pids.
-/// Own pid/tree and excluded app trees (including an excluded adopted process in a target's
-/// recorded tree) are never captured; nested allowed sessions fold into their top allowed root.
-fn plan_include_targets<F: Fn(u32) -> Option<u64>>(
+/// Session trees to subtract in the multi-exclude mode, as INCLUDE target pids: the sessions of
+/// the excluded apps, never our own (it is not in the PC audio to begin with). A tree that would
+/// take a kept app or our own process along is skipped, and nested sessions fold into their top
+/// one so nothing is subtracted twice.
+fn plan_subtract_targets<F: Fn(u32) -> Option<u64>>(
     ps: &[(u32, u32, String)],
     birth: &F,
     own_pid: u32,
@@ -248,27 +199,22 @@ fn plan_include_targets<F: Fn(u32) -> Option<u64>>(
     if !process_snapshot_usable(ps, own_pid) {
         return Vec::new();
     }
-    let excluded_tree =
-        excluded_tree_pids(ps, birth, own_pid, excluded_names, extra_excluded_roots);
-    let mut allowed = resolve_included_pids(ps, birth, own_pid, true, excluded_names, session_pids);
-    allowed.retain(|pid| !excluded_tree.contains(pid));
-    let mut safe: Vec<u32> = allowed
-        .into_iter()
+    let own_tree = real_subtree(ps, birth, own_pid, |_| false);
+    let excluded = excluded_tree_pids(ps, birth, own_pid, excluded_names, extra_excluded_roots);
+    let mut kept = resolve_included_pids(ps, birth, own_pid, true, excluded_names, session_pids);
+    kept.retain(|pid| !excluded.contains(pid));
+    let mut targets: Vec<u32> = session_pids
+        .iter()
+        .copied()
+        .filter(|pid| excluded.contains(pid) && !own_tree.contains(pid))
         .filter(|&pid| {
-            !tree_is_unsafe(
-                ps,
-                &excluded_tree,
-                own_pid,
-                excluded_names,
-                extra_excluded_roots,
-                pid,
-            )
+            let raw = raw_subtree(ps, pid);
+            !raw.contains(&own_pid) && !kept.iter().any(|k| raw.contains(k))
         })
         .collect();
-    safe.sort_by_key(|&pid| (raw_depth(ps, pid), pid));
-    safe.dedup();
+    targets.sort_by_key(|&pid| (raw_depth(ps, pid), pid));
     let mut chosen: Vec<u32> = Vec::new();
-    for pid in safe {
+    for pid in targets {
         if chosen.iter().any(|&c| raw_subtree(ps, c).contains(&pid)) {
             continue;
         }
@@ -306,28 +252,6 @@ fn app_pids_excluding_own<F: Fn(u32) -> Option<u64>>(
             !raw_subtree(ps, pid).contains(&own_pid)
         })
         .collect()
-}
-
-fn update_tracked_targets(
-    tracked: &mut BTreeMap<u32, u64>,
-    observed: &[u32],
-    alive: &HashSet<u32>,
-    now_ms: u64,
-    ttl_ms: u64,
-) -> Vec<u32> {
-    for &pid in observed {
-        tracked.insert(pid, now_ms);
-    }
-    let mut removed = Vec::new();
-    tracked.retain(|pid, last_seen| {
-        let keep = alive.contains(pid) && now_ms.saturating_sub(*last_seen) <= ttl_ms;
-        if !keep {
-            removed.push(*pid);
-        }
-        keep
-    });
-    removed.sort_unstable();
-    removed
 }
 
 fn reconcile_clients(open: &[u32], desired: &[u32]) -> (Vec<u32>, Vec<u32>) {
@@ -374,10 +298,6 @@ fn endpoint_set_changed(current_ids: &[String], active_ids: &[String]) -> bool {
     active.sort_unstable();
     active.dedup();
     current != active
-}
-
-fn should_probe_process_loopback(open_process_clients: usize) -> bool {
-    open_process_clients == 0
 }
 
 fn frames_for_elapsed(elapsed: Duration) -> u64 {
@@ -594,38 +514,35 @@ fn process_snapshot_for_refresh<F: FnMut() -> Vec<(u32, u32, String)>>(
     ps
 }
 
-fn active_held_session_pids<S>(
+fn open_held_session_pids<S>(
     held: &mut Vec<S>,
     alive: &HashSet<u32>,
     pid_of: impl Fn(&S) -> u32,
     state_of: impl Fn(&S) -> Option<AudioSessionState>,
 ) -> Vec<u32> {
-    let mut active = Vec::new();
+    let mut open = Vec::new();
     held.retain(|session| {
         let pid = pid_of(session);
         if !alive.contains(&pid) {
             return false;
         }
-        match state_of(session) {
-            Some(state) if state == AudioSessionStateActive => {
-                active.push(pid);
-                true
-            }
-            Some(state) if state == AudioSessionStateInactive => true,
-            _ => false,
+        let keep = state_of(session).is_some_and(|state| state != AudioSessionStateExpired);
+        if keep {
+            open.push(pid);
         }
+        keep
     });
-    active.sort_unstable();
-    active.dedup();
-    active
+    open.sort_unstable();
+    open.dedup();
+    open
 }
 
-fn take_active_held_session_pids(
+fn take_open_held_session_pids(
     held: &Arc<Mutex<Vec<HeldSession>>>,
     alive: &HashSet<u32>,
 ) -> Vec<u32> {
     let mut sessions = held.lock().unwrap_or_else(|e| e.into_inner());
-    active_held_session_pids(
+    open_held_session_pids(
         &mut sessions,
         alive,
         |session| session.pid,
@@ -636,10 +553,10 @@ fn take_active_held_session_pids(
 fn merge_session_observations(
     enumerated: Vec<u32>,
     pending: Vec<u32>,
-    held_active: Vec<u32>,
+    held_open: Vec<u32>,
 ) -> Vec<u32> {
     let mut observed = merge_observed_pids(enumerated, pending);
-    observed.extend(held_active);
+    observed.extend(held_open);
     observed.sort_unstable();
     observed.dedup();
     observed
@@ -883,6 +800,9 @@ struct Client {
     event: Event,
 }
 
+// Like the session controls below: WASAPI clients are free-threaded and both threads run in MTA.
+unsafe impl Send for Client {}
+
 impl Client {
     fn start(audio: IAudioClient, event: Event) -> Result<Self> {
         let capture: IAudioCaptureClient = unsafe { audio.GetService()? };
@@ -922,21 +842,127 @@ struct HeldSession {
 // and the audio worker that queries GetState both run in MTA, serialized by the shared mutex.
 unsafe impl Send for HeldSession {}
 
+/// The whole PC minus the excluded apps (see `audio_subtract`).
 struct DynamicCapture {
+    pc: Client,
+    apps: Vec<(u32, Client)>,
+    mix: Subtractor,
+    queue: Vec<f32>,
+    changes: Receiver<AppChange>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<Event>,
+    ready_at: Instant,
+}
+
+enum AppChange {
+    Opened(u32, Client),
+    Closed(u32),
+}
+
+impl Drop for DynamicCapture {
+    fn drop(&mut self) {
+        // Not joined: the watcher may be waiting for Windows to open a capture.
+        self.stop.store(true, Release);
+        unsafe {
+            let _ = SetEvent(self.wake.0);
+        }
+    }
+}
+
+impl DynamicCapture {
+    fn new(excluded_names: Vec<String>, extra_excluded_roots: Vec<u32>) -> Result<Self> {
+        Self::new_with_startup(
+            excluded_names,
+            extra_excluded_roots,
+            open_pc_client,
+            active_render_managers,
+        )
+    }
+
+    fn new_with_startup<P, M>(
+        excluded_names: Vec<String>,
+        extra_excluded_roots: Vec<u32>,
+        open_pc: P,
+        load_managers: M,
+    ) -> Result<Self>
+    where
+        P: FnOnce() -> Result<Client>,
+        M: FnOnce() -> Result<Vec<(String, IAudioSessionManager2)>>,
+    {
+        let pc = open_pc()?;
+        let managers = load_managers()?;
+        if managers.is_empty() {
+            bail!("sem saída de áudio");
+        }
+        let wake = Arc::new(Event(unsafe { CreateEventW(None, false, false, None)? }));
+        let mut watcher =
+            AppWatcher::new(managers, wake.clone(), excluded_names, extra_excluded_roots)?;
+        let (tx, changes) = mpsc::channel();
+        // The calls already open are out from the first frame.
+        for change in watcher.refresh()? {
+            let _ = tx.send(change);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        std::thread::Builder::new()
+            .name("audio-apps".into())
+            .spawn(move || watcher.run(tx, stopped))?;
+        Ok(Self {
+            pc,
+            apps: Vec::new(),
+            mix: Subtractor::default(),
+            queue: Vec::new(),
+            changes,
+            stop,
+            wake,
+            ready_at: Instant::now() + CAPTURE_WARMUP,
+        })
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        while let Ok(change) = self.changes.try_recv() {
+            match change {
+                AppChange::Opened(pid, client) => {
+                    self.apps.push((pid, client));
+                    self.mix.add(pid);
+                }
+                AppChange::Closed(pid) => {
+                    self.apps.retain(|(p, _)| *p != pid);
+                    self.mix.remove(pid);
+                }
+            }
+        }
+        drain_stream(&self.pc, &mut self.mix.pc)?;
+        for ((_, client), (_, app)) in self.apps.iter().zip(&mut self.mix.excluded) {
+            drain_stream(client, &mut app.stream)?;
+        }
+        self.mix.pump(&mut self.queue);
+        if Instant::now() < self.ready_at {
+            self.queue.clear();
+        }
+        Ok(())
+    }
+}
+
+/// Follows the excluded apps' audio sessions and opens their captures. It has its own thread
+/// because listing processes and opening a capture can take longer than the capture buffer holds.
+struct AppWatcher {
     managers: Vec<(String, IAudioSessionManager2)>,
     notification: IAudioSessionNotification,
-    notify_event: Arc<Event>,
+    wake: Arc<Event>,
     pending_pids: Arc<Mutex<Vec<u32>>>,
     held_sessions: Arc<Mutex<Vec<HeldSession>>>,
     excluded_names: Vec<String>,
     extra_excluded_roots: Vec<u32>,
-    tracked: BTreeMap<u32, u64>,
-    clients: Vec<(u32, Client)>,
-    queues: Vec<Vec<f32>>,
-    last_refresh_ms: u64,
+    open: Vec<u32>,
+    /// Pids whose capture failed to open: retried, but reported once.
+    failed: HashSet<u32>,
 }
 
-impl Drop for DynamicCapture {
+// WASAPI session managers are free-threaded; both threads that touch them run in MTA.
+unsafe impl Send for AppWatcher {}
+
+impl Drop for AppWatcher {
     fn drop(&mut self) {
         for (_, manager) in &self.managers {
             unsafe {
@@ -950,58 +976,58 @@ impl Drop for DynamicCapture {
     }
 }
 
-impl DynamicCapture {
-    fn new(excluded_names: Vec<String>, extra_excluded_roots: Vec<u32>) -> Result<Self> {
-        Self::new_with_startup(
-            excluded_names,
-            extra_excluded_roots,
-            probe_process_loopback,
-            active_render_managers,
-        )
-    }
-
-    fn new_with_startup<P, M>(
+impl AppWatcher {
+    fn new(
+        managers: Vec<(String, IAudioSessionManager2)>,
+        wake: Arc<Event>,
         excluded_names: Vec<String>,
         extra_excluded_roots: Vec<u32>,
-        probe: P,
-        load_managers: M,
-    ) -> Result<Self>
-    where
-        P: FnOnce() -> Result<()>,
-        M: FnOnce() -> Result<Vec<(String, IAudioSessionManager2)>>,
-    {
-        if should_probe_process_loopback(0) {
-            probe()?;
-        }
-        let managers = load_managers()?;
-        if managers.is_empty() {
-            bail!("sem saída de áudio");
-        }
-        let notify_event = Arc::new(Event(unsafe { CreateEventW(None, false, false, None)? }));
+    ) -> Result<Self> {
         let pending_pids = Arc::new(Mutex::new(Vec::new()));
         let held_sessions = Arc::new(Mutex::new(Vec::new()));
         let notification: IAudioSessionNotification = SessionNotification {
-            event: notify_event.clone(),
+            event: wake.clone(),
             pending_pids: pending_pids.clone(),
             held_sessions: held_sessions.clone(),
         }
         .into();
         register_session_notifications(&managers, &notification)?;
-        let mut dynamic = Self {
+        Ok(Self {
             managers,
             notification,
-            notify_event,
+            wake,
             pending_pids,
             held_sessions,
             excluded_names,
             extra_excluded_roots,
-            tracked: BTreeMap::new(),
-            clients: Vec::new(),
-            queues: Vec::new(),
-            last_refresh_ms: 0,
-        };
-        dynamic.refresh(0)?;
-        Ok(dynamic)
+            open: Vec::new(),
+            failed: HashSet::new(),
+        })
+    }
+
+    fn run(mut self, changes: Sender<AppChange>, stop: Arc<AtomicBool>) {
+        crate::prio::below_normal("Audio");
+        let _com = ComGuard::init();
+        'watch: loop {
+            unsafe {
+                let _ = WaitForSingleObject(self.wake.0, SESSION_REFRESH_MS);
+            }
+            if stop.load(Acquire) {
+                break;
+            }
+            // A failure only delays noticing new calls: the PC audio does not depend on it.
+            match self.refresh() {
+                Ok(list) => {
+                    for change in list {
+                        if changes.send(change).is_err() {
+                            break 'watch;
+                        }
+                    }
+                }
+                Err(e) => eprintln!("[audio] lista de apps pendente: {e:#}"),
+            }
+        }
+        drop(self); // before `_com`
     }
 
     fn sync_managers(&mut self) -> Result<bool> {
@@ -1048,41 +1074,30 @@ impl DynamicCapture {
         Ok(true)
     }
 
-    fn refresh(&mut self, now_ms: u64) -> Result<()> {
-        self.last_refresh_ms = now_ms;
+    fn refresh(&mut self) -> Result<Vec<AppChange>> {
         let endpoints_synced = self.sync_managers()?;
         let pending = take_pending_pids(&self.pending_pids);
         let ps = process_snapshot_for_refresh(processes, &pending, endpoints_synced);
         let own = std::process::id();
+        if !process_snapshot_usable(&ps, own) {
+            return Ok(Vec::new());
+        }
         let alive: HashSet<u32> = ps.iter().map(|(pid, _, _)| *pid).collect();
         let cache = std::cell::RefCell::new(HashMap::new());
         let birth_cached = |pid| *cache.borrow_mut().entry(pid).or_insert_with(|| birth(pid));
-        let snapshot_ok = process_snapshot_usable(&ps, own);
-        if snapshot_ok {
-            let _ = prune_unsafe_tracked(
-                &mut self.tracked,
-                &ps,
-                &birth_cached,
-                own,
-                &self.excluded_names,
-                &self.extra_excluded_roots,
-            );
-        } else {
-            self.tracked.clear();
-        }
         let EndpointEnumeration {
             observed: enumerated,
             failed,
             fatal,
         } = enumerate_endpoint_sessions(&self.managers, |manager| {
-            Ok(enumerate_active_sessions(manager)?
-                .into_iter()
-                .map(|(pid, _)| pid)
-                .collect())
+            // Paused ones too, so a call is already being subtracted when it starts to talk.
+            Ok(
+                enumerate_sessions(manager, |state| state != AudioSessionStateExpired)?
+                    .into_iter()
+                    .map(|(pid, _)| pid)
+                    .collect(),
+            )
         });
-        if let Some(err) = fatal {
-            return Err(err);
-        }
         if !failed.is_empty() {
             let failed: HashSet<usize> = failed.into_iter().collect();
             let old = std::mem::take(&mut self.managers);
@@ -1097,62 +1112,40 @@ impl DynamicCapture {
                 }
             }
         }
-        let held_active = if snapshot_ok {
-            take_active_held_session_pids(&self.held_sessions, &alive)
-        } else {
-            Vec::new()
-        };
-        let observed = merge_session_observations(enumerated, pending, held_active);
-        let desired = if snapshot_ok {
-            plan_include_targets(
-                &ps,
-                &birth_cached,
-                own,
-                &self.excluded_names,
-                &self.extra_excluded_roots,
-                &observed,
-            )
-        } else {
-            Vec::new()
-        };
-        let _ = update_tracked_targets(&mut self.tracked, &desired, &alive, now_ms, SESSION_TTL_MS);
-        let desired_now: Vec<u32> = self.tracked.keys().copied().collect();
-        let open: Vec<u32> = self.clients.iter().map(|(pid, _)| *pid).collect();
-        let (to_open, to_close) = reconcile_clients(&open, &desired_now);
-        if !to_close.is_empty() {
-            let close: HashSet<u32> = to_close.into_iter().collect();
-            let old_clients = std::mem::take(&mut self.clients);
-            let old_queues = std::mem::take(&mut self.queues);
-            for ((pid, client), queue) in old_clients.into_iter().zip(old_queues) {
-                if !close.contains(&pid) {
-                    self.clients.push((pid, client));
-                    self.queues.push(queue);
-                }
-            }
+        if let Some(err) = fatal {
+            return Err(err);
         }
+        let held_open = take_open_held_session_pids(&self.held_sessions, &alive);
+        let observed = merge_session_observations(enumerated, pending, held_open);
+        let desired = plan_subtract_targets(
+            &ps,
+            &birth_cached,
+            own,
+            &self.excluded_names,
+            &self.extra_excluded_roots,
+            &observed,
+        );
+        let (to_open, to_close) = reconcile_clients(&self.open, &desired);
+        self.failed.retain(|pid| desired.contains(pid));
+        self.open.retain(|pid| !to_close.contains(pid));
+        let mut changes: Vec<AppChange> = to_close.into_iter().map(AppChange::Closed).collect();
         for pid in to_open {
-            match open_tree_client(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE) {
-                Ok((audio, event)) => match Client::start(audio, event) {
-                    Ok(client) => {
-                        self.clients.push((pid, client));
-                        self.queues.push(Vec::new());
-                    }
-                    Err(e) if is_legacy_error(&e) => return Err(e),
-                    Err(e) if is_device_invalidated(&e) => return Err(e),
-                    Err(e) => {
-                        eprintln!("[audio] sessão {pid} não capturada: {e:#}");
-                        self.tracked.remove(&pid);
-                    }
-                },
-                Err(e) if is_legacy_error(&e) => return Err(e),
-                Err(e) if is_device_invalidated(&e) => return Err(e),
+            let opened = open_tree_client(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
+                .and_then(|(audio, event)| Client::start(audio, event));
+            match opened {
+                Ok(client) => {
+                    self.failed.remove(&pid);
+                    self.open.push(pid);
+                    changes.push(AppChange::Opened(pid, client));
+                }
                 Err(e) => {
-                    eprintln!("[audio] sessão {pid} não capturada: {e:#}");
-                    self.tracked.remove(&pid);
+                    if self.failed.insert(pid) {
+                        eprintln!("[audio] app excluído {pid} não pôde ser retirado: {e:#}");
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(changes)
     }
 }
 
@@ -1169,7 +1162,6 @@ struct AudioEngine {
     state: CaptureState,
     rtp_anchor: Instant,
     reconnect: Option<ReconnectState>,
-    start: Instant,
     cmd_rx: Receiver<ModeRequest>,
 }
 
@@ -1206,7 +1198,6 @@ fn audio_thread(
         state: CaptureState::Off,
         rtp_anchor: Instant::now() + FRAME_MS,
         reconnect: None,
-        start: Instant::now(),
         cmd_rx,
     };
     match engine.apply_mode(initial_mode) {
@@ -1316,7 +1307,9 @@ impl AudioEngine {
     fn sync_rtp_clock(&mut self, now: Instant) -> u64 {
         let pending = match &self.state {
             CaptureState::Static { queues, .. } => queued_pcm_frames(queues),
-            CaptureState::Dynamic(dynamic) => queued_pcm_frames(&dynamic.queues),
+            CaptureState::Dynamic(dynamic) => {
+                queued_pcm_frames(std::slice::from_ref(&dynamic.queue))
+            }
             _ => 0,
         };
         align_rtp_clock_with_pending(&mut self.rtp, &mut self.rtp_anchor, now, pending)
@@ -1367,43 +1360,17 @@ impl AudioEngine {
                 }
             }
 
-            let mut refresh_err = None;
-            if let CaptureState::Dynamic(dynamic) = &mut self.state {
-                let now_ms = self.start.elapsed().as_millis() as u64;
-                let notified =
-                    unsafe { WaitForSingleObject(dynamic.notify_event.0, 0) == WAIT_OBJECT_0 };
-                if (notified
-                    || now_ms.saturating_sub(dynamic.last_refresh_ms) >= SESSION_REFRESH_MS)
-                    && let Err(e) = dynamic.refresh(now_ms)
-                {
-                    refresh_err = Some(e);
-                }
-            }
-            if let Some(e) = refresh_err {
-                if is_legacy_error(&e) {
-                    self.legacy.store(true, Release);
-                    self.state = CaptureState::Legacy;
-                    continue;
-                }
-                if is_device_invalidated(&e) && !self.stop.load(Relaxed) {
-                    self.enter_reconnect();
-                    self.sync_rtp_clock(Instant::now());
-                    continue;
-                }
-                return Err(e);
-            }
             if let Err(e) = self.wait_and_drain() {
                 if is_legacy_error(&e) {
                     self.legacy.store(true, Release);
                     self.state = CaptureState::Legacy;
                     continue;
                 }
-                if is_device_invalidated(&e) && !self.stop.load(Relaxed) {
-                    self.enter_reconnect();
-                    self.sync_rtp_clock(Instant::now());
-                    continue;
-                }
-                return Err(e);
+                // Any other failure too: giving up here would mute the rest of the stream.
+                eprintln!("[audio] captura interrompida, reconectando: {e:#}");
+                self.enter_reconnect();
+                self.sync_rtp_clock(Instant::now());
+                continue;
             }
             self.pump()?;
         }
@@ -1413,11 +1380,8 @@ impl AudioEngine {
     fn wait_and_drain(&mut self) -> Result<()> {
         let handles: Vec<HANDLE> = match &self.state {
             CaptureState::Static { clients, .. } => clients.iter().map(|c| c.event.0).collect(),
-            CaptureState::Dynamic(dynamic) => dynamic
-                .clients
-                .iter()
-                .map(|(_, client)| client.event.0)
-                .collect(),
+            // The excluded apps' packets are only needed along with the PC's.
+            CaptureState::Dynamic(dynamic) => vec![dynamic.pc.event.0],
             _ => Vec::new(),
         };
         unsafe {
@@ -1435,11 +1399,7 @@ impl AudioEngine {
                     drain_client(client, queue)?;
                 }
             }
-            CaptureState::Dynamic(dynamic) => {
-                for ((_, client), queue) in dynamic.clients.iter().zip(dynamic.queues.iter_mut()) {
-                    drain_client(client, queue)?;
-                }
-            }
+            CaptureState::Dynamic(dynamic) => dynamic.drain()?,
             _ => {}
         }
         Ok(())
@@ -1462,7 +1422,7 @@ impl AudioEngine {
         } = self;
         let queues: &mut [Vec<f32>] = match state {
             CaptureState::Static { queues, .. } => queues,
-            CaptureState::Dynamic(dynamic) => &mut dynamic.queues,
+            CaptureState::Dynamic(dynamic) => std::slice::from_mut(&mut dynamic.queue),
             CaptureState::Off => &mut empty,
             CaptureState::Legacy => return Ok(()),
         };
@@ -1511,6 +1471,20 @@ fn build_state(mode: &AudioMode) -> Result<CaptureState> {
 }
 
 fn drain_client(client: &Client, pcm: &mut Vec<f32>) -> Result<()> {
+    each_packet(client, |_, frames, samples| match samples {
+        Some(samples) => pcm.extend_from_slice(samples),
+        None => pcm.extend(std::iter::repeat_n(0.0, frames * 2)),
+    })
+}
+
+fn drain_stream(client: &Client, stream: &mut Stream) -> Result<()> {
+    each_packet(client, |time, frames, samples| {
+        stream.push(time, frames, samples)
+    })
+}
+
+/// Hands every waiting packet over as (timestamp, frames, samples or silence).
+fn each_packet(client: &Client, mut take: impl FnMut(u64, usize, Option<&[f32]>)) -> Result<()> {
     unsafe {
         loop {
             let n = client.capture.GetNextPacketSize()?;
@@ -1520,15 +1494,17 @@ fn drain_client(client: &Client, pcm: &mut Vec<f32>) -> Result<()> {
             let mut data = std::ptr::null_mut();
             let mut frames = 0u32;
             let mut flags = 0u32;
+            let mut time = 0u64;
             client
                 .capture
-                .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut time))?;
             let samples = frames as usize * 2;
-            if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
-                pcm.extend(std::iter::repeat_n(0.0, samples));
-            } else {
-                pcm.extend_from_slice(std::slice::from_raw_parts(data as *const f32, samples));
-            }
+            let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null();
+            take(
+                time,
+                frames as usize,
+                (!silent).then(|| std::slice::from_raw_parts(data as *const f32, samples)),
+            );
             client.capture.ReleaseBuffer(frames)?;
         }
     }
@@ -1711,6 +1687,14 @@ fn register_session_notifications(
 }
 
 fn enumerate_active_sessions(manager: &IAudioSessionManager2) -> Result<Vec<(u32, f32)>> {
+    enumerate_sessions(manager, |state| state == AudioSessionStateActive)
+}
+
+/// Sessions whose state `keep` accepts, as (pid, peak).
+fn enumerate_sessions(
+    manager: &IAudioSessionManager2,
+    keep: fn(AudioSessionState) -> bool,
+) -> Result<Vec<(u32, f32)>> {
     unsafe {
         let list = manager.GetSessionEnumerator()?;
         let count = list.GetCount()?;
@@ -1722,7 +1706,7 @@ fn enumerate_active_sessions(manager: &IAudioSessionManager2) -> Result<Vec<(u32
             let Ok(state) = ctrl.GetState() else {
                 continue;
             };
-            if state != AudioSessionStateActive {
+            if !keep(state) {
                 continue;
             }
             let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
@@ -1841,13 +1825,13 @@ fn open_tree_client(
     }
 }
 
-fn probe_process_loopback() -> Result<()> {
-    let (audio, _event) = open_tree_client(
+/// Everything the PC plays, except our own process tree.
+fn open_pc_client() -> Result<Client> {
+    let (audio, event) = open_tree_client(
         std::process::id(),
         PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     )?;
-    drop(audio);
-    Ok(())
+    Client::start(audio, event)
 }
 
 #[cfg(test)]
@@ -1971,7 +1955,6 @@ pub(crate) unsafe fn open_device(
 #[cfg(test)]
 mod planning_tests {
     use super::*;
-    use std::collections::{BTreeMap, HashSet};
 
     fn proc(pid: u32, parent: u32, exe: &str) -> (u32, u32, String) {
         (pid, parent, exe.to_string())
@@ -2044,7 +2027,7 @@ mod planning_tests {
     }
 
     #[test]
-    fn multi_exclusion_skips_own_and_excluded_trees_and_merges_descendants() {
+    fn only_excluded_sessions_are_subtracted_and_nested_ones_once() {
         let ps = [
             proc(10, 0, "instscreen.exe"),
             proc(11, 10, "instscreen_helper.exe"),
@@ -2054,34 +2037,26 @@ mod planning_tests {
             proc(31, 30, "Discord Helper.exe"),
             proc(40, 0, "Zoom.exe"),
         ];
-        let birth = |pid: u32| -> Option<u64> {
-            match pid {
-                10 => Some(100),
-                11 => Some(200),
-                20 => Some(100),
-                21 => Some(200),
-                30 => Some(100),
-                31 => Some(200),
-                40 => Some(100),
-                _ => None,
-            }
-        };
+        let birth = |pid: u32| Some(u64::from(pid));
         let excluded = names(&["discord", "ZOOM.EXE"]);
-        let sessions = [10, 11, 20, 21, 30, 31, 40];
+        let plan =
+            |sessions: &[u32]| plan_subtract_targets(&ps, &birth, 10, &excluded, &[], sessions);
         assert_eq!(
-            plan_include_targets(&ps, &birth, 10, &excluded, &[], &sessions),
-            vec![20],
-            "own tree, Discord tree and Zoom are out; game child folds into game root"
+            plan(&[10, 11, 20, 21, 30, 31, 40]),
+            vec![30, 40],
+            "o jogo e a árvore própria ficam; o filho do Discord já vai com ele"
         );
+        assert_eq!(plan(&[31]), vec![31], "um filho sozinho é o próprio alvo");
+        assert!(plan(&[10, 11, 20, 21]).is_empty());
         assert_eq!(
-            plan_include_targets(&ps, &birth, 10, &excluded, &[], &[21]),
-            vec![21],
-            "an allowed child alone is its own target"
+            plan_subtract_targets(&ps, &birth, 10, &[], &[30], &[20, 30, 40]),
+            vec![30],
+            "a raiz excluída por pid segue a mesma regra"
         );
     }
 
     #[test]
-    fn game_opened_through_discord_and_steam_is_captured() {
+    fn game_opened_through_discord_and_steam_is_never_subtracted() {
         let ps = [
             proc(1, 0, "instscreen.exe"),
             proc(20, 0, "Discord.exe"),
@@ -2092,141 +2067,56 @@ mod planning_tests {
         let birth = |pid: u32| Some(u64::from(pid));
         let excluded = default_call_apps();
         assert_eq!(
-            plan_include_targets(&ps, &birth, 1, &excluded, &[], &[20, 21, 40]),
-            vec![40]
-        );
-        assert_eq!(
-            plan_include_targets(&ps, &birth, 1, &[], &[20], &[20, 21, 40]),
-            vec![40],
-            "a raiz excluída por pid segue a mesma regra"
+            plan_subtract_targets(&ps, &birth, 1, &excluded, &[], &[21, 40]),
+            vec![21]
         );
         assert!(
-            plan_include_targets(&ps, &birth, 1, &names(&["steam"]), &[], &[40]).is_empty(),
+            plan_subtract_targets(&ps, &birth, 1, &excluded, &[], &[20, 40]).is_empty(),
+            "a captura do 20 levaria o jogo junto"
+        );
+        assert_eq!(
+            plan_subtract_targets(&ps, &birth, 1, &names(&["steam"]), &[], &[40]),
+            vec![40],
             "excluir a Steam continua excluindo os jogos dela"
         );
     }
 
     #[test]
-    fn adopted_children_are_handled_for_exclusion_and_tree_safety() {
-        // 61 is recorded under Discord 60 but was born before it: adopted, not Discord's tree.
+    fn adopted_children_and_our_own_process_are_not_subtracted() {
+        let excluded = names(&["Discord"]);
+        // 61 is recorded under Discord 60 but was born before it: adopted, not Discord's.
         let ps = [
             proc(999, 0, "instscreen.exe"),
             proc(60, 0, "Discord.exe"),
             proc(61, 60, "game.exe"),
         ];
-        let birth = |pid: u32| -> Option<u64> {
-            match pid {
-                999 => Some(50),
-                60 => Some(500),
-                61 => Some(100),
-                _ => None,
-            }
-        };
-        let excluded = names(&["Discord"]);
-        assert_eq!(
-            plan_include_targets(&ps, &birth, 999, &excluded, &[], &[60, 61]),
-            vec![61],
-            "adopted game is not part of Discord's excluded tree"
-        );
-
-        // 71 is adopted under allowed game 70; including 70 would drag 71 (Discord) in.
-        let ps = [
-            proc(999, 0, "instscreen.exe"),
-            proc(70, 0, "game.exe"),
-            proc(71, 70, "Discord.exe"),
-        ];
-        let birth = |pid: u32| -> Option<u64> {
-            match pid {
-                999 => Some(50),
-                70 => Some(500),
-                71 => Some(100),
-                _ => None,
-            }
+        let birth = |pid: u32| {
+            Some(
+                [(999, 50), (60, 500), (61, 100)]
+                    .iter()
+                    .find(|p| p.0 == pid)?
+                    .1,
+            )
         };
         assert!(
-            plan_include_targets(&ps, &birth, 999, &excluded, &[], &[70, 71]).is_empty(),
-            "a tree whose adopted process matches an excluded app is skipped"
+            plan_subtract_targets(&ps, &birth, 999, &excluded, &[], &[60, 61]).is_empty(),
+            "o Windows levaria o jogo adotado junto com o Discord"
         );
-
-        // Real child Discord 81 must not leak through allowed parent game 80 either.
+        assert_eq!(
+            plan_subtract_targets(&ps, &birth, 999, &excluded, &[], &[60]),
+            vec![60]
+        );
+        // An invite link clicked in Discord opens us under it.
         let ps = [
-            proc(999, 0, "instscreen.exe"),
-            proc(80, 0, "game.exe"),
-            proc(81, 80, "Discord.exe"),
+            proc(60, 0, "Discord.exe"),
+            proc(62, 60, "Discord.exe"),
+            proc(999, 60, "instscreen.exe"),
         ];
-        let birth = |pid: u32| -> Option<u64> {
-            match pid {
-                999 => Some(50),
-                80 => Some(100),
-                81 => Some(200),
-                _ => None,
-            }
-        };
-        assert!(
-            plan_include_targets(&ps, &birth, 999, &excluded, &[], &[80, 81]).is_empty(),
-            "including a parent that owns an excluded child tree must be refused"
-        );
-    }
-
-    #[test]
-    fn own_ancestor_tree_is_never_included() {
-        let ps = [
-            proc(1, 0, "explorer.exe"),
-            proc(100, 1, "instscreen.exe"),
-            proc(2, 0, "Spotify.exe"),
-        ];
-        let birth = |pid: u32| -> Option<u64> {
-            match pid {
-                1 => Some(100),
-                100 => Some(200),
-                2 => Some(100),
-                _ => None,
-            }
-        };
+        let birth = |pid: u32| Some(u64::from(pid));
         assert_eq!(
-            plan_include_targets(&ps, &birth, 100, &[], &[], &[1, 100, 2]),
-            vec![2],
-            "explorer ancestor of own pid would capture insstscreen; own pid is out"
+            plan_subtract_targets(&ps, &birth, 999, &excluded, &[], &[60, 62, 999]),
+            vec![62]
         );
-    }
-
-    #[test]
-    fn tracker_adds_new_sessions_and_expires_missing_or_dead() {
-        let mut tracked = BTreeMap::new();
-        let alive20: HashSet<u32> = [20].into_iter().collect();
-        assert_eq!(
-            update_tracked_targets(&mut tracked, &[20], &alive20, 0, 1500),
-            Vec::<u32>::new()
-        );
-        assert_eq!(tracked.get(&20), Some(&0));
-
-        let alive_both: HashSet<u32> = [20, 30].into_iter().collect();
-        assert!(update_tracked_targets(&mut tracked, &[30], &alive_both, 500, 1500).is_empty());
-        assert_eq!(
-            tracked.get(&30),
-            Some(&500),
-            "new session enters right away"
-        );
-        assert_eq!(
-            tracked.get(&20),
-            Some(&0),
-            "missing session survives until its ttl"
-        );
-
-        assert_eq!(
-            update_tracked_targets(&mut tracked, &[30], &alive_both, 2001, 1500),
-            vec![20],
-            "missing session expires after ttl"
-        );
-        assert!(!tracked.contains_key(&20));
-        assert_eq!(tracked.get(&30), Some(&2001));
-
-        assert_eq!(
-            update_tracked_targets(&mut tracked, &[], &HashSet::new(), 2100, 1500),
-            vec![30],
-            "dead process is removed immediately, before ttl"
-        );
-        assert!(tracked.is_empty());
     }
 
     #[test]
@@ -2305,42 +2195,7 @@ mod planning_tests {
     }
 
     #[test]
-    fn unsafe_tracked_tree_is_pruned_immediately_without_ttl() {
-        let ps = [
-            proc(10, 0, "instscreen.exe"),
-            proc(11, 10, "instscreen_helper.exe"),
-            proc(20, 0, "game.exe"),
-            proc(21, 20, "Discord.exe"),
-            proc(30, 0, "zoom.exe"),
-            proc(40, 0, "music.exe"),
-        ];
-        let birth = |pid: u32| -> Option<u64> {
-            match pid {
-                10 => Some(100),
-                11 => Some(200),
-                // 21 was born before 20, so Windows' recorded tree is an adopted Discord child.
-                20 => Some(500),
-                21 => Some(100),
-                30 => Some(100),
-                40 => Some(100),
-                _ => None,
-            }
-        };
-        let mut tracked = BTreeMap::from([(11, 0), (20, 0), (30, 0), (40, 0)]);
-        let removed = prune_unsafe_tracked(
-            &mut tracked,
-            &ps,
-            &birth,
-            10,
-            &names(&["discord", "zoom"]),
-            &[],
-        );
-        assert_eq!(removed, vec![11, 20, 30]);
-        assert_eq!(tracked.keys().copied().collect::<Vec<_>>(), vec![40]);
-    }
-
-    #[test]
-    fn include_planning_fails_closed_when_process_snapshot_lacks_own_pid() {
+    fn planning_fails_closed_when_process_snapshot_lacks_own_pid() {
         let birth = |_pid: u32| Some(1);
         let empty: Vec<(u32, u32, String)> = Vec::new();
         let partial = [proc(20, 0, "game.exe")];
@@ -2348,14 +2203,15 @@ mod planning_tests {
         assert!(!process_snapshot_usable(&partial, 10));
         assert!(app_pids_excluding_own(&empty, &birth, 10, &[20]).is_empty());
         assert!(app_pids_excluding_own(&partial, &birth, 10, &[20]).is_empty());
-        assert!(plan_include_targets(&empty, &birth, 10, &[], &[], &[20]).is_empty());
-        assert!(plan_include_targets(&partial, &birth, 10, &[], &[], &[20]).is_empty());
+        assert!(
+            plan_subtract_targets(&partial, &birth, 10, &names(&["game"]), &[], &[20]).is_empty()
+        );
 
         let ok = [proc(10, 0, "instscreen.exe"), proc(20, 0, "game.exe")];
         assert!(process_snapshot_usable(&ok, 10));
         assert_eq!(app_pids_excluding_own(&ok, &birth, 10, &[20]), vec![20]);
         assert_eq!(
-            plan_include_targets(&ok, &birth, 10, &[], &[], &[20]),
+            plan_subtract_targets(&ok, &birth, 10, &names(&["game"]), &[], &[20]),
             vec![20]
         );
     }
@@ -2373,14 +2229,6 @@ mod planning_tests {
 
         let observed = merge_observed_pids(vec![20, 42], queued);
         assert_eq!(observed, vec![20, 42, 77]);
-    }
-
-    #[test]
-    fn dynamic_start_probes_process_loopback_before_any_client_exists() {
-        assert!(should_probe_process_loopback(0));
-        assert!(!should_probe_process_loopback(1));
-        let legacy = legacy_error(0x80004001u32 as i32);
-        assert!(is_legacy_error(&legacy));
     }
 
     #[test]
@@ -2796,13 +2644,11 @@ mod lote1_regression_tests {
             }
         };
         let observed = merge_observed_pids(vec![20], pending);
-        let desired = plan_include_targets(&ps, &birth, 10, &names(&["Discord"]), &[], &observed);
-        assert!(
-            desired.is_empty(),
-            "parent tree with a newly notified Discord child must be cut: {desired:?}"
+        assert_eq!(
+            plan_subtract_targets(&ps, &birth, 10, &names(&["Discord"]), &[], &observed),
+            vec![30],
+            "a newly notified Discord child must be subtracted, not its parent game"
         );
-        let (_, to_close) = reconcile_clients(&[20], &desired);
-        assert_eq!(to_close, vec![20], "parent client must not survive");
     }
 
     #[test]
@@ -2821,63 +2667,21 @@ mod lote1_regression_tests {
     }
 
     #[test]
-    fn notified_session_stays_captured_when_enumerator_omits_it_and_expires_when_inactive() {
-        struct MockSession {
-            pid: u32,
-            active: bool,
-            expired: bool,
-        }
-
-        let ps = vec![proc(10, 0, "instscreen.exe"), proc(20, 0, "game.exe")];
-        let birth = |pid: u32| -> Option<u64> {
-            match pid {
-                10 => Some(50),
-                20 => Some(100),
-                _ => None,
-            }
-        };
+    fn notified_session_stays_observed_while_open_even_if_the_enumerator_omits_it() {
         let alive: HashSet<u32> = [10, 20].into_iter().collect();
-        let mut held = vec![MockSession {
-            pid: 20,
-            active: true,
-            expired: false,
-        }];
-        let mut tracked = BTreeMap::new();
-        let mut pending = vec![20u32];
-        let state_of = |s: &MockSession| {
-            if s.expired {
-                None
-            } else if s.active {
-                Some(AudioSessionStateActive)
-            } else {
-                Some(AudioSessionStateInactive)
-            }
-        };
-        for now_ms in [0u64, 400, 800, 1200, 1600, 2000] {
-            let held_active = active_held_session_pids(&mut held, &alive, |s| s.pid, state_of);
-            let observed =
-                merge_session_observations(Vec::new(), std::mem::take(&mut pending), held_active);
-            let desired = plan_include_targets(&ps, &birth, 10, &[], &[], &observed);
-            update_tracked_targets(&mut tracked, &desired, &alive, now_ms, SESSION_TTL_MS);
-            assert!(
-                tracked.contains_key(&20),
-                "notified session must stay captured at {now_ms}ms while active (observed={observed:?}, desired={desired:?})"
-            );
-        }
-        assert_eq!(held.len(), 1, "active session reference is retained");
-
-        held[0].active = false;
-        for (now_ms, expect_present) in [(2400u64, true), (3601, false)] {
-            let held_active = active_held_session_pids(&mut held, &alive, |s| s.pid, state_of);
-            let observed = merge_session_observations(Vec::new(), Vec::new(), held_active);
-            let desired = plan_include_targets(&ps, &birth, 10, &[], &[], &observed);
-            update_tracked_targets(&mut tracked, &desired, &alive, now_ms, SESSION_TTL_MS);
+        let mut held = vec![(20, AudioSessionStateActive), (77, AudioSessionStateActive)];
+        for state in [AudioSessionStateActive, AudioSessionStateInactive] {
+            held[0].1 = state;
+            let open = open_held_session_pids(&mut held, &alive, |s| s.0, |s| Some(s.1));
             assert_eq!(
-                tracked.contains_key(&20),
-                expect_present,
-                "inactive session ttl behavior at {now_ms}ms"
+                merge_session_observations(Vec::new(), Vec::new(), open),
+                vec![20],
+                "a paused call keeps being subtracted; a dead process does not"
             );
         }
+        held[0].1 = AudioSessionStateExpired;
+        assert!(open_held_session_pids(&mut held, &alive, |s| s.0, |s| Some(s.1)).is_empty());
+        assert!(held.is_empty(), "an expired session is let go");
     }
 
     #[test]

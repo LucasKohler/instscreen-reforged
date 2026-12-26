@@ -26,6 +26,8 @@ mod audio;
 #[path = "platform/linux/audio.rs"]
 mod audio;
 #[cfg(windows)]
+mod audio_subtract;
+#[cfg(windows)]
 mod capture;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux/capture.rs"]
