@@ -144,7 +144,7 @@ instscreen --license
 instscreen list
 instscreen serve [--monitor N | --window TITULO] [--webcam | --webcam-only]
                  [--join "<link>"]
-                 [--height 1080] [--fps 60] [--kbps 9000]
+                 [--height 1080] [--fps 60] [--kbps 12000]
                  [--port 8787] [--upload-kbps 40000] [--max-viewers 5]
                  [--no-audio | --audio-system | --audio-app EXE]
                  [--no-internet] [--private]
