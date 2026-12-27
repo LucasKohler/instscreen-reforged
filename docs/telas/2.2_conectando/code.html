@@ -1,254 +1,232 @@
-<!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>INSTSCREEN — Assistir · CONECTANDO</title>
-<link href="https://fonts.googleapis.com" rel="preconnect"/>
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@400;500;700&amp;family=Space+Grotesk:wght@400;500;700&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<script id="tailwind-config">
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "primary-fixed-dim": "#b8ef00",
-            "on-primary-container": "#475f00",
-            "tertiary": "#62e5ff",
-            "surface-dim": "#0e0e14",
-            "primary-container": "#c5fe18",
-            "error-dim": "#d53d18",
-            "surface-container-low": "#13131a",
-            "on-primary": "#4e6700",
-            "inverse-surface": "#fcf8ff",
-            "on-background": "#f3eff9",
-            "tertiary-dim": "#00cbe7",
-            "secondary-dim": "#ff6a9d",
-            "on-tertiary": "#00515d",
-            "outline-variant": "#48474e",
-            "error": "#ff7351",
-            "secondary-container": "#ba005d",
-            "on-secondary-container": "#fff5f6",
-            "on-error-container": "#ffd2c8",
-            "secondary-fixed": "#ffc1d0",
-            "surface-container-lowest": "#000000",
-            "on-error": "#450900",
-            "on-secondary-fixed-variant": "#a10050",
-            "on-tertiary-container": "#004752",
-            "on-primary-fixed": "#384b00",
-            "primary": "#f3ffcd",
-            "surface-container-highest": "#25252e",
-            "tertiary-fixed": "#00daf7",
-            "background": "#0e0e14",
-            "primary-dim": "#b8ef00",
-            "inverse-on-surface": "#55545c",
-            "on-secondary-fixed": "#6c0034",
-            "on-secondary": "#470020",
-            "on-tertiary-fixed": "#003139",
-            "on-surface-variant": "#acaab2",
-            "on-surface": "#f3eff9",
-            "error-container": "#b92902",
-            "tertiary-fixed-dim": "#00cbe7",
-            "inverse-primary": "#4e6700",
-            "surface-tint": "#f3ffcd",
-            "surface": "#0e0e14",
-            "secondary": "#ff6a9d",
-            "tertiary-container": "#00daf7",
-            "outline": "#76747c",
-            "on-tertiary-fixed-variant": "#00515d",
-            "on-primary-fixed-variant": "#506900",
-            "surface-container": "#191920",
-            "surface-bright": "#2b2b35",
-            "primary-fixed": "#c5fe18",
-            "surface-variant": "#25252e",
-            "surface-container-high": "#1f1f27",
-            "secondary-fixed-dim": "#ffadc3"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {},
-          "fontFamily": {
-            "headline": [
-              "Anybody"
-            ],
-            "display": [
-              "Anybody"
-            ],
-            "body": [
-              "Space Grotesk"
-            ],
-            "label": [
-              "JetBrains Mono"
-            ]
-          },
-          "fontSize": {}
-        },
+<!DOCTYPE html><html lang="pt-BR" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>instscreen — 06 Assistir · CONECTANDO</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="fb6b1c7fd03256b5===../../tailwind.config.js">tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        bg: '#0A0A10',
+        surface: '#12121C',
+        'surface-elevated': '#1A1A28',
+        'surface-hover': '#222234',
+        'border-subtle': '#2A2A3D',
+        primary: '#C6FF1A',
+        'on-primary': '#0A0A10',
+        secondary: '#FF2E88',
+        'on-secondary': '#F2F2F7',
+        tertiary: '#22E1FF',
+        'on-tertiary': '#0A0A10',
+        'on-surface': '#F2F2F7',
+        'on-surface-muted': '#8A8AA3',
+        'on-surface-subtle': '#5E5E74',
       },
-    }
-  </script>
-<style>
-    .hud-grid {
-      background-image:
-        linear-gradient(to right, rgba(72, 71, 78, 0.12) 1px, transparent 1px),
-        linear-gradient(to bottom, rgba(72, 71, 78, 0.12) 1px, transparent 1px);
-      background-size: 40px 40px;
-    }
-
-    .hud-scanlines {
-      background-image: repeating-linear-gradient(
-        to bottom,
-        transparent 0px,
-        transparent 2px,
-        rgba(0, 0, 0, 0.22) 2px,
-        rgba(0, 0, 0, 0.22) 4px
-      );
-    }
-
-    .chamfer-bar {
-      clip-path: polygon(
-        10px 0,
-        100% 0,
-        100% calc(100% - 10px),
-        calc(100% - 10px) 100%,
-        0 100%,
-        0 10px
-      );
-    }
-
-    .chamfer-chip {
-      clip-path: polygon(
-        6px 0,
-        100% 0,
-        100% calc(100% - 6px),
-        calc(100% - 6px) 100%,
-        0 100%,
-        0 6px
-      );
-    }
-
-    .lime-glow {
-      box-shadow: 0 0 24px rgba(197, 254, 24, 0.35), 0 0 8px rgba(197, 254, 24, 0.25);
-    }
-
-    .lime-text-glow {
-      text-shadow: 0 0 18px rgba(197, 254, 24, 0.35);
-    }
-
-    @keyframes pulse-dot {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.4; transform: scale(0.85); }
-    }
-
-    .animate-live-dot {
-      animation: pulse-dot 1.4s ease-in-out infinite;
-    }
-
-    @keyframes loading-dots {
-      0% { content: ""; }
-      25% { content: "."; }
-      50% { content: ".."; }
-      75% { content: "..."; }
-      100% { content: ""; }
-    }
-
-    .animated-dots::after {
-      content: "...";
+      fontFamily: {
+        headline: ['Anybody', 'sans-serif'],
+        body: ['Space Grotesk', 'sans-serif'],
+        mono: ['JetBrains Mono', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['3.25rem', { lineHeight: '1.04', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-lg': ['2.25rem', { lineHeight: '1.08', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-md': ['1.5rem', { lineHeight: '1.15', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-sm': ['1.125rem', { lineHeight: '1.2', letterSpacing: '-0.01em', fontWeight: '800' }],
+        'title-lg': ['1.125rem', { lineHeight: '1.35', fontWeight: '600' }],
+        'title-md': ['0.9375rem', { lineHeight: '1.4', fontWeight: '600' }],
+        'body-lg': ['1.0625rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-md': ['0.9375rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-sm': ['0.8125rem', { lineHeight: '1.45', fontWeight: '400' }],
+        'label-lg': ['0.875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '700' }],
+        'label-md': ['0.75rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+        'label-sm': ['0.6875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+      },
+      borderRadius: {
+        none: '0px',
+        sm: '2px',
+        DEFAULT: '4px',
+        md: '4px',
+        full: '9999px',
+      },
+    },
+  },
+};
+</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Anybody:wght@800;900&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
       display: inline-block;
-      width: 1.5em;
-      text-align: left;
-      animation: loading-dots 1.5s steps(1, end) infinite;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] { display: none !important; }
+
+    .tactical-grid {
+      background-image:
+        linear-gradient(to right, rgba(42, 42, 61, 0.24) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(42, 42, 61, 0.24) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+
+    .ambient-connecting {
+      background: radial-gradient(circle at 50% 46%, rgba(34, 225, 255, 0.12) 0%, rgba(34, 225, 255, 0.04) 36%, transparent 66%);
+    }
+
+    .chamfer-lg {
+      clip-path: polygon(14px 0, 100% 0, 100% calc(100% - 14px), calc(100% - 14px) 100%, 0 100%, 0 14px);
+    }
+
+    .chamfer-sm {
+      clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
+    }
+
+    .card-specular {
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
+
+    .glow-cyan {
+      box-shadow: 0 0 18px rgba(34, 225, 255, 0.35);
+    }
+
+    .glow-lime-subtle {
+      box-shadow: 0 0 14px rgba(198, 255, 26, 0.24);
     }
   </style>
 </head>
-<body class="bg-background text-on-background font-body antialiased selection:bg-primary-container selection:text-on-primary-container min-h-screen flex flex-col relative overflow-hidden">
-<!-- Subtle Arena Grid & Scanline Texture -->
-<div class="fixed inset-0 hud-grid pointer-events-none"></div>
-<div class="fixed inset-0 hud-scanlines pointer-events-none"></div>
-<div class="fixed inset-0 bg-[radial-gradient(circle_at_center,rgba(197,254,24,0.05)_0%,transparent_60%)] pointer-events-none"></div>
-<!-- TopNavBar -->
-<header class="docked full-width top-0 bg-surface-container-low/90 backdrop-blur-md z-20 shadow-[0_4px_24px_rgba(0,0,0,0.45)]">
-<div class="flex justify-between items-center w-full px-6 py-3">
-<!-- Left: Brand Wordmark -->
-<div class="flex items-center gap-3">
-<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface">INSTSCREEN</span>
-</div>
-<!-- Right: Room Chip & Live Badge -->
-<div class="flex items-center gap-3">
-<div class="chamfer-chip bg-surface-container-high px-3 py-1.5 border border-outline-variant/60 flex items-center gap-2">
-<span class="font-label text-xs uppercase tracking-wider text-on-surface-variant">SALA:</span>
-<span class="font-label text-xs font-bold tracking-wider text-tertiary">lucas-7F3K</span>
-</div>
-<div class="bg-primary-container/15 border border-primary-container/60 rounded-full px-3.5 py-1 flex items-center gap-2 lime-glow">
-<span class="w-2 h-2 rounded-full bg-primary-container animate-live-dot"></span>
-<span class="font-label text-xs font-bold uppercase tracking-wider text-primary-container">LUCAS ESTÁ AO VIVO</span>
-</div>
-</div>
-</div>
-</header>
-<!-- Main Centered HUD Canvas -->
-<main class="flex-1 flex flex-col items-center justify-center px-6 py-12 relative z-10">
-<div class="w-full max-w-xl flex flex-col items-center text-center">
-<!-- Huge Uppercase Headline -->
-<h1 class="font-headline text-4xl sm:text-5xl md:text-6xl font-black uppercase tracking-tight text-on-surface mb-8 leading-none">
-        ENTRANDO NA SALA
-      </h1>
-<!-- Thick Segmented Lime Progress Bar (~70%) -->
-<div class="w-full mb-3">
-<div class="w-full h-7 bg-surface-container-high p-1 chamfer-bar border border-outline-variant/50 relative overflow-hidden">
-<!-- 10-segment HUD track -->
-<div class="w-full h-full grid grid-cols-10 gap-1.5">
-<div class="bg-primary-container lime-glow"></div>
-<div class="bg-primary-container lime-glow"></div>
-<div class="bg-primary-container lime-glow"></div>
-<div class="bg-primary-container lime-glow"></div>
-<div class="bg-primary-container lime-glow"></div>
-<div class="bg-primary-container lime-glow"></div>
-<div class="bg-primary-container lime-glow"></div>
-<div class="bg-surface-container-highest/60"></div>
-<div class="bg-surface-container-highest/60"></div>
-<div class="bg-surface-container-highest/60"></div>
-</div>
-</div>
-</div>
-<!-- Progress Percentage Mono Readout -->
-<div class="w-full flex justify-between items-center font-label text-xs uppercase tracking-widest text-on-surface-variant mb-10 px-1">
-<span>SINCRONIZANDO STREAM</span>
-<span class="text-primary-container font-bold">70%</span>
-</div>
-<!-- Vertical Checklist of 3 Quick Steps -->
-<div class="w-full max-w-sm bg-surface-container/80 border border-outline-variant/40 chamfer-chip px-6 py-5 mb-10 text-left space-y-3.5">
-<!-- Step 1 -->
-<div class="flex items-center gap-3 font-label text-sm uppercase tracking-wider text-tertiary">
-<span class="text-primary-container font-bold w-4 text-center">✓</span>
-<span>SALA ENCONTRADA</span>
-</div>
-<!-- Step 2 -->
-<div class="flex items-center gap-3 font-label text-sm uppercase tracking-wider text-tertiary">
-<span class="text-primary-container font-bold w-4 text-center">✓</span>
-<span>CONEXÃO SEGURA</span>
-</div>
-<!-- Step 3 (Active) -->
-<div class="flex items-center gap-3 font-label text-sm font-bold uppercase tracking-wider text-primary-container lime-text-glow">
-<span class="w-4 text-center animate-pulse">▸</span>
-<span class="animated-dots">RECEBENDO VÍDEO</span>
-</div>
-</div>
-<!-- Small Mono Footer Text -->
-<p class="font-label text-xs uppercase tracking-widest text-on-surface-variant mb-6">
-        P2P DIRETO · CRIPTOGRAFADO
-      </p>
-<!-- Subtle Text Button: CANCELAR -->
-<button class="font-label text-xs font-bold uppercase tracking-widest text-on-surface-variant hover:text-secondary transition-colors duration-150 active:scale-95 px-4 py-2" type="button">
-        CANCELAR
+<body class="bg-bg text-on-surface font-body antialiased selection:bg-tertiary selection:text-on-tertiary">
+  <div class="min-h-screen flex flex-col justify-between relative overflow-hidden tactical-grid">
+    <div class="pointer-events-none absolute inset-0 ambient-connecting"></div>
+
+    <!-- Header -->
+    <header class="relative z-10 w-full px-10 py-5 flex items-center justify-between border-b border-border-subtle/70 bg-bg/85 backdrop-blur-md">
+      <div class="flex items-center gap-4">
+        <div class="flex items-center gap-3">
+          <span class="w-1.5 h-6 bg-primary inline-block"></span>
+          <span data-design-text-token="headline-sm" class="font-headline text-headline-sm uppercase tracking-wider text-on-surface">
+            INSTSCREEN
+          </span>
+        </div>
+
+        <div class="px-3.5 py-1.5 rounded bg-surface-elevated border border-border-subtle">
+          <span data-design-text-token="label-md" class="font-mono text-label-md text-on-surface-muted tabular-nums">
+            SALA: lucas-7F3K
+          </span>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2.5 px-4 py-1.5 rounded bg-surface-elevated border border-tertiary/60 glow-cyan">
+        <span class="w-2 h-2 rounded-full bg-tertiary animate-pulse inline-block"></span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-tertiary">
+          CONECTANDO
+        </span>
+      </div>
+    </header>
+
+    <!-- Centro HUD -->
+    <main class="relative z-10 flex-1 flex flex-col items-center justify-center px-8 py-10">
+      <div class="w-full max-w-3xl flex flex-col items-center text-center gap-8">
+
+        <!-- Live Badge + Headline -->
+        <div class="flex flex-col items-center gap-4">
+          <div class="px-4 py-1.5 bg-primary text-on-primary chamfer-sm flex items-center gap-2 glow-lime-subtle">
+            <span class="w-2 h-2 rounded-full bg-on-primary inline-block"></span>
+            <span data-design-text-token="label-md" class="font-mono text-label-md uppercase">
+              LUCAS ESTÁ AO VIVO
+            </span>
+          </div>
+
+          <h1 data-design-text-token="display-lg" class="font-headline text-display-lg uppercase text-on-surface text-balance">
+            ENTRANDO NA SALA
+          </h1>
+        </div>
+
+        <!-- Barra de Progresso Chanfrada + Stepper 3 Etapas -->
+        <section class="w-full max-w-2xl relative p-px bg-border-subtle chamfer-lg">
+          <span class="pointer-events-none absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-tertiary z-20"></span>
+          <span class="pointer-events-none absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-tertiary z-20"></span>
+          <span class="pointer-events-none absolute bottom-0 left-0 w-3 h-3 border-b-2 border-l-2 border-tertiary z-20"></span>
+          <span class="pointer-events-none absolute bottom-0 right-0 w-3 h-3 border-b-2 border-r-2 border-tertiary z-20"></span>
+
+          <div class="bg-surface chamfer-lg p-7 card-specular flex flex-col gap-7">
+            <!-- Progress Bar -->
+            <div class="flex flex-col gap-3">
+              <div class="flex items-center justify-between">
+                <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-tertiary">
+                  SINCRONIZANDO STREAM
+                </span>
+                <span data-design-text-token="label-lg" class="font-mono text-label-lg uppercase text-tertiary tabular-nums">
+                  70%
+                </span>
+              </div>
+
+              <div class="w-full h-4 bg-bg border border-border-subtle chamfer-sm overflow-hidden p-0.5">
+                <div class="h-full w-9/12 bg-tertiary chamfer-sm glow-cyan"></div>
+              </div>
+            </div>
+
+            <!-- Stepper 3 Etapas P2P -->
+            <div class="grid grid-cols-3 gap-4 pt-2 border-t border-border-subtle/80">
+              <!-- Etapa 1: Concluída -->
+              <div class="p-3.5 bg-surface-elevated border border-primary/40 rounded flex items-center gap-2.5">
+                <span class="w-5 h-5 rounded-full bg-primary text-on-primary flex items-center justify-center shrink-0">
+                  <span class="material-symbols-outlined text-label-md">check</span>
+                </span>
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-primary text-left">
+                  SALA ENCONTRADA
+                </span>
+              </div>
+
+              <!-- Etapa 2: Concluída -->
+              <div class="p-3.5 bg-surface-elevated border border-primary/40 rounded flex items-center gap-2.5">
+                <span class="w-5 h-5 rounded-full bg-primary text-on-primary flex items-center justify-center shrink-0">
+                  <span class="material-symbols-outlined text-label-md">check</span>
+                </span>
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-primary text-left">
+                  CONEXÃO SEGURA
+                </span>
+              </div>
+
+              <!-- Etapa 3: Ativa com pulso -->
+              <div class="p-3.5 bg-surface-elevated border border-tertiary/70 rounded flex items-center gap-2.5">
+                <span class="w-5 h-5 rounded-full bg-tertiary/20 border border-tertiary text-tertiary flex items-center justify-center shrink-0 animate-pulse">
+                  <span class="material-symbols-outlined text-label-md">play_arrow</span>
+                </span>
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-tertiary text-left">
+                  RECEBENDO VÍDEO
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+      </div>
+    </main>
+
+    <!-- Rodapé Técnico -->
+    <footer class="relative z-10 w-full px-10 py-4 border-t border-border-subtle/80 bg-surface/90 backdrop-blur-md flex items-center justify-between">
+      <div class="flex items-center gap-2.5 px-3.5 py-1.5 rounded bg-surface-elevated border border-border-subtle">
+        <span class="material-symbols-outlined text-title-md text-tertiary">verified_user</span>
+        <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface-muted tabular-nums">
+          P2P DIRETO · CRIPTOGRAFADO (DTLS-SRTP)
+        </span>
+      </div>
+
+      <button type="button" class="px-5 py-2 bg-surface-elevated hover:bg-surface-hover border border-border-subtle hover:border-on-surface-muted chamfer-sm flex items-center gap-2 text-on-surface-muted hover:text-on-surface transition-colors">
+        <span class="material-symbols-outlined text-title-md">close</span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase">CANCELAR</span>
       </button>
-</div>
-</main>
+    </footer>
+  </div>
+
+
 </body></html>

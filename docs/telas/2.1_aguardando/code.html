@@ -1,228 +1,196 @@
-<!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>INSTSCREEN — Assistir · AGUARDANDO</title>
-<link href="https://fonts.googleapis.com" rel="preconnect"/>
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<script id="tailwind-config">
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "primary-fixed-dim": "#b8ef00",
-            "surface-variant": "#25252e",
-            "on-surface": "#f3eff9",
-            "outline": "#76747c",
-            "secondary-dim": "#ff6a9d",
-            "error": "#ff7351",
-            "on-surface-variant": "#acaab2",
-            "primary-dim": "#b8ef00",
-            "tertiary-fixed-dim": "#00cbe7",
-            "surface-container-high": "#1f1f27",
-            "on-background": "#f3eff9",
-            "on-primary": "#4e6700",
-            "on-primary-fixed": "#384b00",
-            "surface-tint": "#f3ffcd",
-            "inverse-surface": "#fcf8ff",
-            "error-dim": "#d53d18",
-            "on-error": "#450900",
-            "secondary-fixed-dim": "#ffadc3",
-            "on-tertiary": "#00515d",
-            "inverse-primary": "#4e6700",
-            "background": "#0e0e14",
-            "on-primary-container": "#475f00",
-            "surface": "#0e0e14",
-            "on-secondary": "#470020",
-            "surface-bright": "#2b2b35",
-            "on-error-container": "#ffd2c8",
-            "on-primary-fixed-variant": "#506900",
-            "surface-container-low": "#13131a",
-            "primary": "#f3ffcd",
-            "primary-container": "#c5fe18",
-            "on-secondary-container": "#fff5f6",
-            "on-tertiary-fixed": "#003139",
-            "error-container": "#b92902",
-            "on-tertiary-container": "#004752",
-            "outline-variant": "#48474e",
-            "secondary-fixed": "#ffc1d0",
-            "primary-fixed": "#c5fe18",
-            "on-tertiary-fixed-variant": "#00515d",
-            "on-secondary-fixed": "#6c0034",
-            "surface-container-lowest": "#000000",
-            "inverse-on-surface": "#55545c",
-            "tertiary-fixed": "#00daf7",
-            "secondary-container": "#ba005d",
-            "tertiary-dim": "#00cbe7",
-            "secondary": "#ff6a9d",
-            "on-secondary-fixed-variant": "#a10050",
-            "surface-dim": "#0e0e14",
-            "surface-container-highest": "#25252e",
-            "tertiary": "#62e5ff",
-            "surface-container": "#191920",
-            "tertiary-container": "#00daf7"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {},
-          "fontFamily": {
-            "headline": [
-              "Anybody"
-            ],
-            "display": [
-              "Anybody"
-            ],
-            "body": [
-              "Space Grotesk"
-            ],
-            "label": [
-              "JetBrains Mono"
-            ]
-          },
-          "fontSize": {}
-        },
+<!DOCTYPE html><html lang="pt-BR" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>instscreen — 05 Assistir · AGUARDANDO</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="fb6b1c7fd03256b5===../../tailwind.config.js">tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        bg: '#0A0A10',
+        surface: '#12121C',
+        'surface-elevated': '#1A1A28',
+        'surface-hover': '#222234',
+        'border-subtle': '#2A2A3D',
+        primary: '#C6FF1A',
+        'on-primary': '#0A0A10',
+        secondary: '#FF2E88',
+        'on-secondary': '#F2F2F7',
+        tertiary: '#22E1FF',
+        'on-tertiary': '#0A0A10',
+        'on-surface': '#F2F2F7',
+        'on-surface-muted': '#8A8AA3',
+        'on-surface-subtle': '#5E5E74',
       },
+      fontFamily: {
+        headline: ['Anybody', 'sans-serif'],
+        body: ['Space Grotesk', 'sans-serif'],
+        mono: ['JetBrains Mono', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['3.25rem', { lineHeight: '1.04', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-lg': ['2.25rem', { lineHeight: '1.08', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-md': ['1.5rem', { lineHeight: '1.15', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-sm': ['1.125rem', { lineHeight: '1.2', letterSpacing: '-0.01em', fontWeight: '800' }],
+        'title-lg': ['1.125rem', { lineHeight: '1.35', fontWeight: '600' }],
+        'title-md': ['0.9375rem', { lineHeight: '1.4', fontWeight: '600' }],
+        'body-lg': ['1.0625rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-md': ['0.9375rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-sm': ['0.8125rem', { lineHeight: '1.45', fontWeight: '400' }],
+        'label-lg': ['0.875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '700' }],
+        'label-md': ['0.75rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+        'label-sm': ['0.6875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+      },
+      borderRadius: {
+        none: '0px',
+        sm: '2px',
+        DEFAULT: '4px',
+        md: '4px',
+        full: '9999px',
+      },
+    },
+  },
+};
+</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Anybody:wght@800;900&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
     }
-  </script>
-<style>
-    .hud-grid-bg {
+    [hidden] { display: none !important; }
+
+    .tactical-grid {
       background-image:
-        linear-gradient(to right, rgba(72, 71, 78, 0.14) 1px, transparent 1px),
-        linear-gradient(to bottom, rgba(72, 71, 78, 0.14) 1px, transparent 1px);
-      background-size: 36px 36px;
+        linear-gradient(to right, rgba(42, 42, 61, 0.24) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(42, 42, 61, 0.24) 1px, transparent 1px);
+      background-size: 32px 32px;
     }
 
-    .hud-scanlines {
-      background: repeating-linear-gradient(
-        to bottom,
-        transparent 0px,
-        transparent 3px,
-        rgba(0, 0, 0, 0.22) 3px,
-        rgba(0, 0, 0, 0.22) 4px
-      );
+    .ambient-cyan {
+      background: radial-gradient(circle at 50% 45%, rgba(34, 225, 255, 0.09) 0%, rgba(34, 225, 255, 0.03) 36%, transparent 66%);
     }
 
-    @keyframes radar-spin {
-      from {
-        transform: rotate(0deg);
-      }
-      to {
-        transform: rotate(360deg);
-      }
+    .chamfer-lg {
+      clip-path: polygon(14px 0, 100% 0, 100% calc(100% - 14px), calc(100% - 14px) 100%, 0 100%, 0 14px);
     }
 
-    @keyframes pulse-ring {
-      0%, 100% {
-        opacity: 0.35;
-        transform: scale(0.98);
-      }
-      50% {
-        opacity: 0.8;
-        transform: scale(1.02);
-      }
+    .chamfer-sm {
+      clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
     }
 
-    .radar-sweep {
-      background: conic-gradient(
-        from 0deg,
-        rgba(0, 218, 247, 0.42) 0deg,
-        rgba(0, 218, 247, 0.12) 42deg,
-        rgba(0, 218, 247, 0) 95deg,
-        rgba(0, 218, 247, 0) 360deg
-      );
-      animation: radar-spin 3.2s linear infinite;
-    }
-
-    .radar-pulse {
-      animation: pulse-ring 2.6s ease-in-out infinite;
-    }
-
-    .chamfer-chip {
-      clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
+    .card-specular {
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
     }
   </style>
 </head>
-<body class="bg-background text-on-surface font-body min-h-screen flex flex-col justify-between relative overflow-hidden select-none">
-<!-- Subtle Arena Grid & Scanline Texture -->
-<div class="fixed inset-0 hud-grid-bg pointer-events-none"></div>
-<div class="fixed inset-0 hud-scanlines pointer-events-none opacity-60"></div>
-<div class="fixed inset-0 bg-radial pointer-events-none" style="background: radial-gradient(circle at 50% 45%, rgba(0, 218, 247, 0.06) 0%, rgba(14, 14, 20, 0) 58%);"></div>
-<!-- Top Bar -->
-<header class="sticky top-0 z-20 w-full bg-surface-container-low/90 backdrop-blur-md">
-<div class="flex justify-between items-center w-full px-6 py-3">
-<!-- Left: Wordmark -->
-<div class="flex items-center gap-3">
-<span class="w-2 h-2 bg-primary-container inline-block shadow-[0_0_10px_rgba(197,254,24,0.6)]"></span>
-<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface">INSTSCREEN</span>
-</div>
-<!-- Right: Room Chip & Status Pill -->
-<div class="flex items-center gap-3">
-<div class="chamfer-chip bg-surface-container-high px-3.5 py-1.5 border border-outline-variant/60 flex items-center gap-2">
-<span class="font-label text-xs tracking-wider text-on-surface-variant">SALA:</span>
-<span class="font-label text-xs font-semibold tracking-wider text-on-surface">lucas-7F3K</span>
-</div>
-<div class="chamfer-chip bg-tertiary-container/10 border border-tertiary/50 px-3.5 py-1.5 flex items-center gap-2 shadow-[0_0_16px_rgba(0,218,247,0.18)]">
-<span class="font-label text-xs font-bold tracking-wider text-tertiary animate-pulse">◌</span>
-<span class="font-label text-xs font-bold uppercase tracking-wider text-tertiary">AGUARDANDO</span>
-</div>
-</div>
-</div>
-</header>
-<!-- Center Hero -->
-<main class="relative z-10 flex-1 flex flex-col items-center justify-center px-6 py-8 text-center">
-<!-- Radar Sweep Graphic -->
-<div class="relative w-56 h-56 sm:w-64 sm:h-64 flex items-center justify-center mb-10">
-<!-- Outer Glow -->
-<div class="absolute inset-0 rounded-full bg-tertiary-container/5 blur-2xl"></div>
-<!-- Subtle Crosshair Grid Lines -->
-<div class="absolute inset-0 flex items-center justify-center pointer-events-none">
-<div class="w-full h-px bg-tertiary/20"></div>
-</div>
-<div class="absolute inset-0 flex items-center justify-center pointer-events-none">
-<div class="h-full w-px bg-tertiary/20"></div>
-</div>
-<!-- Concentric Rings -->
-<div class="absolute inset-0 rounded-full border border-tertiary/30"></div>
-<div class="absolute inset-7 rounded-full border border-tertiary/25"></div>
-<div class="absolute inset-14 rounded-full border border-tertiary/35 radar-pulse"></div>
-<div class="absolute inset-[5.25rem] rounded-full border border-tertiary/50"></div>
-<!-- Rotating Sweep Wedge & Leading Line -->
-<div class="absolute inset-1 rounded-full radar-sweep overflow-hidden">
-<div class="absolute top-0 left-1/2 w-0.5 h-1/2 bg-tertiary shadow-[0_0_12px_rgba(98,229,255,0.9)] origin-bottom -translate-x-1/2"></div>
-</div>
-<!-- Center Node -->
-<div class="relative z-10 w-3.5 h-3.5 rounded-full bg-tertiary shadow-[0_0_16px_rgba(98,229,255,0.95)] ring-4 ring-tertiary/20"></div>
-</div>
-<!-- Headline -->
-<h1 class="font-headline text-2xl sm:text-4xl font-extrabold uppercase tracking-tight text-on-surface max-w-xl leading-tight mb-3">
-      LUCAS AINDA NÃO ESTÁ AO VIVO
-    </h1>
-<!-- Subline -->
-<p class="font-body text-base sm:text-lg text-on-surface-variant max-w-md mb-5">
-      Pode deixar aberto — você entra sozinho quando começar.
-    </p>
-<!-- Monospace Status Line -->
-<div class="inline-flex items-center gap-2 px-3 py-1 bg-surface-container-low/80 border border-outline-variant/40 rounded">
-<span class="w-1.5 h-1.5 rounded-full bg-tertiary animate-ping"></span>
-<span class="font-label text-xs uppercase tracking-widest text-on-surface-variant" id="status-readout">
-        VERIFICANDO SALA · ÚLTIMA VEZ AO VIVO: ONTEM 22:14
+<body class="bg-bg text-on-surface font-body antialiased selection:bg-tertiary selection:text-on-tertiary">
+  <div class="min-h-screen flex flex-col justify-between relative overflow-hidden tactical-grid">
+    <!-- Subtle cyan ambient pool -->
+    <div class="pointer-events-none absolute inset-0 ambient-cyan"></div>
+
+    <!-- Header -->
+    <header class="relative z-10 w-full px-10 py-5 flex items-center justify-between border-b border-border-subtle/70 bg-bg/85 backdrop-blur-md">
+      <div class="flex items-center gap-4">
+        <div class="flex items-center gap-3">
+          <span class="w-1.5 h-6 bg-primary inline-block"></span>
+          <span data-design-text-token="headline-sm" class="font-headline text-headline-sm uppercase tracking-wider text-on-surface">
+            INSTSCREEN
+          </span>
+        </div>
+
+        <div class="px-3.5 py-1.5 rounded bg-surface-elevated border border-border-subtle">
+          <span data-design-text-token="label-md" class="font-mono text-label-md text-on-surface-muted tabular-nums">
+            SALA: lucas-7F3K
+          </span>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2.5 px-4 py-1.5 rounded bg-surface-elevated border border-tertiary/40">
+        <span class="w-2.5 h-2.5 rounded-full border-2 border-tertiary border-t-transparent animate-spin inline-block"></span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-tertiary">
+          AGUARDANDO
+        </span>
+      </div>
+    </header>
+
+    <!-- Centro Radar / Standby HUD -->
+    <main class="relative z-10 flex-1 flex flex-col items-center justify-center px-8 py-10">
+      <div class="w-full max-w-3xl flex flex-col items-center text-center gap-8">
+
+        <!-- Tactical Radar Reticle -->
+        <div class="relative w-28 h-28 flex items-center justify-center">
+          <svg class="w-28 h-28 text-tertiary/45" viewBox="0 0 112 112" fill="none">
+            <circle cx="56" cy="56" r="50" stroke="currentColor" stroke-width="1" stroke-dasharray="4 6"></circle>
+            <circle cx="56" cy="56" r="34" stroke="currentColor" stroke-width="1.25" stroke-opacity="0.7"></circle>
+            <line x1="56" y1="2" x2="56" y2="16" stroke="currentColor" stroke-width="1.5"></line>
+            <line x1="56" y1="96" x2="56" y2="110" stroke="currentColor" stroke-width="1.5"></line>
+            <line x1="2" y1="56" x2="16" y2="56" stroke="currentColor" stroke-width="1.5"></line>
+            <line x1="96" y1="56" x2="110" y2="56" stroke="currentColor" stroke-width="1.5"></line>
+          </svg>
+          <div class="absolute w-12 h-12 bg-surface-elevated border border-tertiary/50 chamfer-sm flex items-center justify-center">
+            <span class="material-symbols-outlined text-headline-md text-tertiary">radar</span>
+          </div>
+        </div>
+
+        <!-- Headline & Subtitle -->
+        <div class="flex flex-col items-center gap-3">
+          <h1 data-design-text-token="display-lg" class="font-headline text-display-lg uppercase text-on-surface text-balance">
+            LUCAS AINDA NÃO ESTÁ AO VIVO
+          </h1>
+          <p data-design-text-token="body-lg" class="font-body text-body-lg text-on-surface-muted text-pretty max-w-xl">
+            Pode deixar aberto — você entra sozinho quando começar.
+          </p>
+        </div>
+
+        <!-- Card de Telemetria da Sala -->
+        <section class="w-full max-w-xl relative p-px bg-border-subtle chamfer-lg">
+          <span class="pointer-events-none absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-tertiary/70 z-20"></span>
+          <span class="pointer-events-none absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-tertiary/70 z-20"></span>
+          <span class="pointer-events-none absolute bottom-0 left-0 w-3 h-3 border-b-2 border-l-2 border-tertiary/70 z-20"></span>
+          <span class="pointer-events-none absolute bottom-0 right-0 w-3 h-3 border-b-2 border-r-2 border-tertiary/70 z-20"></span>
+
+          <div class="bg-surface chamfer-lg px-6 py-5 card-specular flex flex-col gap-3">
+            <div class="flex items-center justify-center gap-3">
+              <span class="w-2.5 h-2.5 rounded-full bg-tertiary animate-pulse inline-block"></span>
+              <span data-design-text-token="label-lg" class="font-mono text-label-lg uppercase text-on-surface">
+                VERIFICANDO SALA AUTOMATICAMENTE
+              </span>
+            </div>
+            <div class="pt-3 border-t border-border-subtle/80 flex items-center justify-center">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface-muted tabular-nums">
+                ÚLTIMA VEZ AO VIVO: ONTEM 22:14 · P2P DIRETO
+              </span>
+            </div>
+          </div>
+        </section>
+
+      </div>
+    </main>
+
+    <!-- Rodapé Discreto -->
+    <footer class="relative z-10 w-full px-10 py-4 border-t border-border-subtle/80 bg-surface/90 backdrop-blur-md flex items-center justify-between">
+      <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-on-surface-muted tabular-nums">
+        STANDBY P2P · v1.0.0
       </span>
-</div>
-</main>
-<!-- Bottom Action -->
-<footer class="relative z-10 w-full pb-8 pt-4 flex justify-center">
-<button class="font-label text-xs font-semibold uppercase tracking-widest text-on-surface-variant hover:text-on-surface px-5 py-2.5 transition-colors duration-150 active:scale-95" onclick="window.close()" type="button">
-      SAIR
-    </button>
-</footer>
+
+      <button type="button" class="px-5 py-2 bg-surface-elevated hover:bg-surface-hover border border-border-subtle hover:border-on-surface-muted chamfer-sm flex items-center gap-2 text-on-surface-muted hover:text-on-surface transition-colors">
+        <span class="material-symbols-outlined text-title-md">logout</span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase">SAIR</span>
+      </button>
+    </footer>
+  </div>
+
+
 </body></html>
