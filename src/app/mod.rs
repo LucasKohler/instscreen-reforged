@@ -1312,6 +1312,12 @@ pub struct App {
     /// Share (by its room pair) whose "Novo link" confirmation dialog is open.
     /// Keyed by the session that opened it, never by the currently shown tab.
     pub(super) pending_new_link: Option<Room>,
+    /// Tela 03: room seal popover (quem pode entrar / novo link / link local),
+    /// keyed by the session that opened it.
+    pub(super) live_sala_popover: Option<u64>,
+    /// Tela 03: bottom-bar options popover (prévia e cursor), keyed by the
+    /// session that opened it.
+    pub(super) live_options_popover: Option<u64>,
     pub(super) error: Option<String>,
     pub(super) monitors: Vec<Source>,
     pub(super) thumbs: Vec<Option<egui::TextureHandle>>,
@@ -1420,6 +1426,11 @@ pub struct App {
     update: Arc<Mutex<Option<crate::update::Release>>>,
     updating: Option<Receiver<Result<(), String>>>,
     update_err: Option<String>,
+}
+
+/// Keeps a Tela 03 popover only while its session is still the shown one.
+fn popover_preso_a_sessao(popover: Option<u64>, sessao: Option<u64>) -> Option<u64> {
+    popover.filter(|id| Some(*id) == sessao)
 }
 
 /// Pure index/selection update when stopping share `i` out of `len` shares.
@@ -1897,6 +1908,8 @@ impl App {
         let mut app = Self {
             #[cfg(target_os = "linux")]
             linux: None,
+            live_sala_popover: None,
+            live_options_popover: None,
             #[cfg(target_os = "linux")]
             pending_share: None,
             #[cfg(windows)]
@@ -2035,6 +2048,8 @@ impl App {
         Self {
             #[cfg(target_os = "linux")]
             linux: None,
+            live_sala_popover: None,
+            live_options_popover: None,
             #[cfg(target_os = "linux")]
             pending_share: None,
             #[cfg(windows)]
@@ -2222,7 +2237,13 @@ impl App {
     /// picker without adding any media/selection state here.
     #[allow(dead_code)]
     pub(super) fn escolher(&mut self) {
+        self.fechar_popovers_tela03();
         self.nav = Intencao::Escolher;
+    }
+
+    fn fechar_popovers_tela03(&mut self) {
+        self.live_sala_popover = None;
+        self.live_options_popover = None;
     }
 
     /// Clears a pending TROCAR TELA context so a common start/leave never
@@ -2245,9 +2266,11 @@ impl App {
         self.replacing_share = None;
         self.troca_retry_pendente = None;
         self.descartar_selecao_portal_pendente();
+        self.fechar_popovers_tela03();
     }
 
     fn ir_para_aba(&mut self, destino: Intencao) {
+        self.fechar_popovers_tela03();
         if self.no_seletor() {
             self.sair_do_seletor();
         } else {
@@ -2283,6 +2306,7 @@ impl App {
     /// Contextual back: closes Config to the destination it was opened from
     /// (or steps the source picker back to Inicio).
     pub(super) fn voltar(&mut self) {
+        self.fechar_popovers_tela03();
         if self.replacing_share.is_none() {
             self.troca_retry_pendente = None;
         }
@@ -2301,6 +2325,7 @@ impl App {
     }
 
     pub(super) fn open_settings(&mut self, sub: SettingsTab) {
+        self.fechar_popovers_tela03();
         if self.nav != Intencao::Config {
             let seletor_ativo = self.nav == Intencao::Escolher
                 && (self.adding_share
@@ -3905,10 +3930,14 @@ impl App {
         self.adding_share = false;
         self.replacing_share = None;
         self.troca_retry_pendente = None;
+        self.fechar_popovers_tela03();
     }
 
     /// Shows share `i` on the Transmitir tab (only that one decodes a preview).
     pub(super) fn show_share(&mut self, i: usize) {
+        let sessao = self.session_ids.get(i).copied();
+        self.live_sala_popover = popover_preso_a_sessao(self.live_sala_popover, sessao);
+        self.live_options_popover = popover_preso_a_sessao(self.live_options_popover, sessao);
         if i != self.cur {
             self.hist.clear();
             self.self_view.clear();
@@ -4423,6 +4452,55 @@ mod tests {
         assert_eq!(
             redact("instscreen://sala/abc123XYZ9#t=SEGREDO123"),
             "instscreen://sala/abc123XYZ9#t=…"
+        );
+    }
+
+    #[test]
+    fn popovers_da_tela03_ficam_presos_a_sessao_que_os_abriu() {
+        assert_eq!(super::popover_preso_a_sessao(Some(7), Some(7)), Some(7));
+        assert_eq!(super::popover_preso_a_sessao(Some(7), Some(8)), None);
+        assert_eq!(super::popover_preso_a_sessao(Some(7), None), None);
+        assert_eq!(super::popover_preso_a_sessao(None, Some(7)), None);
+
+        let mut app = super::App::test_fixture();
+        app.session_ids = vec![10, 11];
+        app.cur = 0;
+        app.live_sala_popover = Some(10);
+        app.live_options_popover = Some(10);
+        app.show_share(1);
+        assert_eq!(app.cur, 1);
+        assert!(
+            app.live_sala_popover.is_none(),
+            "trocar de sessão fecha a janela da sala"
+        );
+        assert!(
+            app.live_options_popover.is_none(),
+            "trocar de sessão fecha opções"
+        );
+        app.live_sala_popover = Some(11);
+        app.live_options_popover = Some(11);
+        app.show_share(1);
+        assert_eq!(app.live_sala_popover, Some(11));
+        assert_eq!(app.live_options_popover, Some(11));
+        app.ir_para_aba(super::Intencao::Assistir);
+        assert!(
+            app.live_sala_popover.is_none(),
+            "sair da tela fecha a janela da sala"
+        );
+        assert!(
+            app.live_options_popover.is_none(),
+            "sair da tela fecha opções"
+        );
+        app.live_sala_popover = Some(11);
+        app.live_options_popover = Some(11);
+        app.stop_all();
+        assert!(
+            app.live_sala_popover.is_none(),
+            "encerrar sessão fecha a janela da sala"
+        );
+        assert!(
+            app.live_options_popover.is_none(),
+            "encerrar sessão fecha opções"
         );
     }
 

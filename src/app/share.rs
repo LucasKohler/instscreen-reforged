@@ -108,6 +108,53 @@ fn pintar_quadro_espelhado(
     ui.painter().image(tex, fit, espelho_uv(), Color32::WHITE);
 }
 
+fn pintar_quadro_espelhado_chanfrado(
+    painter: &egui::Painter,
+    tex: egui::TextureId,
+    rect: Rect,
+    frame: &crate::webcam::PreviewFrame,
+    cut: f32,
+) {
+    let fit = crate::video::fit(rect, frame.width, frame.height);
+    let pts = chamfer_polygon(rect, cut);
+    let mut mesh = egui::Mesh::with_texture(tex);
+    for p in &pts {
+        let u = 1.0 - ((p.x - fit.left()) / fit.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((p.y - fit.top()) / fit.height().max(1.0)).clamp(0.0, 1.0);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: *p,
+            uv: pos2(u, v),
+            color: Color32::WHITE,
+        });
+    }
+    for i in 1..pts.len() - 1 {
+        mesh.add_triangle(0, i as u32, (i + 1) as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn pintar_corte_chanfrado(painter: &egui::Painter, rect: Rect, cut: f32, color: Color32) {
+    let c = cut.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            rect.left_top(),
+            pos2(rect.left() + c, rect.top()),
+            pos2(rect.left(), rect.top() + c),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            rect.right_bottom(),
+            pos2(rect.right() - c, rect.bottom()),
+            pos2(rect.right(), rect.bottom() - c),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
 fn paint_tactical_bg(ui: &egui::Ui, center: egui::Vec2, color: Color32, intensity: f32) {
     let rect = ui.max_rect();
     paint_tactical_grid(ui.painter(), rect);
@@ -123,6 +170,7 @@ fn glass_pill(ui: &egui::Ui, left_top: egui::Pos2, label: &str, dot: Color32) ->
 }
 
 /// Same pill with an icon instead of the dot.
+#[allow(dead_code)]
 fn glass_text(
     ui: &egui::Ui,
     left_top: egui::Pos2,
@@ -179,6 +227,7 @@ fn corner_badge(
     rect
 }
 
+#[allow(dead_code)]
 fn chamfer_avatar(ui: &mut egui::Ui, name: &str, size: f32) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let color = avatar_color(name);
@@ -736,8 +785,8 @@ fn hud_valores(snap: &Snapshot, peers: &[PeerInfo]) -> HudValores {
     };
     HudValores {
         taxa: format!("{:.0} FPS", snap.fps_encoded),
-        bitrate: format!("{:.1} Mbps", snap.kbps / 1000.0),
-        encode_p99: format!("{:.1} ms", snap.encode_p99),
+        bitrate: format!("{:.1} Mbps ↑", snap.kbps / 1000.0),
+        encode_p99: format!("~{:.0} ms", snap.encode_p99),
         rede: rede.into(),
     }
 }
@@ -825,6 +874,92 @@ fn assistindo_contagem(peers: &[PeerInfo]) -> usize {
 
 fn pendentes_contagem(peers: &[PeerInfo]) -> usize {
     peers.iter().filter(|p| !p.connected).count()
+}
+
+/// Unique names waiting for admission: only real hub knocks. Admitted peers
+/// still negotiating are shown as CONECTANDO in the viewer list, not here.
+fn nomes_pendentes_sala(_peers: &[PeerInfo], hub_pending: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for nome in hub_pending.iter().cloned() {
+        if !nome.trim().is_empty() && !out.iter().any(|n| n.eq_ignore_ascii_case(&nome)) {
+            out.push(nome);
+        }
+    }
+    out
+}
+
+/// Seal label: pending count only for a private room while its window is closed.
+fn sala_badge_text(private: bool, pendentes: usize, janela_aberta: bool) -> String {
+    let base = sala_tipo_label(private);
+    if private && !janela_aberta && pendentes > 0 {
+        format!(
+            "{base} · {pendentes} PENDENTE{}",
+            if pendentes == 1 { "" } else { "S" }
+        )
+    } else {
+        base.into()
+    }
+}
+
+fn cor_qualidade_peer(tipo: Option<CamadaPeer>) -> Color32 {
+    match tipo {
+        Some(CamadaPeer::Alta) => accent(),
+        Some(CamadaPeer::Baixa) => info(),
+        Some(CamadaPeer::Desconhecida) => warn(),
+        None => muted_fg(),
+    }
+}
+
+fn legenda_com_qualidade(base: &str, qual: &str) -> String {
+    let q = qual.trim();
+    if q.is_empty() || q == "—" || base.to_lowercase().ends_with(&q.to_lowercase()) {
+        base.to_string()
+    } else {
+        format!("{base} · {}", q.to_uppercase())
+    }
+}
+
+fn legenda_webcam(qual: Option<&str>) -> String {
+    match qual.map(str::trim) {
+        Some(q) if !q.is_empty() && q != "—" => format!("VOCÊ · CAM · {}", q.to_uppercase()),
+        _ => "VOCÊ · CAM".into(),
+    }
+}
+
+fn qualidade_webcam_sessao(
+    s: &crate::session::Session,
+    tem_tela: bool,
+    qual_sessao: &str,
+) -> Option<String> {
+    let state = if tem_tela {
+        s.webcam_encoder_state()
+    } else {
+        Some(s.encoder_state())
+    };
+    state
+        .and_then(|st| st.usable_info().map(|l| format!("{}p{}", l.height, l.fps)))
+        .or_else(|| (!tem_tela && qual_sessao != "—").then(|| qual_sessao.to_string()))
+}
+
+fn com_alfa(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn vidro_vivo() -> Color32 {
+    com_alfa(bg(), 199)
+}
+
+/// Live preview overlays (tag and webcam caption) use body text color; only the dots carry color.
+fn cor_texto_vidro_vivo() -> Color32 {
+    text()
+}
+
+fn sinalizacao_texto(relay: Option<(usize, usize)>) -> Option<String> {
+    match relay {
+        Some((c, _)) if c > 0 => None,
+        Some((_, n)) => Some(format!("Sinalização: conectando (0/{n})")),
+        None => Some("Sinalização pela internet desativada".into()),
+    }
 }
 
 fn assistindo_titulo(peers: &[PeerInfo]) -> String {
@@ -920,69 +1055,146 @@ fn peer_row_refinado(
     encoder: &EncoderState,
     target_kbps: u32,
     kick_id: &mut Option<u64>,
-) {
+) -> egui::Response {
     let linha = peer_linha(p, encoder, target_kbps);
-    let cor = match linha.camada_tipo {
-        Some(CamadaPeer::Alta) => accent(),
-        Some(CamadaPeer::Baixa) => info(),
-        Some(CamadaPeer::Desconhecida) => warn(),
-        None => muted_fg(),
-    };
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
-    ui.painter().rect(
+    let cor = cor_qualidade_peer(linha.camada_tipo);
+    let (rect, row_resp) = ui.allocate_exact_size(
+        vec2(ui.available_width(), LIVE_VIEWER_ROW_HEIGHT),
+        Sense::hover(),
+    );
+    let pnt = ui.painter();
+    pnt.rect(
         rect,
         CORNER_RADIUS,
         s2(),
         Stroke::new(1.0, line()),
         egui::StrokeKind::Inside,
     );
-    let mut row = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(12.0, 8.0)))
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    let inner = rect.shrink2(vec2(14.0, 14.0));
+    let avatar = Rect::from_min_size(
+        pos2(inner.left(), inner.center().y - 20.0),
+        vec2(40.0, 40.0),
     );
-    row.spacing_mut().item_spacing.x = 8.0;
-    if row
-        .add(
-            egui::Button::new(icon("\u{E711}", 14.0, mut_()))
-                .frame(false)
-                .min_size(vec2(24.0, 28.0)),
+    paint_live_avatar(pnt, avatar, &linha.nome, cor);
+    let text_x = avatar.right() + 12.0;
+    let selo_texto = linha.camada.to_uppercase();
+    let selo_g = pnt.layout_no_wrap(selo_texto, FontId::new(11.0, mono()), cor);
+    let selo_w = (selo_g.size().x + 16.0).max(24.0);
+    let sinal = Rect::from_min_size(
+        pos2(inner.right() - 22.0, inner.center().y - 7.0),
+        vec2(22.0, 14.0),
+    );
+    let selo = Rect::from_min_size(
+        pos2(sinal.left() - 10.0 - selo_w, inner.center().y - 9.5),
+        vec2(selo_w, 19.0),
+    );
+    let expulsar = Rect::from_min_size(
+        pos2(selo.left() - 6.0 - 20.0, inner.center().y - 10.0),
+        vec2(20.0, 20.0),
+    );
+    let id_base = (p.id, rect.top().round() as i32, rect.left().round() as i32);
+    let sinal_resp = ui
+        .interact(
+            sinal,
+            ui.make_persistent_id(("live-sinal", id_base)),
+            Sense::hover(),
         )
+        .on_hover_text(format!(
+            "RTT {} · perda {}",
+            linha.rtt,
+            p.loss_pct.map(|l| format!("{l:.1}%")).unwrap_or("–".into())
+        ));
+    let nivel = signal_level_vivo(p.connected, p.rtt_ms, p.loss_pct);
+    paint_signal_bars_vivo(pnt, sinal, nivel, cor);
+    pnt.rect(
+        selo,
+        CORNER_RADIUS,
+        com_alfa(cor, 38),
+        Stroke::new(1.0, com_alfa(cor, 102)),
+        egui::StrokeKind::Inside,
+    );
+    pnt.galley(
+        pos2(selo.left() + 8.0, selo.center().y - selo_g.size().y * 0.5),
+        selo_g,
+        cor,
+    );
+    let _ = sinal_resp;
+    let kick_resp = ui.interact(
+        expulsar,
+        ui.make_persistent_id(("live-expulsar", id_base)),
+        Sense::click(),
+    );
+    let kick_visivel = row_resp.hovered() || kick_resp.hovered() || kick_resp.has_focus();
+    if kick_visivel {
+        if kick_resp.hovered() {
+            pnt.rect_filled(expulsar, CORNER_RADIUS, surface_hover());
+        }
+        pnt.text(
+            expulsar.center(),
+            Align2::CENTER_CENTER,
+            "\u{E711}",
+            FontId::new(14.0, icons()),
+            if kick_resp.hovered() || kick_resp.has_focus() {
+                text()
+            } else {
+                mut_()
+            },
+        );
+        if kick_resp.has_focus() {
+            pnt.rect_stroke(
+                expulsar.expand(2.0),
+                6.0,
+                Stroke::new(2.0, accent_hi()),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    let kick_resp = kick_resp
         .on_hover_text(format!("Expulsar {}", p.name))
-        .clicked()
-    {
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if kick_resp.clicked() {
         *kick_id = Some(p.id);
     }
-    signal_bars(&mut row, signal_level(p.connected, p.rtt_ms, p.loss_pct)).on_hover_text(format!(
-        "RTT {} · perda {}",
-        linha.rtt,
-        p.loss_pct.map(|l| format!("{l:.1}%")).unwrap_or("–".into())
-    ));
-    egui::Frame::new()
-        .fill(cor.gamma_multiply(0.10))
-        .stroke(Stroke::new(1.0, cor.gamma_multiply(0.6)))
-        .corner_radius(3.0)
-        .inner_margin(Margin::symmetric(7, 3))
-        .show(&mut row, |ui| {
-            ui.label(hud_label(&linha.camada, 11.0, cor));
-        });
-    row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        chamfer_avatar(ui, &p.name, 38.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add_space(5.0);
-            ui.add(egui::Label::new(sb(&linha.nome, 15.0)).truncate());
-            let sub = if !linha.conectado {
-                format!("Conectando · {}", linha.rtt)
-            } else if linha.fraca {
-                format!("PC mais fraco · {}", linha.rtt)
-            } else {
-                linha.rtt.clone()
-            };
-            ui.add(egui::Label::new(hud_label(sub, 11.0, muted_fg())).truncate());
-        });
+    kick_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Expulsar {}", p.name))
     });
+    let text_room = (expulsar.left() - 6.0 - text_x).max(40.0);
+    let mut name_job = egui::text::LayoutJob::simple_singleline(
+        linha.nome.clone(),
+        FontId::new(15.0, body()),
+        text(),
+    );
+    name_job.wrap = egui::text::TextWrapping::truncate_at_width(text_room);
+    let name_g = pnt.layout_job(name_job);
+    let name_h = name_g.size().y;
+    let (sub, sub_font) = if !linha.conectado {
+        (
+            format!("Conectando · {}", linha.rtt),
+            FontId::new(11.0, mono()),
+        )
+    } else if linha.fraca {
+        (
+            format!("PC mais fraco · {}", linha.rtt),
+            FontId::new(13.0, body()),
+        )
+    } else {
+        (linha.rtt.clone(), FontId::new(11.0, mono()))
+    };
+    let mut sub_job = egui::text::LayoutJob::simple_singleline(sub, sub_font, muted_fg());
+    sub_job.wrap = egui::text::TextWrapping::truncate_at_width(text_room);
+    let sub_g = pnt.layout_job(sub_job);
+    let bloco_h = name_h + 2.0 + sub_g.size().y;
+    let top = rect.center().y - bloco_h * 0.5;
+    pnt.galley(pos2(text_x, top), name_g, text());
+    pnt.galley(pos2(text_x, top + name_h + 2.0), sub_g, muted_fg());
+    row_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Label,
+            true,
+            format!("{} · {}", linha.nome, linha.camada),
+        )
+    });
+    row_resp
 }
 
 fn hud_cards(ui: &mut egui::Ui, hud: &HudValores) {
@@ -1017,7 +1229,7 @@ fn hud_cards(ui: &mut egui::Ui, hud: &HudValores) {
 
 fn grade_telemetria(ui: &mut egui::Ui, cards: &[(&str, &str, Color32, TelemetryGraph<'_>)]) {
     let cols = if ui.available_width() < 520.0 { 2 } else { 4 };
-    let gap = 10.0;
+    let gap = LIVE_TELEMETRY_GAP;
     let card_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
     for (row_index, row) in cards.chunks(cols).enumerate() {
         if row_index > 0 {
@@ -1031,7 +1243,7 @@ fn grade_telemetria(ui: &mut egui::Ui, cards: &[(&str, &str, Color32, TelemetryG
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(card_w);
-                        hud_telemetry_card(ui, label, value, *color, *graph);
+                        hud_telemetry_card_vivo(ui, label, value, *color, *graph);
                     },
                 );
             }
@@ -1042,12 +1254,150 @@ fn grade_telemetria(ui: &mut egui::Ui, cards: &[(&str, &str, Color32, TelemetryG
 #[derive(Default)]
 struct LiveDockAcoes {
     trocar: bool,
+    adicionar: bool,
     audio: bool,
     webcam: bool,
+    opcoes: bool,
     parar: bool,
+    opcoes_rect: Option<Rect>,
 }
 
-/// Bottom dock of Tela 03: TROCAR TELA, ÁUDIO, WEBCAM and PARAR TRANSMISSÃO.
+fn live_dock_natural_width(ui: &egui::Ui, glyph: &str, label: &str, pad: f32) -> f32 {
+    if label.is_empty() {
+        return 41.0;
+    }
+    let p = ui.painter();
+    let label_w = p
+        .layout_no_wrap(label.to_string(), FontId::new(12.0, mono()), text())
+        .size()
+        .x;
+    let icon_w = if glyph.is_empty() { 0.0 } else { 15.0 + 8.0 };
+    icon_w + label_w + pad * 2.0
+}
+
+fn live_stop_width(ui: &egui::Ui, pad: f32) -> f32 {
+    let g = title_galley(ui.painter(), "PARAR TRANSMISSÃO", 14.0, 0.05, ink());
+    g.size().x + 18.0 + 12.0 + pad * 2.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn live_dock_button(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    label: &str,
+    access_label: &str,
+    width: f32,
+    height: f32,
+    tone: HudTone,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(width, height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hot = enabled && (resp.hovered() || resp.has_focus());
+    let p = ui.painter();
+    let fill = if hot {
+        tone.fill.lerp_to_gamma(Color32::WHITE, 0.10)
+    } else {
+        tone.fill
+    };
+    p.rect(
+        rect,
+        CORNER_RADIUS,
+        fill,
+        Stroke::new(1.0, if hot { tone.icon } else { tone.line }),
+        egui::StrokeKind::Inside,
+    );
+    let icon_c = if enabled { tone.icon } else { dim() };
+    let text_c = if enabled { tone.text } else { dim() };
+    let icon_g = if glyph.is_empty() {
+        None
+    } else {
+        Some(p.layout_no_wrap(glyph.into(), FontId::new(15.0, icons()), icon_c))
+    };
+    let label_g = if label.is_empty() {
+        None
+    } else {
+        Some(p.layout_no_wrap(label.into(), FontId::new(12.0, mono()), text_c))
+    };
+    let gap = if icon_g.is_some() && label_g.is_some() {
+        8.0
+    } else {
+        0.0
+    };
+    let icon_w = icon_g.as_ref().map_or(0.0, |g| g.size().x);
+    let icon_h = icon_g.as_ref().map_or(0.0, |g| g.size().y);
+    let label_h = label_g.as_ref().map_or(0.0, |g| g.size().y);
+    let content = icon_w + gap + label_g.as_ref().map_or(0.0, |g| g.size().x);
+    let mut x = rect.center().x - content * 0.5;
+    let cy = rect.center().y;
+    if let Some(g) = icon_g {
+        p.galley(pos2(x, cy - icon_h * 0.5), g, icon_c);
+        x += icon_w + gap;
+    }
+    if let Some(g) = label_g {
+        p.galley(pos2(x, cy - label_h * 0.5), g, text_c);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(
+            rect.expand(2.0),
+            6.0,
+            Stroke::new(2.0, accent_hi()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, access_label));
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn live_stop_button(ui: &mut egui::Ui, width: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 46.0), Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    let fill = if hot {
+        live().lerp_to_gamma(Color32::WHITE, 0.12)
+    } else {
+        live()
+    };
+    ChamferFrame::new(fill)
+        .stroke(Stroke::NONE)
+        .cut(10.0)
+        .glow(live())
+        .paint(ui, rect);
+    let p = ui.painter();
+    let icon_g = p.layout_no_wrap("\u{E71A}".into(), FontId::new(18.0, icons()), ink());
+    let label_g = title_galley(p, "PARAR TRANSMISSÃO", 14.0, 0.05, ink());
+    let gap = 12.0;
+    let icon_w = icon_g.size().x;
+    let icon_h = icon_g.size().y;
+    let label_h = label_g.size().y;
+    let content = icon_w + gap + label_g.size().x;
+    let mut x = rect.center().x - content * 0.5;
+    let cy = rect.center().y;
+    p.galley(pos2(x, cy - icon_h * 0.5), icon_g, ink());
+    x += icon_w + gap;
+    p.galley(pos2(x, cy - label_h * 0.5), label_g, ink());
+    if resp.has_focus() {
+        p.rect_stroke(
+            rect.expand(3.0),
+            6.0,
+            Stroke::new(2.0, accent_hi()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "PARAR TRANSMISSÃO"));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Bottom dock of Tela 03: TROCAR TELA, ADICIONAR TELA, ÁUDIO, WEBCAM, OPÇÕES and PARAR.
 fn live_dock(
     ui: &mut egui::Ui,
     audio_on: bool,
@@ -1055,52 +1405,439 @@ fn live_dock(
     audio_disponivel: bool,
 ) -> LiveDockAcoes {
     let mut acoes = LiveDockAcoes::default();
-    let height = ui.available_height();
-    let compact = ui.available_width() < 800.0;
-    centered_row(
-        ui,
-        "live-dock",
-        height,
-        if compact { 10.0 } else { 16.0 },
-        |ui| {
-            let trocar = hud_button(
+    let avail = ui.available_width();
+    let rect_avail = ui.available_rect_before_wrap();
+    let add_label = "ADICIONAR TELA";
+    let opt_label = "OPÇÕES";
+    let add_glyph = "\u{E710}";
+    let opt_glyph = I_TUNE;
+    let widths_for = |pad: f32, add_lab: bool, opt_lab: bool, wide: bool| -> [f32; 7] {
+        let trocar = if wide {
+            157.0
+        } else {
+            live_dock_natural_width(ui, I_SWAP, "TROCAR TELA", pad)
+        };
+        let add = if !add_lab {
+            41.0
+        } else {
+            live_dock_natural_width(ui, add_glyph, add_label, pad)
+        };
+        let audio = if wide {
+            132.0
+        } else {
+            live_dock_natural_width(
                 ui,
-                I_SWAP,
-                "TROCAR TELA",
-                40.0,
-                0.0,
-                HudTone::neutral(info()),
-            );
-            acoes.trocar = trocar.clicked();
-            let audio = audio_on && audio_disponivel;
-            let (glyph, label) = if audio {
-                ("\u{E767}", "ÁUDIO ON")
-            } else {
-                ("\u{E74F}", "ÁUDIO OFF")
-            };
-            acoes.audio = ui
-            .add_enabled_ui(audio_disponivel, |ui| {
-                hud_button(ui, glyph, label, 40.0, 0.0, HudTone::switch(audio))
-            })
-            .inner
-            .on_disabled_hover_text(
-                "Transmissão somente de webcam não transmite áudio. Ligue uma tela para usar o áudio.",
+                if audio_on { "\u{E767}" } else { "\u{E74F}" },
+                if audio_on { "ÁUDIO ON" } else { "ÁUDIO OFF" },
+                pad,
             )
-            .clicked();
-            let (glyph, label) = if cam_on {
-                (I_WEBCAM, "WEBCAM ON")
-            } else {
-                (I_WEBCAM_OFF, "WEBCAM OFF")
-            };
-            acoes.webcam =
-                hud_button(ui, glyph, label, 40.0, 0.0, HudTone::switch(cam_on)).clicked();
-            let (rule, _) = ui.allocate_exact_size(vec2(1.0, 28.0), Sense::hover());
-            ui.painter()
-                .vline(rule.center().x, rule.y_range(), Stroke::new(1.0, line()));
-            acoes.parar = danger(ui, "\u{E71A}  PARAR TRANSMISSÃO", 46.0).clicked();
-        },
+        };
+        let webcam = if wide {
+            141.0
+        } else {
+            live_dock_natural_width(
+                ui,
+                if cam_on { I_WEBCAM } else { I_WEBCAM_OFF },
+                if cam_on { "WEBCAM ON" } else { "WEBCAM OFF" },
+                pad,
+            )
+        };
+        let opt = if !opt_lab {
+            41.0
+        } else {
+            live_dock_natural_width(ui, opt_glyph, opt_label, pad)
+        };
+        let parar = if wide {
+            267.0
+        } else {
+            live_stop_width(ui, pad)
+        };
+        [trocar, add, audio, webcam, opt, 17.0, parar]
+    };
+    let total = |w: [f32; 7], gap: f32| w.iter().sum::<f32>() + gap * 6.0;
+    let wide_w = widths_for(16.0, true, true, true);
+    let mut chosen = (wide_w, 16.0_f32, true, true, true);
+    if total(wide_w, 16.0) > avail {
+        let mut found = None;
+        for (pad, gap, add_lab, opt_lab) in [
+            (12.0, 10.0, true, true),
+            (12.0, 10.0, false, true),
+            (12.0, 8.0, false, true),
+            (10.0, 8.0, false, true),
+            (10.0, 8.0, false, false),
+            (10.0, 6.0, false, false),
+        ] {
+            let w = widths_for(pad, add_lab, opt_lab, false);
+            if total(w, gap) <= avail {
+                found = Some((w, gap, true, add_lab, opt_lab));
+                break;
+            }
+        }
+        chosen = found.unwrap_or_else(|| {
+            let w = widths_for(10.0, false, false, false);
+            (w, 6.0, true, false, false)
+        });
+    }
+    let (widths, gap, _compact, add_lab, opt_lab) = chosen;
+    let used = total(widths, gap);
+    let start_x = rect_avail.center().x - used * 0.5;
+    let row_h = 46.0;
+    let row_rect = Rect::from_min_size(
+        pos2(start_x, rect_avail.center().y - row_h * 0.5),
+        vec2(used, row_h),
     );
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(row_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = gap;
+    let trocar = live_dock_button(
+        &mut row,
+        I_SWAP,
+        "TROCAR TELA",
+        "TROCAR TELA",
+        widths[0],
+        41.0,
+        HudTone::neutral(info()),
+        true,
+    );
+    acoes.trocar = trocar.clicked();
+    let add_r = live_dock_button(
+        &mut row,
+        add_glyph,
+        if add_lab { add_label } else { "" },
+        "ADICIONAR TELA",
+        widths[1],
+        41.0,
+        HudTone::neutral(info()),
+        true,
+    )
+    .on_hover_text(if add_lab {
+        "Transmitir mais um monitor, janela ou câmera ao mesmo tempo"
+    } else {
+        "Adicionar tela — transmitir mais um monitor, janela ou câmera ao mesmo tempo"
+    });
+    acoes.adicionar = add_r.clicked();
+    let audio = audio_on && audio_disponivel;
+    let (audio_glyph, audio_label) = if audio {
+        ("\u{E767}", "ÁUDIO ON")
+    } else {
+        ("\u{E74F}", "ÁUDIO OFF")
+    };
+    let audio_tone = HudTone {
+        fill: surface_2(),
+        line: if audio {
+            com_alfa(accent(), 128)
+        } else {
+            border()
+        },
+        text: if audio { accent() } else { muted_fg() },
+        icon: if audio { accent() } else { muted_fg() },
+    };
+    let audio_r = row
+        .add_enabled_ui(audio_disponivel, |ui| {
+            live_dock_button(
+                ui,
+                audio_glyph,
+                audio_label,
+                audio_label,
+                widths[2],
+                41.0,
+                audio_tone,
+                audio_disponivel,
+            )
+        })
+        .inner
+        .on_disabled_hover_text(
+            "Transmissão somente de webcam não transmite áudio. Ligue uma tela para usar o áudio.",
+        );
+    acoes.audio = audio_r.clicked();
+    let (cam_glyph, cam_label) = if cam_on {
+        (I_WEBCAM, "WEBCAM ON")
+    } else {
+        (I_WEBCAM_OFF, "WEBCAM OFF")
+    };
+    let cam_tone = HudTone {
+        fill: surface_2(),
+        line: if cam_on {
+            com_alfa(accent(), 128)
+        } else {
+            border()
+        },
+        text: if cam_on { accent() } else { muted_fg() },
+        icon: if cam_on { accent() } else { muted_fg() },
+    };
+    let cam_r = live_dock_button(
+        &mut row, cam_glyph, cam_label, cam_label, widths[3], 41.0, cam_tone, true,
+    );
+    acoes.webcam = cam_r.clicked();
+    let opt_r = live_dock_button(
+        &mut row,
+        opt_glyph,
+        if opt_lab { opt_label } else { "" },
+        "OPÇÕES",
+        widths[4],
+        41.0,
+        HudTone::neutral(muted_fg()),
+        true,
+    )
+    .on_hover_text("Opções: prévia e cursor");
+    acoes.opcoes = opt_r.clicked();
+    acoes.opcoes_rect = Some(opt_r.rect);
+    let (rule, _) = row.allocate_exact_size(vec2(17.0, 28.0), Sense::hover());
+    row.painter()
+        .vline(rule.center().x, rule.y_range(), Stroke::new(1.0, border()));
+    acoes.parar = live_stop_button(&mut row, widths[6]).clicked();
     acoes
+}
+
+#[derive(Default)]
+struct SalaPopoverAcoes {
+    toggle_private: Option<bool>,
+    answer: Option<(String, bool)>,
+    new_link: bool,
+    copy_lan: bool,
+}
+
+fn live_sala_seal_width(ui: &egui::Ui, text: &str) -> f32 {
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::new(11.0, mono()), muted_fg());
+    (g.size().x + 20.0).max(112.0)
+}
+
+fn live_sala_seal_at(ui: &mut egui::Ui, rect: Rect, label: &str, pendente: bool) -> egui::Response {
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id("live-sala-selo"),
+        Sense::click(),
+    );
+    let hot = resp.hovered() || resp.has_focus();
+    let p = ui.painter();
+    let borda = if pendente {
+        com_alfa(accent(), 150)
+    } else {
+        border()
+    };
+    p.rect(
+        rect,
+        CORNER_RADIUS,
+        if hot { surface_hover() } else { surface_2() },
+        Stroke::new(1.0, if hot { accent() } else { borda }),
+        egui::StrokeKind::Inside,
+    );
+    let cor = if pendente {
+        accent()
+    } else if hot {
+        text()
+    } else {
+        muted_fg()
+    };
+    let g = p.layout_no_wrap(label.to_string(), FontId::new(11.0, mono()), cor);
+    p.galley(
+        pos2(
+            rect.center().x - g.size().x * 0.5,
+            rect.center().y - g.size().y * 0.5,
+        ),
+        g,
+        cor,
+    );
+    if resp.has_focus() {
+        p.rect_stroke(
+            rect.expand(2.0),
+            6.0,
+            Stroke::new(2.0, accent_hi()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_text("Quem pode entrar, novo link e link da rede local")
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Vertical room left for the pending-request list inside the room popover at
+/// 780x560, keeping the fixed controls and both links inside the window.
+fn sala_popover_list_max_height(screen: Rect, y: f32) -> f32 {
+    const CHROME_HEIGHT: f32 = 216.0;
+    (screen.bottom() - y - 8.0 - CHROME_HEIGHT).clamp(56.0, 420.0)
+}
+
+fn sala_popover_ui(
+    ui: &mut egui::Ui,
+    private: bool,
+    waiting: &[String],
+    lan: Option<&str>,
+    lan_copiado: bool,
+    list_max_height: f32,
+) -> SalaPopoverAcoes {
+    let mut acoes = SalaPopoverAcoes::default();
+    ui.set_width(284.0);
+    ui.spacing_mut().item_spacing.y = 8.0;
+    ui.label(hud_label("QUEM PODE ENTRAR", 11.0, muted_fg()));
+    let mut sel = private as usize;
+    segmented(
+        ui,
+        &["Qualquer um com o link", "Só quem eu aceitar"],
+        &mut sel,
+    );
+    if (sel == 1) != private {
+        acoes.toggle_private = Some(sel == 1);
+    }
+    if sel == 0 {
+        ui.label(muted("Quem tiver o link entra direto.", 12.5));
+    } else if waiting.is_empty() {
+        ui.label(muted(
+            "Quem abrir o link aparece aqui para você aceitar ou recusar.",
+            12.5,
+        ));
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("live-sala-pending")
+            .max_height(list_max_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for name in waiting {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        avatar(ui, name, 26.0);
+                        ui.add(egui::Label::new(sb(name, 13.0)).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost(ui, "Recusar", 28.0).clicked() {
+                                acoes.answer = Some((name.clone(), false));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(rich("Aceitar", 13.0, ink()))
+                                        .fill(acc())
+                                        .min_size(vec2(0.0, 28.0))
+                                        .corner_radius(4),
+                                )
+                                .clicked()
+                            {
+                                acoes.answer = Some((name.clone(), true));
+                            }
+                        });
+                    });
+                }
+            });
+    }
+    ui.add_space(2.0);
+    let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .hline(rule.x_range(), rule.center().y, Stroke::new(1.0, line()));
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        if ui
+            .link(RichText::new("Novo link").size(12.0).color(muted_fg()))
+            .on_hover_text("Gera um link novo e desconecta quem está com o antigo")
+            .clicked()
+        {
+            acoes.new_link = true;
+        }
+        if let Some(lan) = lan {
+            let t = if lan_copiado {
+                "copiado!"
+            } else {
+                "Copiar link da rede local"
+            };
+            if ui
+                .link(RichText::new(t).size(12.0).color(muted_fg()))
+                .on_hover_text(lan)
+                .clicked()
+            {
+                acoes.copy_lan = true;
+            }
+        }
+    });
+    acoes
+}
+
+fn render_sala_popover(
+    ctx: &egui::Context,
+    anchor: Rect,
+    screen: Rect,
+    private: bool,
+    waiting: &[String],
+    lan: Option<&str>,
+    lan_copiado: bool,
+) -> SalaPopoverAcoes {
+    let width = 316.0;
+    let x = (anchor.right() - width).clamp(
+        screen.left() + 8.0,
+        (screen.right() - width - 8.0).max(screen.left() + 8.0),
+    );
+    let y = (anchor.bottom() + 8.0).clamp(
+        screen.top() + 8.0,
+        (screen.bottom() - 300.0).max(screen.top() + 8.0),
+    );
+    let list_max_height = sala_popover_list_max_height(screen, y);
+    let mut acoes = SalaPopoverAcoes::default();
+    egui::Area::new(egui::Id::unique("live-sala-popover"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2(x, y))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(surface_2())
+                .stroke(Stroke::new(1.0, border()))
+                .corner_radius(6.0)
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    acoes =
+                        sala_popover_ui(ui, private, waiting, lan, lan_copiado, list_max_height);
+                });
+        });
+    acoes
+}
+
+fn live_room_copy_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    copied: bool,
+    link: &str,
+) -> egui::Response {
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id("live-room-copy"),
+        Sense::click(),
+    );
+    let hot = resp.hovered() || resp.has_focus();
+    let fill = if hot { com_alfa(info(), 24) } else { bg() };
+    ChamferFrame::new(fill)
+        .stroke(Stroke::new(1.0, info()))
+        .cut(7.0)
+        .paint(ui, rect);
+    let p = ui.painter();
+    let (glyph, label) = if copied {
+        ("\u{E73E}", "LINK COPIADO!")
+    } else {
+        ("\u{E8C8}", "COPIAR LINK DA SALA")
+    };
+    let icon_g = p.layout_no_wrap(glyph.into(), FontId::new(15.0, icons()), info());
+    let label_g = p.layout_no_wrap(label.into(), FontId::new(14.0, mono()), info());
+    let gap = 10.0;
+    let icon_w = icon_g.size().x;
+    let icon_h = icon_g.size().y;
+    let label_h = label_g.size().y;
+    let content = icon_w + gap + label_g.size().x;
+    let mut x = rect.center().x - content * 0.5;
+    let cy = rect.center().y;
+    p.galley(pos2(x, cy - icon_h * 0.5), icon_g, info());
+    x += icon_w + gap;
+    p.galley(pos2(x, cy - label_h * 0.5), label_g, info());
+    if resp.has_focus() {
+        p.rect_stroke(
+            rect.expand(2.0),
+            6.0,
+            Stroke::new(2.0, accent_hi()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_text(link)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(super) trait AlvoToggleWebcam {
@@ -3349,16 +4086,15 @@ impl App {
         if self.cur >= self.sessions.len() {
             self.cur = self.sessions.len() - 1;
         }
+        let sessao_id = self.session_ids.get(self.cur).copied();
+        self.live_sala_popover = super::popover_preso_a_sessao(self.live_sala_popover, sessao_id);
+        self.live_options_popover =
+            super::popover_preso_a_sessao(self.live_options_popover, sessao_id);
         let legacy_audio = self.note_session_legacy_audio_fallback(self.cur);
         let silent_audio = !legacy_audio && self.sessions[self.cur].is_audio_silent();
-        let mut do_stop = false;
         let mut do_new_link = false;
         let mut do_retry = false;
         let mut do_pick: Option<usize> = None;
-        let mut do_add_screen = false;
-        let mut do_trocar = false;
-        let mut do_webcam_toggle = false;
-        let mut do_audio_toggle = false;
         let mut kick_id: Option<u64> = None;
         let mut do_copy: Option<String> = None;
 
@@ -3371,11 +4107,13 @@ impl App {
             relay,
             admission,
             private,
+            hub_pending,
             started,
             size,
             enc,
             enc_state,
             qual,
+            qual_webcam,
             warning,
             preview,
             on,
@@ -3390,6 +4128,7 @@ impl App {
             };
             let enc_state = s.encoder_state();
             let qual = qualidade_do_encoder(&enc_state);
+            let qual_webcam = qualidade_webcam_sessao(s, s.tracks().0, &qual);
             let warning = enc_state.warning();
             let cam_on = s.webcam_enabled();
             (
@@ -3401,11 +4140,13 @@ impl App {
                 s.relay_status(),
                 s.admission_state(),
                 s.hub.private.load(std::sync::atomic::Ordering::Relaxed),
+                s.hub.pending(),
                 s.started,
                 s.out_size(),
                 s.encoder_label(),
                 enc_state,
                 qual,
+                qual_webcam,
                 warning,
                 s.preview.clone(),
                 s.preview_on(),
@@ -3446,17 +4187,34 @@ impl App {
         let fps_series: Vec<f32> = self.hist.iter().map(|s| s.fps).collect();
         let sent_series: Vec<f32> = self.hist.iter().map(|s| s.sent_mbps).collect();
         let p99_series: Vec<f32> = self.hist.iter().map(|s| s.p99).collect();
-        let rede_nivel = match relay {
-            Some((c, _)) if c > 0 => 3,
-            _ => 0,
-        };
+        let conectado_peer = peers.iter().any(|p| p.connected);
+        let max_rtt = peers
+            .iter()
+            .filter(|p| p.connected)
+            .filter_map(|p| p.rtt_ms)
+            .max();
+        let max_loss = peers
+            .iter()
+            .filter(|p| p.connected)
+            .filter_map(|p| p.loss_pct)
+            .fold(None, |acc: Option<f32>, v| {
+                Some(acc.map_or(v, |a| a.max(v)))
+            });
+        let rede_nivel = signal_level_vivo(conectado_peer, max_rtt, max_loss);
         let enc_label = enc.clone();
-        let (header, body, dock) = page_rects(ui, 78.0);
-        paint_tactical_bg(ui, vec2(0.5, 0.62), live(), 0.8);
+        let (mut header, body, dock) = page_rects(ui, 79.0);
+        if header.height() >= 72.0 {
+            header = Rect::from_min_max(header.min, pos2(header.right(), header.top() + 81.0));
+        }
+        paint_tactical_grid(ui.painter(), ui.max_rect());
+        paint_ambient_pool_vivo(ui.painter(), ui.max_rect(), vec2(0.36, 0.42), live(), 1.0);
         page_header(ui, header, None, |ui| {
-            self.header_settings(ui);
-            mono_chip(ui, &hms(started.elapsed()), 14.0, 36.0, text());
-            status_badge(ui, BadgeState::Live);
+            if live_gear_button(ui, "Configurações").clicked() {
+                let tab = self.settings_tab;
+                self.open_settings(tab);
+            }
+            live_clock(ui, &hms(started.elapsed()));
+            live_ao_vivo_badge(ui);
             self.header_assistir(ui);
             if self.sessions.len() > 1 {
                 for i in (0..self.sessions.len()).rev() {
@@ -3477,54 +4235,152 @@ impl App {
         ui.painter().rect_filled(dock, 0.0, surface());
         ui.painter()
             .hline(dock.x_range(), dock.top() + 0.5, Stroke::new(1.0, line()));
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(dock.shrink2(vec2(20.0, 0.0))),
-            |ui| {
-                let acoes = live_dock(ui, audio_on, cam_on, sender_tracks.0);
-                do_trocar = acoes.trocar;
-                do_audio_toggle = acoes.audio;
-                do_webcam_toggle = acoes.webcam;
-                do_stop = acoes.parar;
-            },
-        );
+        let mut habilidades = LiveDockAcoes::default();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(dock), |ui| {
+            habilidades = live_dock(ui, audio_on, cam_on, sender_tracks.0);
+        });
+        let do_trocar = habilidades.trocar;
+        let do_add_screen = habilidades.adicionar;
+        let do_audio_toggle = habilidades.audio;
+        let do_webcam_toggle = habilidades.webcam;
+        let do_stop = habilidades.parar;
+        if habilidades.opcoes
+            && let Some(id) = sessao_id
+        {
+            self.live_options_popover = if self.live_options_popover == Some(id) {
+                None
+            } else {
+                Some(id)
+            };
+        }
+        let options_rect = habilidades.opcoes_rect;
 
-        // 12-column grid of the design: 8 for the preview, 4 for the audience.
         let ctx = ui.ctx().clone();
         let pad = fluid(&ctx, 14.0, 24.0);
-        let gap = fluid(&ctx, 14.0, 24.0);
-        let grid_w = (body.width() - page_margin(&ctx) * 2.0).min(1200.0);
-        let grid = Rect::from_center_size(body.center(), vec2(grid_w, body.height() - pad * 2.0));
-        let rack_w = ((grid_w - gap * 11.0) / 12.0 * 4.0 + gap * 3.0).max(300.0);
+        let col_gap = fluid(&ctx, 16.0, 24.0);
+        let grid_w = (body.width() - pad * 2.0).min(1200.0);
+        let grid = Rect::from_min_max(
+            pos2(body.center().x - grid_w * 0.5, header.bottom() + pad),
+            pos2(
+                body.center().x + grid_w * 0.5,
+                (dock.top() - pad).max(header.bottom() + pad + 80.0),
+            ),
+        );
+        let rack_w = if grid_w > 900.0 {
+            384.0
+        } else {
+            (grid_w * 0.36).clamp(340.0, 384.0)
+        };
         let rack = Rect::from_min_max(pos2(grid.right() - rack_w, grid.top()), grid.max);
-        let main = Rect::from_min_max(grid.min, pos2(rack.left() - gap, grid.bottom()));
+        let main = Rect::from_min_max(grid.min, pos2(rack.left() - col_gap, grid.bottom()));
+        let gap = fluid(&ctx, 12.0, 20.0);
 
-        ChamferFrame::new(surface()).cut(CHAMFER_MD).paint(ui, rack);
+        ChamferFrame::new(surface())
+            .stroke(Stroke::new(1.0, com_alfa(border(), 204)))
+            .cut(CHAMFER_MD)
+            .paint(ui, rack);
+        let pend_sala = if private {
+            nomes_pendentes_sala(&peers, &hub_pending)
+        } else {
+            Vec::new()
+        };
+        let janela_sala_aberta = sessao_id.is_some() && self.live_sala_popover == sessao_id;
+        let mut sala_rect_out: Option<Rect> = None;
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(rack.shrink(fluid(&ctx, 14.0, 20.0))),
             |ui| {
-                ui.spacing_mut().item_spacing.y = 10.0;
-                ui.horizontal(|ui| {
-                    ui.label(dt(assistindo_titulo(&peers), 18.0).color(text()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        mono_chip(ui, sala_tipo_label(private), 11.0, 24.0, muted_fg());
-                    });
-                });
-                let (rule, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+                let inner = ui.max_rect();
+                let p = ui.painter();
+                let title = assistindo_titulo(&peers);
+                let title_g = title_galley(p, &title, 18.0, 0.0, text());
+                let badge_text = sala_badge_text(private, pend_sala.len(), janela_sala_aberta);
+                let badge_w = live_sala_seal_width(ui, &badge_text);
+                let badge_h = 23.0;
+                let cabe_numa = title_g.size().x + 12.0 + badge_w <= inner.width();
+                let header_h = if cabe_numa {
+                    badge_h
+                } else {
+                    badge_h * 2.0 + 8.0
+                };
+                let badge_rect = if cabe_numa {
+                    Rect::from_min_size(
+                        pos2(inner.right() - badge_w, inner.top()),
+                        vec2(badge_w, badge_h),
+                    )
+                } else {
+                    Rect::from_min_size(
+                        pos2(inner.right() - badge_w, inner.top() + badge_h + 8.0),
+                        vec2(badge_w, badge_h),
+                    )
+                };
+                p.galley(
+                    pos2(
+                        inner.left(),
+                        inner.top() + ((badge_h - title_g.size().y).max(0.0) * 0.5),
+                    ),
+                    title_g,
+                    text(),
+                );
+                let pendente_ativo = !pend_sala.is_empty() && !janela_sala_aberta;
+                let selo = live_sala_seal_at(ui, badge_rect, &badge_text, pendente_ativo);
+                if selo.clicked()
+                    && let Some(id) = sessao_id
+                {
+                    self.live_sala_popover = if self.live_sala_popover == Some(id) {
+                        None
+                    } else {
+                        Some(id)
+                    };
+                }
+                sala_rect_out = Some(selo.rect);
+                let line_y = inner.top() + header_h + 16.0;
                 ui.painter()
-                    .hline(rule.x_range(), rule.center().y, Stroke::new(1.0, line()));
-                let footer_h = if link_sala.is_some() { 82.0 } else { 0.0 };
-                let list_h = (ui.available_height() - footer_h).max(60.0);
-                ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("live-rack")
-                        .auto_shrink(false)
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 12.0;
-                            if peers.is_empty() {
-                                ui.label(muted("Ninguém ainda. Mande o link para os amigos.", 14.0));
-                            }
-                            for p in peers.iter().filter(|p| p.connected) {
+                    .hline(inner.x_range(), line_y, Stroke::new(1.0, line()));
+                let row_top = line_y + 20.0;
+                let copy_rect = link_sala.as_ref().map(|_| {
+                    Rect::from_min_size(
+                        pos2(inner.left(), inner.bottom() - 47.0),
+                        vec2(inner.width(), 47.0),
+                    )
+                });
+                let list_bottom = copy_rect.map_or(inner.bottom(), |r| r.top() - 12.0);
+                let list_rect = Rect::from_min_max(
+                    pos2(inner.left(), row_top),
+                    pos2(inner.right(), list_bottom.max(row_top + 40.0)),
+                );
+                let mut lista = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(list_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("live-rack")
+                    .auto_shrink(false)
+                    .show(&mut lista, |ui| {
+                        ui.spacing_mut().item_spacing.y = 12.0;
+                        if peers.is_empty() {
+                            ui.label(muted(
+                                "Ninguém ainda. Mande o link para os amigos.",
+                                14.0,
+                            ));
+                        }
+                        for p in peers.iter().filter(|p| p.connected) {
+                            peer_row_refinado(
+                                ui,
+                                p,
+                                &enc_state,
+                                snap.target_kbps,
+                                &mut kick_id,
+                            );
+                        }
+                        let pendentes = pendentes_contagem(&peers);
+                        if pendentes > 0 {
+                            ui.label(hud_label(
+                                format!("CONECTANDO ({pendentes})"),
+                                11.0,
+                                muted_fg(),
+                            ));
+                            for p in peers.iter().filter(|p| !p.connected) {
                                 peer_row_refinado(
                                     ui,
                                     p,
@@ -3533,73 +4389,45 @@ impl App {
                                     &mut kick_id,
                                 );
                             }
-                            let pendentes = pendentes_contagem(&peers);
-                            if pendentes > 0 {
-                                ui.label(hud_label(
-                                    format!("CONECTANDO ({pendentes})"),
-                                    11.0,
-                                    muted_fg(),
-                                ));
-                                for p in peers.iter().filter(|p| !p.connected) {
-                                    peer_row_refinado(
-                                        ui,
-                                        p,
-                                        &enc_state,
-                                        snap.target_kbps,
-                                        &mut kick_id,
+                        }
+                        if let Some(state) = &admission {
+                            match state {
+                                crate::relay::TransmitterState::Waiting => {
+                                    ui.label(muted(
+                                        "Aguardando o dono admitir esta tela — nada está sendo enviado.",
+                                        11.5,
+                                    ));
+                                }
+                                crate::relay::TransmitterState::RoomFull => {
+                                    ui.label(
+                                        RichText::new(
+                                            "A sala está cheia (4 transmissores). Esta tela não está sendo enviada.",
+                                        )
+                                        .size(11.5)
+                                        .color(warn()),
                                     );
+                                    if ghost(ui, "Tentar de novo", 30.0).clicked() {
+                                        do_retry = true;
+                                    }
+                                }
+                                crate::relay::TransmitterState::Granted(_) => {
+                                    ui.label(muted(
+                                        "Admitido como transmissor desta sala.",
+                                        11.5,
+                                    ));
                                 }
                             }
-                            if let Some(state) = &admission {
-                                            match state {
-                                                crate::relay::TransmitterState::Waiting => {
-                                                    ui.label(muted(
-                                                        "Aguardando o dono admitir esta tela — nada está sendo enviado.",
-                                                        11.5,
-                                                    ));
-                                                }
-                                                crate::relay::TransmitterState::RoomFull => {
-                                                    ui.label(
-                                                        RichText::new(
-                                                            "A sala está cheia (4 transmissores). Esta tela não está sendo enviada.",
-                                                        )
-                                                        .size(11.5)
-                                                        .color(warn()),
-                                                    );
-                                                    if ghost(ui, "Tentar de novo", 30.0)
-                                                        .clicked()
-                                                    {
-                                                        do_retry = true;
-                                                    }
-                                                }
-                                                crate::relay::TransmitterState::Granted(_) => {
-                                                    ui.label(muted(
-                                                        "Admitido como transmissor desta sala.",
-                                                        11.5,
-                                                    ));
-                                                }
-                                            }
-                                        }
-                            if legacy_audio {
-                                audio_legacy_warning(ui);
-                            }
-                            if silent_audio {
-                                audio_silent_warning(ui);
-                            }
-                        });
-                });
-                if let Some(link) = &link_sala {
+                        }
+                        if legacy_audio {
+                            audio_legacy_warning(ui);
+                        }
+                        if silent_audio {
+                            audio_silent_warning(ui);
+                        }
+                    });
+                if let (Some(copy_rect), Some(link)) = (copy_rect, link_sala.as_ref()) {
                     let copied = self.was_copied(link);
-                    let (glyph, label) = if copied {
-                        ("\u{E73E}", "LINK COPIADO!")
-                    } else {
-                        ("\u{E8C8}", "COPIAR LINK DA SALA")
-                    };
-                    let width = ui.available_width();
-                    if hud_button(ui, glyph, label, 46.0, width, HudTone::cyan_outline())
-                        .on_hover_text(link)
-                        .clicked()
-                    {
+                    if live_room_copy_button(ui, copy_rect, copied, link).clicked() {
                         do_copy = Some(link.clone());
                     }
                     if copied && let Some((_, at)) = &self.copied {
@@ -3608,25 +4436,6 @@ impl App {
                             ui.ctx().request_repaint_after(left);
                         }
                     }
-                    centered_row(ui, "rack-links", 20.0, 14.0, |ui| {
-                        if ui
-                            .link(RichText::new("Novo link").size(12.0).color(muted_fg()))
-                            .on_hover_text("Gera um link novo e desconecta quem está com o antigo")
-                            .clicked()
-                        {
-                            do_new_link = true;
-                        }
-                        if let Some(lan) = &lan {
-                            let t = if self.was_copied(lan) {
-                                "copiado!"
-                            } else {
-                                "copiar link da rede local"
-                            };
-                            if ui.link(RichText::new(t).size(12.0).color(muted_fg())).clicked() {
-                                do_copy = Some(lan.clone());
-                            }
-                        }
-                    });
                 }
             },
         );
@@ -3637,34 +4446,48 @@ impl App {
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let avail_w = ui.available_width().max(280.0);
-                    let max_h = (main.height() - HUD_TELEMETRY_HEIGHT - gap - 2.0).max(150.0);
-                    let ph = (avail_w * 9.0 / 16.0).min(max_h);
-                    let (slot, _) = ui.allocate_exact_size(vec2(avail_w, ph), Sense::hover());
-                    let r = Rect::from_center_size(
-                        slot.center(),
-                        vec2((ph * 16.0 / 9.0).min(avail_w), ph),
-                    );
-                    chamfer_panel(
-                        ui.painter(),
-                        r,
-                        CHAMFER_MD,
-                        bg(),
-                        Stroke::new(2.0, live()),
-                        true,
-                        None,
-                    );
-                    let pip_w = (r.width() * 0.285).clamp(170.0, 226.0);
-                    if on {
-                        self.self_view.paint(
-                            ui,
-                            crate::video::fit(r.shrink(3.0), size.0, size.1),
-                            preview,
-                        );
+                    let avail_w = main.width().max(280.0);
+                    let cols = if avail_w < 520.0 { 2 } else { 4 };
+                    let cards_h = if cols == 2 {
+                        HUD_TELEMETRY_HEIGHT * 2.0 + LIVE_TELEMETRY_GAP
                     } else {
-                        // Beside the webcam inset, never under it.
-                        let livre = if cam_on && r.width() < 900.0 {
-                            r.with_max_x(r.right() - pip_w - 24.0)
+                        HUD_TELEMETRY_HEIGHT
+                    };
+                    let max_outer_h = (main.height() - gap - cards_h).max(120.0);
+                    let preview_inner_w = (avail_w - 4.0).max(1.0);
+                    let aspect_inner_h = (preview_inner_w * 9.0 / 16.0).round().max(1.0);
+                    let aspect_outer_h = aspect_inner_h + 4.0;
+                    let outer_h = aspect_outer_h.min(max_outer_h);
+                    let outer_w = if outer_h < aspect_outer_h {
+                        ((((outer_h - 4.0).max(1.0)) * 16.0 / 9.0).round() + 4.0).min(avail_w)
+                    } else {
+                        avail_w
+                    };
+                    let (slot, _) = ui.allocate_exact_size(vec2(avail_w, outer_h), Sense::hover());
+                    let r = Rect::from_center_size(slot.center(), vec2(outer_w, outer_h));
+                    let inner = r.shrink(2.0);
+                    ChamferFrame::new(Color32::from_black_alpha(36))
+                        .stroke(Stroke::NONE)
+                        .cut(10.0)
+                        .paint(ui, r.translate(vec2(0.0, 3.0)));
+                    let pip = if cam_on {
+                        let pip_w = (inner.width() * 0.40).clamp(120.0, 224.0);
+                        let pip_h = (pip_w * 127.0 / 224.0).round().max(68.0);
+                        Some(Rect::from_min_size(
+                            pos2(inner.right() - 16.0 - pip_w, inner.bottom() - 56.0 - pip_h),
+                            vec2(pip_w, pip_h),
+                        ))
+                    } else {
+                        None
+                    };
+                    if on {
+                        self.self_view
+                            .paint(ui, crate::video::fit(inner, size.0, size.1), preview);
+                    } else {
+                        ui.painter()
+                            .rect_filled(inner, 0.0, Color32::from_rgb(8, 8, 12));
+                        let livre = if let Some(pip) = pip {
+                            r.with_max_x(pip.left() - 16.0).with_min_x(inner.left())
                         } else {
                             r
                         };
@@ -3688,48 +4511,187 @@ impl App {
                             dim(),
                         );
                     }
-                    glass_pill(ui, r.min + vec2(16.0, 14.0), "PREVIEW AO VIVO", live());
-                    let legenda = self.legenda_hud_sessao();
-                    glass_text(
-                        ui,
-                        pos2(r.left() + 16.0, r.bottom() - 42.0),
-                        "\u{E7F4}",
-                        &legenda,
+                    let p = ui.painter().clone();
+                    pintar_corte_chanfrado(&p, r, 10.0, bg());
+                    ChamferFrame::new(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(2.0, com_alfa(live(), 191)))
+                        .cut(10.0)
+                        .paint(ui, r);
+                    let tag_rect = Rect::from_min_size(
+                        pos2(inner.left() + 16.0, inner.top() + 16.0),
+                        vec2(160.0, 31.0),
+                    );
+                    p.rect(
+                        tag_rect,
+                        CORNER_RADIUS,
+                        vidro_vivo(),
+                        Stroke::new(1.0, border()),
+                        egui::StrokeKind::Inside,
+                    );
+                    let dot = pos2(tag_rect.left() + 16.0, tag_rect.center().y);
+                    p.circle_filled(dot, 4.0, live());
+                    let tag_g = p.layout_no_wrap(
+                        "PREVIEW AO VIVO".into(),
+                        FontId::new(11.0, mono()),
+                        cor_texto_vidro_vivo(),
+                    );
+                    p.galley(
+                        pos2(
+                            tag_rect.left() + 28.0,
+                            tag_rect.center().y - tag_g.size().y * 0.5,
+                        ),
+                        tag_g,
+                        cor_texto_vidro_vivo(),
+                    );
+                    let legenda = legenda_com_qualidade(&self.legenda_hud_sessao(), &qual);
+                    let source_h = 33.0;
+                    let max_label_w = (inner.width() - 32.0).max(80.0);
+                    let padh = 12.0;
+                    let icon_sz = 15.0;
+                    let icon_gap = 8.0;
+                    let avail_text = (max_label_w - padh * 2.0 - icon_sz - icon_gap).max(36.0);
+                    let mut label_size = 11.0;
+                    let mut label_g =
+                        p.layout_no_wrap(legenda.clone(), FontId::new(label_size, mono()), text());
+                    if label_g.size().x > avail_text {
+                        let scale = avail_text / label_g.size().x;
+                        label_size = (11.0 * scale).clamp(8.0, 11.0);
+                        label_g = p.layout_no_wrap(
+                            legenda.clone(),
+                            FontId::new(label_size, mono()),
+                            text(),
+                        );
+                    }
+                    if label_g.size().x > avail_text {
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            legenda.clone(),
+                            FontId::new(label_size, mono()),
+                            text(),
+                        );
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(avail_text);
+                        label_g = p.layout_job(job);
+                    }
+                    let label_w =
+                        (label_g.size().x + padh * 2.0 + icon_sz + icon_gap).min(max_label_w);
+                    let label_rect = Rect::from_min_size(
+                        pos2(inner.left() + 16.0, inner.bottom() - 16.0 - source_h),
+                        vec2(label_w, source_h),
+                    );
+                    p.rect(
+                        label_rect,
+                        CORNER_RADIUS,
+                        vidro_vivo(),
+                        Stroke::new(1.0, border()),
+                        egui::StrokeKind::Inside,
+                    );
+                    let src_icon_g = p.layout_no_wrap(
+                        "\u{E7F4}".into(),
+                        FontId::new(icon_sz, icons()),
                         accent(),
                     );
-                    if cam_on {
-                        let pip_h = pip_w * 9.0 / 16.0;
-                        let pip = Rect::from_min_size(
-                            pos2(r.right() - pip_w - 18.0, r.bottom() - pip_h - 58.0),
-                            vec2(pip_w, pip_h),
-                        );
-                        ChamferFrame::new(bg())
-                            .stroke(Stroke::new(1.5, accent()))
-                            .cut(CHAMFER_SM)
-                            .paint(ui, pip);
-                        let inner = pip.shrink(2.0);
+                    p.galley(
+                        pos2(
+                            label_rect.left() + padh,
+                            label_rect.center().y - src_icon_g.size().y * 0.5,
+                        ),
+                        src_icon_g,
+                        accent(),
+                    );
+                    p.galley(
+                        pos2(
+                            label_rect.left() + padh + icon_sz + icon_gap,
+                            label_rect.center().y - label_g.size().y * 0.5,
+                        ),
+                        label_g,
+                        text(),
+                    );
+                    if let Some(pip_rect) = pip {
+                        ChamferFrame::new(Color32::from_black_alpha(72))
+                            .stroke(Stroke::NONE)
+                            .cut(7.0)
+                            .paint(ui, pip_rect.translate(vec2(0.0, 2.0)));
+                        let pip_inner = pip_rect.shrink(1.0);
+                        p.add(egui::Shape::convex_polygon(
+                            chamfer_polygon(pip_inner, 6.0),
+                            Color32::from_rgb(8, 8, 12),
+                            Stroke::NONE,
+                        ));
                         if let Some(frame) = &live_frame {
+                            let ctx_w = ui.ctx().clone();
                             let tex = preview_texture_id(
-                                ui.ctx(),
+                                &ctx_w,
                                 &mut self.webcam_live_tex,
                                 "webcam-live",
                                 frame,
                             );
-                            pintar_quadro_espelhado(ui, tex, inner, frame);
+                            pintar_quadro_espelhado_chanfrado(&p, tex, pip_inner, frame, 6.0);
                         } else {
-                            ui.painter().text(
-                                inner.center(),
+                            p.text(
+                                pip_inner.center(),
                                 Align2::CENTER_CENTER,
                                 I_WEBCAM,
-                                FontId::new(28.0, icons()),
+                                FontId::new(24.0, icons()),
                                 accent(),
                             );
                         }
-                        glass_pill(
-                            ui,
-                            pos2(pip.left() + 6.0, pip.bottom() - 34.0),
-                            "VOCÊ · CAM",
-                            accent(),
+                        let strip_h = 22.0;
+                        let strip = Rect::from_min_size(
+                            pos2(pip_rect.left(), pip_rect.bottom() - strip_h),
+                            vec2(pip_rect.width(), strip_h),
+                        );
+                        let corte = 7.0;
+                        let faixa = vec![
+                            strip.left_top(),
+                            strip.right_top(),
+                            pos2(strip.right(), strip.bottom() - corte),
+                            pos2(strip.right() - corte, strip.bottom()),
+                            strip.left_bottom(),
+                        ];
+                        p.add(egui::Shape::convex_polygon(
+                            faixa,
+                            vidro_vivo(),
+                            Stroke::NONE,
+                        ));
+                        p.hline(strip.x_range(), strip.top(), Stroke::new(1.0, border()));
+                        ChamferFrame::new(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, com_alfa(accent(), 178)))
+                            .cut(7.0)
+                            .paint(ui, pip_rect);
+                        let cap_txt = legenda_webcam(qual_webcam.as_deref());
+                        let avail_cap = (strip.width() - 36.0).max(24.0);
+                        let mut cap_size = 11.0;
+                        let mut cap_g = p.layout_no_wrap(
+                            cap_txt.clone(),
+                            FontId::new(cap_size, mono()),
+                            cor_texto_vidro_vivo(),
+                        );
+                        if cap_g.size().x > avail_cap {
+                            cap_size = (11.0 * avail_cap / cap_g.size().x).clamp(8.0, 11.0);
+                            cap_g = p.layout_no_wrap(
+                                cap_txt.clone(),
+                                FontId::new(cap_size, mono()),
+                                cor_texto_vidro_vivo(),
+                            );
+                        }
+                        if cap_g.size().x > avail_cap {
+                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                cap_txt.clone(),
+                                FontId::new(cap_size, mono()),
+                                cor_texto_vidro_vivo(),
+                            );
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(avail_cap);
+                            cap_g = p.layout_job(job);
+                        }
+                        let clipped = p.with_clip_rect(strip);
+                        let cap_dot = pos2(strip.left() + 12.0, strip.center().y);
+                        clipped.circle_filled(cap_dot, 3.0, accent());
+                        clipped.galley(
+                            pos2(
+                                cap_dot.x + 4.0 + 6.0,
+                                strip.center().y - cap_g.size().y * 0.5,
+                            ),
+                            cap_g,
+                            cor_texto_vidro_vivo(),
                         );
                     }
                     ui.add_space(gap);
@@ -3772,69 +4734,119 @@ impl App {
                     } else if let Some(err) = &preview_err {
                         banner_aviso(ui, err);
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let t = if on {
-                            "\u{ED1A}  Ocultar prévia"
-                        } else {
-                            "\u{E890}  Mostrar prévia"
-                        };
-                        if ghost(ui, t, 32.0).clicked()
-                            && let Some(s) = self.sessions.get(self.cur)
-                        {
-                            let c = ui.ctx().clone();
-                            s.set_preview_repaint(!on, Arc::new(move || c.request_repaint()));
-                        }
-                        let cur_on = self.cfg.cursor;
-                        if toggle(ui, cur_on, "CURSOR", 32.0)
-                            .on_hover_text("Mostrar ou ocultar o cursor do mouse ao vivo")
-                            .clicked()
-                        {
-                            self.cfg.cursor = !cur_on;
-                            self.cfg.save();
-                            if let Some(s) = self.sessions.get(self.cur) {
-                                s.set_cursor(self.cfg.cursor);
-                            }
-                        }
-                        if ghost(ui, "\u{E710}  Adicionar tela", 32.0)
-                            .on_hover_text(
-                                "Transmitir mais um monitor, janela ou câmera ao mesmo tempo",
-                            )
-                            .clicked()
-                        {
-                            do_add_screen = true;
-                        }
-                        if cam_on {
-                            indicador_cam_ui(ui, sender_tracks);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let (txt, c) = match relay {
-                            Some((c, n)) if c > 0 => {
-                                (format!("Sinalização pela internet: ok ({c}/{n})"), ok())
-                            }
-                            Some((_, n)) => (format!("Sinalização: conectando (0/{n})"), warn()),
-                            None => ("Sinalização pela internet desativada".to_string(), warn()),
-                        };
-                        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 3.5, c);
-                        ui.add(
-                            egui::Label::new(muted(
-                                format!("{txt} · {} · {enc_label}", qual.to_uppercase()),
-                                12.0,
-                            ))
-                            .truncate(),
-                        );
-                    });
-                    section(
-                        ui,
-                        "QUEM PODE ENTRAR",
-                        assistindo_nota(private, &peers).as_str(),
-                        |ui| self.access(ui),
-                    );
+                    if let Some(txt) = sinalizacao_texto(relay) {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.5, warn());
+                            ui.add(
+                                egui::Label::new(muted(
+                                    format!("{txt} · {} · {enc_label}", qual.to_uppercase()),
+                                    12.0,
+                                ))
+                                .truncate(),
+                            );
+                        });
+                    }
                 });
         });
+
+        if let Some(anchor) = options_rect
+            && let Some(id) = sessao_id
+            && self.live_options_popover == Some(id)
+        {
+            let ctx_pop = ui.ctx().clone();
+            let screen = ctx_pop.content_rect();
+            let width = 250.0;
+            let x = (anchor.right() - width).clamp(
+                screen.left() + 8.0,
+                (screen.right() - width - 8.0).max(screen.left() + 8.0),
+            );
+            let y = (anchor.top() - 8.0 - 124.0).max(screen.top() + 8.0);
+            let mut toggle_previa = false;
+            let mut toggle_cursor = false;
+            egui::Area::new(egui::Id::unique("live-options-popover"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos2(x, y))
+                .show(&ctx_pop, |ui| {
+                    egui::Frame::new()
+                        .fill(surface_2())
+                        .stroke(Stroke::new(1.0, border()))
+                        .corner_radius(6.0)
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(width - 28.0);
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.label(hud_label("OPÇÕES", 11.0, muted_fg()));
+                            let label = if on {
+                                "Ocultar prévia"
+                            } else {
+                                "Mostrar prévia"
+                            };
+                            let btn = ui.add_sized(
+                                vec2(ui.available_width(), 32.0),
+                                egui::Button::new(rich(label, 12.5, text()))
+                                    .fill(surface())
+                                    .stroke(Stroke::new(1.0, border()))
+                                    .corner_radius(CORNER_RADIUS),
+                            );
+                            toggle_previa = btn.clicked();
+                            let cur_on = self.cfg.cursor;
+                            toggle_cursor = toggle(ui, cur_on, "CURSOR", 30.0)
+                                .on_hover_text("Mostrar ou ocultar o cursor do mouse ao vivo")
+                                .clicked();
+                        });
+                });
+            if toggle_previa && let Some(s) = self.sessions.get(self.cur) {
+                let c = ctx_pop.clone();
+                s.set_preview_repaint(!on, Arc::new(move || c.request_repaint()));
+            }
+            if toggle_cursor {
+                self.cfg.cursor = !self.cfg.cursor;
+                self.cfg.save();
+                if let Some(s) = self.sessions.get(self.cur) {
+                    s.set_cursor(self.cfg.cursor);
+                }
+            }
+        }
+
+        if let Some(anchor) = sala_rect_out
+            && let Some(id) = sessao_id
+            && self.live_sala_popover == Some(id)
+        {
+            let lan_copiado = lan.as_ref().is_some_and(|l| self.was_copied(l));
+            let screen = ui.ctx().content_rect();
+            let acoes = render_sala_popover(
+                ui.ctx(),
+                anchor,
+                screen,
+                private,
+                &pend_sala,
+                lan.as_deref(),
+                lan_copiado,
+            );
+            if let Some(v) = acoes.toggle_private {
+                if let Some(s) = self.sessions.get(self.cur) {
+                    s.hub.set_private(v);
+                }
+                self.cfg.private_stream = v;
+                self.cfg.save();
+            }
+            if let Some((name, accept)) = acoes.answer
+                && let Some(s) = self.sessions.get(self.cur)
+            {
+                s.hub.answer(&name, accept);
+            }
+            if acoes.new_link {
+                do_new_link = true;
+            }
+            if acoes.copy_lan
+                && let Some(lan) = &lan
+            {
+                do_copy = Some(lan.clone());
+            }
+        }
 
         if let Some(text) = do_copy {
             self.copy(ui, &text);
@@ -4680,11 +5692,8 @@ pub(super) mod tests {
 
         let hud = hud_valores(&snap, &peers);
         assert_eq!(hud.taxa, "60 FPS");
-        assert_eq!(
-            hud.bitrate, "4.2 Mbps",
-            "measured kbps without a fake upload arrow"
-        );
-        assert_eq!(hud.encode_p99, "12.4 ms");
+        assert_eq!(hud.bitrate, "4.2 Mbps ↑");
+        assert_eq!(hud.encode_p99, "~12 ms");
         assert_eq!(hud.rede, "REDE LOCAL");
         let mut remote = peer("Duda", true);
         remote.route = "IPv6 direto".into();
@@ -7983,8 +8992,8 @@ pub(super) mod tests {
             "ÁUDIO ON",
             "VOCÊ · CAM",
             "61 FPS",
-            "8.2 Mbps",
-            "17.5 ms",
+            "8.2 Mbps ↑",
+            "~18 ms",
         ] {
             assert!(has_text(&out, needle), "faltou {needle:?}: {texts:?}");
         }
@@ -8269,5 +9278,1459 @@ pub(super) mod tests {
         drop(app);
         drop(broker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct RectShapeInfo {
+        rect: Rect,
+        fill: Color32,
+    }
+
+    fn rect_shapes_de(shape: &egui::Shape, out: &mut Vec<RectShapeInfo>) {
+        match shape {
+            egui::Shape::Rect(r) => out.push(RectShapeInfo {
+                rect: r.rect,
+                fill: r.fill,
+            }),
+            egui::Shape::Path(p) => {
+                if !p.points.is_empty() {
+                    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+                        f32::INFINITY,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::NEG_INFINITY,
+                    );
+                    for pt in &p.points {
+                        min_x = min_x.min(pt.x);
+                        min_y = min_y.min(pt.y);
+                        max_x = max_x.max(pt.x);
+                        max_y = max_y.max(pt.y);
+                    }
+                    out.push(RectShapeInfo {
+                        rect: Rect::from_min_max(pos2(min_x, min_y), pos2(max_x, max_y)),
+                        fill: p.fill,
+                    });
+                }
+            }
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    rect_shapes_de(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rect_shapes(out: &egui::FullOutput) -> Vec<RectShapeInfo> {
+        let mut shapes = Vec::new();
+        for clipped in &out.shapes {
+            rect_shapes_de(&clipped.shape, &mut shapes);
+        }
+        shapes
+    }
+
+    #[cfg(target_os = "linux")]
+    fn render_live_at_any(
+        ctx: &egui::Context,
+        app: &mut App,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.live(ui));
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    fn click_live_pos(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) -> egui::FullOutput {
+        let _ = render_live_at_any(
+            ctx,
+            app,
+            vec2(1440.0, 1024.0),
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        render_live_at_any(
+            ctx,
+            app,
+            vec2(1440.0, 1024.0),
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_dock_at(
+        ctx: &egui::Context,
+        w: f32,
+        h: f32,
+        audio_on: bool,
+        cam_on: bool,
+        audio_disponivel: bool,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+    ) -> (egui::FullOutput, LiveDockAcoes) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(w, h))),
+            events,
+            time,
+            ..Default::default()
+        };
+        let mut acoes = None;
+        let mut out = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    acoes = Some(live_dock(ui, audio_on, cam_on, audio_disponivel));
+                });
+        });
+        out.textures_delta.clear();
+        (out, acoes.expect("dock renderizado"))
+    }
+
+    fn click_dock_pos(
+        ctx: &egui::Context,
+        w: f32,
+        h: f32,
+        audio_on: bool,
+        cam_on: bool,
+        audio_disponivel: bool,
+        pos: egui::Pos2,
+    ) -> (egui::FullOutput, LiveDockAcoes) {
+        let _ = render_dock_at(
+            ctx,
+            w,
+            h,
+            audio_on,
+            cam_on,
+            audio_disponivel,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+            None,
+        );
+        render_dock_at(
+            ctx,
+            w,
+            h,
+            audio_on,
+            cam_on,
+            audio_disponivel,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            None,
+        )
+    }
+
+    fn render_peer_row_ui(
+        ctx: &egui::Context,
+        p: &PeerInfo,
+        enc: &EncoderState,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Rect, Option<u64>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(342.0, 100.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut kick = None;
+        let mut row = Rect::NOTHING;
+        let mut out = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    row = peer_row_refinado(ui, p, enc, 6000, &mut kick).rect;
+                });
+        });
+        out.textures_delta.clear();
+        (out, row, kick)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_sala_popover_ui_at(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        anchor: Rect,
+        private: bool,
+        waiting: &[String],
+        lan: Option<&str>,
+        lan_copiado: bool,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, SalaPopoverAcoes) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+            events,
+            ..Default::default()
+        };
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), size);
+        let mut acoes = None;
+        let mut out = ctx.run_ui(input, |ctx| {
+            acoes = Some(render_sala_popover(
+                ctx,
+                anchor,
+                screen,
+                private,
+                waiting,
+                lan,
+                lan_copiado,
+            ));
+        });
+        out.textures_delta.clear();
+        (out, acoes.expect("janela da sala"))
+    }
+
+    fn render_sala_popover_ui(
+        ctx: &egui::Context,
+        anchor: Rect,
+        private: bool,
+        waiting: &[String],
+        lan: Option<&str>,
+        lan_copiado: bool,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, SalaPopoverAcoes) {
+        render_sala_popover_ui_at(
+            ctx,
+            vec2(1440.0, 1024.0),
+            anchor,
+            private,
+            waiting,
+            lan,
+            lan_copiado,
+            events,
+        )
+    }
+
+    fn click_sala_popover_text_at(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        anchor: Rect,
+        private: bool,
+        waiting: &[String],
+        lan: Option<&str>,
+        needle: &str,
+    ) -> SalaPopoverAcoes {
+        let (out, _) =
+            render_sala_popover_ui_at(ctx, size, anchor, private, waiting, lan, false, vec![]);
+        let pos = find_text_rect(&out, needle)
+            .unwrap_or_else(|| panic!("texto {needle:?} não apareceu na janela da sala"))
+            .center();
+        let _ = render_sala_popover_ui_at(
+            ctx,
+            size,
+            anchor,
+            private,
+            waiting,
+            lan,
+            false,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        let (_, acoes) = render_sala_popover_ui_at(
+            ctx,
+            size,
+            anchor,
+            private,
+            waiting,
+            lan,
+            false,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        acoes
+    }
+
+    fn click_sala_popover_text(
+        ctx: &egui::Context,
+        anchor: Rect,
+        private: bool,
+        waiting: &[String],
+        lan: Option<&str>,
+        needle: &str,
+    ) -> SalaPopoverAcoes {
+        click_sala_popover_text_at(
+            ctx,
+            vec2(1440.0, 1024.0),
+            anchor,
+            private,
+            waiting,
+            lan,
+            needle,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fonte_teste_live() -> Source {
+        crate::capture::test_source::source(320, 180)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn boot_live_ui_app() -> (App, SimulatedBroker) {
+        let broker = SimulatedBroker::start();
+        let mut app = App::test_fixture();
+        app.cfg.brokers = vec![broker.url()];
+        app.cfg.http_port = 0;
+        app.cfg.audio = AudioChoice::Off;
+        app.cfg.source = SourceChoice::Monitor(0);
+        app.cfg.preset = 0;
+        app.monitors = vec![monitor(0)];
+        let fonte = fonte_teste_live();
+        app.start_source_now_with_audio(
+            Some(fonte),
+            None,
+            super::super::RoomIntent::Resolve,
+            Some(AudioChoice::Off),
+        );
+        assert_eq!(app.sessions.len(), 1, "sessão ao vivo: {:?}", app.error);
+        app.sessions[0].set_preview(true);
+        (app, broker)
+    }
+
+    #[test]
+    fn tela03_medidas_dos_controles_e_graficos_com_variacao() {
+        assert_eq!(HUD_TELEMETRY_HEIGHT, 90.0);
+        assert_eq!(cor_texto_vidro_vivo(), Color32::from_rgb(0xF2, 0xF2, 0xF7));
+        assert_eq!(cor_texto_vidro_vivo(), text());
+        assert_eq!(LIVE_TELEMETRY_GAP, 16.0);
+        assert_eq!(LIVE_VIEWER_ROW_HEIGHT, 70.0);
+        assert_eq!(LIVE_SIGNAL_BAR_HEIGHTS, [6.0, 8.0, 12.0, 14.0]);
+
+        let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(48.0, 16.0));
+        let pts = live_sparkline_points(r, &[58.0, 59.0, 60.0]);
+        assert_eq!(pts.len(), 3);
+        assert!(pts[1].y < pts[0].y && pts[2].y < pts[1].y);
+        assert!(
+            (pts[0].y - pts[2].y).abs() > 13.0,
+            "sparkline precisa usar todo o min/max: {pts:?}"
+        );
+        let flat = live_sparkline_points(r, &[60.0, 60.0, 60.0]);
+        assert!(flat.iter().all(|p| (p.y - r.center().y).abs() < 0.01));
+
+        let bars_r = Rect::from_min_size(pos2(100.0, 20.0), vec2(22.0, 14.0));
+        let bars = live_bitrate_bars_geometry(bars_r, &[0.0, 0.0, 1.0, 2.0, 4.0, 8.0]);
+        assert_eq!(bars.len(), 4, "somente as quatro últimas amostras");
+        assert!((bars[0].0.width() - 4.0).abs() < 0.01);
+        for (i, (bar, frac)) in bars.iter().enumerate() {
+            assert!((bar.left() - (bars_r.left() + i as f32 * 6.0)).abs() < 0.01);
+            assert!(*frac >= 0.6 - 1e-4 && *frac <= 1.0 + 1e-4);
+        }
+        assert!((bars[3].0.right() - bars_r.right()).abs() < 0.01);
+        assert!((bars[1].0.left() - bars[0].0.right() - 2.0).abs() < 0.01);
+        assert!(bars[0].0.height() < bars[3].0.height());
+
+        assert_eq!(signal_level_vivo(false, Some(10), None), 0);
+        assert_eq!(signal_level_vivo(true, Some(60), None), 4);
+        assert_eq!(signal_level_vivo(true, Some(61), None), 3);
+        assert_eq!(signal_level_vivo(true, Some(120), None), 3);
+        assert_eq!(signal_level_vivo(true, Some(121), None), 2);
+        assert_eq!(signal_level_vivo(true, Some(250), None), 2);
+        assert_eq!(signal_level_vivo(true, Some(251), None), 1);
+        assert_eq!(signal_level_vivo(true, None, None), 4);
+        assert_eq!(signal_level_vivo(true, Some(30), Some(1.0)), 4);
+        assert_eq!(signal_level_vivo(true, Some(30), Some(1.1)), 2);
+        assert_eq!(signal_level_vivo(true, Some(30), Some(5.0)), 2);
+        assert_eq!(signal_level_vivo(true, Some(30), Some(5.1)), 1);
+        assert_eq!(signal_color_vivo(0, accent()), border());
+        assert_eq!(signal_color_vivo(1, accent()), warn());
+        assert_eq!(signal_color_vivo(2, info()), warn());
+        assert_eq!(signal_color_vivo(3, info()), info());
+        assert_eq!(signal_color_vivo(4, accent()), accent());
+
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let series = [58.0_f32, 60.0, 59.0, 60.0];
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(900.0, 180.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(792.0, 180.0))),
+                        |ui| {
+                            grade_telemetria(
+                                ui,
+                                &[
+                                    (
+                                        "TAXA",
+                                        "60 FPS",
+                                        accent(),
+                                        TelemetryGraph::Sparkline(&series),
+                                    ),
+                                    (
+                                        "BITRATE",
+                                        "8.2 Mbps ↑",
+                                        text(),
+                                        TelemetryGraph::Bars(&series),
+                                    ),
+                                    (
+                                        "LATÊNCIA",
+                                        "~120 ms",
+                                        info(),
+                                        TelemetryGraph::Sparkline(&series),
+                                    ),
+                                    ("REDE", "P2P DIRETO", info(), TelemetryGraph::Signal(4)),
+                                ],
+                            );
+                        },
+                    );
+                });
+        });
+        out.textures_delta.clear();
+        let frames = telemetry_card_frames(&out);
+        assert_eq!(frames.len(), 4, "quatro cartões: {frames:?}");
+        for pair in frames.windows(2) {
+            if (pair[0].rect.top() - pair[1].rect.top()).abs() < 1.0 {
+                assert!(
+                    (pair[1].rect.left() - pair[0].rect.right() - 16.0).abs() < 0.6,
+                    "gap de 16 entre cartões: {:?} {:?}",
+                    pair[0].rect,
+                    pair[1].rect
+                );
+            }
+        }
+        for frame in &frames {
+            assert!((frame.rect.width() - 186.0).abs() < 0.6);
+            assert!((frame.rect.height() - 90.0).abs() < 0.6);
+        }
+    }
+
+    #[test]
+    fn tela03_linha_70px_selo_19_sinal_e_expulsar_sem_deslocar() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let enc = encoder(Some((1920, 1080, 60)), Some((640, 360, 30)));
+        let mut duda = peer("Duda", true);
+        duda.id = 3;
+        duda.layer = Some("baixa".into());
+        duda.rtt_ms = Some(95);
+        duda.bwe_kbps = Some(3_000);
+
+        let (out, row, kick) = render_peer_row_ui(&ctx, &duda, &enc, vec![]);
+        assert!(kick.is_none());
+        assert!((row.height() - 70.0).abs() < 0.1, "linha 70: {row:?}");
+        assert!((row.width() - 342.0).abs() < 0.6, "linha 342: {row:?}");
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|t| t == "Duda"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "360P30"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "PC mais fraco · 95 ms"),
+            "subtítulo completo sem corte: {texts:?}"
+        );
+        assert!(texts.iter().all(|t| t.trim() != "\u{E711}"));
+        let selo_txt = find_text_rect(&out, "360P30").unwrap();
+        let sub = find_text_rect(&out, "PC mais fraco · 95 ms").unwrap();
+        assert!(
+            sub.right() < selo_txt.left() - 12.0,
+            "subtítulo não invade o selo: sub {sub:?} selo {selo_txt:?}"
+        );
+        let shapes = rect_shapes(&out);
+        let selo_rect = shapes
+            .iter()
+            .find(|s| (s.rect.height() - 19.0).abs() < 0.1 && s.rect.contains(selo_txt.center()))
+            .unwrap_or_else(|| panic!("selo de qualidade com 19 px: {shapes:?}"));
+        assert!((selo_rect.rect.height() - 19.0).abs() < 0.1);
+        let signal_bars: Vec<_> = shapes
+            .iter()
+            .filter(|s| {
+                (s.rect.width() - 4.0).abs() < 0.1
+                    && [6.0, 8.0, 12.0, 14.0]
+                        .iter()
+                        .any(|h| (s.rect.height() - h).abs() < 0.1)
+                    && s.rect.right() <= row.right() - 10.0
+                    && s.rect.right() >= row.right() - 40.0
+            })
+            .collect();
+        assert_eq!(
+            signal_bars.len(),
+            4,
+            "quatro barras de sinal: {signal_bars:?}"
+        );
+        let mut bars_sorted = signal_bars.clone();
+        bars_sorted.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
+        for pair in bars_sorted.windows(2) {
+            assert!((pair[1].rect.left() - pair[0].rect.right() - 2.0).abs() < 0.1);
+        }
+        assert!(
+            bars_sorted[2].fill == info(),
+            "3 barras usam a cor da qualidade"
+        );
+        assert!(bars_sorted[0].fill == info());
+        assert!(
+            bars_sorted[3].fill == border(),
+            "a quarta barra fica apagada com 3 de 4"
+        );
+        let signal_x: Vec<f32> = bars_sorted.iter().map(|s| s.rect.left()).collect();
+
+        // Hover na linha revela o X sem mover selo, sinal ou textos.
+        let hover_pos = pos2(sub.center().x, row.center().y);
+        let (out_hover, row_hover, kick_hover) = render_peer_row_ui(
+            &ctx,
+            &duda,
+            &enc,
+            vec![egui::Event::PointerMoved(hover_pos)],
+        );
+        assert!(kick_hover.is_none());
+        assert!((row_hover.top() - row.top()).abs() < 0.01);
+        let selo_hover = find_text_rect(&out_hover, "360P30").unwrap();
+        let sub_hover = find_text_rect(&out_hover, "PC mais fraco · 95 ms").unwrap();
+        assert!((selo_hover.left() - selo_txt.left()).abs() < 0.01);
+        assert!((sub_hover.left() - sub.left()).abs() < 0.01);
+        let bars_hover = rect_shapes(&out_hover);
+        let hover_signal_x: Vec<f32> = bars_hover
+            .iter()
+            .filter(|s| {
+                (s.rect.width() - 4.0).abs() < 0.1
+                    && [6.0, 8.0, 12.0, 14.0]
+                        .iter()
+                        .any(|h| (s.rect.height() - h).abs() < 0.1)
+                    && s.rect.right() <= row.right() - 10.0
+                    && s.rect.right() >= row.right() - 40.0
+            })
+            .map(|s| s.rect.left())
+            .collect();
+        assert_eq!(signal_x, hover_signal_x, "sinal não se move no hover");
+        let kick_glyph = find_text_rect(&out_hover, "\u{E711}")
+            .expect("X de expulsar aparece no hover da linha");
+        let _ = render_peer_row_ui(
+            &ctx,
+            &duda,
+            &enc,
+            vec![
+                egui::Event::PointerMoved(kick_glyph.center()),
+                egui::Event::PointerButton {
+                    pos: kick_glyph.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        let (_, _, kick_click) = render_peer_row_ui(
+            &ctx,
+            &duda,
+            &enc,
+            vec![egui::Event::PointerButton {
+                pos: kick_glyph.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert_eq!(kick_click, Some(3), "clique no X expulsa o peer");
+    }
+
+    #[test]
+    fn tela03_dock_medidas_adicionar_opcoes_colapso_780_e_audio_desabilitado() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        ctx.style_mut_of(egui::Theme::Dark, |s| s.interaction.tooltip_delay = 0.0);
+
+        let (out, _) = render_dock_at(&ctx, 1440.0, 140.0, true, true, true, vec![], None);
+        let texts = rendered_texts(&out);
+        for needle in [
+            "TROCAR TELA",
+            "ADICIONAR TELA",
+            "ÁUDIO ON",
+            "WEBCAM ON",
+            "OPÇÕES",
+            "PARAR TRANSMISSÃO",
+        ] {
+            assert!(has_text(&out, needle), "faltou {needle:?}: {texts:?}");
+        }
+        assert!(
+            texts.iter().all(|t| t.trim() != "CAM ON"),
+            "CAM ON não pode existir separado de WEBCAM ON: {texts:?}"
+        );
+        let trocar = find_text_rect(&out, "TROCAR TELA").unwrap();
+        let add = find_text_rect(&out, "ADICIONAR TELA").unwrap();
+        let audio = find_text_rect(&out, "ÁUDIO ON").unwrap();
+        let webcam = find_text_rect(&out, "WEBCAM ON").unwrap();
+        let opcoes = find_text_rect(&out, "OPÇÕES").unwrap();
+        assert!(add.left() > trocar.right(), "ADICIONAR ao lado de TROCAR");
+        assert!(audio.left() > add.right());
+        assert!(webcam.left() > audio.right());
+        assert!(opcoes.left() > webcam.right());
+        let shapes = rect_shapes(&out);
+        let button_for = |text: Rect| {
+            shapes
+                .iter()
+                .find(|s| (s.rect.height() - 41.0).abs() < 0.1 && s.rect.contains(text.center()))
+                .unwrap_or_else(|| panic!("botão de 41 px para {text:?}"))
+        };
+        assert!((button_for(trocar).rect.width() - 157.0).abs() < 0.6);
+        assert!((button_for(audio).rect.width() - 132.0).abs() < 0.6);
+        assert!((button_for(webcam).rect.width() - 141.0).abs() < 0.6);
+        let stop = shapes
+            .iter()
+            .find(|s| s.fill == live() && (s.rect.height() - 46.0).abs() < 0.6)
+            .unwrap_or_else(|| panic!("botão PARAR de 46 px: {shapes:?}"));
+        assert!((stop.rect.width() - 267.0).abs() < 0.6);
+        assert!((stop.rect.height() - 46.0).abs() < 0.6);
+
+        let (_, acoes) = click_dock_pos(&ctx, 1440.0, 140.0, true, true, true, opcoes.center());
+        assert!(acoes.opcoes, "clique em OPÇÕES devolve a ação");
+        assert!(acoes.opcoes_rect.is_some());
+        let (_, acoes) = click_dock_pos(&ctx, 1440.0, 140.0, true, true, true, add.center());
+        assert!(acoes.adicionar, "clique em ADICIONAR TELA devolve a ação");
+
+        // 780x560: a barra cabe, ADICIONAR TELA vira só ícone e a dica traz o nome.
+        let (out_780, _) = render_dock_at(&ctx, 780.0, 79.0, true, true, true, vec![], None);
+        let texts_780 = rendered_texts(&out_780);
+        assert!(
+            texts_780.iter().all(|t| t.trim() != "ADICIONAR TELA"),
+            "rótulo de ADICIONAR TELA colapsa a 780: {texts_780:?}"
+        );
+        let add_icon =
+            find_text_rect(&out_780, "\u{E710}").expect("ícone de ADICIONAR TELA visível a 780");
+        assert!(has_text(&out_780, "TROCAR TELA"));
+        assert!(has_text(&out_780, "ÁUDIO ON"));
+        assert!(has_text(&out_780, "WEBCAM ON"));
+        assert!(has_text(&out_780, "OPÇÕES"));
+        assert!(has_text(&out_780, "PARAR TRANSMISSÃO"));
+        let shapes_780 = rect_shapes(&out_780);
+        let mut botoes_780: Vec<Rect> = shapes_780
+            .iter()
+            .filter(|s| (s.rect.height() - 41.0).abs() < 0.1 && s.rect.width() > 30.0)
+            .map(|s| s.rect)
+            .collect();
+        botoes_780.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!(botoes_780.len() >= 5, "botões a 780: {botoes_780:?}");
+        for r in &botoes_780 {
+            assert!(r.left() >= -0.5 && r.right() <= 780.5, "botão fora: {r:?}");
+        }
+        for pair in botoes_780.windows(2) {
+            assert!(
+                pair[1].left() > pair[0].right() + 1.0,
+                "botões sobrepostos: {:?} {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let stop_780 = shapes_780
+            .iter()
+            .find(|s| s.fill == live() && (s.rect.height() - 46.0).abs() < 0.6)
+            .expect("PARAR a 780");
+        assert!(
+            stop_780.rect.left() >= -0.5 && stop_780.rect.right() <= 780.5,
+            "PARAR fora do viewport 780: {:?}",
+            stop_780.rect
+        );
+        let (_, acoes) = click_dock_pos(&ctx, 780.0, 79.0, true, true, true, add_icon.center());
+        assert!(acoes.adicionar, "ícone colapsado continua clicável");
+        let mut ultimo = out_780;
+        for (i, t) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+            let (o, _) = render_dock_at(
+                &ctx,
+                780.0,
+                79.0,
+                true,
+                true,
+                true,
+                vec![egui::Event::PointerMoved(add_icon.center())],
+                Some(10.0 + t + i as f64 * 0.01),
+            );
+            ultimo = o;
+        }
+        assert!(
+            has_text(&ultimo, "Adicionar tela"),
+            "dica do ícone colapsado traz o nome: {:?}",
+            rendered_texts(&ultimo)
+        );
+
+        // 780 com rótulos mais largos (ÁUDIO OFF/WEBCAM OFF): a barra ainda cabe
+        // sem corte/sobreposição; ADICIONAR TELA e OPÇÕES podem ficar só no ícone.
+        let (out_780_off, _) = render_dock_at(&ctx, 780.0, 79.0, false, false, true, vec![], None);
+        let texts_780_off = rendered_texts(&out_780_off);
+        assert!(
+            texts_780_off.iter().all(|t| t.trim() != "ADICIONAR TELA"),
+            "rótulo de ADICIONAR TELA colapsa a 780: {texts_780_off:?}"
+        );
+        assert!(has_text(&out_780_off, "\u{E710}"), "ícone de adicionar");
+        assert!(
+            has_text(&out_780_off, "OPÇÕES") || has_text(&out_780_off, I_TUNE),
+            "OPÇÕES visível (rótulo ou ícone compacto): {texts_780_off:?}"
+        );
+        let opt_pos = find_text_rect(&out_780_off, I_TUNE)
+            .or_else(|| find_text_rect(&out_780_off, "OPÇÕES"))
+            .expect("controle de OPÇÕES visível a 780 com áudio/webcam off")
+            .center();
+        let (_, acoes) = click_dock_pos(&ctx, 780.0, 79.0, false, false, true, opt_pos);
+        assert!(
+            acoes.opcoes,
+            "clique em OPÇÕES (ícone ou rótulo) devolve a ação"
+        );
+        assert!(acoes.opcoes_rect.is_some());
+        let shapes_780_off = rect_shapes(&out_780_off);
+        let mut botoes_780_off: Vec<Rect> = shapes_780_off
+            .iter()
+            .filter(|s| (s.rect.height() - 41.0).abs() < 0.1 && s.rect.width() > 30.0)
+            .map(|s| s.rect)
+            .collect();
+        botoes_780_off.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!(
+            botoes_780_off.len() >= 5,
+            "botões a 780 com off: {botoes_780_off:?}"
+        );
+        for r in &botoes_780_off {
+            assert!(
+                r.left() >= -0.5 && r.right() <= 780.5,
+                "botão fora a 780 com off: {r:?}"
+            );
+        }
+        for pair in botoes_780_off.windows(2) {
+            assert!(
+                pair[1].left() > pair[0].right() + 1.0,
+                "botões sobrepostos a 780 com off: {:?} {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let stop_780_off = shapes_780_off
+            .iter()
+            .find(|s| s.fill == live() && (s.rect.height() - 46.0).abs() < 0.6)
+            .expect("PARAR a 780 com off");
+        assert!(
+            stop_780_off.rect.left() >= -0.5 && stop_780_off.rect.right() <= 780.5,
+            "PARAR fora do viewport 780 com off: {:?}",
+            stop_780_off.rect
+        );
+
+        // Webcam sozinha: ÁUDIO OFF desabilitado, com a dica existente.
+        let (out_off, _) = render_dock_at(&ctx, 800.0, 140.0, false, true, false, vec![], None);
+        assert!(has_text(&out_off, "ÁUDIO OFF"));
+        let audio_pos = find_text_rect(&out_off, "ÁUDIO OFF").unwrap().center();
+        let mut hover_out = out_off;
+        for (i, t) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+            let (o, _) = render_dock_at(
+                &ctx,
+                800.0,
+                140.0,
+                false,
+                true,
+                false,
+                vec![egui::Event::PointerMoved(audio_pos)],
+                Some(20.0 + t + i as f64 * 0.01),
+            );
+            hover_out = o;
+        }
+        assert!(
+            has_text(&hover_out, "somente de webcam")
+                && has_text(&hover_out, "não transmite áudio"),
+            "dica de áudio desabilitado: {:?}",
+            rendered_texts(&hover_out)
+        );
+        let (_, acoes) = click_dock_pos(&ctx, 800.0, 140.0, false, true, false, audio_pos);
+        assert!(
+            !acoes.audio,
+            "clique no áudio desabilitado não dispara ação"
+        );
+    }
+
+    #[test]
+    fn tela03_selo_sala_pendente_clique_e_janela_com_acoes() {
+        assert_eq!(sala_badge_text(true, 1, false), "SALA PRIVADA · 1 PENDENTE");
+        assert_eq!(sala_badge_text(true, 1, true), "SALA PRIVADA");
+        assert_eq!(sala_badge_text(false, 2, false), "SALA PÚBLICA");
+        assert_eq!(sala_badge_text(true, 0, false), "SALA PRIVADA");
+        assert_eq!(sala_badge_text(false, 0, false), "SALA PÚBLICA");
+
+        let desconectado = [peer("Ana", false)];
+        assert!(
+            nomes_pendentes_sala(&desconectado, &[]).is_empty(),
+            "peer admitido ainda negociando não é pedido de admissão"
+        );
+        let knocks = ["Eva".to_string(), "eva".to_string()];
+        assert_eq!(
+            nomes_pendentes_sala(&desconectado, &knocks),
+            vec!["Eva".to_string()],
+            "fila de admissão vem só dos knocks reais do hub"
+        );
+
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(190.0, 23.0));
+        let render_seal = |events: Vec<egui::Event>| -> (egui::FullOutput, bool) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    vec2(400.0, 100.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut clicked = false;
+            let mut out = ctx.run_ui(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        clicked |= live_sala_seal_at(ui, rect, "SALA PRIVADA · 1 PENDENTE", true)
+                            .clicked();
+                    });
+            });
+            out.textures_delta.clear();
+            (out, clicked)
+        };
+        let (out, clicked) = render_seal(vec![]);
+        assert!(!clicked);
+        assert!(has_text(&out, "SALA PRIVADA · 1 PENDENTE"));
+        let _ = render_seal(vec![
+            egui::Event::PointerMoved(rect.center()),
+            egui::Event::PointerButton {
+                pos: rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ]);
+        let (_, clicked) = render_seal(vec![egui::Event::PointerButton {
+            pos: rect.center(),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        assert!(clicked, "clique no selo abre a janela da sala");
+
+        let anchor = Rect::from_min_size(pos2(1100.0, 140.0), vec2(120.0, 23.0));
+        let waiting = vec!["Eva".to_string()];
+        let lan = Some("http://192.168.0.5:8787");
+        let _ = render_sala_popover_ui(&ctx, anchor, true, &waiting, lan, false, vec![]);
+        let (out, _) = render_sala_popover_ui(&ctx, anchor, true, &waiting, lan, false, vec![]);
+        for needle in [
+            "QUEM PODE ENTRAR",
+            "Qualquer um com o link",
+            "Só quem eu aceitar",
+            "Eva",
+            "Aceitar",
+            "Recusar",
+            "Novo link",
+            "Copiar link da rede local",
+        ] {
+            assert!(
+                has_text(&out, needle),
+                "janela da sala sem {needle:?}: {:?}",
+                rendered_texts(&out)
+            );
+        }
+        let (out_copiado, _) =
+            render_sala_popover_ui(&ctx, anchor, true, &waiting, lan, true, vec![]);
+        assert!(has_text(&out_copiado, "copiado!"));
+        let aceitar = click_sala_popover_text(&ctx, anchor, true, &waiting, lan, "Aceitar");
+        assert_eq!(aceitar.answer, Some(("Eva".into(), true)));
+        let recusar = click_sala_popover_text(&ctx, anchor, true, &waiting, lan, "Recusar");
+        assert_eq!(recusar.answer, Some(("Eva".into(), false)));
+        let novo = click_sala_popover_text(&ctx, anchor, true, &waiting, lan, "Novo link");
+        assert!(novo.new_link);
+        let copiar = click_sala_popover_text(
+            &ctx,
+            anchor,
+            true,
+            &waiting,
+            lan,
+            "Copiar link da rede local",
+        );
+        assert!(copiar.copy_lan);
+        let publico =
+            click_sala_popover_text(&ctx, anchor, true, &waiting, lan, "Qualquer um com o link");
+        assert_eq!(publico.toggle_private, Some(false));
+        let privado = click_sala_popover_text(
+            &ctx,
+            anchor,
+            false,
+            &[] as &[String],
+            lan,
+            "Só quem eu aceitar",
+        );
+        assert_eq!(privado.toggle_private, Some(true));
+
+        assert_eq!(sinalizacao_texto(Some((1, 1))), None);
+        assert_eq!(
+            sinalizacao_texto(Some((0, 2))).as_deref(),
+            Some("Sinalização: conectando (0/2)")
+        );
+        assert_eq!(
+            sinalizacao_texto(None).as_deref(),
+            Some("Sinalização pela internet desativada")
+        );
+    }
+
+    #[test]
+    fn tela03_popover_sala_com_20_pedidos_cabe_em_780x560_com_links_visiveis() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let size = vec2(780.0, 560.0);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), size);
+        let anchor = Rect::from_min_size(pos2(610.0, 123.0), vec2(142.0, 23.0));
+        let waiting: Vec<String> = (1..=20).map(|i| format!("P{i:02}")).collect();
+        let lan = Some("http://192.168.0.5:8787");
+        let _ = render_sala_popover_ui_at(&ctx, size, anchor, true, &waiting, lan, false, vec![]);
+        let (out, _) =
+            render_sala_popover_ui_at(&ctx, size, anchor, true, &waiting, lan, false, vec![]);
+        let frame = rect_shapes(&out)
+            .into_iter()
+            .filter(|s| (300.0..=340.0).contains(&s.rect.width()) && s.rect.height() > 100.0)
+            .max_by(|a, b| a.rect.height().total_cmp(&b.rect.height()))
+            .unwrap_or_else(|| {
+                panic!(
+                    "moldura da janela da sala: {:?} textos={:?}",
+                    rect_shapes(&out),
+                    rendered_texts(&out)
+                )
+            });
+        assert!(
+            frame.rect.left() >= screen.left() && frame.rect.right() <= screen.right(),
+            "janela fora da largura de 780x560: {:?}",
+            frame.rect
+        );
+        assert!(
+            frame.rect.top() >= screen.top() && frame.rect.bottom() <= screen.bottom(),
+            "janela estoura a altura de 780x560: {:?}",
+            frame.rect
+        );
+        for needle in ["Novo link", "Copiar link da rede local"] {
+            let r = find_text_rect(&out, needle).unwrap_or_else(|| {
+                panic!("link {needle:?} não apareceu: {:?}", rendered_texts(&out))
+            });
+            assert!(
+                screen.contains_rect(r) && frame.rect.contains_rect(r),
+                "{needle} precisa ficar visível na janela a 780x560: {r:?} frame {:?}",
+                frame.rect
+            );
+        }
+        let p01 = find_text_rect(&out, "P01").expect("primeiro pedido renderizado");
+        assert!(
+            frame.rect.contains_rect(p01),
+            "primeiro pedido visível na janela: {p01:?} frame {:?}",
+            frame.rect
+        );
+        let p20_antes = find_text_rect(&out, "P20");
+        assert!(
+            p20_antes.is_none_or(|r| r.bottom() > frame.rect.bottom()),
+            "com 20 pedidos a lista precisa exceder a área visível para rolar: {p20_antes:?} frame {:?}",
+            frame.rect
+        );
+
+        let list_center = pos2(frame.rect.center().x, p01.center().y + 28.0);
+        let (mut out_scroll, _) = render_sala_popover_ui_at(
+            &ctx,
+            size,
+            anchor,
+            true,
+            &waiting,
+            lan,
+            false,
+            vec![egui::Event::PointerMoved(list_center)],
+        );
+        let wheel = |dy: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, dy),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        };
+        for _ in 0..12 {
+            let (o, _) = render_sala_popover_ui_at(
+                &ctx,
+                size,
+                anchor,
+                true,
+                &waiting,
+                lan,
+                false,
+                vec![wheel(-400.0)],
+            );
+            out_scroll = o;
+        }
+        let p20 = find_text_rect(&out_scroll, "P20")
+            .unwrap_or_else(|| panic!("P20 após rolar: {:?}", rendered_texts(&out_scroll)));
+        assert!(
+            p20.bottom() > frame.rect.top() && p20.top() < frame.rect.bottom(),
+            "rolar a lista precisa trazer o último pedido para a janela: {p20:?} frame {:?}",
+            frame.rect
+        );
+        assert!(
+            frame.rect.contains_rect(p20),
+            "P20 precisa caber inteiro na janela após rolar: {p20:?} frame {:?}",
+            frame.rect
+        );
+        for needle in ["Novo link", "Copiar link da rede local"] {
+            let r = find_text_rect(&out_scroll, needle).unwrap();
+            assert!(
+                screen.contains_rect(r),
+                "{needle} continua visível depois de rolar: {r:?}"
+            );
+        }
+        assert!(
+            click_sala_popover_text_at(&ctx, size, anchor, true, &waiting, lan, "Novo link")
+                .new_link
+        );
+        assert!(
+            click_sala_popover_text_at(
+                &ctx,
+                size,
+                anchor,
+                true,
+                &waiting,
+                lan,
+                "Copiar link da rede local",
+            )
+            .copy_lan
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tela03_app_controles_so_no_app_janelas_e_abas() {
+        let (mut app, broker) = boot_live_ui_app();
+        let sessao0 = app.session_ids[0];
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        ctx.style_mut_of(egui::Theme::Dark, |s| s.interaction.tooltip_delay = 0.0);
+
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let texts = rendered_texts(&out);
+        assert!(
+            texts.iter().all(|t| t.trim() != "CAM ON"),
+            "CAM ON sai da Tela 03: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.to_lowercase().contains("sinalização")),
+            "sinalização ok não aparece: {texts:?}"
+        );
+        let assistir = find_text_rect(&out, "ASSISTIR").expect("ASSISTIR no topo");
+        let ao_vivo = find_text_rect(&out, "AO VIVO").expect("AO VIVO no topo");
+        assert!(
+            assistir.right() <= ao_vivo.left() + 0.5,
+            "ASSISTIR fica à esquerda de AO VIVO: {assistir:?} {ao_vivo:?}"
+        );
+        assert!((assistir.center().y - ao_vivo.center().y).abs() < 2.0);
+        assert!(
+            !texts.iter().any(|t| t.to_lowercase().starts_with("tela 1")),
+            "com uma transmissão só não há abas: {texts:?}"
+        );
+
+        // Opções: janela alterna prévia e cursor.
+        let opts = find_text_rect(&out, "OPÇÕES").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, opts);
+        assert_eq!(
+            app.live_options_popover,
+            Some(sessao0),
+            "OPÇÕES abre a janela presa à sessão"
+        );
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let textos_op = rendered_texts(&out);
+        assert!(
+            textos_op.iter().any(|t| t.contains("Ocultar prévia")),
+            "opção de ocultar prévia: {textos_op:?}"
+        );
+        assert!(textos_op.iter().any(|t| t.trim() == "CURSOR"));
+        let ocultar = find_text_rect(&out, "Ocultar prévia").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, ocultar);
+        assert!(!app.sessions[0].preview_on(), "prévia desligada");
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        assert!(has_text(&out, "Mostrar prévia"));
+        let cursor_antes = app.cfg.cursor;
+        let cursor_pos = find_text_rect(&out, "CURSOR").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, cursor_pos);
+        assert_ne!(app.cfg.cursor, cursor_antes, "cursor alterna");
+        let mostrar = find_text_rect(&out, "Mostrar prévia").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, mostrar);
+        assert!(app.sessions[0].preview_on(), "prévia religada");
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let opts = find_text_rect(&out, "OPÇÕES").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, opts);
+        assert!(app.live_options_popover.is_none());
+
+        // Selo com pedido pendente, janela com aceitar, e privacidade alternada.
+        {
+            let hub = app.sessions[0].hub.clone();
+            hub.private
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(hub.knock("Eva").is_some());
+        }
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        assert!(
+            has_text(&out, "SALA PRIVADA · 1 PENDENTE"),
+            "selo fechado mostra o pendente: {:?}",
+            rendered_texts(&out)
+        );
+        let selo = find_text_rect(&out, "SALA PRIVADA · 1 PENDENTE")
+            .unwrap()
+            .center();
+        let _ = click_live_pos(&ctx, &mut app, selo);
+        assert_eq!(
+            app.live_sala_popover,
+            Some(sessao0),
+            "clique no selo abre a janela presa à sessão"
+        );
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        assert!(has_text(&out, "QUEM PODE ENTRAR"));
+        assert!(has_text(&out, "Eva"));
+        let aceitar = find_text_rect(&out, "Aceitar").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, aceitar);
+        assert!(app.sessions[0].hub.pending().is_empty());
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let textos = rendered_texts(&out);
+        assert!(
+            !textos.iter().any(|t| t == "Eva" || t == "Recusar"),
+            "Eva aceita não pode voltar à fila enquanto negocia: {:?}",
+            textos
+        );
+        let publico = find_text_rect(&out, "Qualquer um com o link")
+            .unwrap()
+            .center();
+        let _ = click_live_pos(&ctx, &mut app, publico);
+        assert!(
+            !app.sessions[0]
+                .hub
+                .private
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "opção pública altera o hub"
+        );
+        assert!(!app.cfg.private_stream);
+        app.live_sala_popover = None;
+
+        {
+            let hub = app.sessions[0].hub.clone();
+            hub.test_add_viewer(PeerInfo {
+                id: 78,
+                name: "Nina".into(),
+                connected: false,
+                ..Default::default()
+            });
+            let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+            assert!(has_text(&out, "SALA PÚBLICA"));
+            assert!(
+                !rendered_texts(&out)
+                    .iter()
+                    .any(|t| t.to_lowercase().contains("pendente")),
+                "peer admitido negociando não aparece como pendente no selo público: {:?}",
+                rendered_texts(&out)
+            );
+            assert!(
+                has_text(&out, "CONECTANDO (1)"),
+                "negociação normal aparece como CONECTANDO: {:?}",
+                rendered_texts(&out)
+            );
+            hub.kick(78);
+        }
+
+        // X de expulsar na linha usa o hub de verdade e some ao expulsar.
+        let hub = app.sessions[0].hub.clone();
+        hub.test_add_viewer(PeerInfo {
+            id: 77,
+            name: "Rafa".into(),
+            connected: true,
+            route: "IPv4 direto".into(),
+            rtt_ms: Some(18),
+            bwe_kbps: Some(50_000),
+            layer: Some("alta".into()),
+            loss_pct: Some(0.0),
+            sent_kbps: 2_733,
+            last_rx: Some(std::time::Instant::now()),
+            ..Default::default()
+        });
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let rafa = find_text_rect(&out, "Rafa").unwrap().center();
+        let out_hover = render_live_at_any(
+            &ctx,
+            &mut app,
+            vec2(1440.0, 1024.0),
+            vec![egui::Event::PointerMoved(rafa)],
+        );
+        let x = find_text_rect(&out_hover, "\u{E711}")
+            .expect("X aparece no hover da linha")
+            .center();
+        let _ = click_live_pos(&ctx, &mut app, x);
+        assert!(
+            hub.peers().iter().all(|p| p.id != 77),
+            "expulsar remove o peer: {:?}",
+            hub.peers()
+        );
+
+        // Segunda transmissão: abas no topo e troca de transmissão.
+        app.adding_share = true;
+        let fonte2 = fonte_teste_live();
+        app.start_source_now_with_audio(
+            Some(fonte2),
+            None,
+            super::super::RoomIntent::Resolve,
+            Some(AudioChoice::Off),
+        );
+        assert_eq!(app.sessions.len(), 2, "segunda sessão: {:?}", app.error);
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        assert!(
+            has_text(&out, "Tela 1"),
+            "aba Tela 1: {:?}",
+            rendered_texts(&out)
+        );
+        assert!(
+            has_text(&out, "Tela 2"),
+            "aba Tela 2: {:?}",
+            rendered_texts(&out)
+        );
+        let tela2 = find_text_rect(&out, "Tela 2").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, tela2);
+        assert_eq!(app.cur, 1, "clique na aba troca a transmissão ativa");
+        drop(app);
+        drop(broker);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tela03_app_popovers_fecham_ao_trocar_ou_parar() {
+        let (mut app, broker) = boot_live_ui_app();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let id0 = app.session_ids[0];
+
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let opts = find_text_rect(&out, "OPÇÕES").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, opts);
+        assert_eq!(app.live_options_popover, Some(id0));
+
+        app.adding_share = true;
+        app.start_source_now_with_audio(
+            Some(fonte_teste_live()),
+            None,
+            super::super::RoomIntent::Resolve,
+            Some(AudioChoice::Off),
+        );
+        assert_eq!(app.sessions.len(), 2, "segunda sessão: {:?}", app.error);
+        let id1 = app.session_ids[1];
+        assert_ne!(id0, id1);
+        assert_eq!(app.cur, 1);
+        assert!(
+            app.live_options_popover.is_none(),
+            "trocar de sessão fecha a janela de opções"
+        );
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let textos = rendered_texts(&out);
+        assert!(
+            !textos.iter().any(|t| t == "Ocultar prévia"
+                || t == "Mostrar prévia"
+                || t == "Mostrar cursor"
+                || t == "Ocultar cursor"),
+            "opções de Tela 1 não seguem para Tela 2: {:?}",
+            textos
+        );
+
+        app.show_share(0);
+        let hub0 = app.sessions[0].hub.clone();
+        hub0.private
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(hub0.knock("Eva").is_some());
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let selo = find_text_rect(&out, "SALA PRIVADA · 1 PENDENTE")
+            .unwrap()
+            .center();
+        let _ = click_live_pos(&ctx, &mut app, selo);
+        assert_eq!(app.live_sala_popover, Some(id0));
+
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let tela2 = find_text_rect(&out, "Tela 2").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, tela2);
+        assert_eq!(app.cur, 1);
+        assert!(
+            app.live_sala_popover.is_none(),
+            "trocar de sessão fecha a janela da sala"
+        );
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        assert!(
+            !has_text(&out, "QUEM PODE ENTRAR") && !has_text(&out, "Qualquer um com o link"),
+            "janela da sala de Tela 1 não fica aberta em Tela 2: {:?}",
+            rendered_texts(&out)
+        );
+        assert!(
+            !app.sessions[1]
+                .hub
+                .private
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "Tela 2 permanece pública sem clique no selo dela"
+        );
+
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let selo2 = find_text_rect(&out, "SALA PÚBLICA").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, selo2);
+        assert_eq!(app.live_sala_popover, Some(id1));
+        app.stop();
+        assert_eq!(app.sessions.len(), 1);
+        assert!(
+            app.live_sala_popover.is_none(),
+            "encerrar a sessão fecha a janela da sala"
+        );
+
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let opts = find_text_rect(&out, "OPÇÕES").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, opts);
+        assert_eq!(app.live_options_popover, Some(id0));
+        app.stop_all();
+        assert!(app.live_sala_popover.is_none());
+        assert!(app.live_options_popover.is_none());
+        drop(app);
+        drop(broker);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tela03_app_viewport_780x560_sem_cortes_e_dock_colapsado() {
+        let (mut app, broker) = boot_live_ui_app();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let out = render_live_at_any(&ctx, &mut app, vec2(780.0, 560.0), vec![]);
+        let texts = rendered_texts(&out);
+        assert!(has_text(&out, "ASSISTINDO (0)"), "{texts:?}");
+        assert!(
+            texts.iter().all(|t| t.trim() != "ADICIONAR TELA"),
+            "a 780 ADICIONAR TELA vira ícone: {texts:?}"
+        );
+        assert!(has_text(&out, "\u{E710}"), "ícone de adicionar visível");
+        assert!(
+            has_text(&out, "OPÇÕES") || has_text(&out, I_TUNE),
+            "OPÇÕES visível (rótulo ou ícone compacto) a 780x560: {texts:?}"
+        );
+        for needle in [
+            "TROCAR TELA",
+            "ÁUDIO OFF",
+            "WEBCAM OFF",
+            "PARAR TRANSMISSÃO",
+            "COPIAR LINK DA SALA",
+            "PREVIEW AO VIVO",
+            "TAXA",
+            "BITRATE",
+            "LATÊNCIA",
+            "REDE",
+        ] {
+            assert!(
+                has_text(&out, needle),
+                "faltou {needle:?} a 780x560: {texts:?}"
+            );
+        }
+        let mut all_texts = Vec::new();
+        let mut all_rects = Vec::new();
+        for clipped in &out.shapes {
+            walk_texts(&clipped.shape, &mut all_texts, &mut all_rects);
+        }
+        for (text, rect) in &all_rects {
+            assert!(
+                rect.left() >= -0.5
+                    && rect.right() <= 780.5
+                    && rect.top() >= -0.5
+                    && rect.bottom() <= 560.5,
+                "texto {text:?} cortado/saiu em 780x560: {rect:?}"
+            );
+        }
+        let taxa = find_text_rect(&out, "TAXA").unwrap();
+        let bitrate = find_text_rect(&out, "BITRATE").unwrap();
+        let latencia = find_text_rect(&out, "LATÊNCIA").unwrap();
+        let rede = find_text_rect(&out, "REDE").unwrap();
+        assert!((taxa.top() - bitrate.top()).abs() < 1.0);
+        assert!((latencia.top() - rede.top()).abs() < 1.0);
+        assert!(latencia.top() > taxa.bottom());
+        let frames = telemetry_card_frames(&out);
+        assert_eq!(frames.len(), 4, "quatro cartões a 780: {frames:?}");
+        for pair in frames.windows(2) {
+            if (pair[0].rect.top() - pair[1].rect.top()).abs() < 1.0 {
+                assert!(pair[1].rect.left() >= pair[0].rect.right());
+            }
+        }
+        for frame in &frames {
+            assert!(
+                frame.rect.left() >= -0.5
+                    && frame.rect.right() <= 780.5
+                    && frame.rect.top() >= -0.5
+                    && frame.rect.bottom() <= 560.5,
+                "cartão fora de 780x560: {:?}",
+                frame.rect
+            );
+        }
+        let shapes = rect_shapes(&out);
+        let dock_buttons: Vec<Rect> = shapes
+            .iter()
+            .filter(|s| {
+                (s.rect.height() - 41.0).abs() < 0.1
+                    && s.rect.width() > 30.0
+                    && s.rect.top() > 560.0 - 79.0
+            })
+            .map(|s| s.rect)
+            .collect();
+        assert!(dock_buttons.len() >= 5, "dock a 780: {dock_buttons:?}");
+        let mut sorted = dock_buttons;
+        sorted.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        for r in &sorted {
+            assert!(r.left() >= -0.5 && r.right() <= 780.5, "dock fora: {r:?}");
+        }
+        for pair in sorted.windows(2) {
+            assert!(
+                pair[1].left() > pair[0].right() + 1.0,
+                "dock sobreposto: {:?} {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let stop = shapes
+            .iter()
+            .find(|s| s.fill == live() && (s.rect.height() - 46.0).abs() < 0.6)
+            .expect("PARAR a 780x560");
+        assert!(stop.rect.left() >= -0.5 && stop.rect.right() <= 780.5);
+        drop(app);
+        drop(broker);
     }
 }
