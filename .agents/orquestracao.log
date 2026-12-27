@@ -242,3 +242,4 @@
 2026-12-22 | 3.1-r1-antigravity | revisão | ok (CI PR #37 verde: escopo, validar) | - | 1 | antigravity ctx_0c9a1d2b4e83 | antigravity
 2026-12-27 | tela-03-fiel | rejeitada | ok (cargo test telas_png -- --ignored) | gate visual: 2 médias abertas (texto de PREVIEW AO VIVO em magenta e VOCÊ · CAM em lima; ficha exige cor texto #F2F2F7 em ambos) | 1 | pi ctx_2fd1c1e3162f | agy
 2026-12-27 | tela-03-fiel | aceita | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 2 | pi ctx_c6b7a0a3f701 | agy
+2026-12-27 | revisão src/app R1: 4 achados, 4 corrigidos, 0 justificados | revisão | ok (cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked) | - | 1 | codex ctx_0840833555a8 | agy

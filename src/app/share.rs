@@ -876,15 +876,11 @@ fn pendentes_contagem(peers: &[PeerInfo]) -> usize {
     peers.iter().filter(|p| !p.connected).count()
 }
 
-/// Unique names waiting to enter: hub knocks plus disconnected peers.
-fn nomes_pendentes_sala(peers: &[PeerInfo], hub_pending: &[String]) -> Vec<String> {
+/// Unique names waiting for admission: only real hub knocks. Admitted peers
+/// still negotiating are shown as CONECTANDO in the viewer list, not here.
+fn nomes_pendentes_sala(_peers: &[PeerInfo], hub_pending: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for nome in hub_pending.iter().cloned().chain(
-        peers
-            .iter()
-            .filter(|p| !p.connected)
-            .map(|p| p.name.clone()),
-    ) {
+    for nome in hub_pending.iter().cloned() {
         if !nome.trim().is_empty() && !out.iter().any(|n| n.eq_ignore_ascii_case(&nome)) {
             out.push(nome);
         }
@@ -892,10 +888,10 @@ fn nomes_pendentes_sala(peers: &[PeerInfo], hub_pending: &[String]) -> Vec<Strin
     out
 }
 
-/// Seal label: pending count only while the room window is closed.
+/// Seal label: pending count only for a private room while its window is closed.
 fn sala_badge_text(private: bool, pendentes: usize, janela_aberta: bool) -> String {
     let base = sala_tipo_label(private);
-    if !janela_aberta && pendentes > 0 {
+    if private && !janela_aberta && pendentes > 0 {
         format!(
             "{base} · {pendentes} PENDENTE{}",
             if pendentes == 1 { "" } else { "S" }
@@ -1660,12 +1656,20 @@ fn live_sala_seal_at(ui: &mut egui::Ui, rect: Rect, label: &str, pendente: bool)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Vertical room left for the pending-request list inside the room popover at
+/// 780x560, keeping the fixed controls and both links inside the window.
+fn sala_popover_list_max_height(screen: Rect, y: f32) -> f32 {
+    const CHROME_HEIGHT: f32 = 216.0;
+    (screen.bottom() - y - 8.0 - CHROME_HEIGHT).clamp(56.0, 420.0)
+}
+
 fn sala_popover_ui(
     ui: &mut egui::Ui,
     private: bool,
     waiting: &[String],
     lan: Option<&str>,
     lan_copiado: bool,
+    list_max_height: f32,
 ) -> SalaPopoverAcoes {
     let mut acoes = SalaPopoverAcoes::default();
     ui.set_width(284.0);
@@ -1688,29 +1692,36 @@ fn sala_popover_ui(
             12.5,
         ));
     } else {
-        for name in waiting {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                avatar(ui, name, 26.0);
-                ui.add(egui::Label::new(sb(name, 13.0)).truncate());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ghost(ui, "Recusar", 28.0).clicked() {
-                        acoes.answer = Some((name.clone(), false));
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(rich("Aceitar", 13.0, ink()))
-                                .fill(acc())
-                                .min_size(vec2(0.0, 28.0))
-                                .corner_radius(4),
-                        )
-                        .clicked()
-                    {
-                        acoes.answer = Some((name.clone(), true));
-                    }
-                });
+        egui::ScrollArea::vertical()
+            .id_salt("live-sala-pending")
+            .max_height(list_max_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for name in waiting {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        avatar(ui, name, 26.0);
+                        ui.add(egui::Label::new(sb(name, 13.0)).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost(ui, "Recusar", 28.0).clicked() {
+                                acoes.answer = Some((name.clone(), false));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(rich("Aceitar", 13.0, ink()))
+                                        .fill(acc())
+                                        .min_size(vec2(0.0, 28.0))
+                                        .corner_radius(4),
+                                )
+                                .clicked()
+                            {
+                                acoes.answer = Some((name.clone(), true));
+                            }
+                        });
+                    });
+                }
             });
-        }
     }
     ui.add_space(2.0);
     let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -1762,6 +1773,7 @@ fn render_sala_popover(
         screen.top() + 8.0,
         (screen.bottom() - 300.0).max(screen.top() + 8.0),
     );
+    let list_max_height = sala_popover_list_max_height(screen, y);
     let mut acoes = SalaPopoverAcoes::default();
     egui::Area::new(egui::Id::unique("live-sala-popover"))
         .order(egui::Order::Foreground)
@@ -1773,7 +1785,8 @@ fn render_sala_popover(
                 .corner_radius(6.0)
                 .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
-                    acoes = sala_popover_ui(ui, private, waiting, lan, lan_copiado);
+                    acoes =
+                        sala_popover_ui(ui, private, waiting, lan, lan_copiado, list_max_height);
                 });
         });
     acoes
@@ -4073,6 +4086,10 @@ impl App {
         if self.cur >= self.sessions.len() {
             self.cur = self.sessions.len() - 1;
         }
+        let sessao_id = self.session_ids.get(self.cur).copied();
+        self.live_sala_popover = super::popover_preso_a_sessao(self.live_sala_popover, sessao_id);
+        self.live_options_popover =
+            super::popover_preso_a_sessao(self.live_options_popover, sessao_id);
         let legacy_audio = self.note_session_legacy_audio_fallback(self.cur);
         let silent_audio = !legacy_audio && self.sessions[self.cur].is_audio_silent();
         let mut do_new_link = false;
@@ -4227,8 +4244,14 @@ impl App {
         let do_audio_toggle = habilidades.audio;
         let do_webcam_toggle = habilidades.webcam;
         let do_stop = habilidades.parar;
-        if habilidades.opcoes {
-            self.live_options_popover = !self.live_options_popover;
+        if habilidades.opcoes
+            && let Some(id) = sessao_id
+        {
+            self.live_options_popover = if self.live_options_popover == Some(id) {
+                None
+            } else {
+                Some(id)
+            };
         }
         let options_rect = habilidades.opcoes_rect;
 
@@ -4256,7 +4279,12 @@ impl App {
             .stroke(Stroke::new(1.0, com_alfa(border(), 204)))
             .cut(CHAMFER_MD)
             .paint(ui, rack);
-        let pend_sala = nomes_pendentes_sala(&peers, &hub_pending);
+        let pend_sala = if private {
+            nomes_pendentes_sala(&peers, &hub_pending)
+        } else {
+            Vec::new()
+        };
+        let janela_sala_aberta = sessao_id.is_some() && self.live_sala_popover == sessao_id;
         let mut sala_rect_out: Option<Rect> = None;
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(rack.shrink(fluid(&ctx, 14.0, 20.0))),
@@ -4265,8 +4293,7 @@ impl App {
                 let p = ui.painter();
                 let title = assistindo_titulo(&peers);
                 let title_g = title_galley(p, &title, 18.0, 0.0, text());
-                let badge_text =
-                    sala_badge_text(private, pend_sala.len(), self.live_sala_popover);
+                let badge_text = sala_badge_text(private, pend_sala.len(), janela_sala_aberta);
                 let badge_w = live_sala_seal_width(ui, &badge_text);
                 let badge_h = 23.0;
                 let cabe_numa = title_g.size().x + 12.0 + badge_w <= inner.width();
@@ -4294,10 +4321,16 @@ impl App {
                     title_g,
                     text(),
                 );
-                let pendente_ativo = !pend_sala.is_empty() && !self.live_sala_popover;
+                let pendente_ativo = !pend_sala.is_empty() && !janela_sala_aberta;
                 let selo = live_sala_seal_at(ui, badge_rect, &badge_text, pendente_ativo);
-                if selo.clicked() {
-                    self.live_sala_popover = !self.live_sala_popover;
+                if selo.clicked()
+                    && let Some(id) = sessao_id
+                {
+                    self.live_sala_popover = if self.live_sala_popover == Some(id) {
+                        None
+                    } else {
+                        Some(id)
+                    };
                 }
                 sala_rect_out = Some(selo.rect);
                 let line_y = inner.top() + header_h + 16.0;
@@ -4720,7 +4753,8 @@ impl App {
         });
 
         if let Some(anchor) = options_rect
-            && self.live_options_popover
+            && let Some(id) = sessao_id
+            && self.live_options_popover == Some(id)
         {
             let ctx_pop = ui.ctx().clone();
             let screen = ctx_pop.content_rect();
@@ -4777,8 +4811,9 @@ impl App {
             }
         }
 
-        if self.live_sala_popover
-            && let Some(anchor) = sala_rect_out
+        if let Some(anchor) = sala_rect_out
+            && let Some(id) = sessao_id
+            && self.live_sala_popover == Some(id)
         {
             let lan_copiado = lan.as_ref().is_some_and(|l| self.was_copied(l));
             let screen = ui.ctx().content_rect();
@@ -9442,8 +9477,10 @@ pub(super) mod tests {
         (out, row, kick)
     }
 
-    fn render_sala_popover_ui(
+    #[allow(clippy::too_many_arguments)]
+    fn render_sala_popover_ui_at(
         ctx: &egui::Context,
+        size: egui::Vec2,
         anchor: Rect,
         private: bool,
         waiting: &[String],
@@ -9452,14 +9489,11 @@ pub(super) mod tests {
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, SalaPopoverAcoes) {
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                vec2(1440.0, 1024.0),
-            )),
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
             events,
             ..Default::default()
         };
-        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1440.0, 1024.0));
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), size);
         let mut acoes = None;
         let mut out = ctx.run_ui(input, |ctx| {
             acoes = Some(render_sala_popover(
@@ -9476,20 +9510,44 @@ pub(super) mod tests {
         (out, acoes.expect("janela da sala"))
     }
 
-    fn click_sala_popover_text(
+    fn render_sala_popover_ui(
         ctx: &egui::Context,
+        anchor: Rect,
+        private: bool,
+        waiting: &[String],
+        lan: Option<&str>,
+        lan_copiado: bool,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, SalaPopoverAcoes) {
+        render_sala_popover_ui_at(
+            ctx,
+            vec2(1440.0, 1024.0),
+            anchor,
+            private,
+            waiting,
+            lan,
+            lan_copiado,
+            events,
+        )
+    }
+
+    fn click_sala_popover_text_at(
+        ctx: &egui::Context,
+        size: egui::Vec2,
         anchor: Rect,
         private: bool,
         waiting: &[String],
         lan: Option<&str>,
         needle: &str,
     ) -> SalaPopoverAcoes {
-        let (out, _) = render_sala_popover_ui(ctx, anchor, private, waiting, lan, false, vec![]);
+        let (out, _) =
+            render_sala_popover_ui_at(ctx, size, anchor, private, waiting, lan, false, vec![]);
         let pos = find_text_rect(&out, needle)
             .unwrap_or_else(|| panic!("texto {needle:?} não apareceu na janela da sala"))
             .center();
-        let _ = render_sala_popover_ui(
+        let _ = render_sala_popover_ui_at(
             ctx,
+            size,
             anchor,
             private,
             waiting,
@@ -9505,8 +9563,9 @@ pub(super) mod tests {
                 },
             ],
         );
-        let (_, acoes) = render_sala_popover_ui(
+        let (_, acoes) = render_sala_popover_ui_at(
             ctx,
+            size,
             anchor,
             private,
             waiting,
@@ -9520,6 +9579,25 @@ pub(super) mod tests {
             }],
         );
         acoes
+    }
+
+    fn click_sala_popover_text(
+        ctx: &egui::Context,
+        anchor: Rect,
+        private: bool,
+        waiting: &[String],
+        lan: Option<&str>,
+        needle: &str,
+    ) -> SalaPopoverAcoes {
+        click_sala_popover_text_at(
+            ctx,
+            vec2(1440.0, 1024.0),
+            anchor,
+            private,
+            waiting,
+            lan,
+            needle,
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -10003,12 +10081,21 @@ pub(super) mod tests {
     fn tela03_selo_sala_pendente_clique_e_janela_com_acoes() {
         assert_eq!(sala_badge_text(true, 1, false), "SALA PRIVADA · 1 PENDENTE");
         assert_eq!(sala_badge_text(true, 1, true), "SALA PRIVADA");
-        assert_eq!(
-            sala_badge_text(false, 2, false),
-            "SALA PÚBLICA · 2 PENDENTES"
-        );
+        assert_eq!(sala_badge_text(false, 2, false), "SALA PÚBLICA");
         assert_eq!(sala_badge_text(true, 0, false), "SALA PRIVADA");
         assert_eq!(sala_badge_text(false, 0, false), "SALA PÚBLICA");
+
+        let desconectado = [peer("Ana", false)];
+        assert!(
+            nomes_pendentes_sala(&desconectado, &[]).is_empty(),
+            "peer admitido ainda negociando não é pedido de admissão"
+        );
+        let knocks = ["Eva".to_string(), "eva".to_string()];
+        assert_eq!(
+            nomes_pendentes_sala(&desconectado, &knocks),
+            vec!["Eva".to_string()],
+            "fila de admissão vem só dos knocks reais do hub"
+        );
 
         let ctx = egui::Context::default();
         fonts(&ctx);
@@ -10118,10 +10205,136 @@ pub(super) mod tests {
         );
     }
 
+    #[test]
+    fn tela03_popover_sala_com_20_pedidos_cabe_em_780x560_com_links_visiveis() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let size = vec2(780.0, 560.0);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), size);
+        let anchor = Rect::from_min_size(pos2(610.0, 123.0), vec2(142.0, 23.0));
+        let waiting: Vec<String> = (1..=20).map(|i| format!("P{i:02}")).collect();
+        let lan = Some("http://192.168.0.5:8787");
+        let _ = render_sala_popover_ui_at(&ctx, size, anchor, true, &waiting, lan, false, vec![]);
+        let (out, _) =
+            render_sala_popover_ui_at(&ctx, size, anchor, true, &waiting, lan, false, vec![]);
+        let frame = rect_shapes(&out)
+            .into_iter()
+            .filter(|s| (300.0..=340.0).contains(&s.rect.width()) && s.rect.height() > 100.0)
+            .max_by(|a, b| a.rect.height().total_cmp(&b.rect.height()))
+            .unwrap_or_else(|| {
+                panic!(
+                    "moldura da janela da sala: {:?} textos={:?}",
+                    rect_shapes(&out),
+                    rendered_texts(&out)
+                )
+            });
+        assert!(
+            frame.rect.left() >= screen.left() && frame.rect.right() <= screen.right(),
+            "janela fora da largura de 780x560: {:?}",
+            frame.rect
+        );
+        assert!(
+            frame.rect.top() >= screen.top() && frame.rect.bottom() <= screen.bottom(),
+            "janela estoura a altura de 780x560: {:?}",
+            frame.rect
+        );
+        for needle in ["Novo link", "Copiar link da rede local"] {
+            let r = find_text_rect(&out, needle).unwrap_or_else(|| {
+                panic!("link {needle:?} não apareceu: {:?}", rendered_texts(&out))
+            });
+            assert!(
+                screen.contains_rect(r) && frame.rect.contains_rect(r),
+                "{needle} precisa ficar visível na janela a 780x560: {r:?} frame {:?}",
+                frame.rect
+            );
+        }
+        let p01 = find_text_rect(&out, "P01").expect("primeiro pedido renderizado");
+        assert!(
+            frame.rect.contains_rect(p01),
+            "primeiro pedido visível na janela: {p01:?} frame {:?}",
+            frame.rect
+        );
+        let p20_antes = find_text_rect(&out, "P20");
+        assert!(
+            p20_antes.is_none_or(|r| r.bottom() > frame.rect.bottom()),
+            "com 20 pedidos a lista precisa exceder a área visível para rolar: {p20_antes:?} frame {:?}",
+            frame.rect
+        );
+
+        let list_center = pos2(frame.rect.center().x, p01.center().y + 28.0);
+        let (mut out_scroll, _) = render_sala_popover_ui_at(
+            &ctx,
+            size,
+            anchor,
+            true,
+            &waiting,
+            lan,
+            false,
+            vec![egui::Event::PointerMoved(list_center)],
+        );
+        let wheel = |dy: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, dy),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        };
+        for _ in 0..12 {
+            let (o, _) = render_sala_popover_ui_at(
+                &ctx,
+                size,
+                anchor,
+                true,
+                &waiting,
+                lan,
+                false,
+                vec![wheel(-400.0)],
+            );
+            out_scroll = o;
+        }
+        let p20 = find_text_rect(&out_scroll, "P20")
+            .unwrap_or_else(|| panic!("P20 após rolar: {:?}", rendered_texts(&out_scroll)));
+        assert!(
+            p20.bottom() > frame.rect.top() && p20.top() < frame.rect.bottom(),
+            "rolar a lista precisa trazer o último pedido para a janela: {p20:?} frame {:?}",
+            frame.rect
+        );
+        assert!(
+            frame.rect.contains_rect(p20),
+            "P20 precisa caber inteiro na janela após rolar: {p20:?} frame {:?}",
+            frame.rect
+        );
+        for needle in ["Novo link", "Copiar link da rede local"] {
+            let r = find_text_rect(&out_scroll, needle).unwrap();
+            assert!(
+                screen.contains_rect(r),
+                "{needle} continua visível depois de rolar: {r:?}"
+            );
+        }
+        assert!(
+            click_sala_popover_text_at(&ctx, size, anchor, true, &waiting, lan, "Novo link")
+                .new_link
+        );
+        assert!(
+            click_sala_popover_text_at(
+                &ctx,
+                size,
+                anchor,
+                true,
+                &waiting,
+                lan,
+                "Copiar link da rede local",
+            )
+            .copy_lan
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn tela03_app_controles_so_no_app_janelas_e_abas() {
         let (mut app, broker) = boot_live_ui_app();
+        let sessao0 = app.session_ids[0];
         let ctx = egui::Context::default();
         fonts(&ctx);
         style(&ctx);
@@ -10154,7 +10367,11 @@ pub(super) mod tests {
         // Opções: janela alterna prévia e cursor.
         let opts = find_text_rect(&out, "OPÇÕES").unwrap().center();
         let _ = click_live_pos(&ctx, &mut app, opts);
-        assert!(app.live_options_popover, "OPÇÕES abre a janela");
+        assert_eq!(
+            app.live_options_popover,
+            Some(sessao0),
+            "OPÇÕES abre a janela presa à sessão"
+        );
         let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
         let textos_op = rendered_texts(&out);
         assert!(
@@ -10177,7 +10394,7 @@ pub(super) mod tests {
         let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
         let opts = find_text_rect(&out, "OPÇÕES").unwrap().center();
         let _ = click_live_pos(&ctx, &mut app, opts);
-        assert!(!app.live_options_popover);
+        assert!(app.live_options_popover.is_none());
 
         // Selo com pedido pendente, janela com aceitar, e privacidade alternada.
         {
@@ -10196,7 +10413,11 @@ pub(super) mod tests {
             .unwrap()
             .center();
         let _ = click_live_pos(&ctx, &mut app, selo);
-        assert!(app.live_sala_popover, "clique no selo abre a janela");
+        assert_eq!(
+            app.live_sala_popover,
+            Some(sessao0),
+            "clique no selo abre a janela presa à sessão"
+        );
         let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
         assert!(has_text(&out, "QUEM PODE ENTRAR"));
         assert!(has_text(&out, "Eva"));
@@ -10204,6 +10425,11 @@ pub(super) mod tests {
         let _ = click_live_pos(&ctx, &mut app, aceitar);
         assert!(app.sessions[0].hub.pending().is_empty());
         let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        assert!(
+            !has_text(&out, "Eva") && !has_text(&out, "Recusar"),
+            "Eva aceita não pode voltar à fila enquanto negocia: {:?}",
+            rendered_texts(&out)
+        );
         let publico = find_text_rect(&out, "Qualquer um com o link")
             .unwrap()
             .center();
@@ -10216,7 +10442,32 @@ pub(super) mod tests {
             "opção pública altera o hub"
         );
         assert!(!app.cfg.private_stream);
-        app.live_sala_popover = false;
+        app.live_sala_popover = None;
+
+        {
+            let hub = app.sessions[0].hub.clone();
+            hub.test_add_viewer(PeerInfo {
+                id: 78,
+                name: "Nina".into(),
+                connected: false,
+                ..Default::default()
+            });
+            let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+            assert!(has_text(&out, "SALA PÚBLICA"));
+            assert!(
+                !rendered_texts(&out)
+                    .iter()
+                    .any(|t| t.to_lowercase().contains("pendente")),
+                "peer admitido negociando não aparece como pendente no selo público: {:?}",
+                rendered_texts(&out)
+            );
+            assert!(
+                has_text(&out, "CONECTANDO (1)"),
+                "negociação normal aparece como CONECTANDO: {:?}",
+                rendered_texts(&out)
+            );
+            hub.kick(78);
+        }
 
         // X de expulsar na linha usa o hub de verdade e some ao expulsar.
         let hub = app.sessions[0].hub.clone();
@@ -10275,6 +10526,98 @@ pub(super) mod tests {
         let tela2 = find_text_rect(&out, "Tela 2").unwrap().center();
         let _ = click_live_pos(&ctx, &mut app, tela2);
         assert_eq!(app.cur, 1, "clique na aba troca a transmissão ativa");
+        drop(app);
+        drop(broker);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tela03_app_popovers_fecham_ao_trocar_ou_parar() {
+        let (mut app, broker) = boot_live_ui_app();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let id0 = app.session_ids[0];
+
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let opts = find_text_rect(&out, "OPÇÕES").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, opts);
+        assert_eq!(app.live_options_popover, Some(id0));
+
+        app.adding_share = true;
+        app.start_source_now_with_audio(
+            Some(fonte_teste_live()),
+            None,
+            super::super::RoomIntent::Resolve,
+            Some(AudioChoice::Off),
+        );
+        assert_eq!(app.sessions.len(), 2, "segunda sessão: {:?}", app.error);
+        let id1 = app.session_ids[1];
+        assert_ne!(id0, id1);
+        assert_eq!(app.cur, 1);
+        assert!(
+            app.live_options_popover.is_none(),
+            "trocar de sessão fecha a janela de opções"
+        );
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        assert!(
+            !has_text(&out, "Ocultar prévia") && !has_text(&out, "Mostrar prévia"),
+            "opções de Tela 1 não seguem para Tela 2: {:?}",
+            rendered_texts(&out)
+        );
+
+        app.show_share(0);
+        let hub0 = app.sessions[0].hub.clone();
+        hub0.private
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(hub0.knock("Eva").is_some());
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let selo = find_text_rect(&out, "SALA PRIVADA · 1 PENDENTE")
+            .unwrap()
+            .center();
+        let _ = click_live_pos(&ctx, &mut app, selo);
+        assert_eq!(app.live_sala_popover, Some(id0));
+
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let tela2 = find_text_rect(&out, "Tela 2").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, tela2);
+        assert_eq!(app.cur, 1);
+        assert!(
+            app.live_sala_popover.is_none(),
+            "trocar de sessão fecha a janela da sala"
+        );
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        assert!(
+            !has_text(&out, "QUEM PODE ENTRAR") && !has_text(&out, "Qualquer um com o link"),
+            "janela da sala de Tela 1 não fica aberta em Tela 2: {:?}",
+            rendered_texts(&out)
+        );
+        assert!(
+            !app.sessions[1]
+                .hub
+                .private
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "Tela 2 permanece pública sem clique no selo dela"
+        );
+
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let selo2 = find_text_rect(&out, "SALA PÚBLICA").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, selo2);
+        assert_eq!(app.live_sala_popover, Some(id1));
+        app.stop();
+        assert_eq!(app.sessions.len(), 1);
+        assert!(
+            app.live_sala_popover.is_none(),
+            "encerrar a sessão fecha a janela da sala"
+        );
+
+        let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let opts = find_text_rect(&out, "OPÇÕES").unwrap().center();
+        let _ = click_live_pos(&ctx, &mut app, opts);
+        assert_eq!(app.live_options_popover, Some(id0));
+        app.stop_all();
+        assert!(app.live_sala_popover.is_none());
+        assert!(app.live_options_popover.is_none());
         drop(app);
         drop(broker);
     }

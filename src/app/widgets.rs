@@ -1258,7 +1258,12 @@ pub(super) fn paint_live_bitrate_bars(
     }
 }
 
-pub(super) fn paint_live_signal_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+pub(super) fn paint_live_signal_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    level: u8,
+    color: Color32,
+) {
     let gap = 1.0_f32;
     let bar_w = ((rect.width() - gap * 3.0) / 4.0).max(1.0);
     let heights = [4.0, 7.0, 10.0, rect.height()];
@@ -1266,7 +1271,8 @@ pub(super) fn paint_live_signal_icon(painter: &egui::Painter, rect: Rect, color:
         let h = h.min(rect.height());
         let x = rect.left() + i as f32 * (bar_w + gap);
         let bar = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bar_w, rect.bottom()));
-        painter.rect_filled(bar, 0.5, color);
+        let fill = if i < level as usize { color } else { border() };
+        painter.rect_filled(bar, 0.5, fill);
     }
 }
 
@@ -1324,12 +1330,12 @@ pub(super) fn hud_telemetry_card_vivo(
             );
             paint_live_bitrate_bars(p, r, series, info());
         }
-        TelemetryGraph::Signal(_) => {
+        TelemetryGraph::Signal(level) => {
             let r = Rect::from_min_size(
                 pos2(rect.right() - pad - 15.0, rect.top() + pad),
                 vec2(15.0, 15.0),
             );
-            paint_live_signal_icon(p, r, info());
+            paint_live_signal_icon(p, r, level, info());
         }
     }
     let info = format!("{label}: {value}");
@@ -3884,6 +3890,53 @@ mod tests {
         }
         assert_eq!(fills.len(), 3);
         assert!(fills.iter().all(|c| *c == ok()));
+    }
+
+    #[test]
+    fn hud_telemetry_card_vivo_signal_only_lights_active_bars() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        for level in 0..=4u8 {
+            let mut response = None;
+            let output = run_ui_with(&ctx, Vec::new(), |ui| {
+                ui.set_width(186.0);
+                response = Some(hud_telemetry_card_vivo(
+                    ui,
+                    "REDE",
+                    "P2P DIRETO",
+                    info(),
+                    TelemetryGraph::Signal(level),
+                ));
+            });
+            let resp = response.unwrap();
+            let mut bars = Vec::new();
+            for shape in rendered_shapes(&output) {
+                if let egui::Shape::Rect(r) = shape
+                    && r.rect.width() <= 4.0
+                    && r.rect.height() <= 15.1
+                    && r.rect.right() <= resp.rect.right() - 15.0
+                    && r.rect.top() >= resp.rect.top() + 15.0
+                {
+                    bars.push((r.rect, r.fill));
+                }
+            }
+            bars.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
+            assert_eq!(bars.len(), 4, "quatro barras no nível {level}: {bars:?}");
+            for (i, (_, fill)) in bars.iter().enumerate() {
+                let expected = if i < level as usize { info() } else { border() };
+                assert_eq!(
+                    *fill,
+                    expected,
+                    "nível {level}: barra {i} deveria estar {}",
+                    if i < level as usize {
+                        "ativa em ciano"
+                    } else {
+                        "apagada em border"
+                    }
+                );
+            }
+        }
     }
 
     #[test]
