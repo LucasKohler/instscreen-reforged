@@ -33,6 +33,7 @@ const FRAME: usize = 960;
 pub struct AudioCapture {
     stop: Arc<AtomicBool>,
     selector: pw::SelectorHandle,
+    meter: Arc<SoundMeter>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -61,11 +62,13 @@ impl AudioCapture {
         enc.bitrate_bps = 128_000;
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
+        let meter = Arc::new(SoundMeter::new());
+        let m = meter.clone();
         let thread = std::thread::Builder::new()
             .name("instscreen-audio".into())
             .spawn(move || {
                 crate::prio::below_normal("Audio");
-                if let Err(e) = encode_loop(&tap, enc, &hub, &s) {
+                if let Err(e) = encode_loop(&tap, enc, &hub, &s, &m) {
                     eprintln!("[audio] parou: {e:#}");
                 }
                 // `tap` drops here: the PipeWire thread is quit and joined.
@@ -73,6 +76,7 @@ impl AudioCapture {
         Ok(Some(Self {
             stop,
             selector,
+            meter,
             thread: Some(thread),
         }))
     }
@@ -84,12 +88,18 @@ impl AudioCapture {
         if matches!(&mode, AudioMode::Apps(apps) if apps.is_empty()) {
             bail!("nenhum app selecionado para o áudio");
         }
+        self.meter.reset();
         self.selector.set(Selector::from_mode(&mode))
     }
 
     #[allow(dead_code)]
     pub fn is_legacy_fallback(&self) -> bool {
         false
+    }
+
+    /// Time since this capture last sent something audible.
+    pub fn silent_for(&self) -> Duration {
+        self.meter.silent_for()
     }
 }
 
@@ -108,6 +118,7 @@ fn encode_loop(
     mut enc: rusty_opus::OpusEncoder,
     hub: &Hub,
     stop: &AtomicBool,
+    meter: &SoundMeter,
 ) -> Result<()> {
     let mut rtp: u64 = 0;
     let mut packet = vec![0u8; 4000];
@@ -136,6 +147,7 @@ fn encode_loop(
         }
         match tap.recv_timeout(Duration::from_millis(10)) {
             Ok(frame) => {
+                meter.note(&frame);
                 send(&frame, &mut rtp)?;
                 tap.recycle(frame);
                 next_silence = Instant::now() + FRAME_MS;

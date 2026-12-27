@@ -101,7 +101,7 @@ impl Preset {
             Preset {
                 height: 1080,
                 fps: 60,
-                kbps: 9000,
+                kbps: 12000,
             },
         ),
         (
@@ -109,7 +109,7 @@ impl Preset {
             Preset {
                 height: 1440,
                 fps: 60,
-                kbps: 10000,
+                kbps: 16000,
             },
         ),
     ];
@@ -274,8 +274,8 @@ mod tests {
             "bitrate={}",
             cfg.bitrate
         );
-        // VBV de 2 quadros a 60 fps, em bytes (unidade do MF): 9 Mbps -> 37_500 B.
-        assert_eq!(vbv_buffer_bytes(cfg.bitrate, cfg.fps), 37_500);
+        // VBV de 2 quadros a 60 fps, em bytes (unidade do MF): 12 Mbps -> 50_000 B.
+        assert_eq!(vbv_buffer_bytes(cfg.bitrate, cfg.fps), 50_000);
         assert!(level_4_2_fits(cfg.width, cfg.height, cfg.fps));
         let p720 = Preset::ALL
             .iter()
@@ -302,7 +302,7 @@ mod tests {
             (plan[0].width(), plan[0].height(), plan[0].fps()),
             (1920, 1080, 60)
         );
-        assert_eq!(plan[0].cfg.bitrate, 9_000_000);
+        assert_eq!(plan[0].cfg.bitrate, 12_000_000);
         assert_eq!(plan[1].layer, Layer::Low);
         assert_eq!(
             (plan[1].width(), plan[1].height(), plan[1].fps()),

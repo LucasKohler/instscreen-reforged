@@ -1,6 +1,7 @@
 //! Portable audio types, mixing helpers and process-tree logic.
 
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use crate::audio::processes;
 
@@ -96,22 +97,55 @@ pub fn exe_matches(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// Game launchers and browsers: what they run is not part of the call app that opened them.
+/// `msedgewebview2` stays out on purpose: Teams and WhatsApp play their calls through it.
+const LAUNCHERS: &[&str] = &[
+    "steam",
+    "epicgameslauncher",
+    "battle.net",
+    "eadesktop",
+    "upc",
+    "ubisoftconnect",
+    "galaxyclient",
+    "riotclientservices",
+    "xboxpcapp",
+    "playnite.desktopapp",
+    "playnite.fullscreenapp",
+    "heroic",
+    "lutris",
+    "explorer",
+    "chrome",
+    "chromium",
+    "msedge",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+];
+
+/// Whether an excluded app's tree stops at this child (Discord opens Steam, Steam opens the game).
+#[allow(dead_code)]
+pub(crate) fn is_launcher(exe: &str) -> bool {
+    LAUNCHERS.contains(&normalize_exe_name(exe).as_str())
+}
+
 /// PIDs of `root` and its real descendants, skipping children born before their recorded parent
-/// (PID reuse adoption, matching `adopted_in`).
+/// (PID reuse adoption, matching `adopted_in`) and the branches whose executable `cut` rejects.
 #[allow(dead_code)]
 fn tree_pids<F: Fn(u32) -> Option<u64>>(
     ps: &[(u32, u32, String)],
     birth: &F,
     root: u32,
+    cut: fn(&str) -> bool,
 ) -> Vec<u32> {
     let mut visited = std::collections::HashSet::from([root]);
     let mut out = vec![root];
     let mut stack = vec![root];
     while let Some(p) = stack.pop() {
         let parent_born = birth(p);
-        for (c, _, _) in ps.iter().filter(|(c, parent, _)| *parent == p && *c != p) {
+        for (c, _, exe) in ps.iter().filter(|(c, parent, _)| *parent == p && *c != p) {
             let adopted = matches!((parent_born, birth(*c)), (Some(pb), Some(cb)) if cb < pb);
-            if !adopted && visited.insert(*c) {
+            if !adopted && !cut(exe) && visited.insert(*c) {
                 out.push(*c);
                 stack.push(*c);
             }
@@ -123,8 +157,9 @@ fn tree_pids<F: Fn(u32) -> Option<u64>>(
 /// Resolves which active audio-session PIDs the per-app rule includes.
 ///
 /// `exclude_mode == true` (`AudioAppMode::Exclude`) keeps everything except the listed apps'
-/// trees; `false` (`Include`) keeps only the listed apps' trees. Adopted children do not belong
-/// to their recorded parent's tree, and `own_pid` plus its real descendants are always removed.
+/// trees, which end at launchers and browsers (`is_launcher`); `false` (`Include`) keeps only
+/// the listed apps' trees. Adopted children do not belong to their recorded parent's tree, and
+/// `own_pid` plus its real descendants are always removed.
 #[allow(dead_code)]
 pub fn resolve_included_pids(
     ps: &[(u32, u32, String)],
@@ -134,15 +169,16 @@ pub fn resolve_included_pids(
     app_names: &[String],
     session_pids: &[u32],
 ) -> Vec<u32> {
-    let own_tree: std::collections::HashSet<u32> =
-        tree_pids(ps, &birth, own_pid).into_iter().collect();
+    let own_tree: std::collections::HashSet<u32> = tree_pids(ps, &birth, own_pid, |_| false)
+        .into_iter()
+        .collect();
     let matches_any = |exe: &str| app_names.iter().any(|n| exe_matches(exe, n));
     let mut selected = std::collections::HashSet::new();
     if exclude_mode {
         let mut excluded = own_tree.clone();
         for (pid, _, exe) in ps {
             if matches_any(exe) {
-                excluded.extend(tree_pids(ps, &birth, *pid));
+                excluded.extend(tree_pids(ps, &birth, *pid, is_launcher));
             }
         }
         for &pid in session_pids {
@@ -154,7 +190,7 @@ pub fn resolve_included_pids(
         let mut included = std::collections::HashSet::new();
         for (pid, _, exe) in ps {
             if matches_any(exe) {
-                included.extend(tree_pids(ps, &birth, *pid));
+                included.extend(tree_pids(ps, &birth, *pid, |_| false));
             }
         }
         for &pid in session_pids {
@@ -172,6 +208,43 @@ pub fn resolve_included_pids(
 }
 
 pub(crate) const RATE: u32 = 48_000;
+
+/// How long a capture stays mute before the sender is warned.
+pub(crate) const SILENCE_WARNING: Duration = Duration::from_secs(10);
+
+/// When a capture last sent something audible (-80 dBFS). A capture that finds no app, or whose
+/// thread died, still looks healthy from outside: this is what tells them apart.
+pub(crate) struct SoundMeter {
+    start: Instant,
+    heard_ms: AtomicU64,
+}
+
+impl SoundMeter {
+    pub(crate) fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            heard_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn note(&self, frame: &[f32]) {
+        if frame.iter().any(|s| s.abs() > 1e-4) {
+            self.reset();
+        }
+    }
+
+    /// Restarts the count, e.g. when the capture rule changes.
+    pub(crate) fn reset(&self) {
+        self.heard_ms
+            .store(self.start.elapsed().as_millis() as u64, Relaxed);
+    }
+
+    pub(crate) fn silent_for(&self) -> Duration {
+        self.start
+            .elapsed()
+            .saturating_sub(Duration::from_millis(self.heard_ms.load(Relaxed)))
+    }
+}
 
 #[cfg(any(windows, test))] // only the Windows backend (and tests) use this on this OS
 /// One 20 ms stereo frame summed from every app's queue (a queue short of a frame gives what it
@@ -361,6 +434,57 @@ mod tests {
                 "app de chamada/processo filho {excluded} não pode entrar: {included:?}"
             );
         }
+    }
+
+    #[test]
+    fn sound_meter_counts_only_audible_frames() {
+        let meter = SoundMeter::new();
+        std::thread::sleep(Duration::from_millis(60));
+        // What decoded Opus silence looks like.
+        meter.note(&[0.0, 2.0e-34, -2.0e-34]);
+        assert!(meter.silent_for() >= Duration::from_millis(60));
+        meter.note(&[0.0, -0.01]);
+        assert!(meter.silent_for() < Duration::from_millis(60));
+    }
+
+    #[test]
+    fn excluded_tree_stops_at_launchers_but_keeps_call_helpers() {
+        let ps = vec![
+            proc(1, 0, "instscreen.exe"),
+            proc(2, 1, "chrome.exe"),
+            proc(20, 0, "Discord.exe"),
+            proc(21, 20, "Discord Helper.exe"),
+            proc(22, 20, "msedgewebview2.exe"),
+            proc(30, 20, "steam.exe"),
+            proc(40, 30, "MonsterHunterWilds.exe"),
+            proc(50, 20, "chrome.exe"),
+            proc(60, 30, "Zoom.exe"),
+            proc(61, 60, "zoom_helper.exe"),
+        ];
+        let birth = |pid: u32| Some(u64::from(pid));
+        let sessions = [2, 20, 21, 22, 30, 40, 50, 60, 61];
+        assert_eq!(
+            resolve_included_pids(&ps, birth, 1, true, &default_call_apps(), &sessions),
+            vec![30, 40, 50],
+            "o jogo e o navegador abertos pelo Discord entram; chamadas e a árvore própria não"
+        );
+        assert_eq!(
+            resolve_included_pids(
+                &ps,
+                birth,
+                1,
+                true,
+                &names(&["discord", "steam"]),
+                &[30, 40]
+            ),
+            Vec::<u32>::new(),
+            "lançador excluído de propósito leva os jogos dele"
+        );
+        assert_eq!(
+            resolve_included_pids(&ps, birth, 1, false, &names(&["discord"]), &[40]),
+            vec![40],
+            "o modo de inclusão continua descendo por lançadores"
+        );
     }
 
     #[test]

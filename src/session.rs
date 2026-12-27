@@ -62,6 +62,12 @@ fn session_audio(has_screen: bool, audio: crate::audio::AudioMode) -> crate::aud
     }
 }
 
+/// `silent_for` is `None` when no capture is open.
+fn audio_is_silent(mode: &crate::audio::AudioMode, silent_for: Option<Duration>) -> bool {
+    *mode != crate::audio::AudioMode::Off
+        && silent_for.is_none_or(|quiet| quiet >= crate::audio::SILENCE_WARNING)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AudioReconfigAction {
     Drop,
@@ -1437,6 +1443,15 @@ impl Session {
             .is_some_and(|audio| audio.is_legacy_fallback())
     }
 
+    /// PC audio is on, yet nothing audible has been sent for a while (or the capture never
+    /// opened): viewers hear nothing.
+    pub fn is_audio_silent(&self) -> bool {
+        audio_is_silent(
+            &self.audio_mode,
+            self.audio.as_ref().map(|audio| audio.silent_for()),
+        )
+    }
+
     /// Effective encoder state for the share screen (1.2): backend kind
     /// and display name of the usable stream, every layer actually
     /// encoding *now*, and the software-fallback flag behind the
@@ -2016,6 +2031,18 @@ mod room_rotation_tests {
             "webcam sozinha: sem microfone, sem Opus"
         );
         assert_eq!(session_audio(false, AudioMode::Off), AudioMode::Off);
+    }
+
+    #[test]
+    fn silent_audio_warns_only_when_it_should_be_heard() {
+        use super::audio_is_silent;
+        use crate::audio::{AudioMode, SILENCE_WARNING};
+        let on = AudioMode::ExcludeApps(vec!["discord".into()]);
+        assert!(audio_is_silent(&on, Some(SILENCE_WARNING)));
+        assert!(audio_is_silent(&on, None), "captura que não abriu");
+        assert!(!audio_is_silent(&on, Some(SILENCE_WARNING / 2)));
+        assert!(!audio_is_silent(&AudioMode::Off, Some(SILENCE_WARNING)));
+        assert!(!audio_is_silent(&AudioMode::Off, None));
     }
 
     #[test]

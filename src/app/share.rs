@@ -3350,6 +3350,7 @@ impl App {
             self.cur = self.sessions.len() - 1;
         }
         let legacy_audio = self.note_session_legacy_audio_fallback(self.cur);
+        let silent_audio = !legacy_audio && self.sessions[self.cur].is_audio_silent();
         let mut do_stop = false;
         let mut do_new_link = false;
         let mut do_retry = false;
@@ -3581,6 +3582,9 @@ impl App {
                                         }
                             if legacy_audio {
                                 audio_legacy_warning(ui);
+                            }
+                            if silent_audio {
+                                audio_silent_warning(ui);
                             }
                         });
                 });
@@ -3924,6 +3928,7 @@ impl App {
             self.cur = self.sessions.len() - 1;
         }
         let legacy_audio = self.note_session_legacy_audio_fallback(self.cur);
+        let silent_audio = !legacy_audio && self.sessions[self.cur].is_audio_silent();
         let mut do_stop = false;
         let mut do_new_link = false;
         let mut do_retry = false;
@@ -4213,6 +4218,10 @@ impl App {
                                     audio_legacy_warning(ui);
                                     ui.add_space(4.0);
                                 }
+                                if silent_audio {
+                                    audio_silent_warning(ui);
+                                    ui.add_space(4.0);
+                                }
                                 section(ui, "QUEM PODE ENTRAR", "", |ui| self.access(ui));
                                 ui.add_space(6.0);
                             });
@@ -4415,6 +4424,17 @@ fn audio_action_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::
 }
 
 fn audio_legacy_warning(ui: &mut egui::Ui) {
+    audio_warning(ui, "Seu Windows não separa o som por app");
+}
+
+fn audio_silent_warning(ui: &mut egui::Ui) {
+    audio_warning(
+        ui,
+        "Quem assiste não está ouvindo nada. Se o jogo está com som, escolha “Só estes apps” nas configurações de áudio e marque o jogo.",
+    );
+}
+
+fn audio_warning(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(
             warn().r(),
@@ -4426,11 +4446,7 @@ fn audio_legacy_warning(ui: &mut egui::Ui) {
         .corner_radius(4)
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new("Seu Windows não separa o som por app")
-                    .size(12.5)
-                    .color(warn()),
-            );
+            ui.label(RichText::new(text).size(12.5).color(warn()));
         });
 }
 
