@@ -1,263 +1,250 @@
-<!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>INSTSCREEN — Início</title>
-<link href="https://fonts.googleapis.com" rel="preconnect"/>
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@400;500;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<script id="tailwind-config">
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "on-tertiary-fixed": "#003139",
-            "surface-variant": "#25252e",
-            "surface-container-high": "#1f1f27",
-            "on-error-container": "#ffd2c8",
-            "error": "#ff7351",
-            "surface-bright": "#2b2b35",
-            "surface": "#0e0e14",
-            "surface-container-highest": "#25252e",
-            "on-primary-fixed-variant": "#506900",
-            "surface-tint": "#f3ffcd",
-            "background": "#0e0e14",
-            "secondary-dim": "#ff6a9d",
-            "on-primary-fixed": "#384b00",
-            "secondary": "#ff6a9d",
-            "on-primary-container": "#475f00",
-            "surface-container-lowest": "#000000",
-            "tertiary": "#62e5ff",
-            "error-container": "#b92902",
-            "outline-variant": "#48474e",
-            "secondary-container": "#ba005d",
-            "primary-dim": "#b8ef00",
-            "primary": "#f3ffcd",
-            "surface-container-low": "#13131a",
-            "on-error": "#450900",
-            "outline": "#76747c",
-            "tertiary-fixed-dim": "#00cbe7",
-            "inverse-surface": "#fcf8ff",
-            "inverse-primary": "#4e6700",
-            "surface-container": "#191920",
-            "on-surface-variant": "#acaab2",
-            "primary-container": "#c5fe18",
-            "secondary-fixed-dim": "#ffadc3",
-            "secondary-fixed": "#ffc1d0",
-            "on-secondary-container": "#fff5f6",
-            "on-secondary-fixed": "#6c0034",
-            "on-tertiary-container": "#004752",
-            "tertiary-container": "#00daf7",
-            "surface-dim": "#0e0e14",
-            "on-surface": "#f3eff9",
-            "tertiary-dim": "#00cbe7",
-            "primary-fixed": "#c5fe18",
-            "on-secondary": "#470020",
-            "on-secondary-fixed-variant": "#a10050",
-            "error-dim": "#d53d18",
-            "on-tertiary-fixed-variant": "#00515d",
-            "tertiary-fixed": "#00daf7",
-            "on-tertiary": "#00515d",
-            "on-primary": "#4e6700",
-            "on-background": "#f3eff9",
-            "inverse-on-surface": "#55545c",
-            "primary-fixed-dim": "#b8ef00"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {},
-          "fontFamily": {
-            "headline": [
-              "Anybody"
-            ],
-            "display": [
-              "Anybody"
-            ],
-            "body": [
-              "Space Grotesk"
-            ],
-            "label": [
-              "JetBrains Mono"
-            ]
-          },
-          "fontSize": {}
-        },
+<!DOCTYPE html><html lang="pt-BR" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>instscreen — 01 Início (Quem transmite)</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="fb6b1c7fd03256b5===../../tailwind.config.js">tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        bg: '#0A0A10',
+        surface: '#12121C',
+        'surface-elevated': '#1A1A28',
+        'surface-hover': '#222234',
+        'border-subtle': '#2A2A3D',
+        primary: '#C6FF1A',
+        'on-primary': '#0A0A10',
+        secondary: '#FF2E88',
+        'on-secondary': '#F2F2F7',
+        tertiary: '#22E1FF',
+        'on-tertiary': '#0A0A10',
+        'on-surface': '#F2F2F7',
+        'on-surface-muted': '#8A8AA3',
+        'on-surface-subtle': '#5E5E74',
       },
+      fontFamily: {
+        headline: ['Anybody', 'sans-serif'],
+        body: ['Space Grotesk', 'sans-serif'],
+        mono: ['JetBrains Mono', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['3.25rem', { lineHeight: '1.04', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-lg': ['2.25rem', { lineHeight: '1.08', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-md': ['1.5rem', { lineHeight: '1.15', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-sm': ['1.125rem', { lineHeight: '1.2', letterSpacing: '-0.01em', fontWeight: '800' }],
+        'title-lg': ['1.125rem', { lineHeight: '1.35', fontWeight: '600' }],
+        'title-md': ['0.9375rem', { lineHeight: '1.4', fontWeight: '600' }],
+        'body-lg': ['1.0625rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-md': ['0.9375rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-sm': ['0.8125rem', { lineHeight: '1.45', fontWeight: '400' }],
+        'label-lg': ['0.875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '700' }],
+        'label-md': ['0.75rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+        'label-sm': ['0.6875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+      },
+      borderRadius: {
+        none: '0px',
+        sm: '2px',
+        DEFAULT: '4px',
+        md: '4px',
+        full: '9999px',
+      },
+    },
+  },
+};
+</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Anybody:wght@800;900&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
     }
-  </script>
-<style>
-    .hud-grid-bg {
+    [hidden] { display: none !important; }
+
+    .tactical-grid {
       background-image:
-        linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
-        linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+        linear-gradient(to right, rgba(42, 42, 61, 0.24) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(42, 42, 61, 0.24) 1px, transparent 1px);
       background-size: 32px 32px;
     }
 
-    .hud-scanlines {
-      background: repeating-linear-gradient(
-        to bottom,
-        transparent 0px,
-        transparent 2px,
-        rgba(0, 0, 0, 0.18) 3px,
-        rgba(0, 0, 0, 0.18) 4px
-      );
+    .ambient-lime {
+      background: radial-gradient(circle at 50% 48%, rgba(198, 255, 26, 0.10) 0%, rgba(198, 255, 26, 0.03) 34%, transparent 66%);
     }
 
-    .chamfer-card {
-      clip-path: polygon(
-        14px 0%,
-        100% 0%,
-        100% calc(100% - 14px),
-        calc(100% - 14px) 100%,
-        0% 100%,
-        0% 14px
-      );
+    .chamfer-lg {
+      clip-path: polygon(16px 0, 100% 0, 100% calc(100% - 16px), calc(100% - 16px) 100%, 0 100%, 0 16px);
     }
 
-    .chamfer-btn {
-      clip-path: polygon(
-        16px 0%,
-        100% 0%,
-        100% calc(100% - 16px),
-        calc(100% - 16px) 100%,
-        0% 100%,
-        0% 16px
-      );
+    .chamfer-md {
+      clip-path: polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
     }
 
-    .chamfer-btn-sm {
-      clip-path: polygon(
-        10px 0%,
-        100% 0%,
-        100% calc(100% - 10px),
-        calc(100% - 10px) 100%,
-        0% 100%,
-        0% 10px
-      );
+    .chamfer-sm {
+      clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
     }
 
-    .lime-glow {
-      box-shadow: 0 0 28px rgba(197, 254, 24, 0.35), 0 0 8px rgba(197, 254, 24, 0.25);
+    .card-specular {
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
     }
 
-    .lime-glow:hover {
-      box-shadow: 0 0 38px rgba(197, 254, 24, 0.5), 0 0 12px rgba(197, 254, 24, 0.35);
+    .glow-lime {
+      filter: drop-shadow(0 0 24px rgba(198, 255, 26, 0.36));
     }
 
-    .status-glow {
-      box-shadow: 0 0 12px rgba(197, 254, 24, 0.28);
+    .glow-lime-subtle {
+      box-shadow: 0 0 16px rgba(198, 255, 26, 0.22);
     }
 
-    .cyan-glow {
-      box-shadow: 0 0 18px rgba(0, 218, 247, 0.25);
+    .glow-cyan-subtle {
+      filter: drop-shadow(0 0 12px rgba(34, 225, 255, 0.24));
     }
   </style>
 </head>
-<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary-container selection:text-on-primary-container overflow-hidden">
-<div class="relative w-full h-screen min-h-[760px] flex flex-col justify-between hud-grid-bg">
-<div class="pointer-events-none absolute inset-0 hud-scanlines opacity-50"></div>
-<!-- Ambient Corner Accents -->
-<div class="pointer-events-none absolute top-0 left-1/2 -translate-x-1/2 w-[560px] h-[220px] bg-primary-container/5 blur-[110px] rounded-full"></div>
-<div class="pointer-events-none absolute bottom-0 right-1/4 w-[380px] h-[180px] bg-tertiary-container/5 blur-[100px] rounded-full"></div>
-<!-- TopNavBar -->
-<header class="relative z-10 bg-surface dark:bg-surface docked full-width top-0 shadow-none">
-<div class="flex justify-between items-center w-full px-6 py-3">
-<div class="flex items-center gap-3">
-<span class="w-2 h-5 bg-primary-container inline-block"></span>
-<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface dark:text-on-surface">
-            INSTSCREEN
+<body class="bg-bg text-on-surface font-body antialiased selection:bg-primary selection:text-on-primary">
+  <div class="min-h-screen flex flex-col justify-between relative overflow-hidden tactical-grid">
+    <!-- Ambient light pool behind hero focal console -->
+    <div class="pointer-events-none absolute inset-0 ambient-lime"></div>
+
+    <!-- Header Minimalista -->
+    <header class="relative z-10 w-full px-10 py-6 flex items-center justify-between border-b border-border-subtle/70 bg-bg/85 backdrop-blur-md">
+      <div class="flex items-center gap-3">
+        <span class="w-1.5 h-6 bg-primary inline-block"></span>
+        <span data-design-text-token="headline-sm" class="font-headline text-headline-sm uppercase tracking-wider text-on-surface">
+          INSTSCREEN
+        </span>
+      </div>
+
+      <div class="flex items-center gap-4">
+        <div class="flex items-center gap-2.5 px-3.5 py-1.5 rounded bg-surface-elevated border border-primary/40 glow-lime-subtle">
+          <span class="w-2 h-2 rounded-full bg-primary inline-block"></span>
+          <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-primary tabular-nums">
+            ONLINE
           </span>
-</div>
-<div class="flex items-center gap-4">
-<div class="inline-flex items-center gap-2 px-3 py-1 rounded bg-primary-container/10 border border-primary-container/40 status-glow">
-<span class="w-2 h-2 rounded-full bg-primary-container animate-pulse"></span>
-<span class="font-label text-xs font-bold uppercase tracking-wider text-primary-container dark:text-primary-container">
-              ONLINE
-            </span>
-</div>
-<button aria-label="Configurações" class="p-2 rounded text-on-surface-variant dark:text-on-surface-variant hover:text-primary-container dark:hover:text-primary-container transition-colors duration-150 active:scale-95" type="button">
-<span class="material-symbols-outlined text-[22px] leading-none block">settings</span>
-</button>
-</div>
-</div>
-</header>
-<!-- Main Centered HUD Canvas -->
-<main class="relative z-10 flex-1 flex flex-col items-center justify-center px-6 py-8">
-<div class="w-full max-w-2xl flex flex-col items-center text-center">
-<!-- Hero Headline -->
-<h1 class="font-headline font-extrabold uppercase tracking-tight text-4xl sm:text-5xl text-on-surface leading-none mb-3">
-          SUA SALA ESTÁ PRONTA
-        </h1>
-<p class="font-body text-base sm:text-lg text-on-surface-variant max-w-lg mb-9">
-          Mande o link no grupo. Quem clicar entra direto.
-        </p>
-<!-- Big HUD Card -->
-<div class="w-full mb-2">
-<div class="relative bg-surface-container-high border border-outline-variant/60 p-[1px] chamfer-card">
-<div class="bg-surface-container px-6 py-5 sm:px-7 sm:py-6 chamfer-card flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-<div class="text-left min-w-0">
-<div class="font-label text-[11px] font-bold uppercase tracking-[0.2em] text-on-surface-variant mb-1.5">
-                  LINK DA SALA
-                </div>
-<div class="font-label text-base sm:text-lg font-medium text-on-surface truncate select-all" id="room-link">
+        </div>
+
+        <button type="button" aria-label="Configurações" class="w-10 h-10 rounded bg-surface-elevated border border-border-subtle hover:border-primary/60 hover:bg-surface-hover flex items-center justify-center text-on-surface-muted hover:text-on-surface transition-colors card-specular">
+          <span class="material-symbols-outlined text-title-lg">settings</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Centro Heroico Console HUD -->
+    <main class="relative z-10 flex-1 flex flex-col items-center justify-center px-8 py-10">
+      <div class="w-full max-w-3xl flex flex-col items-center text-center gap-8">
+
+        <!-- Hero Headline -->
+        <div class="flex flex-col items-center gap-3">
+          <h1 data-design-text-token="display-lg" class="font-headline text-display-lg uppercase text-on-surface text-balance">
+            SUA SALA ESTÁ PRONTA
+          </h1>
+          <p data-design-text-token="body-lg" class="font-body text-body-lg text-on-surface-muted text-pretty max-w-xl">
+            Mande o link no grupo. Quem clicar entra direto.
+          </p>
+        </div>
+
+        <!-- Módulo de Link da Sala com HUD brackets & cantos chanfrados -->
+        <section class="w-full max-w-2xl relative p-px bg-border-subtle chamfer-lg">
+          <!-- HUD Corner Brackets -->
+          <span class="pointer-events-none absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-tertiary/80 z-20"></span>
+          <span class="pointer-events-none absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-tertiary/80 z-20"></span>
+          <span class="pointer-events-none absolute bottom-0 left-0 w-3 h-3 border-b-2 border-l-2 border-tertiary/80 z-20"></span>
+          <span class="pointer-events-none absolute bottom-0 right-0 w-3 h-3 border-b-2 border-r-2 border-tertiary/80 z-20"></span>
+
+          <div class="bg-surface chamfer-lg p-6 card-specular flex flex-col gap-4">
+            <div class="flex items-center justify-between gap-4">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface-muted">
+                LINK FIXO DA SALA
+              </span>
+              <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-elevated border border-border-subtle">
+                <span class="material-symbols-outlined text-label-md text-tertiary">lock_open</span>
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface-muted">
+                  O link é fixo — vale para sempre.
+                </span>
+              </span>
+            </div>
+
+            <div class="flex items-stretch gap-3">
+              <div class="flex-1 bg-bg border border-border-subtle rounded px-4 py-3.5 flex items-center justify-between gap-3">
+                <code data-design-text-token="title-md" class="font-mono text-title-md text-on-surface tracking-wide select-all">
                   instscreen://sala/lucas-7F3K
-                </div>
-</div>
-<button class="chamfer-btn-sm shrink-0 inline-flex items-center justify-center gap-2 px-5 py-3 bg-tertiary-container text-on-tertiary-container font-label text-xs font-bold uppercase tracking-wider cyan-glow hover:bg-tertiary transition-all duration-150 active:scale-95" id="copy-btn" type="button">
-<span class="material-symbols-outlined text-[18px] leading-none" id="copy-icon">content_copy</span>
-<span id="copy-label">COPIAR LINK</span>
-</button>
-</div>
-</div>
-</div>
-<p class="font-body text-xs text-on-surface-variant/80 mb-10">
-          O link é fixo — vale para sempre.
-        </p>
-<!-- Giant Primary Action -->
-<div class="flex flex-col items-center">
-<button class="chamfer-btn inline-flex items-center justify-center gap-3.5 px-12 py-5 bg-primary-container text-on-primary-container font-headline font-extrabold text-xl sm:text-2xl uppercase tracking-tight lime-glow hover:bg-primary transition-all duration-150 active:scale-95" type="button">
-<span class="material-symbols-outlined text-[28px] leading-none" style="font-variation-settings: 'FILL' 1;">sensors</span>
-<span>TRANSMITIR</span>
-</button>
-<span class="mt-3.5 font-body text-xs text-on-surface-variant">
+                </code>
+                <span class="material-symbols-outlined text-title-md text-on-surface-subtle">link</span>
+              </div>
+
+              <div class="glow-cyan-subtle shrink-0">
+                <button type="button" id="copy-room-btn" class="h-full px-6 py-3.5 bg-tertiary hover:bg-tertiary/90 text-on-tertiary chamfer-sm flex items-center gap-2 transition-colors">
+                  <span class="material-symbols-outlined text-title-md">content_copy</span>
+                  <span data-design-text-token="label-lg" class="font-mono text-label-lg uppercase">
+                    COPIAR LINK
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- CTA Principal Gigante -->
+        <div class="flex flex-col items-center gap-3 pt-2">
+          <div class="glow-lime">
+            <button type="button" class="px-14 py-5 bg-primary hover:bg-primary/95 text-on-primary chamfer-lg flex items-center gap-4 transition-transform active:scale-95">
+              <span class="material-symbols-outlined text-headline-md" style="font-variation-settings: &#39;FILL&#39; 1;">podcasts</span>
+              <span data-design-text-token="headline-md" class="font-headline text-headline-md uppercase tracking-wide">
+                TRANSMITIR
+              </span>
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase px-2 py-1 rounded bg-on-primary/15 text-on-primary border border-on-primary/25">
+                [ENTER]
+              </span>
+            </button>
+          </div>
+          <span data-design-text-token="body-sm" class="font-body text-body-sm text-on-surface">
             Você escolhe a tela no próximo passo
           </span>
-</div>
-</div>
-</main>
-<!-- Bottom-left HUD Strip -->
-<footer class="relative z-10 w-full px-6 py-4 flex items-center justify-between">
-<div class="inline-flex items-center gap-2.5 font-label text-xs uppercase tracking-widest text-on-surface-variant">
-<span class="w-1.5 h-1.5 bg-tertiary-container inline-block"></span>
-<span>0 ASSISTINDO · REDE OK · P2P DIRETO</span>
-</div>
-</footer>
-</div>
-<script>
-    const copyBtn = document.getElementById("copy-btn");
-    const copyLabel = document.getElementById("copy-label");
-    const copyIcon = document.getElementById("copy-icon");
-    const roomLink = document.getElementById("room-link").textContent.trim();
+        </div>
 
-    copyBtn.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(roomLink);
-      } catch (_) {}
-      copyLabel.textContent = "COPIADO!";
-      copyIcon.textContent = "check";
-      setTimeout(() => {
-        copyLabel.textContent = "COPIAR LINK";
-        copyIcon.textContent = "content_copy";
-      }, 1800);
-    });
+      </div>
+    </main>
+
+    <!-- Rodapé Barra de Telemetria HUD -->
+    <footer class="relative z-10 w-full px-10 py-4 border-t border-border-subtle/80 bg-surface/90 backdrop-blur-md flex items-center justify-between">
+      <div class="flex items-center gap-3">
+        <span class="w-2 h-2 rounded-full bg-tertiary inline-block"></span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-on-surface-muted tabular-nums">
+          0 ASSISTINDO · REDE OK · P2P DIRETO · NAT ABERTO
+        </span>
+      </div>
+      <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-on-surface-muted tabular-nums">
+        v1.0.0
+      </span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      const btn = document.getElementById('copy-room-btn');
+      if (!btn) return;
+      btn.addEventListener('click', function () {
+        const label = btn.querySelector('span[data-design-text-token="label-lg"]');
+        if (label) {
+          const original = label.textContent;
+          label.textContent = 'COPIADO!';
+          setTimeout(function () {
+            label.textContent = original;
+          }, 1600);
+        }
+      });
+    })();
   </script>
+
+
 </body></html>

@@ -1,226 +1,237 @@
-<!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>INSTSCREEN — Erro de conexão</title>
-<link href="https://fonts.googleapis.com" rel="preconnect"/>
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-<link href="https://fonts.googleapis.com/css2?family=Anybody:wght@700;800;900&amp;family=JetBrains+Mono:wght@400;500;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<script id="tailwind-config">
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "on-surface": "#f3eff9",
-            "secondary-dim": "#ff6a9d",
-            "outline": "#76747c",
-            "secondary-fixed-dim": "#ffadc3",
-            "on-primary-fixed-variant": "#506900",
-            "surface-container-high": "#1f1f27",
-            "on-secondary-container": "#fff5f6",
-            "on-secondary-fixed": "#6c0034",
-            "error-container": "#b92902",
-            "secondary-fixed": "#ffc1d0",
-            "secondary-container": "#ba005d",
-            "inverse-primary": "#4e6700",
-            "background": "#0e0e14",
-            "inverse-on-surface": "#55545c",
-            "primary-fixed": "#c5fe18",
-            "on-surface-variant": "#acaab2",
-            "secondary": "#ff6a9d",
-            "surface": "#0e0e14",
-            "surface-tint": "#f3ffcd",
-            "on-tertiary": "#00515d",
-            "inverse-surface": "#fcf8ff",
-            "surface-dim": "#0e0e14",
-            "on-error-container": "#ffd2c8",
-            "error-dim": "#d53d18",
-            "error": "#ff7351",
-            "on-error": "#450900",
-            "primary-dim": "#b8ef00",
-            "on-tertiary-fixed": "#003139",
-            "primary-container": "#c5fe18",
-            "surface-container-highest": "#25252e",
-            "on-tertiary-fixed-variant": "#00515d",
-            "surface-variant": "#25252e",
-            "on-secondary-fixed-variant": "#a10050",
-            "tertiary": "#62e5ff",
-            "primary": "#f3ffcd",
-            "surface-container-low": "#13131a",
-            "tertiary-fixed-dim": "#00cbe7",
-            "tertiary-container": "#00daf7",
-            "on-tertiary-container": "#004752",
-            "tertiary-fixed": "#00daf7",
-            "outline-variant": "#48474e",
-            "on-primary-container": "#475f00",
-            "on-primary-fixed": "#384b00",
-            "tertiary-dim": "#00cbe7",
-            "on-primary": "#4e6700",
-            "on-secondary": "#470020",
-            "on-background": "#f3eff9",
-            "primary-fixed-dim": "#b8ef00",
-            "surface-bright": "#2b2b35",
-            "surface-container": "#191920",
-            "surface-container-lowest": "#000000"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {},
-          "fontFamily": {
-            "headline": ["Anybody"],
-            "display": ["Anybody"],
-            "body": ["Space Grotesk"],
-            "label": ["JetBrains Mono"]
-          },
-          "fontSize": {}
-        },
+<!DOCTYPE html><html lang="pt-BR" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>instscreen — 07 Erro de conexão</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="fb6b1c7fd03256b5===../../tailwind.config.js">tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        bg: '#0A0A10',
+        surface: '#12121C',
+        'surface-elevated': '#1A1A28',
+        'surface-hover': '#222234',
+        'border-subtle': '#2A2A3D',
+        primary: '#C6FF1A',
+        'on-primary': '#0A0A10',
+        secondary: '#FF2E88',
+        'on-secondary': '#F2F2F7',
+        tertiary: '#22E1FF',
+        'on-tertiary': '#0A0A10',
+        'on-surface': '#F2F2F7',
+        'on-surface-muted': '#8A8AA3',
+        'on-surface-subtle': '#5E5E74',
       },
+      fontFamily: {
+        headline: ['Anybody', 'sans-serif'],
+        body: ['Space Grotesk', 'sans-serif'],
+        mono: ['JetBrains Mono', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['3.25rem', { lineHeight: '1.04', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-lg': ['2.25rem', { lineHeight: '1.08', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-md': ['1.5rem', { lineHeight: '1.15', letterSpacing: '-0.02em', fontWeight: '800' }],
+        'headline-sm': ['1.125rem', { lineHeight: '1.2', letterSpacing: '-0.01em', fontWeight: '800' }],
+        'title-lg': ['1.125rem', { lineHeight: '1.35', fontWeight: '600' }],
+        'title-md': ['0.9375rem', { lineHeight: '1.4', fontWeight: '600' }],
+        'body-lg': ['1.0625rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-md': ['0.9375rem', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-sm': ['0.8125rem', { lineHeight: '1.45', fontWeight: '400' }],
+        'label-lg': ['0.875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '700' }],
+        'label-md': ['0.75rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+        'label-sm': ['0.6875rem', { lineHeight: '1.2', letterSpacing: '0.08em', fontWeight: '600' }],
+      },
+      borderRadius: {
+        none: '0px',
+        sm: '2px',
+        DEFAULT: '4px',
+        md: '4px',
+        full: '9999px',
+      },
+    },
+  },
+};
+</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Anybody:wght@800;900&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
     }
-  </script>
-<style>
-    .hud-grid {
+    [hidden] { display: none !important; }
+
+    .tactical-grid {
       background-image:
-        linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
-        linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
-      background-size: 36px 36px;
+        linear-gradient(to right, rgba(42, 42, 61, 0.24) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(42, 42, 61, 0.24) 1px, transparent 1px);
+      background-size: 32px 32px;
     }
 
-    .chamfer-btn {
-      clip-path: polygon(
-        14px 0, 100% 0, 100% calc(100% - 14px),
-        calc(100% - 14px) 100%, 0 100%, 0 14px
-      );
+    .ambient-error {
+      background: radial-gradient(circle at 50% 34%, rgba(255, 46, 136, 0.12) 0%, rgba(255, 46, 136, 0.04) 36%, transparent 66%);
     }
 
-    .chamfer-chip {
-      clip-path: polygon(
-        8px 0, 100% 0, 100% calc(100% - 8px),
-        calc(100% - 8px) 100%, 0 100%, 0 8px
-      );
+    .chamfer-lg {
+      clip-path: polygon(16px 0, 100% 0, 100% calc(100% - 16px), calc(100% - 16px) 100%, 0 100%, 0 16px);
     }
 
-    .lime-glow {
-      box-shadow: 0 0 28px rgba(197, 254, 24, 0.35), 0 0 8px rgba(197, 254, 24, 0.2);
+    .chamfer-md {
+      clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
     }
 
-    .lime-glow:hover {
-      box-shadow: 0 0 36px rgba(197, 254, 24, 0.5), 0 0 12px rgba(197, 254, 24, 0.3);
+    .chamfer-sm {
+      clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
     }
 
-    .magenta-glow {
-      box-shadow: 0 0 18px rgba(255, 46, 136, 0.35);
+    .card-specular {
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
     }
 
-    @keyframes rgbGlitch {
-      0%, 88%, 100% {
-        transform: translate(0, 0);
-        text-shadow: -2px 0 rgba(98, 229, 255, 0.7), 2px 0 rgba(255, 106, 157, 0.7);
-      }
-      90% {
-        transform: translate(-2px, 1px);
-        text-shadow: -4px -1px rgba(98, 229, 255, 0.9), 4px 1px rgba(255, 106, 157, 0.9);
-      }
-      92% {
-        transform: translate(2px, -1px);
-        text-shadow: 3px 0 rgba(98, 229, 255, 0.85), -3px 0 rgba(255, 106, 157, 0.85);
-      }
-      94% {
-        transform: translate(0, 0);
-        text-shadow: -2px 0 rgba(98, 229, 255, 0.7), 2px 0 rgba(255, 106, 157, 0.7);
-      }
+    .glow-lime {
+      filter: drop-shadow(0 0 22px rgba(198, 255, 26, 0.34));
     }
 
-    .glitch-icon {
-      animation: rgbGlitch 4.2s infinite;
+    .glow-magenta-subtle {
+      box-shadow: 0 0 16px rgba(255, 46, 136, 0.26);
     }
   </style>
 </head>
-<body class="bg-background text-on-surface font-body min-h-screen flex flex-col hud-grid antialiased selection:bg-primary-container selection:text-on-primary-container">
-<header class="bg-surface-container-low/90 backdrop-blur-md w-full px-6 py-3 flex justify-between items-center sticky top-0 z-20 shadow-lg shadow-black/40">
-<div class="flex items-center gap-3">
-<span class="font-headline text-xl font-extrabold uppercase tracking-tight text-on-surface">INSTSCREEN</span>
-</div>
-<div class="flex items-center gap-3">
-<div class="chamfer-chip bg-surface-container-high border border-outline-variant/60 px-3.5 py-1.5 flex items-center gap-2">
-<span class="font-label text-xs uppercase tracking-wider text-on-surface-variant">SALA:</span>
-<span class="font-label text-xs font-bold tracking-wider text-tertiary">lucas-7F3K</span>
-</div>
-<div class="bg-secondary-container text-on-secondary-container px-3.5 py-1.5 rounded-full flex items-center gap-1.5 magenta-glow">
-<span class="font-label text-xs font-bold uppercase tracking-wider">✕ SEM CONEXÃO</span>
-</div>
-</div>
-</header>
-<main class="flex-1 flex items-center justify-center px-6 py-12">
-<div class="w-full max-w-lg flex flex-col items-center text-center">
-<div class="relative mb-7 flex items-center justify-center">
-<div class="absolute w-28 h-28 rounded-full bg-secondary-container/20 blur-2xl pointer-events-none"></div>
-<span class="material-symbols-outlined glitch-icon text-secondary-dim select-none" data-icon="link_off" style="font-size: 84px; font-variation-settings: 'wght' 600;">link_off</span>
-</div>
-<h1 class="font-headline text-3xl sm:text-4xl font-extrabold uppercase tracking-tight text-on-surface mb-4">
-        NÃO DEU PARA CONECTAR
-      </h1>
-<p class="font-body text-base sm:text-lg text-on-surface-variant leading-relaxed max-w-md mb-6">
-        A rede de vocês dois não deixou a conexão direta passar. Na maioria das vezes, tentar de novo resolve.
-      </p>
-<div class="w-full max-w-sm mb-9">
-<button aria-expanded="false" class="mx-auto flex items-center gap-1.5 font-label text-xs uppercase tracking-wider text-on-surface-variant hover:text-on-surface transition-colors duration-150 py-1.5 px-3 rounded bg-surface-container-low/80 border border-outline-variant/40 hover:border-outline-variant" id="details-toggle" type="button">
-<span>CÓDIGO: ICE-TIMEOUT · 3 TENTATIVAS</span>
-<span class="material-symbols-outlined transition-transform duration-150" data-icon="expand_more" id="details-chevron" style="font-size: 16px;">expand_more</span>
-</button>
-<div class="hidden mt-2.5 text-left bg-surface-container border border-outline-variant/50 rounded p-3.5 font-label text-xs text-on-surface-variant space-y-1.5" id="details-panel">
-<div class="flex justify-between">
-<span class="text-outline">PROTOCOLO</span>
-<span class="text-on-surface">WebRTC P2P (ICE)</span>
-</div>
-<div class="flex justify-between">
-<span class="text-outline">FALHA</span>
-<span class="text-secondary-dim">NAT restrito / Timeout 12s</span>
-</div>
-<div class="flex justify-between">
-<span class="text-outline">SALA</span>
-<span class="text-tertiary">lucas-7F3K</span>
-</div>
-</div>
-</div>
-<button class="chamfer-btn lime-glow bg-primary-container text-on-primary-container font-headline font-extrabold text-lg sm:text-xl uppercase tracking-wider px-12 py-4 transition-all duration-150 active:scale-95 hover:bg-primary-fixed focus:outline-none focus:ring-2 focus:ring-primary-container/60" id="retry-btn" type="button">
-        TENTAR DE NOVO
-      </button>
-<a class="mt-6 font-label text-xs uppercase tracking-widest text-tertiary hover:text-tertiary-fixed transition-colors duration-150 underline underline-offset-4 decoration-tertiary/40 hover:decoration-tertiary" href="#como-resolver">
-        COMO RESOLVER
-      </a>
-</div>
-</main>
-<script>
-    const detailsToggle = document.getElementById('details-toggle');
-    const detailsPanel = document.getElementById('details-panel');
-    const detailsChevron = document.getElementById('details-chevron');
+<body class="bg-bg text-on-surface font-body antialiased selection:bg-secondary selection:text-on-primary">
+  <div class="min-h-screen flex flex-col justify-between relative overflow-hidden tactical-grid">
+    <div class="pointer-events-none absolute inset-0 ambient-error"></div>
 
-    detailsToggle.addEventListener('click', () => {
-      const isOpen = !detailsPanel.classList.contains('hidden');
-      detailsPanel.classList.toggle('hidden', isOpen);
-      detailsToggle.setAttribute('aria-expanded', String(!isOpen));
-      detailsChevron.style.transform = isOpen ? 'rotate(0deg)' : 'rotate(180deg)';
-    });
+    <!-- Header -->
+    <header class="relative z-10 w-full px-10 py-5 flex items-center justify-between border-b border-border-subtle/70 bg-bg/85 backdrop-blur-md">
+      <div class="flex items-center gap-4">
+        <div class="flex items-center gap-3">
+          <span class="w-1.5 h-6 bg-primary inline-block"></span>
+          <span data-design-text-token="headline-sm" class="font-headline text-headline-sm uppercase tracking-wider text-on-surface">
+            INSTSCREEN
+          </span>
+        </div>
 
-    const retryBtn = document.getElementById('retry-btn');
-    retryBtn.addEventListener('click', () => {
-      retryBtn.textContent = 'CONECTANDO...';
-      retryBtn.disabled = true;
-      retryBtn.classList.add('opacity-80', 'cursor-wait');
-      setTimeout(() => {
-        retryBtn.textContent = 'TENTAR DE NOVO';
-        retryBtn.disabled = false;
-        retryBtn.classList.remove('opacity-80', 'cursor-wait');
-      }, 1500);
-    });
-  </script>
+        <div class="px-3.5 py-1.5 rounded bg-surface-elevated border border-border-subtle">
+          <span data-design-text-token="label-md" class="font-mono text-label-md text-on-surface-muted tabular-nums">
+            SALA: lucas-7F3K
+          </span>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 px-4 py-1.5 bg-secondary text-on-primary chamfer-sm glow-magenta-subtle">
+        <span class="material-symbols-outlined text-label-md">close</span>
+        <span data-design-text-token="label-md" class="font-mono text-label-md uppercase">
+          SEM CONEXÃO
+        </span>
+      </div>
+    </header>
+
+    <!-- Card Central de Diagnóstico HUD -->
+    <main class="relative z-10 flex-1 flex flex-col items-center justify-center px-8 py-8">
+      <section class="w-full max-w-3xl relative p-px bg-secondary/60 chamfer-lg">
+        <!-- HUD Corner Brackets -->
+        <span class="pointer-events-none absolute top-0 left-0 w-3.5 h-3.5 border-t-2 border-l-2 border-secondary z-20"></span>
+        <span class="pointer-events-none absolute top-0 right-0 w-3.5 h-3.5 border-t-2 border-r-2 border-secondary z-20"></span>
+        <span class="pointer-events-none absolute bottom-0 left-0 w-3.5 h-3.5 border-b-2 border-l-2 border-secondary z-20"></span>
+        <span class="pointer-events-none absolute bottom-0 right-0 w-3.5 h-3.5 border-b-2 border-r-2 border-secondary z-20"></span>
+
+        <div class="bg-surface chamfer-lg p-8 card-specular flex flex-col items-center text-center gap-7">
+          <!-- Icon Frame -->
+          <div class="w-16 h-16 bg-secondary/15 border border-secondary/60 chamfer-md flex items-center justify-center">
+            <span class="material-symbols-outlined text-headline-lg text-secondary">link_off</span>
+          </div>
+
+          <!-- Title & Human Explanation -->
+          <div class="flex flex-col items-center gap-3">
+            <h1 data-design-text-token="headline-lg" class="font-headline text-headline-lg uppercase text-on-surface text-balance">
+              NÃO DEU PARA CONECTAR
+            </h1>
+            <p data-design-text-token="body-lg" class="font-body text-body-lg text-on-surface-muted text-pretty max-w-xl">
+              A rede de vocês dois não deixou a conexão direta passar. Na maioria das vezes, tentar de novo resolve.
+            </p>
+          </div>
+
+          <!-- Bloco Técnico Compacto -->
+          <div class="w-full bg-bg border border-border-subtle rounded overflow-hidden text-left">
+            <div class="px-4 py-2.5 bg-surface-elevated border-b border-border-subtle flex items-center justify-between">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-secondary tabular-nums">
+                CÓDIGO: ICE-TIMEOUT · 3 TENTATIVAS
+              </span>
+              <span class="material-symbols-outlined text-title-md text-on-surface-muted">terminal</span>
+            </div>
+
+            <div class="grid grid-cols-3 divide-x divide-border-subtle">
+              <div class="p-3.5 flex flex-col gap-1">
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface-muted">
+                  PROTOCOLO
+                </span>
+                <span data-design-text-token="body-sm" class="font-mono text-body-sm text-on-surface">
+                  WebRTC P2P (ICE)
+                </span>
+              </div>
+
+              <div class="p-3.5 flex flex-col gap-1">
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface-muted">
+                  FALHA
+                </span>
+                <span data-design-text-token="body-sm" class="font-mono text-body-sm text-on-surface tabular-nums">
+                  NAT restrito / Timeout 12s
+                </span>
+              </div>
+
+              <div class="p-3.5 flex flex-col gap-1">
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-on-surface-muted">
+                  SALA
+                </span>
+                <span data-design-text-token="body-sm" class="font-mono text-body-sm text-on-surface">
+                  lucas-7F3K
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Actions -->
+          <div class="flex items-center justify-center gap-4 pt-1">
+            <div class="glow-lime">
+              <button type="button" class="px-10 py-4 bg-primary hover:bg-primary/95 text-on-primary chamfer-md flex items-center gap-3 transition-transform active:scale-95">
+                <span class="material-symbols-outlined text-title-lg">refresh</span>
+                <span data-design-text-token="headline-sm" class="font-headline text-headline-sm uppercase tracking-wide">
+                  TENTAR DE NOVO
+                </span>
+              </button>
+            </div>
+
+            <button type="button" class="px-6 py-4 bg-bg hover:bg-surface-hover border border-border-subtle hover:border-tertiary/60 text-on-surface chamfer-md flex items-center gap-2 transition-colors">
+              <span class="material-symbols-outlined text-title-md text-tertiary">help_outline</span>
+              <span data-design-text-token="label-lg" class="font-mono text-label-lg uppercase">
+                COMO RESOLVER
+              </span>
+            </button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Rodapé -->
+    <footer class="relative z-10 w-full px-10 py-4 border-t border-border-subtle/80 bg-surface/90 backdrop-blur-md flex items-center justify-between">
+      <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-on-surface-muted tabular-nums">
+        DIAGNÓSTICO P2P · SEM SERVIDOR
+      </span>
+      <span data-design-text-token="label-md" class="font-mono text-label-md uppercase text-on-surface-muted tabular-nums">
+        v1.0.0
+      </span>
+    </footer>
+  </div>
+
+
 </body></html>

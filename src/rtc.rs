@@ -2993,6 +2993,30 @@ impl Hub {
             .collect()
     }
 
+    /// Registers a viewer with no connection behind it, only to draw the UI.
+    /// The hub drops it on the next send once the returned guard is gone.
+    #[cfg(test)]
+    pub(crate) fn test_add_viewer(&self, info: PeerInfo) -> Box<dyn std::any::Any> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let selector = || Arc::new(Mutex::new(LayerSelector::new(LayerRates::default())));
+        let mut peers = self.peers.lock().unwrap();
+        peers.push(Peer {
+            tx,
+            info: Arc::new(Mutex::new(info)),
+            queued_video: Arc::default(),
+            needs_kf: Arc::default(),
+            closed: Arc::default(),
+            layer_sel: selector(),
+            webcam_sel: selector(),
+            has_webcam_mid: false,
+            queued_webcam: Arc::default(),
+            needs_kf_webcam: Arc::default(),
+            started: Instant::now(),
+        });
+        self.peer_count.store(peers.len(), Relaxed);
+        Box::new(rx)
+    }
+
     pub fn len(&self) -> usize {
         self.peer_count.load(Relaxed)
     }

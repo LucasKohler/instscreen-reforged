@@ -11,21 +11,27 @@ context: |
 rules:
   proposal:
     - "Inclua no topo a linha exata `Orquestrador: <agente> · Revisor: <agente>`, com os agentes da tabela Modelos padrão do ~/eng-home/AGENTS.md (hoje `Orquestrador: agy · Revisor: Codex`), para qualquer tarefa."
+    - "Logo abaixo, a linha `Trilha: Completa`. Trabalho comum, sem área de risco, não precisa de proposta OpenSpec: use a spec curta da skill tarefa."
+    - "Inclua as linhas `Dependências novas: <nomes exatos, ou nenhuma>` e `Migração: <o que muda no banco, ou nenhuma>`. O merge_seguro recusa o PR que trouxer uma que não esteja declarada."
+    - "Se o change precisar mexer em CI, validador ou permissão, diga isso e separe numa fatia própria: o merge dela é do Lucas."
+    - "Escreva o contrato: problema, fora de escopo, risco e como desfazer, e a lista de fatias. Não repita o que já está nos specs ou no design."
     - Sempre declare o que está fora de escopo.
-    - Se a feature tiver tela, inclua a referência visual (link do Figma ou descrição das telas).
+    - "Se a feature tiver tela, inclua a referência visual. Com protótipo (Stitch, Figma): os caminhos da referência congelada e da ficha de cada tela, em `docs/telas/<tela>/`, como manda ~/eng-home/.agents/skills/orquestrar-deepseek/telas.md. Sem protótipo: a descrição das telas."
   specs:
     - Todo requisito tem pelo menos um cenário testável (WHEN/THEN) que vire teste automatizado.
   design:
+    - Só decisões caras de reverter (dados, contratos, arquitetura), com o motivo. Detalhe interno o worker decide; sem decisão dessas, o design tem só a seção Paralelismo.
     - Em repositório grande ou legado, comece com um mapa de contexto (arquivos, dependências, riscos) antes das decisões.
     - "Inclua a seção `## Paralelismo`: (1) os arquivos que cada módulo toca; (2) os arquivos que várias tarefas disputariam (rotas, matriz, índice, tipos comuns, migrações) e a saída para cada um: dividir em um arquivo por módulo ou resolver tudo na base; (3) os contratos entre as partes (tipos, assinaturas, formato da API), fechados aqui para tela e API andarem juntas; (4) o que é sequencial mesmo e por quê. Não force divisão em trabalho que mexe no mesmo núcleo."
   tasks:
     - "Delegar por padrão: toda tarefa de código (produção, testes, fixtures, CI) é [worker]. [codex]/[claude] só em tarefa de verificação (conferir cobertura, rodar a suíte completa, auditar), nunca de código."
     - "Toda tarefa [worker] cita ALVOS, VALIDADOR e REF, TESTES ou o esqueleto/cenários que o worker deve seguir. Decisões de arquitetura ou regra ambígua ficam escritas na tarefa ou no design.md, não reservam a tarefa ao orquestrador."
-    - "Fora da área sensível, testes e implementação ficam na MESMA tarefa [worker] (o worker escreve os testes dos cenários e implementa). Área sensível (autenticação, dinheiro, integridade de dados): duas tarefas [worker], uma que escreve os testes a partir dos cenários do spec e outra que implementa sem alterar esses testes."
-    - "O VALIDADOR de cada tarefa é a linha mais estreita de .agents/validadores.txt que cobre os ALVOS (a da área); o validador completo roda só no fechamento do lote."
-    - "Organize as tarefas em ondas, com um título `## Onda N` para cada: Onda 0 é a base (contratos, migrações, estrutura comum, o menor possível); as do meio são fatias completas de um fluxo, cada uma com código, testes e registros próprios, para 2 a 4 workers ao mesmo tempo; a última é a integração. Corte por fluxo, não por camada nem por etapa (testar, implementar, capturar)."
+    - "Uma tarefa = uma fatia = um worker = um PR para a `dev`: um comportamento completo, com código e testes, que deixa a `dev` funcionando, com até 25 arquivos de código. O worker escreve antes os testes dos cenários e depois implementa. Só na área sensível (autenticação, dinheiro, integridade de dados) a fatia tem duas tarefas [worker] no mesmo worktree: uma escreve os testes, outra implementa sem alterá-los."
+    - "O VALIDADOR de cada tarefa é a linha mais estreita de .agents/validadores.txt que cobre os ALVOS (a da área); o completo roda no CI do PR."
+    - "Organize as fatias em ondas, com um título `## Onda N` para cada: as da mesma onda andam em paralelo, e a seguinte começa depois do merge das que ela usa. Corte por fluxo, não por camada nem por etapa. Base comum (contratos, migração) só vira fatia própria se duas ou mais fatias precisarem dela, e o menor possível."
+    - "Tela a partir de protótipo segue ~/eng-home/.agents/skills/orquestrar-deepseek/telas.md, que é exceção ao corte por fluxo: primeiro a captura e a base visual, depois a primeira tela sozinha, depois as outras. Uma tela por tarefa, com a lógica em outra. REF traz os caminhos exatos da imagem, do HTML e da ficha; VALIDADOR traz também o comando de captura."
     - "ALVOS são caminhos exatos entre crases (arquivo, pasta ou curinga), nunca descrição. Toda tarefa traz `DEPENDE DE` com os ids ou `nada`, e só entra ali o que ela lê ou muda da outra: a ordem do arquivo não é dependência."
-    - "Tarefas da mesma onda não repetem arquivo em ALVOS. Arquivo disputado: divida por módulo, deixe na base ou na integração, ou junte as tarefas. Tarefas pequenas no mesmo arquivo viram uma só, até ~100 chamadas do worker."
+    - "Tarefas da mesma onda não repetem arquivo em ALVOS. Arquivo disputado: divida por módulo, deixe na base ou junte as fatias. Fatia pequena demais paga CI e revisão à toa: junte, até ~100 chamadas do worker."
     - "Antes de entregar a proposta, rode `conferir_ondas(<change>)` do MCP eng-fluxo e ajuste até dar OK. Onda de uma tarefa só precisa do motivo na seção Paralelismo do design.md."
     - "Meta: 80% ou mais das tarefas [worker]."
     - "Por último, confira se a linha `Orquestrador:` do proposal.md bate com a tabela Modelos padrão do ~/eng-home/AGENTS.md e corrija se não bater. Termine o tasks.md com a linha `Próximo passo: sessão nova de <Orquestrador> neste worktree, pedindo: aplicar <change>.`"
