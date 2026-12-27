@@ -8957,8 +8957,8 @@ pub(super) mod tests {
             "ÁUDIO ON",
             "VOCÊ · CAM",
             "61 FPS",
-            "8.2 Mbps",
-            "17.5 ms",
+            "8.2 Mbps ↑",
+            "~18 ms",
         ] {
             assert!(has_text(&out, needle), "faltou {needle:?}: {texts:?}");
         }
@@ -9910,6 +9910,64 @@ pub(super) mod tests {
             rendered_texts(&ultimo)
         );
 
+        // 780 com rótulos mais largos (ÁUDIO OFF/WEBCAM OFF): a barra ainda cabe
+        // sem corte/sobreposição; ADICIONAR TELA e OPÇÕES podem ficar só no ícone.
+        let (out_780_off, _) = render_dock_at(&ctx, 780.0, 79.0, false, false, true, vec![], None);
+        let texts_780_off = rendered_texts(&out_780_off);
+        assert!(
+            texts_780_off.iter().all(|t| t.trim() != "ADICIONAR TELA"),
+            "rótulo de ADICIONAR TELA colapsa a 780: {texts_780_off:?}"
+        );
+        assert!(has_text(&out_780_off, "\u{E710}"), "ícone de adicionar");
+        assert!(
+            has_text(&out_780_off, "OPÇÕES") || has_text(&out_780_off, I_TUNE),
+            "OPÇÕES visível (rótulo ou ícone compacto): {texts_780_off:?}"
+        );
+        let opt_pos = find_text_rect(&out_780_off, I_TUNE)
+            .or_else(|| find_text_rect(&out_780_off, "OPÇÕES"))
+            .expect("controle de OPÇÕES visível a 780 com áudio/webcam off")
+            .center();
+        let (_, acoes) = click_dock_pos(&ctx, 780.0, 79.0, false, false, true, opt_pos);
+        assert!(
+            acoes.opcoes,
+            "clique em OPÇÕES (ícone ou rótulo) devolve a ação"
+        );
+        assert!(acoes.opcoes_rect.is_some());
+        let shapes_780_off = rect_shapes(&out_780_off);
+        let mut botoes_780_off: Vec<Rect> = shapes_780_off
+            .iter()
+            .filter(|s| (s.rect.height() - 41.0).abs() < 0.1 && s.rect.width() > 30.0)
+            .map(|s| s.rect)
+            .collect();
+        botoes_780_off.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!(
+            botoes_780_off.len() >= 5,
+            "botões a 780 com off: {botoes_780_off:?}"
+        );
+        for r in &botoes_780_off {
+            assert!(
+                r.left() >= -0.5 && r.right() <= 780.5,
+                "botão fora a 780 com off: {r:?}"
+            );
+        }
+        for pair in botoes_780_off.windows(2) {
+            assert!(
+                pair[1].left() > pair[0].right() + 1.0,
+                "botões sobrepostos a 780 com off: {:?} {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let stop_780_off = shapes_780_off
+            .iter()
+            .find(|s| s.fill == live() && (s.rect.height() - 46.0).abs() < 0.6)
+            .expect("PARAR a 780 com off");
+        assert!(
+            stop_780_off.rect.left() >= -0.5 && stop_780_off.rect.right() <= 780.5,
+            "PARAR fora do viewport 780 com off: {:?}",
+            stop_780_off.rect
+        );
+
         // Webcam sozinha: ÁUDIO OFF desabilitado, com a dica existente.
         let (out_off, _) = render_dock_at(&ctx, 800.0, 140.0, false, true, false, vec![], None);
         assert!(has_text(&out_off, "ÁUDIO OFF"));
@@ -10236,11 +10294,14 @@ pub(super) mod tests {
             "a 780 ADICIONAR TELA vira ícone: {texts:?}"
         );
         assert!(has_text(&out, "\u{E710}"), "ícone de adicionar visível");
+        assert!(
+            has_text(&out, "OPÇÕES") || has_text(&out, I_TUNE),
+            "OPÇÕES visível (rótulo ou ícone compacto) a 780x560: {texts:?}"
+        );
         for needle in [
             "TROCAR TELA",
             "ÁUDIO OFF",
             "WEBCAM OFF",
-            "OPÇÕES",
             "PARAR TRANSMISSÃO",
             "COPIAR LINK DA SALA",
             "PREVIEW AO VIVO",
