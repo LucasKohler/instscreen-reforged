@@ -5,3 +5,5 @@ just verify
 just clippy-windows
 # Completo sem o just (fmt, clippy e testes; a guarda do gtk fica no CI).
 cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+# Captura das telas: gera target/telas/NN.png para comparar com docs/telas.
+cargo test telas_png -- --ignored
