@@ -10425,10 +10425,11 @@ pub(super) mod tests {
         let _ = click_live_pos(&ctx, &mut app, aceitar);
         assert!(app.sessions[0].hub.pending().is_empty());
         let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let textos = rendered_texts(&out);
         assert!(
-            !has_text(&out, "Eva") && !has_text(&out, "Recusar"),
+            !textos.iter().any(|t| t == "Eva" || t == "Recusar"),
             "Eva aceita não pode voltar à fila enquanto negocia: {:?}",
-            rendered_texts(&out)
+            textos
         );
         let publico = find_text_rect(&out, "Qualquer um com o link")
             .unwrap()
@@ -10560,10 +10561,14 @@ pub(super) mod tests {
             "trocar de sessão fecha a janela de opções"
         );
         let out = render_live_at_any(&ctx, &mut app, vec2(1440.0, 1024.0), vec![]);
+        let textos = rendered_texts(&out);
         assert!(
-            !has_text(&out, "Ocultar prévia") && !has_text(&out, "Mostrar prévia"),
+            !textos.iter().any(|t| t == "Ocultar prévia"
+                || t == "Mostrar prévia"
+                || t == "Mostrar cursor"
+                || t == "Ocultar cursor"),
             "opções de Tela 1 não seguem para Tela 2: {:?}",
-            rendered_texts(&out)
+            textos
         );
 
         app.show_share(0);
