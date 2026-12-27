@@ -460,12 +460,16 @@ fn telas_png_ao_vivo() {
         })
     });
     app.hist = (0..30u8)
-        .map(|i| f32::from(i % 5))
-        .map(|onda| Sample {
-            sent_mbps: 7.8 + onda * 0.2,
-            fps: 58.0 + onda * 0.5,
-            p99: 118.0 + onda,
-            target_mbps: 9.0,
+        .map(|i| {
+            let t = f32::from(i) / 29.0;
+            let fase = t * std::f32::consts::TAU * 1.15 - 0.9;
+            let onda = fase.sin();
+            Sample {
+                sent_mbps: 8.15 + 0.28 * onda,
+                fps: 59.4 + 0.7 * onda,
+                p99: 120.0 + 3.0 * (fase + 0.5).sin(),
+                target_mbps: 9.0,
+            }
         })
         .collect();
     capturar(&ctx, &mut app, "03");

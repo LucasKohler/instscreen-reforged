@@ -114,6 +114,10 @@ Aprovadas pelo Lucas em 27/12/2026:
 
 ## Comparação
 
+27/12/2026 | agy, gate visual da fatia `tela-03-fiel` | abertas: alta 0, média 0, baixa 1
+
+- Baixa | legenda da webcam na captura exibe `VOCÊ · CAM` sem `1080P30` porque a fixture de captura não abre encoder real de webcam (fallback previsto na ficha; sessões reais exibem a qualidade).
+
 27/12/2026 | Claude, antes da tarefa, com a captura da `dev` em `31493a0` | abertas: alta 3, média 6, baixa 1
 
 - Alta | os itens de "Só no app" ainda estão no lugar antigo e enchem a área que o protótipo deixa livre.

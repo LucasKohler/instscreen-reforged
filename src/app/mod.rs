@@ -1312,6 +1312,10 @@ pub struct App {
     /// Share (by its room pair) whose "Novo link" confirmation dialog is open.
     /// Keyed by the session that opened it, never by the currently shown tab.
     pub(super) pending_new_link: Option<Room>,
+    /// Tela 03: room seal popover (quem pode entrar / novo link / link local).
+    pub(super) live_sala_popover: bool,
+    /// Tela 03: bottom-bar options popover (prévia e cursor).
+    pub(super) live_options_popover: bool,
     pub(super) error: Option<String>,
     pub(super) monitors: Vec<Source>,
     pub(super) thumbs: Vec<Option<egui::TextureHandle>>,
@@ -1897,6 +1901,8 @@ impl App {
         let mut app = Self {
             #[cfg(target_os = "linux")]
             linux: None,
+            live_sala_popover: false,
+            live_options_popover: false,
             #[cfg(target_os = "linux")]
             pending_share: None,
             #[cfg(windows)]
@@ -2035,6 +2041,8 @@ impl App {
         Self {
             #[cfg(target_os = "linux")]
             linux: None,
+            live_sala_popover: false,
+            live_options_popover: false,
             #[cfg(target_os = "linux")]
             pending_share: None,
             #[cfg(windows)]
