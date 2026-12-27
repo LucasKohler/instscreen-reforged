@@ -98,17 +98,12 @@ Aprovado pelo Lucas em 27/12/2026:
 | ASSISTIR | fica no topo, à esquerda do selo AO VIVO |
 | Sinalização pela internet | só aparece quando não estiver ok |
 | X de expulsar | aparece ao passar o mouse na linha ou focar pelo teclado, sem mover o selo nem o sinal |
-
-A confirmar com o Lucas antes da tarefa:
-
-| Item | Proposta |
-| :--- | :--- |
-| "Novo link" e "copiar link da rede local" | dentro da mesma janela do selo da sala, para o COPIAR LINK DA SALA ficar na base do painel |
+| "Novo link" e "copiar link da rede local" | dentro da janela do selo da sala, para o COPIAR LINK DA SALA ficar na base do painel |
 | Abas "Tela 1", "Tela 2" com mais de uma transmissão | ficam no topo, como hoje; com uma transmissão só, não aparecem |
 
 ## Diferenças aceitas
 
-Propostas, valem com o ok do Lucas nesta ficha:
+Aprovadas pelo Lucas em 27/12/2026:
 
 - Imagem da prévia e da webcam | a captura usa imagem de teste, não a foto do protótipo.
 - Iniciais `RA` no lugar de `RF` | o app usa as duas primeiras letras do nome.
