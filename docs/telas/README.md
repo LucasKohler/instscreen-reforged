@@ -1,6 +1,6 @@
 # Referências das telas
 
-Cada pasta guarda o protótipo de uma tela: `screen.png` (imagem) e `code.html`. A versão que vale é a v2, do [projeto Neon Arena v2 no Stitch](https://stitch.withgoogle.com/projects/1831152515243208225), 1440 × 1024. `NN` é o número da tela na v2 e o nome da captura do app, `target/telas/NN.png`.
+Cada pasta guarda o protótipo de uma tela: `screen.png` (imagem) e `code.html`. A `ficha.md`, quando existe, traz as medidas e as decisões do Lucas para refazer a tela no app. A versão que vale é a v2, do [projeto Neon Arena v2 no Stitch](https://stitch.withgoogle.com/projects/1831152515243208225), 1440 × 1024. `NN` é o número da tela na v2 e o nome da captura do app, `target/telas/NN.png`.
 
 | NN | Pasta | Versão salva | Tamanho |
 | :--- | :--- | :--- | :--- |
