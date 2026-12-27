@@ -12,7 +12,8 @@
                                       "Shell(orca orchestration:*)",
                                       "Shell(git diff:*)",
                                       "Shell(git status:*)",
-                                      "Shell(just clippy-windows:*)"
+                                      "Shell(just clippy-windows:*)",
+                                      "Shell(cargo test telas_png -- --ignored:*)"
                                   ],
                         "deny":  [
                                      "Read(.env)",
